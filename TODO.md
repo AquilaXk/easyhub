@@ -7,3 +7,5 @@
 - Install Rust 1.99.1 locally (rustup) so clippy `-D warnings` matches CI; 1.98 flags untouched files.
 - Replace `docs/assets/desktop.png` with a fresh EasyHub screenshot (unreferenced, still shows the old UI).
 - Confirm on Windows that boot cleanup of the retired `antigravity-oauth` files skips junctions.
+- Offer to save a password when the user signs in on a site in the built-in browser; today only chat-typed and manually added logins reach the vault.
+- Try the guided password import on Windows and macOS with a real Chrome export (DPAPI, Keychain prompt, Downloads watcher); only fakes cover it so far.
