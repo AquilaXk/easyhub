@@ -52,6 +52,23 @@ export interface VaultImportEntry {
   lastUsedAt?: number;
 }
 
+/** What `mergeImportTracked` did with an import. `previous` is a login sealed as the vault is: the old values
+ *  of an overwritten login, never plaintext. */
+export interface VaultImportOutcome {
+  /** Ids of the logins the import created. */
+  added: string[];
+  /** Entries the vault already held with the same password. */
+  unchanged: number;
+  overwritten: Array<{ id: string; previous: Buffer }>;
+  /** Same origin and username, a different password, and not applied. */
+  conflicts: VaultImportEntry[];
+}
+
+export interface VaultImportRevert {
+  removed: number;
+  restored: number;
+}
+
 /** A saved login as listings show it: no password, no authenticator key. */
 export interface VaultLoginSummary {
   id: string;
@@ -141,6 +158,29 @@ function parseSource(value: unknown): VaultLoginSource {
   return SOURCES.includes(value as VaultLoginSource) ? (value as VaultLoginSource) : 'chrome';
 }
 
+/** One stored entry as the vault reads it; undefined when it is not a usable login. */
+function parseStoredLogin(entry: unknown): StoredVaultLogin | undefined {
+  if (!entry || typeof entry !== 'object') return undefined;
+  const value = entry as Record<string, unknown>;
+  const url = field(value.url);
+  const username = field(value.username);
+  const password = field(value.password);
+  if (!/^[a-f0-9]{24}$/.test(String(value.id || '')) || !secureOrigin(url) || !username || !password) return undefined;
+  return {
+    id: String(value.id),
+    url,
+    username,
+    password,
+    note: field(value.note),
+    source: parseSource(value.source),
+    ...(field(value.totpSecret) ? { totpSecret: field(value.totpSecret) } : {}),
+    autoSignIn: value.autoSignIn !== false,
+    ...(Number(value.savedAt) > 0 ? { savedAt: Number(value.savedAt) } : {}),
+    ...(Number(value.lastUsedAt) > 0 ? { lastUsedAt: Number(value.lastUsedAt) } : {}),
+    ...(Number(value.chromeUsedAt) > 0 ? { chromeUsedAt: Number(value.chromeUsedAt) } : {}),
+  };
+}
+
 const unsealVault = noticingSafeStorage((sealed: Buffer): string => safeStorage.decryptString(sealed));
 
 const vaultLocks = new Map<string, Promise<unknown>>();
@@ -214,27 +254,8 @@ export class CredentialVault {
     }
     const entries = parsed ? (parsed as { credentials: unknown[] }).credentials : [];
     const logins = entries.flatMap((entry) => {
-      if (!entry || typeof entry !== 'object') return [];
-      const value = entry as Record<string, unknown>;
-      const url = field(value.url);
-      const username = field(value.username);
-      const password = field(value.password);
-      if (!/^[a-f0-9]{24}$/.test(String(value.id || '')) || !secureOrigin(url) || !username || !password) return [];
-      return [
-        {
-          id: String(value.id),
-          url,
-          username,
-          password,
-          note: field(value.note),
-          source: parseSource(value.source),
-          ...(field(value.totpSecret) ? { totpSecret: field(value.totpSecret) } : {}),
-          autoSignIn: value.autoSignIn !== false,
-          ...(Number(value.savedAt) > 0 ? { savedAt: Number(value.savedAt) } : {}),
-          ...(Number(value.lastUsedAt) > 0 ? { lastUsedAt: Number(value.lastUsedAt) } : {}),
-          ...(Number(value.chromeUsedAt) > 0 ? { chromeUsedAt: Number(value.chromeUsedAt) } : {}),
-        },
-      ];
+      const login = parseStoredLogin(entry);
+      return login ? [login] : [];
     });
     return this.foldPendingPauses(logins);
   }
@@ -397,36 +418,53 @@ export class CredentialVault {
     await this.save(logins);
   }
 
-  /** Merge an import (Chrome or CSV) into the vault: the same origin+username
-   *  (exactly) has its password and note replaced, takes Chrome's last-use date
-   *  when the import carries a newer one than is stored, and keeps everything else; new logins are
-   *  added. The vault is never wiped first. Returns how many
-   *  were stored. */
-  mergeImport(source: VaultLoginSource, entries: readonly VaultImportEntry[]): Promise<number> {
-    return this.transaction(() => this.mergeImportCore(source, entries));
+  /** Merge an import (Chrome or a CSV file) into the vault and report what it did. The same origin+username
+   *  (exactly) with the same password is unchanged and left alone (only Chrome's last-use date is raised, and a
+   *  missing authenticator key filled in). With a different password it is a conflict: replaced, with the
+   *  previous login sealed so `revertImport` can bring it back, when `overwrite` is set, otherwise returned
+   *  untouched. New logins are added. The vault is never wiped first. */
+  mergeImportTracked(
+    source: VaultLoginSource,
+    entries: readonly VaultImportEntry[],
+    overwrite: boolean
+  ): Promise<VaultImportOutcome> {
+    return this.transaction(() => this.mergeImportTrackedCore(source, entries, overwrite));
   }
 
-  private async mergeImportCore(source: VaultLoginSource, entries: readonly VaultImportEntry[]): Promise<number> {
+  /** `mergeImportTracked` with conflicts overwritten; how many entries it stored or confirmed. */
+  async mergeImport(source: VaultLoginSource, entries: readonly VaultImportEntry[]): Promise<number> {
+    const outcome = await this.mergeImportTracked(source, entries, true);
+    return outcome.added.length + outcome.overwritten.length + outcome.unchanged;
+  }
+
+  private async mergeImportTrackedCore(
+    source: VaultLoginSource,
+    entries: readonly VaultImportEntry[],
+    overwrite: boolean
+  ): Promise<VaultImportOutcome> {
     const logins = await this.load();
     const index = new Map<string, StoredVaultLogin>();
     for (const login of logins) index.set(`${secureOrigin(login.url)}\0${login.username}`, login);
-    let stored = 0;
-    // Chrome keeps one row per sign-in URL, so one login may arrive twice: the later date wins.
+    const outcome: VaultImportOutcome = { added: [], unchanged: 0, overwritten: [], conflicts: [] };
+    // Chrome keeps one row per sign-in URL, so one login may arrive twice: the later row wins and the later date wins.
+    const batch = new Map<
+      string,
+      { entry: VaultImportEntry; username: string; password: string; totpSecret?: string }
+    >();
     const usedAt = new Map<string, number>();
     for (const entry of entries) {
       const origin = secureOrigin(entry.url);
       const username = field(entry.username).trim();
       const password = field(entry.password);
       if (!origin || !username || !password) continue;
-      const totpSecret = entry.totpSecret ? normalizeTotpSecret(entry.totpSecret) : undefined;
       const key = `${origin}\0${username}`;
+      batch.set(key, { entry, username, password, totpSecret: usableTotpSecret(entry.totpSecret) });
+      if (Number(entry.lastUsedAt) > 0) usedAt.set(key, Math.max(usedAt.get(key) ?? 0, Number(entry.lastUsedAt)));
+    }
+    let changed = false;
+    for (const [key, { entry, username, password, totpSecret }] of batch) {
       const existing = index.get(key);
-      if (existing) {
-        existing.password = password;
-        existing.note = field(entry.note) || existing.note;
-        existing.source = source;
-        if (totpSecret) existing.totpSecret = totpSecret;
-      } else {
+      if (!existing) {
         const login: StoredVaultLogin = {
           id: loginId(entry.url, username),
           url: entry.url,
@@ -439,16 +477,54 @@ export class CredentialVault {
         };
         logins.push(login);
         index.set(key, login);
+        outcome.added.push(login.id);
+      } else if (existing.password === password) {
+        outcome.unchanged += 1;
+        if (totpSecret && !existing.totpSecret) existing.totpSecret = totpSecret;
+      } else if (overwrite) {
+        outcome.overwritten.push({ id: existing.id, previous: this.seal(JSON.stringify(existing)) });
+        existing.password = password;
+        existing.note = field(entry.note) || existing.note;
+        existing.source = source;
+        if (totpSecret) existing.totpSecret = totpSecret;
+      } else {
+        outcome.conflicts.push(entry);
+        usedAt.delete(key);
+        continue;
       }
-      if (Number(entry.lastUsedAt) > 0) usedAt.set(key, Math.max(usedAt.get(key) ?? 0, Number(entry.lastUsedAt)));
-      stored += 1;
+      changed = true;
     }
     for (const [key, chromeUsedAt] of usedAt) {
       const login = index.get(key);
-      if (login) login.chromeUsedAt = Math.max(login.chromeUsedAt ?? 0, chromeUsedAt);
+      if (login && chromeUsedAt > (login.chromeUsedAt ?? 0)) {
+        login.chromeUsedAt = chromeUsedAt;
+        changed = true;
+      }
     }
-    await this.save(logins);
-    return stored;
+    if (changed) await this.save(logins);
+    return outcome;
+  }
+
+  /** Undo an import: remove the logins it added and put back the logins it overwrote, as `mergeImportTracked`
+   *  reported them. A login deleted since then is not brought back. */
+  revertImport(added: readonly string[], overwritten: VaultImportOutcome['overwritten']): Promise<VaultImportRevert> {
+    return this.transaction(async () => {
+      const logins = await this.load();
+      const gone = new Set(added);
+      const next = logins.filter((login) => !gone.has(login.id));
+      const removed = logins.length - next.length;
+      let restored = 0;
+      for (const { id, previous } of overwritten) {
+        const slot = next.findIndex((login) => login.id === id);
+        const login = slot >= 0 ? parseStoredLogin(JSON.parse(this.unseal(previous))) : undefined;
+        if (login) {
+          next[slot] = login;
+          restored += 1;
+        }
+      }
+      if (removed || restored) await this.save(next);
+      return { removed, restored };
+    });
   }
 
   /** Edit a saved login. A blank password keeps the stored one; a blank
@@ -621,6 +697,15 @@ function normalizeTotpSecret(value: string): string {
   if (!text) return '';
   parseTotpSecret(text);
   return text;
+}
+
+/** An import's authenticator key when it is usable; a bad one is dropped, never allowed to fail the import. */
+function usableTotpSecret(value: string | undefined): string | undefined {
+  try {
+    return value ? normalizeTotpSecret(value) || undefined : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 let defaultVault: CredentialVault | null = null;
