@@ -3,9 +3,10 @@
 // plan: whether this deploy ships a mobile release and under which version.
 //   A release is due when anything the app binaries are built from changed
 //   since the newest mobile-v* tag (input `auto`), always (`force`), or never
-//   (`skip`). The version is the next patch (or minor) of that tag. The tag
-//   itself is created by the Android release, so a failed mobile release
-//   leaves no tag and the next deploy plans the same version again.
+//   (`skip`). The version is the next patch (or minor) of that tag, or 0.1.0
+//   when there is no tag yet (the first mobile release). The tag itself
+//   is created by the Android release, so a failed mobile release leaves no
+//   tag and the next deploy plans the same version again.
 //   CLI: MOBILE_MODE=auto|force|skip MOBILE_BUMP=patch|minor node scripts/mobile-release.mjs plan
 //   appends mobile_release / mobile_version / mobile_tag to $GITHUB_OUTPUT.
 //
@@ -22,6 +23,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const TAG_RE = /^mobile-v(\d+)\.(\d+)\.(\d+)$/;
+
+/** The version of the first mobile release, when no mobile-v* tag exists yet. */
+export const FIRST_MOBILE_VERSION = '0.1.0';
 
 export const MOBILE_RELEASE_PATHS = [
   'apps/mobile',
@@ -66,9 +70,17 @@ export function planMobileRelease({ mode = 'auto', bump = 'patch', tags, changed
   const base = latestMobileTag(tags);
   const none = (reason) => ({ release: false, version: '', tag: '', base: base ?? '', reason });
   if (mode === 'skip') return none('skipped by the mobile input');
-  // Versions continue from the newest tag; without one there is nothing to
-  // continue from, and guessing could overwrite a published release.
-  if (!base) return none('no mobile-v* tag yet: push the first one by hand');
+  // Versions continue from the newest tag; without one this is the first mobile
+  // release, which starts at FIRST_MOBILE_VERSION whatever the bump.
+  if (!base) {
+    return {
+      release: true,
+      version: FIRST_MOBILE_VERSION,
+      tag: `mobile-v${FIRST_MOBILE_VERSION}`,
+      base: '',
+      reason: 'first mobile release',
+    };
+  }
   const changed = changedSince(base);
   if (mode === 'auto' && !changed) return none(`no mobile source changed since ${base}`);
   const version = nextMobileVersion(base, bump);

@@ -34,9 +34,14 @@ export function nextRuntimeTag(tag) {
   return `runtime-v${major}.${minor}.${patch + 1}`;
 }
 
-/** Reuse this commit's pending release, but never publish into someone else's tag. */
+/**
+ * Reuse this commit's pending release, but never publish into someone else's tag. The bundled manifest's own tag has shipped
+ * only once a public release carries it: until then (the first release) it is built as named, with no patch bump.
+ */
 export function selectRuntimeRelease({ requested, shipped, inspect }) {
-  let tag = compareTags(requested, shipped) > 0 ? requested : nextRuntimeTag(shipped);
+  const order = compareTags(requested, shipped);
+  const named = order > 0 || (order === 0 && inspect(requested).state !== 'public');
+  let tag = named ? requested : nextRuntimeTag(shipped);
   for (;;) {
     const { state, belongsToCommit } = inspect(tag);
     if (belongsToCommit) return { tag, mode: state === 'public' ? 'recover' : 'build' };

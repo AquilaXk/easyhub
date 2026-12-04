@@ -52,9 +52,13 @@ test('auto releases only when mobile sources changed; force and skip override', 
   assert.equal(plan('force', false, 'minor').tag, 'mobile-v0.2.0');
   assert.equal(plan('skip', true).release, false);
   assert.throws(() => plan('sometimes', true), /invalid mobile mode/);
-  // Without a tag to continue from, nothing is guessed (it could overwrite a
-  // published release).
-  assert.equal(planMobileRelease({ mode: 'force', tags: [], changedSince: () => true }).release, false);
+  // Without a tag to continue from this is the first mobile release: 0.1.0, whatever the mode (but skip) and bump, with no
+  // diff to ask for.
+  const first = { release: true, version: '0.1.0', tag: 'mobile-v0.1.0', base: '', reason: 'first mobile release' };
+  const unasked = () => assert.fail('there is no tag to diff from');
+  assert.deepEqual(planMobileRelease({ mode: 'auto', tags: [], changedSince: unasked }), first);
+  assert.deepEqual(planMobileRelease({ mode: 'force', bump: 'minor', tags: ['v1.0.0', 'mobile-v0.1.x'], changedSince: unasked }), first);
+  assert.equal(planMobileRelease({ mode: 'skip', tags: [], changedSince: unasked }).release, false);
 });
 
 test('change detection covers the app, its shared desktop import and the mobile workflows, not docs', () => {

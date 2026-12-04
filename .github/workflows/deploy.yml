@@ -123,7 +123,7 @@ jobs:
           import { spawnSync } from 'node:child_process';
           import { checkChangelogLocales } from './scripts/check-changelog-locales.mjs';
           import { NATIVE_RELEASE_TOOLS, nativeReleaseStatuses, unreleasedProblems } from './scripts/native-release-status.mjs';
-          import { runtimeWorkerRuns, voiceWorkerRuns } from './scripts/ci/native-sinks.mjs';
+          import { componentPlan, runtimeWorkerRuns, voiceWorkerRuns } from './scripts/ci/native-sinks.mjs';
 
           const output = process.env.GITHUB_OUTPUT;
           const mode = process.env.NATIVE_MODE;
@@ -182,7 +182,9 @@ jobs:
           const changelog = readFileSync('CHANGELOG.md', 'utf8');
           const unreleasedSection = changelog.split(/^## /m).find(section => section.startsWith('Unreleased'));
           const unreleasedBody = unreleasedSection ? unreleasedSection.replace(/^Unreleased[^\n]*\n?/, '').trim() : '';
-          if (!resume && !unreleasedBody) {
+          // A first release may carry its own dated section already: those entries are the release's, and the stamp below leaves them.
+          const versionStamped = changelog.split(/^## /m).some(section => section.split(/\s/, 1)[0] === `v${appVersion}`);
+          if (!resume && !versionStamped && !unreleasedBody) {
             if (currentReleaseExists) {
               throw new Error(
                 `${currentTag} is already public. A deploy that failed after publishing is finished with 'Re-run failed jobs' on that Deploy run (within 7 days); to release the next version, add Unreleased entries.`
@@ -205,10 +207,14 @@ jobs:
             if (compare(currentCargo, manifestVersion) < 0) {
               throw new Error(`${name} Cargo version ${currentCargo} is older than manifest ${manifestVersion}`);
             }
-            const pending = currentCargo !== manifestVersion;
-            const changed = changedSince(`${tagPrefix}${manifestVersion}`, paths);
-            const build = mode === 'force' || (mode === 'auto' && (pending || changed));
-            const bump = build && !pending;
+            const manifestTag = `${tagPrefix}${manifestVersion}`;
+            const { build, bump } = componentPlan({
+              mode,
+              manifestVersion,
+              cargoVersion: currentCargo,
+              tagMade: tagExists(manifestTag),
+              changed: changedSince(manifestTag, paths),
+            });
             const version = bump ? increment(manifestVersion) : currentCargo;
             return { build, bump, version, tag: `${tagPrefix}${version}` };
           }

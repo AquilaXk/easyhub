@@ -47,3 +47,15 @@ export function voiceWorkerRuns(plan = workerPlan) {
   const { build_needed: build, sync_needed: sync } = plan([script('plan-voice-runtime-release.mjs')], { INPUT_TAG: '' });
   return build !== 'false' || sync !== 'false';
 }
+
+/**
+ * What deploy.yml's plan does with a native component whose version is in the tree: whether to build it, and whether the version
+ * moves to the next patch. A version whose tag was never made is that component's first release, built and released as it stands
+ * (the app does the same); a made tag moves only when the component built without a pending in-tree version of its own.
+ * `changed`: its sources moved since the manifest's release (true when that tag does not exist).
+ */
+export function componentPlan({ mode, manifestVersion, cargoVersion, tagMade, changed }) {
+  const pending = cargoVersion !== manifestVersion;
+  const build = mode === 'force' || (mode === 'auto' && (pending || changed));
+  return { build, bump: build && !pending && tagMade };
+}

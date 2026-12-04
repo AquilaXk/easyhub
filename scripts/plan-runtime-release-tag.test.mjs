@@ -10,42 +10,42 @@ test('a rebuild that would replace an asset of a shipped tag moves to the next p
   const plan = (requestedTag) =>
     planRuntimeReleaseTag({
       requestedTag,
-      shippedTag: 'runtime-v0.4.1',
+      shippedTag: 'runtime-v0.1.0',
       neededAssets: [WIN],
       publishedAssets: [WIN, LINUX, 'build-success-win32-x64-old.marker'],
     });
-  assert.equal(plan('runtime-v0.4.1'), 'runtime-v0.4.2');
+  assert.equal(plan('runtime-v0.1.0'), 'runtime-v0.1.1');
   // An older tag is shipped by older apps too.
-  assert.equal(plan('runtime-v0.3.9'), 'runtime-v0.4.2');
+  assert.equal(plan('runtime-v0.0.9'), 'runtime-v0.1.1');
 });
 
 test('unshipped tags and builds that only add missing assets keep the requested tag', () => {
   assert.equal(
     planRuntimeReleaseTag({
-      requestedTag: 'runtime-v0.4.2',
-      shippedTag: 'runtime-v0.4.1',
+      requestedTag: 'runtime-v0.1.1',
+      shippedTag: 'runtime-v0.1.0',
       neededAssets: [WIN],
       publishedAssets: [WIN],
     }),
-    'runtime-v0.4.2'
+    'runtime-v0.1.1'
   );
   assert.equal(
     planRuntimeReleaseTag({
-      requestedTag: 'runtime-v0.4.1',
-      shippedTag: 'runtime-v0.4.1',
+      requestedTag: 'runtime-v0.1.0',
+      shippedTag: 'runtime-v0.1.0',
       neededAssets: [WIN],
       publishedAssets: [LINUX],
     }),
-    'runtime-v0.4.1'
+    'runtime-v0.1.0'
   );
   assert.equal(
     planRuntimeReleaseTag({
-      requestedTag: 'runtime-v0.4.1',
-      shippedTag: 'runtime-v0.4.1',
+      requestedTag: 'runtime-v0.1.0',
+      shippedTag: 'runtime-v0.1.0',
       neededAssets: [],
       publishedAssets: [WIN],
     }),
-    'runtime-v0.4.1'
+    'runtime-v0.1.0'
   );
 });
 
@@ -53,24 +53,40 @@ test('malformed tags are rejected', () => {
   assert.throws(
     () =>
       planRuntimeReleaseTag({
-        requestedTag: 'v0.4.1',
-        shippedTag: 'runtime-v0.4.1',
+        requestedTag: 'v0.1.0',
+        shippedTag: 'runtime-v0.1.0',
         neededAssets: [WIN],
         publishedAssets: [WIN],
       }),
-    /invalid runtime release tag: v0\.4\.1/
+    /invalid runtime release tag: v0\.1\.0/
   );
 });
 
 test('an occupied public tag does not prevent a later commit from releasing or resuming its own tag', () => {
+  const shipped = { state: 'public', belongsToCommit: false };
   const occupied = { state: 'public', belongsToCommit: false };
   const own = { state: 'public', belongsToCommit: true };
   const plan = (second) =>
     selectRuntimeRelease({
-      requested: 'runtime-v0.4.1',
-      shipped: 'runtime-v0.4.1',
-      inspect: (tag) => ({ 'runtime-v0.4.2': occupied, 'runtime-v0.4.3': second })[tag],
+      requested: 'runtime-v0.1.0',
+      shipped: 'runtime-v0.1.0',
+      inspect: (tag) => ({ 'runtime-v0.1.0': shipped, 'runtime-v0.1.1': occupied, 'runtime-v0.1.2': second })[tag],
     });
-  assert.deepEqual(plan({ state: 'none', belongsToCommit: true }), { tag: 'runtime-v0.4.3', mode: 'build' });
-  assert.deepEqual(plan(own), { tag: 'runtime-v0.4.3', mode: 'recover' });
+  assert.deepEqual(plan({ state: 'none', belongsToCommit: true }), { tag: 'runtime-v0.1.2', mode: 'build' });
+  assert.deepEqual(plan(own), { tag: 'runtime-v0.1.2', mode: 'recover' });
+});
+
+test('the bundled manifest tag is built as named until a public release carries it', () => {
+  const plan = (state) =>
+    selectRuntimeRelease({
+      requested: 'runtime-v0.1.0',
+      shipped: 'runtime-v0.1.0',
+      inspect: (tag) =>
+        tag === 'runtime-v0.1.0' ? { state, belongsToCommit: state !== 'public' } : { state: 'none', belongsToCommit: true },
+    });
+  // The first release: no tag, no release. A draft of this commit left by a failed deploy is resumed, not skipped past.
+  assert.deepEqual(plan('none'), { tag: 'runtime-v0.1.0', mode: 'build' });
+  assert.deepEqual(plan('draft'), { tag: 'runtime-v0.1.0', mode: 'build' });
+  // Once public it has shipped: a rebuild moves to the next patch tag.
+  assert.deepEqual(plan('public'), { tag: 'runtime-v0.1.1', mode: 'build' });
 });
