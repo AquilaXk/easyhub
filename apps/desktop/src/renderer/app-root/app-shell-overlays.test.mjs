@@ -6,6 +6,7 @@ import { createExtensionsPane, createSkillsPane, settingsViewModule } from '../a
 import { _resetBootWarmupForTest } from '../boot-warmup';
 import { projectAddDialogModule } from '../first-screen-deferred';
 import { studioViewModule } from '../studio-loader';
+import { waitFor } from '../test-support/wait-for.mjs';
 import { useAppWorkspaceWarmup } from '../use-app-boot';
 import { useAppFrameBootEffects } from './app-frame-boot-effects';
 import { AppSidebarDrawer } from './AppSidebarDrawer.tsx';
@@ -263,8 +264,13 @@ test('desktop Settings and hidden rail panes wait for a request and stay mounted
       idle.shift()();
     }
   });
-  const extensionPane = document.querySelector('.extensions-pane:not(.skills-pane)');
-  const skillsPane = document.querySelector('.skills-pane');
+  // The side panel retains its other groups on a 400ms wall-clock timer, not on the warmup lane.
+  const hiddenPanes = () => [
+    document.querySelector('.extensions-pane:not(.skills-pane)'),
+    document.querySelector('.skills-pane'),
+  ];
+  await waitFor(() => hiddenPanes().every(Boolean));
+  const [extensionPane, skillsPane] = hiddenPanes();
   assert.equal(extensionPane?.dataset.surfaceActive, 'false', 'workspace warmup mounted hidden Extensions');
   assert.equal(skillsPane?.dataset.surfaceActive, 'false', 'workspace warmup mounted hidden Skills');
   assert.equal(studioViewModule.peek(), null, 'an unopened Studio tab stays cold after desktop idle');
