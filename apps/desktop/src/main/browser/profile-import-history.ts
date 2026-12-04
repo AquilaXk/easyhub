@@ -23,7 +23,8 @@ async function snapshotSqlite(source: string, destination: string): Promise<void
   }
 }
 
-function chromeTimeToUnixMilliseconds(value: unknown): number {
+/** Chrome's microseconds since 1601 as milliseconds since the Unix epoch; 0 when unset. */
+export function chromeTimeToUnixMilliseconds(value: unknown): number {
   if (typeof value === 'bigint') {
     if (value <= 0n) return 0;
     return Math.max(0, Number(value / 1_000n) - CHROME_EPOCH_OFFSET_MS);
