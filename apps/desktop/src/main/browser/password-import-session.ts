@@ -26,9 +26,12 @@ export interface PasswordImportSessionOptions {
 }
 
 export class PasswordImportSession {
-  private added: string[] = [];
-  private overwritten: VaultImportOutcome['overwritten'] = [];
+  private added = new Set<string>();
+  /** The first previous value of each login this dialog overwrote: undo goes back to it, not to an intermediate one. */
+  private overwritten = new Map<string, Buffer>();
   private pending: PendingConflict[] = [];
+  /** Bumped by `dispose`: a step that finishes after the dialog closed leaves nothing behind. */
+  private generation = 0;
 
   constructor(private readonly options: PasswordImportSessionOptions) {}
 
@@ -39,54 +42,85 @@ export class PasswordImportSession {
 
   /** Whether `undo` has anything to take back. */
   get canUndo(): boolean {
-    return this.added.length > 0 || this.overwritten.length > 0;
+    return this.added.size > 0 || this.overwritten.size > 0;
   }
 
   /** Adds what is new, counts what is already there, and holds back what differs. */
   async apply(source: VaultLoginSource, entries: readonly VaultImportEntry[]): Promise<PasswordImportStep> {
+    const generation = this.generation;
     const outcome = await this.options.vault.mergeImportTracked(source, entries, false);
-    this.added.push(...outcome.added);
+    const step = { added: outcome.added.length, unchanged: outcome.unchanged, conflicts: outcome.conflicts.length };
+    if (generation !== this.generation) return step;
+    for (const id of outcome.added) this.added.add(id);
     for (const entry of outcome.conflicts) {
       this.pending.push({ source, sealed: this.options.seal(JSON.stringify(entry)) });
     }
-    return { added: outcome.added.length, unchanged: outcome.unchanged, conflicts: outcome.conflicts.length };
+    return step;
   }
 
-  /** Overwrites the waiting logins, or drops them; returns how many were overwritten. */
+  /** Overwrites the waiting logins, or drops them; returns how many were overwritten. A source whose merge fails
+   *  keeps its logins waiting, and so do the sources after it. */
   async resolveConflicts(overwrite: boolean): Promise<number> {
+    const generation = this.generation;
     const pending = this.pending;
     this.pending = [];
     if (!overwrite) {
-      for (const { sealed } of pending) sealed.fill(0);
+      zeroSealed(pending);
       return 0;
     }
+    const sources = [...new Set(pending.map((item) => item.source))];
     let overwritten = 0;
-    for (const source of new Set(pending.map((item) => item.source))) {
-      const entries = pending
-        .filter((item) => item.source === source)
-        .map((item) => JSON.parse(this.options.unseal(item.sealed)) as VaultImportEntry);
-      const outcome = await this.options.vault.mergeImportTracked(source, entries, true);
-      this.added.push(...outcome.added);
-      this.overwritten.push(...outcome.overwritten);
-      overwritten += outcome.overwritten.length;
+    for (const [index, source] of sources.entries()) {
+      const group = pending.filter((item) => item.source === source);
+      try {
+        const entries = group.map((item) => JSON.parse(this.options.unseal(item.sealed)) as VaultImportEntry);
+        const outcome = await this.options.vault.mergeImportTracked(source, entries, true);
+        zeroSealed(group);
+        if (generation !== this.generation) {
+          for (const { previous } of outcome.overwritten) previous.fill(0);
+          continue;
+        }
+        this.record(outcome);
+        overwritten += outcome.overwritten.length;
+      } catch (error) {
+        const unresolved = pending.filter((item) => sources.slice(index).includes(item.source));
+        if (generation === this.generation) this.pending = this.pending.concat(unresolved);
+        else zeroSealed(unresolved);
+        throw error;
+      }
     }
-    for (const { sealed } of pending) sealed.fill(0);
     return overwritten;
   }
 
   /** Removes what this dialog's imports added and restores what they overwrote. */
   async undo(): Promise<{ removed: number; restored: number }> {
-    const result = await this.options.vault.revertImport(this.added, this.overwritten);
+    const overwritten = [...this.overwritten].map(([id, previous]) => ({ id, previous }));
+    const result = await this.options.vault.revertImport([...this.added], overwritten);
     this.dispose();
     return result;
   }
 
-  /** The dialog closed: nothing more can be undone or decided. */
+  /** The dialog closed: nothing more can be undone or decided, and a step still running leaves nothing behind. */
   dispose(): void {
-    for (const { sealed } of this.pending) sealed.fill(0);
-    for (const { previous } of this.overwritten) previous.fill(0);
-    this.added = [];
-    this.overwritten = [];
+    this.generation += 1;
+    zeroSealed(this.pending);
+    for (const previous of this.overwritten.values()) previous.fill(0);
+    this.added = new Set();
+    this.overwritten = new Map();
     this.pending = [];
   }
+
+  /** Remembers what an overwrite changed. A login this dialog added is simply removed by undo, and one it already
+   *  overwrote keeps its first previous value. */
+  private record(outcome: VaultImportOutcome): void {
+    for (const id of outcome.added) this.added.add(id);
+    for (const { id, previous } of outcome.overwritten) {
+      if (this.added.has(id) || this.overwritten.has(id)) previous.fill(0);
+      else this.overwritten.set(id, previous);
+    }
+  }
+}
+
+function zeroSealed(items: readonly PendingConflict[]): void {
+  for (const { sealed } of items) sealed.fill(0);
 }

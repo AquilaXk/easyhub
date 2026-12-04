@@ -22,6 +22,12 @@ registerHooks({
 const { CredentialVault, maskedCredentialLabel, secureOrigin } = await import('./credential-vault.ts');
 const { VAULT_FILE_NAME } = await import('./credential-vault.ts');
 
+/** Merges an import with conflicts overwritten and counts the entries it stored or confirmed. */
+async function mergeAll(vault, source, entries) {
+  const outcome = await vault.mergeImportTracked(source, entries, true);
+  return outcome.added.length + outcome.overwritten.length + outcome.unchanged;
+}
+
 const seal = (plaintext) => Buffer.from(plaintext, 'utf8').reverse();
 const unseal = (sealed) => Buffer.from(sealed).reverse().toString('utf8');
 
@@ -122,7 +128,7 @@ test('usernames that differ only by case are separate logins: save, import and a
 
   // An import: a third variant is added, an exact match replaces, and two new variants in one batch both land.
   assert.equal(
-    await vault.mergeImport('csv', [
+    await mergeAll(vault, 'csv', [
       { url: `${origin}/login`, username: 'ALICE', password: 'pw-ALICE' },
       { url: `${origin}/login`, username: 'Alice', password: 'pw-Alice-2', note: 'imported' },
       { url: 'https://batch.example.com/login', username: 'Bob', password: 'pw-Bob' },
@@ -291,7 +297,7 @@ test('re-saving an imported login with a note saves password and note together u
   };
   const vault = new CredentialVault({ userDataDirectory: dir, seal: countingSeal, unseal });
   // A Chrome row is keyed by its sign-in URL, not by the origin.
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     { url: 'https://example.com/login', username: 'alice', password: 'old', note: 'from chrome' },
   ]);
   const [imported] = await vault.list();
@@ -332,7 +338,7 @@ test('import merges and never wipes: an unrelated login survives, a match is rep
   const { vault } = makeVault(t);
   await vault.upsert({ origin: 'https://notion.so', username: 'me@example.com', password: 'kept', source: 'chat' });
   await vault.update((await vault.list())[0].id, { note: 'chat note' });
-  const stored = await vault.mergeImport('chrome', [
+  const stored = await mergeAll(vault, 'chrome', [
     { url: 'https://notion.so/', username: 'me@example.com', password: 'fromchrome' },
     { url: 'https://naver.com/login', username: 'sample', password: 'newpw' },
   ]);
@@ -532,10 +538,10 @@ test('two Chrome-imported siblings: the one Chrome used last wins, whatever the 
     ...(lastUsedAt ? { lastUsedAt } : {}),
   });
   // Without Chrome's dates the later file entry wins (here the wrong one).
-  await vault.mergeImport('chrome', [chrome('sample.user1'), chrome('other.user2')]);
+  await mergeAll(vault, 'chrome', [chrome('sample.user1'), chrome('other.user2')]);
   assert.equal(await firstUsername(vault), 'other.user2');
   // Chrome used sample.user1 last, though it is listed first.
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     chrome('sample.user1', 1_700_000_000_000),
     chrome('other.user2', 1_650_000_000_000),
   ]);
@@ -550,12 +556,12 @@ test('two Chrome-imported siblings: the one Chrome used last wins, whatever the 
     ]
   );
   // A re-import with newer dates replaces them; one without a date keeps what is stored.
-  await vault.mergeImport('chrome', [chrome('other.user2', 1_750_000_000_000)]);
+  await mergeAll(vault, 'chrome', [chrome('other.user2', 1_750_000_000_000)]);
   assert.equal(await firstUsername(vault), 'other.user2');
-  await vault.mergeImport('chrome', [chrome('other.user2')]);
+  await mergeAll(vault, 'chrome', [chrome('other.user2')]);
   assert.equal(await firstUsername(vault), 'other.user2');
   // The same login on two rows (two sign-in URLs) keeps the later date.
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     { ...chrome('sample.user1', 1_760_000_000_000), url: `${NAVER}/a` },
     { ...chrome('sample.user1', 1_740_000_000_000), url: `${NAVER}/a` },
   ]);
@@ -566,13 +572,13 @@ test('two Chrome-imported siblings: the one Chrome used last wins, whatever the 
 test('a re-import carrying an older Chrome date never lowers the stored one', async (t) => {
   const { dir, vault } = makeVault(t);
   const chrome = (username, lastUsedAt) => ({ url: NAVER, username, password: `pw-${username}`, lastUsedAt });
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     chrome('sample.user1', 1_700_000_000_000),
     chrome('other.user2', 1_650_000_000_000),
   ]);
   assert.equal(await firstUsername(vault), 'sample.user1');
   // A stale export (older dates for both) must not reorder them or lower the dates.
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     chrome('sample.user1', 1_600_000_000_000),
     chrome('other.user2', 1_649_000_000_000),
   ]);
@@ -603,7 +609,7 @@ test('recency is the latest of use, save and Chrome use: a newer save beats an o
   await vault.markUsed(ids['old-save']);
   assert.equal(await firstUsername(vault), 'old-save', 'a later sign-in wins again');
   // An imported login Chrome used before that sign-in ranks after it; one Chrome used after ranks first.
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     { url: NAVER, username: 'chrome-before', password: 'pw-3', lastUsedAt: 1_699_999_999_000 },
     { url: NAVER, username: 'chrome-after', password: 'pw-4', lastUsedAt: 1_700_000_000_500 },
   ]);
@@ -615,14 +621,14 @@ test('recency is the latest of use, save and Chrome use: a newer save beats an o
 
 test('a prefilled identifier still outranks every recency', async (t) => {
   const { vault } = makeVault(t);
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     { url: NAVER, username: 'other.user2', password: 'pw-1', lastUsedAt: 1_600_000_000_000 },
     { url: NAVER, username: 'sample.user1', password: 'pw-2', lastUsedAt: 1_700_000_000_000 },
   ]);
   assert.equal(await firstUsername(vault), 'sample.user1');
   assert.equal(await firstUsername(vault, 'other.user2'), 'other.user2');
   // The ambiguity rule is unchanged: case variants of the identifier, none exact, are not guessed.
-  await vault.mergeImport('chrome', [
+  await mergeAll(vault, 'chrome', [
     { url: NAVER, username: 'Pat', password: 'pw-3', lastUsedAt: 1_800_000_000_000 },
     { url: NAVER, username: 'pat', password: 'pw-4', lastUsedAt: 1_500_000_000_000 },
   ]);

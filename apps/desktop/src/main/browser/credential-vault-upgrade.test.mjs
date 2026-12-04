@@ -19,6 +19,12 @@ registerHooks({
 
 const { CredentialVault, VAULT_FILE_NAME } = await import('./credential-vault.ts');
 
+/** Merges an import with conflicts overwritten and counts the entries it stored or confirmed. */
+async function mergeAll(vault, source, entries) {
+  const outcome = await vault.mergeImportTracked(source, entries, true);
+  return outcome.added.length + outcome.overwritten.length + outcome.unchanged;
+}
+
 const seal = (plaintext) => Buffer.from(plaintext, 'utf8').reverse();
 const unseal = (sealed) => Buffer.from(sealed).reverse().toString('utf8');
 
@@ -51,7 +57,7 @@ test('entries the vault cannot use are never offered, and a save writes only the
   assert.deepEqual(await vault.accountsFor('https://old.example.com'), []);
   assert.deepEqual(await vault.accountsFor('http://plain.example.com'), []);
 
-  assert.equal(await vault.mergeImport('csv', [{ url: 'https://csv.example.com', username: 'c', password: 'p' }]), 1);
+  assert.equal(await mergeAll(vault, 'csv', [{ url: 'https://csv.example.com', username: 'c', password: 'p' }]), 1);
   assert.deepEqual(
     stored()
       .map((entry) => entry.username)
@@ -89,7 +95,7 @@ test('logins differing only by username case, as v1.3.5 and the current build wr
 
   // A save elsewhere, then an exact re-import of the first variant: the others are untouched.
   await vault.upsert({ origin: 'https://other.example.com', username: 'o', password: 'p', source: 'chat' });
-  assert.equal(await vault.mergeImport('chrome', [{ url: login, username: 'Alice', password: 'pw-Alice-2' }]), 1);
+  assert.equal(await mergeAll(vault, 'chrome', [{ url: login, username: 'Alice', password: 'pw-Alice-2' }]), 1);
   const rows = stored();
   assert.equal(rows.length, 5);
   for (const row of written)
@@ -120,7 +126,7 @@ test('an unreadable vault rejects every read and write and the file is left as i
     opened
   );
   await assert.rejects(
-    vault.mergeImport('chrome', [{ url: 'https://n.example.com', username: 'n', password: 'p' }]),
+    mergeAll(vault, 'chrome', [{ url: 'https://n.example.com', username: 'n', password: 'p' }]),
     opened
   );
   await assert.rejects(vault.markUsed(usable.id), opened);
@@ -135,7 +141,7 @@ test('a document that is not a vault is not an empty vault: a save rejects and k
   write({ version: 2, logins: [usable] });
   const before = readFileSync(file);
   await assert.rejects(
-    vault.mergeImport('csv', [{ url: 'https://n.example.com', username: 'n', password: 'p' }]),
+    mergeAll(vault, 'csv', [{ url: 'https://n.example.com', username: 'n', password: 'p' }]),
     /could not be opened/
   );
   await assert.rejects(

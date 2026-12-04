@@ -22,7 +22,7 @@ import type { BrowserSignedInSite, createBrowserSignIns } from './signed-in-site
 export function createBrowserProfileHostMethods(options: {
   profileImporter: BrowserProfileImportService;
   signIns: ReturnType<typeof createBrowserSignIns>;
-  vault: Pick<CredentialVault, 'list' | 'saveManual' | 'remove' | 'mergeImport'>;
+  vault: Pick<CredentialVault, 'list' | 'saveManual' | 'remove'>;
   /** The remembered "Continue with Google/GitHub" sign-ins (linked-sign-in-store.ts). */
   linkedSignIns: Pick<LinkedSignInStore, 'list' | 'remove' | 'clear'>;
   liveGuest: BrowserSessionRegistry['liveGuest'];

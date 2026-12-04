@@ -431,12 +431,6 @@ export class CredentialVault {
     return this.transaction(() => this.mergeImportTrackedCore(source, entries, overwrite));
   }
 
-  /** `mergeImportTracked` with conflicts overwritten; how many entries it stored or confirmed. */
-  async mergeImport(source: VaultLoginSource, entries: readonly VaultImportEntry[]): Promise<number> {
-    const outcome = await this.mergeImportTracked(source, entries, true);
-    return outcome.added.length + outcome.overwritten.length + outcome.unchanged;
-  }
-
   private async mergeImportTrackedCore(
     source: VaultLoginSource,
     entries: readonly VaultImportEntry[],
@@ -480,7 +474,11 @@ export class CredentialVault {
         outcome.added.push(login.id);
       } else if (existing.password === password) {
         outcome.unchanged += 1;
-        if (totpSecret && !existing.totpSecret) existing.totpSecret = totpSecret;
+        if (totpSecret && !existing.totpSecret) {
+          existing.totpSecret = totpSecret;
+          changed = true;
+        }
+        continue;
       } else if (overwrite) {
         outcome.overwritten.push({ id: existing.id, previous: this.seal(JSON.stringify(existing)) });
         existing.password = password;
@@ -506,18 +504,19 @@ export class CredentialVault {
   }
 
   /** Undo an import: remove the logins it added and put back the logins it overwrote, as `mergeImportTracked`
-   *  reported them. A login deleted since then is not brought back. */
+   *  reported them, one previous value per login. A login deleted since then is not brought back. */
   revertImport(added: readonly string[], overwritten: VaultImportOutcome['overwritten']): Promise<VaultImportRevert> {
     return this.transaction(async () => {
       const logins = await this.load();
       const gone = new Set(added);
       const next = logins.filter((login) => !gone.has(login.id));
       const removed = logins.length - next.length;
+      const slots = new Map(next.map((login, slot) => [login.id, slot]));
       let restored = 0;
       for (const { id, previous } of overwritten) {
-        const slot = next.findIndex((login) => login.id === id);
-        const login = slot >= 0 ? parseStoredLogin(JSON.parse(this.unseal(previous))) : undefined;
-        if (login) {
+        const slot = slots.get(id);
+        const login = slot === undefined ? undefined : parseStoredLogin(JSON.parse(this.unseal(previous)));
+        if (slot !== undefined && login) {
           next[slot] = login;
           restored += 1;
         }
