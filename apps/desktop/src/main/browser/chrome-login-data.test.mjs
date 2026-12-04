@@ -22,6 +22,7 @@ import {
   LOGIN_ROWS_MAX,
   LOGIN_VALUE_MAX_BYTES,
   readChromeLogins,
+  windowsChromeScheme,
   wrappedKeyFromLocalState,
 } from './chrome-login-data.ts';
 
@@ -86,7 +87,11 @@ function makeProfile(t, { key = randomBytes(32), localState } = {}) {
 }
 
 const read = (p, unprotect) =>
-  readChromeLogins({ profileDirectory: p.profile, userDataDirectory: p.userData, workDirectory: p.work, unprotect });
+  readChromeLogins({
+    profileDirectory: p.profile,
+    workDirectory: p.work,
+    scheme: windowsChromeScheme(p.userData, unprotect),
+  });
 
 test('v10, pre-v80 DPAPI, v20 and damaged values are told apart and counted', async (t) => {
   const p = makeProfile(t);

@@ -1,9 +1,10 @@
-// Saved passwords read straight from a Chrome profile on Windows, from the public storage format:
+// Saved passwords read straight from a Chrome profile, from the public storage format. Windows:
 //   Local State        os_crypt.encrypted_key = base64("DPAPI" + DPAPI blob of the 32-byte AES key)
 //   Login Data         SQLite, table `logins`, column `password_value`:
 //     "v10" + 12-byte nonce + AES-256-GCM ciphertext + 16-byte tag   (Chrome 80 and later)
 //     a bare DPAPI blob                                              (before Chrome 80)
 //     "v20"                                                          (App-Bound, Chrome 127 and later)
+// macOS (chrome-safe-storage-mac.ts) seals the same column with AES-128-CBC under a Keychain-derived key.
 // A v20 value is counted and left alone: the CSV export is the way to bring those in.
 import { createDecipheriv } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
@@ -82,13 +83,20 @@ export interface ChromeLoginReport {
   failed: number;
 }
 
+/** How one platform's Chrome seals the values in Login Data. */
+export interface ChromeValueScheme {
+  /** Chrome's data key; asked for once, when the first v10 value needs it. The caller zeroes it. */
+  key(): Promise<Buffer>;
+  decrypt(key: Buffer, value: Uint8Array): Buffer | undefined;
+  /** Windows before Chrome 80: values that are a bare DPAPI blob. Other platforms have none. */
+  unprotectLegacy?: DpapiUnprotect;
+}
+
 export interface ReadChromeLoginsInput {
   profileDirectory: string;
-  /** Chrome's user-data directory, which holds Local State. */
-  userDataDirectory: string;
   /** A private folder for the copy of Login Data; removed afterwards. */
   workDirectory: string;
-  unprotect: DpapiUnprotect;
+  scheme: ChromeValueScheme;
 }
 
 async function readCapped(path: string, limit: number, what: string): Promise<Buffer> {
@@ -96,21 +104,28 @@ async function readCapped(path: string, limit: number, what: string): Promise<Bu
   return await readFile(path);
 }
 
-async function unwrapChromeKey(userDataDirectory: string, unprotect: DpapiUnprotect): Promise<Buffer> {
-  const localState = await readCapped(
-    join(userDataDirectory, 'Local State'),
-    LOCAL_STATE_MAX_BYTES,
-    "Chrome's Local State"
-  );
-  const text = localState.toString('utf8');
-  localState.fill(0);
-  const [key] = await unprotect([wrappedKeyFromLocalState(text)]);
-  if (!key) throw new Error("Windows could not unlock Chrome's saved key for this account.");
-  if (key.length !== KEY_BYTES) {
-    key.fill(0);
-    throw new Error("Chrome's saved key has an unexpected size.");
-  }
-  return key;
+/** Windows: the AES key sits in Local State, wrapped by DPAPI for this account. */
+export function windowsChromeScheme(userDataDirectory: string, unprotect: DpapiUnprotect): ChromeValueScheme {
+  return {
+    async key() {
+      const localState = await readCapped(
+        join(userDataDirectory, 'Local State'),
+        LOCAL_STATE_MAX_BYTES,
+        "Chrome's Local State"
+      );
+      const text = localState.toString('utf8');
+      localState.fill(0);
+      const [key] = await unprotect([wrappedKeyFromLocalState(text)]);
+      if (!key) throw new Error("Windows could not unlock Chrome's saved key for this account.");
+      if (key.length !== KEY_BYTES) {
+        key.fill(0);
+        throw new Error("Chrome's saved key has an unexpected size.");
+      }
+      return key;
+    },
+    decrypt: decryptV10,
+    unprotectLegacy: unprotect,
+  };
 }
 
 interface LoginRow {
@@ -196,11 +211,11 @@ export async function readChromeLogins(input: ReadChromeLoginsInput): Promise<Ch
       const kind = classifyPasswordValue(row.value);
       if (kind === 'v20') {
         report.skippedV20 += 1;
-      } else if (kind === 'legacy-dpapi') {
+      } else if (kind === 'legacy-dpapi' && input.scheme.unprotectLegacy) {
         legacy.push(row);
       } else if (kind === 'v10') {
-        key ??= await unwrapChromeKey(input.userDataDirectory, input.unprotect);
-        const plaintext = decryptV10(key, row.value);
+        key ??= await input.scheme.key();
+        const plaintext = input.scheme.decrypt(key, row.value);
         const entry = plaintext && plaintextToEntry(row, plaintext);
         if (entry) report.entries.push(entry);
         else report.failed += 1;
@@ -208,8 +223,9 @@ export async function readChromeLogins(input: ReadChromeLoginsInput): Promise<Ch
         report.failed += 1;
       }
     }
-    if (legacy.length) {
-      const plaintexts = await input.unprotect(legacy.map((row) => Buffer.from(row.value)));
+    const unprotectLegacy = input.scheme.unprotectLegacy;
+    if (legacy.length && unprotectLegacy) {
+      const plaintexts = await unprotectLegacy(legacy.map((row) => Buffer.from(row.value)));
       legacy.forEach((row, index) => {
         const plaintext = plaintexts[index];
         const entry = plaintext && plaintextToEntry(row, plaintext);

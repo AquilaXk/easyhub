@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
 import { safeStorage } from 'electron';
@@ -6,7 +7,13 @@ import { errorMessage } from '../error-message';
 import { clearPendingPauses, readVaultFile } from './credential-vault-file';
 import { CredentialVault, maskedCredentialLabel, secureOrigin } from './credential-vault';
 import { assertPasswordCsvSize, decodePasswordCsv, parsePasswordCsv } from './password-csv';
-import { readChromeLogins } from './chrome-login-data';
+import { type ChromeValueScheme, readChromeLogins, windowsChromeScheme } from './chrome-login-data';
+import {
+  createSecurityKeychainReader,
+  decryptMacV10,
+  deriveMacKey,
+  type ReadKeychainPassword,
+} from './chrome-safe-storage-mac';
 import { createPowerShellDpapi, type DpapiUnprotect } from './dpapi-powershell';
 import { prepareChromeForImport } from './profile-import-chrome-close';
 import { type BrowserHistoryEntry, importChromeHistory } from './profile-import-history';
@@ -108,8 +115,12 @@ interface BrowserProfileImportOptions {
   prepareChromeForImport?: () => Promise<void>;
   /** Test seam: Windows data protection, which only Windows can provide. */
   dpapiUnprotect?: DpapiUnprotect;
-  /** Test seam: the platform whose Chrome profile is read; only Windows has one to import. */
+  /** Test seam: the platform whose Chrome profile is read; Windows and macOS can import directly. */
   platform?: NodeJS.Platform;
+  /** Test seam: macOS Keychain access, which only macOS can provide. */
+  macKeychainPassword?: ReadKeychainPassword;
+  /** Test seam: the home folder a macOS Chrome profile is found under. */
+  homeDirectory?: string;
 }
 
 function cleanError(error: unknown): string {
@@ -123,7 +134,14 @@ function uniqueItems(items: BrowserImportItem[]): BrowserImportItem[] {
   return [...new Set(items)].filter((item) => allowed.has(item));
 }
 
-function chromeExecutableCandidates(explicit?: string): string[] {
+function chromeExecutableCandidates(platform: NodeJS.Platform, home: string, explicit?: string): string[] {
+  if (platform === 'darwin') {
+    return [
+      explicit || '',
+      '/Applications/Google Chrome.app',
+      home && join(home, 'Applications', 'Google Chrome.app'),
+    ].filter(Boolean);
+  }
   const local = String(process.env.LOCALAPPDATA || '');
   const programFiles = String(process.env.ProgramFiles || '');
   const programFilesX86 = String(process.env['ProgramFiles(x86)'] || '');
@@ -135,7 +153,8 @@ function chromeExecutableCandidates(explicit?: string): string[] {
   ].filter(Boolean);
 }
 
-function chromeUserDataDirectory(): string {
+function chromeUserDataDirectory(platform: NodeJS.Platform, home: string): string {
+  if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'Google', 'Chrome');
   const local = String(process.env.LOCALAPPDATA || '');
   if (!local) throw new Error('Chrome profile location is unavailable on this Windows account.');
   return join(local, 'Google', 'Chrome', 'User Data');
@@ -209,14 +228,42 @@ export class BrowserProfileImportService {
     ]);
   }
 
+  private platform(): NodeJS.Platform {
+    return this.options.platform ?? process.platform;
+  }
+
+  private home(): string {
+    return this.options.homeDirectory ?? homedir();
+  }
+
   private chromeUserData(): string {
-    return this.options.chromeUserDataDirectory || chromeUserDataDirectory();
+    return this.options.chromeUserDataDirectory || chromeUserDataDirectory(this.platform(), this.home());
+  }
+
+  /** How this platform's Chrome seals saved passwords; the key is only asked for when a value needs it. */
+  private valueScheme(): ChromeValueScheme {
+    if (this.platform() === 'darwin') {
+      const readPassword = this.options.macKeychainPassword ?? createSecurityKeychainReader();
+      return {
+        key: async () => {
+          const password = await readPassword();
+          try {
+            return deriveMacKey(password);
+          } finally {
+            password.fill(0);
+          }
+        },
+        decrypt: decryptMacV10,
+      };
+    }
+    return windowsChromeScheme(this.chromeUserData(), this.options.dpapiUnprotect ?? createPowerShellDpapi());
   }
 
   async sources(): Promise<BrowserImportSource[]> {
-    if ((this.options.platform ?? process.platform) !== 'win32') return [];
-    const chromeExecutable = chromeExecutableCandidates(this.options.chromeExecutablePath).find((candidate) =>
-      existsSync(candidate)
+    const platform = this.platform();
+    if (platform !== 'win32' && platform !== 'darwin') return [];
+    const chromeExecutable = chromeExecutableCandidates(platform, this.home(), this.options.chromeExecutablePath).find(
+      (candidate) => existsSync(candidate)
     );
     const userData = this.chromeUserData();
     const localStatePath = join(userData, 'Local State');
@@ -439,9 +486,8 @@ export class BrowserProfileImportService {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Credential encryption is unavailable.');
     const found = await readChromeLogins({
       profileDirectory: exactProfileDirectory(this.chromeUserData(), profileId),
-      userDataDirectory: this.chromeUserData(),
       workDirectory: exactTemporaryJob(this.options.temporaryDirectory, `${jobId}-passwords`),
-      unprotect: this.options.dpapiUnprotect ?? createPowerShellDpapi(),
+      scheme: this.valueScheme(),
     });
     // Merge, never replace: a login Chrome no longer has stays, and a login
     // saved from a chat or 설정 keeps everything but its password.

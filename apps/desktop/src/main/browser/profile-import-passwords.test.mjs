@@ -1,7 +1,7 @@
 // The password half of the import service end to end, on synthetic Chrome files: a Login Data database built here,
 // a key made here and a fake Windows data protection. The vault is sealed by a reversible stand-in for the keychain.
 import assert from 'node:assert/strict';
-import { createCipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -86,7 +86,11 @@ function setup(t) {
     administratorApproved,
   });
   const vaultRows = async () =>
-    (await new CredentialVault({ userDataDirectory: data }).list()).map((row) => [row.origin, row.username, row.source]);
+    (await new CredentialVault({ userDataDirectory: data }).list()).map((row) => [
+      row.origin,
+      row.username,
+      row.source,
+    ]);
   return { root, data, temp, service, request, vaultRows, closed: () => closed };
 }
 
@@ -112,13 +116,20 @@ test('direct import reads v10 and legacy values, counts v20 and damaged ones, an
   for (const secret of ['pw-v10', 'pw-legacy', 'pw-android', 'alice', 'v10.example.test']) {
     assert.ok(!everything.includes(secret), `${secret} is not in the result or progress`);
   }
-  assert.equal(existsSync(join(temp, 'easyhub-profile-import', 'job-passwordjob1234-passwords')), false, 'the copy of Login Data is gone');
+  assert.equal(
+    existsSync(join(temp, 'easyhub-profile-import', 'job-passwordjob1234-passwords')),
+    false,
+    'the copy of Login Data is gone'
+  );
   assert.ok(existsSync(join(data, 'browser-password-vault.bin')));
 });
 
 test('without approval nothing is closed, copied or stored', async (t) => {
   const { service, request, vaultRows, closed, data } = setup(t);
-  await assert.rejects(service.importProfile(request(['passwords'], false), () => {}), /explicit approval/);
+  await assert.rejects(
+    service.importProfile(request(['passwords'], false), () => {}),
+    /explicit approval/
+  );
   assert.equal(closed(), 0);
   assert.equal(existsSync(join(data, 'browser-password-vault.bin')), false);
   assert.deepEqual(await vaultRows(), []);
@@ -173,8 +184,11 @@ test('a hostile or wrong file is refused before anything is stored', async (t) =
     writeFileSync(path, content);
     return path;
   };
-  await assert.rejects(service.importPasswordsCsv(bad('a.csv', 'name,url,username,password\n"open,https://a.test/,u,p')), /quoted field/);
-  await assert.rejects(service.importPasswordsCsv(bad('b.csv', 'x,y\n1,2\n')), /not a Chrome password export/);
+  await assert.rejects(
+    service.importPasswordsCsv(bad('a.csv', 'name,url,username,password\n"open,https://a.test/,u,p')),
+    /quoted field/
+  );
+  await assert.rejects(service.importPasswordsCsv(bad('b.csv', 'x,y\n1,2\n')), /not a password export/);
   await assert.rejects(service.importPasswordsCsv(bad('c.csv', Buffer.from([0x75, 0xff, 0xfe]))), /UTF-8/);
   await assert.rejects(service.importPasswordsCsv(join(temp, 'missing.csv')), /ENOENT/);
   assert.deepEqual(await vaultRows(), []);
@@ -207,7 +221,10 @@ test('only one import runs at a time, the CSV one included', async (t) => {
   const file = join(temp, 'one.csv');
   writeFileSync(file, 'name,url,username,password\n');
   await assert.rejects(slow.importPasswordsCsv(file), /already running/);
-  await assert.rejects(slow.importProfile(request(), () => {}), /already running/);
+  await assert.rejects(
+    slow.importProfile(request(), () => {}),
+    /already running/
+  );
   release();
   await first;
   assert.deepEqual(await slow.importPasswordsCsv(file), { imported: 0, failed: 0 });
@@ -215,15 +232,137 @@ test('only one import runs at a time, the CSV one included', async (t) => {
 
 test('clearing the imported data also removes what the retired cookie import left behind', async (t) => {
   const { service, data } = setup(t);
-  for (const name of ['browser-app-bound-key.bin', 'browser-cookie-auto-import.json', 'browser-cookie-sign-out-scopes.json']) {
+  for (const name of [
+    'browser-app-bound-key.bin',
+    'browser-cookie-auto-import.json',
+    'browser-cookie-sign-out-scopes.json',
+  ]) {
     writeFileSync(join(data, name), 'old');
   }
   mkdirSync(join(data, 'browser-import-backups'));
   writeFileSync(join(data, 'browser-import-backups', 'cookies-1.bin'), 'sealed');
   writeFileSync(join(data, 'keep.json'), '{}');
   await service.clearImportedData();
-  for (const name of ['browser-app-bound-key.bin', 'browser-cookie-auto-import.json', 'browser-cookie-sign-out-scopes.json', 'browser-import-backups']) {
+  for (const name of [
+    'browser-app-bound-key.bin',
+    'browser-cookie-auto-import.json',
+    'browser-cookie-sign-out-scopes.json',
+    'browser-import-backups',
+  ]) {
     assert.equal(existsSync(join(data, name)), false, name);
   }
   assert.ok(existsSync(join(data, 'keep.json')));
+});
+
+test('macOS imports v10 values through the Keychain password, from the standard Chrome folder', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'easyhub-import-mac-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const chromeUserData = join(home, 'Library', 'Application Support', 'Google', 'Chrome');
+  const profile = join(chromeUserData, 'Default');
+  const data = join(root, 'EasyHub');
+  const temp = join(root, 'Temp');
+  for (const dir of [profile, data, temp, join(home, 'Applications', 'Google Chrome.app')])
+    mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(chromeUserData, 'Local State'),
+    JSON.stringify({ profile: { info_cache: { Default: { name: 'Person 1' } } } })
+  );
+  const keychainPassword = 'Zk3x9Qw7Lm2Vb8Nc';
+  const sealMac = (plaintext) => {
+    const cipher = createCipheriv(
+      'aes-128-cbc',
+      pbkdf2Sync(keychainPassword, 'saltysalt', 1003, 16, 'sha1'),
+      Buffer.alloc(16, 0x20)
+    );
+    return Buffer.concat([Buffer.from('v10'), cipher.update(plaintext, 'utf8'), cipher.final()]);
+  };
+  const logins = new DatabaseSync(join(profile, 'Login Data'));
+  logins.exec(`CREATE TABLE logins (origin_url VARCHAR NOT NULL, username_value VARCHAR, password_value BLOB,
+    date_created INTEGER NOT NULL DEFAULT 0, date_last_used INTEGER NOT NULL DEFAULT 0, blacklisted_by_user INTEGER NOT NULL DEFAULT 0)`);
+  const add = logins.prepare('INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)');
+  add.run('https://mac.example.test/', 'alice', sealMac('pw-mac'));
+  add.run('https://bad.example.test/', 'bob', Buffer.concat([Buffer.from('v10'), randomBytes(5)]));
+  logins.close();
+  let keychainReads = 0;
+  const service = new BrowserProfileImportService({
+    userDataDirectory: data,
+    temporaryDirectory: temp,
+    homeDirectory: home,
+    platform: 'darwin',
+    macKeychainPassword: async () => {
+      keychainReads += 1;
+      return Buffer.from(keychainPassword);
+    },
+  });
+  const [source] = await service.sources();
+  assert.deepEqual(
+    source.profiles.map((profile) => profile.id),
+    ['Default']
+  );
+  assert.equal(source.supports.passwords, true);
+  const result = await service.importProfile(
+    {
+      jobId: 'macjob12345',
+      sourceId: 'chrome',
+      profileId: 'Default',
+      items: ['passwords'],
+      administratorApproved: true,
+    },
+    () => {}
+  );
+  assert.equal(result.counts.passwords, 1);
+  assert.deepEqual(result.passwordReport, { skippedV20: 0, failed: 1 });
+  assert.equal(keychainReads, 1, 'the Keychain is asked once per import');
+  const rows = (await new CredentialVault({ userDataDirectory: data }).list()).map((row) => [row.origin, row.username]);
+  assert.deepEqual(rows, [['https://mac.example.test', 'alice']]);
+});
+
+test('a declined Keychain prompt fails only the password item', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'easyhub-import-mac-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  const chromeUserData = join(home, 'Library', 'Application Support', 'Google', 'Chrome');
+  const profile = join(chromeUserData, 'Default');
+  for (const dir of [
+    profile,
+    join(root, 'EasyHub'),
+    join(root, 'Temp'),
+    join(home, 'Applications', 'Google Chrome.app'),
+  ])
+    mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(chromeUserData, 'Local State'),
+    JSON.stringify({ profile: { info_cache: { Default: { name: 'Person 1' } } } })
+  );
+  const logins = new DatabaseSync(join(profile, 'Login Data'));
+  logins.exec(
+    'CREATE TABLE logins (origin_url VARCHAR NOT NULL, username_value VARCHAR, password_value BLOB, date_created INTEGER NOT NULL DEFAULT 0, date_last_used INTEGER NOT NULL DEFAULT 0, blacklisted_by_user INTEGER NOT NULL DEFAULT 0)'
+  );
+  logins
+    .prepare('INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)')
+    .run('https://mac.example.test/', 'alice', Buffer.concat([Buffer.from('v10'), randomBytes(16)]));
+  logins.close();
+  const { ChromeKeychainError } = await import('./chrome-safe-storage-mac.ts');
+  const service = new BrowserProfileImportService({
+    userDataDirectory: join(root, 'EasyHub'),
+    temporaryDirectory: join(root, 'Temp'),
+    homeDirectory: home,
+    platform: 'darwin',
+    macKeychainPassword: async () => {
+      throw new ChromeKeychainError('Keychain access to the Chrome key was not granted.');
+    },
+  });
+  const result = await service.importProfile(
+    {
+      jobId: 'macjob12346',
+      sourceId: 'chrome',
+      profileId: 'Default',
+      items: ['passwords'],
+      administratorApproved: true,
+    },
+    () => {}
+  );
+  assert.equal(result.counts.passwords, 0);
+  assert.match(result.errors.passwords, /Keychain access/);
 });
