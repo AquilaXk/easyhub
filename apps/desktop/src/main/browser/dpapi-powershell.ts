@@ -9,6 +9,8 @@ export type DpapiUnprotect = (blobs: readonly Buffer[]) => Promise<Array<Buffer 
 
 export const DPAPI_BATCH_SIZE = 500;
 export const DPAPI_TIMEOUT_MS = 30_000;
+/** Bounds one whole call however many batches it takes. */
+export const DPAPI_TOTAL_TIMEOUT_MS = 120_000;
 /** Bounds both directions of one call. A plaintext is never longer than its blob. */
 export const DPAPI_MAX_STDIO_BYTES = 16 * 1024 * 1024;
 
@@ -35,27 +37,28 @@ export interface PowerShellDpapiOptions {
   spawnProcess?: SpawnProcess;
   systemRoot?: string;
   timeoutMs?: number;
+  totalTimeoutMs?: number;
 }
 
 export function createPowerShellDpapi(options: PowerShellDpapiOptions = {}): DpapiUnprotect {
   const spawnProcess = options.spawnProcess ?? spawn;
   const systemRoot = options.systemRoot ?? String(process.env.SystemRoot || 'C:\\Windows');
   const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const timeoutMs = options.timeoutMs ?? DPAPI_TIMEOUT_MS;
+  const batchTimeoutMs = options.timeoutMs ?? DPAPI_TIMEOUT_MS;
+  const totalTimeoutMs = options.totalTimeoutMs ?? DPAPI_TOTAL_TIMEOUT_MS;
   const encodedScript = Buffer.from(SCRIPT, 'utf16le').toString('base64');
 
-  const runBatch = (blobs: readonly Buffer[]): Promise<Array<Buffer | undefined>> =>
+  const runBatch = (blobs: readonly Buffer[], timeoutMs: number): Promise<Array<Buffer | undefined>> =>
     new Promise((resolve, reject) => {
       const input = Buffer.from(`${blobs.map((blob) => blob.toString('base64')).join('\n')}\n`, 'ascii');
       if (input.length > DPAPI_MAX_STDIO_BYTES) {
         reject(new Error('Too much data to unprotect at once.'));
         return;
       }
-      const child = spawnProcess(
-        powershell,
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript],
-        { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
-      );
+      const child = spawnProcess(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
       const stdout: Buffer[] = [];
       let stdoutBytes = 0;
       let settled = false;
@@ -109,8 +112,13 @@ export function createPowerShellDpapi(options: PowerShellDpapiOptions = {}): Dpa
 
   return async (blobs) => {
     const results: Array<Buffer | undefined> = [];
+    const deadline = Date.now() + totalTimeoutMs;
     for (let start = 0; start < blobs.length; start += DPAPI_BATCH_SIZE) {
-      results.push(...(await runBatch(blobs.slice(start, start + DPAPI_BATCH_SIZE))));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('Windows data protection timed out.');
+      results.push(
+        ...(await runBatch(blobs.slice(start, start + DPAPI_BATCH_SIZE), Math.min(batchTimeoutMs, remaining)))
+      );
     }
     return results;
   };

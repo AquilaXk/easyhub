@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -51,10 +60,7 @@ function makeProfile(t, { key = randomBytes(32), localState } = {}) {
   const profile = join(userData, 'Default');
   mkdirSync(profile, { recursive: true });
   const wrapped = Buffer.concat([Buffer.from('DPAPI'), fakeWrap(key)]).toString('base64');
-  writeFileSync(
-    join(userData, 'Local State'),
-    localState ?? JSON.stringify({ os_crypt: { encrypted_key: wrapped } })
-  );
+  writeFileSync(join(userData, 'Local State'), localState ?? JSON.stringify({ os_crypt: { encrypted_key: wrapped } }));
   const databasePath = join(profile, 'Login Data');
   const database = new DatabaseSync(databasePath);
   database.exec(`CREATE TABLE logins (
@@ -87,7 +93,10 @@ test('v10, pre-v80 DPAPI, v20 and damaged values are told apart and counted', as
   const dpapi = fakeDpapi();
   const tampered = sealV10(p.key, 'tampered-pw');
   tampered[tampered.length - 1] ^= 0xff;
-  p.add('https://a.test/login', 'alice', sealV10(p.key, 'pw-한글-v10'), { created: 1_700_000_000_000, used: 1_750_000_000_000 });
+  p.add('https://a.test/login', 'alice', sealV10(p.key, 'pw-한글-v10'), {
+    created: 1_700_000_000_000,
+    used: 1_750_000_000_000,
+  });
   p.add('https://b.test/', 'bob', Buffer.concat([MAGIC, Buffer.from('legacy-pw')]), { created: 1_600_000_000_000 });
   p.add('https://c.test/', 'carol', Buffer.concat([Buffer.from('v20'), randomBytes(40)]));
   p.add('https://d.test/', 'dave', Buffer.concat([Buffer.from('v20'), randomBytes(40)]));
@@ -102,13 +111,10 @@ test('v10, pre-v80 DPAPI, v20 and damaged values are told apart and counted', as
   const report = await read(p, dpapi.unprotect);
   assert.equal(report.skippedV20, 2);
   assert.equal(report.failed, 4, 'tampered, truncated, unknown prefix, oversized');
-  assert.deepEqual(
-    report.entries.map(({ url, username, password }) => [url, username, password]).sort(),
-    [
-      ['https://a.test/login', 'alice', 'pw-한글-v10'],
-      ['https://b.test/', 'bob', 'legacy-pw'],
-    ]
-  );
+  assert.deepEqual(report.entries.map(({ url, username, password }) => [url, username, password]).sort(), [
+    ['https://a.test/login', 'alice', 'pw-한글-v10'],
+    ['https://b.test/', 'bob', 'legacy-pw'],
+  ]);
   const alice = report.entries.find((entry) => entry.username === 'alice');
   const bob = report.entries.find((entry) => entry.username === 'bob');
   assert.equal(alice.lastUsedAt, 1_750_000_000_000, 'the last use wins');
@@ -123,7 +129,10 @@ test('Chrome key is wiped after the import and the working copy is removed', asy
   const before = readFileSync(p.databasePath);
   const dpapi = fakeDpapi();
   await read(p, dpapi.unprotect);
-  assert.ok(dpapi.issued[0].every((byte) => byte === 0), 'the unwrapped key was zeroed');
+  assert.ok(
+    dpapi.issued[0].every((byte) => byte === 0),
+    'the unwrapped key was zeroed'
+  );
   assert.equal(existsSync(p.work), false, 'the copy of Login Data is gone');
   assert.ok(readFileSync(p.databasePath).equals(before), "Chrome's own file is untouched");
 });
@@ -170,7 +179,7 @@ test('a file that is not a database fails', async (t) => {
   await assert.rejects(read(p, fakeDpapi().unprotect));
 });
 
-test("an unusable Local State or key fails the import with a plain message", async (t) => {
+test('an unusable Local State or key fails the import with a plain message', async (t) => {
   const cases = [
     [JSON.stringify({ os_crypt: {} }), /no saved key/],
     [JSON.stringify({ os_crypt: { encrypted_key: Buffer.from('v10notdpapi').toString('base64') } }), /not in a format/],
@@ -185,7 +194,10 @@ test("an unusable Local State or key fails the import with a plain message", asy
   const refused = makeProfile(t);
   refused.add('https://a.test/', 'alice', sealV10(refused.key, 'x'));
   refused.database.close();
-  await assert.rejects(read(refused, async () => [undefined]), /could not unlock/);
+  await assert.rejects(
+    read(refused, async () => [undefined]),
+    /could not unlock/
+  );
   const shortKey = makeProfile(t, { key: randomBytes(16) });
   shortKey.add('https://a.test/', 'alice', sealV10(randomBytes(32), 'x'));
   shortKey.database.close();
@@ -224,7 +236,34 @@ test('values are classified by their prefix', () => {
   assert.equal(classifyPasswordValue(Buffer.concat([MAGIC, Buffer.from('x')])), 'legacy-dpapi');
   assert.equal(classifyPasswordValue(Buffer.alloc(0)), 'unknown');
   assert.equal(
-    wrappedKeyFromLocalState(JSON.stringify({ os_crypt: { encrypted_key: Buffer.from('DPAPIblob').toString('base64') } })).toString(),
+    wrappedKeyFromLocalState(
+      JSON.stringify({ os_crypt: { encrypted_key: Buffer.from('DPAPIblob').toString('base64') } })
+    ).toString(),
     'blob'
   );
+});
+
+test('a cleanup that fails does not replace the import result', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async (t) => {
+  const p = makeProfile(t);
+  p.add('https://a.test/', 'alice', sealV10(p.key, 'secret'));
+  p.database.close();
+  const dpapi = fakeDpapi();
+  const unprotect = async (blobs) => {
+    // Once the copy exists, a read-only parent makes removing it fail.
+    chmodSync(p.root, 0o500);
+    return await dpapi.unprotect(blobs);
+  };
+  let report;
+  try {
+    report = await read(p, unprotect);
+  } finally {
+    chmodSync(p.root, 0o700);
+  }
+  assert.deepEqual(
+    report.entries.map((entry) => entry.password),
+    ['secret']
+  );
+  assert.equal(existsSync(p.work), true, 'the copy stayed because it could not be removed');
 });

@@ -92,7 +92,10 @@ test('a non-zero exit fails and says nothing the child printed', async () => {
 
 test('an answer with the wrong number of lines is refused', async () => {
   const { spawnProcess } = fakeLauncher((_text, child) => answer(child, `${Buffer.from([1]).toString('base64')}\n`));
-  await assert.rejects(createPowerShellDpapi({ spawnProcess })([Buffer.from([1]), Buffer.from([2])]), /unexpected result/);
+  await assert.rejects(
+    createPowerShellDpapi({ spawnProcess })([Buffer.from([1]), Buffer.from([2])]),
+    /unexpected result/
+  );
 });
 
 test('a child that never answers is killed at the timeout', async () => {
@@ -125,4 +128,31 @@ test('a launch error is reported', async () => {
     return child;
   };
   await assert.rejects(createPowerShellDpapi({ spawnProcess })([Buffer.from([1])]), /ENOENT/);
+});
+
+test('batches share one total time budget on top of the per-batch timeout', async () => {
+  const sizes = [];
+  const { spawnProcess } = fakeLauncher((text, child) => {
+    const count = text.trimEnd().split('\n').length;
+    sizes.push(count);
+    setTimeout(() => answer(child, `${Buffer.from([7]).toString('base64')}\n`.repeat(count)), 40);
+  });
+  const unprotect = createPowerShellDpapi({ spawnProcess, timeoutMs: 1_000, totalTimeoutMs: 60 });
+  const blobs = Array.from({ length: DPAPI_BATCH_SIZE * 3 }, () => Buffer.from([1]));
+  await assert.rejects(unprotect(blobs), /timed out/);
+  assert.ok(sizes.length < 3, 'the budget ran out before the last batch started');
+});
+
+test('the per-batch timeout is cut to what the total budget has left', async () => {
+  let launched;
+  const { spawnProcess } = fakeLauncher((_text, child) => {
+    launched = child;
+  });
+  const started = Date.now();
+  await assert.rejects(
+    createPowerShellDpapi({ spawnProcess, timeoutMs: 10_000, totalTimeoutMs: 30 })([Buffer.from([1])]),
+    /timed out/
+  );
+  assert.ok(Date.now() - started < 2_000);
+  assert.equal(launched.killed, true);
 });

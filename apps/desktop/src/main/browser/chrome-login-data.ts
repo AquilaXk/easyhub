@@ -220,6 +220,9 @@ export async function readChromeLogins(input: ReadChromeLoginsInput): Promise<Ch
     return report;
   } finally {
     key?.fill(0);
-    await rm(input.workDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // The copy holds only what Chrome stored encrypted; a cleanup that fails must not replace the import's result.
+    await rm(input.workDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
+      () => undefined
+    );
   }
 }
