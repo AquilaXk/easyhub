@@ -5,7 +5,7 @@ import { safeStorage } from 'electron';
 import { errorMessage } from '../error-message';
 import { clearPendingPauses, readVaultFile } from './credential-vault-file';
 import { CredentialVault, maskedCredentialLabel, secureOrigin } from './credential-vault';
-import { assertPasswordCsvSize, decodePasswordCsv, parsePasswordCsv } from './chrome-password-csv';
+import { assertPasswordCsvSize, decodePasswordCsv, parsePasswordCsv } from './password-csv';
 import { readChromeLogins } from './chrome-login-data';
 import { createPowerShellDpapi, type DpapiUnprotect } from './dpapi-powershell';
 import { prepareChromeForImport } from './profile-import-chrome-close';
