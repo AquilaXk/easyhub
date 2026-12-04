@@ -3,7 +3,7 @@ import type { DesktopRemoteBrowserControl } from '../../shared/contract';
 import {
   normalizeBrowserCredentialId,
   normalizeBrowserHistoryQuery,
-  normalizeBrowserImportRequest,
+  normalizeRemoteBrowserImportRequest,
   normalizeRemoteBrowserControl,
   normalizeRemoteBrowserTabId,
 } from '../../shared/remote-browser';
@@ -59,7 +59,7 @@ const REMOTE_ACTIONS: Record<string, (session: unknown, fields: Record<string, u
   credentialSuggestions: (session) => [requiredSessionId(session)],
   credentialFill: (session, fields) => [requiredSessionId(session), normalizeBrowserCredentialId(fields.credentialId)],
   importSources: () => [],
-  importStart: (_session, fields) => [normalizeBrowserImportRequest(fields)],
+  importStart: (_session, fields) => [normalizeRemoteBrowserImportRequest(fields)],
 };
 
 /** The action a phone's gesture arrives as: not a tool action, so it never meets the tool validator. */

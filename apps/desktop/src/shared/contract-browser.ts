@@ -10,7 +10,7 @@ export interface DesktopBrowserImportProfile {
 }
 
 /** Why a source cannot hand an item over here; the dialog words it in the UI language. */
-export type DesktopBrowserImportUnsupportedReason = 'credential-encryption-unavailable';
+export type DesktopBrowserImportUnsupportedReason = 'credential-encryption-unavailable' | 'local-only';
 
 export interface DesktopBrowserImportSource {
   id: string;

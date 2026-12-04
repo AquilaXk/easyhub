@@ -4795,6 +4795,7 @@
   "Saved on this device only. Other devices keep their own skin.": "この端末にのみ保存されます。ほかの端末はそれぞれのスキンを使います。",
   "Saved password": "保存されたパスワード",
   "Saved passwords": "保存されたパスワード",
+  "Saved passwords can be imported only on the PC itself.": "保存済みのパスワードは PC 本体でのみインポートできます。",
   "Saved passwords cannot be encrypted on this device.": "このデバイスでは保存されたパスワードを暗号化できません。",
   "Saved PCs": "保存済みのPC",
   "Saved sign-in lost": "保存されたサインインが失われました",

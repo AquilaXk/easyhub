@@ -97,8 +97,10 @@ function ImportItemRow({
   const selected = supported && checked;
   const showProgress = (busy || finished) && selected;
   const progressState = itemProgress?.state || (busy ? 'running' : 'failed');
-  const unsupportedReason =
-    supported || !source?.supportReasons?.[item] ? '' : t('Saved passwords cannot be encrypted on this device.');
+  const reason = supported ? undefined : source?.supportReasons?.[item];
+  let unsupportedReason = '';
+  if (reason === 'local-only') unsupportedReason = t('Saved passwords can be imported only on the PC itself.');
+  else if (reason) unsupportedReason = t('Saved passwords cannot be encrypted on this device.');
   const importedCount = itemProgress?.count
     ? ` · ${t('{{total}} imported', { total: itemProgress.count.toLocaleString(uiFormatLocale()) })}`
     : '';

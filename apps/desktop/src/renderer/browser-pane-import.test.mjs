@@ -503,3 +503,30 @@ test('import dialog closes with Escape and restores the trigger focus', async ()
     host.remove();
   }
 });
+
+test('a paired client sees saved passwords as available on the PC only, and history stays importable', async () => {
+  const view = renderDialog({
+    browserProfileImportSources: async () => [
+      {
+        id: 'chrome',
+        name: 'Google Chrome',
+        profiles: [{ id: 'Default', name: 'Person 1' }],
+        supports: { passwords: false, history: true },
+        supportReasons: { passwords: 'local-only' },
+      },
+    ],
+    onBrowserProfileImportProgress: () => () => {},
+  });
+  try {
+    await view.render();
+    const reasons = [...document.querySelectorAll('.browser-import-item.is-disabled small')].map((node) => node.textContent);
+    assert.deepEqual(reasons, ['Saved passwords can be imported only on the PC itself.']);
+    const boxes = [...document.querySelectorAll('.browser-import-item input[type="checkbox"]')];
+    assert.deepEqual(boxes.map((box) => [box.checked, box.disabled]), [[false, true], [true, false]]);
+    assert.equal(document.querySelector('.browser-import-admin'), null, 'nothing to approve for history alone');
+    assert.equal(document.querySelector('.browser-import-primary').disabled, false);
+  } finally {
+    await act(async () => view.root.unmount());
+    view.host.remove();
+  }
+});

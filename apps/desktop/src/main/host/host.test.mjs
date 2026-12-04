@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import {
   normalizeBrowserCredentialId,
   normalizeBrowserHistoryQuery,
-  normalizeBrowserImportRequest,
+  normalizeRemoteBrowserImportRequest,
   normalizeRemoteBrowserTabId,
 } from '../../shared/remote-browser.ts';
 import { normalizeRemoteTabUrl } from '../remote-browser-methods.ts';
@@ -545,7 +545,7 @@ test('non-tool browser requests get the argument checks, and a malformed one get
     ['release', { id: 'not-main' }, () => normalizeRemoteBrowserTabId('not-main')],
     ['credentialFill', { credentialId: 'zz' }, () => normalizeBrowserCredentialId('zz')],
     ['tabOpen', { url: '' }, () => normalizeRemoteTabUrl('')],
-    ['importStart', {}, () => normalizeBrowserImportRequest({})],
+    ['importStart', {}, () => normalizeRemoteBrowserImportRequest({})],
   ];
   for (const [action, input, node] of bad) {
     await assert.rejects(call(action, input), (error) => {

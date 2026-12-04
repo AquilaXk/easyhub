@@ -6,6 +6,7 @@ import {
   normalizeBrowserCredentialId,
   normalizeBrowserHistoryQuery,
   normalizeBrowserImportRequest,
+  normalizeRemoteBrowserImportRequest,
   normalizeRemoteBrowserControl,
   normalizeRemoteBrowserTabId,
   normalizeRemoteBrowserStreamOptions,
@@ -291,7 +292,7 @@ function hostRefusal(action, input) {
     else if (action === 'credentialFill') {
       sessionId();
       normalizeBrowserCredentialId(fields.credentialId);
-    } else if (action === 'importStart') normalizeBrowserImportRequest(fields);
+    } else if (action === 'importStart') normalizeRemoteBrowserImportRequest(fields);
     return null;
   } catch (error) {
     return error.message;
@@ -313,4 +314,14 @@ test('a request for the retired cookie import is refused like any unknown item',
     assert.throws(() => normalizeBrowserImportRequest(request(items)), /Browser import items are invalid\./);
   }
   assert.deepEqual(normalizeBrowserImportRequest(request(['passwords', 'history'])).items, ['passwords', 'history']);
+});
+
+test('a paired client imports history only: passwords stay a local act of the desktop dialog', () => {
+  const request = (items) => ({ jobId: 'job-12345', sourceId: 'chrome', profileId: 'Default', items });
+  for (const items of [['passwords'], ['passwords', 'history'], ['history', 'passwords'], ['history', 'history']]) {
+    assert.throws(() => normalizeRemoteBrowserImportRequest(request(items)), /Browser import items are invalid\./, String(items));
+  }
+  assert.deepEqual(normalizeRemoteBrowserImportRequest({ ...request(['history']), administratorApproved: true }).items, ['history']);
+  // The desktop's own dialog still may.
+  assert.deepEqual(normalizeBrowserImportRequest(request(['passwords'])).items, ['passwords']);
 });

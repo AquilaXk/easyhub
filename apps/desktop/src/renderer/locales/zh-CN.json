@@ -4795,6 +4795,7 @@
   "Saved on this device only. Other devices keep their own skin.": "仅保存在此设备上。其他设备使用各自的皮肤。",
   "Saved password": "已保存的密码",
   "Saved passwords": "保存的密码",
+  "Saved passwords can be imported only on the PC itself.": "已保存的密码只能在电脑本机上导入。",
   "Saved passwords cannot be encrypted on this device.": "此设备无法加密保存的密码。",
   "Saved PCs": "已保存的电脑",
   "Saved sign-in lost": "已保存的登录信息丢失",

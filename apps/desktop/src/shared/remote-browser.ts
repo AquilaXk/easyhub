@@ -177,7 +177,25 @@ export function normalizeBrowserCredentialId(value: unknown): string {
   return value;
 }
 
+const LOCAL_IMPORT_ITEMS: readonly DesktopBrowserImportRequest['items'][number][] = ['passwords', 'history'];
+/** A paired client may import history only: a password import copies the host's saved passwords, and nobody at the
+ *  host confirms a client's request, so it stays a local act of the desktop's own dialog. */
+const REMOTE_IMPORT_ITEMS: readonly DesktopBrowserImportRequest['items'][number][] = ['history'];
+
+/** The request of the desktop's own dialog (ipc-browser.ts). */
 export function normalizeBrowserImportRequest(value: unknown): DesktopBrowserImportRequest {
+  return normalizeImportRequest(value, LOCAL_IMPORT_ITEMS);
+}
+
+/** The request of a paired client (the host's command and remote entries). */
+export function normalizeRemoteBrowserImportRequest(value: unknown): DesktopBrowserImportRequest {
+  return normalizeImportRequest(value, REMOTE_IMPORT_ITEMS);
+}
+
+function normalizeImportRequest(
+  value: unknown,
+  allowed: readonly DesktopBrowserImportRequest['items'][number][]
+): DesktopBrowserImportRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError('Browser import request must be an object.');
   }
@@ -189,7 +207,7 @@ export function normalizeBrowserImportRequest(value: unknown): DesktopBrowserImp
   if (!/^[a-zA-Z0-9_-]{8,120}$/.test(jobId)) throw new TypeError('Browser import job id is invalid.');
   if (!sourceId || sourceId.length > 100) throw new TypeError('Browser import source id is invalid.');
   if (!profileId || profileId.length > 200) throw new TypeError('Browser import profile id is invalid.');
-  if (!items.length || items.length > 2 || items.some((item) => !['passwords', 'history'].includes(item))) {
+  if (!items.length || items.length > allowed.length || items.some((item) => !(allowed as readonly string[]).includes(item))) {
     throw new TypeError('Browser import items are invalid.');
   }
   return {

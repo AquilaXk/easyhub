@@ -1,9 +1,13 @@
 // Saved passwords never travel: the host fills them straight into its guest.
-import type { DesktopRemoteBrowserControl, DesktopRemoteBrowserStreamOptions } from '../shared/contract';
+import type {
+  DesktopBrowserImportSource,
+  DesktopRemoteBrowserControl,
+  DesktopRemoteBrowserStreamOptions,
+} from '../shared/contract';
 import {
   normalizeBrowserCredentialId,
   normalizeBrowserHistoryQuery,
-  normalizeBrowserImportRequest,
+  normalizeRemoteBrowserImportRequest,
   normalizeRemoteBrowserTabId,
 } from '../shared/remote-browser';
 import type { BrowserHost } from './browser/host-types';
@@ -34,7 +38,7 @@ export type BrowserRemoteMethod = (typeof BROWSER_REMOTE_METHOD_NAMES)[number];
 
 export const BROWSER_REMOTE_METHODS: ReadonlySet<string> = new Set<BrowserRemoteMethod>(BROWSER_REMOTE_METHOD_NAMES);
 
-/** An import may wait on the host's administrator prompt. */
+/** An import waits for the host to close Chrome first. */
 const IMPORT_TIMEOUT_MS = 10 * 60_000;
 const MAX_TAB_URL = 4_096;
 
@@ -64,6 +68,15 @@ export function normalizeRemoteTabUrl(url: unknown): string {
   return url;
 }
 
+/** What a paired client is told about an import source: saved passwords are not offered, and it says why. */
+function withoutRemotePasswords(source: DesktopBrowserImportSource): DesktopBrowserImportSource {
+  return {
+    ...source,
+    supports: { ...source.supports, passwords: false },
+    supportReasons: { ...source.supportReasons, passwords: 'local-only' },
+  };
+}
+
 /** Window-process end of a daemon `browserRemote` request. */
 export async function runBrowserRemoteRequest(
   host: BrowserRemoteHost,
@@ -89,9 +102,10 @@ export async function runBrowserRemoteRequest(
     case 'credentialFill':
       return host.browserCredentialFill(sessionId, String(args[1] ?? ''));
     case 'importSources':
-      return host.browserImportSources();
+      return (await host.browserImportSources()).map(withoutRemotePasswords);
     case 'importStart':
-      return host.browserImport(args[0] as Parameters<BrowserRemoteHost['browserImport']>[0]);
+      // Checked again where the import runs: only the host's own dialog may import passwords.
+      return host.browserImport(normalizeRemoteBrowserImportRequest(args[0]));
     // args[0] is the relay client id here, not a session.
     case 'webrtcSignal':
       return host.remoteWebrtcSignal(String(args[0] ?? ''), args[1], args[2]);
@@ -124,6 +138,6 @@ export function browserParityRemoteMethods(browserRemote: RemoteBrowserRequest |
       request('credentialFill', [requiredSessionId(sessionId), normalizeBrowserCredentialId(credentialId)]),
     browserProfileImportSources: () => request('importSources', []),
     browserProfileImportStart: ([value]: unknown[]) =>
-      request('importStart', [normalizeBrowserImportRequest(value)], IMPORT_TIMEOUT_MS),
+      request('importStart', [normalizeRemoteBrowserImportRequest(value)], IMPORT_TIMEOUT_MS),
   };
 }

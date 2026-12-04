@@ -29,7 +29,7 @@ test('every parity call is validated, then forwarded to the window process', asy
   );
   assert.ok(requests.every(([method]) => BROWSER_REMOTE_METHODS.has(method)));
   assert.deepEqual(requests[6][1], [{ ...request, administratorApproved: false }]);
-  assert.ok(requests[6][2] > 60_000, 'an import may wait on the host administrator prompt');
+  assert.ok(requests[6][2] > 60_000, 'an import waits for the host to close Chrome');
   assert.deepEqual(requests[4][1], ['main-browser-a', CREDENTIAL]);
 });
 
@@ -41,6 +41,8 @@ test('invalid parity input never reaches the window process', () => {
   assert.throws(() => methods.browserHistorySearch(['x'.repeat(501)]), /history query/);
   assert.throws(() => methods.browserCredentialFill(['main-browser-a', 'nope']), /credential id/);
   assert.throws(() => methods.browserProfileImportStart([{ jobId: 'x' }]), /job id/);
+  const passwords = { jobId: 'job12345', sourceId: 'chrome', profileId: 'Default', items: ['passwords'], administratorApproved: true };
+  assert.throws(() => methods.browserProfileImportStart([passwords]), /items are invalid/);
   assert.equal(requests.length, 0);
   assert.throws(() => browserParityRemoteMethods(undefined).browserProfileImportSources([]), /unavailable/);
 });
@@ -54,7 +56,7 @@ test('the window end dispatches each method to the browser host', async () => {
         (_target, name) =>
         async (...args) => {
           calls.push([name, args]);
-          return name;
+          return name === 'browserImportSources' ? [] : name;
         },
     }
   );
@@ -74,4 +76,23 @@ test('the window end dispatches each method to the browser host', async () => {
     ['browserImportSources', []],
     ['releaseSession', ['main-browser-a']],
   ]);
+});
+
+test('a paired client is not offered saved passwords and cannot import them even past the daemon', async () => {
+  const imported = [];
+  const host = {
+    browserImportSources: async () => [
+      { id: 'chrome', name: 'Google Chrome', profiles: [], supports: { passwords: true, history: true } },
+    ],
+    browserImport: async (request) => imported.push(request),
+  };
+  const [source] = await runBrowserRemoteRequest(host, 'importSources', []);
+  assert.deepEqual(source.supports, { passwords: false, history: true });
+  assert.equal(source.supportReasons.passwords, 'local-only');
+  const request = { jobId: 'job12345', sourceId: 'chrome', profileId: 'Default', administratorApproved: true };
+  await assert.rejects(runBrowserRemoteRequest(host, 'importStart', [{ ...request, items: ['passwords'] }]), /items are invalid/);
+  await assert.rejects(runBrowserRemoteRequest(host, 'importStart', [{ ...request, items: ['passwords', 'history'] }]), /items are invalid/);
+  assert.deepEqual(imported, []);
+  await runBrowserRemoteRequest(host, 'importStart', [{ ...request, items: ['history'] }]);
+  assert.equal(imported.length, 1);
 });

@@ -700,16 +700,36 @@
         "jobId": "job-12345",
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": null
     },
     {
       "action": "importStart",
       "input": {
+        "jobId": "job-12345",
+        "sourceId": "chrome",
+        "profileId": "Default",
+        "items": ["passwords"]
+      },
+      "error": "Browser import items are invalid."
+    },
+    {
+      "action": "importStart",
+      "input": {
+        "jobId": "job-12345",
         "sourceId": "chrome",
         "profileId": "Default",
         "items": ["passwords", "history"]
+      },
+      "error": "Browser import items are invalid."
+    },
+    {
+      "action": "importStart",
+      "input": {
+        "sourceId": "chrome",
+        "profileId": "Default",
+        "items": ["history"]
       },
       "error": "Browser import job id is invalid."
     },
@@ -719,7 +739,7 @@
         "jobId": "",
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": "Browser import job id is invalid."
     },
@@ -729,7 +749,7 @@
         "jobId": 12345678,
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": null
     },
@@ -739,7 +759,7 @@
         "jobId": "job-12345",
         "sourceId": "",
         "profileId": "Default",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": "Browser import source id is invalid."
     },
@@ -748,7 +768,7 @@
       "input": {
         "jobId": "job-12345",
         "profileId": "Default",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": "Browser import source id is invalid."
     },
@@ -758,7 +778,7 @@
         "jobId": "job-12345",
         "sourceId": "chrome",
         "profileId": "",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": "Browser import profile id is invalid."
     },
@@ -767,7 +787,7 @@
       "input": {
         "jobId": "job-12345",
         "sourceId": "chrome",
-        "items": ["passwords", "history"]
+        "items": ["history"]
       },
       "error": "Browser import profile id is invalid."
     },
