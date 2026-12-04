@@ -78,7 +78,7 @@ interface DesktopIpcDependencies {
     BrowserHost,
     | 'browserImportSources'
     | 'browserImport'
-    | 'browserPasswordCsvImport'
+    | 'browserPasswordImport'
     | 'browserHistorySearch'
     | 'releaseSession'
     | 'setGuestActive'

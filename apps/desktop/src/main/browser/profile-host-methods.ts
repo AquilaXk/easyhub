@@ -1,4 +1,9 @@
-import { DESKTOP_IPC, type DesktopBrowserImportProgress } from '../../shared/contract';
+import {
+  DESKTOP_IPC,
+  type DesktopBrowserImportProgress,
+  type DesktopBrowserPasswordImportCommand,
+  type DesktopBrowserPasswordImportResults,
+} from '../../shared/contract';
 import type { BrowserCredentialFillResult, createBrowserCredentialFill } from './credential-autofill';
 import type { CredentialVault, VaultLoginSummary } from './credential-vault';
 import type { LinkedSignIn } from './linked-sign-in';
@@ -9,7 +14,6 @@ import type {
   BrowserImportRequest,
   BrowserImportResult,
   BrowserImportSource,
-  BrowserPasswordCsvResult,
   BrowserProfileImportService,
 } from './profile-import';
 import { type BrowserSessionRegistry, browserSessionId } from './session-registry';
@@ -70,11 +74,15 @@ export function createBrowserProfileHostMethods(options: {
       }
       return result;
     },
-    async browserPasswordCsvImport(filePath: string): Promise<BrowserPasswordCsvResult> {
+    async browserPasswordImport<Kind extends DesktopBrowserPasswordImportCommand['kind']>(
+      command: Extract<DesktopBrowserPasswordImportCommand, { kind: Kind }>,
+      chooseFile: () => Promise<string | null>
+    ): Promise<DesktopBrowserPasswordImportResults[Kind]> {
       try {
-        return await profileImporter.importPasswordsCsv(filePath);
+        return await profileImporter.passwordImport(command, chooseFile);
       } catch (error) {
-        options.onDiagnostic?.('browser-password-csv-import-failed', {
+        options.onDiagnostic?.('browser-password-import-failed', {
+          step: command.kind,
           error: error instanceof Error ? error.message : String(error),
         });
         throw error;

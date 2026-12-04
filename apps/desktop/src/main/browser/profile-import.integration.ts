@@ -139,7 +139,9 @@ async function seedChromeProfile(fixture: ImportFixture): Promise<void> {
       blacklisted_by_user INTEGER NOT NULL DEFAULT 0
     );
   `);
-  const insertLogin = logins.prepare('INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)');
+  const insertLogin = logins.prepare(
+    'INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)'
+  );
   insertLogin.run('https://accounts.example.test/', 'fixture-user', sealV10(key, 'fixture-password'));
   insertLogin.run('https://locked.example.test/', 'locked-user', Buffer.concat([Buffer.from('v20'), randomBytes(48)]));
   logins.close();
@@ -271,7 +273,7 @@ async function verifyVault(fixture: ImportFixture, expected: Array<[string, stri
 }
 
 /** Chrome's exported file: a quoted row is read, a damaged row is counted, and a
- *  login already in the vault has its password replaced. */
+ *  login already in the vault keeps its password until the person agrees to replace it. */
 async function verifyCsvImport(service: BrowserProfileImportService, fixture: ImportFixture): Promise<void> {
   const file = join(fixture.temporaryDirectory, 'Chrome Passwords.csv');
   await writeFile(
@@ -284,13 +286,32 @@ async function verifyCsvImport(service: BrowserProfileImportService, fixture: Im
       '',
     ].join('\r\n')
   );
-  assert.deepEqual(await service.importPasswordsCsv(file), { imported: 2, failed: 1 });
+  const none = async () => null;
+  const picked = await service.passwordImport({ kind: 'pick-file' }, async () => file);
+  assert.ok(picked.file);
+  const imported = await service.passwordImport(
+    { kind: 'import-file', token: picked.file.token, deleteAfter: true },
+    none
+  );
+  assert.deepEqual(
+    [imported.format, imported.added, imported.unchanged, imported.conflicts, imported.malformed, imported.deletion],
+    ['chrome', 1, 0, 1, 1, 'deleted']
+  );
+  assert.deepEqual(await service.passwordImport({ kind: 'resolve-conflicts', overwrite: true }, none), {
+    overwritten: 1,
+    canUndo: true,
+  });
   await verifyVault(fixture, [
     ['https://accounts.example.test/', 'fixture-user', 'fixture,password-2'],
     ['https://other.example.test/login', 'csv-user', 'csv-password'],
   ]);
   await writeFile(file, 'name,url,username,password\n"never closed,https://a.example.test/,u,p\n');
-  await assert.rejects(service.importPasswordsCsv(file), /inside a quoted field/);
+  const damaged = await service.passwordImport({ kind: 'pick-file' }, async () => file);
+  assert.ok(damaged.file);
+  await assert.rejects(
+    service.passwordImport({ kind: 'import-file', token: damaged.file.token, deleteAfter: false }, none),
+    /inside a quoted field/
+  );
 }
 
 /** A stored credential is offered only to the matching origin, and the plain

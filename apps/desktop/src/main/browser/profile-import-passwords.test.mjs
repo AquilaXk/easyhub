@@ -100,7 +100,7 @@ test('direct import reads v10 and legacy values, counts v20 and damaged ones, an
   const result = await service.importProfile(request(), (update) => progress.push(update));
   assert.deepEqual(result.counts, { passwords: 2, history: 0 });
   assert.deepEqual(result.errors, {});
-  assert.deepEqual(result.passwordReport, { skippedV20: 2, failed: 1 });
+  assert.deepEqual(result.passwordReport, { skippedV20: 2, failed: 1, unchanged: 0, conflicts: 0, canUndo: true });
   assert.deepEqual((await vaultRows()).sort(), [
     ['https://old.example.test', 'bob', 'chrome'],
     ['https://v10.example.test', 'alice', 'chrome'],
@@ -155,6 +155,12 @@ test('a failure to unlock the key fails the password item and leaves the vault a
   assert.deepEqual(await vaultRows(), []);
 });
 
+const none = async () => null;
+const importCsv = async (service, path, deleteAfter = false) => {
+  const { file } = await service.passwordImport({ kind: 'pick-file' }, async () => path);
+  return await service.passwordImport({ kind: 'import-file', token: file.token, deleteAfter }, none);
+};
+
 test('a Chrome CSV export is imported on any platform, with damaged rows counted', async (t) => {
   const { service, temp, vaultRows } = setup(t);
   const file = join(temp, 'Chrome Passwords.csv');
@@ -170,11 +176,16 @@ test('a Chrome CSV export is imported on any platform, with damaged rows counted
       '',
     ].join('\r\n')
   );
-  assert.deepEqual(await service.importPasswordsCsv(file), { imported: 2, failed: 1 });
+  const result = await importCsv(service, file);
+  assert.deepEqual(
+    [result.format, result.added, result.unchanged, result.conflicts, result.malformed, result.deletion],
+    ['chrome', 2, 0, 0, 1, 'not-requested']
+  );
   assert.deepEqual((await vaultRows()).sort(), [
     ['https://csv.example.test', 'alice', 'csv'],
     ['https://csv2.example.test', 'bob', 'csv'],
   ]);
+  assert.ok(existsSync(file), 'the file stays unless the person asked to delete it');
 });
 
 test('a hostile or wrong file is refused before anything is stored', async (t) => {
@@ -185,16 +196,29 @@ test('a hostile or wrong file is refused before anything is stored', async (t) =
     return path;
   };
   await assert.rejects(
-    service.importPasswordsCsv(bad('a.csv', 'name,url,username,password\n"open,https://a.test/,u,p')),
+    importCsv(service, bad('a.csv', 'name,url,username,password\n"open,https://a.test/,u,p')),
     /quoted field/
   );
-  await assert.rejects(service.importPasswordsCsv(bad('b.csv', 'x,y\n1,2\n')), /not a password export/);
-  await assert.rejects(service.importPasswordsCsv(bad('c.csv', Buffer.from([0x75, 0xff, 0xfe]))), /UTF-8/);
-  await assert.rejects(service.importPasswordsCsv(join(temp, 'missing.csv')), /ENOENT/);
+  await assert.rejects(
+    service.passwordImport({ kind: 'pick-file' }, async () => bad('b.csv', 'x,y\n1,2\n')),
+    /not a password export/
+  );
+  await assert.rejects(
+    service.passwordImport({ kind: 'pick-file' }, async () => bad('c.csv', Buffer.from([0x75, 0xff, 0xfe]))),
+    /not a password export/
+  );
+  await assert.rejects(
+    service.passwordImport({ kind: 'pick-file' }, async () => join(temp, 'missing.csv')),
+    /could not be found/
+  );
+  await assert.rejects(
+    service.passwordImport({ kind: 'import-file', token: 'f'.repeat(32), deleteAfter: false }, none),
+    /no longer available/
+  );
   assert.deepEqual(await vaultRows(), []);
 });
 
-test('only one import runs at a time, the CSV one included', async (t) => {
+test('only one import runs at a time, the file steps included', async (t) => {
   const { root, temp, request, data } = setup(t);
   let release;
   const gate = new Promise((resolve) => {
@@ -220,14 +244,46 @@ test('only one import runs at a time, the CSV one included', async (t) => {
   await inside;
   const file = join(temp, 'one.csv');
   writeFileSync(file, 'name,url,username,password\n');
-  await assert.rejects(slow.importPasswordsCsv(file), /already running/);
+  const picked = await slow.passwordImport({ kind: 'pick-file' }, async () => file).catch((error) => error);
+  assert.match(String(picked.message), /already running/);
   await assert.rejects(
     slow.importProfile(request(), () => {}),
     /already running/
   );
   release();
   await first;
-  assert.deepEqual(await slow.importPasswordsCsv(file), { imported: 0, failed: 0 });
+  const result = await importCsv(slow, file);
+  assert.deepEqual([result.added, result.malformed], [0, 0]);
+});
+
+test('the direct import and the CSV step share one session: same passwords are unchanged, different ones wait, undo takes both back', async (t) => {
+  const { service, temp, vaultRows, request } = setup(t);
+  const direct = await service.importProfile(request(), () => {});
+  assert.equal(direct.counts.passwords, 2);
+  const file = join(temp, 'rest.csv');
+  writeFileSync(
+    file,
+    [
+      'name,url,username,password,note',
+      'a,https://v10.example.test/,alice,pw-v10,',
+      'b,https://old.example.test/,bob,changed-pw,',
+      'c,https://locked.example.test/,carol,pw-locked,',
+      '',
+    ].join('\n')
+  );
+  const result = await importCsv(service, file, true);
+  assert.deepEqual(
+    [result.added, result.unchanged, result.conflicts, result.deletion, result.canUndo],
+    [1, 1, 1, 'deleted', true]
+  );
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(await service.passwordImport({ kind: 'resolve-conflicts', overwrite: false }, none), {
+    overwritten: 0,
+    canUndo: true,
+  });
+  assert.equal((await vaultRows()).length, 3);
+  assert.deepEqual(await service.passwordImport({ kind: 'undo' }, none), { removed: 3, restored: 0 });
+  assert.deepEqual(await vaultRows(), []);
 });
 
 test('clearing the imported data also removes what the retired cookie import left behind', async (t) => {
@@ -312,7 +368,7 @@ test('macOS imports v10 values through the Keychain password, from the standard 
     () => {}
   );
   assert.equal(result.counts.passwords, 1);
-  assert.deepEqual(result.passwordReport, { skippedV20: 0, failed: 1 });
+  assert.deepEqual(result.passwordReport, { skippedV20: 0, failed: 1, unchanged: 0, conflicts: 0, canUndo: true });
   assert.equal(keychainReads, 1, 'the Keychain is asked once per import');
   const rows = (await new CredentialVault({ userDataDirectory: data }).list()).map((row) => [row.origin, row.username]);
   assert.deepEqual(rows, [['https://mac.example.test', 'alice']]);

@@ -36,11 +36,15 @@ export interface DesktopBrowserImportProgress {
   error?: string;
 }
 
-/** What a password import left out: values Chrome 127+ binds to its own process (v20), which only
- *  Chrome's CSV export can bring in, and values that could not be read. */
+/** What a direct password import did and left: values Chrome 127+ binds to its own process (v20), which only
+ *  a password export (CSV) can bring in, values that could not be read, logins the vault already held with the
+ *  same password, and logins whose password differs from the vault's and wait for the person's decision. */
 export interface DesktopBrowserPasswordReport {
   skippedV20: number;
   failed: number;
+  unchanged: number;
+  conflicts: number;
+  canUndo: boolean;
 }
 
 export interface DesktopBrowserImportResult {
@@ -50,10 +54,58 @@ export interface DesktopBrowserImportResult {
   passwordReport?: DesktopBrowserPasswordReport;
 }
 
-/** Importing Chrome's exported password file; `failed` counts rows that were damaged or incomplete. */
-export interface DesktopBrowserPasswordCsvResult {
-  imported: number;
-  failed: number;
+/** The password export the person is about to import: an opaque token and the file's base name. The path stays in the
+ *  main process, so the page can never choose which file is read. */
+export interface DesktopBrowserPasswordFile {
+  token: string;
+  name: string;
+}
+
+export type DesktopBrowserPasswordGuideState = 'idle' | 'waiting' | 'found' | 'expired';
+
+/** Steps of the guided password import, sent from the Import dialog to the main process. */
+export type DesktopBrowserPasswordImportCommand =
+  /** Start watching the Downloads folder for the export (five minutes). */
+  | { kind: 'guide-start' }
+  | { kind: 'guide-status' }
+  /** Open Chrome on its password export page. */
+  | { kind: 'open-chrome' }
+  /** Choose the export in the system's file picker. */
+  | { kind: 'pick-file' }
+  /** The export was dropped on the dialog; `path` is the dropped file's native path. */
+  | { kind: 'use-dropped-file'; path: string }
+  | { kind: 'import-file'; token: string; deleteAfter: boolean }
+  /** Overwrite the logins whose password differs, or keep what is stored. */
+  | { kind: 'resolve-conflicts'; overwrite: boolean }
+  | { kind: 'undo' }
+  /** The dialog closed: stop watching and forget what could be undone. */
+  | { kind: 'close' };
+
+export interface DesktopBrowserPasswordFileImport {
+  /** Which password manager wrote the file. */
+  format: 'chrome' | 'firefox' | 'bitwarden' | '1password' | 'lastpass';
+  added: number;
+  unchanged: number;
+  /** Logins that now wait for `resolve-conflicts`, all steps together. */
+  conflicts: number;
+  /** Rows the file listed that were damaged or incomplete. */
+  malformed: number;
+  /** Whether the file was deleted as asked; `kept` when it had changed since it was read or could not be removed. */
+  deletion: 'deleted' | 'kept' | 'not-requested';
+  canUndo: boolean;
+}
+
+export interface DesktopBrowserPasswordImportResults {
+  'guide-start': { syncedFolder: boolean };
+  'guide-status': { state: DesktopBrowserPasswordGuideState; candidate?: DesktopBrowserPasswordFile };
+  'open-chrome': { opened: boolean; address: string };
+  /** `file` is null when the picker was cancelled. */
+  'pick-file': { file: DesktopBrowserPasswordFile | null };
+  'use-dropped-file': { file: DesktopBrowserPasswordFile };
+  'import-file': DesktopBrowserPasswordFileImport;
+  'resolve-conflicts': { overwritten: number; canUndo: boolean };
+  undo: { removed: number; restored: number };
+  close: Record<string, never>;
 }
 
 export interface DesktopBrowserHistoryEntry {

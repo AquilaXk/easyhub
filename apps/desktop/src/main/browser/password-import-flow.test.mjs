@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+registerHooks({
+  resolve(specifier, context, next) {
+    return specifier === 'electron'
+      ? {
+          url: 'data:text/javascript,export const app={getPath:()=>"",isPackaged:false};export const safeStorage={isEncryptionAvailable:()=>true,encryptString:(s)=>Buffer.from(s),decryptString:(b)=>String(b)};',
+          shortCircuit: true,
+        }
+      : next(specifier, context);
+  },
+});
+const { CredentialVault } = await import('./credential-vault.ts');
+const { PasswordImportFlow } = await import('./password-import-flow.ts');
+const { CSV_MAX_BYTES } = await import('./password-csv.ts');
+
+const seal = (text) => Buffer.from(text, 'utf8').reverse();
+const unseal = (buffer) => Buffer.from(buffer).reverse().toString('utf8');
+const EXPORT =
+  'name,url,username,password,note\nsite,https://a.test/,alice,csv-pw,\nsite,https://b.test/,bob,csv-pw-b,\n';
+const none = async () => null;
+
+function setup(t, { downloads = 'Downloads', vaultOverride } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'easyhub-flow-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const downloadsDirectory = join(root, downloads);
+  mkdirSync(downloadsDirectory, { recursive: true });
+  const real = new CredentialVault({ userDataDirectory: join(root, 'data'), seal, unseal });
+  mkdirSync(join(root, 'data'));
+  const vault = vaultOverride ? vaultOverride(real) : real;
+  const flow = new PasswordImportFlow({
+    downloadsDirectory,
+    vault,
+    seal,
+    unseal,
+    encryptionAvailable: () => true,
+    openChrome: async () => true,
+    env: {},
+  });
+  t.after(() => flow.close());
+  const file = (name, text = EXPORT) => {
+    const path = join(downloadsDirectory, name);
+    writeFileSync(path, text);
+    return path;
+  };
+  const pick = async (path) => (await flow.run({ kind: 'pick-file' }, async () => path)).file;
+  return { root, flow, vault: real, file, pick, downloadsDirectory };
+}
+
+test('the guide reports a synced Downloads folder and the Chrome address', async (t) => {
+  const { flow } = setup(t, { downloads: 'OneDrive' });
+  assert.deepEqual(await flow.run({ kind: 'guide-start' }, none), { syncedFolder: true });
+  assert.deepEqual(await flow.run({ kind: 'guide-status' }, none), { state: 'waiting' });
+  assert.deepEqual(await flow.run({ kind: 'open-chrome' }, none), {
+    opened: true,
+    address: 'chrome://password-manager/settings',
+  });
+  assert.deepEqual(await flow.run({ kind: 'close' }, none), {});
+  assert.deepEqual(await flow.run({ kind: 'guide-status' }, none), { state: 'idle' });
+  const plain = setup(t);
+  assert.deepEqual(await plain.flow.run({ kind: 'guide-start' }, none), { syncedFolder: false });
+});
+
+test('a failed Chrome launch is reported with the address to copy', async (t) => {
+  const { root } = setup(t);
+  const failing = new PasswordImportFlow({
+    downloadsDirectory: root,
+    vault: new CredentialVault({ userDataDirectory: root, seal, unseal }),
+    seal,
+    unseal,
+    encryptionAvailable: () => true,
+    openChrome: async () => false,
+  });
+  assert.deepEqual(await failing.run({ kind: 'open-chrome' }, none), {
+    opened: false,
+    address: 'chrome://password-manager/settings',
+  });
+});
+
+test('a picked file is checked, then imported once by its token, and deleted when asked', async (t) => {
+  const { flow, file, pick, vault } = setup(t);
+  const path = file('Chrome Passwords.csv');
+  assert.equal(await pick(null), null, 'a cancelled picker gives no file');
+  const picked = await pick(path);
+  assert.equal(picked.name, 'Chrome Passwords.csv');
+  assert.ok(!JSON.stringify(picked).includes(path));
+  const result = await flow.run({ kind: 'import-file', token: picked.token, deleteAfter: true }, none);
+  assert.deepEqual(result, {
+    format: 'chrome',
+    added: 2,
+    unchanged: 0,
+    conflicts: 0,
+    malformed: 0,
+    deletion: 'deleted',
+    canUndo: true,
+  });
+  assert.equal(existsSync(path), false);
+  assert.equal((await vault.list()).length, 2);
+  await assert.rejects(
+    flow.run({ kind: 'import-file', token: picked.token, deleteAfter: false }, none),
+    /no longer available/
+  );
+});
+
+test('the file stays when the person did not ask to delete it', async (t) => {
+  const { flow, file, pick } = setup(t);
+  const path = file('keep.csv');
+  const picked = await pick(path);
+  assert.equal(
+    (await flow.run({ kind: 'import-file', token: picked.token, deleteAfter: false }, none)).deletion,
+    'not-requested'
+  );
+  assert.equal(existsSync(path), true);
+});
+
+test('a file swapped for another one after it was read is not deleted', async (t) => {
+  let swap = () => {};
+  const { flow, file, pick, downloadsDirectory } = setup(t, {
+    vaultOverride: (real) => ({
+      mergeImportTracked: async (...args) => {
+        swap();
+        return real.mergeImportTracked(...args);
+      },
+      revertImport: (...args) => real.revertImport(...args),
+    }),
+  });
+  const path = file('export.csv');
+  const decoy = join(downloadsDirectory, 'decoy.csv');
+  writeFileSync(decoy, "the person's other file\n");
+  swap = () => renameSync(decoy, path);
+  const picked = await pick(path);
+  const result = await flow.run({ kind: 'import-file', token: picked.token, deleteAfter: true }, none);
+  assert.equal(result.added, 2);
+  assert.equal(result.deletion, 'kept');
+  assert.equal(readFileSync(path, 'utf8'), "the person's other file\n");
+});
+
+test('a dropped file goes through the same checks as a picked one', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { flow, file, root } = setup(t);
+  const drop = (path) => flow.run({ kind: 'use-dropped-file', path }, none);
+  assert.equal((await drop(file('dropped.csv'))).file.name, 'dropped.csv');
+  const real = join(root, 'real.csv');
+  writeFileSync(real, EXPORT);
+  symlinkSync(real, join(root, 'link.csv'));
+  await assert.rejects(drop(join(root, 'link.csv')), /regular file/);
+  await assert.rejects(drop(root), /regular file/);
+  await assert.rejects(drop(file('wrong.csv', 'a,b\n1,2\n')), /not a password export/);
+  const big = file('big.csv');
+  truncateSync(big, CSV_MAX_BYTES + 1);
+  await assert.rejects(drop(big), /too large/);
+  for (const bad of ['', 'x'.repeat(5000), 'a\0b', 42, null]) await assert.rejects(drop(bad), /could not be read/);
+});
+
+test('logins that differ wait, are overwritten only on request, and the import can be undone', async (t) => {
+  const { flow, file, pick, vault } = setup(t);
+  await vault.upsert({ origin: 'https://a.test', username: 'alice', password: 'old-pw', source: 'manual' });
+  const picked = await pick(file('export.csv'));
+  const result = await flow.run({ kind: 'import-file', token: picked.token, deleteAfter: false }, none);
+  assert.deepEqual([result.added, result.unchanged, result.conflicts], [1, 0, 1]);
+  assert.deepEqual(await flow.run({ kind: 'resolve-conflicts', overwrite: true }, none), {
+    overwritten: 1,
+    canUndo: true,
+  });
+  assert.deepEqual(await flow.run({ kind: 'undo' }, none), { removed: 1, restored: 1 });
+  assert.deepEqual(
+    (await vault.list()).map((row) => [row.username, row.source]),
+    [['alice', 'manual']]
+  );
+});
+
+test('closing the dialog drops the tokens and what could be undone', async (t) => {
+  const { flow, file, pick } = setup(t);
+  const picked = await pick(file('export.csv'));
+  await flow.run({ kind: 'close' }, none);
+  await assert.rejects(
+    flow.run({ kind: 'import-file', token: picked.token, deleteAfter: false }, none),
+    /no longer available/
+  );
+  assert.deepEqual(await flow.run({ kind: 'undo' }, none), { removed: 0, restored: 0 });
+});
+
+test('an import refuses to run without credential encryption', async (t) => {
+  const { root, file } = setup(t);
+  const flow = new PasswordImportFlow({
+    downloadsDirectory: root,
+    vault: new CredentialVault({ userDataDirectory: root, seal, unseal }),
+    seal,
+    unseal,
+    encryptionAvailable: () => false,
+  });
+  const path = file('export.csv');
+  const { file: picked } = await flow.run({ kind: 'pick-file' }, async () => path);
+  await assert.rejects(
+    flow.run({ kind: 'import-file', token: picked.token, deleteAfter: false }, none),
+    /encryption is unavailable/
+  );
+});

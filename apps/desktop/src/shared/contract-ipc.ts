@@ -159,7 +159,7 @@ export const DESKTOP_IPC = {
   browserProfileImportSources: 'easyhub:browser-profile-import-sources',
   browserProfileImportStart: 'easyhub:browser-profile-import-start',
   browserProfileImportProgress: 'easyhub:browser-profile-import-progress',
-  browserPasswordCsvImport: 'easyhub:browser-password-csv-import',
+  browserPasswordImport: 'easyhub:browser-password-import',
   browserHistorySearch: 'easyhub:browser-history-search',
   browserCredentialSuggestions: 'easyhub:browser-credential-suggestions',
   browserCredentialFill: 'easyhub:browser-credential-fill',

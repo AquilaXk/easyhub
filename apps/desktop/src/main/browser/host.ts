@@ -3,7 +3,8 @@ import { app, type BrowserWindow, type WebContents } from 'electron';
 
 import type {
   DesktopBrowserImportProgress,
-  DesktopBrowserPasswordCsvResult,
+  DesktopBrowserPasswordImportCommand,
+  DesktopBrowserPasswordImportResults,
   DesktopRemoteBrowserTab,
   DesktopBrowserViewportConfig,
   DesktopBrowserPageFrame,
@@ -168,8 +169,11 @@ export interface BrowserHost {
   configureGuestViewport(sessionId: string, webContentsId: number, config: DesktopBrowserViewportConfig): Promise<void>;
   browserImportSources(): Promise<BrowserImportSource[]>;
   browserImport(request: BrowserImportRequest): Promise<BrowserImportResult>;
-  /** Imports the Chrome password export (CSV) at `filePath`, a path this PC's picker returned. */
-  browserPasswordCsvImport(filePath: string): Promise<DesktopBrowserPasswordCsvResult>;
+  /** One step of the guided password import; `chooseFile` is this PC's file picker. */
+  browserPasswordImport<Kind extends DesktopBrowserPasswordImportCommand['kind']>(
+    command: Extract<DesktopBrowserPasswordImportCommand, { kind: Kind }>,
+    chooseFile: () => Promise<string | null>
+  ): Promise<DesktopBrowserPasswordImportResults[Kind]>;
   browserHistorySearch(query: string): Promise<BrowserHistoryEntry[]>;
   browserCredentialSuggestions(sessionId: string): Promise<BrowserCredentialSuggestion[]>;
   /** With `fillId`: a login takeover's card, into the page it was bound to. */

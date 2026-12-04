@@ -334,7 +334,7 @@ export const HOST_KEYS = {
     'browserProfileImportSources',
     'browserProfileImportStart',
     'onBrowserProfileImportProgress',
-    'browserPasswordCsvImport',
+    'browserPasswordImport',
     'browserHistorySearch',
     'browserCredentialSuggestions',
     'browserCredentialFill',

@@ -1,12 +1,12 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { readdir, readFile, rm, stat } from 'node:fs/promises';
+import { readdir, readFile, rm } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
 import { safeStorage } from 'electron';
 import { errorMessage } from '../error-message';
 import { clearPendingPauses, readVaultFile } from './credential-vault-file';
 import { CredentialVault, maskedCredentialLabel, secureOrigin } from './credential-vault';
-import { assertPasswordCsvSize, decodePasswordCsv, parsePasswordCsv } from './password-csv';
+import { PasswordImportFlow } from './password-import-flow';
 import { type ChromeValueScheme, readChromeLogins, windowsChromeScheme } from './chrome-login-data';
 import {
   createSecurityKeychainReader,
@@ -19,7 +19,11 @@ import { prepareChromeForImport } from './profile-import-chrome-close';
 import { type BrowserHistoryEntry, importChromeHistory } from './profile-import-history';
 import { requireSensitiveImportApproval } from './profile-import-approval';
 import { RETIRED_COOKIE_IMPORT_FILES } from './retired-import-files';
-import type { DesktopBrowserImportUnsupportedReason } from '../../shared/contract-browser';
+import type {
+  DesktopBrowserImportUnsupportedReason,
+  DesktopBrowserPasswordImportCommand,
+  DesktopBrowserPasswordImportResults,
+} from '../../shared/contract-browser';
 export type { BrowserHistoryEntry } from './profile-import-history';
 export { prepareChromeForImport } from './profile-import-chrome-close';
 
@@ -60,10 +64,14 @@ export interface BrowserImportProgress {
   error?: string;
 }
 
-/** What a password import left behind: Chrome 127+ values it cannot read (v20) and values it could not decode. */
+/** What a direct password import did: Chrome 127+ values it cannot read (v20), values it could not decode, logins the
+ *  vault already held, logins that differ from the vault's and wait for a decision, and whether it can be undone. */
 export interface BrowserPasswordImportReport {
   skippedV20: number;
   failed: number;
+  unchanged: number;
+  conflicts: number;
+  canUndo: boolean;
 }
 
 export interface BrowserImportResult {
@@ -71,13 +79,6 @@ export interface BrowserImportResult {
   counts: Record<BrowserImportItem, number>;
   errors: Partial<Record<BrowserImportItem, string>>;
   passwordReport?: BrowserPasswordImportReport;
-}
-
-/** The outcome of importing Chrome's exported password file. `failed` counts damaged rows: the wrong
- *  number of columns, or no address, username or password. */
-export interface BrowserPasswordCsvResult {
-  imported: number;
-  failed: number;
 }
 
 export interface BrowserCredentialSuggestion {
@@ -117,6 +118,10 @@ interface BrowserProfileImportOptions {
   dpapiUnprotect?: DpapiUnprotect;
   /** Test seam: the platform whose Chrome profile is read; Windows and macOS can import directly. */
   platform?: NodeJS.Platform;
+  /** Where Chrome saves its password export; watched while the guided step waits for it. */
+  downloadsDirectory?: string;
+  /** Test seam: opens Chrome on its password export page. */
+  openChromeExport?: () => Promise<boolean>;
   /** Test seam: macOS Keychain access, which only macOS can provide. */
   macKeychainPassword?: ReadKeychainPassword;
   /** Test seam: the home folder a macOS Chrome profile is found under. */
@@ -199,16 +204,26 @@ function chromeProfiles(userData: string, localState: ChromeLocalState): Browser
 
 export class BrowserProfileImportService {
   private readonly historyFile: string;
+  private readonly passwordFlow: PasswordImportFlow;
   private activeJobId = '';
 
   constructor(private readonly options: BrowserProfileImportOptions) {
     this.historyFile = join(options.userDataDirectory, 'browser-imported-history.json');
+    this.passwordFlow = new PasswordImportFlow({
+      downloadsDirectory: options.downloadsDirectory ?? join(this.home(), 'Downloads'),
+      vault: this.vault(),
+      seal: (plaintext) => safeStorage.encryptString(plaintext),
+      unseal: unsealVault,
+      encryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+      openChrome: options.openChromeExport,
+    });
   }
 
   /** Delete everything an import copied out of Chrome: the password vault,
    *  the history list and what earlier versions kept for the cookie import. */
   async clearImportedData(): Promise<void> {
     if (this.activeJobId) throw new Error('A browser import is running; clear its data after it finishes.');
+    this.passwordFlow.close();
     const root = this.options.userDataDirectory;
     // The vault's last-good copy and any damaged copy kept aside hold the same passwords.
     // Only a missing directory is empty; any other failure must not report the copies as gone.
@@ -489,28 +504,34 @@ export class BrowserProfileImportService {
       workDirectory: exactTemporaryJob(this.options.temporaryDirectory, `${jobId}-passwords`),
       scheme: this.valueScheme(),
     });
-    // Merge, never replace: a login Chrome no longer has stays, and a login
-    // saved from a chat or 설정 keeps everything but its password.
-    // Rows the vault leaves out (Android app logins, plain-HTTP sites) are not read failures and are not counted.
-    const count = await this.vault().mergeImport('chrome', found.entries);
-    return { count, report: { skippedV20: found.skippedV20, failed: found.failed } };
+    // Merge, never replace: a login Chrome no longer has stays, and a login saved from a chat or 설정 keeps
+    // everything but its password. Rows the vault leaves out (Android app logins, plain-HTTP sites) are not
+    // read failures and are not counted. A password that differs from the stored one waits for the person.
+    const step = await this.passwordFlow.session.apply('chrome', found.entries);
+    return {
+      count: step.added,
+      report: {
+        skippedV20: found.skippedV20,
+        failed: found.failed,
+        unchanged: step.unchanged,
+        conflicts: this.passwordFlow.session.conflictCount,
+        canUndo: this.passwordFlow.session.canUndo,
+      },
+    };
   }
 
-  /** Chrome's exported password file, on any platform: the user chose `filePath` in a native dialog. */
-  async importPasswordsCsv(filePath: string): Promise<BrowserPasswordCsvResult> {
+  /** One step of the guided password import; the file steps run alone, never beside a browser import. */
+  async passwordImport<Kind extends DesktopBrowserPasswordImportCommand['kind']>(
+    command: Extract<DesktopBrowserPasswordImportCommand, { kind: Kind }>,
+    chooseFile: () => Promise<string | null>
+  ): Promise<DesktopBrowserPasswordImportResults[Kind]> {
+    if (command.kind === 'guide-start' || command.kind === 'guide-status' || command.kind === 'close') {
+      return await this.passwordFlow.run(command, chooseFile);
+    }
     if (this.activeJobId) throw new Error('Another browser import is already running.');
-    this.activeJobId = 'password-csv';
+    this.activeJobId = 'password-file';
     try {
-      if (!safeStorage.isEncryptionAvailable()) throw new Error('Credential encryption is unavailable.');
-      assertPasswordCsvSize((await stat(filePath)).size);
-      const bytes = await readFile(filePath);
-      let parsed: ReturnType<typeof parsePasswordCsv>;
-      try {
-        parsed = parsePasswordCsv(decodePasswordCsv(bytes));
-      } finally {
-        bytes.fill(0);
-      }
-      return { imported: await this.vault().mergeImport('csv', parsed.entries), failed: parsed.malformed };
+      return await this.passwordFlow.run(command, chooseFile);
     } finally {
       this.activeJobId = '';
     }

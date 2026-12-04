@@ -1,10 +1,6 @@
 import type { WebContents } from 'electron';
 
-import {
-  DESKTOP_IPC,
-  MAIN_BROWSER_PAGE_PREFIX,
-  type DesktopBrowserViewportConfig,
-} from '../shared/contract';
+import { DESKTOP_IPC, MAIN_BROWSER_PAGE_PREFIX, type DesktopBrowserViewportConfig } from '../shared/contract';
 import { requiredSessionId } from './desktop-state';
 import type { BrowserHost } from './browser/host-types';
 import type { BrowserLoginPopup } from './browser/login-popup';
@@ -16,6 +12,7 @@ import {
   normalizeBrowserCredentialId,
   normalizeBrowserHistoryQuery,
   normalizeBrowserImportRequest,
+  normalizePasswordImportCommand,
 } from '../shared/remote-browser';
 
 interface BrowserIpcOptions {
@@ -24,7 +21,7 @@ interface BrowserIpcOptions {
     BrowserHost,
     | 'browserImportSources'
     | 'browserImport'
-    | 'browserPasswordCsvImport'
+    | 'browserPasswordImport'
     | 'browserHistorySearch'
     | 'setGuestActive'
     | 'browserPanelShown'
@@ -117,12 +114,7 @@ function requiredGuestId(value: unknown): number {
   return Number(value);
 }
 
-export function registerBrowserIpc({
-  handle,
-  browserHost,
-  browserLogin,
-  choosePasswordCsv,
-}: BrowserIpcOptions): void {
+export function registerBrowserIpc({ handle, browserHost, browserLogin, choosePasswordCsv }: BrowserIpcOptions): void {
   // Main-tab page ids are unique per tab instance. Once released, a late frame
   // or control request (still queued in the renderer, or already awaiting page
   // creation) must not recreate the page, so the id stays closed.
@@ -299,13 +291,12 @@ export function registerBrowserIpc({
     if (!browserHost) throw new Error('Browser profile import is unavailable in this app surface.');
     return browserHost.browserImport(normalizeBrowserImportRequest(value));
   });
-  handle(DESKTOP_IPC.browserPasswordCsvImport, async () => {
+  handle(DESKTOP_IPC.browserPasswordImport, (_event, value) => {
     if (!browserHost || !choosePasswordCsv) {
       throw new Error('Browser profile import is unavailable in this app surface.');
     }
-    // The renderer never names the file: the path comes from this PC's own picker.
-    const filePath = await choosePasswordCsv();
-    return filePath ? browserHost.browserPasswordCsvImport(filePath) : null;
+    // The renderer names no file except a dropped one, which main checks as it checks a picked one.
+    return browserHost.browserPasswordImport(normalizePasswordImportCommand(value), choosePasswordCsv);
   });
   handle(DESKTOP_IPC.browserHistorySearch, (_event, query) => {
     if (!browserHost) throw new Error('Browser history is unavailable in this app surface.');

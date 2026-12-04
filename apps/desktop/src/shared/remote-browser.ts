@@ -2,6 +2,7 @@ import { normalizeBrowserPageControl } from './browser-page-control';
 import { MAIN_BROWSER_PAGE_PREFIX } from './contract-browser';
 import type {
   DesktopBrowserImportRequest,
+  DesktopBrowserPasswordImportCommand,
   DesktopRemoteBrowserControl,
   DesktopRemoteBrowserPageInput,
   DesktopRemoteBrowserStreamOptions,
@@ -179,22 +180,67 @@ export function normalizeBrowserCredentialId(value: unknown): string {
 
 const LOCAL_IMPORT_ITEMS: readonly DesktopBrowserImportRequest['items'][number][] = ['passwords', 'history'];
 /** A paired client may import history only: a password import copies the host's saved passwords, and nobody at the
- *  host confirms a client's request, so it stays a local act of the desktop's own dialog. */
+ *  host confirms a client's request, so it stays a local act of the desktop's own dialog. Exactly one item, as the
+ *  core's check (`browser_validate.rs`) allows. */
 const REMOTE_IMPORT_ITEMS: readonly DesktopBrowserImportRequest['items'][number][] = ['history'];
+const REMOTE_IMPORT_MAX_ITEMS = 1;
 
 /** The request of the desktop's own dialog (ipc-browser.ts). */
 export function normalizeBrowserImportRequest(value: unknown): DesktopBrowserImportRequest {
-  return normalizeImportRequest(value, LOCAL_IMPORT_ITEMS);
+  return normalizeImportRequest(value, LOCAL_IMPORT_ITEMS, LOCAL_IMPORT_ITEMS.length);
 }
 
 /** The request of a paired client (the host's command and remote entries). */
 export function normalizeRemoteBrowserImportRequest(value: unknown): DesktopBrowserImportRequest {
-  return normalizeImportRequest(value, REMOTE_IMPORT_ITEMS);
+  return normalizeImportRequest(value, REMOTE_IMPORT_ITEMS, REMOTE_IMPORT_MAX_ITEMS);
+}
+
+const PASSWORD_IMPORT_KINDS: readonly DesktopBrowserPasswordImportCommand['kind'][] = [
+  'guide-start',
+  'guide-status',
+  'open-chrome',
+  'pick-file',
+  'use-dropped-file',
+  'import-file',
+  'resolve-conflicts',
+  'undo',
+  'close',
+];
+const DROPPED_PATH_MAX_CHARS = 4_096;
+
+/** A step of the desktop's own guided password import (ipc-browser.ts). Only the dialog on this PC sends one. */
+export function normalizePasswordImportCommand(value: unknown): DesktopBrowserPasswordImportCommand {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('Password import command must be an object.');
+  }
+  const input = value as Record<string, unknown>;
+  const kind = PASSWORD_IMPORT_KINDS.find((candidate) => candidate === input.kind);
+  if (!kind) throw new TypeError('Password import step is invalid.');
+  if (kind === 'use-dropped-file') {
+    const path = input.path;
+    if (typeof path !== 'string' || !path || path.length > DROPPED_PATH_MAX_CHARS || path.includes('\0')) {
+      throw new TypeError('Dropped file path is invalid.');
+    }
+    return { kind, path };
+  }
+  if (kind === 'import-file') {
+    if (typeof input.token !== 'string' || !/^[0-9a-f]{32}$/.test(input.token)) {
+      throw new TypeError('Password file token is invalid.');
+    }
+    if (typeof input.deleteAfter !== 'boolean') throw new TypeError('Password file delete choice is invalid.');
+    return { kind, token: input.token, deleteAfter: input.deleteAfter };
+  }
+  if (kind === 'resolve-conflicts') {
+    if (typeof input.overwrite !== 'boolean') throw new TypeError('Password conflict choice is invalid.');
+    return { kind, overwrite: input.overwrite };
+  }
+  return { kind } as DesktopBrowserPasswordImportCommand;
 }
 
 function normalizeImportRequest(
   value: unknown,
-  allowed: readonly DesktopBrowserImportRequest['items'][number][]
+  allowed: readonly DesktopBrowserImportRequest['items'][number][],
+  maxItems: number
 ): DesktopBrowserImportRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError('Browser import request must be an object.');
@@ -207,7 +253,11 @@ function normalizeImportRequest(
   if (!/^[a-zA-Z0-9_-]{8,120}$/.test(jobId)) throw new TypeError('Browser import job id is invalid.');
   if (!sourceId || sourceId.length > 100) throw new TypeError('Browser import source id is invalid.');
   if (!profileId || profileId.length > 200) throw new TypeError('Browser import profile id is invalid.');
-  if (!items.length || items.length > allowed.length || items.some((item) => !(allowed as readonly string[]).includes(item))) {
+  if (
+    !items.length ||
+    items.length > maxItems ||
+    items.some((item) => !(allowed as readonly string[]).includes(item))
+  ) {
     throw new TypeError('Browser import items are invalid.');
   }
   return {

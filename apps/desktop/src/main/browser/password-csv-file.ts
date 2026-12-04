@@ -2,8 +2,8 @@
 // path is never trusted: it must be a regular file (no link, junction or device), no larger than the
 // cap, and start with a known export header. Reading goes through one open handle that is checked
 // against what was inspected, and deleting re-checks the file's identity right before the unlink.
-import { constants } from 'node:fs';
-import { type BigIntStats, lstat, open, unlink } from 'node:fs/promises';
+import { type BigIntStats, constants } from 'node:fs';
+import { lstat, open, unlink } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { CSV_MAX_BYTES, type PasswordCsvFormat, sniffPasswordCsvFormat } from './password-csv';
 

@@ -75,32 +75,59 @@ test('a released page id is forgotten once the renderer that released it is gone
   await call(DESKTOP_IPC.browserPageFrame, id);
 });
 
-test('the password CSV import runs on the file this PC picked, and a cancelled picker imports nothing', async () => {
-  const imported = [];
-  const picks = ['/home/me/Chrome Passwords.csv', null];
+test("a password import step reaches the host as a checked command with this PC's picker", async () => {
+  const seen = [];
+  const choose = async () => '/home/me/Chrome Passwords.csv';
   const { call } = setup(
     {
-      browserPasswordCsvImport: async (path) => {
-        imported.push(path);
-        return { imported: 2, failed: 0 };
+      browserPasswordImport: async (command, chooseFile) => {
+        seen.push([command, chooseFile === choose]);
+        return { file: null };
       },
     },
-    { choosePasswordCsv: async () => picks.shift() }
+    { choosePasswordCsv: choose }
   );
-  assert.deepEqual(await call(DESKTOP_IPC.browserPasswordCsvImport), { imported: 2, failed: 0 });
-  assert.equal(await call(DESKTOP_IPC.browserPasswordCsvImport), null);
-  assert.deepEqual(imported, ['/home/me/Chrome Passwords.csv']);
+  await call(DESKTOP_IPC.browserPasswordImport, { kind: 'pick-file', path: '/etc/passwd', extra: 1 });
+  await call(DESKTOP_IPC.browserPasswordImport, {
+    kind: 'import-file',
+    token: 'a'.repeat(32),
+    deleteAfter: true,
+    path: '/etc/passwd',
+  });
+  assert.deepEqual(seen, [
+    [{ kind: 'pick-file' }, true],
+    [{ kind: 'import-file', token: 'a'.repeat(32), deleteAfter: true }, true],
+  ]);
 });
 
-test('the renderer cannot name the CSV file, and a surface without a picker refuses the import', async () => {
-  const imported = [];
-  const withPicker = setup(
-    { browserPasswordCsvImport: async (path) => imported.push(path) },
+test('malformed password import commands never reach the host', async () => {
+  const seen = [];
+  const { call } = setup(
+    { browserPasswordImport: async (command) => seen.push(command) },
     { choosePasswordCsv: async () => null }
   );
-  await withPicker.call(DESKTOP_IPC.browserPasswordCsvImport, '/etc/passwd');
-  assert.deepEqual(imported, []);
-  const without = setup({ browserPasswordCsvImport: async (path) => imported.push(path) });
-  await assert.rejects(async () => without.call(DESKTOP_IPC.browserPasswordCsvImport), /unavailable/);
-  assert.deepEqual(imported, []);
+  for (const bad of [
+    undefined,
+    null,
+    [],
+    'close',
+    { kind: 'delete-everything' },
+    { kind: 'import-file', token: 'not-hex', deleteAfter: true },
+    { kind: 'import-file', token: 'a'.repeat(32) },
+    { kind: 'resolve-conflicts', overwrite: 'yes' },
+    { kind: 'use-dropped-file', path: '' },
+    { kind: 'use-dropped-file', path: 'a\0b' },
+    { kind: 'use-dropped-file', path: 'x'.repeat(5000) },
+    { kind: 'use-dropped-file', path: 7 },
+  ]) {
+    await assert.rejects(async () => call(DESKTOP_IPC.browserPasswordImport, bad), TypeError, JSON.stringify(bad));
+  }
+  assert.deepEqual(seen, []);
+});
+
+test('a surface without a picker refuses the password import', async () => {
+  const seen = [];
+  const without = setup({ browserPasswordImport: async (command) => seen.push(command) });
+  await assert.rejects(async () => without.call(DESKTOP_IPC.browserPasswordImport, { kind: 'close' }), /unavailable/);
+  assert.deepEqual(seen, []);
 });

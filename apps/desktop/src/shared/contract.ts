@@ -109,7 +109,8 @@ import type {
   DesktopBrowserImportRequest,
   DesktopBrowserImportResult,
   DesktopBrowserImportSource,
-  DesktopBrowserPasswordCsvResult,
+  DesktopBrowserPasswordImportCommand,
+  DesktopBrowserPasswordImportResults,
   DesktopBrowserOpenRequest,
   DesktopBrowserPageControl,
   DesktopBrowserPageFrame,
@@ -1209,9 +1210,12 @@ export interface DesktopApi {
   browserProfileImportSources?(): Promise<DesktopBrowserImportSource[]>;
   browserProfileImportStart?(request: DesktopBrowserImportRequest): Promise<DesktopBrowserImportResult>;
   onBrowserProfileImportProgress?(listener: (progress: DesktopBrowserImportProgress) => void): () => void;
-  /** Opens this PC's file picker and imports the Chrome password export (CSV) it chose; null when
-   *  the picker was cancelled. This PC only; absent in a paired remote client. */
-  browserPasswordCsvImport?(): Promise<DesktopBrowserPasswordCsvResult | null>;
+  /** The guided password import: Chrome's direct read leaves what only a password export (CSV) can bring in, and
+   *  these steps watch for that export, import it, settle logins whose password differs and undo the import.
+   *  This PC only; absent in a paired remote client. */
+  browserPasswordImport?<Kind extends DesktopBrowserPasswordImportCommand['kind']>(
+    command: Extract<DesktopBrowserPasswordImportCommand, { kind: Kind }>
+  ): Promise<DesktopBrowserPasswordImportResults[Kind]>;
   browserHistorySearch?(query: string): Promise<DesktopBrowserHistoryEntry[]>;
   /** Current session's Browser Use page only. Passwords never cross this API. */
   browserCredentialSuggestions?(sessionId: string): Promise<DesktopBrowserCredentialSuggestion[]>;
