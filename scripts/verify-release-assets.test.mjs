@@ -5,36 +5,28 @@ import test from 'node:test';
 
 import {
   validateGraphManifest,
-  validatePatchManifest,
   validateRuntimeManifest,
-  validateSpawnManifest,
   verifyAssetDownloads,
 } from './verify-release-assets.mjs';
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const TOOLS = 'src/runtime/agent/orchestrator/tools';
 
-test('the bundled patch, graph, spawn and runtime manifests are what a release may ship', async () => {
-  const [patch, graph, spawn, runtime, patchCargo, spawnCargo, pkg] = await Promise.all([
-    read(`${TOOLS}/patch-manifest.json`),
+test('the bundled graph and runtime manifests are what a release may ship', async () => {
+  const [graph, runtime, pkg] = await Promise.all([
     read(`${TOOLS}/graph-manifest.json`),
-    read(`${TOOLS}/spawn-manifest.json`),
     read('src/runtime/memory/data/runtime-manifest.json'),
-    read('native/easyhub-patch/Cargo.toml'),
-    read('native/easyhub-spawn/Cargo.toml'),
     read('package.json'),
   ]);
-  validatePatchManifest(JSON.parse(patch), patchCargo);
   validateGraphManifest(JSON.parse(graph), JSON.parse(pkg));
-  validateSpawnManifest(JSON.parse(spawn), spawnCargo);
   validateRuntimeManifest(JSON.parse(runtime));
 });
 
 test('a manifest that points an asset away from its own release is refused', async () => {
-  const manifest = JSON.parse(await read(`${TOOLS}/spawn-manifest.json`));
-  const cargo = await read('native/easyhub-spawn/Cargo.toml');
-  manifest.assets['linux-x64'].url = 'https://example.com/easyhub-spawn-linux-x64';
-  assert.throws(() => validateSpawnManifest(manifest, cargo), /linux-x64: spawn asset URL must be/);
+  const manifest = JSON.parse(await read(`${TOOLS}/graph-manifest.json`));
+  const pkg = JSON.parse(await read('package.json'));
+  manifest.assets['linux-x64'].url = 'https://example.com/easyhub-graph-linux-x64';
+  assert.throws(() => validateGraphManifest(manifest, pkg), /linux-x64: graph asset URL must be/);
 });
 
 const body = (text) => ({ ok: true, status: 200, body: new Response(text).body });

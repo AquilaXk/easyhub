@@ -8,21 +8,15 @@ import {
   OPTIONAL_NATIVE_TOOL_PLATFORM_KEYS,
 } from './native-tool-download.mjs';
 
-export const PATCH_PLATFORMS = nativeToolPlatformAssets('patch');
 export const GRAPH_PLATFORMS = nativeToolPlatformAssets('graph');
-export const SPAWN_PLATFORMS = nativeToolPlatformAssets('spawn');
 
 const RUNTIME_PLATFORMS = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win32-x64'];
 const STRICT_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const SHA256 = /^[a-f0-9]{64}$/i;
 const MAX_ASSET_BYTES = 256 * 1024 * 1024;
 const MAX_DOWNLOAD_TIMEOUT_MS = 300_000;
-const PATCH_MANIFEST_PATH = 'src/runtime/agent/orchestrator/tools/patch-manifest.json';
-const PATCH_CARGO_PATH = 'native/easyhub-patch/Cargo.toml';
 const RUNTIME_MANIFEST_PATH = 'src/runtime/memory/data/runtime-manifest.json';
 const GRAPH_MANIFEST_PATH = 'src/runtime/agent/orchestrator/tools/graph-manifest.json';
-const SPAWN_MANIFEST_PATH = 'src/runtime/agent/orchestrator/tools/spawn-manifest.json';
-const SPAWN_CARGO_PATH = 'native/easyhub-spawn/Cargo.toml';
 const PACKAGE_PATH = 'package.json';
 
 function assertPlainObject(value, label) {
@@ -89,43 +83,6 @@ function assertAssetSha256(value, platform, kind) {
   if (typeof value !== 'string' || !SHA256.test(value)) {
     throw new Error(`${platform}: invalid ${kind} asset sha256`);
   }
-}
-
-export function validatePatchManifest(manifest, cargoToml) {
-  assertToolManifestEnvelope(manifest, 'Patch');
-  assertPlainObject(manifest.assets, 'Patch manifest assets');
-  const files = toolPlatformFiles('patch', PATCH_PLATFORMS, manifest.assets, 'Patch manifest assets');
-
-  let inPackage = false;
-  let cargoVersion;
-  for (const line of String(cargoToml).split(/\r?\n/)) {
-    const section = line.match(/^\s*\[([^\]]+)\]\s*$/)?.[1];
-    if (section) {
-      inPackage = section === 'package';
-      continue;
-    }
-    if (inPackage) {
-      const version = line.match(/^\s*version\s*=\s*"([^"]+)"\s*$/)?.[1];
-      if (version) {
-        cargoVersion = version;
-        break;
-      }
-    }
-  }
-  if (!cargoVersion) throw new Error('Could not read [package] version from native/easyhub-patch/Cargo.toml');
-  if (cargoVersion !== manifest.version) {
-    throw new Error(`Patch Cargo version ${cargoVersion} does not match manifest version ${manifest.version}`);
-  }
-
-  for (const [platform, filename] of Object.entries(files)) {
-    const asset = manifest.assets[platform];
-    assertPlainObject(asset, `Patch asset ${platform}`);
-    assertExactKeys(asset, ['url', 'sha256'], `Patch asset ${platform}`);
-    const expectedPath = `/AquilaXk/easyhub/releases/download/patch-v${manifest.version}/${filename}`;
-    assertParsedGithubAssetUrl(asset.url, platform, 'patch', expectedPath);
-    assertAssetSha256(asset.sha256, platform, 'patch');
-  }
-  return manifest;
 }
 
 export function validateRuntimeManifest(manifest) {
@@ -196,33 +153,6 @@ export function validateGraphManifest(manifest, packageJson) {
     assertAssetSha256(asset.sha256, platform, 'graph');
   }
   return manifest;
-}
-
-/** A tool manifest pinned to its crate's Cargo version: every asset at the
- *  `<kind>-v<version>` release URL. */
-function validateCargoPinnedManifest(kind, label, platforms, manifest, cargoToml) {
-  assertToolManifestEnvelope(manifest, label);
-  const cargoVersion = String(cargoToml).match(/^\s*version\s*=\s*"([^"]+)"\s*$/m)?.[1];
-  if (cargoVersion !== manifest.version) {
-    throw new Error(
-      `${label} Cargo version ${cargoVersion || '(missing)'} does not match manifest version ${manifest.version}`
-    );
-  }
-  assertPlainObject(manifest.assets, `${label} manifest assets`);
-  const files = toolPlatformFiles(kind, platforms, manifest.assets, `${label} manifest assets`);
-  for (const [platform, filename] of Object.entries(files)) {
-    const asset = manifest.assets[platform];
-    assertPlainObject(asset, `${label} asset ${platform}`);
-    assertExactKeys(asset, ['url', 'sha256'], `${label} asset ${platform}`);
-    const expected = `https://github.com/AquilaXk/easyhub/releases/download/${kind}-v${manifest.version}/${filename}`;
-    if (asset.url !== expected) throw new Error(`${platform}: ${kind} asset URL must be ${expected}`);
-    assertAssetSha256(asset.sha256, platform, kind);
-  }
-  return manifest;
-}
-
-export function validateSpawnManifest(manifest, cargoToml) {
-  return validateCargoPinnedManifest('spawn', 'Spawn', SPAWN_PLATFORMS, manifest, cargoToml);
 }
 
 async function downloadAndVerify(label, asset, fetchImpl, timeoutMs, maxAssetBytes) {
@@ -305,37 +235,22 @@ export async function verifyAssetDownloads(
 }
 
 export async function verifyReleaseAssets({
-  patchManifestPath = PATCH_MANIFEST_PATH,
-  cargoPath = PATCH_CARGO_PATH,
   runtimeManifestPath = RUNTIME_MANIFEST_PATH,
   graphManifestPath = GRAPH_MANIFEST_PATH,
-  spawnManifestPath = SPAWN_MANIFEST_PATH,
-  spawnCargoPath = SPAWN_CARGO_PATH,
   packagePath = PACKAGE_PATH,
   downloadOptions,
 } = {}) {
-  const [patchSource, cargoToml, runtimeSource, graphSource, spawnSource, spawnCargo, packageSource] =
-    await Promise.all([
-      readFile(patchManifestPath, 'utf8'),
-      readFile(cargoPath, 'utf8'),
-      readFile(runtimeManifestPath, 'utf8'),
-      readFile(graphManifestPath, 'utf8'),
-      readFile(spawnManifestPath, 'utf8'),
-      readFile(spawnCargoPath, 'utf8'),
-      readFile(packagePath, 'utf8'),
-    ]);
-  const patchManifest = validatePatchManifest(JSON.parse(patchSource), cargoToml);
+  const [runtimeSource, graphSource, packageSource] = await Promise.all([
+    readFile(runtimeManifestPath, 'utf8'),
+    readFile(graphManifestPath, 'utf8'),
+    readFile(packagePath, 'utf8'),
+  ]);
   const runtimeManifest = validateRuntimeManifest(JSON.parse(runtimeSource));
   const graphManifest = validateGraphManifest(JSON.parse(graphSource), JSON.parse(packageSource));
-  const spawnManifest = validateSpawnManifest(JSON.parse(spawnSource), spawnCargo);
-  await verifyAssetDownloads(patchManifest.assets, downloadOptions);
-  console.log(`Verified all bundled patch assets for patch-v${patchManifest.version}.`);
   await verifyAssetDownloads(runtimeManifest.assets, downloadOptions);
   console.log(`Verified all bundled runtime assets for ${runtimeManifest.release_tag}.`);
   await verifyAssetDownloads(graphManifest.assets, downloadOptions);
   console.log(`Verified all bundled graph assets for graph-v${graphManifest.version}.`);
-  await verifyAssetDownloads(spawnManifest.assets, downloadOptions);
-  console.log(`Verified all bundled spawn assets for spawn-v${spawnManifest.version}.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

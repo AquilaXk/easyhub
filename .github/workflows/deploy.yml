@@ -222,10 +222,7 @@ jobs:
           // The graph search binary is the one native tool still released on
           // its own. easyhub-patch and easyhub-spawn are libraries of the core
           // (the Rust workspace links them; nothing starts a binary of theirs),
-          // so no release is cut for them. Their last releases and manifests
-          // stay as published: an installed app of an older version fetches
-          // patch-manifest.json from the default branch and the patch-v / spawn-v
-          // release assets it names.
+          // so no release is cut for them and no manifest pins them.
           const graph = component({
             name: 'graph',
             manifestPath: 'src/runtime/agent/orchestrator/tools/graph-manifest.json',
