@@ -4,14 +4,14 @@
 # corrupt-tarball rejection, fresh-extract boot, double-boot port handling,
 # stale-cache version-skew detection.
 #
-# Env: TAG=runtime-v0.4.0 OS=linux|darwin ARCH=x64|arm64
+# Env: TAG=runtime-v0.1.0 OS=linux|darwin ARCH=x64|arm64
 #      RUNTIME_RELEASE_REPOSITORY — override repo (default AquilaXk/easyhub)
 #      RUNTIME_SMOKE_INPUT — use the staged tarball and sidecar instead of the public URL
 #      RUNTIME_SMOKE_OUTPUT — retain the exact pair that passed, for release recovery
 
 set -euo pipefail
 
-TAG="${TAG:-runtime-v0.4.1}"
+TAG="${TAG:-runtime-v0.1.0}"
 OS="${OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
 ARCH="${ARCH:-$(uname -m | sed 's/x86_64/x64/')}"
 PG_VER="16.4"

@@ -139,7 +139,7 @@ function Stage-EasyHubWindowsPgRuntime {
     $PlpgsqlAssets | Copy-Item -Destination $RuntimeExtensionDir -Force
 
     # pg_trgm ships with the runtime: memory recall's hybrid trigram CTEs and
-    # transcript inserts depend on it (runtime-v0.4.0 omitted it and every
+    # transcript inserts depend on it (an earlier runtime omitted it and every
     # memory write/recall failed with 'could not access file "$libdir/pg_trgm"').
     $PgTrgmAssets = @(Get-ChildItem -Path "$SourceShare\extension\pg_trgm*" -File)
     if ($PgTrgmAssets.Count -eq 0) {

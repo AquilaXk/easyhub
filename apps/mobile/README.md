@@ -180,7 +180,7 @@ with it (a revoked signature fails processing with ITMS-90035).
    app; the host sender needs a service-account key to call FCM HTTP v1.
 5. **Android**: keep the release keystore safe — updates must be signed by the
    same key. First install is a sideload (allow "install unknown apps").
-6. Optional first release: `git tag mobile-v1.0.0 && git push origin mobile-v1.0.0`
+6. Optional first release: `git tag mobile-v0.1.0 && git push origin mobile-v0.1.0`
    (or run either workflow manually).
 
 ## Known limits

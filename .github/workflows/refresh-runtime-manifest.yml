@@ -7,7 +7,7 @@ on:
         description: PostgreSQL runtime tag to refresh or rebuild
         required: true
         type: string
-        default: runtime-v0.4.1
+        default: runtime-v0.1.0
       force_rebuild:
         description: Build and smoke a new runtime set even when the shipped set is unchanged
         type: boolean

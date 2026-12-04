@@ -1,6 +1,6 @@
 {
   "name": "@easyhub/desktop",
-  "version": "1.5.3",
+  "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0",
   "description": "EasyHub desktop host for Windows, macOS, and Linux",

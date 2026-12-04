@@ -158,7 +158,7 @@ test('voice runtime build identity is stable and merge preserves model metadata'
     ])
   );
   const current = {
-    version: '1.8.4',
+    version: '0.0.1',
     source: 'old',
     model: { id: 'standard' },
     ffmpeg: { version: 'b6.1.1' },

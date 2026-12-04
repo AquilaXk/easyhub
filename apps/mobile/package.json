@@ -1,6 +1,6 @@
 {
   "name": "@easyhub/mobile",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "EasyHub phone app: a thin Capacitor shell (iOS + Android) around the relay web app, with native APNs/FCM push.",

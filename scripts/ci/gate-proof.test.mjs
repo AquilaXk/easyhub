@@ -8,15 +8,15 @@ const patch = (path, ...lines) =>
 
 test('a release stamp is version lines and dated changelog headings, and nothing else', () => {
   const stamp = [
-    patch('package.json', '-  "version": "1.5.2",', '+  "version": "1.5.3",'),
+    patch('package.json', '-  "version": "0.1.0",', '+  "version": "0.1.1",'),
     patch(
       'native/core/Cargo.toml',
-      '-version = "1.5.2" # == root package.json version',
-      '+version = "1.5.3" # == root package.json version'
+      '-version = "0.1.0" # == root package.json version',
+      '+version = "0.1.1" # == root package.json version'
     ),
-    patch('native/core/Cargo.lock', '-version = "1.5.2"', '+version = "1.5.3"'),
-    patch('CHANGELOG.md', '+', '+## v1.5.3 - 2026-12-02'),
-    patch('changelog/ko.md', '+', '+## v1.5.3 - 2026-12-02'),
+    patch('native/core/Cargo.lock', '-version = "0.1.0"', '+version = "0.1.1"'),
+    patch('CHANGELOG.md', '+', '+## v0.1.1 - 2026-12-02'),
+    patch('changelog/ko.md', '+', '+## v0.1.1 - 2026-12-02'),
   ].join('\n');
   const names = ['package.json', 'native/core/Cargo.toml', 'native/core/Cargo.lock', 'CHANGELOG.md', 'changelog/ko.md']
     .map((path) => `M\t${path}`)

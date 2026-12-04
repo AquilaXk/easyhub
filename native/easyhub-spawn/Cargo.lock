@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-protocol"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "easyhub-js",
  "easyhub-protocol",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-api"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-image-egress"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "easyhub-workspace-hack",
  "sha2 0.10.9",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-js"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-protocol"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "easyhub-js",
  "easyhub-workspace-hack",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-rt"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "arc-swap",
  "easyhub-workspace-hack",

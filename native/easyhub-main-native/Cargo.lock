@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-browser-rules"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "easyhub-js",
  "url",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-js"
-version = "1.5.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",

@@ -7,7 +7,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$Tag = if ($env:TAG) { $env:TAG }  else { 'runtime-v0.4.1' }
+$Tag = if ($env:TAG) { $env:TAG }  else { 'runtime-v0.1.0' }
 # $env:OS is 'Windows_NT' on Windows (not a runtime platform name); map it.
 $Os = if ($env:OS -and $env:OS -ne 'Windows_NT') { $env:OS } else { 'win32' }
 $Arch = if ($env:ARCH) { $env:ARCH } else { 'x64' }

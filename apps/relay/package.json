@@ -1,6 +1,6 @@
 {
   "name": "@easyhub/relay",
-  "version": "1.5.3",
+  "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0",
   "description": "EasyHub remote relay: pairs phone clients with a desktop over outbound WebSockets.",

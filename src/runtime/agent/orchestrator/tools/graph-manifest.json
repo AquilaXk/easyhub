@@ -1,29 +1,29 @@
 {
-  "version": "0.1.37",
+  "version": "0.1.0",
   "_comment": "Synced from immutable graph-v release assets.",
   "assets": {
     "darwin-arm64": {
-      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.37/easyhub-graph-darwin-arm64",
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-darwin-arm64",
       "sha256": "00dfb8c860bd737a8e46e4fb0414d87f48e0c7fffa21aee75b9d7e4709e5ef40"
     },
     "darwin-x64": {
-      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.37/easyhub-graph-darwin-x64",
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-darwin-x64",
       "sha256": "de65ad678350c1816513a8ec37f84f0dc63a651020fda798638a0a967e160d58"
     },
     "linux-arm64": {
-      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.37/easyhub-graph-linux-arm64",
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-linux-arm64",
       "sha256": "7403f656e7cd9f0165914f087067df61f78bb48412c7c5bb9f4ca624b0bd14a6"
     },
     "linux-x64": {
-      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.37/easyhub-graph-linux-x64",
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-linux-x64",
       "sha256": "a04bbcfc2a266fe4bc64d7af54fb84000611a9343a785d01e242a4fe20182140"
     },
     "win32-arm64": {
-      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.37/easyhub-graph-win32-arm64.exe",
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-win32-arm64.exe",
       "sha256": "29fd70ca4aff983adebeeac2ab7873049da629efde53853bbfc688b18ad37977"
     },
     "win32-x64": {
-      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.37/easyhub-graph-win32-x64.exe",
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-win32-x64.exe",
       "sha256": "3e97020e514e44859519fe73ade228be88a1c8955d0b1e426f9308bd694d59d9"
     }
   }
