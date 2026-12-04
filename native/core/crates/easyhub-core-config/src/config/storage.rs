@@ -279,7 +279,7 @@ pub(super) fn canonical_agent_storage(value: &Doc, catalog: &[Value], now_ms: i6
     let web_route = next.get("webSearchRoute").filter(|route| !is_retired_route(route)).cloned().map_or(Value::Null, without_retired_fallbacks);
     next.insert("webSearchRoute".into(), stored_web_search_route(&web_route));
     if let Some(developer) = next.get_mut("developer").and_then(Value::as_object_mut)
-        && RETIRED_DEVELOPER_OPTIONS.iter().fold(false, |removed, option| developer.shift_remove(*option).is_some() || removed)
+        && RETIRED_DEVELOPER_OPTIONS.iter().filter(|option| developer.shift_remove(**option).is_some()).count() > 0
         && developer.is_empty()
     {
         next.shift_remove("developer");
