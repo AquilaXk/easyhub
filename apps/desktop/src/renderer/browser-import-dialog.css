@@ -198,6 +198,11 @@
   gap: 8px;
 }
 
+/* A lone button in the column keeps its own height instead of sharing the column's space. */
+.browser-import-guide > .browser-import-secondary {
+  flex: none;
+}
+
 .browser-import-waiting,
 .browser-import-address {
   display: flex;

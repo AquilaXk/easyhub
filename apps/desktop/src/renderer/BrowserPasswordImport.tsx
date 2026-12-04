@@ -196,7 +196,7 @@ export function BrowserPasswordImport({ api, report, directCount, guided, onBusy
   const guiding = guided && (stage === 'guide' || stage === 'confirm' || stage === 'importing');
   return (
     <section className="browser-import-guide" aria-live="polite">
-      {report && remaining > 0 && (
+      {report && remaining > 0 && !result && (
         <p role="note">
           {t('{{imported}} imported, {{remaining}} need one more step', {
             imported: count(directCount),
