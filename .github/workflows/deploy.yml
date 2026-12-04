@@ -648,7 +648,8 @@ jobs:
           done < /tmp/candidates
 
   # Last job: confirm what users will actually see once publish and the relay
-  # deploy are done (Latest pointer, update feeds, npm, relay /app link).
+  # deploy are done (Latest pointer, update feeds, npm, relay /app link). The
+  # npm and relay checks are skipped when their secrets are not set.
   # It runs whenever the release call was not cancelled, even if it failed: the
   # Android release (or the relay deploy) can turn `release` red after the
   # desktop release is already public, and that state is exactly what needs
@@ -690,6 +691,9 @@ jobs:
           RELEASE_TAG: ${{ needs.plan.outputs.app_tag }}
           RELAY_DOMAIN: ${{ vars.RELAY_DOMAIN }}
           MOBILE_VERSION: ${{ needs.plan.outputs.mobile_version }}
+          # release.yml publishes npm and deploys the relay only with their secrets; the checks follow the same two conditions.
+          CHECK_NPM: ${{ secrets.NPM_TOKEN != '' }}
+          CHECK_RELAY: ${{ secrets.RELAY_SSH_KEY != '' && secrets.RELAY_KNOWN_HOSTS != '' }}
         run: node scripts/post-release-check.mjs
 
   # Runs beside post-release-check once the release call is done (it used to

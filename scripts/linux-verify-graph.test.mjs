@@ -76,12 +76,12 @@ function callInputs(callee, withMap = {}) {
  * run the called workflow; `outcomes[job]` forces the result of a job that runs.
  * Returns { results, inner } with inner[job] the nested run of a call job.
  */
-function runWorkflow(wf, { inputs = {}, outcomes = {}, cancelled = false, nested = {}, only } = {}) {
+function runWorkflow(wf, { inputs = {}, outcomes = {}, cancelled = false, nested = {}, only, jobOutputs = {} } = {}) {
   const jobs = only ? Object.fromEntries(only.map((name) => [name, wf.jobs[name]])) : wf.jobs;
   const results = {};
   const inner = {};
   // plan.full mirrors the plan job's shell: INPUT_FULL === 'true'
-  const outputs = { plan: { full: String(inputs.full === true) } };
+  const outputs = { plan: { full: String(inputs.full === true) }, ...jobOutputs };
   const pending = new Set(Object.keys(jobs));
   while (pending.size) {
     const ready = [...pending].filter((name) => needsOf(jobs[name]).every((dep) => dep in results));
@@ -481,4 +481,25 @@ test('Linux verification never destroys adopted bundles by calling the restaging
   assert.ok(steps.indexOf(download) < prove, 'the adopted package must be in dist before the proof');
   const upload = steps.find((step) => step.name === 'Upload AppImage, .deb and update feed');
   assert.equal(upload.if, '${{ always() && !inputs.packages_prebuilt }}');
+});
+
+test('release graph: without NPM_TOKEN or the relay secrets the GitHub Release still publishes, and the relay is neither staged nor deployed', () => {
+  const run = (identity, inputs = {}) =>
+    runWorkflow(release, { inputs: callInputs(release, inputs), jobOutputs: { identity } }).results;
+
+  const bare = run({});
+  for (const job of ['publish', 'prepare-github-release', 'server-bundle-assets', 'desktop-windows', 'linux-verify-full'])
+    assert.equal(bare[job], 'success', `${job} does not wait for npm or the relay`);
+  assert.equal(bare['stage-relay'], 'skipped');
+  assert.equal(bare['deploy-relay'], 'skipped');
+
+  const configured = run({ npm: 'true', relay: 'true' });
+  assert.equal(configured.publish, 'success');
+  assert.equal(configured['stage-relay'], 'success');
+  assert.equal(configured['deploy-relay'], 'success');
+
+  // Staging holds no secret, so a rehearsal still builds the relay bundle; it deploys nothing.
+  const rehearsal = run({}, { rehearsal: true });
+  assert.equal(rehearsal['stage-relay'], 'success');
+  assert.equal(rehearsal['deploy-relay'], 'skipped');
 });

@@ -5,12 +5,14 @@
 //   - the release asset set matches the asset contract (release.yml
 //     "Verify complete hidden release"), and every url/sha512 listed in
 //     latest.yml and latest-mac.yml matches the uploaded assets
-//   - easyhub resolves at the release version on npm (its native runtime archives are release assets)
+//   - easyhub resolves at the release version on npm (its native runtime archives are release assets);
+//     skipped with a notice when CHECK_NPM is "false" (no NPM_TOKEN, so release.yml did not publish it)
 //   - production relay /app answers 200 and links an existing, published
-//     mobile-v* release
+//     mobile-v* release; skipped with a notice when CHECK_RELAY is "false"
+//     (no RELAY_SSH_KEY / RELAY_KNOWN_HOSTS, so release.yml did not deploy it)
 //   - the effort-judge manifest release exists, is published, and is not Latest
 //
-// Env: GITHUB_REPOSITORY, RELEASE_TAG (vX.Y.Z), RELAY_DOMAIN, GH_TOKEN.
+// Env: GITHUB_REPOSITORY, RELEASE_TAG (vX.Y.Z), RELAY_DOMAIN (unless CHECK_RELAY is "false"), GH_TOKEN.
 
 import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -253,6 +255,9 @@ export async function detectPublished({ fetchRelease, sleep = defaultSleep, atte
   }
 }
 
+/** A section's outcome when its target was never published: nothing to check, not a failure. */
+export const skippedOutcome = (reason) => ({ problems: [], warnings: [], skipped: reason });
+
 /**
  * Run independent `[name, run]` sections concurrently. Results keep the
  * section order; a thrown section becomes a "check failed" problem.
@@ -262,9 +267,9 @@ export function runSections(sections) {
     sections.map(async ([name, run]) => {
       try {
         const outcome = await run();
-        return Array.isArray(outcome)
-          ? { name, problems: outcome, warnings: [] }
-          : { name, problems: outcome.problems, warnings: outcome.warnings };
+        if (Array.isArray(outcome)) return { name, problems: outcome, warnings: [] };
+        const { problems, warnings, skipped } = outcome;
+        return skipped ? { name, problems, warnings, skipped } : { name, problems, warnings };
       } catch (error) {
         return { name, problems: [`check failed: ${error.message}`], warnings: [] };
       }
@@ -272,15 +277,20 @@ export function runSections(sections) {
   );
 }
 
-/** The job summary text of the section results, and the `::warning` annotations to print before it. */
+/** The job summary text of the section results, and the `::warning` and `::notice` annotations to print before it. */
 export function renderReport(tag, results) {
   const lines = [`## Post-release check for ${tag}`, ''];
   const annotations = [];
-  for (const { name, problems, warnings } of results) {
+  for (const { name, problems, warnings, skipped } of results) {
     let status = 'ok';
     if (problems.length) status = 'FAIL';
     else if (warnings.length) status = 'WARN';
+    else if (skipped) status = 'SKIP';
     lines.push(`- ${status} ${name}`);
+    if (skipped) {
+      lines.push(`    - skipped: ${skipped}`);
+      annotations.push(`::notice title=Post-release ${name}::skipped: ${skipped}`);
+    }
     for (const problem of problems) lines.push(`    - ${problem}`);
     for (const warning of warnings) {
       lines.push(`    - warning: ${warning}`);
@@ -302,7 +312,10 @@ async function main() {
   const repo = process.env.GITHUB_REPOSITORY;
   const tag = process.env.RELEASE_TAG;
   const domain = process.env.RELAY_DOMAIN;
-  if (!repo || !APP_TAG_RE.test(tag ?? '') || !domain) {
+  // release.yml publishes npm only with NPM_TOKEN and deploys the relay only with its SSH secrets; a target it skipped is not checked.
+  const npmPublished = process.env.CHECK_NPM !== 'false';
+  const relayDeployed = process.env.CHECK_RELAY !== 'false';
+  if (!repo || !APP_TAG_RE.test(tag ?? '') || (relayDeployed && !domain)) {
     throw new Error('GITHUB_REPOSITORY, RELEASE_TAG (vX.Y.Z) and RELAY_DOMAIN are required');
   }
   const version = tag.slice(1);
@@ -335,7 +348,13 @@ async function main() {
     ['Release assets', async () => checkAssetSet(assets)],
     ['latest.yml', () => feed('latest.yml', ['easyhub-desktop-win-x64.exe'])],
     ['latest-mac.yml', () => feed('latest-mac.yml', MAC_ZIPS)],
-    ['Relay /app', () => checkRelayApp({ domain, getRelease, mobileVersion: process.env.MOBILE_VERSION ?? '' })],
+    [
+      'Relay /app',
+      async () =>
+        relayDeployed
+          ? checkRelayApp({ domain, getRelease, mobileVersion: process.env.MOBILE_VERSION ?? '' })
+          : skippedOutcome('the production relay was not deployed (no RELAY_SSH_KEY / RELAY_KNOWN_HOSTS)'),
+    ],
     [
       'effort-judge release',
       async () =>
@@ -345,7 +364,13 @@ async function main() {
           getRelease,
         }),
     ],
-    ['npm', () => waitForNpmPackages({ version })],
+    [
+      'npm',
+      async () =>
+        npmPublished
+          ? waitForNpmPackages({ version })
+          : skippedOutcome('the npm package was not published (no NPM_TOKEN)'),
+    ],
   ];
   const results = await runSections(sections);
 

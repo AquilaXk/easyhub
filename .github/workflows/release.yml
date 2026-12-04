@@ -12,13 +12,16 @@
 # point; there is no direct tag-push trigger. Deploy's rehearsal runs this
 # workflow with `rehearsal` and publishes nothing (docs/testing.md, "Release
 # rehearsal"; scripts/ci/coverage/rehearsal.mjs proves it).
-# Requires the NPM_TOKEN repo secret (npm automation token) and the
-# EASYHUB_GOOGLE_OAUTH_CLIENT_ID / EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET repo
-# secrets: EasyHub's Google OAuth desktop client, which every shipped easyhubd
-# embeds at build time (easyhubd-build.yml). The release fails up front without
-# them. The optional MAC_CERTIFICATE_* and APPLE_API_* secrets sign and
-# notarize the macOS app; the optional AZURE_* secrets sign the Windows
-# installer.
+# Requires the EASYHUB_GOOGLE_OAUTH_CLIENT_ID / EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET
+# repo secrets: EasyHub's Google OAuth desktop client, which every shipped
+# easyhubd embeds at build time (easyhubd-build.yml). The release fails up front
+# without them. The optional NPM_TOKEN secret (npm automation token) publishes
+# the npm package; without it the GitHub Release is published and the npm
+# publish is skipped with a notice. The optional RELAY_SSH_KEY and
+# RELAY_KNOWN_HOSTS secrets deploy the production relay; without either one
+# the relay is neither staged nor deployed. The optional MAC_CERTIFICATE_* and
+# APPLE_API_* secrets sign and notarize the macOS app; the optional AZURE_*
+# secrets sign the Windows installer.
 
 name: Release
 
@@ -53,12 +56,14 @@ on:
         type: boolean
         default: false
     secrets:
+      # Without it the npm package is not published (the identity job says so); the GitHub Release still is.
       NPM_TOKEN:
-        required: true
+        required: false
+      # Without either of the two the production relay is not staged or deployed.
       RELAY_SSH_KEY:
-        required: true
+        required: false
       RELAY_KNOWN_HOSTS:
-        required: true
+        required: false
       # EasyHub's Google OAuth desktop client; embedded into every shipped build.
       EASYHUB_GOOGLE_OAUTH_CLIENT_ID:
         required: true
@@ -134,7 +139,36 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.release-identity.outputs.version }}
+      # "true" when the secret of that publish target is set. A rehearsal publishes and deploys nothing, so its run leaves them empty.
+      npm: ${{ steps.targets.outputs.npm }}
+      relay: ${{ steps.targets.outputs.relay }}
     steps:
+      # Secrets cannot be read in a job's `if`, so the optional targets are decided here once and handed on as outputs. The
+      # step needs no checkout, and no repository code runs with these secrets in its environment.
+      - name: Detect the optional publish targets
+        id: targets
+        if: ${{ !inputs.rehearsal }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELAY_SSH_KEY: ${{ secrets.RELAY_SSH_KEY }}
+          RELAY_KNOWN_HOSTS: ${{ secrets.RELAY_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm=false
+          relay=false
+          if [[ -n "$NPM_TOKEN" ]]; then
+            npm=true
+          else
+            echo "::notice title=npm publish skipped::NPM_TOKEN is not set; the GitHub Release is published without the npm package."
+          fi
+          if [[ -n "$RELAY_SSH_KEY" && -n "$RELAY_KNOWN_HOSTS" ]]; then
+            relay=true
+          else
+            echo "::notice title=Relay deploy skipped::RELAY_SSH_KEY and RELAY_KNOWN_HOSTS are not both set; the production relay is neither staged nor deployed."
+          fi
+          printf 'npm=%s\nrelay=%s\n' "$npm" "$relay" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref }}
@@ -1057,9 +1091,9 @@ jobs:
         if: ${{ !inputs.rehearsal }}
         run: node scripts/ci/publish-npm.mjs verify-public staged-npm
 
-      # Only exact bytes count as already published.
+      # Only exact bytes count as already published. Without NPM_TOKEN the package is not published (the identity job says so).
       - name: Publish the npm package
-        if: ${{ !inputs.rehearsal }}
+        if: ${{ !inputs.rehearsal && needs.identity.outputs.npm == 'true' }}
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -1088,6 +1122,9 @@ jobs:
   stage-relay:
     name: stage-production-web-relay
     needs: [identity, desktop-build]
+    # Without the relay's SSH secrets there is nothing to deploy, and deploy-relay (which needs this job to succeed) is skipped
+    # with it. A rehearsal stages regardless: staging holds no secret and keeps the build of the relay bundle proven.
+    if: ${{ inputs.rehearsal || needs.identity.outputs.relay == 'true' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     permissions:
@@ -1598,7 +1635,8 @@ jobs:
     needs: [publish, stage-relay, android-link]
     # android-link follows a possibly skipped Android release; that transitive
     # skip would fail the implicit success(). A rehearsal's publish succeeds
-    # without publishing, and it deploys nothing.
+    # without publishing, and it deploys nothing. Without the relay's SSH
+    # secrets stage-relay is skipped, so this job is too.
     if: ${{ !inputs.rehearsal && !cancelled() && needs.publish.result == 'success' && needs.stage-relay.result == 'success' && needs.android-link.result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15

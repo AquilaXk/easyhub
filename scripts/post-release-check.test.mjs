@@ -16,6 +16,7 @@ import {
   getReleaseByTag,
   renderReport,
   runSections,
+  skippedOutcome,
   waitForNpm,
   waitForNpmPackages,
 } from './post-release-check.mjs';
@@ -354,4 +355,44 @@ test('npm checks the one package the release publishes, at the release version',
   const problems = await waitForNpmPackages({ version: VERSION, budgetMs: 0, fetchFn: answer(false) });
   assert.equal(problems.length, 1);
   assert.match(problems[0], /easyhub@1\.2\.3 not resolvable/);
+});
+
+test('a target release.yml skipped is reported as skipped, not as a failure', async () => {
+  const results = await runSections([
+    ['Relay /app', async () => skippedOutcome('no relay secrets')],
+    ['npm', async () => []],
+  ]);
+  assert.deepEqual(results, [
+    { name: 'Relay /app', problems: [], warnings: [], skipped: 'no relay secrets' },
+    { name: 'npm', problems: [], warnings: [] },
+  ]);
+  const { text, annotations } = renderReport('v1.2.3', results);
+  assert.match(text, /^- SKIP Relay \/app\n {4}- skipped: no relay secrets$/m);
+  assert.match(text, /^- ok npm$/m);
+  assert.deepEqual(annotations, ['::notice title=Post-release Relay /app::skipped: no relay secrets']);
+});
+
+test('release.yml publishes npm and deploys the relay only with their secrets, and Deploy checks the same two conditions', () => {
+  const read = (name) => parse(readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8'));
+  const release = read('release.yml');
+  const deploy = read('deploy.yml');
+  for (const name of ['NPM_TOKEN', 'RELAY_SSH_KEY', 'RELAY_KNOWN_HOSTS'])
+    assert.equal(release.on.workflow_call.secrets[name].required, false, `${name} is optional`);
+
+  const targets = release.jobs.identity.steps.find((step) => step.id === 'targets');
+  assert.equal(targets.if, '${{ !inputs.rehearsal }}');
+  assert.equal(release.jobs.identity.outputs.npm, '${{ steps.targets.outputs.npm }}');
+  assert.equal(release.jobs.identity.outputs.relay, '${{ steps.targets.outputs.relay }}');
+  assert.match(targets.run, /-n "\$NPM_TOKEN"/);
+  assert.match(targets.run, /-n "\$RELAY_SSH_KEY" && -n "\$RELAY_KNOWN_HOSTS"/);
+  assert.equal([...targets.run.matchAll(/::notice /g)].length, 2, 'each skipped target says so');
+
+  const npm = release.jobs.publish.steps.find((step) => step.name === 'Publish the npm package');
+  assert.equal(npm.if, "${{ !inputs.rehearsal && needs.identity.outputs.npm == 'true' }}");
+  assert.equal(release.jobs['stage-relay'].if, "${{ inputs.rehearsal || needs.identity.outputs.relay == 'true' }}");
+  assert.match(release.jobs['deploy-relay'].if, /needs\.stage-relay\.result == 'success'/, 'no staged relay, no deploy');
+
+  const check = deploy.jobs['post-release-check'].steps.find((step) => step.name === 'Verify the published release end to end');
+  assert.equal(check.env.CHECK_NPM, "${{ secrets.NPM_TOKEN != '' }}");
+  assert.equal(check.env.CHECK_RELAY, "${{ secrets.RELAY_SSH_KEY != '' && secrets.RELAY_KNOWN_HOSTS != '' }}");
 });
