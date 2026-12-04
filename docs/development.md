@@ -123,13 +123,17 @@ The hardened-runtime entitlements live in
 ## Optional publish targets
 
 Deploy publishes the GitHub Release (desktop packages and the runtime, graph and
-voice assets) with no extra secrets. Two targets run only when their secrets
-are set; without them the run logs a `::notice::` and skips the target, and the
-release still completes.
+voice assets) with no extra secrets. The secrets below are all optional;
+without them the run logs a `::notice::` and skips the target, and the release
+still completes.
 
 - `NPM_TOKEN` publishes the `easyhub` npm package. Without it the post-release
   npm check is skipped too.
 - `RELAY_SSH_KEY` and `RELAY_KNOWN_HOSTS` stage and deploy the production relay.
   Both are needed. Without them the post-release `/app` check is skipped too.
+- `EASYHUB_GOOGLE_OAUTH_CLIENT_ID` and `EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET` embed
+  EasyHub's Google sign-in client into the builds. Set both or neither. Without
+  them the builds have no embedded client, and the Google connectors need the
+  user's own OAuth client.
 
 A release rehearsal publishes and deploys nothing either way.
