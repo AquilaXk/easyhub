@@ -348,7 +348,7 @@ export function AuthPanel({ api = window.easyhubDesktop, active = true }: { api?
           <div className="auth-tools">
             <ActionButton
               primary={noLogins}
-              disabled={!api.browserProfileImportSources && !api.browserPasswordCsvImport}
+              disabled={!api.browserProfileImportSources && !api.browserPasswordImport}
               onClick={() => setImportOpen(true)}
             >
               {t('Import')}
@@ -407,9 +407,7 @@ export function AuthPanel({ api = window.easyhubDesktop, active = true }: { api?
           portal
           options={{
             title: t('Clear all saved logins?'),
-            description: t(
-              'Every site is signed out and the passwords and history imported from Chrome are deleted.'
-            ),
+            description: t('Every site is signed out and the passwords and history imported from Chrome are deleted.'),
             danger: true,
             confirmLabel: t('Clear all'),
             onConfirm: () => void run(() => api.browserClearSignIns?.() ?? Promise.resolve()),

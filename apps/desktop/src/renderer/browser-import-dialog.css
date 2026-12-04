@@ -58,8 +58,7 @@
 }
 
 .browser-import-dialog p,
-.browser-import-item small,
-.browser-import-admin span {
+.browser-import-item small {
   color: var(--mx-text-muted);
   font-size: var(--mx-font-meta);
 }
@@ -144,7 +143,7 @@
 }
 
 .browser-import-item input,
-.browser-import-admin input {
+.browser-import-check input {
   width: 17px;
   height: 17px;
   accent-color: var(--mx-accent);
@@ -172,21 +171,58 @@
   font-size: var(--mx-font-meta);
 }
 
-.browser-import-admin {
+.browser-import-guide {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 10px;
+}
+
+.browser-import-drop,
+.browser-import-confirm,
+.browser-import-conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px;
   border: 1px solid var(--mx-border-muted);
   border-radius: 10px;
 }
 
-/* Outranks the muted `.browser-import-admin span` caption rule above. */
-.browser-import-admin .browser-import-admin-check {
+.browser-import-drop.is-dragging {
+  border-color: var(--mx-accent-bg);
+  background: color-mix(in srgb, var(--mx-accent-bg) 10%, transparent);
+}
+
+.browser-import-guide-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.browser-import-waiting,
+.browser-import-address {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.browser-import-address code {
+  overflow-wrap: anywhere;
+  color: var(--mx-text);
+}
+
+.browser-import-address .browser-import-secondary {
+  min-width: 0;
+  height: 26px;
+  flex: none;
+}
+
+.browser-import-check {
   display: flex;
   align-items: center;
   gap: 8px;
   color: var(--mx-text);
+  font-size: var(--mx-font-meta);
 }
 
 .browser-import-dialog footer {
@@ -270,7 +306,9 @@
     padding: 8px 12px;
   }
 
-  .browser-import-admin {
+  .browser-import-drop,
+  .browser-import-confirm,
+  .browser-import-conflicts {
     padding: 12px;
   }
 

@@ -213,7 +213,6 @@ test('over Settings, a failed kind is named with its reason and the kinds that w
   try {
     await view.render();
     assert.ok(view.host.querySelector('.settings-confirm-layer > [role="dialog"][data-settings-nested-dialog]'));
-    await act(async () => view.host.querySelector('.browser-import-admin input').click());
     await act(async () => view.host.querySelector('.browser-import-primary').click());
     assert.deepEqual(failedRows(view.host), ['Saved passwords']);
     assert.equal(view.host.querySelectorAll('.browser-import-state.is-completed').length, 1);
@@ -265,7 +264,6 @@ test('a refused import keeps the kinds that reported done and fails the rest wit
   });
   try {
     await view.render();
-    await act(async () => view.host.querySelector('.browser-import-admin input').click());
     await act(async () => view.host.querySelector('.browser-import-primary').click());
     assert.deepEqual(failedRows(view.host), ['Saved passwords']);
     assert.match(view.host.querySelector('.browser-import-items').textContent, /5 imported/);
@@ -278,139 +276,366 @@ test('a refused import keeps the kinds that reported done and fails the rest wit
   }
 });
 
-test('a password import needs approval, sends only the selected data and points v20 passwords at the CSV export', async () => {
-  let request;
-  const view = renderDialog({
+/** A desktop bridge whose guided password import answers from `answers` and records every command. */
+function guidedApi(answers, calls, extra = {}) {
+  return {
     browserProfileImportSources: async () => [chromeSource()],
-    browserPasswordCsvImport: async () => null,
     onBrowserProfileImportProgress: () => () => {},
-    browserProfileImportStart: async (input) => {
-      request = input;
-      return {
-        jobId: input.jobId,
-        counts: { passwords: 3, history: 0 },
-        errors: {},
-        passwordReport: { skippedV20: 1204, failed: 2 },
-      };
+    folderPathForFile: (file) => file.path ?? '',
+    browserPasswordImport: async (command) => {
+      calls.push(command);
+      const answer = answers[command.kind];
+      if (answer instanceof Error) throw answer;
+      return typeof answer === 'function' ? answer(command) : (answer ?? {});
     },
-  });
+    ...extra,
+  };
+}
 
+const buttonLabelled = (label) =>
+  [...document.querySelectorAll('button')].find((node) => node.textContent.trim() === label);
+const noteTexts = () => [...document.querySelectorAll('p[role="note"]')].map((node) => node.textContent);
+const dismiss = async (view) => {
+  await act(async () => view.root.unmount());
+  view.host.remove();
+};
+
+test('the primary button is the consent: no approval box, only the selected data is sent, and locked passwords start the guided step', async () => {
+  let request;
+  const calls = [];
+  const view = renderDialog(
+    guidedApi({ 'guide-start': { syncedFolder: false } }, calls, {
+      browserProfileImportStart: async (input) => {
+        request = input;
+        return {
+          jobId: input.jobId,
+          counts: { passwords: 3, history: 0 },
+          errors: {},
+          passwordReport: { skippedV20: 1204, failed: 2, unchanged: 5, conflicts: 0, canUndo: true },
+        };
+      },
+    })
+  );
   try {
     await view.render();
+    assert.equal(document.querySelector('.browser-import-admin'), null, 'no approval box');
     const toggles = [...document.querySelectorAll('.browser-import-item input[type="checkbox"]')];
     await act(async () => toggles[1].click());
-    const approval = document.querySelector('.browser-import-admin input');
     const importButton = document.querySelector('.browser-import-primary');
-    assert.ok(approval, 'a password import must expose the approval');
-    assert.equal(importButton.disabled, true);
-
-    await act(async () => approval.click());
+    assert.equal(importButton.textContent, 'Import Chrome passwords');
     assert.equal(importButton.disabled, false);
     await act(async () => importButton.click());
 
     assert.deepEqual(request.items, ['passwords']);
     assert.equal(request.administratorApproved, true);
     assert.match(document.querySelector('[role="dialog"]').textContent, /Browser data imported/);
-    assert.match(document.querySelector('.browser-import-items').textContent, /3 imported/);
-    const notes = [...document.querySelectorAll('p[role="note"]')].map((node) => node.textContent);
-    assert.deepEqual(notes, [
-      "Passwords locked by Chrome 127 or later were not imported (1,204). Import Chrome's CSV export below instead.",
+    assert.deepEqual(noteTexts(), [
+      '3 imported, 1,204 need one more step',
+      '5 already saved',
       'Passwords that could not be read: 2',
     ]);
-    assert.ok(document.body.textContent.includes('chrome://password-manager/settings'), 'the export steps are shown');
+    assert.deepEqual(
+      calls.map((call) => call.kind),
+      ['close', 'guide-start']
+    );
+    assert.ok(buttonLabelled('Open Chrome export'), 'the export step is offered');
+    assert.ok(buttonLabelled('Undo this import'));
     assert.equal(document.querySelectorAll('.browser-import-state.is-failed').length, 0);
   } finally {
-    await act(async () => view.root.unmount());
-    view.host.remove();
+    await dismiss(view);
   }
 });
 
-test('a profile with no v20 passwords shows no CSV notice', async () => {
-  const view = renderDialog({
-    browserProfileImportSources: async () => [chromeSource()],
-    onBrowserProfileImportProgress: () => () => {},
-    browserProfileImportStart: async (input) => ({
-      jobId: input.jobId,
-      counts: { passwords: 0, history: 12 },
-      errors: {},
-      passwordReport: { skippedV20: 0, failed: 0 },
-    }),
-  });
+test('a profile with no locked passwords shows no guided step', async () => {
+  const calls = [];
+  const view = renderDialog(
+    guidedApi({}, calls, {
+      browserProfileImportStart: async (input) => ({
+        jobId: input.jobId,
+        counts: { passwords: 0, history: 12 },
+        errors: {},
+        passwordReport: { skippedV20: 0, failed: 0, unchanged: 0, conflicts: 0, canUndo: false },
+      }),
+    })
+  );
   try {
     await view.render();
-    await act(async () => document.querySelector('.browser-import-admin input').click());
     await act(async () => document.querySelector('.browser-import-primary').click());
     assert.equal(document.querySelectorAll('p[role="note"]').length, 0);
+    assert.equal(buttonLabelled('Open Chrome export'), undefined);
+    assert.deepEqual(
+      calls.map((call) => call.kind),
+      ['close']
+    );
   } finally {
-    await act(async () => view.root.unmount());
-    view.host.remove();
+    await dismiss(view);
   }
 });
 
-test('with no Chrome profile to read the dialog still offers the CSV file, and says how many rows came in', async () => {
-  let calls = 0;
-  const results = [null, { imported: 41, failed: 2 }];
-  const view = renderDialog({
-    browserProfileImportSources: async () => [],
-    onBrowserProfileImportProgress: () => () => {},
-    browserPasswordCsvImport: async () => {
-      calls += 1;
-      return results.shift();
-    },
-  });
+test('with no Chrome profile to read, the same button opens the guided step; Chrome opens, a failed launch shows the address to copy', async () => {
+  const calls = [];
+  const copied = [];
+  window.navigator.clipboard = { writeText: async (text) => copied.push(text) };
+  const view = renderDialog(
+    guidedApi(
+      {
+        'guide-start': { syncedFolder: true },
+        'guide-status': { state: 'waiting' },
+        'open-chrome': { opened: false, address: 'chrome://password-manager/settings' },
+      },
+      calls,
+      { browserProfileImportSources: async () => [] }
+    )
+  );
   try {
     await view.render();
     assert.equal(document.querySelector('.browser-import-source'), null, 'no profile list');
-    assert.equal(document.querySelector('.browser-import-admin'), null, 'no approval for a file the person chose');
-    assert.equal(document.querySelector('.browser-import-primary'), null, 'nothing to start besides the file');
     assert.equal(document.querySelector('.error-notice-copy'), null, 'a missing profile is not an error');
-    const choose = () => document.querySelector('.browser-import-item .browser-import-secondary');
-    assert.equal(choose().textContent, 'Choose file');
-    await act(async () => choose().click());
-    assert.equal(calls, 1);
-    assert.doesNotMatch(document.querySelector('.browser-import-items').textContent, /imported/, 'cancelling imports nothing');
-    await act(async () => choose().click());
-    const text = document.querySelector('.browser-import-items').textContent;
-    assert.match(text, /41 imported · Rows skipped: 2/);
-    assert.match(text, /Delete the CSV file now/);
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    assert.equal(document.querySelector('.browser-import-primary'), null, 'the guided step replaces the start button');
+    assert.match(document.querySelector('.browser-import-guide').textContent, /Waiting for the exported file/);
+    assert.match(document.querySelector('.browser-import-guide').textContent, /syncs to the cloud/);
+    await act(async () => buttonLabelled('Open Chrome export').click());
+    assert.match(
+      document.querySelector('.browser-import-address').textContent,
+      /chrome:\/\/password-manager\/settings/
+    );
+    await act(async () => buttonLabelled('Copy').click());
+    assert.deepEqual(copied, ['chrome://password-manager/settings']);
+    assert.equal(buttonLabelled('Copied') !== undefined, true);
   } finally {
-    await act(async () => view.root.unmount());
-    view.host.remove();
+    await dismiss(view);
+    delete window.navigator.clipboard;
   }
 });
 
-test('a CSV that cannot be imported says why and the dialog stays usable', async () => {
-  const view = renderDialog({
-    browserProfileImportSources: async () => [],
-    onBrowserProfileImportProgress: () => () => {},
-    browserPasswordCsvImport: async () => {
-      throw new Error("Error invoking remote method 'easyhub:browser-password-csv-import': Error: The file ends inside a quoted field.");
-    },
-  });
+test('a picked file asks "Import <name>?", imports on confirmation with delete-after on by default, then settles changed passwords and can undo', async () => {
+  const calls = [];
+  const view = renderDialog(
+    guidedApi(
+      {
+        'guide-start': { syncedFolder: false },
+        'pick-file': { file: { token: 'a'.repeat(32), name: '비밀번호.csv' } },
+        'import-file': {
+          format: 'bitwarden',
+          added: 41,
+          unchanged: 3,
+          conflicts: 2,
+          malformed: 2,
+          deletion: 'deleted',
+          canUndo: true,
+        },
+        'resolve-conflicts': { overwritten: 2, canUndo: true },
+        undo: { removed: 41, restored: 2 },
+      },
+      calls,
+      { browserProfileImportSources: async () => [] }
+    )
+  );
   try {
     await view.render();
-    await act(async () => document.querySelector('.browser-import-item .browser-import-secondary').click());
-    assert.match(view.host.textContent, /Couldn't import the password file\./);
-    assert.doesNotMatch(view.host.textContent, /invoking remote method/);
-    assert.equal(document.querySelector('.browser-import-item .browser-import-secondary').disabled, false);
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    await act(async () => buttonLabelled('Choose file').click());
+    assert.match(document.querySelector('.browser-import-confirm').textContent, /Import 비밀번호\.csv\?/);
+    assert.equal(
+      document.querySelector('.browser-import-check input'),
+      null,
+      'the delete choice was made before the file was offered'
+    );
+
+    await act(async () => buttonLabelled('Import').click());
+    assert.deepEqual(calls.at(-1), { kind: 'import-file', token: 'a'.repeat(32), deleteAfter: true });
+    assert.deepEqual(noteTexts(), [
+      '41 imported from a Bitwarden file · 3 already saved · Rows skipped: 2',
+      'The CSV file was deleted.',
+    ]);
+    assert.match(document.querySelector('.browser-import-conflicts').textContent, /Overwrite 2 changed passwords\?/);
+    assert.equal(buttonLabelled('Undo this import'), undefined, 'undo waits until the question is answered');
+
+    await act(async () => buttonLabelled('Overwrite').click());
+    assert.deepEqual(calls.at(-1), { kind: 'resolve-conflicts', overwrite: true });
+    assert.equal(document.querySelector('.browser-import-conflicts'), null);
+    assert.ok(noteTexts().includes('2 overwritten'));
+
+    await act(async () => buttonLabelled('Undo this import').click());
+    assert.deepEqual(calls.at(-1), { kind: 'undo' });
+    assert.ok(noteTexts().includes('Import undone: 41 removed, 2 restored'));
+    assert.equal(buttonLabelled('Undo this import'), undefined);
   } finally {
-    await act(async () => view.root.unmount());
-    view.host.remove();
+    await dismiss(view);
   }
 });
 
-test('a paired remote client has no CSV picker', async () => {
+test('the delete-after choice is sent as set, and skipping the changed passwords overwrites nothing', async () => {
+  const calls = [];
+  const view = renderDialog(
+    guidedApi(
+      {
+        'guide-start': { syncedFolder: false },
+        'pick-file': { file: { token: 'b'.repeat(32), name: 'export.csv' } },
+        'import-file': {
+          format: 'chrome',
+          added: 0,
+          unchanged: 0,
+          conflicts: 1,
+          malformed: 0,
+          deletion: 'not-requested',
+          canUndo: false,
+        },
+        'resolve-conflicts': { overwritten: 0, canUndo: false },
+      },
+      calls,
+      { browserProfileImportSources: async () => [] }
+    )
+  );
+  try {
+    await view.render();
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    const check = document.querySelector('.browser-import-check input');
+    assert.equal(check.checked, true, 'recommended, so on by default');
+    await act(async () => check.click());
+    await act(async () => buttonLabelled('Choose file').click());
+    await act(async () => buttonLabelled('Import').click());
+    assert.deepEqual(calls.at(-1), { kind: 'import-file', token: 'b'.repeat(32), deleteAfter: false });
+    assert.ok(noteTexts().some((text) => /Delete the CSV file now/.test(text)));
+    assert.match(document.querySelector('.browser-import-conflicts').textContent, /Overwrite 1 changed password\?/);
+    await act(async () => buttonLabelled('Skip').click());
+    assert.deepEqual(calls.at(-1), { kind: 'resolve-conflicts', overwrite: false });
+    assert.equal(
+      noteTexts().some((text) => /overwritten/.test(text)),
+      false
+    );
+  } finally {
+    await dismiss(view);
+  }
+});
+
+test('a file the watcher finds is offered once polling sees it, and declining it keeps the guide waiting', async () => {
+  const calls = [];
+  const found = { state: 'found', candidate: { token: 'c'.repeat(32), name: 'Chrome Passwords.csv' } };
+  const view = renderDialog(
+    guidedApi({ 'guide-start': { syncedFolder: false }, 'guide-status': found }, calls, {
+      browserProfileImportSources: async () => [],
+    })
+  );
+  try {
+    await view.render();
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 1_700)));
+    assert.match(document.querySelector('.browser-import-confirm').textContent, /Import Chrome Passwords\.csv\?/);
+    await act(async () => buttonLabelled('Not this file').click());
+    assert.equal(document.querySelector('.browser-import-confirm'), null);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 1_700)));
+    assert.equal(document.querySelector('.browser-import-confirm'), null, 'a file turned down is not offered again');
+    assert.ok(calls.filter((call) => call.kind === 'guide-status').length >= 2);
+  } finally {
+    await dismiss(view);
+  }
+});
+
+test('an expired watch says so and can start again', async () => {
+  const calls = [];
+  const view = renderDialog(
+    guidedApi({ 'guide-start': { syncedFolder: false }, 'guide-status': { state: 'expired' } }, calls, {
+      browserProfileImportSources: async () => [],
+    })
+  );
+  try {
+    await view.render();
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 1_700)));
+    assert.match(document.querySelector('.browser-import-guide').textContent, /No exported file appeared/);
+    await act(async () => buttonLabelled('Try again').click());
+    assert.equal(calls.filter((call) => call.kind === 'guide-start').length, 2);
+  } finally {
+    await dismiss(view);
+  }
+});
+
+test('a dropped file goes to main by its native path, and a file with no native path is ignored', async () => {
+  const calls = [];
+  const view = renderDialog(
+    guidedApi(
+      {
+        'guide-start': { syncedFolder: false },
+        'use-dropped-file': { file: { token: 'd'.repeat(32), name: 'dropped.csv' } },
+      },
+      calls,
+      { browserProfileImportSources: async () => [] }
+    )
+  );
+  try {
+    await view.render();
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    const zone = document.querySelector('.browser-import-drop');
+    const drop = (files) => {
+      const event = new window.Event('drop', { bubbles: true, cancelable: true });
+      event.dataTransfer = { files };
+      return act(async () => zone.dispatchEvent(event));
+    };
+    await drop([{ path: '' }]);
+    assert.equal(
+      calls.some((call) => call.kind === 'use-dropped-file'),
+      false
+    );
+    await drop([{ path: '/home/me/Downloads/dropped.csv' }]);
+    assert.deepEqual(calls.at(-1), { kind: 'use-dropped-file', path: '/home/me/Downloads/dropped.csv' });
+    assert.match(document.querySelector('.browser-import-confirm').textContent, /Import dropped\.csv\?/);
+  } finally {
+    await dismiss(view);
+  }
+});
+
+test('a file that cannot be imported says why and the dialog stays usable', async () => {
+  const calls = [];
+  const view = renderDialog(
+    guidedApi(
+      {
+        'guide-start': { syncedFolder: false },
+        'pick-file': { file: { token: 'e'.repeat(32), name: 'bad.csv' } },
+        'import-file': new Error(
+          "Error invoking remote method 'easyhub:browser-password-import': Error: The file ends inside a quoted field."
+        ),
+      },
+      calls,
+      { browserProfileImportSources: async () => [] }
+    )
+  );
+  try {
+    await view.render();
+    await act(async () => document.querySelector('.browser-import-primary').click());
+    await act(async () => buttonLabelled('Choose file').click());
+    await act(async () => buttonLabelled('Import').click());
+    assert.match(view.host.textContent, /Couldn't import the password file\./);
+    assert.doesNotMatch(view.host.textContent, /invoking remote method/);
+    assert.equal(buttonLabelled('Choose file').disabled, false, 'back at the guided step');
+  } finally {
+    await dismiss(view);
+  }
+});
+
+test('closing the dialog tells main to stop watching and forget what could be undone', async () => {
+  const calls = [];
+  const view = renderDialog(guidedApi({}, calls));
+  await view.render();
+  await dismiss(view);
+  assert.deepEqual(
+    calls.map((call) => call.kind),
+    ['close', 'close']
+  );
+});
+
+test('a paired remote client has no guided step', async () => {
   const view = renderDialog({
     browserProfileImportSources: async () => [chromeSource()],
     onBrowserProfileImportProgress: () => () => {},
   });
   try {
     await view.render();
-    assert.equal(document.querySelector('.browser-import-item .browser-import-secondary'), null);
-    assert.ok(![...document.querySelectorAll('strong')].some((node) => node.textContent === 'Passwords file (CSV)'));
+    assert.equal(buttonLabelled('Open Chrome export'), undefined);
+    assert.equal(document.querySelector('.browser-import-guide'), null);
   } finally {
-    await act(async () => view.root.unmount());
-    view.host.remove();
+    await dismiss(view);
   }
 });
 
@@ -519,10 +744,18 @@ test('a paired client sees saved passwords as available on the PC only, and hist
   });
   try {
     await view.render();
-    const reasons = [...document.querySelectorAll('.browser-import-item.is-disabled small')].map((node) => node.textContent);
+    const reasons = [...document.querySelectorAll('.browser-import-item.is-disabled small')].map(
+      (node) => node.textContent
+    );
     assert.deepEqual(reasons, ['Saved passwords can be imported only on the PC itself.']);
     const boxes = [...document.querySelectorAll('.browser-import-item input[type="checkbox"]')];
-    assert.deepEqual(boxes.map((box) => [box.checked, box.disabled]), [[false, true], [true, false]]);
+    assert.deepEqual(
+      boxes.map((box) => [box.checked, box.disabled]),
+      [
+        [false, true],
+        [true, false],
+      ]
+    );
     assert.equal(document.querySelector('.browser-import-admin'), null, 'nothing to approve for history alone');
     assert.equal(document.querySelector('.browser-import-primary').disabled, false);
   } finally {
