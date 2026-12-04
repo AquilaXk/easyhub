@@ -115,14 +115,32 @@ export async function readPasswordCsvFile(info: PasswordCsvFileInfo): Promise<Bu
   }
 }
 
-/** Deletes the file only while it is still the one that was read. False means it was left alone. */
+/** Deletes the file only while it is still the one that was read: same identity (device and inode), size and
+ *  modification time. A filesystem that reports no inode (0) cannot prove identity, so the file is kept. False means
+ *  it was left alone. */
 export async function deletePasswordCsvFile(info: PasswordCsvFileInfo): Promise<boolean> {
   try {
+    if (info.ino === 0n) return false;
     const current = await lstat(info.path, { bigint: true });
-    if (!current.isFile() || !sameFile(current, info)) return false;
+    const unchanged =
+      current.isFile() &&
+      sameFile(current, info) &&
+      Number(current.size) === info.size &&
+      Number(current.mtimeMs) === info.mtimeMs;
+    if (!unchanged) return false;
     await unlink(info.path);
     return true;
   } catch {
     return false;
   }
+}
+
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
+
+/** A Windows path that is not a plain local drive path: a UNC share, a `\\?\` or `\\.\` path (which can name a device)
+ *  or a reserved device name. A dropped file is checked with this before anything touches the path. */
+export function isUnsafeWindowsPath(path: string): boolean {
+  if (!/^[a-zA-Z]:[\\/]/.test(path)) return true;
+  const name = basename(path.replaceAll('\\', '/')).split('.')[0].trim();
+  return WINDOWS_DEVICE_NAME.test(name) || path.includes(':', 2);
 }

@@ -13,6 +13,7 @@ import { decodePasswordCsv, parsePasswordCsv } from './password-csv';
 import {
   deletePasswordCsvFile,
   inspectPasswordCsvFile,
+  isUnsafeWindowsPath,
   PasswordCsvFileError,
   type PasswordCsvFileInfo,
   readPasswordCsvFile,
@@ -26,6 +27,8 @@ type Results = DesktopBrowserPasswordImportResults;
 
 /** A path the page names for a dropped file: a real one is short and has no NUL byte. */
 const DROPPED_PATH_MAX_CHARS = 4096;
+/** One answer for every reason a dropped file is refused, so the reply cannot tell whether a path exists. */
+const DROPPED_FILE_REFUSED = 'That file cannot be imported. Drop a password export (CSV) saved on this PC.';
 
 export interface PasswordImportFlowOptions {
   downloadsDirectory: string;
@@ -35,6 +38,8 @@ export interface PasswordImportFlowOptions {
   encryptionAvailable: () => boolean;
   openChrome?: () => Promise<boolean>;
   env?: NodeJS.ProcessEnv;
+  /** Test seam: the platform whose path rules apply to a dropped file. */
+  platform?: NodeJS.Platform;
   /** Test seam: timing and the directory watcher of the Downloads guide. */
   guide?: Partial<PasswordCsvGuideOptions>;
 }
@@ -77,13 +82,8 @@ export class PasswordImportFlow {
         const path = await chooseFile();
         return { file: path ? await this.accept(path) : null };
       }
-      case 'use-dropped-file': {
-        const path = command.path;
-        if (typeof path !== 'string' || !path || path.length > DROPPED_PATH_MAX_CHARS || path.includes('\0')) {
-          throw new PasswordCsvFileError('The dropped file could not be read.');
-        }
-        return { file: await this.accept(path) };
-      }
+      case 'use-dropped-file':
+        return { file: await this.acceptDropped(command.path) };
       case 'import-file':
         return await this.importFile(command.token, command.deleteAfter);
       case 'resolve-conflicts': {
@@ -95,6 +95,19 @@ export class PasswordImportFlow {
       case 'close':
         this.close();
         return {};
+    }
+  }
+
+  /** A dropped file: the page named the path, so it is checked with the same guards and refused with one message
+   *  whatever the reason, and a Windows path that can reach a share or a device is refused before it is touched. */
+  private async acceptDropped(path: unknown): Promise<{ token: string; name: string }> {
+    const refused = new PasswordCsvFileError(DROPPED_FILE_REFUSED);
+    if (typeof path !== 'string' || !path || path.length > DROPPED_PATH_MAX_CHARS || path.includes('\0')) throw refused;
+    if ((this.options.platform ?? process.platform) === 'win32' && isUnsafeWindowsPath(path)) throw refused;
+    try {
+      return await this.accept(path);
+    } catch {
+      throw refused;
     }
   }
 

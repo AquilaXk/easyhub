@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -150,7 +151,7 @@ test('a file swapped for another one after it was read is not deleted', async (t
   assert.equal(readFileSync(path, 'utf8'), "the person's other file\n");
 });
 
-test('a dropped file goes through the same checks as a picked one', {
+test('a dropped file goes through the same checks as a picked one and every refusal reads the same', {
   skip: process.platform === 'win32',
 }, async (t) => {
   const { flow, file, root } = setup(t);
@@ -159,13 +160,76 @@ test('a dropped file goes through the same checks as a picked one', {
   const real = join(root, 'real.csv');
   writeFileSync(real, EXPORT);
   symlinkSync(real, join(root, 'link.csv'));
-  await assert.rejects(drop(join(root, 'link.csv')), /regular file/);
-  await assert.rejects(drop(root), /regular file/);
-  await assert.rejects(drop(file('wrong.csv', 'a,b\n1,2\n')), /not a password export/);
   const big = file('big.csv');
   truncateSync(big, CSV_MAX_BYTES + 1);
-  await assert.rejects(drop(big), /too large/);
-  for (const bad of ['', 'x'.repeat(5000), 'a\0b', 42, null]) await assert.rejects(drop(bad), /could not be read/);
+  const messages = new Set();
+  for (const path of [
+    join(root, 'link.csv'),
+    root,
+    file('wrong.csv', 'a,b\n1,2\n'),
+    big,
+    join(root, 'missing.csv'),
+    '',
+    'x'.repeat(5000),
+    'a\0b',
+    42,
+    null,
+  ]) {
+    await assert.rejects(drop(path), (error) => {
+      messages.add(error.message);
+      assert.ok(!String(error.message).includes(root));
+      return true;
+    });
+  }
+  assert.equal(messages.size, 1, 'one message for a missing file and a file that is not an export');
+});
+
+test('on Windows a dropped UNC, device or extended path is refused before it is touched', async (t) => {
+  const { root } = setup(t);
+  const touched = [];
+  const flow = new PasswordImportFlow({
+    downloadsDirectory: root,
+    vault: new CredentialVault({ userDataDirectory: root, seal, unseal }),
+    seal,
+    unseal,
+    encryptionAvailable: () => true,
+    platform: 'win32',
+    guide: {
+      inspect: async (path) => {
+        touched.push(path);
+        throw new Error('inspected');
+      },
+    },
+  });
+  for (const path of [
+    '\\\\server\\share\\export.csv',
+    '\\\\?\\C:\\export.csv',
+    '\\\\.\\PhysicalDrive0',
+    'C:\\Users\\me\\COM1.csv',
+    'relative.csv',
+  ]) {
+    await assert.rejects(flow.run({ kind: 'use-dropped-file', path }, none), /cannot be imported/, path);
+  }
+  assert.deepEqual(touched, []);
+});
+
+test('a file edited in place after it was read is not deleted', async (t) => {
+  let edit = () => {};
+  const { flow, file, pick } = setup(t, {
+    vaultOverride: (real) => ({
+      mergeImportTracked: async (...args) => {
+        edit();
+        return real.mergeImportTracked(...args);
+      },
+      revertImport: (...args) => real.revertImport(...args),
+    }),
+  });
+  const path = file('export.csv');
+  edit = () => appendFileSync(path, 'extra,https://c.test/,carol,pw,\n');
+  const picked = await pick(path);
+  const result = await flow.run({ kind: 'import-file', token: picked.token, deleteAfter: true }, none);
+  assert.equal(result.deletion, 'kept');
+  assert.equal(existsSync(path), true);
 });
 
 test('logins that differ wait, are overwritten only on request, and the import can be undone', async (t) => {

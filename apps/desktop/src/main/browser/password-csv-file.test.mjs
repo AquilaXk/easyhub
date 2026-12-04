@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,6 +20,7 @@ import { CSV_MAX_BYTES } from './password-csv.ts';
 import {
   deletePasswordCsvFile,
   inspectPasswordCsvFile,
+  isUnsafeWindowsPath,
   PasswordCsvFileError,
   readPasswordCsvFile,
 } from './password-csv-file.ts';
@@ -167,4 +169,47 @@ test('delete leaves a link that replaced the file and reports a missing file as 
   assert.equal(existsSync(target), true);
   rmSync(path);
   assert.equal(await deletePasswordCsvFile(info), false);
+});
+
+test('delete leaves a file whose size or modification time changed since it was read', async (t) => {
+  const w = workspace(t);
+  const grown = w.file('grown.csv');
+  const grownInfo = await inspectPasswordCsvFile(grown);
+  appendFileSync(grown, 'name,url,username,password\n');
+  assert.equal(await deletePasswordCsvFile(grownInfo), false);
+  assert.equal(existsSync(grown), true);
+
+  const touched = w.file('touched.csv');
+  const touchedInfo = await inspectPasswordCsvFile(touched);
+  const later = new Date(touchedInfo.mtimeMs + 60_000);
+  utimesSync(touched, later, later);
+  assert.equal(await deletePasswordCsvFile(touchedInfo), false);
+  assert.equal(existsSync(touched), true);
+});
+
+test('delete refuses a file whose filesystem reports no inode', async (t) => {
+  const w = workspace(t);
+  const path = w.file('export.csv');
+  const info = await inspectPasswordCsvFile(path);
+  assert.equal(await deletePasswordCsvFile({ ...info, ino: 0n }), false);
+  assert.equal(existsSync(path), true);
+});
+
+test('Windows paths that reach a share, a device or a stream are unsafe; plain drive paths are not', () => {
+  for (const path of [
+    '\\\\server\\share\\export.csv',
+    '\\\\?\\C:\\Users\\me\\export.csv',
+    '\\\\.\\COM1',
+    '//server/share/export.csv',
+    'export.csv',
+    '\\Users\\me\\export.csv',
+    'C:\\Users\\me\\CON.csv',
+    'C:\\Users\\me\\nul',
+    'C:\\Users\\me\\export.csv:stream',
+  ]) {
+    assert.equal(isUnsafeWindowsPath(path), true, path);
+  }
+  for (const path of ['C:\\Users\\me\\Downloads\\Chrome Passwords.csv', 'd:/exports/비밀번호.csv']) {
+    assert.equal(isUnsafeWindowsPath(path), false, path);
+  }
 });
