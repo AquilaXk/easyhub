@@ -110,7 +110,8 @@ export const REVIEWED = {
   },
 };
 
-const DOTDOT = /"((?:\.\.\/)*\.\.\/?[^"]*|\.\.)"((?:\s*\)?\s*\.join\(\s*"[^"]+"\s*\))*)/g;
+// A string that starts with `..`. Spelling the leading `../` run apart from `[^"]*` made a long run backtrack quadratically.
+const DOTDOT = /"(\.\.[^"]*)"((?:\s*\)?\s*\.join\(\s*"[^"]+"\s*\))*)/g;
 const REPO_LITERAL =
   /"((?:src|apps|packages|scripts|bin|benchmarks|native|vendor|docs|design|changelog|LICENSES|node_modules)\/[^"]+|package(?:-lock)?\.json)"/g;
 

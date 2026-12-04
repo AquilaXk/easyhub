@@ -33,8 +33,10 @@ function draftAsking(draft: string, agentIds: string | readonly string[]): strin
   return `/ask ${ids.join(', ')} ${draft.replace(/^\s*\/ask(?:\s+\S*)?\s*/i, '')}`;
 }
 
-/** A draft still typing its `/ask` targets: the ones listed before a comma, and the one being typed. */
-const ASKING = /^\/ask\s+((?:[^,\n]*,\s*)*)(\S*)$/i;
+/** A draft still typing its `/ask` targets: the ones listed before a comma, and the one being typed.
+ *  A listed target starts at a non-space, so the blanks after a comma have one reading: `[^,\n]*,\s*` let
+ *  them belong to the target or to `\s*`, and a long list the draft could not finish backtracked exponentially. */
+const ASKING = /^\/ask\s+((?:(?:[^\s,][^,\n]*)?,\s*)*)(\S*)$/i;
 
 /** The draft with `agentId` picked: added after the targets a comma already lists. */
 export function draftAskingMore(draft: string, agentId: string): string {
