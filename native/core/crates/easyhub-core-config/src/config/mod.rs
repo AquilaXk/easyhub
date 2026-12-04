@@ -108,7 +108,6 @@ pub use desktop::ActivityRailPins;
 pub use desktop::ComputerBackendChoice;
 pub use desktop::DesktopSettings;
 pub use desktop::SessionRetention;
-pub use desktop::browser_cookie_auto_import;
 pub use desktop::computer_backend;
 pub use desktop::desktop_settings;
 pub use desktop::session_retention;
@@ -1123,10 +1122,7 @@ impl Shared {
         }
         let remove = edit.value.is_null() && matches!(key.kind, schema::Kind::Any);
         if !remove && !schema::accepts(key.kind, &edit.value) {
-            return Err(invalid(match key.kind {
-                schema::Kind::CookieAutoImport => schema::cookie_auto_import_error(&edit.value).into(),
-                kind => schema::expected(kind),
-            }));
+            return Err(invalid(schema::expected(key.kind)));
         }
         if matches!(key.kind, schema::Kind::Pins) {
             return write_pins(doc, &edit.value, edit.mode, path);
@@ -1135,11 +1131,6 @@ impl Shared {
             if edit.mode != ConfigWriteMode::InitializeIfMissing || get_in(doc, &parts).is_none() {
                 set_in(doc, &parts, Value::from(schema::markdown_view(&edit.value)));
             }
-            return Ok(());
-        }
-        if matches!(key.kind, schema::Kind::CookieAutoImport) {
-            let stored = schema::cookie_auto_import(&edit.value).expect("accepted by the schema");
-            set_in(doc, &parts, stored);
             return Ok(());
         }
         if let Some(stored) = schema::stored_notifications(key.kind, &edit.value) {

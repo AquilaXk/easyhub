@@ -91,13 +91,6 @@ pub fn session_retention(config: &Map<String, Value>) -> Option<SessionRetention
     })
 }
 
-/// Automatic cookie import: on unless the user saved "off"; an empty profile means none is bound.
-pub fn browser_cookie_auto_import(config: &Map<String, Value>) -> (bool, String) {
-    let stored = object(object(config, "desktop").unwrap_or(empty()), "browserCookieAutoImport").unwrap_or(empty());
-    let profile = stored.get("profileId").and_then(Value::as_str).unwrap_or("");
-    (stored.get("enabled") != Some(&Value::Bool(false)), profile.to_owned())
-}
-
 /// Which implementation serves the `computer` tool (`desktop.computerBackend`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputerBackendChoice {

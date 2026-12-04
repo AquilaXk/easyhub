@@ -46,10 +46,14 @@ export function decryptV10(key: Buffer, value: Uint8Array): Buffer | undefined {
   const sealed = bytes.subarray(V10.length + NONCE_BYTES);
   const decipher = createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: TAG_BYTES });
   decipher.setAuthTag(sealed.subarray(sealed.length - TAG_BYTES));
+  // Both pieces hold plaintext: the chunk `update` returns and the rest `final` returns.
+  const chunk = decipher.update(sealed.subarray(0, sealed.length - TAG_BYTES));
   try {
-    return Buffer.concat([decipher.update(sealed.subarray(0, sealed.length - TAG_BYTES)), decipher.final()]);
+    return Buffer.concat([chunk, decipher.final()]);
   } catch {
     return undefined;
+  } finally {
+    chunk.fill(0);
   }
 }
 

@@ -85,7 +85,6 @@ async fn a_relay_write_outside_nodes_relay_methods_changes_nothing() {
     let refused = [
         json!({ "path": "remote.enabled", "value": false }),
         json!({ "path": "desktop.browserPermissions", "value": { "defaults": { "camera": "allow" }, "sites": [] } }),
-        json!({ "path": "desktop.browserCookieAutoImport", "value": { "enabled": false, "profileId": "" } }),
         json!({ "path": "desktop.notificationVolume", "value": 10 }),
         json!({ "path": "desktop.sessionAutoDeleteDays", "value": 0 }),
         json!({ "path": "desktop.activityRailPins", "value": ["sessions"], "mode": "initializeIfMissing" }),

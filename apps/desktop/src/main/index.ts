@@ -89,6 +89,7 @@ import { attachWindowIdleReclaim, purgeRendererMemory, type IdleReclaim } from '
 import { watchCrashHandler } from './crash-handler-watch';
 import { setPageFaultDiagnosticSink } from './browser/page-fault-diagnostics';
 import { browserPageWindow } from './browser/page-window';
+import { removeRetiredCookieImportFiles } from './browser/retired-import-files';
 import { createDesktopDiagnostics, type DesktopDiagnostics } from './desktop-diagnostics';
 import { sampleProcessMemory, shellRendererWorkingSet, tagRendererSurface } from './process-memory-diagnostics';
 import { scheduleDeferredDesktopServices as scheduleAfterServiceQuiet } from './deferred-desktop-services';
@@ -3004,6 +3005,8 @@ if (holdsSingleInstanceLock) {
         app.setAppUserModelId(desktopBrand.appId);
       }
       startDesktopDiagnostics(appReadyAt);
+      // The retired cookie import's leftovers go once per start; a failure never reaches the boot.
+      void removeRetiredCookieImportFiles(app.getPath('userData'));
       // The desktop pet window, when its setting is on (desktop-pet-window.ts).
       desktopPet = createDesktopPetController();
       if (mainWindow) desktopPet.attachAppWindow(mainWindow);

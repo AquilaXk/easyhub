@@ -11,6 +11,7 @@ import { createPowerShellDpapi, type DpapiUnprotect } from './dpapi-powershell';
 import { prepareChromeForImport } from './profile-import-chrome-close';
 import { type BrowserHistoryEntry, importChromeHistory } from './profile-import-history';
 import { requireSensitiveImportApproval } from './profile-import-approval';
+import { RETIRED_COOKIE_IMPORT_FILES } from './retired-import-files';
 import type { DesktopBrowserImportUnsupportedReason } from '../../shared/contract-browser';
 export type { BrowserHistoryEntry } from './profile-import-history';
 export { prepareChromeForImport } from './profile-import-chrome-close';
@@ -18,14 +19,6 @@ export { prepareChromeForImport } from './profile-import-chrome-close';
 const CHROME_SOURCE_ID = 'chrome';
 const HISTORY_SEARCH_LIMIT = 12;
 const unsealVault = (sealed: Buffer): string => safeStorage.decryptString(sealed);
-/** What earlier versions wrote for the cookie import, removed by "clear imported data":
- *  the sealed cookie backups, the saved Chrome key, and the automatic import's records. */
-const LEGACY_COOKIE_IMPORT_FILES = [
-  'browser-import-backups',
-  'browser-app-bound-key.bin',
-  'browser-cookie-auto-import.json',
-  'browser-cookie-sign-out-scopes.json',
-] as const;
 
 type BrowserImportItem = 'passwords' | 'history';
 type BrowserImportItemState = 'running' | 'completed' | 'failed';
@@ -212,7 +205,7 @@ export class BrowserProfileImportService {
       clearPendingPauses(join(root, 'browser-password-vault.bin')),
       ...vaultCopies.map((name) => rm(join(root, name), { force: true })),
       rm(this.historyFile, { force: true }),
-      ...LEGACY_COOKIE_IMPORT_FILES.map((name) => rm(join(root, name), { recursive: true, force: true })),
+      ...RETIRED_COOKIE_IMPORT_FILES.map((name) => rm(join(root, name), { recursive: true, force: true })),
     ]);
   }
 

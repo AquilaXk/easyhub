@@ -442,24 +442,17 @@ fn notification_preferences_are_read_field_by_field() {
 }
 
 #[test]
-fn cookie_auto_import_write_validation_matches_node() {
+fn a_config_that_still_names_the_retired_cookie_import_loads_without_it() {
     let dir = tempfile::tempdir().unwrap();
-    let (config, _) = open(&dir, None);
-    let path = "desktop.browserCookieAutoImport";
-    for bad in [
-        json!({ "enabled": true, "profileId": "" }),
-        json!({ "enabled": false, "profileId": "a/b" }),
-        json!({ "enabled": false, "profileId": "a\\b" }),
-        json!({ "enabled": false, "profileId": "x".repeat(121) }),
-        json!({ "enabled": "yes", "profileId": "Default" }),
-        json!({ "enabled": true }),
-    ] {
-        assert!(config.write(path, bad.clone(), replace()).is_err(), "{bad}");
-    }
-    // An explicit off is stored; extra fields are not.
-    config.write(path, json!({ "enabled": false, "profileId": "", "extra": 1 }), replace()).unwrap();
-    assert_eq!(config.get(path), Some(json!({ "enabled": false, "profileId": "" })));
-    assert_eq!(browser_cookie_auto_import(&config.full()), (false, String::new()));
+    let stale = json!({ "desktop": { "keepAwake": false, "browserCookieAutoImport": { "enabled": true, "profileId": "Default" } } });
+    let (config, _) = open(&dir, Some(stale));
+    assert_eq!(config.get("desktop.browserCookieAutoImport"), None);
+    assert_eq!(config.get("desktop.keepAwake"), Some(json!(false)));
+    // The setting no longer exists to write, and a save does not bring it back.
+    assert!(config.write("desktop.browserCookieAutoImport", json!({ "enabled": false, "profileId": "" }), replace()).is_err());
+    config.write("desktop.notificationVolume", json!(40), replace()).unwrap();
+    assert_eq!(on_disk(&dir)["desktop"].get("browserCookieAutoImport"), None);
+    assert_eq!(on_disk(&dir)["desktop"]["keepAwake"], json!(false));
 }
 
 fn notification_pc_device() -> Value {

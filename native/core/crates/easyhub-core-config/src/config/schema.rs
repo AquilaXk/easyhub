@@ -31,9 +31,6 @@ pub(crate) enum Kind {
     Pins,
     /// A site-permission policy; stored normalized (see `browser_permissions`).
     BrowserPermissions,
-    /// `{enabled, profileId}`; always stored, so an explicit "off" never falls back to the on
-    /// default.
-    CookieAutoImport,
     /// Any value; stored as Node's `markdownDefaultViewSetting` reads it: `rich`, `source`, else `preview`.
     MarkdownView,
     /// The whole `notifications` document, or one of its typed parts.
@@ -85,7 +82,6 @@ pub(crate) fn registry() -> Vec<Key> {
         key("desktop.zoom", Kind::IntChoice(&[1]), int(1)),
         key("desktop.activityRailPins", Kind::Pins, None),
         key("desktop.browserPermissions", Kind::BrowserPermissions, None),
-        key("desktop.browserCookieAutoImport", Kind::CookieAutoImport, None),
         key("desktop.editor.markdownDefaultView", Kind::MarkdownView, None),
         key("desktop.retentionState", Kind::Any, None),
         key("desktop.unclassifiedWorkspaceRoot", Kind::String, None),
@@ -132,9 +128,6 @@ pub(crate) fn expected(kind: Kind) -> String {
         Kind::Pins => "Activity rail pins must be an array of supported destinations.".into(),
         Kind::MarkdownView => "any value".into(),
         Kind::BrowserPermissions => "site permission policy object".into(),
-        Kind::CookieAutoImport => "{enabled: boolean, profileId: a Chrome profile directory name of at most 120 \
-             characters without path separators, required when enabled}"
-            .into(),
         Kind::NotificationsDoc => "{migratedAt, devices, overrides}".into(),
         Kind::NotificationsMigratedAt => "non-negative safe integer".into(),
         Kind::NotificationDevices => "object of device notification preferences".into(),
@@ -151,7 +144,6 @@ pub(crate) fn accepts(kind: Kind, value: &Value) -> bool {
         Kind::IntChoice(choices) => value.as_i64().is_some_and(|n| choices.contains(&n)),
         Kind::String => value.is_string(),
         Kind::BrowserPermissions => value.is_object(),
-        Kind::CookieAutoImport => cookie_auto_import(value).is_some(),
         Kind::NotificationsDoc | Kind::NotificationsMigratedAt | Kind::NotificationDevices | Kind::NotificationDevice | Kind::NotificationOverrides => {
             stored_notifications(kind, value).is_some()
         }
@@ -200,7 +192,6 @@ pub(crate) const DESKTOP_WRITER_PATHS: &[&str] = &[
     "desktop.sessionAutoDeleteDays",
     "desktop.browserPermissions",
     "desktop.activityRailPins",
-    "desktop.browserCookieAutoImport",
 ];
 
 /// A `notifications` value as stored (the protocol type's form), or `None` when it is not valid.
@@ -213,25 +204,6 @@ pub(crate) fn stored_notifications(kind: Kind, value: &Value) -> Option<Value> {
         Kind::NotificationOverrides => notifications::overrides(value),
         _ => None,
     }
-}
-
-/// Node's thrown text for a setting `cookie_auto_import` refuses (`updateBrowserCookieAutoImport`): the shape and
-/// length check first, then the separator / missing-profile check.
-pub(crate) fn cookie_auto_import_error(value: &Value) -> &'static str {
-    let shaped = value.as_object().is_some_and(|object| {
-        object.get("enabled").is_some_and(Value::is_boolean) && object.get("profileId").and_then(Value::as_str).is_some_and(|p| p.encode_utf16().count() <= 120)
-    });
-    if shaped { "Automatic cookie import needs a Chrome profile." } else { "Automatic cookie import setting is invalid." }
-}
-
-/// The setting as stored, or `None` when it is not valid.
-pub(crate) fn cookie_auto_import(value: &Value) -> Option<Value> {
-    let object = value.as_object()?;
-    let enabled = object.get("enabled")?.as_bool()?;
-    let profile = object.get("profileId")?.as_str()?;
-    // A profile id is one directory name; the importer re-checks it against Chrome's list.
-    let valid = profile.encode_utf16().count() <= 120 && !profile.contains(['/', '\\']) && (!enabled || !profile.is_empty());
-    valid.then(|| serde_json::json!({ "enabled": enabled, "profileId": profile }))
 }
 
 /// Supported destinations only, duplicates dropped, first occurrence kept.

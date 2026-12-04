@@ -72,6 +72,14 @@ pub(super) fn canonicalize(mut next: Doc) -> Doc {
     agent.shift_remove("search");
     agent.shift_remove("capabilities");
 
+    // The automatic cookie import is gone: its setting is dropped, and a `desktop` section it was the last key of with it.
+    if let Some(desktop) = next.get_mut("desktop").and_then(Value::as_object_mut)
+        && desktop.shift_remove("browserCookieAutoImport").is_some()
+        && desktop.is_empty()
+    {
+        next.shift_remove("desktop");
+    }
+
     let mut modules = agent.get("modules").and_then(Value::as_object).cloned().unwrap_or_default();
     if modules.contains_key("memory") {
         modules.shift_remove("memory");
