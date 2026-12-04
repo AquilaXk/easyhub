@@ -98,6 +98,13 @@ jobs:
             --exclude-rule javascript.express.security.cors-misconfiguration.cors-misconfiguration \
             --sarif-output semgrep.sarif
 
+      # Semgrep keeps a `nosemgrep` result in the SARIF as suppressed, and GitHub code scanning opens an
+      # alert for it anyway. The reviewed suppressions are dropped here so the alert list holds only findings
+      # that gate the run.
+      - name: Drop suppressed Semgrep results
+        if: ${{ !cancelled() && hashFiles('semgrep.sarif') != '' }}
+        run: node scripts/ci/drop-suppressed-sarif.mjs semgrep.sarif
+
       - name: Upload Semgrep SARIF
         if: ${{ !cancelled() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
