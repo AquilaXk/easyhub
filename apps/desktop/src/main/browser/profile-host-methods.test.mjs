@@ -50,25 +50,29 @@ test('each failed import kind and a refused import are written to the diagnostic
   ]);
 });
 
-test('a CSV import returns the importer result and logs a refused file without its path', async () => {
+test('a password import step returns the importer result and logs a refused one by step, without a path', async () => {
   const seen = [];
+  const chooseFile = async () => '/tmp/Chrome Passwords.csv';
   const ok = methods({
-    importPasswordsCsv: async (path) => {
-      seen.push(path);
-      return { imported: 3, failed: 1 };
+    passwordImport: async (command, choose) => {
+      seen.push([command, choose === chooseFile]);
+      return { file: null };
     },
   });
-  assert.deepEqual(await ok.host.browserPasswordCsvImport('/tmp/Chrome Passwords.csv'), { imported: 3, failed: 1 });
-  assert.deepEqual(seen, ['/tmp/Chrome Passwords.csv']);
+  assert.deepEqual(await ok.host.browserPasswordImport({ kind: 'pick-file' }, chooseFile), { file: null });
+  assert.deepEqual(seen, [[{ kind: 'pick-file' }, true]]);
   assert.deepEqual(ok.logged, []);
 
   const refused = methods({
-    importPasswordsCsv: async () => {
+    passwordImport: async () => {
       throw new Error('The file ends inside a quoted field.');
     },
   });
-  await assert.rejects(refused.host.browserPasswordCsvImport('/tmp/secret-name.csv'), /quoted field/);
+  await assert.rejects(
+    refused.host.browserPasswordImport({ kind: 'import-file', token: 'a'.repeat(32), deleteAfter: true }, chooseFile),
+    /quoted field/
+  );
   assert.deepEqual(refused.logged, [
-    { event: 'browser-password-csv-import-failed', error: 'The file ends inside a quoted field.' },
+    { event: 'browser-password-import-failed', step: 'import-file', error: 'The file ends inside a quoted field.' },
   ]);
 });
