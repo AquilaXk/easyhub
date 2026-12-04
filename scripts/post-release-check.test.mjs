@@ -376,8 +376,18 @@ test('release.yml publishes npm and deploys the relay only with their secrets, a
   const read = (name) => parse(readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8'));
   const release = read('release.yml');
   const deploy = read('deploy.yml');
-  for (const name of ['NPM_TOKEN', 'RELAY_SSH_KEY', 'RELAY_KNOWN_HOSTS'])
+  for (const name of [
+    'NPM_TOKEN',
+    'RELAY_SSH_KEY',
+    'RELAY_KNOWN_HOSTS',
+    'EASYHUB_GOOGLE_OAUTH_CLIENT_ID',
+    'EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET',
+  ])
     assert.equal(release.on.workflow_call.secrets[name].required, false, `${name} is optional`);
+
+  const google = release.jobs.identity.steps.find((step) => step.name === 'Check the Google OAuth client secrets');
+  assert.match(google.run, /::notice title=No embedded Google client/, 'neither secret set builds without the client, with a notice');
+  assert.match(google.run, /::error::[^\n]*together or not at all/, 'one without the other fails up front');
 
   const targets = release.jobs.identity.steps.find((step) => step.id === 'targets');
   assert.equal(targets.if, '${{ !inputs.rehearsal }}');

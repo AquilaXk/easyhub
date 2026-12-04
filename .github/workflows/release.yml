@@ -12,10 +12,13 @@
 # point; there is no direct tag-push trigger. Deploy's rehearsal runs this
 # workflow with `rehearsal` and publishes nothing (docs/testing.md, "Release
 # rehearsal"; scripts/ci/coverage/rehearsal.mjs proves it).
-# Requires the EASYHUB_GOOGLE_OAUTH_CLIENT_ID / EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET
-# repo secrets: EasyHub's Google OAuth desktop client, which every shipped
-# easyhubd embeds at build time (easyhubd-build.yml). The release fails up front
-# without them. The optional NPM_TOKEN secret (npm automation token) publishes
+# Every secret is optional. The EASYHUB_GOOGLE_OAUTH_CLIENT_ID /
+# EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET repo secrets are EasyHub's Google OAuth
+# desktop client, which every shipped easyhubd embeds at build time
+# (easyhubd-build.yml); without both, the builds ship with no embedded Google
+# client (the Google connectors then need the user's own OAuth client) and the
+# identity job says so; one without the other fails the release up front. The
+# NPM_TOKEN secret (npm automation token) publishes
 # the npm package; without it the GitHub Release is published and the npm
 # publish is skipped with a notice. The optional RELAY_SSH_KEY and
 # RELAY_KNOWN_HOSTS secrets deploy the production relay; without either one
@@ -64,11 +67,11 @@ on:
         required: false
       RELAY_KNOWN_HOSTS:
         required: false
-      # EasyHub's Google OAuth desktop client; embedded into every shipped build.
+      # EasyHub's Google OAuth desktop client; embedded into every shipped build when both are set.
       EASYHUB_GOOGLE_OAUTH_CLIENT_ID:
-        required: true
+        required: false
       EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET:
-        required: true
+        required: false
       # Lists the project's own runners, so a build goes to one that is on (easyhubd-build.yml, release-gate.yml); without it
       # every build runs on a hosted runner.
       RUNNER_STATUS_TOKEN:
@@ -179,16 +182,18 @@ jobs:
         with:
           node-version: "22"
 
-      # Fail before any package work (and before the hidden draft exists) when
-      # the Google OAuth client secrets are missing: the easyhubd build compiles
-      # in whatever it is given, and would otherwise ship without the client.
-      - name: Require the Google OAuth client secrets
+      # The easyhubd build embeds the client only when it is given both values and otherwise builds without it. Say so for none,
+      # and fail before any package work (and before the hidden draft exists) for a half-set pair, which would ship without the
+      # client unnoticed.
+      - name: Check the Google OAuth client secrets
         env:
           EASYHUB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_ID }}
           EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: |
-          if [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_ID" ] || [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET" ]; then
-            echo "::error::EASYHUB_GOOGLE_OAUTH_CLIENT_ID and EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET must both be set"
+          if [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_ID" ] && [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET" ]; then
+            echo "::notice title=No embedded Google client::EASYHUB_GOOGLE_OAUTH_CLIENT_ID and _SECRET are not set; the builds ship without an embedded Google OAuth client, so the Google connectors need the user's own."
+          elif [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_ID" ] || [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET" ]; then
+            echo "::error::EASYHUB_GOOGLE_OAUTH_CLIENT_ID and EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET must be set together or not at all"
             exit 1
           fi
 
