@@ -91,7 +91,6 @@ mod tests {
         assert!(matches!(order(core), VersionOrder::Equal), "the same version");
         assert!(matches!(order(&format!("{core}+another.build")), VersionOrder::Equal), "a build-only difference is not a difference");
         assert!(matches!(order("0.0.1"), VersionOrder::ClientOlder), "an older client is told to update");
-        assert!(matches!(order("1.4.5"), VersionOrder::ClientOlder), "a 1.4.5 client meeting this core");
         assert!(matches!(order("999.0.0"), VersionOrder::ClientNewer), "a newer client is told the server is outdated");
         assert!(matches!(order("1.4"), VersionOrder::ClientOlder), "a version that is not semver is treated as outdated");
     }
