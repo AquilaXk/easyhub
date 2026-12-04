@@ -272,7 +272,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
         sourceId,
         profileId,
         items: requestedItems,
-        // Choosing "Import Chrome passwords" is the approval; the macOS Keychain prompt is the system's own.
+        // Starting an import that includes passwords is the approval; the macOS Keychain prompt is the system's own.
         administratorApproved: true,
       })
       .then((result) => {
@@ -345,7 +345,12 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
   const hasProfiles = !loading && sources.length > 0;
   const locked = busy || guideBusy;
 
-  let description = t('Select data to import into the built-in browser');
+  const passwordsOnly = sensitiveSelected && selectedItems.length === 1;
+  const guidedOnly = !hasProfiles && !loading && Boolean(guideApi);
+
+  let description = guidedOnly
+    ? t('Export your passwords from Chrome to bring them in')
+    : t('Select data to import into the built-in browser');
   if (busy) description = t('Importing browser data…');
   else if (finished) description = errors.length ? t('Some data could not be imported') : t('Browser data imported');
 
@@ -452,7 +457,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
               onClick={startImport}
             >
               {busy ? <ProgressSpinner size={16} /> : null}
-              {finished ? t('Retry') : sensitiveSelected ? t('Import Chrome passwords') : t('Import')}
+              {finished ? t('Retry') : passwordsOnly ? t('Import Chrome passwords') : t('Import')}
             </button>
           )}
           {!hasProfiles && !loading && Boolean(guideApi) && !guideOpen && (

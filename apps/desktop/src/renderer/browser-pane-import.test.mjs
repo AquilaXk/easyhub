@@ -320,9 +320,14 @@ test('the primary button is the consent: no approval box, only the selected data
     await view.render();
     assert.equal(document.querySelector('.browser-import-admin'), null, 'no approval box');
     const toggles = [...document.querySelectorAll('.browser-import-item input[type="checkbox"]')];
+    assert.equal(
+      document.querySelector('.browser-import-primary').textContent,
+      'Import',
+      'passwords and history: a general label'
+    );
     await act(async () => toggles[1].click());
     const importButton = document.querySelector('.browser-import-primary');
-    assert.equal(importButton.textContent, 'Import Chrome passwords');
+    assert.equal(importButton.textContent, 'Import Chrome passwords', 'passwords alone');
     assert.equal(importButton.disabled, false);
     await act(async () => importButton.click());
 
@@ -390,6 +395,10 @@ test('with no Chrome profile to read, the same button opens the guided step; Chr
   try {
     await view.render();
     assert.equal(document.querySelector('.browser-import-source'), null, 'no profile list');
+    assert.equal(
+      document.querySelector('#browser-import-description').textContent,
+      'Export your passwords from Chrome to bring them in'
+    );
     assert.equal(document.querySelector('.error-notice-copy'), null, 'a missing profile is not an error');
     await act(async () => document.querySelector('.browser-import-primary').click());
     assert.equal(document.querySelector('.browser-import-primary'), null, 'the guided step replaces the start button');

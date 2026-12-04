@@ -3223,6 +3223,7 @@
   "easyhub-config.json is not a valid JSON object": "easyhub-config.json no es un objeto JSON válido",
   "easyhub-config.json is valid": "easyhub-config.json es válido",
   "easyhub-config.json not created yet · defaults in use": "easyhub-config.json aún no creado · se usan los valores predeterminados",
+  "Export your passwords from Chrome to bring them in": "Exporta tus contraseñas de Chrome para traerlas",
   "Model": "Modelo",
   "Model catalog failed.": "No se pudo cargar la lista de modelos.",
   "Model catalog unavailable: {{error}}": "Lista de modelos no disponible: {{error}}",

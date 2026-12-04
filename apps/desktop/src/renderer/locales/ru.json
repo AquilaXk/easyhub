@@ -3244,6 +3244,7 @@
   "easyhub-config.json is not a valid JSON object": "easyhub-config.json не является корректным объектом JSON",
   "easyhub-config.json is valid": "easyhub-config.json корректен",
   "easyhub-config.json not created yet · defaults in use": "easyhub-config.json ещё не создан · используются значения по умолчанию",
+  "Export your passwords from Chrome to bring them in": "Экспортируйте пароли из Chrome, чтобы перенести их",
   "Model": "Модель",
   "Model catalog failed.": "Не удалось загрузить список моделей.",
   "Model catalog unavailable: {{error}}": "Список моделей недоступен: {{error}}",

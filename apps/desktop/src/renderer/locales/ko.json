@@ -3181,6 +3181,7 @@
   "easyhub-config.json is not a valid JSON object": "easyhub-config.json이 올바른 JSON 객체가 아님",
   "easyhub-config.json is valid": "easyhub-config.json 정상",
   "easyhub-config.json not created yet · defaults in use": "easyhub-config.json 아직 없음 · 기본값 사용 중",
+  "Export your passwords from Chrome to bring them in": "Chrome에서 비밀번호를 내보내 가져오세요",
   "Model": "모델",
   "Model catalog failed.": "모델 목록을 불러올 수 없습니다.",
   "Model catalog unavailable: {{error}}": "모델 목록을 불러올 수 없습니다: {{error}}",

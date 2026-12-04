@@ -3181,6 +3181,7 @@
   "easyhub-config.json is not a valid JSON object": "easyhub-config.json không phải là đối tượng JSON hợp lệ",
   "easyhub-config.json is valid": "easyhub-config.json hợp lệ",
   "easyhub-config.json not created yet · defaults in use": "chưa tạo easyhub-config.json · đang dùng giá trị mặc định",
+  "Export your passwords from Chrome to bring them in": "Hãy xuất mật khẩu từ Chrome để nhập vào",
   "Model": "Mô hình",
   "Model catalog failed.": "Không thể tải danh sách mô hình.",
   "Model catalog unavailable: {{error}}": "Danh sách mô hình không khả dụng: {{error}}",

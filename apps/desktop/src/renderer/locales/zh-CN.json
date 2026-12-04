@@ -3181,6 +3181,7 @@
   "easyhub-config.json is not a valid JSON object": "easyhub-config.json 不是有效的 JSON 对象",
   "easyhub-config.json is valid": "easyhub-config.json 有效",
   "easyhub-config.json not created yet · defaults in use": "easyhub-config.json 尚未创建 · 正在使用默认值",
+  "Export your passwords from Chrome to bring them in": "从 Chrome 导出密码即可导入",
   "Model": "模型",
   "Model catalog failed.": "无法加载模型列表。",
   "Model catalog unavailable: {{error}}": "无法获取模型列表：{{error}}",

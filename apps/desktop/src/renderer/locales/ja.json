@@ -3181,6 +3181,7 @@
   "easyhub-config.json is not a valid JSON object": "easyhub-config.json は有効な JSON オブジェクトではありません",
   "easyhub-config.json is valid": "easyhub-config.json は有効です",
   "easyhub-config.json not created yet · defaults in use": "easyhub-config.json は未作成 · 既定値を使用中",
+  "Export your passwords from Chrome to bring them in": "Chromeからパスワードをエクスポートして取り込みます",
   "Model": "モデル",
   "Model catalog failed.": "モデル一覧を読み込めませんでした。",
   "Model catalog unavailable: {{error}}": "モデル一覧を利用できません: {{error}}",
