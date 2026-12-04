@@ -815,7 +815,7 @@ jobs:
           cp apps/desktop/scripts/linux-launch-smoke.mjs ctr/
           (cd ctr && npm init -y >/dev/null)
           for attempt in 1 2 3; do
-            (cd ctr && npm install --no-audit --no-fund ws@8) && break
+            (cd ctr && npm install --ignore-scripts --no-audit --no-fund ws@8.23.1) && break
             if [ "$attempt" -eq 3 ]; then exit 1; fi
             echo "npm install ws failed (attempt ${attempt}/3)" >&2
             sleep $((attempt * 10))

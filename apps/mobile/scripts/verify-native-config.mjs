@@ -29,6 +29,8 @@ check(
   'manifest FCM service'
 );
 check(manifest.includes('android.permission.POST_NOTIFICATIONS'), 'manifest POST_NOTIFICATIONS');
+// minSdk 23 allows cleartext by default; OriginPolicy admits http only on loopback, which the debug network config opens.
+check(manifest.includes('android:usesCleartextTraffic="false"'), 'manifest refuses cleartext traffic');
 for (const name of [
   'MainActivity',
   'EasyHubMessagingService',
