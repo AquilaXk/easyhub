@@ -4,7 +4,7 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
-- Mật khẩu Chrome nay được nhập từ tệp CSV xuất của Chrome hoặc từ các giá trị v10 của hồ sơ Windows. Các giá trị bị Chrome 127 trở lên khóa (v20) cần tệp CSV. Đã bỏ tính năng nhập cookie.
+- Mật khẩu Chrome giờ được nhập trong một luồng có hướng dẫn: EasyHub đọc trực tiếp phần đọc được (Windows, macOS), rồi mở trang xuất của Chrome, tìm tệp CSV đã xuất trong Tải xuống, nhập và xóa nó. Hỗ trợ cả tệp xuất của Firefox, Bitwarden, 1Password và LastPass. Mật khẩu khác với mật khẩu đã lưu sẽ chờ bạn chọn, và có thể hoàn tác lần nhập. Đã bỏ tính năng nhập cookie.
 
 ## v0.1.0 - 2026-12-04
 

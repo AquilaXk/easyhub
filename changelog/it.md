@@ -4,7 +4,7 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 ## Unreleased
 
-- Le password di Chrome si importano ora dall'esportazione CSV di Chrome o dai valori v10 di un profilo Windows. I valori bloccati da Chrome 127 o successivo (v20) richiedono l'esportazione CSV. L'importazione dei cookie è rimossa.
+- Le password di Chrome si importano in un unico percorso guidato: EasyHub legge direttamente ciò che può (Windows, macOS), apre la pagina di esportazione di Chrome, trova il CSV esportato in Download, lo importa e lo elimina. Sono riconosciute anche le esportazioni di Firefox, Bitwarden, 1Password e LastPass. Le password diverse da quelle salvate attendono la tua scelta e l’importazione può essere annullata. L’importazione dei cookie è stata rimossa.
 
 ## v0.1.0 - 2026-12-04
 
