@@ -1,14 +1,14 @@
-// Approval gate for Chrome password/cookie imports, isolated from Electron so
+// Approval gate for the Chrome password import, isolated from Electron so
 // it can be unit-tested directly.
 
-/** Thrown when a passwords/cookies import lacks administrator approval. */
-export const ADMIN_APPROVAL_REQUIRED = 'Password and cookie import require explicit administrator approval.';
+/** Thrown when a password import lacks the person's approval. */
+export const ADMIN_APPROVAL_REQUIRED = 'Password import requires explicit approval.';
 
 /**
- * A passwords/cookies import runs only with explicit administrator approval
- * (the manual import, whose native importer may use the elevated UAC path);
- * otherwise it is refused. History-only imports never touch the key and are
- * always allowed.
+ * A password import runs only with the person's explicit approval to copy the
+ * saved passwords into the app's vault; otherwise it is refused. History-only
+ * imports never touch the key and are always allowed. The wire field keeps its
+ * name, `administratorApproved`, so paired clients stay compatible.
  */
 export function requireSensitiveImportApproval(input: {
   hasSensitiveItem: boolean;

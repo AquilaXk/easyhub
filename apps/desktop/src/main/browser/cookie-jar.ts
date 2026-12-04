@@ -230,7 +230,7 @@ export function createBrowserCookieJar(
     chain = tail;
     void tail.then(() => {
       if (chain !== tail || !view || disposed) return;
-      // Sequential cookie imports can reuse the target; an idle jar only needs its partition.
+      // Sequential cookie calls can reuse the target; an idle jar only needs its partition.
       setImmediate(() => {
         if (chain === tail && !disposed) closeTarget();
       });

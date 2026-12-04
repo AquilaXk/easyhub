@@ -2420,10 +2420,6 @@ function createLocalBrowserHost(window: BrowserWindow, onGuest: (guest: Electron
         });
       },
     },
-    cookieAutoImportSettings: {
-      read: () => settingsStore.readBrowserCookieAutoImport(),
-      write: (next) => settingsStore.updateBrowserCookieAutoImport(next),
-    },
     // Live frames and explicit reveal/hide requests reach paired clients
     // through the service, which owns the relay and per-client pacing.
     publishRemoteFrame: (frame) => hostRole.host.publishRemoteFrame(frame),

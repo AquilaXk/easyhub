@@ -1,58 +1,33 @@
-import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { app, safeStorage, type Session } from 'electron';
+import { safeStorage } from 'electron';
 import { errorMessage } from '../error-message';
-import type { BrowserCookieJar } from './cookie-jar';
-import { CookieSignOutScopes, signOutCookieMatcher } from './cookie-sign-out-scopes';
 import { clearPendingPauses, readVaultFile } from './credential-vault-file';
 import { CredentialVault, maskedCredentialLabel, secureOrigin } from './credential-vault';
+import { assertPasswordCsvSize, decodePasswordCsv, parsePasswordCsv } from './chrome-password-csv';
+import { readChromeLogins } from './chrome-login-data';
+import { createPowerShellDpapi, type DpapiUnprotect } from './dpapi-powershell';
 import { prepareChromeForImport } from './profile-import-chrome-close';
-import {
-  NATIVE_FAILURE,
-  nativeBrowserImporterPath,
-  readEncryptedChildJson,
-  resolvePackagedBrowserImporter,
-  type NativeBrowserImporter,
-} from './profile-import-native';
-import {
-  CookieImportError,
-  cookieStoreIdentity,
-  importBrowserCookies,
-  parseBrowserCookieReport,
-  type NativeAppBoundKey,
-} from './profile-import-cookies';
-import {
-  APP_BOUND_KEY_FILE,
-  AppBoundKeyStore,
-  SavedKeyUnavailableError,
-  readAppBoundBlobSha256,
-  type KeyEncryption,
-} from './profile-import-key';
-import { CookieAutoImportStateStore, type AutoCookieImportOutcome } from './profile-import-auto';
 import { type BrowserHistoryEntry, importChromeHistory } from './profile-import-history';
 import { requireSensitiveImportApproval } from './profile-import-approval';
 import type { DesktopBrowserImportUnsupportedReason } from '../../shared/contract-browser';
-export type { BrowserImportCookie } from './profile-import-cookies';
 export type { BrowserHistoryEntry } from './profile-import-history';
 export { prepareChromeForImport } from './profile-import-chrome-close';
-export { readEncryptedChildJson } from './profile-import-native';
 
 const CHROME_SOURCE_ID = 'chrome';
 const HISTORY_SEARCH_LIMIT = 12;
-const CAPABILITY_PROBE_TIMEOUT_MS = 5_000;
-/** Automatic runs back the cookie jar up like any import; only this many of their snapshots are kept. */
-const AUTOMATIC_BACKUPS_KEPT = 3;
-const AUTOMATIC_JOB_ID = 'automatic-cookie-import';
-const AUTO_STATE_FILE = 'browser-cookie-auto-import.json';
-const SIGN_OUT_SCOPES_FILE = 'browser-cookie-sign-out-scopes.json';
-const execFileAsync = promisify(execFile);
 const unsealVault = (sealed: Buffer): string => safeStorage.decryptString(sealed);
+/** What earlier versions wrote for the cookie import, removed by "clear imported data":
+ *  the sealed cookie backups, the saved Chrome key, and the automatic import's records. */
+const LEGACY_COOKIE_IMPORT_FILES = [
+  'browser-import-backups',
+  'browser-app-bound-key.bin',
+  'browser-cookie-auto-import.json',
+  'browser-cookie-sign-out-scopes.json',
+] as const;
 
-type BrowserImportItem = 'passwords' | 'cookies' | 'history';
+type BrowserImportItem = 'passwords' | 'history';
 type BrowserImportItemState = 'running' | 'completed' | 'failed';
 
 interface BrowserImportProfile {
@@ -67,7 +42,6 @@ export interface BrowserImportSource {
   profiles: BrowserImportProfile[];
   supports: Record<BrowserImportItem, boolean>;
   supportReasons?: Partial<Record<BrowserImportItem, DesktopBrowserImportUnsupportedReason>>;
-  passwordSupportReason?: DesktopBrowserImportUnsupportedReason;
 }
 
 export interface BrowserImportRequest {
@@ -86,10 +60,24 @@ export interface BrowserImportProgress {
   error?: string;
 }
 
+/** What a password import left behind: Chrome 127+ values it cannot read (v20) and values it could not decode. */
+export interface BrowserPasswordImportReport {
+  skippedV20: number;
+  failed: number;
+}
+
 export interface BrowserImportResult {
   jobId: string;
   counts: Record<BrowserImportItem, number>;
   errors: Partial<Record<BrowserImportItem, string>>;
+  passwordReport?: BrowserPasswordImportReport;
+}
+
+/** The outcome of importing Chrome's exported password file. `failed` counts damaged rows: the wrong
+ *  number of columns, or no address, username or password. */
+export interface BrowserPasswordCsvResult {
+  imported: number;
+  failed: number;
 }
 
 export interface BrowserCredentialSuggestion {
@@ -119,40 +107,16 @@ interface ChromeLocalState {
   };
 }
 
-interface NativeCredential {
-  url?: unknown;
-  username?: unknown;
-  password?: unknown;
-  note?: unknown;
-  /** Chrome's last use of the login (ms since the Unix epoch); absent from an older importer. */
-  lastUsedAt?: unknown;
-}
-
 interface BrowserProfileImportOptions {
   userDataDirectory: string;
   temporaryDirectory: string;
-  partition: Session | (() => Session);
-  cookieJar?: BrowserCookieJar | (() => BrowserCookieJar);
-  nativeImporterPath?: string;
   chromeExecutablePath?: string;
   chromeUserDataDirectory?: string;
   prepareChromeForImport?: () => Promise<void>;
-  readNativeCredentials?: (profileId: string) => Promise<NativeCredential[]>;
-  readNativeCookies?: (profileId: string, route: NativeCookieRoute) => Promise<unknown>;
-  /** Test seam: the native importer to run instead of the packaged one. */
-  nativeImporterOverride?: NativeBrowserImporter;
-  /** Test seam: OS encryption for the saved Chrome key; defaults to `safeStorage`. */
-  keyEncryption?: KeyEncryption;
-}
-
-/** How one native cookie import may obtain Chrome's App-Bound key. */
-export interface NativeCookieRoute {
-  /** The saved key, sent over stdin so the elevated helper is not needed. Wiped after the call. */
-  savedKey?: Buffer;
-  /** Whether the elevated helper (a UAC prompt) may run. Automatic runs never allow it. */
-  allowElevation: boolean;
-  /** Ask the importer to hand back a freshly unwrapped key to keep. */
-  returnKey: boolean;
+  /** Test seam: Windows data protection, which only Windows can provide. */
+  dpapiUnprotect?: DpapiUnprotect;
+  /** Test seam: the platform whose Chrome profile is read; only Windows has one to import. */
+  platform?: NodeJS.Platform;
 }
 
 function cleanError(error: unknown): string {
@@ -162,7 +126,7 @@ function cleanError(error: unknown): string {
 }
 
 function uniqueItems(items: BrowserImportItem[]): BrowserImportItem[] {
-  const allowed = new Set<BrowserImportItem>(['passwords', 'cookies', 'history']);
+  const allowed = new Set<BrowserImportItem>(['passwords', 'history']);
   return [...new Set(items)].filter((item) => allowed.has(item));
 }
 
@@ -198,7 +162,7 @@ function exactProfileDirectory(userDataDirectory: string, profileId: string): st
 
 function exactTemporaryJob(root: string, jobId: string): string {
   if (!/^[a-zA-Z0-9_-]{8,120}$/.test(jobId)) throw new Error('Import job id is invalid.');
-  const base = resolve(root, 'easyhub-browser-import');
+  const base = resolve(root, 'easyhub-profile-import');
   const target = resolve(base, `job-${jobId}`);
   if (!target.startsWith(`${base}${sep}`)) throw new Error('Import job escaped its temporary root.');
   return target;
@@ -223,67 +187,14 @@ function chromeProfiles(userData: string, localState: ChromeLocalState): Browser
 
 export class BrowserProfileImportService {
   private readonly historyFile: string;
-  private readonly keyStore: AppBoundKeyStore;
-  private readonly autoState: CookieAutoImportStateStore;
-  private readonly signOutScopes: CookieSignOutScopes;
-  private readonly keyReuseSupport = new Map<string, boolean>();
   private activeJobId = '';
-  private cookieMutations: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options: BrowserProfileImportOptions) {
     this.historyFile = join(options.userDataDirectory, 'browser-imported-history.json');
-    this.keyStore = new AppBoundKeyStore(
-      join(options.userDataDirectory, APP_BOUND_KEY_FILE),
-      options.keyEncryption ?? safeStorage
-    );
-    this.autoState = new CookieAutoImportStateStore(join(options.userDataDirectory, AUTO_STATE_FILE));
-    this.signOutScopes = new CookieSignOutScopes(join(options.userDataDirectory, SIGN_OUT_SCOPES_FILE));
-  }
-
-  withCookieMutation<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.cookieMutations.then(work);
-    this.cookieMutations = next.catch(() => undefined);
-    return next;
-  }
-
-  withSiteSignOut(site: string, work: () => Promise<number>): Promise<number> {
-    return this.withCookieMutation(async () => {
-      await this.signOutScopes.add(site);
-      return await work();
-    });
-  }
-
-  /** The record of the latest automatic/manual cookie imports (no secrets). */
-  get cookieAutoImportState(): CookieAutoImportStateStore {
-    return this.autoState;
-  }
-
-  /** Whether a Chrome key is saved for Chrome's current key, and whether the OS can protect one. */
-  async savedKeyStatus(): Promise<{ available: boolean; saved: boolean }> {
-    const available = this.keyStore.available();
-    const blob = await this.currentKeyBinding();
-    const key = available && blob ? await this.keyStore.load(blob) : null;
-    key?.fill(0);
-    return { available, saved: key !== null };
-  }
-
-  /** The hash a saved key must be bound to now: Chrome's current `app_bound_encrypted_key`.
-   *  Undefined when Chrome has none (older Chrome) or its Local State is not readable. */
-  private async currentKeyBinding(): Promise<string | undefined> {
-    try {
-      return await readAppBoundBlobSha256(join(this.chromeUserData(), 'Local State'));
-    } catch {
-      // This account has no Chrome profile location: nothing to match a key against.
-      return undefined;
-    }
-  }
-
-  async forgetSavedKey(): Promise<void> {
-    await this.keyStore.forget();
   }
 
   /** Delete everything an import copied out of Chrome: the password vault,
-   *  the history list and the backups of cookies an import replaced. */
+   *  the history list and what earlier versions kept for the cookie import. */
   async clearImportedData(): Promise<void> {
     if (this.activeJobId) throw new Error('A browser import is running; clear its data after it finishes.');
     const root = this.options.userDataDirectory;
@@ -301,41 +212,16 @@ export class BrowserProfileImportService {
       clearPendingPauses(join(root, 'browser-password-vault.bin')),
       ...vaultCopies.map((name) => rm(join(root, name), { force: true })),
       rm(this.historyFile, { force: true }),
-      rm(join(root, 'browser-import-backups'), { recursive: true, force: true }),
-      // The saved Chrome key is imported data too; the import record goes with it.
-      this.keyStore.forget(),
-      this.autoState.clear(),
+      ...LEGACY_COOKIE_IMPORT_FILES.map((name) => rm(join(root, name), { recursive: true, force: true })),
     ]);
-    await this.signOutScopes.clear();
-  }
-
-  /** Chrome's lock file in the user-data folder this importer reads: it exists exactly while Chrome runs. */
-  chromeLockFile(): string {
-    return join(this.chromeUserData(), 'lockfile');
   }
 
   private chromeUserData(): string {
     return this.options.chromeUserDataDirectory || chromeUserDataDirectory();
   }
 
-  private async nativeImporter(item: 'passwords' | 'cookies'): Promise<NativeBrowserImporter | undefined> {
-    if (this.options.nativeImporterOverride) return this.options.nativeImporterOverride;
-    if (
-      (item === 'passwords' && this.options.readNativeCredentials) ||
-      (item === 'cookies' && this.options.readNativeCookies)
-    ) {
-      return { executable: '[test seam]', sha256: '' };
-    }
-    return await resolvePackagedBrowserImporter({
-      isPackaged: app.isPackaged,
-      platform: process.platform,
-      resourcesPath: process.resourcesPath,
-      requestedPath: this.options.nativeImporterPath,
-    });
-  }
-
   async sources(): Promise<BrowserImportSource[]> {
-    if (process.platform !== 'win32') return [];
+    if ((this.options.platform ?? process.platform) !== 'win32') return [];
     const chromeExecutable = chromeExecutableCandidates(this.options.chromeExecutablePath).find((candidate) =>
       existsSync(candidate)
     );
@@ -351,33 +237,14 @@ export class BrowserProfileImportService {
     }
     const profiles = chromeProfiles(userData, localState);
     if (!profiles.length) return [];
-    const [passwordImporter, cookieImporter] = await Promise.all([
-      this.nativeImporter('passwords'),
-      this.nativeImporter('cookies'),
-    ]);
-    const passwordSupport = Boolean(passwordImporter && safeStorage.isEncryptionAvailable());
-    const cookieSupport = Boolean(cookieImporter);
-    let passwordSupportReason: DesktopBrowserImportUnsupportedReason | undefined;
-    if (!passwordImporter) passwordSupportReason = 'password-importer-missing';
-    else if (!safeStorage.isEncryptionAvailable()) passwordSupportReason = 'credential-encryption-unavailable';
-    const cookieSupportReason: DesktopBrowserImportUnsupportedReason | undefined = !cookieImporter
-      ? 'cookie-importer-missing'
-      : undefined;
+    const passwordSupport = safeStorage.isEncryptionAvailable();
     return [
       {
         id: CHROME_SOURCE_ID,
         name: 'Google Chrome',
         profiles,
-        supports: {
-          passwords: passwordSupport,
-          cookies: cookieSupport,
-          history: true,
-        },
-        supportReasons: {
-          ...(passwordSupportReason ? { passwords: passwordSupportReason } : {}),
-          ...(cookieSupportReason ? { cookies: cookieSupportReason } : {}),
-        },
-        ...(passwordSupportReason ? { passwordSupportReason } : {}),
+        supports: { passwords: passwordSupport, history: true },
+        ...(passwordSupport ? {} : { supportReasons: { passwords: 'credential-encryption-unavailable' as const } }),
       },
     ];
   }
@@ -520,17 +387,6 @@ export class BrowserProfileImportService {
     request: BrowserImportRequest,
     onProgress: (progress: BrowserImportProgress) => void
   ): Promise<BrowserImportResult> {
-    if (this.activeJobId && this.activeJobId !== AUTOMATIC_JOB_ID) {
-      throw new Error('Another browser import is already running.');
-    }
-    const run = () => this.runProfileImport(request, onProgress);
-    return request.items.includes('cookies') ? await this.withCookieMutation(run) : await run();
-  }
-
-  private async runProfileImport(
-    request: BrowserImportRequest,
-    onProgress: (progress: BrowserImportProgress) => void
-  ): Promise<BrowserImportResult> {
     if (this.activeJobId) throw new Error('Another browser import is already running.');
     this.activeJobId = request.jobId || 'pending';
     try {
@@ -544,238 +400,34 @@ export class BrowserProfileImportService {
         if (!source.supports[item]) throw new Error(`${item} import is unavailable in this build.`);
       }
       requireSensitiveImportApproval({
-        hasSensitiveItem: items.includes('passwords') || items.includes('cookies'),
+        hasSensitiveItem: items.includes('passwords'),
         administratorApproved: request.administratorApproved,
       });
       await (this.options.prepareChromeForImport || prepareChromeForImport)();
-      const counts: Record<BrowserImportItem, number> = {
-        passwords: 0,
-        cookies: 0,
-        history: 0,
-      };
+      const counts: Record<BrowserImportItem, number> = { passwords: 0, history: 0 };
       const errors: Partial<Record<BrowserImportItem, string>> = {};
+      let passwordReport: BrowserPasswordImportReport | undefined;
       for (const item of items) onProgress({ jobId: request.jobId, item, state: 'running' });
-      // Passwords and cookies both drive the elevated helper over a single
-      // fixed-name pipe, so items must run sequentially. Running them together
-      // makes the second helper launch collide on the pipe (first_pipe_instance)
-      // and fail, dropping only the second item of a combined import.
       for (const item of items) {
         try {
-          let count: number;
-          if (item === 'cookies') count = await this.importCookies(profile.id);
-          else if (item === 'history') count = await this.importHistory(profile.id, request.jobId);
-          else count = await this.importPasswords(profile.id);
-          counts[item] = count;
-          onProgress({ jobId: request.jobId, item, state: 'completed', count });
+          if (item === 'history') {
+            counts.history = await this.importHistory(profile.id, request.jobId);
+          } else {
+            const imported = await this.importPasswords(profile.id, request.jobId);
+            counts.passwords = imported.count;
+            passwordReport = imported.report;
+          }
+          onProgress({ jobId: request.jobId, item, state: 'completed', count: counts[item] });
         } catch (error) {
-          if (error instanceof CookieImportError) counts[item] = error.imported;
           const message = cleanError(error);
           errors[item] = message;
           onProgress({ jobId: request.jobId, item, state: 'failed', count: counts[item], error: message });
         }
       }
-      return { jobId: request.jobId, counts, errors };
+      return { jobId: request.jobId, counts, errors, ...(passwordReport ? { passwordReport } : {}) };
     } finally {
       this.activeJobId = '';
     }
-  }
-
-  /** One cookie import with no window: for the scheduler, which only calls it
-   *  while Chrome is closed. It never launches the elevated helper (no UAC
-   *  prompt) and records how it went for the settings page. */
-  runAutomaticCookieImport(
-    profileId: string,
-    stillSelected: () => boolean = () => true
-  ): Promise<AutoCookieImportOutcome> {
-    return this.withCookieMutation(() => this.importCookiesAutomatically(profileId, stillSelected));
-  }
-
-  private async importCookiesAutomatically(
-    profileId: string,
-    stillSelected: () => boolean
-  ): Promise<AutoCookieImportOutcome> {
-    if (!stillSelected()) return { state: 'skipped', reason: 'selection-changed' };
-    if (this.activeJobId) return { state: 'skipped', reason: 'busy' };
-    this.activeJobId = AUTOMATIC_JOB_ID;
-    try {
-      const source = (await this.sources()).find((candidate) => candidate.id === CHROME_SOURCE_ID);
-      // The bound profile only; there is no "first profile" fallback, which could change with a rename.
-      if (!profileId || !source?.profiles.some((profile) => profile.id === profileId) || !source.supports.cookies) {
-        throw new Error('The selected Chrome profile is no longer available for cookie import.');
-      }
-      // Same Cookies database as at the last successful import: nothing new to
-      // read, and importing would only overwrite cookies the app refreshed since.
-      const identity = await this.cookieStoreIdentity(profileId);
-      if (identity !== undefined && (await this.autoState.read()).importedStores?.[profileId] === identity) {
-        return { state: 'skipped', reason: 'unchanged' };
-      }
-      const count = await this.importCookies(profileId, stillSelected);
-      return count === undefined ? { state: 'skipped', reason: 'selection-changed' } : { state: 'imported', count };
-    } catch (error) {
-      return await this.recordAutomaticFailure(profileId, error);
-    } finally {
-      this.activeJobId = '';
-      // Housekeeping only: a leftover snapshot is harmless and the next run prunes again.
-      await this.pruneAutomaticBackups().catch(() => undefined);
-    }
-  }
-
-  private async recordAutomaticFailure(profileId: string, error: unknown): Promise<AutoCookieImportOutcome> {
-    if (error instanceof SavedKeyUnavailableError) {
-      await this.autoState.updateProfile(profileId, { needsManualImport: true, lastError: undefined });
-      return { state: 'needs-manual-import' };
-    }
-    // Chrome opened after the process check: not a failure, the next run retries.
-    if (errorMessage(error) === NATIVE_FAILURE.chromeRunning) return { state: 'skipped', reason: 'chrome-running' };
-    const message = cleanError(error);
-    await this.autoState.updateProfile(profileId, { lastError: message });
-    return { state: 'failed', error: message };
-  }
-
-  private async pruneAutomaticBackups(): Promise<void> {
-    const directory = join(this.options.userDataDirectory, 'browser-import-backups');
-    const names = (await readdir(directory).catch(() => [] as string[]))
-      .filter((name) => /^cookies-auto-\d+-/.test(name))
-      .sort();
-    await Promise.all(
-      names.slice(0, -AUTOMATIC_BACKUPS_KEPT).map((name) => rm(join(directory, name), { force: true }))
-    );
-  }
-
-  /** Stat-only identity of the profile's Cookies database; undefined when it cannot be told. */
-  private async cookieStoreIdentity(profileId: string): Promise<string | undefined> {
-    try {
-      return await cookieStoreIdentity(exactProfileDirectory(this.chromeUserData(), profileId));
-    } catch {
-      return undefined;
-    }
-  }
-
-  private importCookies(profileId: string): Promise<number>;
-  private importCookies(profileId: string, stillSelected: () => boolean): Promise<number | undefined>;
-  private async importCookies(profileId: string, stillSelected?: () => boolean): Promise<number | undefined> {
-    const automatic = stillSelected !== undefined;
-    const blocked = automatic ? signOutCookieMatcher(await this.signOutScopes.read()) : undefined;
-    // Measured before the read: a change made while reading shows up at the next run.
-    const identity = await this.cookieStoreIdentity(profileId);
-    const report = parseBrowserCookieReport(await this.readCookieReport(profileId, automatic));
-    if (stillSelected && !stillSelected()) return undefined;
-    if (report.appBoundKey) {
-      const grant = report.appBoundKey;
-      // Drop the report's reference so the key text is not kept for the rest of the import.
-      delete report.appBoundKey;
-      await this.keepAppBoundKey(grant);
-    }
-    const encryption = this.options.keyEncryption ?? safeStorage;
-    const cookieJar = typeof this.options.cookieJar === 'function' ? this.options.cookieJar() : this.options.cookieJar;
-    const partitionSession =
-      typeof this.options.partition === 'function' ? this.options.partition() : this.options.partition;
-    const partition = { cookies: cookieJar || partitionSession.cookies };
-    // Manual import is explicit consent for this run only. It does not
-    // release the block for future automatic imports from any profile.
-    const cookies = blocked ? report.cookies.filter((cookie) => !blocked(cookie.domain)) : report.cookies;
-    const backup: Parameters<typeof importBrowserCookies>[2] = async (existing) => {
-      if (!encryption.isEncryptionAvailable()) {
-        throw new Error('Credential encryption is unavailable; cookie import was not started.');
-      }
-      const backupDirectory = join(this.options.userDataDirectory, 'browser-import-backups');
-      await mkdir(backupDirectory, { recursive: true });
-      await writeFile(
-        join(backupDirectory, `cookies-${automatic ? 'auto-' : ''}${Date.now()}-${randomUUID()}.bin`),
-        encryption.encryptString(JSON.stringify({ version: 1, cookies: existing })),
-        { mode: 0o600, flag: 'wx' }
-      );
-    };
-    const imported = stillSelected
-      ? await importBrowserCookies(partition, cookies, backup, report.failures, stillSelected)
-      : await importBrowserCookies(partition, cookies, backup, report.failures);
-    if (imported === undefined) return undefined;
-    // Status for the settings page; failing to write it must not undo an import that worked.
-    await this.autoState
-      .recordImport(profileId, { lastImportAt: Date.now(), lastCount: imported }, identity)
-      .catch(() => undefined);
-    // Only a key that is saved now proves the next run can read this profile without a prompt.
-    if ((await this.savedKeyStatus().catch(() => undefined))?.saved) {
-      await this.autoState.markReady(profileId).catch(() => undefined);
-    }
-    return imported;
-  }
-
-  private async readCookieReport(profileId: string, automatic: boolean): Promise<unknown> {
-    const read = (route: NativeCookieRoute): Promise<unknown> =>
-      this.options.readNativeCookies
-        ? this.options.readNativeCookies(profileId, route)
-        : this.readNativeCookies(profileId, route);
-    const importer = await this.nativeImporter('cookies');
-    if (!importer) throw new Error('The packaged native browser importer is not installed.');
-    if (!this.options.readNativeCookies && !(await this.importerReusesKeys(importer))) {
-      // An importer built before key reuse always elevates, so it cannot run unattended.
-      if (automatic) throw new Error('The installed browser importer cannot reuse a saved key; update the app.');
-      return await read({ allowElevation: true, returnKey: false });
-    }
-    const blob = await this.currentKeyBinding();
-    const saved = blob ? await this.keyStore.load(blob) : null;
-    try {
-      if (saved) {
-        try {
-          return await read({ savedKey: saved, allowElevation: false, returnKey: false });
-        } catch (error) {
-          if (errorMessage(error) !== NATIVE_FAILURE.savedKeyRejected) throw error;
-          await this.keyStore.forget();
-          if (automatic) throw new SavedKeyUnavailableError();
-        }
-      }
-      return await read({ allowElevation: !automatic, returnKey: !automatic && this.keyStore.available() });
-    } catch (error) {
-      if (automatic && errorMessage(error) === NATIVE_FAILURE.savedKeyRequired) throw new SavedKeyUnavailableError();
-      throw error;
-    } finally {
-      saved?.fill(0);
-    }
-  }
-
-  /** Keep a key the elevated unwrap just produced and the importer proved correct. */
-  private async keepAppBoundKey(grant: NativeAppBoundKey): Promise<void> {
-    const key = Buffer.from(grant.key, 'base64');
-    try {
-      await this.keyStore.save(grant.blobSha256, key);
-    } catch {
-      // Only costs the next import another prompt; the cookies themselves were read.
-    } finally {
-      key.fill(0);
-    }
-  }
-
-  private async importerReusesKeys(importer: NativeBrowserImporter): Promise<boolean> {
-    const known = this.keyReuseSupport.get(importer.sha256);
-    if (known !== undefined) return known;
-    let supported: boolean;
-    try {
-      const { stdout } = await execFileAsync(importer.executable, ['capabilities'], {
-        windowsHide: true,
-        timeout: CAPABILITY_PROBE_TIMEOUT_MS,
-        maxBuffer: 4096,
-      });
-      supported = (JSON.parse(stdout) as { savedAppBoundKey?: unknown }).savedAppBoundKey === 1;
-    } catch (error) {
-      const failure = error as { code?: unknown; killed?: unknown; signal?: unknown };
-      if (typeof failure.code !== 'number' || failure.killed || failure.signal) throw error;
-      supported = false;
-    }
-    this.keyReuseSupport.set(importer.sha256, supported);
-    return supported;
-  }
-
-  private async readNativeCookies(profileId: string, route: NativeCookieRoute): Promise<unknown> {
-    const importer = await this.nativeImporter('cookies');
-    if (!importer) {
-      throw new Error('The packaged native browser importer is not installed.');
-    }
-    const args = ['import-cookies', '--browser', 'chrome', '--profile', profileId, '--json'];
-    if (route.savedKey) args.push('--v20-key-stdin');
-    if (!route.allowElevation) args.push('--no-elevation');
-    if (route.returnKey) args.push('--return-v20-key');
-    return await readEncryptedChildJson(importer.executable, args, importer.sha256, undefined, route.savedKey);
   }
 
   private async importHistory(profileId: string, jobId: string): Promise<number> {
@@ -786,50 +438,46 @@ export class BrowserProfileImportService {
     return await importChromeHistory(sourceHistory, jobRoot, this.historyFile);
   }
 
-  private async importPasswords(profileId: string): Promise<number> {
-    const nativeImporter = await this.nativeImporter('passwords');
-    if (!nativeImporter) {
-      throw new Error('The packaged native password importer is not installed.');
-    }
-    if (!safeStorage.isEncryptionAvailable()) {
-      throw new Error('Credential encryption is unavailable.');
-    }
-    const output = this.options.readNativeCredentials
-      ? await this.options.readNativeCredentials(profileId)
-      : await readEncryptedChildJson(
-          nativeImporter.executable,
-          ['import-passwords', '--browser', 'chrome', '--profile', profileId, '--json'],
-          nativeImporter.sha256
-        );
-    if (!Array.isArray(output)) throw new Error('Native password importer returned an invalid result.');
-    if (output.length > 100_000) throw new Error('Native password importer returned too many credentials.');
-    const entries = output
-      .map((entry) => entry as NativeCredential)
-      .filter(
-        (entry) =>
-          typeof entry.url === 'string' && typeof entry.username === 'string' && typeof entry.password === 'string'
-      )
-      .map((entry) => ({
-        url: String(entry.url),
-        username: String(entry.username),
-        password: String(entry.password),
-        note: typeof entry.note === 'string' ? entry.note : '',
-        ...(typeof entry.lastUsedAt === 'number' && entry.lastUsedAt > 0 ? { lastUsedAt: entry.lastUsedAt } : {}),
-      }));
+  /** Saved passwords read from the profile (v10 and older Windows-protected values), merged into the vault. */
+  private async importPasswords(
+    profileId: string,
+    jobId: string
+  ): Promise<{ count: number; report: BrowserPasswordImportReport }> {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Credential encryption is unavailable.');
+    const found = await readChromeLogins({
+      profileDirectory: exactProfileDirectory(this.chromeUserData(), profileId),
+      userDataDirectory: this.chromeUserData(),
+      workDirectory: exactTemporaryJob(this.options.temporaryDirectory, `${jobId}-passwords`),
+      unprotect: this.options.dpapiUnprotect ?? createPowerShellDpapi(),
+    });
     // Merge, never replace: a login Chrome no longer has stays, and a login
     // saved from a chat or 설정 keeps everything but its password.
-    return await new CredentialVault({ userDataDirectory: this.options.userDataDirectory }).mergeImport(
-      'chrome',
-      entries
-    );
+    // Rows the vault leaves out (Android app logins, plain-HTTP sites) are not read failures and are not counted.
+    const count = await this.vault().mergeImport('chrome', found.entries);
+    return { count, report: { skippedV20: found.skippedV20, failed: found.failed } };
   }
-}
 
-export function defaultNativeBrowserImporterPath(): string {
-  return nativeBrowserImporterPath({
-    isPackaged: app.isPackaged,
-    platform: process.platform,
-    resourcesPath: process.resourcesPath,
-    cwd: process.cwd(),
-  });
+  /** Chrome's exported password file, on any platform: the user chose `filePath` in a native dialog. */
+  async importPasswordsCsv(filePath: string): Promise<BrowserPasswordCsvResult> {
+    if (this.activeJobId) throw new Error('Another browser import is already running.');
+    this.activeJobId = 'password-csv';
+    try {
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('Credential encryption is unavailable.');
+      assertPasswordCsvSize((await stat(filePath)).size);
+      const bytes = await readFile(filePath);
+      let parsed: ReturnType<typeof parsePasswordCsv>;
+      try {
+        parsed = parsePasswordCsv(decodePasswordCsv(bytes));
+      } finally {
+        bytes.fill(0);
+      }
+      return { imported: await this.vault().mergeImport('csv', parsed.entries), failed: parsed.malformed };
+    } finally {
+      this.activeJobId = '';
+    }
+  }
+
+  private vault(): CredentialVault {
+    return new CredentialVault({ userDataDirectory: this.options.userDataDirectory });
+  }
 }

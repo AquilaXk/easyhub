@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
 import { childEnvironment } from './child-environment.ts';
-import { nativeBrowserImporterPath, resolvePackagedBrowserImporter } from './browser/profile-import-native.ts';
 
 test('daemon-owned desktop children never inherit service identity', () => {
   const source = {
@@ -25,72 +21,6 @@ test('daemon-owned desktop children never inherit service identity', () => {
     assert.equal(env[key], undefined, `${key} must not cross the service child boundary`);
   }
   assert.equal(source.EASYHUB_DAEMON_HOST, '1', 'the source environment is immutable');
-});
-
-test('browser password import trusts only the packaged native-tools importer', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'easyhub-browser-import-trust-'));
-  try {
-    const resourcesPath = join(root, 'resources');
-    const nativeTools = join(resourcesPath, 'native-tools');
-    const expected = nativeBrowserImporterPath({
-      isPackaged: true,
-      platform: 'win32',
-      resourcesPath,
-      cwd: join(root, 'source'),
-    });
-    const foreign = join(root, 'foreign', 'easyhub-browser-import.exe');
-    const environment = {
-      isPackaged: true,
-      platform: 'win32',
-      resourcesPath,
-      requestedPath: expected,
-    };
-    assert.equal(
-      await resolvePackagedBrowserImporter({
-        ...environment,
-        isPackaged: false,
-      }),
-      undefined
-    );
-    assert.equal(
-      await resolvePackagedBrowserImporter({
-        ...environment,
-        platform: 'linux',
-      }),
-      undefined
-    );
-    assert.equal(
-      await resolvePackagedBrowserImporter({
-        ...environment,
-        requestedPath: foreign,
-      }),
-      undefined
-    );
-    assert.equal(await resolvePackagedBrowserImporter(environment), undefined);
-
-    await mkdir(nativeTools, { recursive: true });
-    const unsignedFixture = Buffer.from('unsigned browser importer fixture');
-    await writeFile(expected, unsignedFixture);
-    assert.equal(await resolvePackagedBrowserImporter(environment), undefined);
-    await writeFile(join(nativeTools, 'bitwarden_chromium_import_helper.exe'), 'unsigned helper fixture');
-
-    const accepted = await resolvePackagedBrowserImporter(environment);
-    assert.deepEqual(accepted, {
-      executable: expected,
-      sha256: createHash('sha256').update(unsignedFixture).digest('hex'),
-    });
-    assert.equal(
-      nativeBrowserImporterPath({
-        isPackaged: false,
-        platform: 'win32',
-        resourcesPath,
-        cwd: join(root, 'source'),
-      }),
-      join(root, 'source', 'native', 'easyhub-browser-import', 'target', 'release', 'easyhub-browser-import.exe')
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
 });
 
 // The policy strings live inline in the window bootstrap, so this is the one place

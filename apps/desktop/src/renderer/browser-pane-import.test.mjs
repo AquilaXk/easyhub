@@ -164,16 +164,13 @@ test('Browser Use repaints after the foreground dock layout settles', () => {
   assert.equal(frames.size, 0);
 });
 
-function chromeSource({ passwords = false, cookies = true, history = false } = {}) {
+function chromeSource({ passwords = true, history = true } = {}) {
   return {
     id: 'chrome',
     name: 'Google Chrome',
     profiles: [{ id: 'Default', name: '길동', accountEmail: 'owner@example.test' }],
-    supports: { passwords, cookies, history },
-    supportReasons: {
-      ...(!passwords ? { passwords: 'password-importer-missing' } : {}),
-      ...(!cookies ? { cookies: 'cookie-importer-missing' } : {}),
-    },
+    supports: { passwords, history },
+    ...(passwords ? {} : { supportReasons: { passwords: 'credential-encryption-unavailable' } }),
   };
 }
 
@@ -203,12 +200,12 @@ const failedRows = (host) =>
 test('over Settings, a failed kind is named with its reason and the kinds that worked are done', async () => {
   const view = renderDialog(
     {
-      browserProfileImportSources: async () => [chromeSource({ passwords: true, history: true })],
+      browserProfileImportSources: async () => [chromeSource()],
       onBrowserProfileImportProgress: () => () => {},
       browserProfileImportStart: async (input) => ({
         jobId: input.jobId,
-        counts: { passwords: 0, cookies: 0, history: 40 },
-        errors: { passwords: 'Elevation was cancelled or failed.', cookies: 'Chrome data decryption failed.' },
+        counts: { passwords: 0, history: 40 },
+        errors: { passwords: "Windows could not unlock Chrome's saved key for this account." },
       }),
     },
     { layer: 'settings' }
@@ -218,13 +215,12 @@ test('over Settings, a failed kind is named with its reason and the kinds that w
     assert.ok(view.host.querySelector('.settings-confirm-layer > [role="dialog"][data-settings-nested-dialog]'));
     await act(async () => view.host.querySelector('.browser-import-admin input').click());
     await act(async () => view.host.querySelector('.browser-import-primary').click());
-    assert.deepEqual(failedRows(view.host), ['Saved passwords', 'Cookies']);
+    assert.deepEqual(failedRows(view.host), ['Saved passwords']);
     assert.equal(view.host.querySelectorAll('.browser-import-state.is-completed').length, 1);
     assert.match(view.host.querySelector('.browser-import-items').textContent, /40 imported/);
-    assert.match(view.host.textContent, /Failed to import: Chrome data decryption failed\./);
+    assert.match(view.host.textContent, /Failed to import: Windows could not unlock Chrome's saved key/);
     assert.deepEqual(noticeHeadlines(view.host), [
-      'Saved passwords could not be imported: Elevation was cancelled or failed.',
-      'Cookies could not be imported: Chrome data decryption failed.',
+      "Saved passwords could not be imported: Windows could not unlock Chrome's saved key for this account.",
     ]);
   } finally {
     await act(async () => view.root.unmount());
@@ -238,7 +234,7 @@ test("a kind this build cannot import says why in the UI's language", async () =
   i18n.addResourceBundle('ko', 'translation', ko);
   await i18n.changeLanguage('ko');
   const view = renderDialog({
-    browserProfileImportSources: async () => [chromeSource({ passwords: false, cookies: false, history: true })],
+    browserProfileImportSources: async () => [chromeSource({ passwords: false })],
     onBrowserProfileImportProgress: () => () => {},
   });
   try {
@@ -246,10 +242,7 @@ test("a kind this build cannot import says why in the UI's language", async () =
     const reasons = [...view.host.querySelectorAll('.browser-import-item.is-disabled small')].map(
       (node) => node.textContent
     );
-    assert.deepEqual(reasons, [
-      ko['This build cannot import saved passwords.'],
-      ko['This build cannot import cookies.'],
-    ]);
+    assert.deepEqual(reasons, [ko['Saved passwords cannot be encrypted on this device.']]);
   } finally {
     await act(async () => view.root.unmount());
     view.host.remove();
@@ -260,7 +253,7 @@ test("a kind this build cannot import says why in the UI's language", async () =
 test('a refused import keeps the kinds that reported done and fails the rest with the reason', async () => {
   let progress;
   const view = renderDialog({
-    browserProfileImportSources: async () => [chromeSource({ history: true })],
+    browserProfileImportSources: async () => [chromeSource()],
     onBrowserProfileImportProgress: (listener) => {
       progress = listener;
       return () => {};
@@ -274,49 +267,57 @@ test('a refused import keeps the kinds that reported done and fails the rest wit
     await view.render();
     await act(async () => view.host.querySelector('.browser-import-admin input').click());
     await act(async () => view.host.querySelector('.browser-import-primary').click());
-    assert.deepEqual(failedRows(view.host), ['Cookies']);
+    assert.deepEqual(failedRows(view.host), ['Saved passwords']);
     assert.match(view.host.querySelector('.browser-import-items').textContent, /5 imported/);
     assert.match(view.host.textContent, /Failed to import: Importer stopped\./);
     assert.doesNotMatch(view.host.querySelector('.browser-import-items').textContent, /invoking remote method/);
-    assert.deepEqual(noticeHeadlines(view.host), ['Cookies could not be imported: Importer stopped.']);
+    assert.deepEqual(noticeHeadlines(view.host), ['Saved passwords could not be imported: Importer stopped.']);
   } finally {
     await act(async () => view.root.unmount());
     view.host.remove();
   }
 });
 
-test('cookie-only import exposes approval and sends only the selected data', async () => {
+test('a password import needs approval, sends only the selected data and points v20 passwords at the CSV export', async () => {
   let request;
   const view = renderDialog({
     browserProfileImportSources: async () => [chromeSource()],
+    browserPasswordCsvImport: async () => null,
     onBrowserProfileImportProgress: () => () => {},
     browserProfileImportStart: async (input) => {
       request = input;
       return {
         jobId: input.jobId,
-        counts: { passwords: 0, cookies: 1, history: 0 },
+        counts: { passwords: 3, history: 0 },
         errors: {},
+        passwordReport: { skippedV20: 1204, failed: 2 },
       };
     },
   });
 
   try {
     await view.render();
+    const toggles = [...document.querySelectorAll('.browser-import-item input[type="checkbox"]')];
+    await act(async () => toggles[1].click());
     const approval = document.querySelector('.browser-import-admin input');
     const importButton = document.querySelector('.browser-import-primary');
-    assert.ok(approval, 'cookie import must expose administrator approval');
-    assert.ok(importButton);
+    assert.ok(approval, 'a password import must expose the approval');
     assert.equal(importButton.disabled, true);
 
     await act(async () => approval.click());
     assert.equal(importButton.disabled, false);
     await act(async () => importButton.click());
 
-    assert.deepEqual(request.items, ['cookies']);
+    assert.deepEqual(request.items, ['passwords']);
     assert.equal(request.administratorApproved, true);
     assert.match(document.querySelector('[role="dialog"]').textContent, /Browser data imported/);
-    assert.match(document.querySelector('[role="note"]').textContent, /does not verify sign-in/);
-    assert.match(document.querySelector('.browser-import-items').textContent, /1 imported/);
+    assert.match(document.querySelector('.browser-import-items').textContent, /3 imported/);
+    const notes = [...document.querySelectorAll('p[role="note"]')].map((node) => node.textContent);
+    assert.deepEqual(notes, [
+      "Passwords locked by Chrome 127 or later were not imported (1,204). Import Chrome's CSV export below instead.",
+      'Passwords that could not be read: 2',
+    ]);
+    assert.ok(document.body.textContent.includes('chrome://password-manager/settings'), 'the export steps are shown');
     assert.equal(document.querySelectorAll('.browser-import-state.is-failed').length, 0);
   } finally {
     await act(async () => view.root.unmount());
@@ -324,25 +325,89 @@ test('cookie-only import exposes approval and sends only the selected data', asy
   }
 });
 
-test('partial cookie import shows the returned count and failure even without progress events', async () => {
+test('a profile with no v20 passwords shows no CSV notice', async () => {
   const view = renderDialog({
     browserProfileImportSources: async () => [chromeSource()],
     onBrowserProfileImportProgress: () => () => {},
     browserProfileImportStart: async (input) => ({
       jobId: input.jobId,
-      counts: { passwords: 0, cookies: 12, history: 0 },
-      errors: { cookies: 'Cookie import incomplete: 12 imported, 2 decryption failures.' },
+      counts: { passwords: 0, history: 12 },
+      errors: {},
+      passwordReport: { skippedV20: 0, failed: 0 },
     }),
   });
   try {
     await view.render();
     await act(async () => document.querySelector('.browser-import-admin input').click());
     await act(async () => document.querySelector('.browser-import-primary').click());
-    assert.match(view.host.textContent, /Some data could not be imported/);
-    assert.match(view.host.querySelector('.browser-import-items').textContent, /12 imported/);
-    assert.equal(view.host.querySelectorAll('.browser-import-state.is-failed').length, 1);
-    assert.match(view.host.textContent, /2 decryption failures/);
-    assert.equal(view.host.querySelector('.browser-import-primary').textContent, 'Retry');
+    assert.equal(document.querySelectorAll('p[role="note"]').length, 0);
+  } finally {
+    await act(async () => view.root.unmount());
+    view.host.remove();
+  }
+});
+
+test('with no Chrome profile to read the dialog still offers the CSV file, and says how many rows came in', async () => {
+  let calls = 0;
+  const results = [null, { imported: 41, failed: 2 }];
+  const view = renderDialog({
+    browserProfileImportSources: async () => [],
+    onBrowserProfileImportProgress: () => () => {},
+    browserPasswordCsvImport: async () => {
+      calls += 1;
+      return results.shift();
+    },
+  });
+  try {
+    await view.render();
+    assert.equal(document.querySelector('.browser-import-source'), null, 'no profile list');
+    assert.equal(document.querySelector('.browser-import-admin'), null, 'no approval for a file the person chose');
+    assert.equal(document.querySelector('.browser-import-primary'), null, 'nothing to start besides the file');
+    assert.equal(document.querySelector('.error-notice-copy'), null, 'a missing profile is not an error');
+    const choose = () => document.querySelector('.browser-import-item .browser-import-secondary');
+    assert.equal(choose().textContent, 'Choose file');
+    await act(async () => choose().click());
+    assert.equal(calls, 1);
+    assert.doesNotMatch(document.querySelector('.browser-import-items').textContent, /imported/, 'cancelling imports nothing');
+    await act(async () => choose().click());
+    const text = document.querySelector('.browser-import-items').textContent;
+    assert.match(text, /41 imported · Rows skipped: 2/);
+    assert.match(text, /Delete the CSV file now/);
+  } finally {
+    await act(async () => view.root.unmount());
+    view.host.remove();
+  }
+});
+
+test('a CSV that cannot be imported says why and the dialog stays usable', async () => {
+  const view = renderDialog({
+    browserProfileImportSources: async () => [],
+    onBrowserProfileImportProgress: () => () => {},
+    browserPasswordCsvImport: async () => {
+      throw new Error("Error invoking remote method 'easyhub:browser-password-csv-import': Error: The file ends inside a quoted field.");
+    },
+  });
+  try {
+    await view.render();
+    await act(async () => document.querySelector('.browser-import-item .browser-import-secondary').click());
+    assert.match(view.host.textContent, /Couldn't import the password file\./);
+    assert.doesNotMatch(view.host.textContent, /invoking remote method/);
+    assert.equal(document.querySelector('.browser-import-item .browser-import-secondary').disabled, false);
+  } finally {
+    await act(async () => view.root.unmount());
+    view.host.remove();
+  }
+});
+
+test('a paired remote client has no CSV picker', async () => {
+  const view = renderDialog({
+    browserProfileImportSources: async () => [chromeSource()],
+    onBrowserProfileImportProgress: () => () => {},
+  });
+  try {
+    await view.render();
+    assert.equal(document.querySelector('.browser-import-item .browser-import-secondary'), null);
+    assert.ok(![...document.querySelectorAll('strong')].some((node) => node.textContent === 'Passwords file (CSV)'));
   } finally {
     await act(async () => view.root.unmount());
     view.host.remove();
@@ -353,7 +418,7 @@ test('import dialog starts only one job when submit is activated twice', async (
   let starts = 0;
   let finish;
   const view = renderDialog({
-    browserProfileImportSources: async () => [chromeSource({ cookies: false, history: true })],
+    browserProfileImportSources: async () => [chromeSource({ passwords: false })],
     onBrowserProfileImportProgress: () => () => {},
     browserProfileImportStart: async (input) => {
       starts += 1;
@@ -361,7 +426,7 @@ test('import dialog starts only one job when submit is activated twice', async (
         finish = () =>
           resolve({
             jobId: input.jobId,
-            counts: { passwords: 0, cookies: 0, history: 1 },
+            counts: { passwords: 0, history: 1 },
             errors: {},
           });
       });
@@ -386,7 +451,7 @@ test('import dialog starts only one job when submit is activated twice', async (
 
 test('import dialog closes with Escape and restores the trigger focus', async () => {
   window.easyhubDesktop = {
-    browserProfileImportSources: async () => [chromeSource({ cookies: false, history: true })],
+    browserProfileImportSources: async () => [chromeSource()],
     onBrowserProfileImportProgress: () => () => {},
   };
   const host = document.createElement('main');
@@ -420,7 +485,7 @@ test('import dialog closes with Escape and restores the trigger focus', async ()
     trigger.focus();
     await act(async () => trigger.click());
     assert.ok(document.querySelector('[role="dialog"]'));
-    assert.match(document.querySelector('[role="dialog"]').textContent, /This build cannot import cookies\./);
+    assert.match(document.querySelector('[role="dialog"]').textContent, /Import from browser/);
 
     await act(async () => {
       document.dispatchEvent(

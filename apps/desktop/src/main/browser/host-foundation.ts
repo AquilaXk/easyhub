@@ -27,7 +27,7 @@ import { createBrowserPartition } from './partition';
 import type { BrowserPermissionPolicyStore } from './permissions';
 import type { FillEngine } from './credential-autofill';
 import { CredentialVault } from './credential-vault';
-import { BrowserProfileImportService, defaultNativeBrowserImporterPath } from './profile-import';
+import { BrowserProfileImportService } from './profile-import';
 import { redactBrowserText } from './redaction';
 import { BrowserSessionRegistry, DEFAULT_BROWSER_SESSION_ID } from './session-registry';
 import { createBrowserSignIns } from './signed-in-sites';
@@ -73,10 +73,17 @@ function createBrowserRestartState(
 export function createPartitionSignIns(
   partition: Electron.Session,
   cookieJar: ReturnType<typeof createBrowserCookieJar>,
-  profileImporter: Pick<BrowserProfileImportService, 'clearImportedData' | 'withCookieMutation' | 'withSiteSignOut'>,
+  profileImporter: Pick<BrowserProfileImportService, 'clearImportedData'>,
   sessionStore: Pick<ReturnType<typeof createBrowserSessionStore>, 'withSnapshotInvalidated'>,
   vault: Pick<CredentialVault, 'pauseOrigin'>
 ) {
+  // One sign-out or wipe at a time: each rewrites the sealed session snapshot.
+  let mutations: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = mutations.then(work);
+    mutations = next.catch(() => undefined);
+    return next;
+  };
   return createBrowserSignIns({
     cookies: cookieJar,
     clearOriginStorage: (origin) =>
@@ -91,9 +98,8 @@ export function createPartitionSignIns(
       await partition.clearAuthCache();
     },
     clearImportedData: () => profileImporter.clearImportedData(),
-    withCookieMutation: (work) => profileImporter.withCookieMutation(() => sessionStore.withSnapshotInvalidated(work)),
-    withSiteSignOut: (site, work) =>
-      profileImporter.withSiteSignOut(site, () => sessionStore.withSnapshotInvalidated(work, site)),
+    withCookieMutation: (work) => serialize(() => sessionStore.withSnapshotInvalidated(work)),
+    withSiteSignOut: (site, work) => serialize(() => sessionStore.withSnapshotInvalidated(work, site)),
     pauseAutoSignIn: (site) => vault.pauseOrigin(site),
   });
 }
@@ -119,8 +125,7 @@ function createBrowserHostStorage(
   urls: ReturnType<typeof createBrowserUrlAdmission>,
   onDiagnostic?: Diagnostic,
   hidDevices?: () => boolean,
-  permissionPolicy?: BrowserPermissionPolicyStore,
-  onPartitionReady?: () => void
+  permissionPolicy?: BrowserPermissionPolicyStore
 ) {
   const vault = new CredentialVault({ userDataDirectory: app.getPath('userData') });
   const linkedSignInStore = new LinkedSignInStore({ userDataDirectory: app.getPath('userData') });
@@ -151,7 +156,6 @@ function createBrowserHostStorage(
   };
 
   let created: RealPartitionStorage | null = null;
-  let disposed = false;
 
   const ensure = (): RealPartitionStorage => {
     if (created) return created;
@@ -187,16 +191,12 @@ function createBrowserHostStorage(
       signIns,
     };
     created = next;
-    if (!disposed) onPartitionReady?.();
     return next;
   };
 
   const profileImporter = new BrowserProfileImportService({
     userDataDirectory: app.getPath('userData'),
     temporaryDirectory: app.getPath('temp'),
-    partition: () => ensure().partition.session,
-    cookieJar: () => ensure().cookieJar,
-    nativeImporterPath: defaultNativeBrowserImporterPath(),
   });
 
   const lazyDelegate = <T extends object>(resolve: () => T, overrides?: Partial<Record<keyof T, unknown>>): T =>
@@ -233,7 +233,6 @@ function createBrowserHostStorage(
     downloadLedger,
     permissions,
     dispose() {
-      disposed = true;
       created?.partition.dispose();
     },
   };
@@ -395,8 +394,6 @@ export function createBrowserHostFoundation(
     hidDevices?: () => boolean;
     /** The saved site-permission defaults and exceptions. */
     permissionPolicy?: BrowserPermissionPolicyStore;
-    /** Runs once when the browser partition is first created on demand. */
-    onPartitionReady?: () => void;
   }
 ) {
   const state = new BrowserGuestStateStore(sameProcessGuests);
@@ -437,8 +434,7 @@ export function createBrowserHostFoundation(
     urls,
     options.onDiagnostic,
     options.hidDevices,
-    options.permissionPolicy,
-    options.onPartitionReady
+    options.permissionPolicy
   );
   const devtools = createBrowserHostDevtools(state, urlPolicy, storage.partition.permissions.refused);
   const displayTextures = createBrowserHostTextures(window, state);

@@ -700,7 +700,7 @@
         "jobId": "job-12345",
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": null
     },
@@ -709,7 +709,7 @@
       "input": {
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": "Browser import job id is invalid."
     },
@@ -719,7 +719,7 @@
         "jobId": "",
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": "Browser import job id is invalid."
     },
@@ -729,7 +729,7 @@
         "jobId": 12345678,
         "sourceId": "chrome",
         "profileId": "Default",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": null
     },
@@ -739,7 +739,7 @@
         "jobId": "job-12345",
         "sourceId": "",
         "profileId": "Default",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": "Browser import source id is invalid."
     },
@@ -748,7 +748,7 @@
       "input": {
         "jobId": "job-12345",
         "profileId": "Default",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": "Browser import source id is invalid."
     },
@@ -758,7 +758,7 @@
         "jobId": "job-12345",
         "sourceId": "chrome",
         "profileId": "",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": "Browser import profile id is invalid."
     },
@@ -767,7 +767,7 @@
       "input": {
         "jobId": "job-12345",
         "sourceId": "chrome",
-        "items": ["passwords", "cookies", "history"]
+        "items": ["passwords", "history"]
       },
       "error": "Browser import profile id is invalid."
     },

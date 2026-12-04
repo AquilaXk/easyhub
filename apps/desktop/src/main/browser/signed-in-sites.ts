@@ -49,7 +49,7 @@ export function createBrowserSignIns(host: {
   /** Stops auto sign-in for the site's saved logins, so signing out is not
    *  undone by the agent signing straight back in. */
   pauseAutoSignIn?(site: string): Promise<void>;
-  /** Persist before deleting; serialize the entire operation with cookie imports. */
+  /** Persist before deleting; serialize the entire operation with the other sign-outs and wipes. */
   withSiteSignOut?(site: string, work: () => Promise<number>): Promise<number>;
   withCookieMutation?(work: () => Promise<void>): Promise<void>;
 }) {

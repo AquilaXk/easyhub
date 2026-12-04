@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, Cookie, History, KeyRound } from 'lucide-react';
+import { AlertTriangle, Check, FileText, History, KeyRound } from 'lucide-react';
 import { ProgressSpinner } from './ProgressSpinner';
 
 import type {
   DesktopBrowserImportItem,
   DesktopBrowserImportProgress,
   DesktopBrowserImportSource,
-  DesktopBrowserImportUnsupportedReason,
+  DesktopBrowserPasswordCsvResult,
+  DesktopBrowserPasswordReport,
 } from '../shared/contract';
 import { t, uiFormatLocale } from './i18n';
 import { ErrorNotice, errorMessageText, type ScreenNotice, screenNoticeProps } from './ErrorNotice';
@@ -25,14 +26,7 @@ interface BrowserImportDialogProps {
 }
 
 function itemLabel(item: DesktopBrowserImportItem): string {
-  if (item === 'passwords') return t('Saved passwords');
-  return item === 'cookies' ? t('Cookies') : t('Browsing history');
-}
-
-function unsupportedReasonText(reason: DesktopBrowserImportUnsupportedReason): string {
-  if (reason === 'password-importer-missing') return t('This build cannot import saved passwords.');
-  if (reason === 'credential-encryption-unavailable') return t('Saved passwords cannot be encrypted on this device.');
-  return t('This build cannot import cookies.');
+  return item === 'passwords' ? t('Saved passwords') : t('Browsing history');
 }
 
 function itemFailure(items: readonly DesktopBrowserImportItem[], error: string): string {
@@ -42,7 +36,6 @@ function itemFailure(items: readonly DesktopBrowserImportItem[], error: string):
 
 const EMPTY_ITEMS: Record<DesktopBrowserImportItem, boolean> = {
   passwords: false,
-  cookies: false,
   history: false,
 };
 
@@ -61,18 +54,17 @@ function checkedItems(items: Record<DesktopBrowserImportItem, boolean>): Desktop
   return (Object.keys(items) as DesktopBrowserImportItem[]).filter((item) => items[item]);
 }
 
-/** Passwords and cookies the source can actually export need administrator approval. */
+/** Saved passwords the source can actually export need the person's approval. */
 function includesSensitiveItem(
   items: readonly DesktopBrowserImportItem[],
   source: DesktopBrowserImportSource | undefined
 ): boolean {
-  return items.some((item) => (item === 'passwords' || item === 'cookies') && source?.supports[item] === true);
+  return items.includes('passwords') && source?.supports.passwords === true;
 }
 
 function supportedItems(source: DesktopBrowserImportSource | undefined): Record<DesktopBrowserImportItem, boolean> {
   return {
     passwords: source?.supports.passwords === true,
-    cookies: source?.supports.cookies === true,
     history: source?.supports.history === true,
   };
 }
@@ -105,9 +97,8 @@ function ImportItemRow({
   const selected = supported && checked;
   const showProgress = (busy || finished) && selected;
   const progressState = itemProgress?.state || (busy ? 'running' : 'failed');
-  const passwordReason = item === 'passwords' ? source?.passwordSupportReason : undefined;
-  const reason = supported ? undefined : source?.supportReasons?.[item] || passwordReason;
-  const unsupportedReason = reason ? unsupportedReasonText(reason) : '';
+  const unsupportedReason =
+    supported || !source?.supportReasons?.[item] ? '' : t('Saved passwords cannot be encrypted on this device.');
   const importedCount = itemProgress?.count
     ? ` · ${t('{{total}} imported', { total: itemProgress.count.toLocaleString(uiFormatLocale()) })}`
     : '';
@@ -172,8 +163,11 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
   const [errors, setErrors] = useState<ScreenNotice[]>([]);
   const setError = (notice: ScreenNotice) => setErrors(notice ? [notice] : []);
   const [progress, setProgress] = useState<Partial<Record<DesktopBrowserImportItem, DesktopBrowserImportProgress>>>({});
+  const [passwordReport, setPasswordReport] = useState<DesktopBrowserPasswordReport | undefined>();
+  const [csvBusy, setCsvBusy] = useState(false);
+  const [csvResult, setCsvResult] = useState<DesktopBrowserPasswordCsvResult | undefined>();
 
-  busyRef.current = busy;
+  busyRef.current = busy || csvBusy;
 
   const requestClose = useCallback(() => {
     if (!busyRef.current) onClose();
@@ -198,6 +192,8 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
     setFinished(false);
     setError('');
     setProgress({});
+    setPasswordReport(undefined);
+    setCsvResult(undefined);
     setAdministratorApproved(false);
     void desktopApi
       .browserProfileImportSources()
@@ -209,7 +205,6 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
         setSourceId(source?.id || '');
         setProfileId(profile?.id || '');
         setItems(supportedItems(source));
-        if (!source || !profile) setError(t('Could not find any importable Chrome profiles.'));
       })
       .catch((reason) => {
         if (live) setError({ error: reason });
@@ -248,7 +243,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
       return;
     }
     if (includesSensitiveItem(requestedItems, selectedSource) && !administratorApproved) {
-      setError(t('Acknowledge administrator approval to import passwords and cookies.'));
+      setError(t('Approve copying your saved Chrome passwords to import them.'));
       return;
     }
     busyRef.current = true;
@@ -256,6 +251,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
     setFinished(false);
     setError('');
     setProgress({});
+    setPasswordReport(undefined);
     const jobId = crypto.randomUUID().replaceAll('-', '');
     completedRef.current = new Set();
     activeJobRef.current = jobId;
@@ -269,6 +265,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
       })
       .then((result) => {
         setFinished(true);
+        setPasswordReport(result.passwordReport);
         setProgress(
           Object.fromEntries(
             requestedItems.map((item) => [
@@ -315,13 +312,32 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
       });
   }, [administratorApproved, desktopApi, items, profileId, selectedSource, sourceId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: desktopApi is the constant window bridge read once per render; listing it is harmless and only matters if the bridge object is replaced
+  const startCsvImport = useCallback(() => {
+    if (!desktopApi?.browserPasswordCsvImport || busyRef.current) return;
+    busyRef.current = true;
+    setCsvBusy(true);
+    setError('');
+    setCsvResult(undefined);
+    void desktopApi
+      .browserPasswordCsvImport()
+      // null: the file picker was cancelled.
+      .then((result) => setCsvResult(result ?? undefined))
+      .catch((reason) => setError({ failed: t("Couldn't import the password file."), error: reason }))
+      .finally(() => {
+        busyRef.current = false;
+        setCsvBusy(false);
+      });
+  }, [desktopApi]);
+
   if (!open) return null;
 
   const importItems: { item: DesktopBrowserImportItem; label: string; icon: React.ReactNode }[] = [
     { item: 'passwords', label: itemLabel('passwords'), icon: <KeyRound size={18} /> },
-    { item: 'cookies', label: itemLabel('cookies'), icon: <Cookie size={18} /> },
     { item: 'history', label: itemLabel('history'), icon: <History size={18} /> },
   ];
+  const hasProfiles = !loading && sources.length > 0;
+  const locked = busy || csvBusy;
 
   let description = t('Select data to import into the built-in browser');
   if (busy) description = t('Importing browser data…');
@@ -347,7 +363,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
             <h2 id="browser-import-title">{t('Import from browser')}</h2>
             <p id="browser-import-description">{description}</p>
           </div>
-          {!busy && (
+          {!locked && (
             <button
               type="button"
               className="browser-pane-nav-button"
@@ -359,7 +375,7 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
             </button>
           )}
         </header>
-        {!busy && !finished && (
+        {hasProfiles && !busy && !finished && (
           <div className="browser-import-source">
             <span>{t('Source')}</span>
             <select
@@ -386,55 +402,98 @@ export function BrowserImportDialog({ open, onClose, layer = 'pane' }: BrowserIm
             </select>
           </div>
         )}
-        <div className="browser-import-items">
-          {importItems.map(({ item, label, icon }) => (
-            <ImportItemRow
-              key={item}
-              item={item}
-              label={label}
-              icon={icon}
-              source={selectedSource}
-              checked={items[item]}
-              progress={progress}
-              busy={busy}
-              finished={finished}
-              loading={loading}
-              onToggle={(checked) => setItems((current) => ({ ...current, [item]: checked }))}
-            />
-          ))}
-        </div>
-        {items.cookies && (
-          <p className="browser-import-auth-notice" role="note">
-            {t('Cookie import does not verify sign-in. Some sites require signing in again in a supported browser.')}
-          </p>
+        {hasProfiles && (
+          <div className="browser-import-items">
+            {importItems.map(({ item, label, icon }) => (
+              <ImportItemRow
+                key={item}
+                item={item}
+                label={label}
+                icon={icon}
+                source={selectedSource}
+                checked={items[item]}
+                progress={progress}
+                busy={busy}
+                finished={finished}
+                loading={loading}
+                onToggle={(checked) => setItems((current) => ({ ...current, [item]: checked }))}
+              />
+            ))}
+          </div>
         )}
-        {!busy && !finished && sensitiveSelected && (
+        {hasProfiles && !busy && !finished && sensitiveSelected && (
           <label className="browser-import-admin">
-            <strong>{t('Administrator approval required')}</strong>
+            <strong>{t('Approval required')}</strong>
             <span className="browser-import-admin-check">
               <input
                 type="checkbox"
                 checked={administratorApproved}
                 onChange={(event) => setAdministratorApproved(event.target.checked)}
               />
-              {t('I understand the app requests administrator approval to import Chrome data')}
+              {t('I understand the app copies my saved Chrome passwords into its encrypted vault')}
             </span>
           </label>
+        )}
+        {passwordReport && passwordReport.skippedV20 > 0 && (
+          <p role="note">
+            {t(
+              "Passwords locked by Chrome 127 or later were not imported ({{total}}). Import Chrome's CSV export below instead.",
+              { total: passwordReport.skippedV20.toLocaleString(uiFormatLocale()) }
+            )}
+          </p>
+        )}
+        {passwordReport && passwordReport.failed > 0 && (
+          <p role="note">
+            {t('Passwords that could not be read: {{total}}', {
+              total: passwordReport.failed.toLocaleString(uiFormatLocale()),
+            })}
+          </p>
+        )}
+        {desktopApi?.browserPasswordCsvImport && (
+          <div className="browser-import-items">
+            <div className="browser-import-item">
+              <span className="browser-import-item-icon">
+                <FileText size={18} />
+              </span>
+              <span className="browser-import-item-label">
+                <strong>{t('Passwords file (CSV)')}</strong>
+                <small>{t('In Chrome, open chrome://password-manager/settings and choose Export passwords.')}</small>
+                {csvResult && (
+                  <small>
+                    {t('{{total}} imported', { total: csvResult.imported.toLocaleString(uiFormatLocale()) })}
+                    {csvResult.failed > 0
+                      ? ` · ${t('Rows skipped: {{total}}', {
+                          total: csvResult.failed.toLocaleString(uiFormatLocale()),
+                        })}`
+                      : ''}
+                  </small>
+                )}
+                {csvResult && <small>{t('Delete the CSV file now: it holds your passwords as plain text.')}</small>}
+              </span>
+              {csvBusy ? (
+                <ProgressSpinner size={16} />
+              ) : (
+                <button type="button" className="browser-import-secondary" disabled={locked} onClick={startCsvImport}>
+                  {t('Choose file')}
+                </button>
+              )}
+            </div>
+          </div>
         )}
         {errors.map((notice, index) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: one notice per failed kind, replaced as a whole on each run.
           <ErrorNotice key={index} {...screenNoticeProps(notice)} />
         ))}
         <footer>
-          <button type="button" className="browser-import-secondary" disabled={busy} onClick={requestClose}>
-            {finished ? t('Close') : t('Cancel')}
+          <button type="button" className="browser-import-secondary" disabled={locked} onClick={requestClose}>
+            {finished || !hasProfiles ? t('Close') : t('Cancel')}
           </button>
-          {(!finished || errors.length > 0) && (
+          {hasProfiles && (!finished || errors.length > 0) && (
             <button
               type="button"
               className="browser-import-primary"
               disabled={
-                busy || loading || !profileId || !selectedItems.length || (sensitiveSelected && !administratorApproved)
+                locked || loading || !profileId || !selectedItems.length || (sensitiveSelected && !administratorApproved)
               }
               onClick={startImport}
             >

@@ -78,9 +78,7 @@ interface DesktopIpcDependencies {
     BrowserHost,
     | 'browserImportSources'
     | 'browserImport'
-    | 'browserCookieAutoImportStatus'
-    | 'browserCookieAutoImportConfigure'
-    | 'browserCookieAutoImportForgetKey'
+    | 'browserPasswordCsvImport'
     | 'browserHistorySearch'
     | 'releaseSession'
     | 'setGuestActive'
@@ -328,7 +326,18 @@ export function registerDesktopIpc(
     uploads: serverUploads,
   });
   registerSessionIpc({ handle, remoteHosts, core: protocol });
-  registerBrowserIpc({ handle, browserHost, browserLogin });
+  registerBrowserIpc({
+    handle,
+    browserHost,
+    browserLogin,
+    choosePasswordCsv: async () => {
+      const picked = await dialog.showOpenDialog(window, {
+        properties: ['openFile'],
+        filters: [{ name: 'CSV', extensions: ['csv'] }],
+      });
+      return picked.canceled ? null : (picked.filePaths[0] ?? null);
+    },
+  });
   registerComputerIpc({ handle, shell, computer, invokeDesktopOperation });
   registerVisualizeIpc({ handle, visualize });
   const confirmAllowAllActions = createAllowAllActionsConfirm({ window, nativeT });

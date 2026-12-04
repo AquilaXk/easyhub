@@ -88,10 +88,6 @@ const CAPTURE_EMPTY_HOST_REPLIES: ReadonlyArray<readonly [string, unknown]> = [
   [DESKTOP_IPC.listRemoteHosts, []],
   [DESKTOP_IPC.serverTrashInfo, { available: false, path: '' }],
   [DESKTOP_IPC.browserProfileImportSources, []],
-  [
-    DESKTOP_IPC.browserCookieAutoImportStatus,
-    { enabled: false, profileId: '', keySaved: false, keyStorageAvailable: false, running: false },
-  ],
   [DESKTOP_IPC.browserHistorySearch, []],
   [DESKTOP_IPC.browserCredentialSuggestions, []],
   [DESKTOP_IPC.browserSignedInSites, []],

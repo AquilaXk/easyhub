@@ -5,19 +5,18 @@
  * useCredentialByAccount: the exact username or its masked label, for the
  * page's origin only, a miss naming the stored masked labels).
  */
-import { app, session } from 'electron';
+import { app } from 'electron';
 import { maskedCredentialLabel, secureOrigin } from '../../browser/credential-vault';
 import { BrowserProfileImportService } from '../../browser/profile-import';
 import type { SavedLoginField, SavedLoginValue, SavedLoginVault } from './saved-login';
 
 export function createSavedLoginVault(): SavedLoginVault {
-  // Only the stored-login reads are used; the import half (its partition) never runs.
+  // Only the stored-login reads are used; the import half never runs.
   let importer: BrowserProfileImportService | undefined;
   const logins = () =>
     (importer ??= new BrowserProfileImportService({
       userDataDirectory: app.getPath('userData'),
       temporaryDirectory: app.getPath('temp'),
-      partition: session.defaultSession,
     }));
   return {
     async value(url: string, account: string, field: SavedLoginField): Promise<SavedLoginValue> {

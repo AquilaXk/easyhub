@@ -18,7 +18,6 @@ import { BrowserImportDialog } from '../BrowserImportDialog';
 import { DialogBackButton } from '../ui/primitives';
 import { ActionButton, Group, SettingsConfirmDialog, ToggleRow } from './capability-controls';
 import { BrowserPermissionsGroup } from './browser-permissions';
-import { CookieAutoImportGroup } from './cookie-auto-import';
 import { type AuthFilter, type AuthRow, authCounts, filterAuthRows, mergeAuthRows } from './auth-rows';
 import { loginSavePayload } from './auth-login-draft';
 import { writeDesktopStatus } from './desktop-status-cache';
@@ -280,7 +279,6 @@ export function AuthPanel({ api = window.easyhubDesktop, active = true }: { api?
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
   const [dialog, setDialog] = useState<LoginDialogState | null>(null);
   const [importOpen, setImportOpen] = useState(false);
-  const [importRevision, setImportRevision] = useState(0);
   const [confirmClear, setConfirmClear] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -344,15 +342,13 @@ export function AuthPanel({ api = window.easyhubDesktop, active = true }: { api?
 
   return (
     <>
-      <CookieAutoImportGroup api={api} active={active} revision={importRevision} />
-
       <Group
         title={t('Logins')}
         actions={
           <div className="auth-tools">
             <ActionButton
               primary={noLogins}
-              disabled={!api.browserProfileImportSources}
+              disabled={!api.browserProfileImportSources && !api.browserPasswordCsvImport}
               onClick={() => setImportOpen(true)}
             >
               {t('Import')}
@@ -403,7 +399,6 @@ export function AuthPanel({ api = window.easyhubDesktop, active = true }: { api?
         open={importOpen}
         onClose={() => {
           setImportOpen(false);
-          setImportRevision((count) => count + 1);
           refreshList.current?.();
         }}
       />
@@ -413,7 +408,7 @@ export function AuthPanel({ api = window.easyhubDesktop, active = true }: { api?
           options={{
             title: t('Clear all saved logins?'),
             description: t(
-              'Every site is signed out and the passwords, cookies and history imported from Chrome are deleted.'
+              'Every site is signed out and the passwords and history imported from Chrome are deleted.'
             ),
             danger: true,
             confirmLabel: t('Clear all'),

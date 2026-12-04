@@ -1,6 +1,6 @@
 // Embedded/remote browser: imports, credentials, viewport, tabs, frames and controls.
 
-export type DesktopBrowserImportItem = 'passwords' | 'cookies' | 'history';
+export type DesktopBrowserImportItem = 'passwords' | 'history';
 export type DesktopBrowserImportItemState = 'running' | 'completed' | 'failed';
 
 export interface DesktopBrowserImportProfile {
@@ -10,10 +10,7 @@ export interface DesktopBrowserImportProfile {
 }
 
 /** Why a source cannot hand an item over here; the dialog words it in the UI language. */
-export type DesktopBrowserImportUnsupportedReason =
-  | 'password-importer-missing'
-  | 'credential-encryption-unavailable'
-  | 'cookie-importer-missing';
+export type DesktopBrowserImportUnsupportedReason = 'credential-encryption-unavailable';
 
 export interface DesktopBrowserImportSource {
   id: string;
@@ -21,7 +18,6 @@ export interface DesktopBrowserImportSource {
   profiles: DesktopBrowserImportProfile[];
   supports: Record<DesktopBrowserImportItem, boolean>;
   supportReasons?: Partial<Record<DesktopBrowserImportItem, DesktopBrowserImportUnsupportedReason>>;
-  passwordSupportReason?: DesktopBrowserImportUnsupportedReason;
 }
 
 export interface DesktopBrowserImportRequest {
@@ -40,40 +36,24 @@ export interface DesktopBrowserImportProgress {
   error?: string;
 }
 
+/** What a password import left out: values Chrome 127+ binds to its own process (v20), which only
+ *  Chrome's CSV export can bring in, and values that could not be read. */
+export interface DesktopBrowserPasswordReport {
+  skippedV20: number;
+  failed: number;
+}
+
 export interface DesktopBrowserImportResult {
   jobId: string;
   counts: Record<DesktopBrowserImportItem, number>;
   errors: Partial<Record<DesktopBrowserImportItem, string>>;
+  passwordReport?: DesktopBrowserPasswordReport;
 }
 
-/** The automatic cookie import from Chrome, on by default (설정 › 인증 관리): whether it
- *  is on, for which profile, the saved Chrome key it reuses so no prompt
- *  appears, and how the last run went. */
-export interface DesktopCookieAutoImportStatus {
-  enabled: boolean;
-  profileId: string;
-  /** An encrypted Chrome key is saved and still matches Chrome's current one. */
-  keySaved: boolean;
-  /** False when the OS cannot protect a saved key: none is ever saved. */
-  keyStorageAvailable: boolean;
-  /** A run is in progress. */
-  running: boolean;
-  /** Epoch ms of the latest recorded successful import from any profile (manual or
-   *  automatic); `lastCount` is that import's count. Absent while no profile is bound. */
-  lastImportAt?: number;
-  lastCount?: number;
-  lastError?: string;
-  /** Automatic runs cannot run (no saved key, or the profile was never imported
-   *  with one) or stopped: one manual import (one prompt) saves the key. */
-  needsManualImport: boolean;
-  /** The latest automatic attempt was skipped because Chrome was running, and
-   *  nothing was imported since the app started: newer than `lastError`. */
-  skippedChromeRunning: boolean;
-}
-
-export interface DesktopCookieAutoImportRequest {
-  enabled: boolean;
-  profileId: string;
+/** Importing Chrome's exported password file; `failed` counts rows that were damaged or incomplete. */
+export interface DesktopBrowserPasswordCsvResult {
+  imported: number;
+  failed: number;
 }
 
 export interface DesktopBrowserHistoryEntry {

@@ -1,6 +1,3 @@
-import { readFile, rm } from 'node:fs/promises';
-import { writeJsonAtomicAsync } from '../../../../../src/runtime/shared/atomic-file.mjs';
-
 export function cookieHost(domain: unknown): string {
   return typeof domain === 'string' ? domain.replace(/^\./, '').toLowerCase() : '';
 }
@@ -31,34 +28,4 @@ export function signOutCookieMatcher(sites: readonly string[]) {
     for (let scope = host; scope; scope = parent(scope)) if (scopes.has(scope)) return true;
     return false;
   };
-}
-
-/** Durable intent for the managed cookie jar, not for the currently selected Chrome profile. */
-export class CookieSignOutScopes {
-  constructor(private readonly file: string) {}
-
-  async read(): Promise<string[]> {
-    let raw: string;
-    try {
-      raw = await readFile(this.file, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
-    }
-    const rows: unknown = JSON.parse(raw);
-    if (!Array.isArray(rows) || rows.some((site) => typeof site !== 'string' || !validSignOutSite(site))) {
-      throw new Error('Could not read the browser’s saved sign-out settings.');
-    }
-    return rows;
-  }
-
-  async add(site: string): Promise<void> {
-    if (!validSignOutSite(site)) throw new TypeError('Signed-in site is invalid.');
-    const rows = await this.read();
-    if (!rows.includes(site)) await writeJsonAtomicAsync(this.file, [...rows, site], { secret: true });
-  }
-
-  clear(): Promise<void> {
-    return rm(this.file, { force: true });
-  }
 }

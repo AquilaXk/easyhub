@@ -1,9 +1,4 @@
-import {
-  DESKTOP_IPC,
-  type DesktopBrowserImportProgress,
-  type DesktopCookieAutoImportRequest,
-  type DesktopCookieAutoImportStatus,
-} from '../../shared/contract';
+import { DESKTOP_IPC, type DesktopBrowserImportProgress } from '../../shared/contract';
 import type { BrowserCredentialFillResult, createBrowserCredentialFill } from './credential-autofill';
 import type { CredentialVault, VaultLoginSummary } from './credential-vault';
 import type { LinkedSignIn } from './linked-sign-in';
@@ -14,48 +9,14 @@ import type {
   BrowserImportRequest,
   BrowserImportResult,
   BrowserImportSource,
+  BrowserPasswordCsvResult,
   BrowserProfileImportService,
 } from './profile-import';
-import {
-  chromeLockHeld,
-  CookieAutoImporter,
-  type CookieAutoImporterDeps,
-  watchChromeLock,
-} from './profile-import-auto';
 import { type BrowserSessionRegistry, browserSessionId } from './session-registry';
 import type { BrowserSignedInSite, createBrowserSignIns } from './signed-in-sites';
 
-/** The automatic cookie import over this host's importer (Windows only: Chrome's
- *  cookies are read from the Windows profile). The caller starts and stops it. */
-export function createCookieAutoImporter(options: {
-  profileImporter: BrowserProfileImportService;
-  settings: CookieAutoImporterDeps['settings'];
-  onError: (error: unknown) => void;
-}): CookieAutoImporter {
-  const { profileImporter } = options;
-  return new CookieAutoImporter({
-    settings: options.settings,
-    state: profileImporter.cookieAutoImportState,
-    run: (profileId, stillSelected) => profileImporter.runAutomaticCookieImport(profileId, stillSelected),
-    chromeRunning: async () => chromeLockHeld(profileImporter.chromeLockFile()),
-    watchChromeExit: (onExit, onStopped) => {
-      try {
-        return watchChromeLock(profileImporter.chromeLockFile(), onExit, onStopped);
-      } catch {
-        // No Chrome profile location on this account: nothing to watch.
-        return undefined;
-      }
-    },
-    keyStatus: () => profileImporter.savedKeyStatus(),
-    forgetKey: () => profileImporter.withCookieMutation(() => profileImporter.forgetSavedKey()),
-    onError: options.onError,
-  });
-}
-
 export function createBrowserProfileHostMethods(options: {
   profileImporter: BrowserProfileImportService;
-  /** Absent where automatic cookie import does not exist (not Windows, or no settings store). */
-  cookieAutoImport: Pick<CookieAutoImporter, 'status' | 'configure' | 'forgetKey' | 'manualImportDone'> | null;
   signIns: ReturnType<typeof createBrowserSignIns>;
   vault: Pick<CredentialVault, 'list' | 'saveManual' | 'remove' | 'mergeImport'>;
   /** The remembered "Continue with Google/GitHub" sign-ins (linked-sign-in-store.ts). */
@@ -70,10 +31,6 @@ export function createBrowserProfileHostMethods(options: {
   onDiagnostic?: (event: string, data: Record<string, unknown>) => void;
 }) {
   const { profileImporter, vault } = options;
-  const requiredCookieAutoImport = () => {
-    if (!options.cookieAutoImport) throw new Error('Automatic cookie import is unavailable on this system.');
-    return options.cookieAutoImport;
-  };
   return {
     /** The saved logins, no passwords or authenticator keys (설정 › 인증 관리). */
     browserVaultLogins: (): Promise<VaultLoginSummary[]> => vault.list(),
@@ -111,20 +68,17 @@ export function createBrowserProfileHostMethods(options: {
         const error = result.errors[item];
         if (error) options.onDiagnostic?.('browser-import-item-failed', { item, count: result.counts[item], error });
       }
-      if (request.items.includes('cookies') && !result.errors.cookies) {
-        // The first one binds the automatic target; the key it saved opens the Chrome-exit watch.
-        await options.cookieAutoImport?.manualImportDone(request.profileId).catch(() => undefined);
-      }
       return result;
     },
-    browserCookieAutoImportStatus(): Promise<DesktopCookieAutoImportStatus> {
-      return requiredCookieAutoImport().status();
-    },
-    browserCookieAutoImportConfigure(request: DesktopCookieAutoImportRequest): Promise<DesktopCookieAutoImportStatus> {
-      return requiredCookieAutoImport().configure(request);
-    },
-    browserCookieAutoImportForgetKey(): Promise<DesktopCookieAutoImportStatus> {
-      return requiredCookieAutoImport().forgetKey();
+    async browserPasswordCsvImport(filePath: string): Promise<BrowserPasswordCsvResult> {
+      try {
+        return await profileImporter.importPasswordsCsv(filePath);
+      } catch (error) {
+        options.onDiagnostic?.('browser-password-csv-import-failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
     },
     browserSignedInSites: (): Promise<BrowserSignedInSite[]> => options.signIns.list(),
     browserSignOutSite: (site: string): Promise<number> => options.signIns.signOut(site),

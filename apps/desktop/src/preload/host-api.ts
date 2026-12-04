@@ -219,9 +219,7 @@ export function createHostApi({
     browserProfileImportSources: () => invokeIpc(DESKTOP_IPC.browserProfileImportSources),
     browserProfileImportStart: (request) => invokeIpc(DESKTOP_IPC.browserProfileImportStart, request),
     onBrowserProfileImportProgress: (listener) => subscribeIpc(DESKTOP_IPC.browserProfileImportProgress, listener),
-    browserCookieAutoImportStatus: () => invokeIpc(DESKTOP_IPC.browserCookieAutoImportStatus),
-    browserCookieAutoImportConfigure: (request) => invokeIpc(DESKTOP_IPC.browserCookieAutoImportConfigure, request),
-    browserCookieAutoImportForgetKey: () => invokeIpc(DESKTOP_IPC.browserCookieAutoImportForgetKey),
+    browserPasswordCsvImport: () => invokeIpc(DESKTOP_IPC.browserPasswordCsvImport),
     browserHistorySearch: (query) => invokeIpc(DESKTOP_IPC.browserHistorySearch, query),
     browserCredentialSuggestions: (sessionId) => invokeIpc(DESKTOP_IPC.browserCredentialSuggestions, sessionId),
     browserCredentialFill: (sessionId, credentialId, fillId) =>

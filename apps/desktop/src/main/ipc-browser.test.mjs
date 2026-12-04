@@ -5,7 +5,7 @@ import test from 'node:test';
 import { DESKTOP_IPC } from '../shared/contract.ts';
 import { registerBrowserIpc } from './ipc-browser.ts';
 
-function setup(overrides = {}) {
+function setup(overrides = {}, options = {}) {
   const handlers = new Map();
   const calls = [];
   const browserHost = {
@@ -20,7 +20,7 @@ function setup(overrides = {}) {
     browserPageMetadata: async (id) => ({ id }),
     ...overrides,
   };
-  registerBrowserIpc({ handle: (channel, fn) => handlers.set(channel, fn), browserHost });
+  registerBrowserIpc({ handle: (channel, fn) => handlers.set(channel, fn), browserHost, ...options });
   const sender = new EventEmitter();
   return { call: (channel, ...args) => handlers.get(channel)({ sender }, ...args), calls, sender };
 }
@@ -73,4 +73,34 @@ test('a released page id is forgotten once the renderer that released it is gone
   await assert.rejects(async () => call(DESKTOP_IPC.browserPageFrame, id), /closed/);
   sender.emit('destroyed');
   await call(DESKTOP_IPC.browserPageFrame, id);
+});
+
+test('the password CSV import runs on the file this PC picked, and a cancelled picker imports nothing', async () => {
+  const imported = [];
+  const picks = ['/home/me/Chrome Passwords.csv', null];
+  const { call } = setup(
+    {
+      browserPasswordCsvImport: async (path) => {
+        imported.push(path);
+        return { imported: 2, failed: 0 };
+      },
+    },
+    { choosePasswordCsv: async () => picks.shift() }
+  );
+  assert.deepEqual(await call(DESKTOP_IPC.browserPasswordCsvImport), { imported: 2, failed: 0 });
+  assert.equal(await call(DESKTOP_IPC.browserPasswordCsvImport), null);
+  assert.deepEqual(imported, ['/home/me/Chrome Passwords.csv']);
+});
+
+test('the renderer cannot name the CSV file, and a surface without a picker refuses the import', async () => {
+  const imported = [];
+  const withPicker = setup(
+    { browserPasswordCsvImport: async (path) => imported.push(path) },
+    { choosePasswordCsv: async () => null }
+  );
+  await withPicker.call(DESKTOP_IPC.browserPasswordCsvImport, '/etc/passwd');
+  assert.deepEqual(imported, []);
+  const without = setup({ browserPasswordCsvImport: async (path) => imported.push(path) });
+  await assert.rejects(async () => without.call(DESKTOP_IPC.browserPasswordCsvImport), /unavailable/);
+  assert.deepEqual(imported, []);
 });

@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createCipheriv, randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { makeTempDirSync, removeTempDir } from '../../../../../scripts/lib/scoped-temp.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
-import { app, safeStorage, session } from 'electron';
+import { app, safeStorage } from 'electron';
 
 import { BrowserProfileImportService, prepareChromeForImport, type BrowserImportProgress } from './profile-import';
-import { verifyCookieImport } from './profile-import-cookies.integration';
-import { verifyPartitionedCookieImport } from './cookie-jar.integration';
 
 const execFileAsync = promisify(execFile);
 process.stdout.write('browser profile import integration loaded\n');
@@ -84,11 +83,14 @@ public static class EasyHubBrowserCloseFixture {
 }
 
 /** The Chrome-side fixture an import reads: profile metadata (including an
- *  unsafe profile name) and a History database with one visible page. */
+ *  unsafe profile name), a History database with one visible page and a Login
+ *  Data database with a v10 and a v20 login. */
 async function seedChromeProfile(fixture: ImportFixture): Promise<void> {
+  const key = randomBytes(32);
   await writeFile(
     join(fixture.sourceUserData, 'Local State'),
     JSON.stringify({
+      os_crypt: { encrypted_key: Buffer.concat([Buffer.from('DPAPI'), FAKE_DPAPI_MAGIC, key]).toString('base64') },
       profile: {
         info_cache: {
           Default: {
@@ -127,79 +129,57 @@ async function seedChromeProfile(fixture: ImportFixture): Promise<void> {
   `)
     .run('chrome://settings/', 'Settings', 1, 13_400_000_000_000_001n, 0);
   history.close();
+
+  // Login Data: one v10 login and one v20 login, sealed under a key of this run's own.
+  const logins = new DatabaseSync(join(fixture.sourceProfile, 'Login Data'));
+  logins.exec(`
+    CREATE TABLE logins (
+      origin_url VARCHAR NOT NULL, username_value VARCHAR, password_value BLOB,
+      date_created INTEGER NOT NULL DEFAULT 0, date_last_used INTEGER NOT NULL DEFAULT 0,
+      blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  const insertLogin = logins.prepare('INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)');
+  insertLogin.run('https://accounts.example.test/', 'fixture-user', sealV10(key, 'fixture-password'));
+  insertLogin.run('https://locked.example.test/', 'locked-user', Buffer.concat([Buffer.from('v20'), randomBytes(48)]));
+  logins.close();
 }
 
-/** The service under test, plus the cookie sink and the preparation counter
- *  the assertions read back. */
-function createImportService(
-  fixture: ImportFixture,
-  partition: Electron.Session
-): { service: BrowserProfileImportService; importedCookies: unknown[]; preparationCalls: () => number } {
-  const importedCookies: unknown[] = [];
+/** Stand-in for Windows data protection: unwraps what the fixture wrapped, which has the same
+ *  leading bytes a real blob has. Only Windows itself can do the real thing. */
+const FAKE_DPAPI_MAGIC = Buffer.from([0x01, 0x00, 0x00, 0x00, 0xd0, 0x8c, 0x9d, 0xdf]);
+const fakeDpapi = async (blobs: readonly Buffer[]): Promise<Array<Buffer | undefined>> =>
+  blobs.map((blob) => (blob.subarray(0, 8).equals(FAKE_DPAPI_MAGIC) ? Buffer.from(blob.subarray(8)) : undefined));
+
+function sealV10(key: Buffer, password: string): Buffer {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 });
+  const sealed = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  return Buffer.concat([Buffer.from('v10'), nonce, sealed, cipher.getAuthTag()]);
+}
+
+/** The service under test, plus the preparation counter the assertions read back. */
+function createImportService(fixture: ImportFixture): {
+  service: BrowserProfileImportService;
+  preparationCalls: () => number;
+} {
   let chromePreparationCalls = 0;
   const service = new BrowserProfileImportService({
     userDataDirectory: fixture.destinationUserData,
     temporaryDirectory: fixture.temporaryDirectory,
-    partition: {
-      ...partition,
-      cookies: {
-        ...partition.cookies,
-        get: partition.cookies.get.bind(partition.cookies),
-        flushStore: partition.cookies.flushStore.bind(partition.cookies),
-        set: async (cookie: unknown) => {
-          importedCookies.push(cookie);
-        },
-      },
-      flushStorageData: async () => undefined,
-    } as unknown as Electron.Session,
     chromeExecutablePath: fixture.chromeExecutable,
     chromeUserDataDirectory: fixture.sourceUserData,
     prepareChromeForImport: async () => {
       chromePreparationCalls += 1;
     },
-    readNativeCredentials: async (profileId) => {
-      assert.equal(profileId, 'Default');
-      return [
-        {
-          url: 'https://accounts.example.test/',
-          username: 'fixture-user',
-          password: 'fixture-password',
-          note: '',
-        },
-      ];
-    },
-    readNativeCookies: async (profileId) => {
-      assert.equal(profileId, 'Default');
-      return {
-        version: 2,
-        sourceCount: 1,
-        expired: 0,
-        failures: { decryption: 0, domainMismatch: 0, invalidEncoding: 0, invalidPartition: 0 },
-        cookies: [
-          {
-            name: 'session',
-            value: 'secret-cookie-value',
-            domain: '.example.test',
-            path: '/',
-            secure: true,
-            httpOnly: true,
-            session: true,
-            sameSite: 'Lax',
-          },
-        ],
-      };
-    },
+    dpapiUnprotect: fakeDpapi,
   });
-  return { service, importedCookies, preparationCalls: () => chromePreparationCalls };
+  return { service, preparationCalls: () => chromePreparationCalls };
 }
 
-/** Discovery: one Chrome source, only safe profile ids, and per-item support
- *  that follows what the native importer can actually read. */
-async function verifyDiscoveredSources(
-  service: BrowserProfileImportService,
-  fixture: ImportFixture,
-  partition: Electron.Session
-): Promise<void> {
+/** Discovery: one Chrome source, only safe profile ids, and passwords offered
+ *  while the OS can encrypt the vault. */
+async function verifyDiscoveredSources(service: BrowserProfileImportService): Promise<void> {
   const sources = await service.sources();
   assert.equal(sources.length, 1);
   assert.deepEqual(
@@ -207,27 +187,12 @@ async function verifyDiscoveredSources(
     ['Default']
   );
   assert.equal(sources[0].profiles[0].accountEmail, 'owner@example.test');
-  assert.equal(sources[0].supports.cookies, true);
-  assert.equal(sources[0].supports.history, true);
-  assert.equal(sources[0].supports.passwords, true);
-  assert.equal(sources[0].passwordSupportReason, undefined);
-
-  const passwordOnlyService = new BrowserProfileImportService({
-    userDataDirectory: fixture.destinationUserData,
-    temporaryDirectory: fixture.temporaryDirectory,
-    partition,
-    chromeExecutablePath: fixture.chromeExecutable,
-    chromeUserDataDirectory: fixture.sourceUserData,
-    readNativeCredentials: async () => [],
-  });
-  const passwordOnlySources = await passwordOnlyService.sources();
-  assert.equal(passwordOnlySources[0].supports.passwords, true);
-  assert.equal(passwordOnlySources[0].supports.cookies, false);
-  assert.equal(passwordOnlySources[0].supportReasons?.cookies, 'cookie-importer-missing');
+  assert.deepEqual(sources[0].supports, { passwords: true, history: true });
+  assert.equal(sources[0].supportReasons, undefined);
 }
 
-/** Passwords never leave the source profile without explicit administrator
- *  approval, and a denied import must not even close the browser. */
+/** Passwords never leave the source profile without the person's approval,
+ *  and a denied import must not even close the browser. */
 async function verifyApprovalIsRequired(
   service: BrowserProfileImportService,
   preparationCalls: () => number
@@ -243,13 +208,14 @@ async function verifyApprovalIsRequired(
       },
       () => undefined
     ),
-    /explicit administrator approval/i
+    /explicit approval/i
   );
   assert.equal(preparationCalls(), 0);
 }
 
-/** The approved import: per-item counts, ordered progress, a vault the user can
- *  decrypt, and no secret anywhere in the progress or result payloads. */
+/** The approved import: per-item counts, ordered progress, the v20 login counted
+ *  and left out, a vault the user can decrypt, and no secret anywhere in the
+ *  progress or result payloads. */
 async function verifyFullImport(
   service: BrowserProfileImportService,
   fixture: ImportFixture,
@@ -261,7 +227,7 @@ async function verifyFullImport(
       jobId: 'fixturejob1234',
       sourceId: 'chrome',
       profileId: 'Default',
-      items: ['passwords', 'cookies', 'history'],
+      items: ['passwords', 'history'],
       administratorApproved: true,
     },
     (update) => progress.push(update)
@@ -269,40 +235,62 @@ async function verifyFullImport(
 
   assert.equal(result.counts.passwords, 1, JSON.stringify(result));
   assert.equal(result.counts.history, 1, JSON.stringify(result));
-  assert.equal(result.counts.cookies, 1, JSON.stringify(result));
   assert.deepEqual(result.errors, {});
+  assert.deepEqual(result.passwordReport, { skippedV20: 1, failed: 0 });
   assert.deepEqual(
-    progress.slice(0, 3).map((entry) => [entry.item, entry.state, entry.count]),
+    progress.slice(0, 2).map((entry) => [entry.item, entry.state, entry.count]),
     [
       ['passwords', 'running', undefined],
-      ['cookies', 'running', undefined],
       ['history', 'running', undefined],
     ]
   );
   assert.deepEqual(
-    progress
-      .slice(3)
-      .map((entry) => [entry.item, entry.state, entry.count])
-      .sort(([left], [right]) => String(left).localeCompare(String(right))),
+    progress.slice(2).map((entry) => [entry.item, entry.state, entry.count]),
     [
-      ['cookies', 'completed', 1],
-      ['history', 'completed', 1],
       ['passwords', 'completed', 1],
+      ['history', 'completed', 1],
     ]
   );
-  assert.equal(JSON.stringify(progress).includes('accounts.example.test'), false);
-  assert.equal(JSON.stringify(progress).includes('secret-cookie-value'), false);
-  assert.equal(JSON.stringify(progress).includes('fixture-password'), false);
-  assert.equal(JSON.stringify(result).includes('fixture-password'), false);
+  const everything = JSON.stringify([progress, result]);
+  for (const secret of ['accounts.example.test', 'fixture-password', 'fixture-user']) {
+    assert.equal(everything.includes(secret), false, `${secret} must not appear in progress or result`);
+  }
   assert.equal(preparationCalls(), 1);
+  await verifyVault(fixture, [['https://accounts.example.test/', 'fixture-user', 'fixture-password']]);
+}
+
+async function verifyVault(fixture: ImportFixture, expected: Array<[string, string, string]>): Promise<void> {
   const encryptedVault = await readFile(join(fixture.destinationUserData, 'browser-password-vault.bin'));
   const vault = JSON.parse(safeStorage.decryptString(encryptedVault)) as {
     credentials?: Array<Record<string, unknown>>;
   };
-  assert.equal(vault.credentials?.length, 1);
-  assert.equal(vault.credentials?.[0]?.url, 'https://accounts.example.test/');
-  assert.equal(vault.credentials?.[0]?.username, 'fixture-user');
-  assert.equal(vault.credentials?.[0]?.password, 'fixture-password');
+  assert.deepEqual(
+    vault.credentials?.map((credential) => [credential.url, credential.username, credential.password]),
+    expected
+  );
+}
+
+/** Chrome's exported file: a quoted row is read, a damaged row is counted, and a
+ *  login already in the vault has its password replaced. */
+async function verifyCsvImport(service: BrowserProfileImportService, fixture: ImportFixture): Promise<void> {
+  const file = join(fixture.temporaryDirectory, 'Chrome Passwords.csv');
+  await writeFile(
+    file,
+    [
+      'name,url,username,password,note',
+      'accounts,https://accounts.example.test/,fixture-user,"fixture,password-2",',
+      'other,https://other.example.test/login,csv-user,csv-password,work account',
+      'broken,https://broken.example.test/,only-three',
+      '',
+    ].join('\r\n')
+  );
+  assert.deepEqual(await service.importPasswordsCsv(file), { imported: 2, failed: 1 });
+  await verifyVault(fixture, [
+    ['https://accounts.example.test/', 'fixture-user', 'fixture,password-2'],
+    ['https://other.example.test/login', 'csv-user', 'csv-password'],
+  ]);
+  await writeFile(file, 'name,url,username,password\n"never closed,https://a.example.test/,u,p\n');
+  await assert.rejects(service.importPasswordsCsv(file), /inside a quoted field/);
 }
 
 /** A stored credential is offered only to the matching origin, and the plain
@@ -319,7 +307,7 @@ async function verifyStoredCredentialAccess(service: BrowserProfileImportService
     credentialSuggestions[0].id,
     async (credential) => {
       assert.equal(credential.username, 'fixture-user');
-      assert.equal(credential.password, 'fixture-password');
+      assert.equal(credential.password, 'fixture,password-2');
       return { usernameFilled: true, passwordFilled: true };
     }
   );
@@ -331,32 +319,17 @@ async function verifyStoredCredentialAccess(service: BrowserProfileImportService
   );
 }
 
-/** What the import landed: searchable history, and one normalized cookie on the
- *  destination partition. */
-async function verifyHistoryAndCookieResults(
-  service: BrowserProfileImportService,
-  importedCookies: unknown[]
-): Promise<void> {
+/** What the import landed: searchable history. */
+async function verifyHistoryResult(service: BrowserProfileImportService): Promise<void> {
   const suggestions = await service.searchHistory('dashboard');
   assert.equal(suggestions.length, 1);
   assert.equal(suggestions[0].url, 'https://accounts.example.test/dashboard');
   assert.equal(suggestions[0].title, 'Account dashboard');
-  assert.equal(importedCookies.length, 1);
-  assert.deepEqual(importedCookies[0], {
-    url: 'https://example.test/',
-    name: 'session',
-    value: 'secret-cookie-value',
-    domain: '.example.test',
-    path: '/',
-    secure: true,
-    httpOnly: true,
-    sameSite: 'lax',
-  });
 }
 
 /** One import at a time: a second request while the first is still closing the
  *  browser is rejected instead of racing it. */
-async function verifyConcurrentImportRejected(fixture: ImportFixture, partition: Electron.Session): Promise<void> {
+async function verifyConcurrentImportRejected(fixture: ImportFixture): Promise<void> {
   let releasePreparation = () => {};
   let announcePreparation = () => {};
   const preparationEntered = new Promise<void>((resolve) => {
@@ -368,91 +341,28 @@ async function verifyConcurrentImportRejected(fixture: ImportFixture, partition:
   const raceService = new BrowserProfileImportService({
     userDataDirectory: join(fixture.destinationUserData, 'race'),
     temporaryDirectory: fixture.temporaryDirectory,
-    partition,
     chromeExecutablePath: fixture.chromeExecutable,
     chromeUserDataDirectory: fixture.sourceUserData,
     prepareChromeForImport: async () => {
       announcePreparation();
       await preparationRelease;
     },
-    readNativeCookies: async () => ({
-      version: 2,
-      sourceCount: 0,
-      expired: 0,
-      cookies: [],
-      failures: { decryption: 0, domainMismatch: 0, invalidEncoding: 0, invalidPartition: 0 },
-    }),
   });
-  const firstImport = raceService.importProfile(
-    {
-      jobId: 'racejob1234',
-      sourceId: 'chrome',
-      profileId: 'Default',
-      items: ['cookies'],
-      administratorApproved: true,
-    },
-    () => undefined
-  );
+  const request = (jobId: string) => ({
+    jobId,
+    sourceId: 'chrome',
+    profileId: 'Default',
+    items: ['history' as const],
+    administratorApproved: true,
+  });
+  const firstImport = raceService.importProfile(request('racejob1234'), () => undefined);
   await preparationEntered;
   await assert.rejects(
-    raceService.importProfile(
-      {
-        jobId: 'racejob5678',
-        sourceId: 'chrome',
-        profileId: 'Default',
-        items: ['cookies'],
-        administratorApproved: true,
-      },
-      () => undefined
-    ),
+    raceService.importProfile(request('racejob5678'), () => undefined),
     /Another browser import is already running/
   );
   releasePreparation();
   await firstImport;
-}
-
-/** Partial native failures stay visible: the item completes with its usable
- *  cookies, reports the failure counts, and names no private cookie or domain. */
-async function verifyPartialCookieFailureReport(fixture: ImportFixture, partition: Electron.Session): Promise<void> {
-  const partialService = new BrowserProfileImportService({
-    userDataDirectory: join(fixture.destinationUserData, 'partial'),
-    temporaryDirectory: fixture.temporaryDirectory,
-    partition,
-    chromeExecutablePath: fixture.chromeExecutable,
-    chromeUserDataDirectory: fixture.sourceUserData,
-    prepareChromeForImport: async () => {},
-    readNativeCookies: async () => ({
-      version: 2,
-      sourceCount: 3,
-      expired: 0,
-      cookies: [
-        {
-          domain: 'partial.example.test',
-          name: 'SID',
-          value: 'private-partial-token',
-          session: true,
-        },
-      ],
-      failures: { decryption: 1, domainMismatch: 0, invalidEncoding: 0, invalidPartition: 1 },
-    }),
-  });
-  const partialProgress: BrowserImportProgress[] = [];
-  const partial = await partialService.importProfile(
-    {
-      jobId: 'partialfixture123',
-      sourceId: 'chrome',
-      profileId: 'Default',
-      items: ['cookies'],
-      administratorApproved: true,
-    },
-    (update) => partialProgress.push(update)
-  );
-  assert.equal(partial.counts.cookies, 1);
-  assert.match(partial.errors.cookies || '', /2 failed/);
-  assert.match(partial.errors.cookies || '', /1 decryption/);
-  assert.equal(partialProgress.at(-1)?.state, 'failed');
-  assert.equal(partialProgress.at(-1)?.count, 1);
-  assert.doesNotMatch(JSON.stringify([partial, partialProgress]), /private-partial-token|partial\.example\.test/);
 }
 
 async function run(): Promise<void> {
@@ -471,18 +381,14 @@ async function run(): Promise<void> {
   if (process.platform === 'win32') await verifyRunningBrowserIsClosed(root);
   await seedChromeProfile(fixture);
 
-  const partition = session.fromPartition(`easyhub-import-test-${Date.now()}`);
-  const { service, importedCookies, preparationCalls } = createImportService(fixture, partition);
-  await verifyDiscoveredSources(service, fixture, partition);
+  const { service, preparationCalls } = createImportService(fixture);
+  await verifyDiscoveredSources(service);
   await verifyApprovalIsRequired(service, preparationCalls);
   await verifyFullImport(service, fixture, preparationCalls);
+  await verifyCsvImport(service, fixture);
   await verifyStoredCredentialAccess(service);
-  await verifyHistoryAndCookieResults(service, importedCookies);
-  await verifyConcurrentImportRejected(fixture, partition);
-  await verifyPartialCookieFailureReport(fixture, partition);
-
-  await verifyCookieImport();
-  await verifyPartitionedCookieImport();
+  await verifyHistoryResult(service);
+  await verifyConcurrentImportRejected(fixture);
   process.stdout.write('browser profile import integration passed\n');
 }
 

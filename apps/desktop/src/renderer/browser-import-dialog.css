@@ -139,6 +139,10 @@
   font-size: var(--mx-font-ui);
 }
 
+.browser-import-item .browser-import-secondary {
+  flex: none;
+}
+
 .browser-import-item input,
 .browser-import-admin input {
   width: 17px;

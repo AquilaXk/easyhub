@@ -132,24 +132,16 @@ test('createBrowserHostFoundation defers persist:easyhub-browser partition until
       mainFrame: {},
     },
   };
-  let readyCount = 0;
-  const foundation = createBrowserHostFoundation(fakeWindow, {
-    remoteSession: false,
-    onPartitionReady: () => {
-      readyCount += 1;
-    },
-  });
+  const foundation = createBrowserHostFoundation(fakeWindow, { remoteSession: false });
 
   try {
     // Startup construction, idle queries and profileImporter status reads must not create persist:easyhub-browser.
     assert.deepEqual(fromPartitionCalls, []);
-    assert.equal(readyCount, 0);
     assert.equal(foundation.partition.permissions.refused('https://example.test', 'geolocation'), false);
     assert.equal(foundation.partition.downloadLedger.hasActiveDownload('s1'), false);
     assert.deepEqual(foundation.partition.downloadLedger.downloadsForSession('s1'), []);
     foundation.partition.downloadLedger.release('s1');
-    await foundation.profileImporter.savedKeyStatus();
-    await foundation.profileImporter.cookieAutoImportState.read();
+    await foundation.profileImporter.sources();
     assert.deepEqual(fromPartitionCalls, []);
 
     // First actual browser use creates persist:easyhub-browser once.
@@ -157,7 +149,6 @@ test('createBrowserHostFoundation defers persist:easyhub-browser partition until
     const second = foundation.partition.session;
     assert.equal(first, second);
     assert.deepEqual(fromPartitionCalls, [BROWSER_PARTITION]);
-    assert.equal(readyCount, 1);
   } finally {
     foundation.stopSessionAutosave();
     await foundation.cookieJar.dispose();

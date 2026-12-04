@@ -1,17 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { CookieSignOutScopes, signOutCookieMatcher } from './cookie-sign-out-scopes.ts';
+import { signOutCookieMatcher } from './cookie-sign-out-scopes.ts';
 
-test('a saved logout suppresses cookies that can reach the site without suppressing unrelated hosts', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'easyhub-cookie-signout-'));
-  t.after(() => rm(root, { force: true, recursive: true }));
-  const file = join(root, 'scopes.json');
-  await new CookieSignOutScopes(file).add('login.example.test');
-
-  const blocked = signOutCookieMatcher(await new CookieSignOutScopes(file).read());
+test('a sign-out matches cookies that can reach the site without matching unrelated hosts', () => {
+  const blocked = signOutCookieMatcher(['login.example.test']);
   const cookies = [
     'login.example.test',
     '.sub.login.example.test',

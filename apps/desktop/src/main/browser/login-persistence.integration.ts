@@ -103,8 +103,6 @@ async function run() {
       new BrowserProfileImportService({
         userDataDirectory: root,
         temporaryDirectory: app.getPath('temp'),
-        partition,
-        cookieJar: jar,
       }),
       store,
       new CredentialVault({ userDataDirectory: root })

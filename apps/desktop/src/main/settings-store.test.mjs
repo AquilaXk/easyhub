@@ -221,23 +221,7 @@ test('an invalid volume, retention or pin list is refused before the core is ask
   await assert.rejects(store.updateNotificationVolume(401), /notification volume is invalid/);
   await assert.rejects(store.updateSessionRetention('sessionAutoArchiveDays', 3), /retention days are invalid/);
   await assert.rejects(store.updateActivityRailPins(['nowhere']), /Activity rail pins must be/);
-  await assert.rejects(store.updateBrowserCookieAutoImport({ enabled: true, profileId: '' }), /needs a Chrome profile/);
   assert.deepEqual(calls, []);
-});
-
-test('automatic cookie import reads the desktop config and writes one config value', async () => {
-  const { port, calls } = recordingPort({
-    'config/read': { config: { desktop: { browserCookieAutoImport: { enabled: false, profileId: 'Default' } } } },
-    'config/value/write': { values: [] },
-  });
-  const store = new DesktopSettingsStore(port);
-  assert.deepEqual(await store.readBrowserCookieAutoImport(), { enabled: false, profileId: 'Default' });
-  await store.updateBrowserCookieAutoImport({ enabled: false, profileId: 'Default' });
-  assert.deepEqual(calls[1], [
-    'call',
-    'config/value/write',
-    { path: 'desktop.browserCookieAutoImport', value: { enabled: false, profileId: 'Default' } },
-  ]);
 });
 
 test('a setting changed by another writer reaches the watcher once, unrelated config changes do not', async () => {

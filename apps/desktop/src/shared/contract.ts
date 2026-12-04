@@ -109,8 +109,7 @@ import type {
   DesktopBrowserImportRequest,
   DesktopBrowserImportResult,
   DesktopBrowserImportSource,
-  DesktopCookieAutoImportRequest,
-  DesktopCookieAutoImportStatus,
+  DesktopBrowserPasswordCsvResult,
   DesktopBrowserOpenRequest,
   DesktopBrowserPageControl,
   DesktopBrowserPageFrame,
@@ -1210,10 +1209,9 @@ export interface DesktopApi {
   browserProfileImportSources?(): Promise<DesktopBrowserImportSource[]>;
   browserProfileImportStart?(request: DesktopBrowserImportRequest): Promise<DesktopBrowserImportResult>;
   onBrowserProfileImportProgress?(listener: (progress: DesktopBrowserImportProgress) => void): () => void;
-  /** Automatic cookie import from Chrome (this PC only; absent in a paired remote client). */
-  browserCookieAutoImportStatus?(): Promise<DesktopCookieAutoImportStatus>;
-  browserCookieAutoImportConfigure?(request: DesktopCookieAutoImportRequest): Promise<DesktopCookieAutoImportStatus>;
-  browserCookieAutoImportForgetKey?(): Promise<DesktopCookieAutoImportStatus>;
+  /** Opens this PC's file picker and imports the Chrome password export (CSV) it chose; null when
+   *  the picker was cancelled. This PC only; absent in a paired remote client. */
+  browserPasswordCsvImport?(): Promise<DesktopBrowserPasswordCsvResult | null>;
   browserHistorySearch?(query: string): Promise<DesktopBrowserHistoryEntry[]>;
   /** Current session's Browser Use page only. Passwords never cross this API. */
   browserCredentialSuggestions?(sessionId: string): Promise<DesktopBrowserCredentialSuggestion[]>;

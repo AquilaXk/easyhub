@@ -209,7 +209,7 @@ fn import_request(request: &Map<String, Value>) -> Checked<()> {
     if profile.is_empty() || len16(&profile) > 200 {
         return invalid("Browser import profile id is invalid.");
     }
-    if items.is_empty() || items.len() > 3 || items.iter().any(|item| !matches!(item.as_str(), "passwords" | "cookies" | "history")) {
+    if items.is_empty() || items.len() > 2 || items.iter().any(|item| !matches!(item.as_str(), "passwords" | "history")) {
         return invalid("Browser import items are invalid.");
     }
     Ok(())
@@ -401,9 +401,9 @@ mod tests {
     }
 
     #[test]
-    fn an_import_names_a_job_a_source_a_profile_and_one_to_three_known_items() {
+    fn an_import_names_a_job_a_source_a_profile_and_one_or_two_known_items() {
         let import = |patch: Value| {
-            let mut input = json!({"jobId": "job-12345", "sourceId": "chrome", "profileId": "Default", "items": ["passwords", "cookies"]});
+            let mut input = json!({"jobId": "job-12345", "sourceId": "chrome", "profileId": "Default", "items": ["passwords", "history"]});
             input.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
             refusal("importStart", input)
         };
@@ -413,7 +413,8 @@ mod tests {
         assert_eq!(import(json!({"sourceId": ""})).as_deref(), Some("Browser import source id is invalid."));
         assert_eq!(import(json!({"profileId": "p".repeat(201)})).as_deref(), Some("Browser import profile id is invalid."));
         assert_eq!(import(json!({"items": []})).as_deref(), Some("Browser import items are invalid."));
-        assert_eq!(import(json!({"items": ["passwords", "cookies", "history", "passwords"]})).as_deref(), Some("Browser import items are invalid."));
+        assert_eq!(import(json!({"items": ["passwords", "history", "passwords"]})).as_deref(), Some("Browser import items are invalid."));
+        assert_eq!(import(json!({"items": ["cookies"]})).as_deref(), Some("Browser import items are invalid."));
         assert_eq!(import(json!({"items": ["bookmarks"]})).as_deref(), Some("Browser import items are invalid."));
     }
 

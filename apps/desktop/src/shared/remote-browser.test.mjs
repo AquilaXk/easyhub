@@ -306,3 +306,11 @@ test('the UI action corpus is refused with the same text the core gives', () => 
     assert.equal(hostRefusal(row.action, row.input), row.error, JSON.stringify(row));
   }
 });
+
+test('a request for the retired cookie import is refused like any unknown item', () => {
+  const request = (items) => ({ jobId: 'job-12345', sourceId: 'chrome', profileId: 'Default', items });
+  for (const items of [['cookies'], ['passwords', 'cookies'], ['passwords', 'history', 'cookies']]) {
+    assert.throws(() => normalizeBrowserImportRequest(request(items)), /Browser import items are invalid\./);
+  }
+  assert.deepEqual(normalizeBrowserImportRequest(request(['passwords', 'history'])).items, ['passwords', 'history']);
+});

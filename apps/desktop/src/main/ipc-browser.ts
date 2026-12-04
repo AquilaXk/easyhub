@@ -4,7 +4,6 @@ import {
   DESKTOP_IPC,
   MAIN_BROWSER_PAGE_PREFIX,
   type DesktopBrowserViewportConfig,
-  type DesktopCookieAutoImportRequest,
 } from '../shared/contract';
 import { requiredSessionId } from './desktop-state';
 import type { BrowserHost } from './browser/host-types';
@@ -25,9 +24,7 @@ interface BrowserIpcOptions {
     BrowserHost,
     | 'browserImportSources'
     | 'browserImport'
-    | 'browserCookieAutoImportStatus'
-    | 'browserCookieAutoImportConfigure'
-    | 'browserCookieAutoImportForgetKey'
+    | 'browserPasswordCsvImport'
     | 'browserHistorySearch'
     | 'setGuestActive'
     | 'browserPanelShown'
@@ -51,21 +48,8 @@ interface BrowserIpcOptions {
   >;
   /** Login takeovers' sign-in windows (browser/login-popup.ts). */
   browserLogin?: Pick<BrowserLoginPopup, 'open' | 'status'>;
-}
-
-/** The automatic cookie import setting from 설정 › 인증 관리: on/off and one Chrome profile directory name. */
-function normalizeCookieAutoImportRequest(value: unknown): DesktopCookieAutoImportRequest {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError('Automatic cookie import request is invalid.');
-  }
-  const { enabled, profileId } = value as Record<string, unknown>;
-  if (typeof enabled !== 'boolean' || typeof profileId !== 'string' || profileId.length > 120) {
-    throw new TypeError('Automatic cookie import request is invalid.');
-  }
-  if (/[\\/]/.test(profileId) || (enabled && !profileId)) {
-    throw new TypeError('Automatic cookie import needs a Chrome profile.');
-  }
-  return { enabled, profileId };
+  /** This PC's file picker for the Chrome password export: the chosen path, or null when cancelled. */
+  choosePasswordCsv?: () => Promise<string | null>;
 }
 
 /** A saved-login id (the 24-hex derived from its site and username), or a
@@ -133,7 +117,12 @@ function requiredGuestId(value: unknown): number {
   return Number(value);
 }
 
-export function registerBrowserIpc({ handle, browserHost, browserLogin }: BrowserIpcOptions): void {
+export function registerBrowserIpc({
+  handle,
+  browserHost,
+  browserLogin,
+  choosePasswordCsv,
+}: BrowserIpcOptions): void {
   // Main-tab page ids are unique per tab instance. Once released, a late frame
   // or control request (still queued in the renderer, or already awaiting page
   // creation) must not recreate the page, so the id stays closed.
@@ -310,17 +299,13 @@ export function registerBrowserIpc({ handle, browserHost, browserLogin }: Browse
     if (!browserHost) throw new Error('Browser profile import is unavailable in this app surface.');
     return browserHost.browserImport(normalizeBrowserImportRequest(value));
   });
-  handle(DESKTOP_IPC.browserCookieAutoImportStatus, () => {
-    if (!browserHost) throw new Error('Browser profile import is unavailable in this app surface.');
-    return browserHost.browserCookieAutoImportStatus();
-  });
-  handle(DESKTOP_IPC.browserCookieAutoImportConfigure, (_event, value) => {
-    if (!browserHost) throw new Error('Browser profile import is unavailable in this app surface.');
-    return browserHost.browserCookieAutoImportConfigure(normalizeCookieAutoImportRequest(value));
-  });
-  handle(DESKTOP_IPC.browserCookieAutoImportForgetKey, () => {
-    if (!browserHost) throw new Error('Browser profile import is unavailable in this app surface.');
-    return browserHost.browserCookieAutoImportForgetKey();
+  handle(DESKTOP_IPC.browserPasswordCsvImport, async () => {
+    if (!browserHost || !choosePasswordCsv) {
+      throw new Error('Browser profile import is unavailable in this app surface.');
+    }
+    // The renderer never names the file: the path comes from this PC's own picker.
+    const filePath = await choosePasswordCsv();
+    return filePath ? browserHost.browserPasswordCsvImport(filePath) : null;
   });
   handle(DESKTOP_IPC.browserHistorySearch, (_event, query) => {
     if (!browserHost) throw new Error('Browser history is unavailable in this app surface.');

@@ -56,18 +56,6 @@ function sessionRetentionFromConfig(
   return { sessionAutoArchiveDays, sessionAutoDeleteDays };
 }
 
-export interface BrowserCookieAutoImportSetting {
-  enabled: boolean;
-  profileId: string;
-}
-
-function cookieAutoImportFromConfig(value: unknown): BrowserCookieAutoImportSetting {
-  const stored = record(record(record(value).desktop).browserCookieAutoImport);
-  const profileId = typeof stored.profileId === 'string' ? stored.profileId : '';
-  // On unless the user saved "off"; an empty profile means none is bound yet, so no run happens.
-  return { enabled: stored.enabled !== false, profileId };
-}
-
 export { desktopSettingsFromConfig };
 
 export { storedPinsState };
@@ -111,28 +99,6 @@ export class DesktopSettingsStore {
 
   private async readDesktopConfig(): Promise<unknown> {
     return record(await this.port.call('config/read', { keys: ['desktop'] })).config;
-  }
-
-  /** 설정 › 인증 관리: re-import cookies from this Chrome profile whenever Chrome is closed. On by default. */
-  async readBrowserCookieAutoImport(): Promise<BrowserCookieAutoImportSetting> {
-    return cookieAutoImportFromConfig(await this.readDesktopConfig());
-  }
-
-  async updateBrowserCookieAutoImport(next: BrowserCookieAutoImportSetting): Promise<BrowserCookieAutoImportSetting> {
-    const { enabled, profileId } = next;
-    // A profile id is one directory name; the importer re-checks it against Chrome's profile list.
-    if (typeof enabled !== 'boolean' || typeof profileId !== 'string' || profileId.length > 120) {
-      throw new TypeError('Automatic cookie import setting is invalid.');
-    }
-    if (/[\\/]/.test(profileId) || (enabled && !profileId)) {
-      throw new TypeError('Automatic cookie import needs a Chrome profile.');
-    }
-    // Always stored: an explicit "off" must not fall back to the on default.
-    await this.port.call('config/value/write', {
-      path: 'desktop.browserCookieAutoImport',
-      value: { enabled, profileId },
-    });
-    return cookieAutoImportFromConfig(await this.readDesktopConfig());
   }
 
   async update(key: DesktopSettingKey, enabled: boolean): Promise<DesktopSettings> {

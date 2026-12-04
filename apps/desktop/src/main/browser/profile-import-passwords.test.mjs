@@ -1,0 +1,229 @@
+// The password half of the import service end to end, on synthetic Chrome files: a Login Data database built here,
+// a key made here and a fake Windows data protection. The vault is sealed by a reversible stand-in for the keychain.
+import assert from 'node:assert/strict';
+import { createCipheriv, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+
+registerHooks({
+  resolve(specifier, context, next) {
+    return specifier === 'electron'
+      ? {
+          url:
+            'data:text/javascript,export const app={getPath:()=>"",isPackaged:false};' +
+            'export const safeStorage={isEncryptionAvailable:()=>true,' +
+            'encryptString:(s)=>Buffer.from(s,"utf8").reverse(),' +
+            'decryptString:(b)=>Buffer.from(b).reverse().toString("utf8")};',
+          shortCircuit: true,
+        }
+      : next(specifier, context);
+  },
+});
+const { BrowserProfileImportService } = await import('./profile-import.ts');
+const { CredentialVault } = await import('./credential-vault.ts');
+
+const MAGIC = Buffer.from([0x01, 0x00, 0x00, 0x00, 0xd0, 0x8c, 0x9d, 0xdf]);
+const fakeDpapi = async (blobs) =>
+  blobs.map((blob) => (blob.subarray(0, 8).equals(MAGIC) ? Buffer.from(blob.subarray(8)) : undefined));
+
+const sealV10 = (key, password) => {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 });
+  const body = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  return Buffer.concat([Buffer.from('v10'), nonce, body, cipher.getAuthTag()]);
+};
+
+function setup(t) {
+  const root = mkdtempSync(join(tmpdir(), 'easyhub-import-passwords-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const chromeUserData = join(root, 'Chrome', 'User Data');
+  const profile = join(chromeUserData, 'Default');
+  const data = join(root, 'EasyHub');
+  const temp = join(root, 'Temp');
+  for (const dir of [profile, data, temp]) mkdirSync(dir, { recursive: true });
+  const chromeExecutable = join(root, 'chrome.exe');
+  writeFileSync(chromeExecutable, '');
+  const key = randomBytes(32);
+  writeFileSync(
+    join(chromeUserData, 'Local State'),
+    JSON.stringify({
+      os_crypt: { encrypted_key: Buffer.concat([Buffer.from('DPAPI'), MAGIC, key]).toString('base64') },
+      profile: { info_cache: { Default: { name: 'Person 1' } } },
+    })
+  );
+  const logins = new DatabaseSync(join(profile, 'Login Data'));
+  logins.exec(`CREATE TABLE logins (origin_url VARCHAR NOT NULL, username_value VARCHAR, password_value BLOB,
+    date_created INTEGER NOT NULL DEFAULT 0, date_last_used INTEGER NOT NULL DEFAULT 0, blacklisted_by_user INTEGER NOT NULL DEFAULT 0)`);
+  const add = logins.prepare('INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)');
+  add.run('https://v10.example.test/', 'alice', sealV10(key, 'pw-v10'));
+  add.run('https://old.example.test/', 'bob', Buffer.concat([MAGIC, Buffer.from('pw-legacy')]));
+  add.run('https://locked.example.test/', 'carol', Buffer.concat([Buffer.from('v20'), randomBytes(40)]));
+  add.run('https://locked2.example.test/', 'dave', Buffer.concat([Buffer.from('v20'), randomBytes(40)]));
+  add.run('https://damaged.example.test/', 'erin', Buffer.concat([Buffer.from('v10'), randomBytes(8)]));
+  add.run('android://abc@com.example.app/', 'frank', sealV10(key, 'pw-android'));
+  logins.close();
+  let closed = 0;
+  const service = new BrowserProfileImportService({
+    userDataDirectory: data,
+    temporaryDirectory: temp,
+    chromeExecutablePath: chromeExecutable,
+    chromeUserDataDirectory: chromeUserData,
+    prepareChromeForImport: async () => {
+      closed += 1;
+    },
+    dpapiUnprotect: fakeDpapi,
+    platform: 'win32',
+  });
+  const request = (items = ['passwords'], administratorApproved = true) => ({
+    jobId: 'passwordjob1234',
+    sourceId: 'chrome',
+    profileId: 'Default',
+    items,
+    administratorApproved,
+  });
+  const vaultRows = async () =>
+    (await new CredentialVault({ userDataDirectory: data }).list()).map((row) => [row.origin, row.username, row.source]);
+  return { root, data, temp, service, request, vaultRows, closed: () => closed };
+}
+
+test('direct import reads v10 and legacy values, counts v20 and damaged ones, and never exposes a password', async (t) => {
+  const { service, request, vaultRows, data, temp } = setup(t);
+  const progress = [];
+  const result = await service.importProfile(request(), (update) => progress.push(update));
+  assert.deepEqual(result.counts, { passwords: 2, history: 0 });
+  assert.deepEqual(result.errors, {});
+  assert.deepEqual(result.passwordReport, { skippedV20: 2, failed: 1 });
+  assert.deepEqual((await vaultRows()).sort(), [
+    ['https://old.example.test', 'bob', 'chrome'],
+    ['https://v10.example.test', 'alice', 'chrome'],
+  ]);
+  assert.deepEqual(
+    progress.map((entry) => [entry.item, entry.state, entry.count]),
+    [
+      ['passwords', 'running', undefined],
+      ['passwords', 'completed', 2],
+    ]
+  );
+  const everything = JSON.stringify([result, progress]);
+  for (const secret of ['pw-v10', 'pw-legacy', 'pw-android', 'alice', 'v10.example.test']) {
+    assert.ok(!everything.includes(secret), `${secret} is not in the result or progress`);
+  }
+  assert.equal(existsSync(join(temp, 'easyhub-profile-import', 'job-passwordjob1234-passwords')), false, 'the copy of Login Data is gone');
+  assert.ok(existsSync(join(data, 'browser-password-vault.bin')));
+});
+
+test('without approval nothing is closed, copied or stored', async (t) => {
+  const { service, request, vaultRows, closed, data } = setup(t);
+  await assert.rejects(service.importProfile(request(['passwords'], false), () => {}), /explicit approval/);
+  assert.equal(closed(), 0);
+  assert.equal(existsSync(join(data, 'browser-password-vault.bin')), false);
+  assert.deepEqual(await vaultRows(), []);
+});
+
+test('a failure to unlock the key fails the password item and leaves the vault alone', async (t) => {
+  const { root, request, vaultRows, data } = setup(t);
+  const service = new BrowserProfileImportService({
+    userDataDirectory: data,
+    temporaryDirectory: join(root, 'Temp'),
+    chromeUserDataDirectory: join(root, 'Chrome', 'User Data'),
+    chromeExecutablePath: join(root, 'chrome.exe'),
+    prepareChromeForImport: async () => {},
+    dpapiUnprotect: async () => [undefined],
+    platform: 'win32',
+  });
+  const progress = [];
+  const result = await service.importProfile(request(), (update) => progress.push(update));
+  assert.equal(result.counts.passwords, 0);
+  assert.match(result.errors.passwords, /could not unlock Chrome's saved key/);
+  assert.equal(result.passwordReport, undefined);
+  assert.equal(progress.at(-1).state, 'failed');
+  assert.deepEqual(await vaultRows(), []);
+});
+
+test('a Chrome CSV export is imported on any platform, with damaged rows counted', async (t) => {
+  const { service, temp, vaultRows } = setup(t);
+  const file = join(temp, 'Chrome Passwords.csv');
+  writeFileSync(
+    file,
+    [
+      'name,url,username,password,note',
+      'a,https://csv.example.test/,alice,"p,w",work',
+      'b,https://csv2.example.test/,bob,"multi',
+      'line",',
+      'c,https://csv3.example.test/,short',
+      'd,android://hash@com.example.app/,eve,pw,',
+      '',
+    ].join('\r\n')
+  );
+  assert.deepEqual(await service.importPasswordsCsv(file), { imported: 2, failed: 1 });
+  assert.deepEqual((await vaultRows()).sort(), [
+    ['https://csv.example.test', 'alice', 'csv'],
+    ['https://csv2.example.test', 'bob', 'csv'],
+  ]);
+});
+
+test('a hostile or wrong file is refused before anything is stored', async (t) => {
+  const { service, temp, vaultRows } = setup(t);
+  const bad = (name, content) => {
+    const path = join(temp, name);
+    writeFileSync(path, content);
+    return path;
+  };
+  await assert.rejects(service.importPasswordsCsv(bad('a.csv', 'name,url,username,password\n"open,https://a.test/,u,p')), /quoted field/);
+  await assert.rejects(service.importPasswordsCsv(bad('b.csv', 'x,y\n1,2\n')), /not a Chrome password export/);
+  await assert.rejects(service.importPasswordsCsv(bad('c.csv', Buffer.from([0x75, 0xff, 0xfe]))), /UTF-8/);
+  await assert.rejects(service.importPasswordsCsv(join(temp, 'missing.csv')), /ENOENT/);
+  assert.deepEqual(await vaultRows(), []);
+});
+
+test('only one import runs at a time, the CSV one included', async (t) => {
+  const { root, temp, request, data } = setup(t);
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let entered;
+  const inside = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const slow = new BrowserProfileImportService({
+    userDataDirectory: join(data, 'slow'),
+    temporaryDirectory: temp,
+    chromeUserDataDirectory: join(root, 'Chrome', 'User Data'),
+    chromeExecutablePath: join(root, 'chrome.exe'),
+    prepareChromeForImport: async () => {
+      entered();
+      await gate;
+    },
+    dpapiUnprotect: fakeDpapi,
+    platform: 'win32',
+  });
+  const first = slow.importProfile(request(), () => {});
+  await inside;
+  const file = join(temp, 'one.csv');
+  writeFileSync(file, 'name,url,username,password\n');
+  await assert.rejects(slow.importPasswordsCsv(file), /already running/);
+  await assert.rejects(slow.importProfile(request(), () => {}), /already running/);
+  release();
+  await first;
+  assert.deepEqual(await slow.importPasswordsCsv(file), { imported: 0, failed: 0 });
+});
+
+test('clearing the imported data also removes what the retired cookie import left behind', async (t) => {
+  const { service, data } = setup(t);
+  for (const name of ['browser-app-bound-key.bin', 'browser-cookie-auto-import.json', 'browser-cookie-sign-out-scopes.json']) {
+    writeFileSync(join(data, name), 'old');
+  }
+  mkdirSync(join(data, 'browser-import-backups'));
+  writeFileSync(join(data, 'browser-import-backups', 'cookies-1.bin'), 'sealed');
+  writeFileSync(join(data, 'keep.json'), '{}');
+  await service.clearImportedData();
+  for (const name of ['browser-app-bound-key.bin', 'browser-cookie-auto-import.json', 'browser-cookie-sign-out-scopes.json', 'browser-import-backups']) {
+    assert.equal(existsSync(join(data, name)), false, name);
+  }
+  assert.ok(existsSync(join(data, 'keep.json')));
+});

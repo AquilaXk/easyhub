@@ -3,8 +3,7 @@ import { app, type BrowserWindow, type WebContents } from 'electron';
 
 import type {
   DesktopBrowserImportProgress,
-  DesktopCookieAutoImportRequest,
-  DesktopCookieAutoImportStatus,
+  DesktopBrowserPasswordCsvResult,
   DesktopRemoteBrowserTab,
   DesktopBrowserViewportConfig,
   DesktopBrowserPageFrame,
@@ -60,8 +59,7 @@ import { createNewTabWaiters, type NewTabWatch } from './new-tab-waiters';
 import { createHandedOverPage } from './user-takes-page';
 import { takeoverRevealDetail } from './page-reveal';
 import { reclaimIdleUserSessions } from './page-power';
-import { createBrowserProfileHostMethods, createCookieAutoImporter } from './profile-host-methods';
-import type { CookieAutoImporterDeps } from './profile-import-auto';
+import { createBrowserProfileHostMethods } from './profile-host-methods';
 import { browserSessionId } from './session-registry';
 import type { BrowserSignedInSite } from './signed-in-sites';
 import type { VaultLoginSummary } from './credential-vault';
@@ -170,11 +168,8 @@ export interface BrowserHost {
   configureGuestViewport(sessionId: string, webContentsId: number, config: DesktopBrowserViewportConfig): Promise<void>;
   browserImportSources(): Promise<BrowserImportSource[]>;
   browserImport(request: BrowserImportRequest): Promise<BrowserImportResult>;
-  /** 설정 › 인증 관리: the setting, saved-key state and last run of the automatic cookie import. */
-  browserCookieAutoImportStatus(): Promise<DesktopCookieAutoImportStatus>;
-  browserCookieAutoImportConfigure(request: DesktopCookieAutoImportRequest): Promise<DesktopCookieAutoImportStatus>;
-  /** Drop the saved Chrome key; the next import prompts once and saves it again. */
-  browserCookieAutoImportForgetKey(): Promise<DesktopCookieAutoImportStatus>;
+  /** Imports the Chrome password export (CSV) at `filePath`, a path this PC's picker returned. */
+  browserPasswordCsvImport(filePath: string): Promise<DesktopBrowserPasswordCsvResult>;
   browserHistorySearch(query: string): Promise<BrowserHistoryEntry[]>;
   browserCredentialSuggestions(sessionId: string): Promise<BrowserCredentialSuggestion[]>;
   /** With `fillId`: a login takeover's card, into the page it was bound to. */
@@ -369,9 +364,6 @@ export function createBrowserHost(
     /** The saved site-permission defaults and exceptions, and where a
      *  person's "remember" answer in the pane is kept. */
     permissionPolicy?: BrowserPermissionPolicyStore;
-    /** Where the on/off and profile of the automatic cookie import are kept (the
-     *  desktop settings store); without it the feature does not exist. */
-    cookieAutoImportSettings?: CookieAutoImporterDeps['settings'];
     /** The WebRTC live view: a signal to one paired client, through the
      *  service, and where the sender renderer's page is. Absent: JPEG only. */
     remoteWebrtc?: {
@@ -386,17 +378,12 @@ export function createBrowserHost(
   let webrtc: RemoteWebrtcHost | null = null;
   let screens: RemoteScreenSources | null = null;
   let disposeSender = (): void => undefined;
-  let partitionReady = false;
-  let activateCookieAutoImport = (): void => {
-    partitionReady = true;
-  };
   const base = createBrowserHostFoundation(window, {
     remoteSession: options.remoteSession,
     onDiagnostic: options.onDiagnostic,
     requestApproval: options.requestApproval,
     hidDevices: options.hidDevices,
     permissionPolicy: options.permissionPolicy,
-    onPartitionReady: () => activateCookieAutoImport(),
   });
   const { state, sessions, cdp, display, sendToRenderer } = base;
   const { lifecycle, nativeViews, fullscreen, taskLifecycle, retainGuest } = createBrowserHostPages({
@@ -483,26 +470,6 @@ export function createBrowserHost(
     resumeAgentFollow: (sessionId) => sessions.resumeAgentFollow(sessionId),
   });
 
-  // Chrome's cookies are read from the Windows profile, so only Windows has it.
-  const reportCookieAutoImportError = (error: unknown): void => {
-    options.onDiagnostic?.('browser-cookie-auto-import-failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-  };
-  const cookieAutoImport =
-    options.cookieAutoImportSettings && process.platform === 'win32'
-      ? createCookieAutoImporter({
-          profileImporter: base.profileImporter,
-          settings: options.cookieAutoImportSettings,
-          onError: reportCookieAutoImportError,
-        })
-      : null;
-  void cookieAutoImport?.start({ deferRun: true }).catch(reportCookieAutoImportError);
-  activateCookieAutoImport = () => {
-    void cookieAutoImport?.activate().catch(reportCookieAutoImportError);
-  };
-  if (partitionReady) activateCookieAutoImport();
-
   const browserHost: BrowserHost = {
     ...createBrowserHostDisplayMethods({
       sessions,
@@ -574,7 +541,6 @@ export function createBrowserHost(
     },
     ...createBrowserProfileHostMethods({
       profileImporter: base.profileImporter,
-      cookieAutoImport,
       signIns: base.signIns,
       vault: base.vault,
       linkedSignIns: base.linkedSignInStore,
@@ -652,7 +618,6 @@ export function createBrowserHost(
     releaseSession(sessionId, releaseOptions);
   };
   browserHost.dispose = async () => {
-    cookieAutoImport?.stop();
     newTabs.cancelAll();
     handedOver.dispose();
     // Screen sessions first, under the quit budget: their input is released
