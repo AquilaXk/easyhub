@@ -35,13 +35,6 @@ export const ALLOW = [
     path: exact('native/core/vendor/fancy-regex-differential/corpus/shell.json'),
     why: 'vendored differential corpus: shell commands recorded as data, compared byte for byte',
   },
-  {
-    path: exact(
-      'native/easyhub-browser-import/dist/easyhub-browser-import.exe',
-      'native/easyhub-browser-import/dist/bitwarden_chromium_import_helper.exe'
-    ),
-    why: "prebuilt helpers embed the build machine's cargo registry path; open: rebuild with a path remap, then remove this entry",
-  },
   // Recordings and recording-based tests still tracked: paths are what the recording machine saw, kept as data.
   {
     path: under(

@@ -273,10 +273,10 @@ Secure Desktop Bridge".
 Packaging follows the other product-native tools: the release exe is copied to
 the installed app's `resources/native-tools/`. The TypeScript client resolves it
 there when packaged and from `target/release` in development (see
-`apps/desktop/src/main/secure-desktop/paths.ts`), mirroring
-`profile-import-native.ts`. `apps/desktop/scripts/prepare-runtime.mjs` builds it
-for Windows targets through `build.ps1` (cached by a source digest, like the
-browser importer) into `native-tools`, and electron-builder signs it with the
+`apps/desktop/src/main/secure-desktop/paths.ts`).
+`apps/desktop/scripts/prepare-runtime.mjs` builds it for Windows targets
+through `build.ps1` (cached by a source digest) into `native-tools`, and
+electron-builder signs it with the
 other packaged executables. `apps/desktop/build/installer.nsh`
 (`customUnInstall`) runs the elevated `uninstall` on a real app uninstall.
 

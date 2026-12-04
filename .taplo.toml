@@ -28,7 +28,6 @@ include = [
     "native/core/crates/easyhub-rt/clippy.toml",
     "native/core/crates/easyhub-secure-desktop/Cargo.toml",
     "native/core/crates/easyhub-testkit/clippy.toml",
-    "native/easyhub-browser-import/Cargo.toml",
     "native/easyhub-computer/Cargo.toml",
     "native/easyhub-secure-desktop/Cargo.toml",
 ]

@@ -37,14 +37,6 @@ const builderNativeModulesDir = join(runtimeDir, 'native-modules');
 const DESKTOP_NATIVE_TOOL_KINDS = Object.freeze(['graph']);
 
 const desktopNativeToolsDir = join(runtimeDir, 'native-tools');
-const configuredBrowserImportNativeSourceDir = String(process.env.EASYHUB_BROWSER_IMPORT_NATIVE_DIR ?? '').trim();
-let browserImportNativeSourceDir = '';
-const browserImportNativeFileNames = [
-  'easyhub-browser-import.exe',
-  'bitwarden_chromium_import_helper.exe',
-  'LICENSE_GPL.txt',
-  'browser-import-NOTICE.txt',
-];
 // The Windows secure-desktop helper (UAC / lock / sign-in screens for the
 // paired phone). Shipped with every Windows build; installed as a service only
 // on the phone's request (apps/desktop/src/main/secure-desktop/).
@@ -81,7 +73,6 @@ const embeddingTarget = embeddingRuntimeTarget({
   arch: optionValue('arch') || undefined,
 });
 const dependencyCacheIdentity = await runtimeDependencyCacheIdentity(rootDir, embeddingTarget);
-let browserImportInputIdentity = null;
 
 function elapsedMs(startedAt) {
   return Math.round(performance.now() - startedAt);
@@ -124,14 +115,6 @@ async function windowsVcRuntimeDir(arch) {
   const crt = (await readdir(archRoot)).find((name) => /^Microsoft\.VC\d+\.CRT$/.test(name));
   if (!crt) throw new Error(`Visual C++ ${arch} redistributable CRT is missing under ${archRoot}`);
   return join(archRoot, crt);
-}
-
-async function resolveBrowserImportInputIdentity() {
-  if (!browserImportNativeSourceDir) return null;
-  if (embeddingTarget.platform !== 'win32') {
-    throw new Error('Chrome password importer inputs are supported only for Windows targets.');
-  }
-  return nativeFilesIdentity(resolve(browserImportNativeSourceDir), browserImportNativeFileNames);
 }
 
 /** Content identity of prepared native files, for the runtime fingerprint. */
@@ -292,25 +275,6 @@ async function prepareComputerNative() {
   return { binary: output, identity };
 }
 
-async function prepareBrowserImportNativeSource() {
-  if (embeddingTarget.platform !== 'win32') {
-    if (configuredBrowserImportNativeSourceDir) {
-      throw new Error('Chrome password importer inputs are supported only for Windows targets.');
-    }
-    return '';
-  }
-  if (configuredBrowserImportNativeSourceDir) {
-    return resolve(configuredBrowserImportNativeSourceDir);
-  }
-  return buildWindowsNativeCrate({
-    crate: 'easyhub-browser-import',
-    cacheName: 'browser-import',
-    label: 'Chrome password importer',
-    schemaVersion: 3,
-    fileNames: browserImportNativeFileNames,
-  });
-}
-
 /** The secure-desktop helper for a Windows target; '' for other targets. */
 async function prepareSecureDesktopNativeSource() {
   if (embeddingTarget.platform !== 'win32') {
@@ -467,7 +431,6 @@ async function runtimeInputFingerprint(manifest) {
       desktopPruneSha256: sha256(desktopPruneSource),
       desktopLockfileSha256: sha256(desktopLockfile),
       helperScripts: helperSources.map((source) => sha256(source)),
-      browserImport: browserImportInputIdentity,
       secureDesktop: secureDesktopInputIdentity,
       windowLibrary: windowLibraryInputIdentity,
       computer: computerInputIdentity,
@@ -492,9 +455,6 @@ async function canReusePreparedRuntime(fingerprint) {
       ...DESKTOP_NATIVE_TOOL_KINDS.map((kind) =>
         access(join(desktopNativeToolsDir, nativeToolInstalledName(kind, embeddingTarget)))
       ),
-      ...(browserImportInputIdentity
-        ? browserImportNativeFileNames.map((name) => access(join(desktopNativeToolsDir, name)))
-        : []),
       ...(secureDesktopInputIdentity
         ? secureDesktopNativeFileNames.map((name) => access(join(desktopNativeToolsDir, name)))
         : []),
@@ -566,17 +526,6 @@ async function prepareDesktopNativeTools() {
     const destination = join(desktopNativeToolsDir, mainNativeFileName);
     await cp(mainNativeBinary, destination);
     await assertTargetArchitecture(destination, 'Main-process native module');
-  }
-  if (browserImportInputIdentity) {
-    const sourceDirectory = resolve(browserImportNativeSourceDir);
-    for (const name of browserImportNativeFileNames) {
-      const source = join(sourceDirectory, name);
-      const destination = join(desktopNativeToolsDir, name);
-      await cp(source, destination);
-      if (name.endsWith('.exe')) {
-        await assertTargetArchitecture(destination, `Browser import native tool ${name}`);
-      }
-    }
   }
   if (secureDesktopInputIdentity) {
     for (const name of secureDesktopNativeFileNames) {
@@ -818,8 +767,6 @@ async function acquireRuntimeLock() {
 const preparationStartedAt = performance.now();
 const releaseRuntimeLock = await timed('preparation-lock', () => acquireRuntimeLock());
 try {
-  browserImportNativeSourceDir = await timed('browser-import-native', () => prepareBrowserImportNativeSource());
-  browserImportInputIdentity = await timed('browser-import-identity', () => resolveBrowserImportInputIdentity());
   secureDesktopNativeSourceDir = await timed('secure-desktop-native', () => prepareSecureDesktopNativeSource());
   secureDesktopInputIdentity = secureDesktopNativeSourceDir
     ? await nativeFilesIdentity(secureDesktopNativeSourceDir, secureDesktopNativeFileNames)

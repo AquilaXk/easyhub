@@ -147,7 +147,6 @@ native/easyhub-computer/target/
 native/easyhub-secure-desktop/target/
 native/easyhub-window/target/
 native/easyhub-main-native/target/
-native/easyhub-browser-import/target/
 native/easyhub-window/dist/
 /.easyhub-probe/
 /native-tools/

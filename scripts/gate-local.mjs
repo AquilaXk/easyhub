@@ -12,9 +12,7 @@
 // Not covered locally: runtime-macos, computer-backend (cargo + Linux X11),
 // desktop-tests `computer` lane (windows-latest, src/main/computer/ only),
 // relay (apps/relay tests), graph (cargo test), patch (cargo test of the
-// checked-out engine), browser-import (windows-latest cargo test of the Chrome
-// importer against a fetched upstream checkout), mobile-scripts (Python
-// unittest). The gate's path
+// checked-out engine), mobile-scripts (Python unittest). The gate's path
 // filtering is not applied: every check and leg always runs. Run `npm ci`
 // (root and apps/desktop) first.
 // Usage: npm run gate:local [-- --test-concurrency=<workers>]
@@ -248,7 +246,7 @@ if (notStarted.length)
     `Stopped after a failed ${units.find((u) => u.stopOnFail && u.ok === false).lane} check: ${notStarted.length} unit(s) not run`
   );
 console.log(
-  'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, graph, patch, browser-import, mobile-scripts'
+  'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, graph, patch, mobile-scripts'
 );
 console.log(`Total: ${((Date.now() - started) / 1000).toFixed(1)}s`);
 process.exit(units.every((unit) => unit.ok) ? 0 : 1);

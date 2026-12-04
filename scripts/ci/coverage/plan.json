@@ -404,18 +404,6 @@
       ]
     },
     {
-      "id": "windows/browser-import/1of1",
-      "os": "windows",
-      "workflow": "release-gate.yml",
-      "job": "browser-import",
-      "slots": [
-        {
-          "id": "root",
-          "producer": "nextest"
-        }
-      ]
-    },
-    {
       "id": "windows/secure-desktop/1of1",
       "os": "windows",
       "workflow": "release-gate.yml",
@@ -1133,7 +1121,11 @@
       "name": "windows-only",
       "family": "node",
       "owner": "release-engineering",
-      "include": ["apps/desktop/scripts/direct-e2e-isolation.test.mjs", "apps/desktop/src/main/secret-file.test.mjs"],
+      "include": [
+        "apps/desktop/scripts/direct-e2e-isolation.test.mjs",
+        "apps/desktop/src/main/secret-file.test.mjs",
+        "apps/desktop/src/main/browser/dpapi-powershell-windows.test.mjs"
+      ],
       "requires": [
         {
           "anyOf": ["windows/desktop-computer/1of1#windows-only"]
@@ -1146,7 +1138,6 @@
       "owner": "release-engineering",
       "include": [
         "apps/desktop/src/main/crash-handler-watch.slow.test.mjs",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
         "apps/desktop/scripts/dev-fast-snapshot.slow.test.mjs"
       ],
       "requires": [
@@ -1503,14 +1494,6 @@
         ]
       },
       {
-        "manifestDir": "native/easyhub-browser-import",
-        "requires": [
-          {
-            "anyOf": ["windows/browser-import/1of1"]
-          }
-        ]
-      },
-      {
         "manifestDir": "native/easyhub-secure-desktop",
         "requires": [
           {
@@ -1767,7 +1750,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "10441a062c89d4294e493250e4958ea23afe31cd1faea48f3ca4dc2345fb8224"
+        "digest": "64032b991686612e1bb2afd40e7ec4f53170ccc11eb6512f3cb98c1de81022c0"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",

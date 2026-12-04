@@ -20,8 +20,6 @@ Full license texts live in `LICENSES/`:
   compiled into the native binaries.
 - `LICENSES/editor-assets-NOTICE.txt` — the editor icon and language-data
   notice referenced by the generated files.
-- `LICENSES/browser-import-NOTICE.txt` — source and license boundary for the
-  optional GPL Chrome password import sidecar.
 - `LICENSES/simple-icons-CC0-1.0.txt` — the CC0 1.0 dedication of the Simple
   Icons brand marks used for connectors.
 - `LICENSES/rust-crates-NOTICE.txt` — every Rust crate in the dependency
@@ -516,15 +514,6 @@ Simple Icons is dedicated to the public domain under CC0 1.0; each
 mark remains the trademark of its owner and is shown only to name that
 service. Slack is not in Simple Icons and its mark is not openly licensed, so
 it is shown as a letter tile. Full text: `LICENSES/simple-icons-CC0-1.0.txt`.
-
-## GPL-3.0-only
-
-### Chrome password import sidecar
-
-The Windows password importer is a separate process built from the
-pinned source and EasyHub wrapper recorded in
-`LICENSES/browser-import-NOTICE.txt`. It is not linked into the Apache-2.0 desktop
-application. Its complete GPL text ships beside the two native executables.
 
 ## Tidy engines
 

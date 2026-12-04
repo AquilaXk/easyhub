@@ -825,14 +825,10 @@ test('release-gate.yml: core-real runs the harness suites after the helper is bu
     assert.ok(existsSync(new URL(`benchmarks/terminal-bench-2.1/harness/${file}`, ROOT)), file);
 });
 
-test('release-gate.yml: the standalone window and browser-import test jobs run their own manifests', () => {
+test('release-gate.yml: the standalone window test job runs its own manifest', () => {
   assert.match(
     JSON.stringify(gate.jobs.window),
     /run-nextest\.mjs .*--manifest-path native\/easyhub-window\/Cargo\.toml/
-  );
-  assert.match(
-    JSON.stringify(gate.jobs['browser-import']),
-    /run-nextest\.mjs .*--manifest-path \\+"\$RUNNER_TEMP\/browser-import\/Cargo\.toml/
   );
   assert.equal(gate.jobs.window['runs-on'], 'windows-latest');
 });
@@ -1225,7 +1221,6 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
 
 test('release-gate.yml: a change to the toolchain pin, the workflow or the core workspace selects every job that consumes it', () => {
   const TOOLCHAIN_JOBS = [
-    'browser_import',
     'computer',
     'core_scripts',
     'graph',
@@ -1246,7 +1241,6 @@ test('release-gate.yml: a change to the toolchain pin, the workflow or the core 
     ['CHANGELOG.md', ['desktop', 'desktop_tests']],
     ['changelog/ja.md', ['desktop', 'desktop_tests']],
     ['native/easyhub-window/src/lib.rs', ['runtime', 'window']],
-    ['native/easyhub-browser-import/Cargo.toml', ['browser_import', 'runtime']],
     ['native/easyhub-graph/Cargo.toml', ['graph', 'runtime']],
   ];
   assert.deepEqual(selected(['rust-toolchain.toml']), [...TOOLCHAIN_JOBS, 'desktop_computer', 'rustfmt'].sort());
@@ -1263,7 +1257,6 @@ test('release-gate.yml: a change to the toolchain pin, the workflow or the core 
 
 test('release-gate.yml: nextest inputs and the computer helper select their PR consumers without adding unrelated lanes', () => {
   const standalone = [
-    'browser_import',
     'computer',
     'core_scripts',
     'graph',
@@ -1949,7 +1942,6 @@ test('release-gate.yml: core-real-dev steps provide every program its smoke reso
 test('release-gate.yml: the format check runs in changes before downstream fan-out, follows its files on PRs and pushes, and fails on format drift', () => {
   // Selection behaviour on pull_request and push: rustfmt follows its files on both events (unlike `flag` lanes).
   for (const path of [
-    'native/easyhub-browser-import/src/main.rs',
     'native/easyhub-window/src/lib.rs',
     'native/rustfmt.toml',
     'scripts/rust-core/tree-helper/src/main.rs',
@@ -1978,7 +1970,7 @@ test('release-gate.yml: the format check runs in changes before downstream fan-o
     assert.ok(ancestors(gate.jobs, name).has('changes'), `${name} is gated behind changes (and its rustfmt step)`);
   }
 
-  // Execution behaviour: execute the step's script against a temp repo with stub cargo and rustfmt binaries.
+  // Execution behaviour: execute the step's script against a temp repo with a stub cargo binary.
   const dir = mkdtempSync(join(tmpdir(), 'rustfmt-step-'));
   const slash = (p) => p.replaceAll('\\', '/');
   try {
@@ -1988,7 +1980,6 @@ test('release-gate.yml: the format check runs in changes before downstream fan-o
     for (const file of [
       'native/core/Cargo.lock',
       'native/easyhub-spawn/Cargo.lock',
-      'native/easyhub-browser-import/src/main.rs',
       'scripts/rust-core/tree-helper/Cargo.toml',
     ]) {
       mkdirSync(dirname(join(dir, file)), { recursive: true });
@@ -1997,11 +1988,6 @@ test('release-gate.yml: the format check runs in changes before downstream fan-o
     writeFileSync(
       join(bin, 'cargo'),
       `#!/bin/sh\necho "cargo $*" >> "${slash(callsLog)}"\nif [ "$FAIL_CARGO" = 1 ]; then exit 1; fi\n`,
-      { mode: 0o755 }
-    );
-    writeFileSync(
-      join(bin, 'rustfmt'),
-      `#!/bin/sh\necho "rustfmt $*" >> "${slash(callsLog)}"\nif [ "$FAIL_RUSTFMT" = 1 ]; then exit 1; fi\n`,
       { mode: 0o755 }
     );
     const scriptPath = join(dir, 'fmt.sh');
@@ -2015,7 +2001,6 @@ test('release-gate.yml: the format check runs in changes before downstream fan-o
           ...process.env,
           PATH: `${bin}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`,
           FAIL_CARGO: '0',
-          FAIL_RUSTFMT: '0',
           ...extraEnv,
         },
       });
@@ -2028,10 +2013,8 @@ test('release-gate.yml: the format check runs in changes before downstream fan-o
     assert.ok(ok.calls.includes('cargo fmt --all --manifest-path native/core/Cargo.toml -- --check'));
     assert.ok(ok.calls.includes('cargo fmt --all --manifest-path native/easyhub-spawn/Cargo.toml -- --check'));
     assert.ok(ok.calls.includes('cargo fmt --all --manifest-path scripts/rust-core/tree-helper/Cargo.toml -- --check'));
-    assert.ok(ok.calls.includes('rustfmt --check --edition 2021 native/easyhub-browser-import/src/main.rs'));
 
     assert.notEqual(runFmt({ FAIL_CARGO: '1' }).status, 0, 'cargo fmt mismatch fails changes');
-    assert.notEqual(runFmt({ FAIL_RUSTFMT: '1' }).status, 0, 'standalone rustfmt mismatch fails changes');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

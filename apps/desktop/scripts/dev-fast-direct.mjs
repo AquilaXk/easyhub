@@ -173,12 +173,6 @@ export async function assertPackagedProductionDependencyClosure(archivePath, opt
 }
 
 const repoPackageManifest = join(repoRoot, 'package.json');
-const browserImportNativeFileNames = [
-  'easyhub-browser-import.exe',
-  'bitwarden_chromium_import_helper.exe',
-  'LICENSE_GPL.txt',
-  'browser-import-NOTICE.txt',
-];
 const runtimeDependencyInputs = [
   join(repoRoot, 'package.json'),
   join(repoRoot, 'package-lock.json'),
@@ -192,7 +186,6 @@ const runtimeDependencyInputs = [
   join(desktopDir, 'scripts', 'prepare-fast-runtime-code.mjs'),
   join(desktopDir, 'scripts', 'cli-args.mjs'),
   join(desktopDir, 'scripts', 'runtime-package-payload.mjs'),
-  join(repoRoot, 'native', 'easyhub-browser-import'),
   join(repoRoot, 'native', 'easyhub-computer'),
   join(repoRoot, 'native', 'easyhub-secure-desktop'),
   join(repoRoot, 'native', 'easyhub-window'),
@@ -407,25 +400,6 @@ async function hashFile(path) {
   return hash.digest('hex');
 }
 
-export async function hashBrowserImportNativeTools(nativeToolsDir) {
-  const hash = createHash('sha256');
-  for (const fileName of browserImportNativeFileNames) {
-    hash.update(fileName);
-    hash.update('\0');
-    try {
-      const contents = await readFile(join(nativeToolsDir, fileName));
-      hash.update('present');
-      hash.update('\0');
-      hash.update(contents);
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-      hash.update('missing');
-      hash.update('\0');
-    }
-  }
-  return hash.digest('hex');
-}
-
 /** The files under `inputs` that git ignores in the checkout `root`: a snapshot of the checkout never holds them. */
 async function ignoredFiles(inputs, root) {
   const { stdout } = await promisify(execFile)(
@@ -595,7 +569,6 @@ async function installedHashes(installDir) {
     appAsar: await hashFile(appAsar),
     runtime: await hashInstalledRuntime(resources),
     coreExe: await hashCoreExe(join(resources, 'core', process.platform === 'win32' ? 'easyhubd.exe' : 'easyhubd')),
-    browserImportNativeTools: await hashBrowserImportNativeTools(join(resources, 'native-tools')),
   };
 }
 
@@ -618,8 +591,7 @@ async function createPlan({ installDir, statePath, planPath, forceFull = false }
       previous.installDir === resolve(installDir) &&
       previous.installed?.appAsar === hashes.appAsar &&
       previous.installed?.runtime === hashes.runtime &&
-      previous.installed?.coreExe === hashes.coreExe &&
-      previous.installed?.browserImportNativeTools === hashes.browserImportNativeTools
+      previous.installed?.coreExe === hashes.coreExe
   );
   let forceFullPlan = forceFull;
   try {

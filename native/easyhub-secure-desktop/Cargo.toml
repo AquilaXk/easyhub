@@ -21,8 +21,7 @@ serde_json = "1.0.150"
 base64 = "0.22.1"
 rand = "0.9.3"
 # Mutual challenge-response handshake (HMAC-SHA256). Pure Rust so protocol.rs /
-# security.rs stay host-independent and unit-testable off Windows. sha2 is the
-# same version the browser-import crate links.
+# security.rs stay host-independent and unit-testable off Windows.
 hmac = "0.12"
 sha2 = "0.10"
 

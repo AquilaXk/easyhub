@@ -106,7 +106,6 @@ jobs:
       desktop_computer: ${{ steps.paths.outputs.desktop_computer }}
       desktop_css_only: ${{ steps.paths.outputs.desktop_css_only }}
       desktop_tests: ${{ steps.paths.outputs.desktop_tests }}
-      browser_import: ${{ steps.paths.outputs.browser_import }}
       graph: ${{ steps.paths.outputs.graph }}
       mobile: ${{ steps.paths.outputs.mobile }}
       packages: ${{ steps.paths.outputs.packages }}
@@ -202,7 +201,7 @@ jobs:
             echo "Release workflow owns validation for this generated version commit."
             echo "release_commit=true" >> "$GITHUB_OUTPUT"
             echo "full=false" >> "$GITHUB_OUTPUT"
-            for name in browser_import computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+            for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
               echo "${name}=false" >> "$GITHUB_OUTPUT"
             done
             exit 0
@@ -210,7 +209,7 @@ jobs:
           if [[ "$PROVEN" == true ]]; then
             echo "The base of this release commit passed the full gate: no lane is selected."
             echo "full=false" >> "$GITHUB_OUTPUT"
-            for name in browser_import computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+            for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
               echo "${name}=false" >> "$GITHUB_OUTPUT"
             done
             : > /tmp/changed
@@ -286,7 +285,6 @@ jobs:
             echo "desktop_tests=false" >> "$GITHUB_OUTPUT"
           fi
           flag graph "^(native/easyhub-graph/|${STANDALONE_NEXTEST_INPUTS})"
-          flag browser_import "^(native/easyhub-browser-import/|${STANDALONE_NEXTEST_INPUTS})"
           flag secure_desktop "^(native/easyhub-secure-desktop/|${STANDALONE_NEXTEST_INPUTS})"
           flag window "^(native/easyhub-window/|${STANDALONE_NEXTEST_INPUTS})"
           flag patch "$PATCH_RE"
@@ -298,7 +296,7 @@ jobs:
           flag spawn "$SPAWN_RE"
           flag core_scripts "$CORE_SCRIPTS_RE"
           # What the format check formats or is configured by: every Rust source and manifest under native/ (the core, each
-          # standalone tool, easyhub-browser-import's main.rs), the tree helper's workspace, the rustfmt the toolchain pins. Unlike
+          # standalone tool), the tree helper's workspace, the rustfmt the toolchain pins. Unlike
           # `flag`, on a push too: the format check follows its files on every event (a full run selects it in `changes.outputs`).
           RUSTFMT_RE="^(native/.*\.rs$|native/(.*/)?\.?rustfmt\.toml$|native/.*/Cargo\.toml$|native/[^/]+/Cargo\.lock$|scripts/rust-core/tree-helper/|${TOOLCHAIN}|${WORKFLOW})"
           if grep -Eq "$RUSTFMT_RE" /tmp/changed; then echo "rustfmt=true" >> "$GITHUB_OUTPUT"; else echo "rustfmt=false" >> "$GITHUB_OUTPUT"; fi
@@ -330,8 +328,6 @@ jobs:
           for lock in native/*/Cargo.lock; do
             cargo fmt --all --manifest-path "$(dirname "$lock")/Cargo.toml" -- --check
           done
-          # No Cargo.lock and path dependencies outside the repository: cargo cannot load it, rustfmt reads the sources alone.
-          rustfmt --check --edition 2021 native/easyhub-browser-import/src/main.rs
           # Its own workspace under scripts/, below no rustfmt.toml: the default layout.
           cargo fmt --all --manifest-path scripts/rust-core/tree-helper/Cargo.toml -- --check
       - name: Select the Rust core's builds and tests
@@ -1327,10 +1323,10 @@ jobs:
           # Electron needs a display, which the Linux slow leg lacks: the live
           # status line layout regression (#326) is asserted here.
           EASYHUB_SLOT=computer-live-activity EASYHUB_RECEIPT="$RECEIPTS/computer-live-activity.json" npm run test:slow --prefix apps/desktop -- src/renderer/live-activity-layout.slow.test.mjs src/renderer/workspace-tab-motion.slow.test.mjs
-          # Windows-only files (ACLs, Windows PowerShell, the Windows crash handler, the App-Bound key import, the deploy
+          # Windows-only files (ACLs, Windows PowerShell, the Windows crash handler, Windows data protection, the deploy
           # script's junction cleanup): every case of them skips on Linux and macOS.
-          EASYHUB_SLOT=windows-only EASYHUB_RECEIPT="$RECEIPTS/windows-only.json" npm test --prefix apps/desktop -- scripts/direct-e2e-isolation.test.mjs src/main/secret-file.test.mjs
-          EASYHUB_SLOT=windows-only-slow EASYHUB_RECEIPT="$RECEIPTS/windows-only-slow.json" npm run test:slow --prefix apps/desktop -- src/main/crash-handler-watch.slow.test.mjs src/main/browser/profile-import-saved-key.slow.test.mjs scripts/dev-fast-snapshot.slow.test.mjs
+          EASYHUB_SLOT=windows-only EASYHUB_RECEIPT="$RECEIPTS/windows-only.json" npm test --prefix apps/desktop -- scripts/direct-e2e-isolation.test.mjs src/main/secret-file.test.mjs src/main/browser/dpapi-powershell-windows.test.mjs
+          EASYHUB_SLOT=windows-only-slow EASYHUB_RECEIPT="$RECEIPTS/windows-only-slow.json" npm run test:slow --prefix apps/desktop -- src/main/crash-handler-watch.slow.test.mjs scripts/dev-fast-snapshot.slow.test.mjs
           EASYHUB_SLOT=windows-only-root EASYHUB_RECEIPT="$RECEIPTS/windows-only-root.json" node scripts/test.mjs src/runtime/shared/file-permissions.test.mjs
       # A skipped or todo test outside scripts/ci/coverage/exceptions.json fails the job, and so does a receipt that is missing,
       # incomplete or empty (check-skips.mjs).
@@ -1945,98 +1941,6 @@ jobs:
         uses: ./.github/actions/upload-evidence
         with:
           name: linux-graph-1of1
-
-  # The Chrome login importer's Rust tests (cookie decryption and schema
-  # binding, App-Bound key handling, snapshots, failure classification) guard
-  # the credential path and ran in no job. The crate links the pinned upstream
-  # chromium_importer and Windows-only APIs, so it runs here, on Windows, after
-  # fetching only the sparse upstream source build.ps1 itself would check out.
-  # native/easyhub-browser-import/test.mjs stages the wrapper against that
-  # checkout (and seeds its lockfile) before it runs cargo test.
-  browser-import:
-    needs: changes
-    if: needs.changes.outputs.browser_import == 'true'
-    timeout-minutes: 20
-    runs-on: windows-latest
-    env:
-      EASYHUB_LEG: windows/browser-import/1of1
-      EASYHUB_LEG_OS: windows
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "22"
-      - name: Read the repository Rust toolchain
-        id: rust-pin
-        shell: bash
-        run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: ${{ steps.rust-pin.outputs.version }}
-      # The commit is read from build.ps1 so the tests and the shipped binary
-      # can never be built from different upstream sources.
-      - name: Fetch the pinned upstream importer source
-        shell: bash
-        run: |
-          commit=$(grep -oE "UpstreamCommit = '[0-9a-f]{40}'" native/easyhub-browser-import/build.ps1 | grep -oE '[0-9a-f]{40}')
-          [[ -n "$commit" ]]
-          dir="$RUNNER_TEMP/bitwarden-clients"
-          git clone --filter=blob:none --no-checkout https://github.com/bitwarden/clients.git "$dir"
-          # Cone mode on purpose: a leading-slash no-cone pattern is rewritten
-          # to a Windows path by Git Bash's argument conversion.
-          git -C "$dir" sparse-checkout set apps/desktop/desktop_native
-          git -C "$dir" fetch --depth 1 origin "$commit"
-          git -C "$dir" checkout --detach --force "$commit"
-      # The upstream lockfile is seeded from the pinned commit (build.ps1), so the commit is in the key with the wrapper's own files.
-      - name: Restore the compiled importer
-        id: cargo
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ${{ runner.temp }}/browser-import/target
-          key: browser-import-cargo-${{ runner.os }}-${{ steps.rust-pin.outputs.version }}-${{ hashFiles('native/easyhub-browser-import/build.ps1', 'native/easyhub-browser-import/Cargo.toml') }}-${{ hashFiles('native/easyhub-browser-import/src/**') }}
-          restore-keys: browser-import-cargo-${{ runner.os }}-${{ steps.rust-pin.outputs.version }}-${{ hashFiles('native/easyhub-browser-import/build.ps1', 'native/easyhub-browser-import/Cargo.toml') }}-
-      # The crate is staged as native/easyhub-browser-import/test.mjs stages it (its sources and manifest in a folder of their own, the
-      # path dependency pointed at the upstream checkout, the upstream lockfile seeded) and run through nextest, so the job leaves the
-      # structured report of every test: the package name is the tracked manifest's, so each case keeps its tracked identity.
-      - uses: ./.github/actions/install-nextest
-      - name: Stage the importer against the upstream checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          native="$RUNNER_TEMP/bitwarden-clients/apps/desktop/desktop_native"
-          stage="$RUNNER_TEMP/browser-import"
-          mkdir -p "$stage"
-          cp -R native/easyhub-browser-import/src "$stage/src"
-          NATIVE="$native" node -e "const fs=require('fs');const p=require('path');const text=fs.readFileSync('native/easyhub-browser-import/Cargo.toml','utf8');const dep='path = \"../chromium_importer\"';if(!text.includes(dep))throw new Error('the manifest no longer names '+dep);fs.writeFileSync(p.join(process.argv[1],'Cargo.toml'),text.replace(dep,'path = '+JSON.stringify(p.join(process.env.NATIVE,'chromium_importer').split(p.sep).join('/'))))" "$stage"
-          cp "$native/Cargo.lock" "$stage/Cargo.lock"
-      - name: Run the importer's Rust tests
-        shell: bash
-        env:
-          EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/browser-import.json
-        run: node scripts/ci/run-nextest.mjs --junit "$RUNNER_TEMP/browser-import/target/nextest/ci/junit.xml" --list -- --manifest-path "$RUNNER_TEMP/browser-import/Cargo.toml" --config-file native/.config/nextest-standalone.toml --profile ci -- --no-tests=fail
-      - name: Check that no ignored test of the importer is unreviewed
-        shell: bash
-        env:
-          EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/browser-import.json
-        run: node scripts/ci/check-skips.mjs receipts "$EASYHUB_RECEIPT"
-      - name: Save the compiled importer
-        if: github.event_name != 'pull_request' && inputs.gate != 'release' && steps.cargo.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ${{ runner.temp }}/browser-import/target
-          key: ${{ steps.cargo.outputs.cache-primary-key }}
-      - name: Upload the evidence of this leg
-        uses: ./.github/actions/upload-evidence
-        with:
-          name: windows-browser-import-1of1
 
   # The secure-desktop helper (a LocalSystem service once installed on the
   # phone's request) ships in every Windows build; its unit tests (framing,
@@ -3938,7 +3842,7 @@ jobs:
   # added to the graph without its line fails the gate's own test.
   complete:
     if: always()
-    needs: [changes, inventory, runtime, runtime-slow, runtime-macos, computer-backend, desktop, desktop-tests, desktop-computer, desktop-slow, relay, relay-rust, spawn, packages, patch, graph, browser-import, secure-desktop, window, mobile-scripts, core-build-linux, core-build-macos, easyhubd-linux, easyhubd-windows, core-tests-linux, core-tests-macos, core-tests-windows, core-list-linux, core-doctests, core-entry, core-pg, core-pg-macos, core-lint, core-real, core-real-dev]
+    needs: [changes, inventory, runtime, runtime-slow, runtime-macos, computer-backend, desktop, desktop-tests, desktop-computer, desktop-slow, relay, relay-rust, spawn, packages, patch, graph, secure-desktop, window, mobile-scripts, core-build-linux, core-build-macos, easyhubd-linux, easyhubd-windows, core-tests-linux, core-tests-macos, core-tests-windows, core-list-linux, core-doctests, core-entry, core-pg, core-pg-macos, core-lint, core-real, core-real-dev]
     timeout-minutes: 5
     runs-on: ubuntu-22.04
     steps:
@@ -3962,7 +3866,6 @@ jobs:
           PACKAGES: ${{ needs.packages.result }}
           PATCH: ${{ needs.patch.result }}
           GRAPH: ${{ needs.graph.result }}
-          BROWSER_IMPORT: ${{ needs.browser-import.result }}
           SECURE_DESKTOP: ${{ needs.secure-desktop.result }}
           WINDOW: ${{ needs.window.result }}
           MOBILE_SCRIPTS: ${{ needs.mobile-scripts.result }}
@@ -3995,7 +3898,6 @@ jobs:
           SEL_PACKAGES: ${{ needs.changes.outputs.packages == 'true' || needs.changes.outputs.relay == 'true' || needs.changes.outputs.desktop_tests == 'true' }}
           SEL_PATCH: ${{ needs.changes.outputs.patch == 'true' }}
           SEL_GRAPH: ${{ needs.changes.outputs.graph == 'true' }}
-          SEL_BROWSER_IMPORT: ${{ needs.changes.outputs.browser_import == 'true' }}
           SEL_SECURE_DESKTOP: ${{ needs.changes.outputs.secure_desktop == 'true' }}
           SEL_WINDOW: ${{ needs.changes.outputs.window == 'true' }}
           SEL_MOBILE_SCRIPTS: ${{ needs.changes.outputs.mobile == 'true' }}
@@ -4041,7 +3943,6 @@ jobs:
           gate packages "$SEL_PACKAGES" "$PACKAGES"
           gate patch "$SEL_PATCH" "$PATCH"
           gate graph "$SEL_GRAPH" "$GRAPH"
-          gate browser-import "$SEL_BROWSER_IMPORT" "$BROWSER_IMPORT"
           gate secure-desktop "$SEL_SECURE_DESKTOP" "$SECURE_DESKTOP"
           gate window "$SEL_WINDOW" "$WINDOW"
           gate mobile-scripts "$SEL_MOBILE_SCRIPTS" "$MOBILE_SCRIPTS"

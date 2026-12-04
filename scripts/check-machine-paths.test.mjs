@@ -109,7 +109,6 @@ test('production files beside allow-listed material are still scanned', () => {
     'apps/desktop/src/main/protocol/service-route.ts',
     'packages/protocol-client/test/live-turn-other.json',
     'native/core/crates/easyhub-entry/src/main.rs',
-    'native/easyhub-browser-import/dist/other.exe',
     'benchmarks/terminal-bench-2.1/records-extra/a.json',
   ];
   assert.equal(scan(beside, () => samples[5]).length, beside.length);

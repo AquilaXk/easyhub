@@ -542,7 +542,7 @@ consumes it (the test runs the selection over a table of paths).
 - **Node.** `runtime` (the root default lane, sharded by `scripts/ci/node-shards.mjs`), `runtime-slow` and `runtime-macos`
   (the root default lane on macOS without `scripts/ci/**`, which run on Linux in `runtime` only)
   for the root tree; `desktop`, `desktop-tests` (three shards plus Windows) and `desktop-slow`; `relay`, `relay-rust`,
-  `packages`, and the standalone native crates (`patch`, `graph`, `spawn`, `window`, `browser-import`,
+  `packages`, and the standalone native crates (`patch`, `graph`, `spawn`, `window`,
   `secure-desktop`, `computer-backend`).
 - **Guards.** See "What each layer guarantees" below. `--build` in the `core-build-*` jobs, `easyhubd` and `core-lint` fails a Rust build that has
   a Cargo test target (`tests/<name>.rs`, `tests/<name>/main.rs`) git does not track. `core-tests-*` installs only `pptxgenjs` and `jszip` (`scripts/ci/lock-subset.mjs`) because

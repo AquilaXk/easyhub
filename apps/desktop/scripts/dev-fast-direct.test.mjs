@@ -17,7 +17,6 @@ import {
   fastDirectRuntimeIdentityFiles,
   hashInstalledRuntime,
   coreInputs,
-  hashBrowserImportNativeTools,
   koffiBindingPath,
   MissingProductionDependencyError,
   packageExcludesOutputFile,
@@ -92,17 +91,10 @@ test('FastDirect shell applies the full package output exclusions', () => {
   assert.equal(packageExcludesOutputFile('out/main/index.js'), false);
 });
 
-test('FastDirect fingerprints browser importer source and installed native tools', async (context) => {
-  assert.ok(targetInputs.runtime.some((path) => path.endsWith(join('native', 'easyhub-browser-import'))));
-  // The secure-desktop helper ships in native-tools too: a crate change must
+test('FastDirect fingerprints the secure-desktop helper source', () => {
+  // The secure-desktop helper ships in native-tools: a crate change must
   // refresh the prepared runtime FastDirect installs.
   assert.ok(targetInputs.runtimeDependencies.some((path) => path.endsWith(join('native', 'easyhub-secure-desktop'))));
-  const root = await mkdtemp(join(tmpdir(), 'easyhub-fast-direct-native-tools-'));
-  context.after(() => rm(root, { recursive: true, force: true }));
-  const missingHash = await hashBrowserImportNativeTools(root);
-  await writeFile(join(root, 'easyhub-browser-import.exe'), 'fixture');
-  const presentHash = await hashBrowserImportNativeTools(root);
-  assert.notEqual(presentHash, missingHash);
 });
 
 test('FastDirect keeps Electron ESM entry points packed', async (context) => {

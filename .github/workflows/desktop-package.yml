@@ -179,20 +179,6 @@ jobs:
         with:
           path: ${{ steps.runtime-dependencies.outputs.npm_cache }}
           key: desktop-npm-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
-      # The Windows runtime bundles the Chrome password importer, which
-      # prepare-runtime builds from the pinned upstream Rust source: a sparse
-      # clone plus two release cargo builds, ~230s of the ~280s Windows
-      # preparation, repeated on every release because nothing restored its
-      # output. prepare-runtime keeps a source-hash marker beside the built
-      # files and skips the build when it matches, so restoring that directory
-      # under the same hash makes the step free.
-      - name: Restore built browser importer
-        id: browser-import
-        if: inputs.platform == 'win32'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apps/desktop/.cache/browser-import
-          key: desktop-browser-import-v1-${{ inputs.arch }}-${{ inputs.runner }}-${{ hashFiles('rust-toolchain.toml', 'native/easyhub-browser-import/**', '!native/easyhub-browser-import/dist/**', '!native/easyhub-browser-import/target/**') }}
       # The Windows secure-desktop helper (in-repo Rust, shipped in
       # native-tools and installed as a service only on the phone's request)
       # follows the same source-hash marker pattern.
@@ -231,7 +217,7 @@ jobs:
       # below), and prepare-runtime returns before any cargo call when that is
       # set, so Linux needs no toolchain.
       # prepare-runtime keeps a source-hash marker beside the built binary and
-      # skips the build when it matches, as with the Windows browser importer;
+      # skips the build when it matches, as with the Windows secure-desktop helper;
       # the restored binary is still checked for the target architecture before
       # it is packaged and signed.
       - name: Restore built Computer Use backend
@@ -303,12 +289,6 @@ jobs:
             sleep $((attempt * 15))
           done
           exit 1
-      - name: Save built browser importer
-        if: inputs.platform == 'win32' && steps.browser-import.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apps/desktop/.cache/browser-import
-          key: ${{ steps.browser-import.outputs.cache-primary-key }}
       - name: Save built secure-desktop helper
         if: inputs.platform == 'win32' && steps.secure-desktop.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

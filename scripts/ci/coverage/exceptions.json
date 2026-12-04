@@ -2982,382 +2982,42 @@
     {
       "id": [
         "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a manual import elevates once, keeps the key encrypted, and the next one needs no elevation"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an automatic import with the saved key imports without ever allowing elevation"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an automatic import with no saved key never elevates and records that one manual import is needed"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a profile with nothing App-Bound imports automatically with no key at all"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "only an import that left a key saved marks its profile ready; a successful import without a key does not"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an automatic run has no profile fallback: without a bound profile nothing is imported"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "when Chrome rotates its key the saved one is discarded: automatic stops, manual elevates once and re-saves"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a saved key the importer rejects is discarded: automatic stops, manual falls back to one elevation"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "without OS encryption nothing is stored, the importer is not asked for the key, and automatic import cannot run"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "automatic runs do nothing while the Cookies database looks the same as at the last import"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a changed Cookies database (size or time, or a journal beside it) leads to one run, then quiet again"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a manual import runs even when the Cookies database has not changed"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a failed automatic run is not remembered as imported: the next one tries again"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an automatic run while Chrome holds the database is skipped quietly"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a failed automatic import is recorded without secrets and does not claim \"needs a manual import\""
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an automatic run waits for a manual cookie import in progress, then runs after it"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an importer built before key reuse keeps the old behaviour for manual imports and cannot run unattended"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "a capabilities probe that cannot run is not remembered as \"unsupported\""
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "automatic runs keep only the latest recovery snapshots of the cookie jar"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "clearing imported data also forgets the saved key and the import record"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "forgetting the saved key removes it and the next import elevates again"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
-        "apps/desktop/src/main/browser/profile-import-saved-key.slow.test.mjs",
-        "an unreadable Local State refuses the import with a fixed reason that names no path or content"
-      ],
-      "platform": "linux",
-      "kind": "skip",
-      "reasonCode": "uncoded",
-      "reasonText": "",
-      "owner": "release-engineering",
-      "reason": "Windows-only behaviour (skips on Linux and macOS)",
-      "replacement": {
-        "kind": "runs",
-        "in": ["windows/desktop-computer/1of1#windows-only-slow"]
-      }
-    },
-    {
-      "id": [
-        "node",
         "apps/desktop/src/main/secret-file.test.mjs",
         "repeated secret reads verify the ACL without spawning a process; a widened ACL is tightened"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows only",
+      "owner": "release-engineering",
+      "reason": "Windows-only behaviour (skips on Linux and macOS)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/src/main/browser/dpapi-powershell-windows.test.mjs",
+        "Windows data protection unwraps what this account protected, in order, and refuses anything else"
+      ],
+      "platform": "linux",
+      "kind": "skip",
+      "reasonCode": "uncoded",
+      "reasonText": "Windows only",
+      "owner": "release-engineering",
+      "reason": "Windows-only behaviour (skips on Linux and macOS)",
+      "replacement": {
+        "kind": "runs",
+        "in": ["windows/desktop-computer/1of1#windows-only"]
+      }
+    },
+    {
+      "id": [
+        "node",
+        "apps/desktop/src/main/browser/dpapi-powershell-windows.test.mjs",
+        "a Chrome profile whose key and old passwords Windows protects is read end to end"
       ],
       "platform": "linux",
       "kind": "skip",
