@@ -1,0 +1,82 @@
+import { type RefObject, useEffect } from 'react';
+import { t } from './i18n';
+import { useMenuDismiss } from './menu-dismiss';
+
+/** While the sheet is mounted: outside-click and Escape dismiss it, and any
+ *  viewport movement re-places the panels. */
+export function useRouteDismissal({
+  mounted,
+  layout,
+  closeAll,
+  escapePane,
+  trigger,
+  sheet,
+  modelFlyout,
+  optionFlyout,
+}: {
+  mounted: boolean;
+  layout: () => void;
+  closeAll: (restoreFocus?: boolean, immediate?: boolean) => void;
+  /** Steps out of the open pane (useSubmenu `escape`); false when none is open. */
+  escapePane: () => boolean;
+  trigger: RefObject<HTMLElement | null>;
+  sheet: RefObject<HTMLElement | null>;
+  modelFlyout: RefObject<HTMLElement | null>;
+  optionFlyout: RefObject<HTMLElement | null>;
+}) {
+  // Outside click, Escape and Tab: the shared popup contract (menu-dismiss.ts).
+  // Escape steps out of an open pane first, then closes the sheet.
+  useMenuDismiss({
+    open: mounted,
+    close: closeAll,
+    trigger,
+    panels: () => [sheet.current, modelFlyout.current, optionFlyout.current],
+    onEscape: (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!escapePane()) closeAll(true);
+      return true;
+    },
+  });
+  useEffect(() => {
+    if (!mounted) return undefined;
+    layout();
+    const onViewport = () => layout();
+    // A phone keyboard resizes and offsets the visual viewport, which fires no window resize on iOS.
+    const visual = window.visualViewport;
+    window.addEventListener('resize', onViewport);
+    window.addEventListener('scroll', onViewport, true);
+    visual?.addEventListener('resize', onViewport);
+    visual?.addEventListener('scroll', onViewport);
+    return () => {
+      window.removeEventListener('resize', onViewport);
+      window.removeEventListener('scroll', onViewport, true);
+      visual?.removeEventListener('resize', onViewport);
+      visual?.removeEventListener('scroll', onViewport);
+    };
+  }, [layout, mounted]);
+}
+
+// Pretendard loads Hangul in lazy unicode-range subsets; loading the sheet's strings at mount avoids a font swap on first open.
+export function useRouteFontWarmup() {
+  useEffect(() => {
+    try {
+      void document.fonts.load(
+        '400 13px "Pretendard Variable"',
+        [
+          t('Model'),
+          t('Reasoning effort'),
+          t('Context'),
+          t('Speed'),
+          t('Default speed'),
+          t('Increased speed, increased usage'),
+          t('Search models…'),
+          t('Loading models…'),
+          t('Select model'),
+        ].join('')
+      );
+    } catch {
+      /* font readiness stays cosmetic */
+    }
+  }, []);
+}

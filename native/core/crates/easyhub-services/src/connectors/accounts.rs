@@ -1,0 +1,3 @@
+//! Connector account instructions shared with the live MCP endpoint.
+
+pub use easyhub_mcp::connector_instructions::{ConnectorAccount, accounts_of_instructions, connector_accounts_instructions};

@@ -1,0 +1,108 @@
+{
+  "name": "recall",
+  "title": "Recall",
+  "annotations": {
+    "title": "Recall",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+  },
+  "description": "Stored session history (semantic, not regex); period=window; id=exact follow-up. Markers: [pending]=unsummarized, [event: …]=parent summary, #id=entry id.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5
+          }
+        ],
+        "description": "Query or fan-out array (shared scope/period) in conversation's language."
+      },
+      "id": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 1
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "description": "Exact #id(s) from recall; never invent."
+      },
+      "period": {
+        "type": "string",
+        "description": "last (recent sessions; +query filters), Nm/Nh/Nd, today/yesterday/this_week/last_week, all, YYYY-MM-DD, date~date, HH:MM~HH:MM."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Default 10 (5 sessions for period=last)."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 500,
+        "description": "Skip entries (default 0). For period=last use cursor."
+      },
+      "cursor": {
+        "type": "string",
+        "description": "period=last cursor from previous page."
+      },
+      "sort": {
+        "type": "string",
+        "enum": [
+          "importance",
+          "date"
+        ]
+      },
+      "category": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "rule|constraint|decision|fact|goal|preference|task|issue."
+      },
+      "includeArchived": {
+        "type": "boolean",
+        "description": "Default true."
+      },
+      "includeMembers": {
+        "type": "boolean",
+        "default": false,
+        "description": "Include chunk members."
+      },
+      "includeRaw": {
+        "type": "boolean",
+        "default": false,
+        "description": "Merge unchunked raw turns in window + expand event context (matching raw turns already appear)."
+      },
+      "projectScope": {
+        "type": "string",
+        "description": "cwd (default), common, all, or slug."
+      }
+    },
+    "additionalProperties": false
+  }
+}

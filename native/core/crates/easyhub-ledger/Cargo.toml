@@ -1,0 +1,46 @@
+[package]
+name = "easyhub-ledger"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+easyhub-js = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-store = { workspace = true }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio-postgres = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync"] }
+tempfile = { workspace = true }
+# The golden twin holds shortest-round-trip doubles; serde_json's default parser can be 1 ulp off.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-app-protocol = { workspace = true }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-protocol = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }

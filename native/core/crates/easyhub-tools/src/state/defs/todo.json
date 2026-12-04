@@ -1,0 +1,178 @@
+{
+  "name": "todo",
+  "title": "Todo",
+  "description": "Session step list (Lead and agents keep their own). Batch with work calls, not alone. set replaces plan; init refuses over unfinished work. Supply items or phases. advance closes active and starts next pending. done closes active (or listed) and may start another. drop drops one or several. append adds to named/last phase. set/init/view show full list; other ops show change + next step.",
+  "annotations": {
+    "title": "Todo",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false,
+    "agentHidden": false
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "op": {
+        "type": "string",
+        "enum": [
+          "set",
+          "init",
+          "advance",
+          "done",
+          "start",
+          "drop",
+          "append",
+          "rm",
+          "view"
+        ]
+      },
+      "items": {
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "completed",
+                    "abandoned"
+                  ]
+                }
+              },
+              "required": [
+                "content"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "minItems": 1,
+        "maxItems": 50,
+        "description": "set/init/append: steps as wording or {content, status}."
+      },
+      "done": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "set: count of leading completed steps; item status wins."
+      },
+      "index": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 1
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "minItems": 1
+          }
+        ],
+        "description": "done/start/drop/rm: 1-based step(s); done/drop accept list (done defaults to active)."
+      },
+      "start": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 1
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "description": "done: step number or exact wording to start."
+      },
+      "note": {
+        "type": "string",
+        "description": "advance/done: one-line evidence; drop: optional reason."
+      },
+      "phases": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "content": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "pending",
+                          "in_progress",
+                          "completed",
+                          "abandoned"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 50
+            }
+          },
+          "required": [
+            "name",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        "description": "set/init: named phases of steps instead of items."
+      },
+      "phase": {
+        "type": "string",
+        "description": "set/init/append: the phase for items (append default: the last; a new name adds one)."
+      },
+      "item": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          }
+        ],
+        "description": "done/start/drop/rm: the step's exact wording (instead of index); done and drop also take a list."
+      }
+    },
+    "required": [
+      "op"
+    ],
+    "additionalProperties": false
+  }
+}

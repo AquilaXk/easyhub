@@ -1,0 +1,172 @@
+name: Suite Health
+
+# Weekly opt-out sweep of every test:*/smoke:* npm script that is not gated
+# elsewhere: a suite that runs nowhere automatic drifts silently
+# (docs/testing.md). scripts/suite-health.mjs enumerates the catalog, so new
+# suites join without touching this workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: suite-health
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/desktop/package-lock.json
+
+      # The two trees do not depend on each other: install them side by side.
+      - name: Install root and desktop dependencies
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund &
+          root=$!
+          npm ci --prefix apps/desktop --prefer-offline --no-audit --no-fund &
+          desktop=$!
+          status=0
+          wait "$root" || status=1
+          wait "$desktop" || status=1
+          exit "$status"
+
+      # Electron 42+ has no install script: fetch its binary once, as the
+      # release gate does, so the Electron entries never race to download it.
+      # Provisioning is non-fatal: if it fails, only the Electron entries fail
+      # in the sweep, and every other suite and the issue report still run.
+      - name: Fetch the Electron binary
+        continue-on-error: true
+        run: node apps/desktop/node_modules/electron/install.js
+
+      # test:browser-login-popup:integration runs the real Browser Use URL policy,
+      # which lives in native/easyhub-main-native; the npm entry has no pretest, so
+      # build it here (the repository's pinned toolchain, as release-gate does).
+      - name: Read the repository Rust toolchain
+        id: rust-pin
+        run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ steps.rust-pin.outputs.version }}
+
+      # The entry the release gate's desktop jobs save: the same key.
+      - name: Resolve the version-neutral main-native Cargo key
+        id: main-native-key
+        shell: bash
+        run: |
+          key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/easyhub-main-native/Cargo.lock)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiled main native module
+        id: main-native
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/easyhub-main-native/target
+          key: main-native-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.main-native-key.outputs.key }}-${{ hashFiles('native/easyhub-main-native/Cargo.toml', 'native/easyhub-main-native/.cargo/config.toml') }}-${{ hashFiles('native/easyhub-main-native/src/**', 'native/core/crates/easyhub-browser-rules/**', 'native/core/crates/easyhub-js/**', 'native/core/vendor/icu_collator/**') }}
+          restore-keys: main-native-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.main-native-key.outputs.key }}-${{ hashFiles('native/easyhub-main-native/Cargo.toml', 'native/easyhub-main-native/.cargo/config.toml') }}-
+
+      - name: Build the main native module
+        run: node apps/desktop/scripts/build-test-native.mjs
+
+      - name: Save the compiled main native module
+        if: steps.main-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/easyhub-main-native/target
+          key: ${{ steps.main-native.outputs.cache-primary-key }}
+
+      # The Electron integration entries run under xvfb-run (scripts/suite-health.mjs).
+      - name: Install a virtual X server
+        continue-on-error: true
+        uses: ./.github/actions/apt-packages
+        with:
+          packages: xvfb
+
+      # The swept Office suites (test:office) need the Office fonts, not
+      # LibreOffice or the native tools: no swept suite renders or stages one.
+      - name: Install the Office fonts
+        uses: ./.github/actions/apt-packages
+        with:
+          packages: fonts-liberation fonts-crosextra-carlito fonts-nanum
+
+      # Noto Sans, Noto Sans KR and Noto Sans JP, as the office-runtime action
+      # provisions them (the Japanese wrap test skips without the JP face). The
+      # faces are downloaded, so a failed run is retried; one that keeps failing
+      # still fails the step.
+      - name: Provision the Office Noto fonts
+        run: |
+          provision() {
+            node --input-type=module <<'NODE'
+          import { NOTO_FONT_DEFINITIONS, prepareOfficeFonts } from './src/runtime/office/portable/font-provisioner.mjs';
+          const ids = new Set(['noto-sans-latin', 'noto-sans-kr', 'noto-sans-jp']);
+          const results = await prepareOfficeFonts({ targets: NOTO_FONT_DEFINITIONS.filter((font) => ids.has(font.id)) });
+          console.log(JSON.stringify(results, null, 2));
+          if (!Object.values(results).every((font) => font.installed)) process.exit(1);
+          NODE
+          }
+          for attempt in 1 2 3; do
+            provision && exit 0
+            echo "Noto font provisioning failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Run every locally-registered suite
+        id: sweep
+        continue-on-error: true
+        run: node scripts/suite-health.mjs
+
+      - name: Create or update suite health issue
+        if: ${{ always() && steps.sweep.outcome == 'failure' }}
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const title = 'Weekly suite health sweep failed';
+            const body = fs.readFileSync('suite-health-report.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'all',
+              per_page: 100,
+            });
+            const existing = issues.find(issue => !issue.pull_request && issue.title === title);
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body,
+                state: 'open',
+              });
+              core.info(`Updated issue #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({ owner, repo, title, body });
+              core.info(`Created issue #${created.data.number}`);
+            }
+
+      - name: Fail unhealthy sweep
+        if: ${{ always() && steps.sweep.outcome == 'failure' }}
+        run: exit 1

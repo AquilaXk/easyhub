@@ -1,0 +1,633 @@
+/* Desktop late layer — shell overrides that must load eagerly and last.
+   The narrow-window layout (≤760px / ≤640px), the phone composer lane and the
+   reduced-motion safety net cannot live in layer 21, which only loads with
+   the lazy onboarding wizard: a session that never opened onboarding would
+   keep the wide layout in a 400-760px window (inline sidebar, no drawer, no
+   outside-click catcher) and lose the reduced-motion net. Imported after
+   every base layer, they override it. */
+@media (max-width: 760px) {
+  .desktop-body {
+    padding-inline: 0;
+  }
+  .workspace {
+    border-radius: 0;
+  }
+  /* Phones only: their tab strip is hidden, so Studio's header row carries
+     the drawer reopen control. A PC window keeps the Activity Rail instead. */
+  html[data-easyhub-mobile-tabs] .studio-header {
+    display: flex;
+  }
+  .session-header-menu {
+    display: grid;
+    place-items: center;
+    margin: 0 2px 0 -6px;
+  }
+  /* Narrow layouts retain the same desktop chrome and only fold panels. */
+  .main-panel {
+    flex-direction: column;
+  }
+  /* PC keeps the Activity Rail docked in this band too: only the side panel leaves the row and floats beside
+     the rail as an overlay sheet, so the thread keeps its width. Like every
+     desktop side panel it toggles in one frame — a slide would pass over the
+     rail. The frame stays layout-transparent on PC (05-shell.css); phones
+     promote it to one sheet with the rail inside (07-mobile-chrome.css). */
+  :root:not([data-easyhub-mobile-tabs]) .sidebar-drawer-frame > .workbench-side-panel {
+    position: fixed;
+    z-index: 40;
+    top: calc(var(--titlebar-height) + env(safe-area-inset-top, 0px));
+    bottom: 0;
+    left: 48px;
+    width: min(232px, calc(100vw - 80px));
+    min-width: 0;
+    max-width: none;
+    height: auto;
+    border: 1px solid var(--mx-border-muted);
+    border-left: 0;
+    border-radius: 0 var(--mx-radius-sheet) var(--mx-radius-sheet) 0;
+    box-shadow: 24px 0 24px var(--mx-alpha-dark-24);
+  }
+  /* The sheet width is fixed here; a drag would only rewrite the stored
+     wide-band width out of sight. */
+  .sidebar-drawer-frame > .workbench-side-panel > .workbench-side-panel-resize {
+    display: none;
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    /* Invisible outside-click catcher below the tab zone and right of the
+       docked rail, so a rail click still lands. Side sheets do not dim the
+       working surface. Phones cover the whole screen
+       (07-mobile-chrome.css). */
+    inset: calc(var(--titlebar-height) + env(safe-area-inset-top, 0px)) 0 0 48px;
+    z-index: 39;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    /* Mounted at all times: the scrim fades WITH the drawer slide instead of
+       disappearing on the first frame of the close. */
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      opacity var(--mx-sheet-motion),
+      visibility var(--mx-sheet-motion);
+  }
+  .sidebar-backdrop[data-state="open"] {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  .session-sidebar-resize {
+    display: none;
+  }
+  .studio-topbar {
+    gap: 8px;
+  }
+  .studio-topbar-tools {
+    grid-column: auto;
+  }
+  /* A taller field gives the thumb a real target.
+     The type size stays the body size: the iOS zoom-on-focus floor lives in
+     mobile-web-runtime.css under the iOS marker only, so a narrow desktop
+     window or an Android phone no longer jumps the composer to 16px. */
+  .composer {
+    min-height: 108px;
+  }
+  .composer textarea {
+    min-height: 72px;
+    padding: 14px 16px 10px;
+  }
+  .composer-footer {
+    height: 48px;
+  }
+  /* The closed trigger follows its label instead of painting the footer's
+     entire remaining lane. Opening still supplies the sheet width inline. */
+  .route-editor {
+    width: max-content;
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+  }
+  .model-trigger {
+    width: max-content;
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+  }
+  .model-trigger > span {
+    min-width: 0;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: nowrap;
+  }
+  /* Model / effort / fast stay LEFT-PACKED as one cluster. The Fast control
+     is already a fixed glyph, so only the text-bearing controls may shrink.
+     No lane-filling growth: the context gauge hugs the model label here too. */
+  .route-controls {
+    max-width: none;
+    flex: 0 1 auto;
+    justify-content: flex-start;
+  }
+  .effort-control .mx-select-root {
+    min-width: 0;
+  }
+  .effort-control .mx-select-trigger {
+    min-width: 0;
+  }
+}
+
+/* Remote/PWA phones project a canonical desktop viewport, so width media
+   queries alone cannot identify them. The mobile marker guarantees the model
+   lane uses all space left by the fixed composer actions. */
+html[data-easyhub-mobile-tabs] .route-editor {
+  width: max-content;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+html[data-easyhub-mobile-tabs] .model-trigger {
+  width: max-content;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+
+@media (max-width: 640px) {
+  .easyhub-settings__body {
+    padding: 32px 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mx-menu,
+  .mx-toast,
+  .slash-palette,
+  .route-sheet,
+  .route-sheet-flyout,
+  .live-activity span {
+    animation: none;
+  }
+  .message-actions {
+    transition: none;
+  }
+  /* Loading glyphs rest like every other spinner under reduced motion
+     (desktop-loading-spinner); an indeterminate bar
+     rests as a static partial fill. `:root` outranks the lazily loaded
+     browser-pane and extension layers that land after this one. */
+  .spin,
+  .workspace-tab-main .workspace-tab-status,
+  .schedules-row-spinner,
+  .dock-source-control .spin,
+  .editor-pane-spinner,
+  .sidebar-dialog-loading > svg,
+  :root .built-in-feature-progress-bar.is-indeterminate > span {
+    animation: none;
+  }
+}
+
+/* Windows High Contrast (forced colors): the system palette strips fills and
+   shadows, and the shell draws its focus rings, switches and selected states
+   with exactly those. Each gets a system-colored edge so none of them
+   vanishes. */
+@media (forced-colors: active) {
+  :root :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: -2px !important;
+  }
+  :is(
+    [aria-selected="true"],
+    [aria-current="page"],
+    [aria-current="true"],
+    [aria-pressed="true"],
+    .workspace-tab.active
+  ) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+  .easyhub-settings__switch span {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .easyhub-settings__switch input:focus-visible + span {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+  .easyhub-settings__switch span::after {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .easyhub-settings__switch input:checked + span {
+    forced-color-adjust: none;
+    outline-color: Highlight;
+    background: Highlight;
+  }
+  .easyhub-settings__switch input:checked + span::after {
+    background: HighlightText;
+  }
+}
+
+/* ── Phone audit pass ──────────────────────────────────────────────────────
+   Checked on the Android WebView at 360/412dp, the 870dp unfolded Fold and
+   landscape. Everything here is phone-only (the mobile marker), so desktop
+   widths keep their layout. */
+
+/* Tap targets: standalone controls and list rows reach 40dp. Icon buttons that
+   sit inside a fixed-height row grow their box and pull it back with a
+   negative margin, so the row keeps its footprint but the hit area is 40. */
+html[data-easyhub-mobile-tabs] {
+  --mx-touch-min: 40px;
+}
+html[data-easyhub-mobile-tabs]
+  :is(
+    .sidebar-heading-toggle,
+    .starter-guide-toggle,
+    .starter-guide-pill,
+    .schedules-row.utilities-row,
+    .context-action,
+    .changes-file-main,
+    .turn-review-summary,
+    .turn-review-file,
+    .mx-select-trigger,
+    .slash-palette > button,
+    .workspace-tab-context-menu button,
+    .dock-header-menu button
+  ),
+html[data-easyhub-mobile-tabs]
+  .easyhub-settings
+  :is(input:not([type="checkbox"], [type="radio"], [type="range"]), select),
+html[data-easyhub-mobile-tabs] .workbench-side-panel-tabs button,
+html[data-easyhub-mobile-tabs] .session-sidebar-panels .schedules-pane .schedules-row.utilities-row,
+html[data-easyhub-mobile-tabs] .session-sidebar-panels .schedules-row.utilities-row,
+html[data-easyhub-mobile-tabs] .sidebar-section-toolbar button,
+html[data-easyhub-mobile-tabs] .review-style-toggle button,
+html[data-easyhub-mobile-tabs] .dock-scm-branch-button,
+html[data-easyhub-mobile-tabs] .dock-scm-remote-button,
+html[data-easyhub-mobile-tabs] .extensions-action,
+html[data-easyhub-mobile-tabs] .dock-scm-commit-summary,
+html[data-easyhub-mobile-tabs] .schedules-dialog input:not([type="checkbox"]):not([type="radio"]),
+html[data-easyhub-mobile-tabs] .settings-oauth-dialog button,
+html[data-easyhub-mobile-tabs] .stats-range,
+html[data-easyhub-mobile-tabs] .doctor-surface-actions > button,
+html[data-easyhub-mobile-tabs] .doctor-check-fix,
+html[data-easyhub-mobile-tabs] .settings-custom-models > summary,
+html[data-easyhub-mobile-tabs] .settings-model-check,
+html[data-easyhub-mobile-tabs] .agent-instruction-head > button,
+html[data-easyhub-mobile-tabs] .settings-feedback-attach,
+html[data-easyhub-mobile-tabs] .settings-feedback-kinds label,
+html[data-easyhub-mobile-tabs] .settings-changelog-list button[aria-expanded],
+html[data-easyhub-mobile-tabs] .mx-routine-older button,
+html[data-easyhub-mobile-tabs] .dock-scm-branch-main,
+html[data-easyhub-mobile-tabs] .workbench-search-name-row,
+html[data-easyhub-mobile-tabs] .workbench-search-file > summary,
+html[data-easyhub-mobile-tabs] .workbench-search-file > button,
+html[data-easyhub-mobile-tabs] .quota-window,
+html[data-easyhub-mobile-tabs] .visualize-elements-row,
+html[data-easyhub-mobile-tabs] button.inline-diff-fold {
+  min-height: var(--mx-touch-min);
+}
+/* Controls that own their row in a sheet take the 44px touch tier: the context
+   card's actions, the Changes source picker, each file's open and undo, the
+   Settings categories and its pickers. */
+html[data-easyhub-mobile-tabs] .session-context-popover > .context-action,
+html[data-easyhub-mobile-tabs] .session-diff-source-select .mx-select-trigger,
+html[data-easyhub-mobile-tabs] .easyhub-settings__rail-group button,
+html[data-easyhub-mobile-tabs] .easyhub-settings-v2 .mx-select-trigger {
+  min-height: var(--mx-touch);
+}
+html[data-easyhub-mobile-tabs] .session-diff-section-actions > .browser-pane-nav-button {
+  min-width: var(--mx-touch);
+  min-height: var(--mx-touch);
+}
+html[data-easyhub-mobile-tabs]
+  :is(
+    .session-panel-action,
+    .browser-pane-nav-button,
+    .dock-scm-context-pin,
+    .changes-file-open,
+    .starter-guide-close,
+    .stats-period-arrow,
+    .dock-scm-branch-action
+  ) {
+  min-width: var(--mx-touch-min);
+  min-height: var(--mx-touch-min);
+}
+/* Labelled buttons keep the PC face (28px, desktop type and radius); only
+   their hit frame reaches the touch minimum, through a transparent ::after
+   that hangs past the face. */
+html[data-easyhub-mobile-tabs]
+  :is(
+    .settings-action,
+    .extensions-action,
+    .settings-form-controls button,
+    .settings-provider-secret button,
+    .provider-account-add-button,
+    .mx-routine-more,
+    .mx-routine-trigger-name,
+    .mx-routine-action,
+    .mx-chat-routine-failed > button,
+    .approval-link,
+    .approval-close,
+    .quiet-cue-stop,
+    .thinking-disclosure summary,
+    .transcript-visualize-page,
+    .server-transfer-cancel,
+    .visualize-media-bar > button,
+    .visualize-region-note-delete,
+    .visualize-region-note-row button,
+    .visualize-tweaks-hide,
+    .visualize-tweak-reset,
+    .visualize-tweaks-actions button,
+    .visualize-problem-badge,
+    .visualize-source-copy,
+    .visualize-elements-head button
+  ) {
+  position: relative;
+}
+html[data-easyhub-mobile-tabs]
+  :is(
+    .settings-action,
+    .extensions-action,
+    .settings-form-controls button,
+    .settings-provider-secret button,
+    .provider-account-add-button,
+    .mx-routine-more,
+    .mx-routine-trigger-name,
+    .mx-routine-action,
+    .mx-chat-routine-failed > button,
+    .approval-link,
+    .approval-close,
+    .quiet-cue-stop,
+    .thinking-disclosure summary,
+    .transcript-visualize-page,
+    .server-transfer-cancel,
+    .visualize-media-bar > button,
+    .visualize-region-note-delete,
+    .visualize-region-note-row button,
+    .visualize-tweaks-hide,
+    .visualize-tweak-reset,
+    .visualize-tweaks-actions button,
+    .visualize-problem-badge,
+    .visualize-source-copy,
+    .visualize-elements-head button
+  )::after,
+/* Controls placed absolutely keep their own position; only the frame hangs past them. */
+html[data-easyhub-mobile-tabs] :is(.visualize-media-pin, .session-outputs-close)::after {
+  content: "";
+  position: absolute;
+  inset: min(0px, calc((100% - var(--mx-touch-min)) / 2));
+}
+/* The live band's reasoning line ends 4px above the dock's edge, where the
+   transcript is clipped: its frame reaches up over the band's label instead. */
+html[data-easyhub-mobile-tabs] .live-activity-reasoning .thinking-disclosure summary::after {
+  inset: calc(100% + 4px - var(--mx-touch-min)) min(0px, calc((100% - var(--mx-touch-min)) / 2)) -4px;
+}
+/* On the Settings page a row's action, an icon action and an account's + sit
+   beside the row's content: the face takes the 36px row tier (the icons
+   square), the frame above the 40dp hit. */
+html[data-easyhub-mobile-tabs] .easyhub-settings :is(.settings-action, .extensions-action) {
+  min-height: var(--mx-touch-row);
+}
+html[data-easyhub-mobile-tabs] .easyhub-settings :is(.provider-account-add-button, .extensions-action[data-tooltip]) {
+  width: var(--mx-touch-row);
+  height: var(--mx-touch-row);
+}
+html[data-easyhub-mobile-tabs] .browser-tab-new,
+html[data-easyhub-mobile-tabs] .settings-feedback-attach {
+  min-width: var(--mx-touch-min);
+}
+html[data-easyhub-mobile-tabs] .starter-guide-close {
+  margin-right: 0;
+}
+html[data-easyhub-mobile-tabs] .provider-account-picker-trigger {
+  min-width: var(--mx-touch-min);
+  min-height: var(--mx-touch-min);
+  margin: -10px -6px -10px -12px;
+}
+html[data-easyhub-mobile-tabs] .tool-header.tool-activity-header {
+  position: relative;
+  overflow: visible;
+}
+html[data-easyhub-mobile-tabs] .tool-header.tool-activity-header::before {
+  content: "";
+  position: absolute;
+  inset: min(0px, calc((100% - var(--mx-touch-min)) / 2)) 0;
+}
+/* An inline file link ignores min-height and vertical margins; its hit frame
+   hangs off ::before instead. The code-copy and turn-review marks keep the
+   fixed 28dp tier from 07-mobile-chrome.css (a mark beside a line of text). */
+html[data-easyhub-mobile-tabs] .tool-path-link {
+  position: relative;
+}
+html[data-easyhub-mobile-tabs] .tool-path-link::before {
+  content: "";
+  position: absolute;
+  inset: calc((var(--mx-touch-min) - 1lh) / -2) 0;
+}
+html[data-easyhub-mobile-tabs] .agent-activity-page .row-overflow-trigger {
+  min-width: var(--mx-touch-min);
+  min-height: var(--mx-touch-min);
+  margin: -8px;
+}
+html[data-easyhub-mobile-tabs] .provider-account-name {
+  min-height: var(--mx-touch-min);
+  margin-block: -8px;
+}
+html[data-easyhub-mobile-tabs] .editor-breadcrumb-item {
+  min-height: var(--mx-touch-min);
+  margin-block: -8px;
+}
+html[data-easyhub-mobile-tabs] .side-file-status-items button {
+  min-height: var(--mx-touch-min);
+  margin-block: -10px;
+}
+/* The usage popover's credit switch is a 28x16 track; its knob owns ::after,
+   so the 40dp hit frame hangs off ::before. */
+html[data-easyhub-mobile-tabs] .sidebar-usage-credit-switch::before {
+  content: "";
+  position: absolute;
+  inset: -12px -6px;
+}
+/* The reset "Use" button keeps its compact 22px face; the 40dp hit frame
+   hangs off ::before like the credit switch above. */
+html[data-easyhub-mobile-tabs] .sidebar-usage-reset-use {
+  position: relative;
+}
+html[data-easyhub-mobile-tabs] .sidebar-usage-reset-use::before {
+  content: "";
+  position: absolute;
+  /* Relative to the padding box, so the 1px border can't shave the 40dp. */
+  inset: calc((100% - var(--mx-touch-min)) / 2) -4px;
+}
+html[data-easyhub-mobile-tabs] .sidebar-usage-reset-info {
+  min-width: var(--mx-touch-min);
+  min-height: var(--mx-touch-min);
+  margin: -12px -12px -12px -10px;
+}
+
+/* Settings: label/value pairs keep the narrow two-column grid, but a resource
+   (provider, key, account) carries a whole control group that does not fit a
+   45% value column — it takes its own full-width line under the label. */
+html[data-easyhub-mobile-tabs] .easyhub-settings-v2 .settings-resource {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 10px;
+}
+html[data-easyhub-mobile-tabs] .settings-resource-control {
+  justify-content: flex-start;
+}
+html[data-easyhub-mobile-tabs] .settings-resource-control .settings-resource-actions {
+  width: 100%;
+  justify-content: flex-start;
+}
+html[data-easyhub-mobile-tabs] .settings-resource-control .settings-provider-secret {
+  width: 100%;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+}
+html[data-easyhub-mobile-tabs] .settings-resource-control .settings-provider-secret input {
+  flex: 1 1 0;
+  width: auto;
+}
+html[data-easyhub-mobile-tabs] .provider-account-row {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+/* The account's actions stay on the name's line at the right edge; usage
+   meters take the full line below. A full-width actions line left the
+   button floating alone between the email and the meters. */
+html[data-easyhub-mobile-tabs] .provider-account-row > .settings-resource-actions {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin-left: auto;
+}
+/* Provider card header: the title reads whole; when title + count + the
+   Auto-switch/+ cluster do not fit one line, the cluster takes the next line
+   at the right edge; squeezed in the title's line it would wrap "자동 전환"
+   one character per line and cut the title. */
+html[data-easyhub-mobile-tabs] .provider-accounts-heading {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+/* A switch row needs only the switch's width: the shared 45% value column
+   left the label half the row and cut "한도가 리셋되면 자동으…". Long labels
+   wrap instead of ellipsizing on a phone. */
+html[data-easyhub-mobile-tabs]
+  .easyhub-settings-v2
+  .easyhub-settings__row:has(> .settings-row-control > .easyhub-settings__switch:only-child) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+html[data-easyhub-mobile-tabs] .easyhub-settings-v2 .easyhub-settings__row-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Dialog text fields take the same touch minimum as the settings fields. */
+html[data-easyhub-mobile-tabs] .mx-dialog :is(.mx-input, input:not([type="checkbox"], [type="radio"], [type="range"])) {
+  min-height: var(--mx-touch-min);
+}
+
+/* File links wrap on a phone: a long path kept on one line ran past the
+   reading column, and the transcript does not scroll sideways. Pending and
+   resolved links share the rule, so resolving still never reflows a line. */
+html[data-easyhub-mobile-tabs] :is(.markdown .markdown-path-link, .tool-path-link) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* A tool row is one line: its file name ellipsizes like the rest of the row. */
+html[data-easyhub-mobile-tabs] .tool-activity-item-title .tool-path-link {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+/* Browser sheet toolbar: one 44dp row holding 36dp navigation slots, so the
+   40dp buttons no longer overhang the 34px desktop row and the address field
+   keeps the room they gave back. */
+html[data-easyhub-mobile-tabs] .browser-remote-pane .browser-pane-toolbar {
+  height: var(--mx-touch);
+  gap: 2px;
+  padding-inline: 6px;
+}
+html[data-easyhub-mobile-tabs] .browser-remote-pane .browser-pane-toolbar .browser-pane-nav-button {
+  width: var(--mx-touch-row);
+  min-width: var(--mx-touch-row);
+  height: var(--mx-touch);
+}
+html[data-easyhub-mobile-tabs] .browser-remote-pane .browser-pane-address-form {
+  margin-inline: 0;
+}
+/* The PC toolbar's glyph weight (1.5px stroke, tab-strip.css) at the touch
+   tier's size, and the page well on the sheet plate the PC webview sits on. */
+html[data-easyhub-mobile-tabs] .browser-remote-pane .browser-pane-toolbar .browser-pane-nav-button svg.lucide {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.5px;
+}
+html[data-easyhub-mobile-tabs] .browser-remote-content {
+  background: var(--mx-workspace-sheet);
+}
+/* The sheet's swipe-away strip on the streamed page's left edge (touches
+   there never reach the PC page); painted over the page, under its dialogs. */
+html[data-easyhub-mobile-tabs] .browser-remote-swipe-grip {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 20px;
+  touch-action: none;
+}
+
+/* Shortcuts: label left, keybind chip right, as on the PC. Only a chord that
+   does not fit beside its label (Ctrl+Shift+Tab) wraps, and it wraps whole to
+   the next line's right edge instead of breaking mid-word. */
+html[data-easyhub-mobile-tabs] .settings-shortcut-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 16px;
+  row-gap: 4px;
+  padding-block: 8px;
+}
+/* The phone is touch-only: desktop keyboard-shortcut hints never show there.
+   (Menus/palette also skip them in JS; this covers static markup.) Only the
+   app's own key chips: a <kbd> inside rendered message text is content. */
+html[data-easyhub-mobile-tabs] .mx-keybind,
+html[data-easyhub-mobile-tabs] .welcome-keys,
+html[data-easyhub-mobile-tabs] .question-key,
+html[data-easyhub-mobile-tabs] .visualize-region-note-keys,
+html[data-easyhub-mobile-tabs] .dock-file-menu-key {
+  display: none !important;
+}
+
+/* Pairing v2 PC switcher: the chip is a 40dp hit area that keeps its 28dp
+   footprint, and the saved-PC menu stays inside the narrow viewport. */
+html[data-easyhub-mobile-tabs] .remote-pc-button {
+  min-height: var(--mx-touch-min);
+  margin-block: -6px;
+}
+html[data-easyhub-mobile-tabs] .remote-pc-menu {
+  max-width: calc(100vw - 24px);
+}
+html[data-easyhub-mobile-tabs] .remote-pc-item {
+  min-height: var(--mx-touch-min);
+}
+
+/* Source Control / Search / Explorer dock, dialogs: phone tap targets. */
+html[data-easyhub-mobile-tabs] .dock-scm-tab-bar,
+html[data-easyhub-mobile-tabs] .workbench-search-mode {
+  height: var(--mx-touch-min);
+}
+html[data-easyhub-mobile-tabs] .dock-scm-tab,
+html[data-easyhub-mobile-tabs] .workbench-search-mode button {
+  height: 100%;
+  min-height: var(--mx-touch-min);
+}
+html[data-easyhub-mobile-tabs] .dock-scm-tab[aria-checked="true"]::after,
+html[data-easyhub-mobile-tabs] .workbench-search-mode button[aria-selected="true"]::after {
+  bottom: 0;
+}
+
+/* OAuth login dialog: in phone landscape the card is taller than the viewport, so scroll it instead of clipping the footer. */
+html[data-easyhub-mobile-tabs] .settings-oauth-dialog {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+html[data-easyhub-mobile-tabs] .settings-oauth-dialog > * {
+  flex-shrink: 0;
+}

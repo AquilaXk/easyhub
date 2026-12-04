@@ -1,0 +1,264 @@
+//! A session's compactor is wired as Node wires it: sized by the policy the session's settings resolve
+//! to (automatic compaction on or off), the triggers armed, the summary threshold the session's.
+
+use crate::compact_support;
+
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use compact_support::NoAttachments;
+use compact_support::NoBlobs;
+use compact_support::NoRedaction;
+use compact_support::PreviewArchive;
+use compact_support::Rows;
+use compact_support::replay_owner;
+use easyhub_agent::boundary::CompactSettings;
+use easyhub_agent::compact::compactor::FreshCompactor;
+use easyhub_agent::compact::compactor::FreshParts;
+use easyhub_agent::compact::compactor::SessionCompactor;
+use easyhub_agent::compact::compactor::TriggerSeams;
+use easyhub_agent::compact::estimate::MediaMeter;
+use easyhub_agent::compact::estimate::PartMeter;
+use easyhub_agent::compact::summary_run::ForkRequest;
+use easyhub_agent::compact::summary_run::ForkSource;
+use easyhub_agent::compact::summary_run::RouteResolver;
+use easyhub_agent::compact::summary_run::RouteStep;
+use easyhub_agent::compact::summary_run::SummaryCall;
+use easyhub_agent::compact::summary_run::SummaryFailure;
+use easyhub_agent::compact::summary_run::SummaryMode;
+use easyhub_agent::compact::summary_run::SummaryResponse;
+use easyhub_agent::compact::summary_run::SummaryRoute;
+use easyhub_agent::compact::summary_run::SummarySender;
+use easyhub_agent::compact::triggers::ToolMediaMeter;
+use easyhub_agent::env::CompactError;
+use easyhub_agent::env::CompactRequest;
+use easyhub_agent::env::CompactTrigger;
+use easyhub_agent::env::Compactor;
+use easyhub_agent::message::AgentMessage;
+use easyhub_core_api::domain::provider::Content;
+use easyhub_core_api::domain::provider::ContentPart;
+
+struct TextOnly;
+impl MediaMeter for TextOnly {
+    fn part(&self, part: &ContentPart) -> PartMeter {
+        panic!("media part in a text-only session: {part:?}")
+    }
+}
+
+/// Every tool result carries 30 MB of images: the request-media trigger arms.
+struct HeavyMedia;
+impl ToolMediaMeter for HeavyMedia {
+    fn bytes(&self, _: &Content, _: bool) -> u64 {
+        30_000_000
+    }
+    fn count(&self, _: &Content, _: bool) -> u64 {
+        1
+    }
+}
+
+struct Cold;
+#[async_trait]
+impl ForkSource for Cold {
+    fn warm(&self) -> bool {
+        false
+    }
+    fn request(&self) -> Option<ForkRequest> {
+        None
+    }
+    async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+        panic!("a cold session forks nothing")
+    }
+}
+
+/// No route is available; the steps asked for are recorded.
+#[derive(Default)]
+struct Asked(Mutex<Vec<RouteStep>>);
+#[async_trait]
+impl RouteResolver for Asked {
+    async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+        self.0.lock().unwrap().push(step);
+        Ok(None)
+    }
+}
+
+/// A summary request that never answers.
+struct Stalled;
+#[async_trait]
+impl SummarySender for Stalled {
+    async fn send(&self, _: &str, _: &str, _: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+        std::future::pending::<Result<SummaryResponse, SummaryFailure>>().await
+    }
+}
+
+/// Every step is the conversation's own route, whose summary request never answers.
+struct StalledRoute;
+#[async_trait]
+impl RouteResolver for StalledRoute {
+    async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+        Ok(Some(SummaryRoute {
+            step,
+            provider_name: "p".into(),
+            model: "m".into(),
+            context_window: 200_000,
+            calibration: 1.0,
+            fast: false,
+            effort: None,
+            sender: Arc::new(Stalled),
+        }))
+    }
+}
+
+fn settings(window: Option<u64>) -> CompactSettings {
+    CompactSettings {
+        auto: false,
+        context_window: window,
+        request_reserve_tokens: 1_200,
+        configured_reserve_tokens: 800,
+        token_calibration: 1.25,
+        ..CompactSettings::default()
+    }
+}
+
+fn session(settings: CompactSettings, threshold: Option<u64>, resolver: Arc<Asked>) -> SessionCompactor {
+    SessionCompactor {
+        settings,
+        parts: Arc::new(FreshParts {
+            media: Arc::new(TextOnly),
+            replay_owner: replay_owner(),
+            rows: Arc::new(Rows),
+            archive: Arc::new(PreviewArchive { session: "sess_test".into() }),
+            attachments: Arc::new(NoAttachments),
+            redactor: Arc::new(NoRedaction),
+            blobs: Arc::new(NoBlobs),
+            skills: None,
+        }),
+        triggers: TriggerSeams { tool_media: Arc::new(HeavyMedia), native_pdf: false },
+        fork: Arc::new(Cold),
+        resolver,
+        summary_mode: SummaryMode::Session,
+        conversation_threshold_tokens: threshold,
+    }
+}
+
+fn conversation() -> Vec<AgentMessage> {
+    (0..6)
+        .flat_map(|n| {
+            [
+                AgentMessage::user(format!("question {n} {}", "word ".repeat(200))),
+                AgentMessage::assistant(format!("answer {n} {}", "word ".repeat(200)), Vec::new()),
+            ]
+        })
+        .collect()
+}
+
+fn request(messages: &[AgentMessage]) -> CompactRequest<'_> {
+    CompactRequest {
+        messages,
+        budget_tokens: 4_000,
+        trigger: CompactTrigger::Auto,
+        require_reduction: false,
+        reference_latest_attachments: false,
+        active_turn: true,
+        latest_user_prefix: "",
+    }
+}
+
+#[test]
+fn a_session_without_a_boundary_has_no_compactor() {
+    assert!(FreshCompactor::for_session(session(settings(None), None, Arc::default())).is_none());
+}
+
+#[test]
+fn the_compactor_is_sized_by_the_policy_even_with_automatic_compaction_off() {
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), None, Arc::default())).expect("a compactor");
+    assert_eq!(compactor.config.reserve_tokens, 2_000, "request reserve plus the operator's headroom");
+    assert_eq!(compactor.config.context_window, 200_000);
+    assert_eq!(compactor.config.max_budget_tokens, 160_000, "floor(200000 / 1.25)");
+    assert_eq!(compactor.config.handoff_token_cap, None);
+}
+
+#[test]
+fn an_explicit_boundary_below_the_window_is_the_context_the_hard_budget_is_cut_from() {
+    let compactor = FreshCompactor::for_session(session(
+        CompactSettings { explicit_boundary: Some(100_000), token_calibration: 1.0, ..settings(Some(200_000)) },
+        None,
+        Arc::default(),
+    ))
+    .expect("a compactor");
+    assert_eq!(compactor.config.context_window, 200_000);
+    assert_eq!(compactor.config.max_budget_tokens, 200_000);
+}
+
+#[test]
+fn the_session_arms_the_request_media_trigger() {
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), None, Arc::default())).expect("a compactor");
+    let result = AgentMessage::tool_result("c1", Content::Text("shot".into()), easyhub_agent::message::ToolKind::Normal);
+    assert!(compactor.request_media(&[result]));
+}
+
+#[tokio::test]
+async fn a_conversation_over_the_sessions_threshold_is_summarized_on_its_plan() {
+    let asked = Arc::new(Asked::default());
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), Some(1), asked.clone())).expect("a compactor");
+    let messages = conversation();
+    let error = compactor.compact(request(&messages)).await.err().expect("no route is available");
+    assert!(matches!(error, CompactError::Failed(ref m) if m == "compact summary route unavailable"), "{error:?}");
+    assert_eq!(*asked.0.lock().unwrap(), vec![RouteStep::Session], "mode self: the conversation's own model only");
+}
+
+/// `handoffTimeoutMs` (`summarySendOpts`' `combinedSignal`): a summary request past the session's deadline fails the
+/// compaction with the reason `AbortSignal.timeout` aborts with, on the route it ran on; it does not wait for the provider.
+#[tokio::test]
+async fn a_summary_past_the_sessions_deadline_fails_the_compaction() {
+    let timed = CompactSettings { handoff_timeout_ms: Some(20), ..settings(Some(200_000)) };
+    let compactor =
+        FreshCompactor::for_session(SessionCompactor { resolver: Arc::new(StalledRoute), ..session(timed, Some(1), Arc::default()) }).expect("a compactor");
+    let messages = conversation();
+    let error = compactor.compact(request(&messages)).await.err().expect("the summary never answers");
+    assert!(matches!(error, CompactError::RouteFailed(ref m, _) if m == "The operation was aborted due to timeout"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_conversation_under_the_threshold_is_rebuilt_by_rules_alone() {
+    let asked = Arc::new(Asked::default());
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), Some(10_000_000), asked.clone())).expect("a compactor");
+    let messages = conversation();
+    compactor.compact(request(&messages)).await.expect("rules-only compaction");
+    assert!(asked.0.lock().unwrap().is_empty());
+}
+
+/// `runHandoffCompaction` (a manual pass between turns) passes no `activeTurn`: a finished conversation that fits comes back
+/// as it is, with no active-turn continuation, so Node reports "nothing to compact"; a pass inside a turn gets the continuation.
+#[tokio::test]
+async fn only_a_pass_inside_a_turn_adds_the_active_turn_continuation() {
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), Some(10_000_000), Arc::default())).expect("a compactor");
+    let messages = vec![AgentMessage::user("is the code accepted?".to_owned()), AgentMessage::assistant("Yes.".to_owned(), Vec::new())];
+    let between = compactor.compact(CompactRequest { active_turn: false, ..request(&messages) }).await.expect("between turns");
+    assert_eq!(between.messages.len(), messages.len(), "{:?}", between.messages);
+    let inside = compactor.compact(request(&messages)).await.expect("inside a turn");
+    assert_eq!(inside.messages.len(), messages.len() + 1);
+    assert_eq!(inside.messages.last().and_then(|m| m.source.clone()), Some(easyhub_agent::message::Source::ActiveTurnContinuation));
+}
+
+#[tokio::test]
+async fn a_read_heavy_conversation_under_the_cheap_threshold_stays_rule_only() {
+    use easyhub_agent::message::ToolKind;
+    use easyhub_core_api::domain::provider::ToolCall;
+    let asked = Arc::new(Asked::default());
+    // Cheap projection keeps 200/300 units per call (~150 tokens total for 4 calls), whereas the
+    // isolated summary projection keeps 5,000 units per call (~5,000+ tokens). A 2,000-token
+    // threshold must stay under-threshold and never invoke the summary writer.
+    let compactor = FreshCompactor::for_session(session(settings(Some(200_000)), Some(2_000), asked.clone())).expect("a compactor");
+    let mut messages = vec![AgentMessage::user("inspect the four files".to_owned())];
+    for i in 0..4 {
+        let id = format!("r{i}");
+        messages.push(AgentMessage::assistant(
+            String::new(),
+            vec![ToolCall { id: id.clone(), name: "read".into(), arguments: serde_json::json!({ "path": format!("src/f{i}.rs") }), native_type: None }],
+        ));
+        messages.push(AgentMessage::tool_text(&id, "let finding_line = 42;\n".repeat(200), ToolKind::Normal));
+    }
+    compactor.compact(request(&messages)).await.expect("rules-only compaction");
+    assert!(asked.0.lock().unwrap().is_empty(), "cheap threshold projection unchanged: no summary route asked");
+}

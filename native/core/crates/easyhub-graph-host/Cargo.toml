@@ -1,0 +1,41 @@
+[package]
+name = "easyhub-graph-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The scripted helper the supervisor's tests start (`graph_host_fixture`) and the hand-stepped clock they drive it with.
+test-support = []
+
+[dependencies]
+easyhub-rt = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-graph-host = { path = ".", features = ["test-support"] }
+easyhub-app-protocol = { workspace = true }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+
+[[bin]]
+name = "graph_host_fixture"
+path = "src/bin/graph_host_fixture.rs"
+required-features = ["test-support"]

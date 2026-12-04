@@ -1,0 +1,654 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { Obj } from '../src/obj.ts';
+import { batchEntries, itemRows, mergeToolRows, rowOf, rowsOf } from '../src/rows.ts';
+import { toolCallDisplayIdentity } from '../src/rows/index.mjs';
+import { desktopSessionState, sessionReducer } from '../src/session-state.ts';
+const project = (items: Obj[]): Obj[] => mergeToolRows(items.map(rowOf).filter((row): row is Obj => row !== null));
+
+test('a tool call still running is its own card, never part of an aggregate; reasoning has no row', () => {
+  const call = (id: string, status: string, output?: string): Obj => ({
+    type: 'toolCall',
+    id,
+    name: 'read',
+    input: { path: id },
+    ...(output === undefined ? {} : { output }),
+    meta: { status, at: 1 },
+  });
+  const rows = project([
+    call('a', 'completed', 'one'),
+    call('b', 'completed', 'two'),
+    call('c', 'inProgress'),
+    { type: 'reasoning', id: 'r', summary: ['x'], content: [], meta: {} },
+  ]);
+  assert.deepEqual(
+    rows.map((r) => [r.id, r.name]),
+    [
+      ['a', '__aggregate__'],
+      ['c', 'read'],
+    ]
+  );
+  assert.equal(rows[1]?.completedCount, 0);
+  assert.equal('result' in (rows[1] ?? {}), false);
+});
+
+const finishedCall = (id: string, name: string, input: Obj, output: string, live = false): Obj => ({
+  type: 'toolCall',
+  id,
+  name,
+  input,
+  output,
+  meta: { status: 'completed', at: 1 },
+  ...(live ? { run: { live: true, callId: id } } : {}),
+});
+
+test('a call_tool bridge of a hidden tool is hidden as its direct form; string arguments reach the bridged tool', () => {
+  const bridged = (id: string, name: string, args: unknown, output = 'ok'): Obj =>
+    finishedCall(id, 'call_tool', { name, arguments: args as Obj }, output);
+  const rows = project([
+    bridged('todo', 'todo', { items: [] }),
+    bridged('goal', 'goal', {}),
+    bridged('load', 'load_tool', '{"names":"browser"}'),
+    bridged('wait', 'task', '{"action":"wait"}'),
+    bridged('skill', 'Skill', { name: 'pdf' }, 'Loaded built-in skill: pdf'),
+    bridged('grep', 'grep', '{"pattern":"needle"}'),
+  ]);
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ['grep']
+  );
+  assert.deepEqual(toolCallDisplayIdentity('call_tool', rows[0]?.args), {
+    name: 'grep',
+    args: { pattern: 'needle' },
+    via: 'call_tool',
+  });
+});
+
+test('a Skill call hides while pending or unanswered, hides on built-in load, and shows on user skill or failure', () => {
+  const skill = (output?: string, status?: string, live = true): Obj => ({
+    type: 'toolCall',
+    id: 's',
+    name: 'Skill',
+    input: { name: 'pdf' },
+    ...(output === undefined ? {} : { output }),
+    meta: { status: status ?? (output === undefined ? 'inProgress' : 'completed'), at: 1 },
+    ...(live ? { run: { live: true, callId: 's' } } : { run: { callId: 's' } }),
+  });
+  assert.deepEqual(project([skill()]), [], 'pending Skill call adds no row');
+  assert.deepEqual(project([skill('Loaded built-in skill: pdf')]), [], 'built-in skill load stays hidden');
+  assert.deepEqual(
+    project([skill(undefined, 'interrupted', false)]),
+    [],
+    'unanswered Skill call from an interrupted turn stays hidden'
+  );
+  assert.deepEqual(
+    project([
+      {
+        type: 'toolCall',
+        id: 'b',
+        name: 'call_tool',
+        input: { name: 'Skill', arguments: { name: 'pdf' } },
+        meta: { status: 'inProgress', at: 1 },
+        run: { live: true, callId: 'b' },
+      },
+    ]),
+    [],
+    'pending bridged Skill call adds no row'
+  );
+  const shown = project([skill('Loaded skill: mine')]);
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0]?.count, 1);
+  const failed = project([skill('Error: unknown skill', 'failed')]);
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0]?.isError, true);
+});
+
+test('an imported Skill run, finished and counted with no result body, stays shown', () => {
+  const marker = '[ran tools: Skill ×1]';
+  const item = {
+    type: 'agentMessage',
+    id: 'imported',
+    text: marker,
+    importedToolRuns: [{ start: 0, end: marker.length, tools: [{ name: 'Skill', count: 1 }] }],
+    meta: { at: 1 },
+  };
+  assert.deepEqual(
+    mergeToolRows(rowsOf(item)).map((row) => [row.name, row.completedCount]),
+    [['Skill', 1]]
+  );
+});
+
+test('provisional live tool calls take no merged row or aggregate card until committed, so withdrawal drops no row', () => {
+  const liveCall = (id: string, name: string, input: Obj, provisional: boolean, status = 'inProgress'): Obj => ({
+    type: 'toolCall',
+    id,
+    name,
+    input,
+    meta: { status, at: 1, ...(provisional ? { ext: { provisional: true } } : {}) },
+    run: { live: true, callId: id },
+  });
+  const prompt: Obj = { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'check' }], meta: { at: 1 } };
+  const provRead = liveCall('c-read', 'read', { file_path: 'a.ts' }, true);
+  const provEdit = liveCall('c-edit', 'edit', { file_path: 'a.ts' }, true);
+  const provShell = liveCall('c-shell', 'shell', { command: 'pwd' }, true);
+  const provAgent = liveCall('c-agent', 'agent', { prompt: 'sub' }, true);
+
+  // Through the real rowsOf -> mergeToolRows path, provisional bucketed and standalone calls add no card.
+  const merged = mergeToolRows([prompt, provRead, provEdit, provShell, provAgent].flatMap(rowsOf));
+  assert.deepEqual(
+    merged.map((row) => row.id),
+    ['u1'],
+    'provisional read/edit/shell/agent calls never form an __aggregate__ or standalone card'
+  );
+
+  // Through sessionReducer + desktopSessionState: starting provisional calls, withdrawing them, and turn/completed never dip row count.
+  let fold = sessionReducer.initial({ thread: { id: 't-prov' }, state: {}, items: [prompt] });
+  assert.equal((desktopSessionState(fold, []).items as Obj[]).length, 1);
+  fold = sessionReducer.apply(fold, { method: 'item/started', params: { turnId: 't1', item: provRead } });
+  fold = sessionReducer.apply(fold, { method: 'item/started', params: { turnId: 't1', item: provShell } });
+  assert.deepEqual(
+    (desktopSessionState(fold, []).items as Obj[]).map((row) => row.id),
+    ['u1'],
+    'provisional live calls are absent from desktopSessionState'
+  );
+  fold = sessionReducer.apply(fold, {
+    method: 'item/completed',
+    params: {
+      turnId: 't1',
+      item: { ...provRead, meta: { status: 'interrupted', at: 2, ext: { withdrawn: true } } },
+    },
+  });
+  fold = sessionReducer.apply(fold, { method: 'turn/completed', params: { turnId: 't1' } });
+  assert.deepEqual(
+    (desktopSessionState(fold, []).items as Obj[]).map((row) => row.id),
+    ['u1'],
+    'withdrawing provisional calls drops no row'
+  );
+
+  // Once committed (no provisional flag), rowsOf -> mergeToolRows emits the live card.
+  const committed = mergeToolRows([prompt, liveCall('c-read', 'read', { file_path: 'a.ts' }, false)].flatMap(rowsOf));
+  assert.equal(committed.length, 2);
+  assert.equal(committed[1]?.kind, 'tool');
+  assert.equal(committed[1]?.name, '__aggregate__');
+});
+
+test('a run notice or compaction marker inside a run of calls stays in chronological emission order', () => {
+  const notice = {
+    type: 'statusRow',
+    id: 'n',
+    kind: 'notice',
+    meta: { ext: { text: 'Prompt cache expired', tone: 'info' } },
+  };
+  const marker = { type: 'statusRow', id: 'm', kind: 'statusdone', meta: { label: 'Compact checked' } };
+  for (const live of [false, true]) {
+    const rows = project([
+      finishedCall('a', 'read', { path: 'a' }, 'one', live),
+      notice,
+      marker,
+      finishedCall('b', 'read', { path: 'b' }, 'two', live),
+    ]);
+    assert.deepEqual(
+      rows.map((row) => [row.id, row.name ?? row.kind]),
+      [
+        ['a', live ? '__aggregate__' : 'read'],
+        ['n', 'notice'],
+        ['m', 'statusdone'],
+        ['b', live ? '__aggregate__' : 'read'],
+      ],
+      live ? 'live' : 'restored'
+    );
+    assert.equal(rows[0]?.count, 1);
+    assert.equal(rows[3]?.count, 1);
+  }
+});
+
+test("a live card completes at its result's time (aggregate-result.mjs completedAt: Date.now()); a restored one reads its message time", () => {
+  const call = (run: Obj): Obj => ({
+    type: 'toolCall',
+    id: 'a',
+    name: 'read',
+    input: { path: 'a' },
+    output: 'one',
+    run,
+    meta: { status: 'completed', at: 1000 },
+  });
+  const live = rowOf(call({ live: true, completedAt: 1015 }));
+  assert.deepEqual([live?.startedAt, live?.completedAt], [1000, 1015]);
+  const restored = rowOf(call({ completedAt: 1015 }));
+  assert.deepEqual([restored?.startedAt, restored?.completedAt], [1000, 1000]);
+});
+
+test('a live card the Stop ended carries the cancelled marker; one that failed does not', () => {
+  const call = (status: string): Obj => ({
+    type: 'toolCall',
+    id: 'a',
+    name: 'read',
+    input: { path: 'x' },
+    output: 'raw',
+    run: { live: true, callId: 'c1', isError: true, completedAt: 1015 },
+    meta: { status, at: 1000 },
+  });
+  const [stopped] = project([call('interrupted')]);
+  assert.deepEqual(
+    [stopped?.result, stopped?.text, stopped?.isError],
+    ['[status: cancelled]\n1 Failed', '[status: cancelled]\n1 Failed', true]
+  );
+  assert.equal(stopped?.headerFinalized, true);
+  const [failed] = project([call('failed')]);
+  assert.deepEqual([failed?.result, failed?.text, failed?.isError], ['1 Failed', '1 Failed', true]);
+});
+
+test('a stored call with no result that ended with its turn is marked stopped; one with a result, or live, is not', () => {
+  const call = (status: string, run: Obj, output?: string): Obj => ({
+    type: 'toolCall',
+    id: 'a',
+    name: 'read',
+    input: { path: 'x' },
+    ...(output === undefined ? {} : { output }),
+    run: { callId: 'c1', ...run },
+    meta: { status, at: 1000 },
+  });
+  const unanswered = rowOf(call('interrupted', {}));
+  assert.deepEqual([unanswered?.stopped, unanswered?.isError, unanswered?.completedCount], [true, false, 1]);
+  assert.equal(rowOf(call('completed', { result: '' }))?.stopped, undefined);
+  assert.equal(rowOf(call('interrupted', { result: 'Error: aborted' }))?.stopped, undefined);
+  assert.equal(rowOf(call('interrupted', { live: true, isError: true }, 'Error: aborted'))?.stopped, undefined);
+});
+
+test('an aggregate card keeps a stopped member: the card and that member say stopped, the others do not', () => {
+  const call = (id: string, status: string, run: Obj): Obj => ({
+    type: 'toolCall',
+    id,
+    name: 'read',
+    input: { path: id },
+    run: { callId: `c-${id}`, ...run },
+    meta: { status, at: 1000 },
+  });
+  const [card, ...rest] = project([call('a', 'completed', { result: 'one' }), call('b', 'interrupted', {})]);
+  assert.deepEqual([card?.name, rest.length, card?.stopped], ['__aggregate__', 0, true]);
+  const members = card?.toolMembers as Obj[];
+  assert.deepEqual(
+    members.map((member) => member.stopped),
+    [undefined, true]
+  );
+  const [answered] = project([call('a', 'completed', { result: 'one' }), call('b', 'completed', { result: 'two' })]);
+  assert.equal(answered?.stopped, undefined);
+});
+
+test("a turn end is the turndone row, with the live end's counters from ext and the typed message id on prompt, reply and end", () => {
+  const rows = project([
+    { type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'go' }], meta: { at: 1, messageId: 'msg_u' } },
+    {
+      type: 'agentMessage',
+      id: 'a',
+      text: 'done',
+      meta: { at: 2, messageId: 'msg_a', model: 'M', modelId: 'm', provider: 'p', agent: 'Default' },
+    },
+    {
+      type: 'turnEnd',
+      id: 'e',
+      status: 'done',
+      elapsedMs: 40,
+      verb: 'Mapped',
+      checkpointId: 'u',
+      finalAssistantId: 'a',
+      meta: {
+        at: 3,
+        model: 'M',
+        modelId: 'm',
+        provider: 'p',
+        agent: 'Default',
+        ext: { outputTokens: 48, thinkingElapsedMs: 0, toolCount: 1, attemptId: 't1', completionVerb: 'Mapped' },
+      },
+    },
+  ]);
+  assert.deepEqual(rows, [
+    { kind: 'user', id: 'u', text: 'go', messageId: 'msg_u', at: 1 },
+    {
+      kind: 'assistant',
+      id: 'a',
+      text: 'done',
+      messageId: 'msg_a',
+      at: 2,
+      modelId: 'm',
+      model: 'M',
+      provider: 'p',
+      agent: 'Default',
+    },
+    {
+      kind: 'turndone',
+      id: 'e',
+      checkpointId: 'u',
+      elapsedMs: 40,
+      status: 'done',
+      finalAssistantId: 'a',
+      verb: 'Mapped',
+      at: 3,
+      modelId: 'm',
+      model: 'M',
+      provider: 'p',
+      agent: 'Default',
+      outputTokens: 48,
+      thinkingElapsedMs: 0,
+      toolCount: 1,
+      attemptId: 't1',
+      completionVerb: 'Mapped',
+    },
+  ]);
+});
+
+test('a user row carries the stored original of each image line the core states, so the transcript chip can draw the picture', () => {
+  const ref = 'e'.repeat(64);
+  const line = '[Image: source: image.png, 893x258, displayed at 893x258]';
+  const [row] = project([
+    {
+      type: 'userMessage',
+      id: 'u',
+      content: [{ type: 'text', text: `look\n${line}` }],
+      details: { imageRefs: [{ line, ref }] },
+      meta: { at: 1 },
+    },
+  ]);
+  assert.deepEqual(row?.imageRefs, [{ line, ref }]);
+  const [plain] = project([{ type: 'userMessage', id: 'p', content: [{ type: 'text', text: 'hi' }], meta: {} }]);
+  assert.equal('imageRefs' in (plain ?? {}), false);
+});
+
+test('a user row carries the stored attachments the core states, which its pasted-text and file chips read from the store', () => {
+  const paste = {
+    id: 'a'.repeat(64),
+    attachmentRef: 'a'.repeat(64),
+    kind: 'text',
+    name: 'Pasted text #1',
+    mimeType: 'text/plain',
+    size: 40,
+  };
+  const file = {
+    id: 'b'.repeat(64),
+    attachmentRef: 'b'.repeat(64),
+    kind: 'file',
+    name: 'notes.pdf',
+    mimeType: 'application/pdf',
+    size: 9,
+  };
+  const [row] = project([
+    {
+      type: 'userMessage',
+      id: 'u',
+      content: [{ type: 'text', text: 'see [Pasted text #1 +3 lines]' }],
+      details: { attachments: [paste, file] },
+      meta: { at: 1 },
+    },
+  ]);
+  assert.deepEqual(row?.attachments, [paste, file]);
+});
+
+test('rows carry the product row model only: no protocol member names, compaction keeps status and label', () => {
+  const rows = project([
+    {
+      type: 'toolCall',
+      id: 'x',
+      name: 'shell',
+      input: { command: 'ls' },
+      output: '[exit code: 0]\nfile',
+      meta: { status: 'completed' },
+    },
+    { type: 'contextCompaction', id: 'k', summary: 'long text', meta: { status: 'completed', at: 9 } },
+    { type: 'agentMessage', id: 'm', text: 'hi', meta: { status: 'completed' } },
+  ]);
+  for (const row of rows)
+    for (const leaked of ['type', 'meta', 'exitCode', 'durationMs', 'output', 'summary'])
+      assert.equal(leaked in row, false, `${leaked} on ${row.id}`);
+  assert.deepEqual(rows[1], {
+    kind: 'statusdone',
+    id: 'k',
+    status: 'compacted',
+    label: 'Conversation compacted',
+    at: 9,
+  });
+  assert.equal('status' in (rows[2] ?? {}), false);
+});
+
+test('a history page row shows the compaction dividers the core says follow it, and never as an attribute of its own', async () => {
+  const { rowsOf } = await import('../src/rows.ts');
+  const divider: Obj = { type: 'contextCompaction', id: 'divider:k1', meta: { at: 5 } };
+  const item: Obj = {
+    type: 'agentMessage',
+    id: 'a1',
+    text: 'done',
+    meta: { at: 4, ext: { archived: true, dividersAfter: [divider] } },
+  };
+  const rows = JSON.parse(JSON.stringify(rowsOf(item)));
+  assert.deepEqual(rows, [
+    { kind: 'assistant', id: 'a1', text: 'done', at: 4, archived: true },
+    { kind: 'statusdone', id: 'divider:k1', status: 'compacted', label: 'Conversation compacted', at: 5 },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(rowOf(item))), rows[0], 'the row alone carries no divider list');
+  assert.deepEqual(rowsOf({ type: 'agentMessage', id: 'a2', text: 'x', meta: {} }).length, 1);
+});
+
+const envelope = (id: string, status: string, summary: string, result = ''): string =>
+  [
+    '<task-notification>',
+    `<task-id>${id}</task-id>`,
+    `<status>${status}</status>`,
+    `<summary>${summary}</summary>`,
+    ...(result ? ['<result>', result, '</result>'] : []),
+    '</task-notification>',
+  ].join('\n');
+
+// Three mixed completions; the first one's result quotes the envelopes of the others and of itself (a result is not escaped).
+const quoted = envelope('t-bad', 'failed', 'Agent "fix" failed: boom');
+const okEnvelope = envelope(
+  't-ok',
+  'completed',
+  'Agent "rev" completed',
+  `see 한글 😀\n${quoted}\n${envelope('t-sh', 'completed', 'Shell task completed (exit 0): npm test')}`
+);
+const badEnvelope = quoted;
+const shellEnvelope = envelope('t-sh', 'completed', 'Shell task completed (exit 0): npm test');
+const texts = [okEnvelope, badEnvelope, shellEnvelope];
+const joined = texts.join('\n');
+const located = (() => {
+  let at = 0;
+  return texts.map((t, k) => {
+    const start = at;
+    at += t.length + 1; // UTF-16 units, as JavaScript counts them
+    return {
+      executionId: ['t-ok', 't-bad', 't-sh'][k],
+      surface: ['agent', 'agent', 'shell'][k],
+      status: ['completed', 'failed', 'completed'][k],
+      start,
+      end: start + t.length,
+    };
+  });
+})();
+const batchItem = (details: Obj, text = joined): Obj => ({
+  type: 'userMessage',
+  id: 'u1',
+  content: [{ type: 'text', text }],
+  details: { source: 'task-notification', ...details },
+  meta: { at: 5, ext: { execution: { id: 't-ok', surface: 'agent', status: 'completed' } } },
+});
+const shown = (rows: Obj[]) =>
+  rows.map((r) => [
+    r.id,
+    r.kind,
+    r.name,
+    (r.args as Obj).task_id,
+    (r.args as Obj).status,
+    r.isError,
+    r.count,
+    String(r.result).length,
+  ]);
+const wantCards = [
+  ['u1', 'tool', 'agent', 't-ok', 'completed', false, 1, okEnvelope.length],
+  ['u1:1', 'tool', 'agent', 't-bad', 'failed', true, 1, badEnvelope.length],
+  ['u1:2', 'tool', 'shell', 't-sh', 'completed', false, 1, shellEnvelope.length],
+];
+
+test('a batch of three completions the core wrote with its entries shows three cards, cut by the entries and not by the text', () => {
+  const rows = rowsOf(batchItem({ consumedExecutionIds: ['t-ok', 't-bad', 't-sh'], completions: located }));
+  assert.deepEqual(shown(rows), wantCards);
+  assert.equal(
+    mergeToolRows(rows).flatMap((card) => (Array.isArray(card.toolMembers) ? (card.toolMembers as Obj[]) : [card]))
+      .length,
+    3
+  );
+});
+
+test('a batch stored before the entries existed is located by its execution ids; a result quoting other envelopes is not cut', () => {
+  const other = envelope('t-other', 'completed', 'Agent "o" completed', 'quoted');
+  const quoting = envelope('t-ok', 'completed', 'Agent "rev" completed', `${other}\n${other}`);
+  const rows = rowsOf(
+    batchItem({ consumedExecutionIds: ['t-ok', 't-bad', 't-sh'] }, [quoting, badEnvelope, shellEnvelope].join('\n'))
+  );
+  assert.deepEqual(shown(rows), [
+    ['u1', 'tool', 'agent', 't-ok', 'completed', false, 1, quoting.length],
+    ['u1:1', 'tool', 'agent', 't-bad', 'failed', true, 1, badEnvelope.length],
+    ['u1:2', 'tool', 'shell', 't-sh', 'completed', false, 1, shellEnvelope.length],
+  ]);
+});
+
+test('a batch row whose entries cannot all be located stays one card; a single completion is never split', () => {
+  assert.equal(rowsOf(batchItem({ consumedExecutionIds: ['t-ok', null, 't-sh'] })).length, 1);
+  assert.equal(rowsOf(batchItem({ consumedExecutionIds: ['t-ok', 'restart:t-bad', 't-sh'] })).length, 1);
+  const lone = batchItem({ consumedExecutionIds: ['t-ok'] }, okEnvelope);
+  assert.deepEqual(
+    itemRows(lone).map((r) => r.id),
+    ['u1']
+  );
+  assert.deepEqual(batchEntries(okEnvelope, { consumedExecutionIds: ['t-ok'] }), []);
+});
+
+test('imported prose and counted tools interleave without replacing edited markers or duplicating rows on replay', () => {
+  const prefix = '😀 First.\n\n';
+  const marker = '[ran tools: read ×2, grep ×1]';
+  const between = '\n\n[ran tools: shell ×99]\n\n';
+  const lastMarker = '[ran tools: shell ×1]';
+  const lastStart = prefix.length + marker.length + between.length;
+  const item = {
+    type: 'agentMessage',
+    id: 'imported',
+    text: `${prefix}${marker}${between}${lastMarker}\n\nDone.`,
+    importedToolRuns: [
+      {
+        start: prefix.length,
+        end: prefix.length + marker.length,
+        tools: [
+          { name: 'read', count: 2 },
+          { name: 'grep', count: 1 },
+        ],
+      },
+      { start: prefix.length + marker.length + 2, end: lastStart - 2, tools: [{ name: 'shell', count: 1 }] },
+      { start: lastStart, end: lastStart + lastMarker.length, tools: [{ name: 'shell', count: 1 }] },
+    ],
+    meta: { at: 42, messageId: 'msg_imported', provider: 'p' },
+  };
+  const prose = (id: string, text: string) => ({
+    kind: 'assistant',
+    id,
+    text,
+    at: 42,
+    messageId: 'msg_imported',
+    provider: 'p',
+  });
+  const tool = (id: string, name: string, count: number) => ({
+    kind: 'tool',
+    id,
+    name,
+    count,
+    completedCount: count,
+    imported: true,
+    expanded: false,
+    at: 42,
+    startedAt: 42,
+    completedAt: 42,
+  });
+  const expected = [
+    prose('imported', '😀 First.'),
+    tool('imported:import:1', 'read', 2),
+    tool('imported:import:2', 'grep', 1),
+    prose('imported:import:3', '[ran tools: shell ×99]'),
+    tool('imported:import:4', 'shell', 1),
+    prose('imported:import:5', 'Done.'),
+  ];
+  assert.deepEqual(rowsOf(item), expected, 'history page');
+  const tail = { type: 'agentMessage', id: 'imported:1', text: 'Later.' };
+  const fold = sessionReducer.initial({ thread: { id: 't' }, items: [item, tail], state: {} });
+  const replayed = sessionReducer.apply(fold, { method: 'item/completed', params: { item } } as never);
+  assert.deepEqual(desktopSessionState(replayed, []).items, [
+    ...expected,
+    { kind: 'assistant', id: tail.id, text: tail.text },
+  ]);
+});
+
+test('completed tools preserve only validated metadata, including ownership on each grouped preview', () => {
+  const call = (id: string, toolMeta: Obj): Obj => ({
+    type: 'toolCall',
+    id,
+    name: 'visualize',
+    input: {},
+    meta: { status: 'completed' },
+    run: { result: 'opened', toolMeta },
+  });
+  const valid = call('one', {
+    code: 'visualize_owner',
+    missing: ['display', '', 5],
+    ownerSessionId: 'room:owner-1',
+    extra: 'ignored',
+  });
+  const invalid = call('two', { code: 'visualize_owner', ownerSessionId: '../other/session' });
+  const expected = { code: 'visualize_owner', missing: ['display'], ownerSessionId: 'room:owner-1' };
+  assert.deepEqual(rowOf(valid)?.toolMeta, expected);
+  const [group] = project([valid, invalid]);
+  assert.deepEqual(
+    (group?.toolMembers as Obj[] | undefined)?.map((row) => row.toolMeta),
+    [expected, { code: 'visualize_owner', missing: [] }]
+  );
+  assert.equal(rowOf(call('three', { ownerSessionId: 'valid-shape' }))?.toolMeta, undefined);
+});
+
+test('a routine prompt restores the trigger and one reaction per bot', () => {
+  const row = rowOf({
+    type: 'userMessage',
+    id: 'u',
+    content: [{ type: 'text', text: 'check' }],
+    details: {
+      source: 'routine-trigger',
+      routineTrigger: { kind: 'webhook', name: ' Checks ', event: ' opened ' },
+      reactions: [
+        { agentId: 'bot', emoji: '👍', at: 4 },
+        { agentId: 'bot', emoji: '👋' },
+        { agentId: 'bad/bot', emoji: '👍' },
+      ],
+    },
+  });
+  assert.deepEqual(row?.routineTrigger, { kind: 'webhook', name: 'Checks', event: 'opened' });
+  assert.deepEqual(row?.reactions, [{ agentId: 'bot', emoji: '👍', at: 4 }]);
+});
+
+test('a posted task report restores its typed stamp and downloadable artifact', () => {
+  const id = 'a'.repeat(64);
+  const attachment = { id, name: 'report.txt', kind: 'file', mimeType: 'text/plain', size: 5 };
+  const files = [{ ...attachment, path: '/report.txt' }];
+  const routine = { kind: 'task', name: 'Build', status: 'completed', files };
+  const row = rowOf({
+    type: 'userMessage',
+    id: 'notice',
+    content: [],
+    details: { source: 'schedule-result', attachments: [attachment, attachment] },
+    meta: { messageId: 'msg_notice', posted: true, at: 7, ext: { routine, messageId: 'old', posted: false } },
+  });
+  assert.deepEqual(row, {
+    kind: 'notice',
+    id: 'notice',
+    text: '🛠 Agent task completed · Build',
+    tone: 'info',
+    messageId: 'msg_notice',
+    posted: true,
+    at: 7,
+    routine,
+    attachments: [{ ...attachment, attachmentRef: id }],
+  });
+});

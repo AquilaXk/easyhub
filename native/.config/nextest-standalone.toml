@@ -1,0 +1,20 @@
+# Select this with --config-file for standalone manifests. Nextest resolves package filters
+# against the selected manifest's package graph, so the core workspace's overrides cannot be loaded here.
+
+[profile.ci]
+# A test is terminated after 2 minutes (period x terminate-after) and fails the leg; a child it leaves holding its output
+# is waited for 5 s, not until the job's own timeout.
+slow-timeout = { period = "30s", terminate-after = 4, grace-period = "5s" }
+leak-timeout = "5s"
+retries = 0
+fail-fast = false
+status-level = "slow"
+final-status-level = "slow"
+failure-output = "immediate-final"
+success-output = "never"
+
+# Keep the receipt runner's <workspace root>/target/nextest/ci/junit.xml path.
+# Ignored tests must be recorded by the invocation itself for the release skip check.
+[profile.ci.junit]
+path = "junit.xml"
+report-skipped = "ignored"

@@ -1,0 +1,695 @@
+import { createElement, Fragment, type ReactNode, useCallback, useContext, useMemo, useRef } from 'react';
+import { effortAutoKey } from './route-auto-effort';
+import { greetingSuggestions } from '../shared/greeting-suggestions';
+import { stripAgentMessageEnvelope } from '../shared/core-src/runtime/shared/agent-message-envelope.mjs';
+import {
+  MIXY_AGENT_ID,
+  agentIdOfHomeSession,
+} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+import {
+  agentChatPlace,
+  agentReplyUnfinished,
+  agentTypingLead,
+  agentTypingShown,
+  chatRoutineOf,
+  chatRoutineTriggerOf,
+  handoffLinesAt,
+  isRoomTypingItem,
+  roomPassIsQuiet,
+  roomQuestionSeatsAt,
+  routineGroupOf,
+  routineReplyIsQuiet,
+  taskReportHidden,
+  taskWaitEndedAt,
+  taskWaitPromptAt,
+} from './agent-chat-place';
+import {
+  AgentBotFolded,
+  AgentChatRow,
+  AgentRoutineBody,
+  AgentRoutineCard,
+  AgentRoutineTrigger,
+  AgentTypingRow,
+} from './agent-chat-row';
+import {
+  AgentHandoffBlock,
+  HandoffQuestionsContext,
+  RoomHandoffQuestions,
+  TaskWaitStateContext,
+} from './agent-task-line';
+import { useSessionAttentionIndex } from './session-attention-index';
+import { askUserCardKey, questionCardCallId, splitAskUser } from './ask-user-record';
+import {
+  BrowserPeekLine,
+  SavedSignInLines,
+  browserOpenedPage,
+  lastBrowserRoundOfTurn,
+  savedSignInSites,
+} from './browser-peek-line';
+import { TerminalPeekLines } from './terminal-peek-line';
+import { ChildSurfacePeekLines, childSurfacePeeksAt, useChildSurfacePeeks } from './child-surface-peeks';
+import { desktopToolActivityTerminalRuns } from './transcript-tool-core';
+import { ConnectorChatCard, connectorCardIds } from './connector-card';
+import { useRoomContacts } from './agent-room-parts';
+import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
+import type { ConversationProps } from './conversation-pane-props';
+import { type TurnCardsSeat, transcriptRowNode } from './conversation-support';
+import type { Snapshot, TranscriptItem } from './desktop-types';
+import type { TranscriptRowModel } from './transcript-rows';
+import { backgroundWorkCounts } from './transcript-status';
+import { ToolVisualizeCards, type TurnPreviewContext } from './transcript-visualize-card';
+import { turnCardsRevealed, turnOf, turnRowsRevealOf } from './conversation-turn-index';
+import { carriedLast } from './list-carry';
+import { runningTurnKeyOf } from './turn-preview-model';
+import { visualizeCardCalls } from './visualize-card-model';
+import { useConversationRetry } from './use-conversation-retry';
+
+const NO_TOOL_ITEMS: readonly TranscriptItem[] = [];
+/** Where a transcript's last turn's end is, carried on from the list a frame made it from. */
+const lastTurnEnd = carriedLast<TranscriptItem>((item) => item?.kind === 'turndone');
+const NO_MEMBERS: string[] = [];
+
+// A line outside any run, in the bubble column (tool-round records, cards).
+function asideRow(children: ReactNode): ReactNode {
+  return createElement(AgentChatRow, { place: null, member: null }, children);
+}
+
+/** What a room's band shows: the core's trailing typing row as supplied. A member's name, or nobody's while the
+ *  supervisor chooses the next speaker (`room.speaker` empty), which keeps the band's footprint through the hand-off. The
+ *  core publishes the row with the rows it goes with, so there is nothing to hold or infer here: no row, no band. */
+export function roomTypingOf(
+  inRoom: boolean,
+  settledItems: readonly TranscriptItem[]
+): { speaker: string; name: string; deciding: boolean } | null {
+  const last = settledItems.at(-1);
+  if (!inRoom || !isRoomTypingItem(last)) return null;
+  return {
+    speaker: String(last?.room?.speaker || ''),
+    name: String(last?.room?.name || ''),
+    deciding: last?.room?.deciding === true,
+  };
+}
+
+/** The turn's visualize cards, and the targets they show (what its changed-files
+ *  card then leaves out). */
+function turnCards(
+  rows: readonly TranscriptRowModel[],
+  index: number,
+  row: TranscriptRowModel,
+  {
+    settledItems,
+    settledTurnKeys,
+    disclosureScope,
+    snapshotBusy,
+    cardProps,
+  }: {
+    settledItems: TranscriptItem[];
+    settledTurnKeys: string[];
+    disclosureScope: string;
+    snapshotBusy: boolean;
+    cardProps: { compact: boolean; frame: (children: ReactNode) => ReactNode } | null;
+  }
+): {
+  cards: ReactNode;
+  visualized: readonly string[] | undefined;
+  revealed: boolean;
+  previewContext: TurnPreviewContext | undefined;
+} {
+  // The turn's changed-files card (on its reply or error row) lists no file
+  // its visualize cards showed; Undo moves onto them when none is left.
+  const turn = turnOf(rows, row.turnKey);
+  const changesRef = turn?.changes;
+  const visualized = turn && changesRef ? turn.visualized() : undefined;
+  const reveal = turnRowsRevealOf(rows) ?? {
+    trailingTurnRunning: snapshotBusy,
+    trailingCheckpointShown: undefined,
+  };
+  const revealed = row._tag !== 'Thinking' && turnCardsRevealed(turn, index, reveal);
+  const rounds = revealed && turn ? turn.toolItems() : NO_TOOL_ITEMS;
+  // A turn that changed files gets the card too, tool rounds or not: its
+  // previews (the changed files the panel can show) fill it at its end.
+  const bareCard = changesRef && revealed ? NO_TOOL_ITEMS : null;
+  const tools = rounds.length ? rounds : bareCard;
+  const turnEnd =
+    tools && turn && changesRef
+      ? {
+          replyText: turn.replyText,
+          surfacedBefore: turn.surfacedBefore,
+          endTurnKey: runningTurnKeyOf(settledItems, settledTurnKeys, row.turnKey),
+          endedAt: turn.endedAt,
+        }
+      : null;
+  const previewContext: TurnPreviewContext | undefined =
+    revealed && turn && changesRef
+      ? {
+          sessionId: disclosureScope,
+          toolItems: turn.toolItems(),
+          replyText: turn.replyText,
+          surfacedBefore: turn.surfacedBefore,
+        }
+      : undefined;
+  const cards =
+    tools && (changesRef || visualizeCardCalls(tools).length)
+      ? createElement(ToolVisualizeCards, {
+          items: tools,
+          sessionId: disclosureScope,
+          rowTurnKey: row.turnKey,
+          ...cardProps,
+          turnChanges: changesRef,
+          ...turnEnd,
+        })
+      : null;
+  return { cards, visualized, revealed, previewContext };
+}
+
+/** The hand-off lines `rows[index]` paints (agent-chat-place.ts
+ *  handoffLinesAt), as one block; null when it paints none. */
+function handoffBlock(rows: readonly TranscriptRowModel[], index: number): ReactNode {
+  const handoffs = handoffLinesAt(rows, index);
+  return handoffs.length ? createElement(AgentHandoffBlock, { handoffs }) : null;
+}
+
+function toolRoundAside(
+  items: readonly TranscriptItem[],
+  rows: readonly TranscriptRowModel[],
+  index: number,
+  {
+    connectorCards,
+    handoffLines,
+    asideRow,
+    cardKey,
+    disclosureScope,
+  }: {
+    connectorCards: ReactNode;
+    handoffLines: ReactNode;
+    asideRow: (children: ReactNode) => ReactNode;
+    /** The call holding the live card (askUserCardKey); undefined: no card. */
+    cardKey: string | undefined;
+    disclosureScope: string;
+  }
+): ReactNode | undefined {
+  const { asked, waiting } = splitAskUser(items, cardKey !== undefined, cardKey);
+  if (asked.length || waiting) return undefined;
+  const withLines = (node: ReactNode): ReactNode =>
+    handoffLines ? createElement(Fragment, null, handoffLines, node) : node;
+  const terminalRuns = desktopToolActivityTerminalRuns(items).length > 0;
+  if (connectorCards) {
+    // A round that connected an account and ran a command keeps both.
+    return withLines(
+      asideRow(
+        terminalRuns
+          ? createElement(
+              Fragment,
+              null,
+              connectorCards,
+              createElement(TerminalPeekLines, { items, sessionId: disclosureScope })
+            )
+          : connectorCards
+      )
+    );
+  }
+  const peek = lastBrowserRoundOfTurn(rows, index) ? browserOpenedPage(items) : null;
+  const signedIn = savedSignInSites(items).length > 0;
+  if (!peek && !signedIn && !terminalRuns) return handoffLines;
+  return withLines(
+    asideRow(
+      createElement(
+        Fragment,
+        null,
+        signedIn ? createElement(SavedSignInLines, { items }) : null,
+        peek ? createElement(BrowserPeekLine, { sessionId: disclosureScope, page: peek }) : null,
+        terminalRuns ? createElement(TerminalPeekLines, { items, sessionId: disclosureScope }) : null
+      )
+    )
+  );
+}
+
+/** The row as a chat bubble draws it: no completion footer, no changed-files
+ *  card (it moves below the bubble), and a greeting without its suggestions comment. */
+function chatShownRow(row: TranscriptRowModel, item: TranscriptItem | undefined): TranscriptRowModel {
+  if (row._tag === 'AssistantPart') {
+    const greeting = item ? greetingSuggestions(item.text) : null;
+    return {
+      ...row,
+      ...(greeting?.marked ? { item: { ...row.item, text: greeting.text } } : {}),
+      turnChanges: undefined,
+      completion: undefined,
+    };
+  }
+  if (row._tag === 'Error') return { ...row, turnChanges: undefined };
+  return row;
+}
+
+/** The working band of a chat: a typing bubble under its face, or nothing;
+ *  the turn's hand-off lines (`block`) under it, so they stay put when the
+ *  reply replaces the bubble. */
+function thinkingBand(
+  rows: readonly TranscriptRowModel[],
+  index: number,
+  {
+    inRoom,
+    roomTyping,
+    questionCard,
+    label,
+    homeAgent,
+    block,
+    asideRow,
+  }: {
+    inRoom: boolean;
+    roomTyping: ReturnType<typeof roomTypingOf>;
+    questionCard: ReactNode;
+    label: ReturnType<typeof useRoomContacts>['label'];
+    homeAgent: string;
+    block: ReactNode;
+    asideRow: (children: ReactNode) => ReactNode;
+  }
+): ReactNode {
+  const alone = block ? asideRow(block) : null;
+  if (inRoom) {
+    // A room's band is the core's typing row (roomTyping): a member's typing
+    // bubble under its face and name, or an unnamed one while the supervisor
+    // chooses; with no row it takes no room.
+    if (!roomTyping || questionCard) return alone;
+    const member = label(roomTyping.speaker);
+    return createElement(AgentTypingRow, {
+      member: roomTyping.name ? { ...member, name: roomTyping.name } : member,
+      lead: true,
+      deciding: roomTyping.deciding,
+      after: block,
+    });
+  }
+  // A turn waiting on the user's answer is not typing; nothing to show (the
+  // reply right above is whole) gives no row content, so the list gives the
+  // band no room (TranscriptList.tsx).
+  if (questionCard || !agentTypingShown(rows, index)) return alone;
+  return createElement(AgentTypingRow, {
+    member: label(homeAgent),
+    lead: agentTypingLead(rows, index, ''),
+    after: block,
+  });
+}
+
+/** The content of a chat bubble:a routine card, another bot's words, or the row itself. */
+function chatRowBody({
+  routine,
+  runs,
+  botMessage,
+  item,
+  agentPlaced,
+  disclosureScope,
+  plain,
+}: {
+  routine: boolean;
+  runs: TranscriptItem[];
+  botMessage: TranscriptItem | undefined;
+  item: TranscriptItem | undefined;
+  agentPlaced: boolean;
+  disclosureScope: string;
+  plain: () => ReactNode;
+}): ReactNode {
+  if (routine) return createElement(AgentRoutineCard, { runs, sessionId: disclosureScope });
+  if (botMessage) return createElement(AgentBotFolded, { text: stripAgentMessageEnvelope(botMessage.text) });
+  if (item && agentPlaced && item.kind === 'notice' && !item.room) return createElement(AgentRoutineBody, { item });
+  return plain();
+}
+
+/** Renders one transcript row with the pane's retry and disclosure scope. */
+export function useConversationRowRenderer({
+  snapshot,
+  disclosureScope,
+  readOnly,
+  transitioning,
+  renderAssistantRow,
+  onOpenSettings,
+  settledItems,
+  settledTurnKeys,
+  liveItems = settledItems,
+  optimisticActivityStartedAt,
+  submit,
+  questionCard,
+  agentMode = false,
+}: {
+  /** Agent mode frames each row as a chat line (agent-chat-row.tsx). */
+  agentMode?: boolean;
+  snapshot: Snapshot;
+  disclosureScope: string;
+  readOnly: boolean;
+  transitioning: boolean;
+  renderAssistantRow: ConversationProps['renderAssistantRow'];
+  onOpenSettings: ConversationProps['onOpenSettings'];
+  /** The rows shown (a history window's while the reader is in one), and their own turn keys: a row's retry, turn
+   *  record and end are read from them. */
+  settledItems: TranscriptItem[];
+  settledTurnKeys: string[];
+  /** The live rows, when the rows shown are a history window: the latest completion, the pending question's call and
+   *  a room's typing row are among them. */
+  liveItems?: TranscriptItem[];
+  optimisticActivityStartedAt: number;
+  submit: (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<unknown>;
+  /** The pending ask_user card; it renders in place of its tool call. */
+  questionCard: ReactNode;
+}) {
+  const { retryTurn } = useConversationRetry(settledItems, settledTurnKeys, submit);
+  const latestCompletion = liveItems[lastTurnEnd(liveItems)];
+  const snapshotBusy = Boolean(snapshot.busy);
+  const snapshotSessionId = String(snapshot.sessionId || '').trim();
+  const retryDisabled = snapshotBusy || transitioning;
+  const { label } = useRoomContacts(agentMode);
+  // Sessions waiting for the user now: a wait report shows only for them.
+  const waiting = useSessionAttentionIndex().needsUser;
+  // The one call the live card sits at; every placement decision shares it.
+  const cardKey = questionCard
+    ? askUserCardKey(liveItems, questionCardCallId(questionCard, String(snapshot.toolApproval?.toolCallId ?? '')))
+    : undefined;
+  const homeAgent = agentIdOfHomeSession(disclosureScope) || MIXY_AGENT_ID;
+  // A room's members type through its own typing rows.
+  const inRoom = Boolean(roomIdOfSession(disclosureScope));
+  const roomTyping = useMemo(() => roomTypingOf(inRoom, liveItems), [inRoom, liveItems]);
+  // A room's members whose handed-off sessions ask the user something now.
+  const handoffQuestions = useContext(HandoffQuestionsContext);
+  const asking = useMemo(
+    () =>
+      inRoom && handoffQuestions
+        ? [...new Set(handoffQuestions.questions.map((question) => String(question.roomMember || '')))].filter(Boolean)
+        : NO_MEMBERS,
+    [inRoom, handoffQuestions]
+  );
+  // The lines child sessions' surfaces (a sub-agent's, a task session's, a
+  // room member's browser or terminal) leave in this owner conversation.
+  const childPeeks = useChildSurfacePeeks(disclosureScope);
+
+  const backgroundWork = !snapshotBusy && latestCompletion ? backgroundWorkCounts(snapshot) : undefined;
+  const backgroundWorkKey = backgroundWork ? `${backgroundWork.shell}:${backgroundWork.agent}` : '';
+  const liveActive =
+    !agentMode &&
+    (snapshotBusy ||
+      Boolean(snapshot.commandBusy) ||
+      Boolean(snapshot.spinner) ||
+      Boolean(snapshot.commandStatus) ||
+      Boolean(snapshot.thinking) ||
+      optimisticActivityStartedAt > 0);
+  const liveSpinner = liveActive ? snapshot.spinner : undefined;
+  const liveCommandStatus = liveActive ? snapshot.commandStatus : undefined;
+  const liveThinking = liveActive ? snapshot.thinking : undefined;
+  const liveHasApproval = liveActive && Boolean(snapshot.toolApproval);
+  const liveEffort = liveActive
+    ? `${snapshot.turnEffort ?? ''}|${snapshot.effort ?? ''}|${effortAutoKey(snapshot.effortAuto)}|${snapshot.provider ?? ''}|${snapshot.model ?? ''}`
+    : '';
+  const roomTypingKey = roomTyping ? `${roomTyping.speaker}\0${roomTyping.name}\0${roomTyping.deciding ? 1 : 0}` : '';
+  const askingKey = asking.length ? asking.join('\0') : '';
+  const roomLabel = agentMode ? label : null;
+
+  const latestRef = useRef({
+    snapshot,
+    settledItems,
+    settledTurnKeys,
+    liveItems,
+    retryTurn,
+    onOpenSettings,
+    label,
+    roomTyping,
+    asking,
+  });
+  latestRef.current = {
+    snapshot,
+    settledItems,
+    settledTurnKeys,
+    liveItems,
+    retryTurn,
+    onOpenSettings,
+    label,
+    roomTyping,
+    asking,
+  };
+
+  const stableRetryTurn = useCallback((turnKey: string) => {
+    void latestRef.current.retryTurn(turnKey);
+  }, []);
+  const stableOnOpenSettings = useCallback<ConversationProps['onOpenSettings']>((section) => {
+    latestRef.current.onOpenSettings(section);
+  }, []);
+
+  // Agent mode: a turn's visualize opens leave one card, a tile per tab, under
+  // its last row, once the turn ends (transcript-visualize-card.tsx), above the turn's
+  // changed-files line when the row has one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: narrow snapshot/room keys intentionally keep renderTranscriptRow stable across unrelated Conversation updates
+  const renderTranscriptRow = useCallback(
+    (row: TranscriptRowModel, index = 0, rows: readonly TranscriptRowModel[] = [row]): ReactNode => {
+      const {
+        snapshot: currentSnapshot,
+        settledItems: currentSettledItems,
+        settledTurnKeys: currentSettledTurnKeys,
+        liveItems: currentLiveItems,
+        label: currentLabel,
+        roomTyping: currentRoomTyping,
+        asking: currentAsking,
+      } = latestRef.current;
+      const rowNode = (targetRow: TranscriptRowModel, seat?: TurnCardsSeat): ReactNode =>
+        transcriptRowNode(targetRow, {
+          turnCards: seat,
+          quietTools: agentMode,
+          disclosureScope,
+          optimisticActivityStartedAt,
+          readOnly,
+          renderAssistantRow,
+          retryDisabled,
+          settledItems: currentSettledItems,
+          settledTurnKeys: currentSettledTurnKeys,
+          liveItems: currentLiveItems,
+          latestCompletion,
+          snapshot: currentSnapshot,
+          onRetryTurn: stableRetryTurn,
+          onOpenSettings: stableOnOpenSettings,
+          questionCard,
+        });
+      const renderRow = (
+        targetRow: TranscriptRowModel,
+        targetIndex: number,
+        targetRows: readonly TranscriptRowModel[],
+        /** The turn's visualize cards: placed above its changed-files line. */
+        seat: TurnCardsSeat
+      ): ReactNode => {
+        // A `setup connect_connector` call leaves its connect card under the round.
+        const connectorIds = targetRow._tag === 'ToolActivity' && !readOnly ? connectorCardIds(targetRow.items) : [];
+        const connectorCards = connectorIds.length
+          ? connectorIds.map((id) => createElement(ConnectorChatCard, { key: id, id }))
+          : null;
+        if (!agentMode) {
+          // A task report a hand-off line already shows paints nothing; the
+          // turn's hand-off lines sit under its reply (or its working row while
+          // it runs), as in a chat.
+          if (taskReportHidden(targetRows, targetIndex, waiting)) return null;
+          const node = rowNode(targetRow, seat);
+          const block = handoffBlock(targetRows, targetIndex);
+          return connectorCards || block ? createElement(Fragment, null, node, block, connectorCards) : node;
+        }
+        return agentChatRow(targetRow, targetIndex, targetRows, seat, {
+          rowNode,
+          asideRow,
+          label: currentLabel,
+          homeAgent,
+          inRoom,
+          roomTyping: currentRoomTyping,
+          questionCard,
+          cardKey,
+          disclosureScope,
+          connectorCards,
+          waiting,
+        });
+      };
+      const { cards, visualized, revealed, previewContext } = turnCards(rows, index, row, {
+        settledItems: currentSettledItems,
+        settledTurnKeys: currentSettledTurnKeys,
+        disclosureScope,
+        snapshotBusy,
+        cardProps: agentMode ? { compact: true, frame: asideRow } : null,
+      });
+      const seat: TurnCardsSeat = { cards, placed: false, visualized, revealed, previewContext };
+      const waitEnded = taskWaitEndedAt(rows, index);
+      const waitPrompt = taskWaitPromptAt(rows, index);
+      const renderedNode = renderRow(row, index, rows, seat);
+      const isTaskWaitRow =
+        row._tag === 'AssistantPart' &&
+        row.item.kind === 'notice' &&
+        row.item.routine &&
+        typeof row.item.routine === 'object' &&
+        (row.item.routine as { kind?: unknown; status?: unknown }).kind === 'task' &&
+        (row.item.routine as { kind?: unknown; status?: unknown }).status === 'blocked';
+      const node =
+        renderedNode != null && isTaskWaitRow && (waitEnded !== undefined || !waitPrompt)
+          ? createElement(TaskWaitStateContext.Provider, { value: { ended: waitEnded, prompt: waitPrompt } }, renderedNode)
+          : renderedNode;
+      const carded = cards && !seat.placed ? createElement(Fragment, null, node, cards) : node;
+      // A room member's handed-off questions, under its newest words.
+      const seated = roomQuestionSeatsAt(rows, index, currentAsking);
+      const shown = seated.length
+        ? createElement(
+            Fragment,
+            null,
+            carded,
+            asideRow(seated.map((speaker) => createElement(RoomHandoffQuestions, { key: speaker, speaker })))
+          )
+        : carded;
+      // A child's line follows the row recorded last before its reveal.
+      const peeks = childSurfacePeeksAt(rows, index, childPeeks);
+      if (!peeks.length) return shown;
+      const lines = createElement(ChildSurfacePeekLines, { sessionId: disclosureScope, peeks });
+      return createElement(Fragment, null, shown, agentMode ? asideRow(lines) : lines);
+    },
+    [
+      agentMode,
+      askingKey,
+      backgroundWorkKey,
+      cardKey,
+      childPeeks,
+      disclosureScope,
+      homeAgent,
+      inRoom,
+      latestCompletion,
+      liveCommandStatus,
+      liveEffort,
+      liveHasApproval,
+      liveSpinner,
+      liveThinking,
+      optimisticActivityStartedAt,
+      questionCard,
+      readOnly,
+      renderAssistantRow,
+      retryDisabled,
+      roomLabel,
+      roomTypingKey,
+      snapshotBusy,
+      snapshotSessionId,
+      stableOnOpenSettings,
+      stableRetryTurn,
+      waiting,
+    ]
+  );
+
+  return useMemo(() => ({ renderTranscriptRow }), [renderTranscriptRow]);
+}
+
+/** A row of an agent's chat: bubbles, typing rows and the cards a turn leaves
+ *  beside them. */
+function agentChatRow(
+  row: TranscriptRowModel,
+  index: number,
+  rows: readonly TranscriptRowModel[],
+  seat: TurnCardsSeat,
+  {
+    rowNode,
+    asideRow,
+    label,
+    homeAgent,
+    inRoom,
+    roomTyping,
+    questionCard,
+    cardKey,
+    disclosureScope,
+    connectorCards,
+    waiting,
+  }: {
+    rowNode: (row: TranscriptRowModel) => ReactNode;
+    asideRow: (children: ReactNode) => ReactNode;
+    label: ReturnType<typeof useRoomContacts>['label'];
+    homeAgent: string;
+    inRoom: boolean;
+    roomTyping: ReturnType<typeof roomTypingOf>;
+    questionCard: ReactNode;
+    cardKey: string | undefined;
+    disclosureScope: string;
+    connectorCards: ReactNode;
+    waiting: ReadonlySet<string>;
+  }
+): ReactNode {
+  // The turn's hand-off lines, at the row that carries them (handoffLinesAt).
+  const block = handoffBlock(rows, index);
+  // No working status in a chat: while the agent works, a typing bubble
+  // under its face (an approval it waits on docks above the composer).
+  if (row._tag === 'Thinking') {
+    return thinkingBand(rows, index, { inRoom, roomTyping, questionCard, label, homeAgent, block, asideRow });
+  }
+  const item = row._tag === 'AssistantPart' ? row.item : undefined;
+  if (row._tag === 'AssistantPart' && agentReplyUnfinished(row.live, row.item)) {
+    if (!block) return null;
+    return createElement(AgentTypingRow, {
+      member: label(homeAgent),
+      lead: agentTypingLead(rows, index, ''),
+      after: block,
+    });
+  }
+  if (item?.kind === 'notice' && item.room?.kind === 'typing') {
+    const speaker = item.room.speaker || '';
+    const member = label(speaker);
+    return createElement(AgentTypingRow, {
+      member: item.room.name ? { ...member, name: item.room.name } : member,
+      lead: agentTypingLead(rows, index, speaker, cardKey),
+      deciding: item.room.deciding === true,
+    });
+  }
+  // A quiet pass paints nothing: no empty bubble row (its gap shook the
+  // thread as members passed), so the list gives it no room (TranscriptList.tsx).
+  if (roomPassIsQuiet(item) || taskReportHidden(rows, index, waiting) || routineReplyIsQuiet(item)) return null;
+  const handoffLines = row._tag === 'ToolActivity' && block ? asideRow(block) : null;
+  const withLines = (node: ReactNode): ReactNode =>
+    handoffLines ? createElement(Fragment, null, handoffLines, node) : node;
+  if (row._tag === 'ToolActivity') {
+    const aside = toolRoundAside(row.items, rows, index, {
+      connectorCards,
+      handoffLines,
+      asideRow,
+      cardKey,
+      disclosureScope,
+    });
+    if (aside !== undefined) return aside;
+  }
+  // A routine fire's turn opens with its marker row (agent-chat-row.tsx).
+  if (row._tag === 'UserMessage' && chatRoutineTriggerOf(row.item)) {
+    return asideRow(createElement(AgentRoutineTrigger, { item: row.item, sessionId: disclosureScope }));
+  }
+  const place = agentChatPlace(rows, index, cardKey);
+  const speaker = place?.side === 'agent' ? place.speaker || homeAgent : '';
+  const member = speaker ? label(speaker) : null;
+  const named = member && item?.room?.name ? { ...member, name: item.room.name } : member;
+  // Agent mode has no coding chrome: the completion footer stays out, and the
+  // changed-files card moves out of the bubble into the column below it.
+  // A greeting's suggestions comment (greeting-suggestions.ts) leaves its text.
+  const shown = chatShownRow(row, item);
+  // A routine result is one card per run of that routine, painted at its
+  // latest result (the earlier rows fold into it); an old result row
+  // without its marker reads as the agent's own words.
+  const routine = chatRoutineOf(item);
+  const group = routine ? routineGroupOf(rows, index, cardKey) : null;
+  if (group && group.at(-1) !== index) return null;
+  const runs = group?.map((at) => (rows[at] as { item: TranscriptItem }).item) ?? [];
+  const cardPlace =
+    group && place ? { ...place, first: agentChatPlace(rows, group[0], cardKey)?.first ?? place.first } : place;
+  // Another bot's message into this chat is that bot's bubble (place.bot),
+  // never the user's; its answer to this chat's send is its report card.
+  const botMessage = row._tag === 'UserMessage' && place?.bot ? row.item : undefined;
+  const body = chatRowBody({
+    routine: Boolean(routine),
+    runs,
+    botMessage,
+    item,
+    agentPlaced: place?.side === 'agent',
+    disclosureScope,
+    plain: () => rowNode(shown),
+  });
+  // The turn's last reply carries its hand-off lines, under the bubble and its time.
+  const after = row._tag === 'ToolActivity' ? undefined : block;
+  const bubble = createElement(AgentChatRow, { place: cardPlace, member: named, card: Boolean(routine), after }, body);
+  // The turn's end seats its visualize cards under its reply (or the error
+  // that ended it). A bot chat shows no changed-files card: the conversation
+  // is about the result, not the diff.
+  const changes = row._tag === 'AssistantPart' || row._tag === 'Error' ? row.turnChanges : undefined;
+  const showChanges = Boolean(changes) && seat.revealed !== false;
+  // A turn status row ("Response complete", compaction) shows nothing.
+  if (place?.side === 'hidden' && !showChanges) return null;
+  if (showChanges) seat.placed = true;
+  const line = showChanges ? createElement(Fragment, null, bubble, seat.cards) : bubble;
+  // A round that held an answered question: its connect card goes under the
+  // question summary (a card-only round returned it above).
+  return withLines(connectorCards ? createElement(Fragment, null, line, asideRow(connectorCards)) : line);
+}

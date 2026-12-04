@@ -1,0 +1,30 @@
+# Paths Semgrep skips (gitignore syntax). Setting this file replaces Semgrep's built-in
+# defaults, so every exclusion is listed here.
+node_modules/
+target/
+dist/
+.git/
+
+# Recorded terminal-bench transcripts and result data (~10k files). Not product code.
+benchmarks/
+
+# Vendored third-party crates
+native/core/vendor/
+
+# Generated output
+*.min.js
+*.generated.*
+native/core/crates/easyhub-highlight/src/languages/generated_index.rs
+
+# Tests and fixtures. They hold fake credentials and insecure URLs on purpose.
+tests/
+test/
+test-vectors/
+fixtures/
+*.test.ts
+*.test.tsx
+*.test.mjs
+*.test.js
+test-fixtures/
+*_tests.rs
+tests.rs

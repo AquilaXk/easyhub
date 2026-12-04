@@ -1,0 +1,19 @@
+[package]
+name = "easyhub-termtext"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+easyhub-js = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }

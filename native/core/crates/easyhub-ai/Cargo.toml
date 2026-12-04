@@ -1,0 +1,102 @@
+[package]
+name = "easyhub-ai"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[features]
+# The loopback TLS server and manifest reader of the wire parity checks (`transport::loopback`, `transport::manifest`).
+test-support = ["dep:rcgen"]
+# Counters of the credential reads, provider constructions and provider-map loads (easyhub_ai::work): for the dev-dependency of
+# the crate whose tests count them, never a normal build.
+count-work = ["dep:easyhub-secrets", "easyhub-secrets/count-work"]
+# A replay's barrier on the model's bytes (transport/replay_bytes.rs, EASYHUB_REPLAY_BYTES): development builds only.
+replay-bytes = []
+# A replay's clock (easyhub-rt virtual_clock.rs): the usage row's send times read it once frozen. Development builds only.
+virtual-clock = ["easyhub-rt/virtual-clock"]
+
+[dependencies]
+rcgen = { workspace = true, optional = true }
+easyhub-rt = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-statefile = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-imaging = { workspace = true }
+easyhub-image-egress = { workspace = true }
+aes-gcm = { workspace = true }
+arc-swap = { workspace = true }
+jsonschema = { workspace = true }
+x25519-dalek = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+ring = { workspace = true }
+chrono = { workspace = true }
+flate2 = { workspace = true, features = ["zlib-rs"] }
+httparse = { workspace = true }
+brotli = { workspace = true }
+futures = { workspace = true, features = ["std"] }
+h2 = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+# gzip / brotli / deflate: `link_builder` turns each off (`no_gzip`, `no_brotli`, `no_deflate`) for its h2-only client, and those
+# methods exist only when the feature is on.
+reqwest = { workspace = true, features = ["stream", "socks", "gzip", "brotli", "deflate"] }
+# A proxy reached over https: the TLS client of the CONNECT tunnel and of the connection check.
+rustls = { workspace = true, features = ["ring", "std"] }
+rustls-native-certs = { workspace = true }
+# The connection check's one HEAD, over the connection its own typed tunnel opened.
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tokio-rustls = { workspace = true, features = ["ring"] }
+serde = { workspace = true }
+# preserve_order: wire bodies keep insertion order (prompt-cache prefixes are byte prefixes).
+indexmap = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+sha2 = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tiktoken = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time", "io-util"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+# Only for the credential-read counter: `easyhub_ai::work` adds the reads the secret stores perform.
+easyhub-secrets = { workspace = true, optional = true }
+zstd = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+# The pinned test clients and the loopback server (`transport::loopback`) exist behind this feature only.
+easyhub-ai = { path = ".", features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util", "test-util"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-app-protocol = { workspace = true }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-protocol = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }

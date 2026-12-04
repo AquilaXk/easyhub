@@ -1,0 +1,217 @@
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+
+import { rawNotice, type ScreenNotice } from './ErrorNotice';
+import { sectionStoreFor } from './section-store';
+import type { StudioReferenceStore } from './studio-draft-cache';
+import {
+  cacheHostJobOutputs,
+  ensurePendingRequestWatcher,
+  hasRequestAssetMetadata,
+  mediaJobHostFor,
+  outputAssetIdsOf,
+} from './studio-media-job-host';
+import { subscribeMediaJobsFeed } from './studio-media-jobs-feed';
+import type { QueuedMediaRequest, StudioMediaJob } from './studio-media-types';
+import { readDismissedStudioJobs, updateDismissedStudioJobs } from './studio-pane-persisted';
+import { mediaJobInFlight, type MediaAsset, type MediaJob, type MediaKind, type StudioApi } from './studio-support';
+
+function jobStatusRank(status: MediaJob['status']): number {
+  if (status === 'queued') return 0;
+  return status === 'running' ? 1 : 2;
+}
+
+function mergeDuplicateJob(first: StudioMediaJob, duplicate: StudioMediaJob): StudioMediaJob {
+  const request = first.request ?? duplicate.request;
+  const firstRank = jobStatusRank(first.status);
+  const duplicateRank = jobStatusRank(duplicate.status);
+  const duplicateFresher =
+    duplicateRank > firstRank ||
+    (duplicateRank === firstRank && (Number(duplicate.progress) || 0) > (Number(first.progress) || 0));
+  const merged = duplicateFresher ? { ...first, ...duplicate } : { ...duplicate, ...first };
+  if (merged.status === 'failed' && merged.errorCode == null) {
+    const code = first.errorCode ?? duplicate.errorCode;
+    if (code) merged.errorCode = code;
+  }
+  return request ? { ...merged, request } : merged;
+}
+
+function dedupeJobs(list: StudioMediaJob[]): StudioMediaJob[] {
+  const indexById = new Map<string, number>();
+  let result: StudioMediaJob[] | null = null;
+  for (let index = 0; index < list.length; index++) {
+    const entry = list[index];
+    const existingIndex = indexById.get(entry.id);
+    if (existingIndex === undefined) {
+      indexById.set(entry.id, result ? result.length : index);
+      if (result) result.push(entry);
+      continue;
+    }
+    if (!result) result = list.slice(0, index);
+    result[existingIndex] = mergeDuplicateJob(result[existingIndex], entry);
+  }
+  return result ?? list;
+}
+
+export function useStudioMediaJobs({
+  active,
+  api,
+  assets,
+  referenceStore,
+  refreshAssetKind,
+  setError,
+}: {
+  active: boolean;
+  api: StudioApi;
+  assets: MediaAsset[];
+  referenceStore?: StudioReferenceStore;
+  refreshAssetKind: (kind: MediaKind, fresh?: boolean) => Promise<MediaAsset[]>;
+  setError: Dispatch<SetStateAction<ScreenNotice>>;
+}) {
+  const [jobs, setJobsRaw] = useState<StudioMediaJob[]>([]);
+  const jobsRef = useRef<StudioMediaJob[]>([]);
+  jobsRef.current = jobs;
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
+  const [dismissed] = useState<Set<string>>(readDismissedStudioJobs);
+  const dismissedRef = useRef(dismissed);
+  const appliedRevisionsRef = useRef(new Map<string, number>());
+  const followRef = useRef<(() => void) | null>(null);
+  const ensureSubscribedRef = useRef<((retryAllJobs: boolean) => void) | null>(null);
+  const apiRef = useRef(api);
+  apiRef.current = api;
+  const refreshAssetKindRef = useRef(refreshAssetKind);
+  refreshAssetKindRef.current = refreshAssetKind;
+  const referenceStoreRef = useRef(referenceStore);
+  referenceStoreRef.current = referenceStore;
+  const setErrorRef = useRef(setError);
+  setErrorRef.current = setError;
+
+  const cacheJobOutputs = useCallback(
+    async (
+      jobId: string,
+      assetIds: readonly string[],
+      request: QueuedMediaRequest | undefined,
+      whole: boolean
+    ): Promise<void> => {
+      const host = mediaJobHostFor(apiRef.current);
+      await cacheHostJobOutputs(host, jobId, assetIds, request, referenceStoreRef.current, whole);
+    },
+    []
+  );
+
+  const setJobs = useCallback<Dispatch<SetStateAction<StudioMediaJob[]>>>(
+    (action) => {
+      setJobsRaw((current) => {
+        const raw = typeof action === 'function' ? action(current) : action;
+        const next = dedupeJobs(raw);
+        const prevById = new Map(current.map((entry) => [entry.id, entry]));
+        const nextIds = new Set(next.map((entry) => entry.id));
+        const addedDismissed: string[] = [];
+        const removedDismissed: string[] = [];
+        for (const [id, entry] of prevById) {
+          if (!nextIds.has(id)) {
+            dismissedRef.current.add(id);
+            // Only recovered failures are re-adopted from snapshots across reopens/reloads;
+            // keeping ordinary cancellations out prevents them from evicting dismissed recoveries.
+            if (entry.status === 'failed' && entry.recovered === true) {
+              addedDismissed.push(id);
+            }
+          }
+        }
+        for (const id of nextIds) {
+          if (!prevById.has(id)) {
+            dismissedRef.current.delete(id);
+            removedDismissed.push(id);
+            appliedRevisionsRef.current.delete(id);
+          }
+        }
+        updateDismissedStudioJobs(addedDismissed, removedDismissed);
+        const host = mediaJobHostFor(apiRef.current);
+        const sections = sectionStoreFor(apiRef.current);
+        let registeredPending = false;
+        for (const entry of next) {
+          if (!entry.request || host.cachedReferenceJobs.has(entry.id)) continue;
+          const live = sections?.get('mediaJobs', entry.id)?.value as StudioMediaJob | undefined;
+          // Every result of the run, from its own answer or the feed; else the ones the gallery shows so far.
+          let assetIds = entry.status === 'done' ? outputAssetIdsOf(entry) : [];
+          if (!assetIds.length) assetIds = host.completedAssetIds.get(entry.id) ?? [];
+          if (!assetIds.length && live?.status === 'done') assetIds = outputAssetIdsOf(live);
+          const whole = assetIds.length > 0;
+          if (!whole) assetIds = assetsRef.current.filter((asset) => asset.jobId === entry.id).map((asset) => asset.id);
+          if (assetIds.length) {
+            void cacheJobOutputs(entry.id, assetIds, entry.request, whole).catch((reason: unknown) => {
+              setErrorRef.current(rawNotice(reason));
+            });
+          }
+          if (!whole && hasRequestAssetMetadata(entry.request) && (assetIds.length > 0 || mediaJobInFlight(entry))) {
+            host.pendingRequests.set(entry.id, {
+              request: entry.request,
+              referenceStore: referenceStoreRef.current,
+              startedAt: entry.startedAt,
+            });
+            registeredPending = true;
+          }
+        }
+        if (registeredPending) ensurePendingRequestWatcher(apiRef.current, host);
+        return next;
+      });
+    },
+    [cacheJobOutputs]
+  );
+
+  const runningKey = jobs
+    .filter(mediaJobInFlight)
+    .map((entry) => entry.id)
+    .join(',');
+
+  useEffect(() => {
+    if (!active) return undefined;
+    return subscribeMediaJobsFeed({
+      api,
+      apiRef,
+      appliedRevisionsRef,
+      cacheJobOutputs,
+      dismissedRef,
+      ensureSubscribedRef,
+      followRef,
+      jobsRef,
+      refreshAssetKindRef,
+      setErrorRef,
+      setJobsRaw,
+    });
+  }, [active, api, cacheJobOutputs]);
+
+  useEffect(() => {
+    if (!active) return;
+    ensureSubscribedRef.current?.(Boolean(runningKey));
+    if (runningKey) followRef.current?.();
+  }, [active, runningKey]);
+
+  useEffect(() => {
+    const byJobId = new Map<string, string[]>();
+    const assetIds = new Set<string>();
+    for (const asset of assets) {
+      assetIds.add(asset.id);
+      if (!asset.jobId) continue;
+      const list = byJobId.get(asset.jobId);
+      if (list) list.push(asset.id);
+      else byJobId.set(asset.jobId, [asset.id]);
+    }
+    setJobsRaw((current) => {
+      const next = current.filter((entry) => {
+        const landedForJob = byJobId.get(entry.id);
+        if (landedForJob?.length) {
+          // The loaded pages may show only some of the run's results; the rest get theirs from the run's answer.
+          void cacheJobOutputs(entry.id, landedForJob, entry.request, false).catch((reason: unknown) => {
+            setErrorRef.current(rawNotice(reason));
+          });
+          return false;
+        }
+        return entry.status !== 'done' || Boolean(entry.assetId && !assetIds.has(entry.assetId));
+      });
+      return next.length === current.length ? current : next;
+    });
+  }, [assets, cacheJobOutputs]);
+
+  return { jobs, runningKey, setJobs };
+}

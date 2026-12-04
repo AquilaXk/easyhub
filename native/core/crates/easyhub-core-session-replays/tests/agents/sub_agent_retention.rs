@@ -1,0 +1,453 @@
+//! Sub-agent retention: which stored sessions are members, how members form trees, and what a pass
+//! archives and deletes; the pass and its timer run over a scripted host.
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use easyhub_core_api::CoreError;
+use easyhub_rt::CancellationToken;
+use easyhub_store::schema::record::Header;
+use serde_json::Value;
+use serde_json::json;
+
+use easyhub_core_session::session::sub_agent_retention::*;
+const DAY: f64 = 86_400_000.0;
+
+fn plain(id: &str, parents: &[&str], last_active: f64) -> Member {
+    Member { id: id.into(), parent_ids: parents.iter().map(|p| (*p).to_owned()).collect(), last_active, archived: false }
+}
+
+/// Stored activity per session (`None`: unreadable), the open ones, and what the pass did.
+#[derive(Default)]
+struct Host {
+    stored: Mutex<HashMap<String, f64>>,
+    live: Mutex<HashSet<String>>,
+    archived: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
+    fail_delete: Mutex<HashSet<String>>,
+    ids: Mutex<Vec<String>>,
+    on_delete: Mutex<Option<DeleteHook>>,
+}
+
+type DeleteHook = Box<dyn Fn(&str) + Send>;
+
+impl Host {
+    fn with(activity: &[(&str, f64)]) -> Arc<Self> {
+        let host = Arc::new(Self::default());
+        for (id, at) in activity {
+            host.stored.lock().unwrap().insert((*id).to_owned(), *at);
+            host.ids.lock().unwrap().push((*id).to_owned());
+        }
+        host
+    }
+}
+
+#[async_trait]
+impl RetentionHost for Host {
+    async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+        Ok(self.ids.lock().unwrap().clone())
+    }
+
+    async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError> {
+        Ok((|| -> Option<Header> {
+            let at = *self.stored.lock().unwrap().get(id)?;
+            let mut header = Header::new();
+            header.insert("owner".into(), json!("agent"));
+            header.insert("ownerSessionId".into(), json!("sess_lead"));
+            header.insert("lastUsedAt".into(), json!(at));
+            Some(header)
+        })())
+    }
+
+    fn is_live(&self, id: &str) -> bool {
+        self.live.lock().unwrap().contains(id)
+    }
+
+    async fn archive(&self, id: &str) -> Result<(), CoreError> {
+        self.archived.lock().unwrap().push(id.to_owned());
+        Ok(())
+    }
+
+    async fn delete(&self, id: &str, _activity: f64, _peers: &[(String, f64)], _cancel: &CancellationToken) -> Result<bool, CoreError> {
+        if self.fail_delete.lock().unwrap().contains(id) {
+            return Err(CoreError::Internal { incident_id: "boom".to_owned().into() });
+        }
+        if let Some(hook) = self.on_delete.lock().unwrap().as_ref() {
+            hook(id);
+        }
+        self.stored.lock().unwrap().remove(id);
+        self.deleted.lock().unwrap().push(id.to_owned());
+        Ok(true)
+    }
+}
+
+const NOW: f64 = 100.0 * DAY;
+
+/// A tree idle under 3 days stays; 3 days archives each member once (never an archived one);
+/// 7 days deletes the whole tree, children first.
+#[tokio::test]
+async fn a_tree_is_archived_after_three_days_and_deleted_after_seven() {
+    let host = Host::with(&[("sess_a", NOW - 2.0 * DAY), ("sess_b", NOW - 2.0 * DAY)]);
+    let live = CancellationToken::new();
+    assert_eq!(sweep(host.as_ref(), NOW, &live).await.unwrap(), Applied::default());
+    assert_eq!(sweep(host.as_ref(), NOW + 1.0 * DAY, &live).await.unwrap().archived, ["sess_a", "sess_b"]);
+    // A day short of seven nothing is deleted.
+    assert!(sweep(host.as_ref(), NOW - 2.0 * DAY + 6.0 * DAY, &live).await.unwrap().deleted.is_empty());
+    let after_seven = sweep(host.as_ref(), NOW - 2.0 * DAY + 7.0 * DAY, &live).await.unwrap();
+    assert_eq!(after_seven.deleted, ["sess_a", "sess_b"]);
+    assert!(after_seven.archived.is_empty());
+}
+
+/// One member active recently keeps the tree; so does an open session, and a member whose
+/// stored activity moved after the pass read it.
+#[tokio::test]
+async fn a_tree_with_a_recent_open_or_moved_member_stays() {
+    let host = Host::with(&[("sess_old", NOW - 40.0 * DAY), ("sess_new", NOW - DAY)]);
+    // Both hang off `sess_lead`, which is no member: two trees; only the old one is judged.
+    let live = CancellationToken::new();
+    assert_eq!(sweep(host.as_ref(), NOW, &live).await.unwrap().deleted, ["sess_old"]);
+
+    let host = Host::with(&[("sess_old", NOW - 40.0 * DAY)]);
+    host.live.lock().unwrap().insert("sess_old".into());
+    assert_eq!(sweep(host.as_ref(), NOW, &live).await.unwrap(), Applied::default());
+
+    let host = Host::with(&[("sess_old", NOW - 40.0 * DAY)]);
+    let members = members_of(host.as_ref()).await.unwrap();
+    host.stored.lock().unwrap().insert("sess_old".into(), NOW);
+    assert_eq!(apply(host.as_ref(), &members, NOW, &live).await, Applied::default());
+}
+
+/// A failed delete keeps its session and the pass goes on; a delete that moves the next member
+/// (re-asked right before its unlink) leaves that one.
+#[tokio::test]
+async fn a_failed_delete_keeps_its_session_and_a_moved_member_is_not_deleted() {
+    let host = Host::with(&[("sess_x", NOW - 40.0 * DAY), ("sess_y", NOW - 40.0 * DAY)]);
+    host.fail_delete.lock().unwrap().insert("sess_y".into());
+    assert_eq!(sweep(host.as_ref(), NOW, &CancellationToken::new()).await.unwrap().deleted, ["sess_x"]);
+
+    // The two form one tree (`sess_q` owned by `sess_p`); deleting the child first wakes the parent.
+    let host = Arc::new(Host::default());
+    for id in ["sess_p", "sess_q"] {
+        host.ids.lock().unwrap().push(id.into());
+        host.stored.lock().unwrap().insert(id.into(), NOW - 40.0 * DAY);
+    }
+    let again = host.clone();
+    *host.on_delete.lock().unwrap() = Some(Box::new(move |_| {
+        again.stored.lock().unwrap().insert("sess_p".into(), NOW);
+    }));
+    struct Linked(Arc<Host>);
+    #[async_trait]
+    impl RetentionHost for Linked {
+        async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+            self.0.agent_only_ids().await
+        }
+        async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError> {
+            let Some(mut header) = self.0.stored_header(id).await? else { return Ok(None) };
+            if id == "sess_q" {
+                header.insert("ownerSessionId".into(), json!("sess_p"));
+            }
+            Ok(Some(header))
+        }
+        fn is_live(&self, id: &str) -> bool {
+            self.0.is_live(id)
+        }
+        async fn archive(&self, id: &str) -> Result<(), CoreError> {
+            self.0.archive(id).await
+        }
+        async fn delete(&self, id: &str, activity: f64, peers: &[(String, f64)], cancel: &CancellationToken) -> Result<bool, CoreError> {
+            self.0.delete(id, activity, peers, cancel).await
+        }
+    }
+    let applied = sweep(&Linked(host.clone()), NOW, &CancellationToken::new()).await.unwrap();
+    assert_eq!(applied.deleted, ["sess_q"], "the child went; the parent moved meanwhile and stayed");
+}
+
+/// Once the sweep's token fires, nothing new is admitted: not the next tree, not the next
+/// member of a tree already begun, not an archive.
+#[tokio::test]
+async fn after_shutdown_no_further_archive_or_delete_is_admitted() {
+    // Two trees idle 40 days; the first delete fires the token.
+    let host = Host::with(&[("sess_a", NOW - 40.0 * DAY), ("sess_b", NOW - 40.0 * DAY)]);
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    *host.on_delete.lock().unwrap() = Some(Box::new(move |_| token.cancel()));
+    let applied = sweep(host.as_ref(), NOW, &cancel).await.unwrap();
+    assert_eq!(applied.deleted.len(), 1, "the delete already admitted finished, the next was not admitted");
+    assert_eq!(host.stored.lock().unwrap().len(), 1);
+
+    // Idle 4 days: already shut down, so nothing is archived.
+    let host = Host::with(&[("sess_c", NOW - 4.0 * DAY)]);
+    let down = CancellationToken::new();
+    down.cancel();
+    assert_eq!(sweep(host.as_ref(), NOW, &down).await.unwrap(), Applied::default());
+    assert!(host.archived.lock().unwrap().is_empty());
+}
+
+/// A record whose read never ran is neither a known nor a deleted session.
+struct Unread;
+
+#[async_trait]
+impl RetentionHost for Unread {
+    async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+        Ok(vec!["sess_a".to_owned()])
+    }
+    async fn stored_header(&self, _: &str) -> Result<Option<Header>, CoreError> {
+        Err(CoreError::QueueFull { queue: "interactive".into() })
+    }
+    fn is_live(&self, _: &str) -> bool {
+        false
+    }
+    async fn archive(&self, _: &str) -> Result<(), CoreError> {
+        unreachable!("nothing is judged from an unread record")
+    }
+    async fn delete(&self, _: &str, _: f64, _: &[(String, f64)], _: &CancellationToken) -> Result<bool, CoreError> {
+        unreachable!("nothing is judged from an unread record")
+    }
+}
+
+#[tokio::test]
+async fn an_unread_record_fails_the_pass_instead_of_dropping_the_member() {
+    assert!(members_of(&Unread).await.is_err());
+}
+
+/// The timer runs a pass every interval from the start, reports a failure and goes on, and
+/// ends with its token.
+#[tokio::test(start_paused = true)]
+async fn the_timer_sweeps_every_interval_until_cancelled() {
+    easyhub_rt::testing::tokens();
+    struct Failing(Mutex<u32>);
+    #[async_trait]
+    impl RetentionHost for Failing {
+        async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+            *self.0.lock().unwrap() += 1;
+            Err(CoreError::Internal { incident_id: "index".to_owned().into() })
+        }
+        async fn stored_header(&self, _: &str) -> Result<Option<Header>, CoreError> {
+            Ok((|| -> Option<Header> { None })())
+        }
+        fn is_live(&self, _: &str) -> bool {
+            false
+        }
+        async fn archive(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        async fn delete(&self, _: &str, _: f64, _: &[(String, f64)], _: &CancellationToken) -> Result<bool, CoreError> {
+            Ok(false)
+        }
+    }
+    let host = Arc::new(Failing(Mutex::new(0)));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = errors.clone();
+    let cancel = CancellationToken::new();
+    let ended = start(host.clone(), Arc::new(now_ms), Arc::new(move |line| sink.lock().unwrap().push(line.to_owned())), cancel.clone());
+    easyhub_rt::time::sleep(SWEEP_INTERVAL - Duration::from_secs(1)).await;
+    assert_eq!(*host.0.lock().unwrap(), 0, "the first pass is an interval after the start");
+    easyhub_rt::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(*host.0.lock().unwrap(), 1);
+    easyhub_rt::time::sleep(SWEEP_INTERVAL).await;
+    assert_eq!(*host.0.lock().unwrap(), 2);
+    assert_eq!(errors.lock().unwrap().len(), 2);
+    assert!(errors.lock().unwrap()[0].starts_with("sub-agent retention error: "));
+    cancel.cancel();
+    ended.await.expect("the timer task ends with its token");
+    easyhub_rt::time::sleep(SWEEP_INTERVAL * 2).await;
+    assert_eq!(*host.0.lock().unwrap(), 2);
+}
+/// A pass under way when the token fires is awaited by the returned task: it ends only after
+/// the admitted delete is done, and admits no more.
+#[tokio::test(start_paused = true)]
+async fn the_timer_task_ends_after_the_admitted_operation() {
+    easyhub_rt::testing::tokens();
+    struct Slow {
+        inner: Arc<Host>,
+        entered: Arc<tokio::sync::Notify>,
+        finished: Mutex<u32>,
+    }
+    #[async_trait]
+    impl RetentionHost for Slow {
+        async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+            self.inner.agent_only_ids().await
+        }
+        async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError> {
+            self.inner.stored_header(id).await
+        }
+        fn is_live(&self, id: &str) -> bool {
+            self.inner.is_live(id)
+        }
+        async fn archive(&self, id: &str) -> Result<(), CoreError> {
+            self.inner.archive(id).await
+        }
+        async fn delete(&self, id: &str, activity: f64, peers: &[(String, f64)], cancel: &CancellationToken) -> Result<bool, CoreError> {
+            self.entered.notify_one();
+            easyhub_rt::time::sleep(Duration::from_secs(10)).await;
+            *self.finished.lock().unwrap() += 1;
+            self.inner.delete(id, activity, peers, cancel).await
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64;
+    let inner = Host::with(&[("sess_a", now - 40.0 * DAY), ("sess_b", now - 40.0 * DAY)]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let host = Arc::new(Slow { inner: inner.clone(), entered: entered.clone(), finished: Mutex::new(0) });
+    let cancel = CancellationToken::new();
+    let ended = start(host.clone(), Arc::new(now_ms), Arc::new(|_| {}), cancel.clone());
+    easyhub_rt::time::sleep(SWEEP_INTERVAL + Duration::from_secs(1)).await;
+    entered.notified().await;
+    cancel.cancel();
+    ended.await.expect("ended");
+    assert_eq!(*host.finished.lock().unwrap(), 1, "the admitted delete was awaited");
+    assert_eq!(inner.deleted.lock().unwrap().len(), 1, "no second delete after the token fired");
+}
+
+fn header(fields: Value) -> Header {
+    fields.as_object().unwrap().clone()
+}
+
+/// A sub-agent record: agent-only, owned by a Lead.
+fn child_record(extra: Value) -> Header {
+    let mut record = header(json!({ "owner": "agent", "ownerSessionId": "sess_lead" }));
+    record.extend(extra.as_object().unwrap().clone());
+    record
+}
+
+/// A sub-agent record is a member that names its owner and parent (never itself, each once), is as active as its latest of
+/// last use and heartbeat, and is archived when it carries a positive archive mark.
+#[test]
+fn a_sub_agent_record_is_a_member_with_its_links_and_latest_activity() {
+    let record = child_record(json!({
+        "ownerSessionId": "sess_own", "parentSessionId": "sess_own", "lastUsedAt": 500.0, "lastHeartbeatAt": 900.0, "archivedAt": 7,
+    }));
+    let found = member("sess_kid", &record).expect("a member");
+    assert_eq!(found, Member { id: "sess_kid".into(), parent_ids: vec!["sess_own".into()], last_active: 900.0, archived: true });
+
+    let both = child_record(json!({ "ownerSessionId": "sess_a", "parentSessionId": "sess_kid", "lastUsedAt": 5.0 }));
+    assert_eq!(member("sess_kid", &both).unwrap().parent_ids, ["sess_a"], "a link to itself is not a parent");
+    let unused = child_record(json!({ "updatedAt": 40.0, "createdAt": 10.0 }));
+    assert_eq!(member("sess_kid", &unused).unwrap().last_active, 40.0, "the first of last use, update and creation");
+    let unmarked = child_record(json!({ "lastUsedAt": 5.0, "archivedAt": 0 }));
+    assert!(!member("sess_kid", &unmarked).unwrap().archived);
+}
+
+/// A root Lead, a task session, a bot's home chat and a group room's log or member are never members.
+#[test]
+fn leads_task_sessions_home_chats_and_rooms_are_never_members() {
+    let record = child_record(json!({ "lastUsedAt": 5.0 }));
+    assert!(member("sess_kid", &record).is_some());
+    for id in ["sess_home_1", "sess_room_1", "sess_rmem_1"] {
+        assert!(member(id, &record).is_none(), "{id}");
+    }
+    let task = child_record(json!({ "lastUsedAt": 5.0, "taskOrigin": "desktop" }));
+    assert!(member("sess_kid", &task).is_none());
+    let lead = header(json!({ "owner": "agent", "agent": "Lead", "lastUsedAt": 5.0 }));
+    assert!(member("sess_kid", &lead).is_none(), "a root Lead is no child");
+    let child_lead = child_record(json!({ "agent": "lead", "lastUsedAt": 5.0 }));
+    assert!(member("sess_kid", &child_lead).is_some(), "a Lead under another session is a child");
+}
+
+/// Members are joined into one tree by any owner or parent link between them, a link to a non-member joins nothing, and a tree
+/// lists a top member (one with no member parent) first, wherever it stands in the input.
+#[test]
+fn members_join_into_trees_by_their_links_and_a_top_member_comes_first() {
+    let members = [plain("a", &[], 1.0), plain("b", &["a"], 1.0), plain("c", &["b"], 1.0), plain("d", &["sess_lead"], 1.0), plain("e", &[], 1.0)];
+    assert_eq!(trees(&members), vec![vec![0, 1, 2], vec![3], vec![4]]);
+
+    let reversed = [plain("c", &["b"], 1.0), plain("b", &["a"], 1.0), plain("a", &[], 1.0)];
+    assert_eq!(trees(&reversed), vec![vec![2, 1, 0]]);
+
+    let two_parents = [plain("a", &[], 1.0), plain("x", &[], 1.0), plain("k", &["a", "x"], 1.0)];
+    assert_eq!(trees(&two_parents).len(), 1, "a member under two parents joins both trees into one");
+}
+
+/// A host over [`Host`] that lets a test set what each record says and what the store refuses.
+struct Patched {
+    inner: Arc<Host>,
+    owners: Vec<(&'static str, &'static str)>,
+    archived: Vec<&'static str>,
+    untrusted: Vec<&'static str>,
+    archive_refused: Vec<&'static str>,
+}
+
+impl Patched {
+    fn over(inner: Arc<Host>) -> Self {
+        Self { inner, owners: Vec::new(), archived: Vec::new(), untrusted: Vec::new(), archive_refused: Vec::new() }
+    }
+}
+
+#[async_trait]
+impl RetentionHost for Patched {
+    async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+        self.inner.agent_only_ids().await
+    }
+    async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError> {
+        let Some(mut header) = self.inner.stored_header(id).await? else { return Ok(None) };
+        if let Some((_, owner)) = self.owners.iter().find(|(child, _)| *child == id) {
+            header.insert("ownerSessionId".into(), json!(owner));
+        }
+        if self.archived.contains(&id) {
+            header.insert("archivedAt".into(), json!(1));
+        }
+        Ok(Some(header))
+    }
+    fn is_live(&self, id: &str) -> bool {
+        self.inner.is_live(id)
+    }
+    fn trusted(&self, id: &str, _: &Header) -> bool {
+        !self.untrusted.contains(&id)
+    }
+    async fn archive(&self, id: &str) -> Result<(), CoreError> {
+        if self.archive_refused.contains(&id) {
+            return Err(CoreError::Internal { incident_id: "refused".to_owned().into() });
+        }
+        self.inner.archive(id).await
+    }
+    async fn delete(&self, id: &str, activity: f64, peers: &[(String, f64)], cancel: &CancellationToken) -> Result<bool, CoreError> {
+        self.inner.delete(id, activity, peers, cancel).await
+    }
+}
+
+/// An archive is made once per member: a member already marked is skipped, a refused archive keeps its session unmarked, and
+/// the pass goes on to the next member.
+#[tokio::test]
+async fn an_archived_member_is_not_archived_again_and_a_refused_archive_does_not_stop_the_pass() {
+    let host = Host::with(&[("sess_a", NOW - 4.0 * DAY), ("sess_b", NOW - 4.0 * DAY), ("sess_c", NOW - 4.0 * DAY)]);
+    let mut patched = Patched::over(host.clone());
+    patched.archived = vec!["sess_a"];
+    patched.archive_refused = vec!["sess_b"];
+    let applied = sweep(&patched, NOW, &CancellationToken::new()).await.unwrap();
+    assert_eq!(applied.archived, ["sess_c"]);
+    assert!(applied.deleted.is_empty(), "four days is not seven");
+}
+
+/// A tree is judged by its most recent member: one recently used member keeps every older one.
+#[tokio::test]
+async fn one_recent_member_keeps_its_whole_tree() {
+    let host = Host::with(&[("sess_p", NOW - DAY), ("sess_q", NOW - 40.0 * DAY)]);
+    let mut patched = Patched::over(host.clone());
+    patched.owners = vec![("sess_q", "sess_p")];
+    assert_eq!(sweep(&patched, NOW, &CancellationToken::new()).await.unwrap(), Applied::default());
+    assert_eq!(host.stored.lock().unwrap().len(), 2, "nothing was deleted");
+}
+
+/// A member whose state may hide a restore the user made is of unknown age: its tree is left alone however long it was idle.
+#[tokio::test]
+async fn a_tree_with_a_member_of_unknown_age_is_left_alone() {
+    let host = Host::with(&[("sess_old", NOW - 40.0 * DAY)]);
+    let mut patched = Patched::over(host.clone());
+    patched.untrusted = vec!["sess_old"];
+    assert_eq!(sweep(&patched, NOW, &CancellationToken::new()).await.unwrap(), Applied::default());
+    assert_eq!(host.stored.lock().unwrap().len(), 1);
+}
+
+/// A member that cannot be read when its tree is about to be deleted counts as moved, and the tree stays.
+#[tokio::test]
+async fn a_member_that_disappears_after_the_read_keeps_its_tree() {
+    let host = Host::with(&[("sess_p", NOW - 40.0 * DAY), ("sess_q", NOW - 40.0 * DAY)]);
+    let mut patched = Patched::over(host.clone());
+    patched.owners = vec![("sess_q", "sess_p")];
+    let members = members_of(&patched).await.unwrap();
+    host.stored.lock().unwrap().remove("sess_q");
+    assert_eq!(apply(&patched, &members, NOW, &CancellationToken::new()).await, Applied::default());
+    assert!(host.deleted.lock().unwrap().is_empty());
+}

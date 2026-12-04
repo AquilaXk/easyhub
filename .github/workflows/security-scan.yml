@@ -1,0 +1,106 @@
+name: Security Scan
+
+# Trivy (vulnerabilities, secrets, misconfiguration) and Semgrep (static analysis) on every push to
+# main and on pull requests. Settings live in trivy.yaml, .trivyignore and .semgrepignore.
+# dependency-audit.yml keeps the npm audit and cargo audit gates; Trivy is a second net over the
+# lockfiles. SARIF goes to GitHub code scanning (skipped for fork pull requests, which get a
+# read-only token).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  trivy:
+    name: trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.76.2
+          cache: true
+
+      # Fails on a fixable HIGH or CRITICAL finding. --ignore-unfixed keeps advisories without a
+      # patched release out of the gate. SARIF is written first so the upload sees it even when
+      # the gate step fails.
+      - name: Trivy SARIF report
+        run: trivy fs --config trivy.yaml --severity HIGH,CRITICAL --ignore-unfixed --format sarif --output trivy.sarif .
+
+      - name: Upload Trivy SARIF
+        if: ${{ !cancelled() && hashFiles('trivy.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+      - name: Trivy gate (HIGH and CRITICAL fail)
+        run: trivy fs --config trivy.yaml --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 .
+
+  semgrep:
+    name: semgrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      SEMGREP_VERSION: "1.187.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Semgrep
+        run: |
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet --disable-pip-version-check "semgrep==$SEMGREP_VERSION"
+
+      # Fails on WARNING and ERROR findings. --timeout 30 --timeout-threshold 0 lets the taint rules
+      # finish on large files instead of dropping rule runs silently. The Express rules are left out
+      # because the repository has no Express server. A false positive is silenced with a
+      # `nosemgrep: <rule-id> <reason>` comment on the line, never a bare `nosemgrep`.
+      - name: Run Semgrep
+        run: |
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan \
+            --metrics=off --disable-version-check \
+            --config p/default --config p/rust --config p/javascript --config p/secrets --config p/github-actions \
+            --severity WARNING --severity ERROR --error \
+            --timeout 30 --timeout-threshold 0 \
+            --exclude-rule javascript.express.security.audit.express-ssrf.express-ssrf \
+            --exclude-rule javascript.express.security.audit.xss.direct-response-write.direct-response-write \
+            --exclude-rule javascript.express.security.express-insecure-template-usage.express-insecure-template-usage \
+            --exclude-rule javascript.express.security.require-request.require-request \
+            --exclude-rule javascript.express.security.injection.raw-html-format.raw-html-format \
+            --exclude-rule javascript.express.security.audit.express-path-join-resolve-traversal.express-path-join-resolve-traversal \
+            --exclude-rule javascript.express.security.cors-misconfiguration.cors-misconfiguration \
+            --sarif-output semgrep.sarif
+
+      - name: Upload Semgrep SARIF
+        if: ${{ !cancelled() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep

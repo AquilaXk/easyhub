@@ -1,0 +1,133 @@
+/* The + menu rides the shared .slash-palette shell, which sizes every button
+   as ONE 28px line for slash/mention rows. These rows carry a title AND a
+   description, so the height, the span nowrap/muted ink, and the grid columns
+   from the palette skin must all be released here or the two lines overflow
+   their 28px box and collide with the next row. */
+/* .slash-palette.composer-add-menu: the shared palette rules (padding, centred
+   empty text) have equal specificity and load later, so plain
+   .composer-add-menu selectors lost to them. */
+.slash-palette.composer-add-menu {
+  padding: 6px;
+  overflow-y: auto;
+}
+.composer-add-menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  color: var(--mx-text);
+  text-align: left;
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+html[data-easyhub-mobile-tabs] .composer-add-menu [role="menuitem"] {
+  min-height: var(--mx-touch, 44px);
+}
+.composer-add-menu [role="menuitem"]:hover,
+.composer-add-menu [role="menuitem"]:focus-visible {
+  background: var(--mx-hover);
+  outline: none;
+}
+.composer-add-menu [role="menuitem"]:disabled {
+  opacity: var(--mx-op-disabled);
+}
+.composer-add-menu [role="menuitem"] > svg {
+  flex: 0 0 16px;
+}
+.composer-add-menu [role="menuitem"] > span {
+  min-width: 0;
+  flex: 1;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+}
+.composer-add-menu b {
+  display: block;
+  font-weight: var(--mx-weight-medium, 500);
+  line-height: 20px;
+  color: var(--mx-text);
+}
+.composer-add-menu small {
+  display: block;
+  margin-top: 2px;
+  line-height: 17px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+/* Same section label box as the slash palette and model picker, inset to the
+   rows' icon line. */
+.composer-add-heading {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  margin-top: 4px;
+  padding: 0 10px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-meta);
+}
+.slash-palette.composer-add-menu p {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-minor);
+}
+.composer-add-menu .composer-add-divider {
+  height: var(--mx-hairline);
+  margin: 4px 6px;
+  background: var(--mx-border-muted);
+}
+.composer-add-menu .composer-add-error {
+  padding: 6px 8px;
+}
+.composer-input-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  min-width: 0;
+}
+.composer-input-row textarea {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+}
+.composer-input-row:has(.composer-selected-skill) textarea {
+  padding-left: 6px;
+}
+.composer-selected-skill {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  max-width: 35%;
+  margin: 16px 0 0 var(--composer-text-inset);
+  line-height: var(--mx-line-body);
+}
+.composer-selected-skill > button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mx-text);
+  min-width: 0;
+}
+.composer-selected-skill > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

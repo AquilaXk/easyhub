@@ -1,0 +1,2114 @@
+/* Desktop layer 10 — Rail destination panels, agents dock, session rows.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* ── Rail destination panels (Projects/Workflows/Schedules/Webhooks) ────────
+   The rail keeps the app's SETTLED type scale: section headings 14px/500, row titles 13px/550 ink,
+   meta 11px muted, controls 12px. Only the view title steps up one size.
+   Every left edge — heading, row title, control — sits on the SAME 6px line
+   the session rows use inside their pills. The old page grammar (720px
+   column, 22px h1, card rows) survives only inside the popup editors. */
+.session-sidebar-surface {
+  position: absolute;
+  /* Opens right under the panel title band, so every destination starts on
+     the same 12px rhythm the Agents dock keeps. The old fixed 36px predated the roomy band and tucked the
+     content 16px up into it. */
+  inset: var(--mx-rail-panel-band) 8px 8px;
+  width: auto !important;
+  visibility: hidden;
+  pointer-events: none;
+}
+.session-sidebar-surface[data-surface-active="true"] {
+  visibility: visible;
+  pointer-events: auto;
+}
+.session-sidebar-panels {
+  display: flex;
+  flex-direction: column;
+}
+.session-sidebar-panels .stable-takeover-surface {
+  width: 100%;
+}
+.session-sidebar-panels .stable-takeover-surface[data-surface-active="false"] {
+  position: absolute;
+  inset: 0;
+}
+/* Full-height chain: an empty list centers its glyph and copy in the panel
+   instead of hugging the filters. */
+.session-sidebar-panels .schedules-pane {
+  display: flex;
+  flex: 1 0 auto;
+  min-width: 0;
+  overflow: visible;
+}
+.session-sidebar-panels .schedules-page {
+  max-width: none;
+  min-height: 0;
+  flex: 1 0 auto;
+  margin: 0;
+  /* Uniform panel start: the panels container
+     already carries the shared 4px top inset, so the page adds none — every
+     rail destination begins exactly 4px under the header like Sessions. */
+  padding: 0 0 16px;
+  gap: 6px;
+}
+.session-sidebar-panels .schedules-page > :first-child {
+  margin-top: 0;
+  padding-top: 0;
+}
+/* Resource rows reserve one fixed leading column for a semantic icon or live
+   status, so labels and trailing chevrons share the same axes across panels. */
+.session-sidebar-panels .sidebar-resource-icon,
+.utility-dock .agent-activity-page .sidebar-resource-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  align-self: center;
+  display: grid;
+  place-items: center;
+  color: var(--mx-icon-muted);
+}
+/* The mark stays centred on the row's full height, both lines, and opens on the panel title's line; only the
+   hover wash reaches 6px past it. */
+.session-sidebar-panels .schedules-row.utilities-row.utilities-row,
+.utility-dock .agent-activity-page .schedules-row.schedules-row {
+  width: calc(100% + 6px);
+  max-width: none;
+  margin-left: -6px;
+  padding-left: 6px;
+}
+/* Search fields share rail-controls.css with Search and Source Control. */
+/* Quiet resting rows leave room for a visible hover wash. The shared inset
+   keeps borders stable; only keyboard focus gets the stronger inner line. */
+.session-sidebar,
+.session-sidebar-panels,
+.utility-dock {
+  /* Rail lists are flat rows, ChatGPT-desktop style: no plate and no outline at rest — the
+     hover wash and the selected fill are the only surfaces a row wears. */
+  --mx-rail-item-surface: transparent;
+  --mx-rail-item-outline: transparent;
+  --mx-rail-item-outline-active: color-mix(in srgb, var(--mx-text) 18%, transparent);
+}
+.session-sidebar-panels .schedules-list {
+  gap: 6px;
+}
+/* Scrolled rail content fades out under the fixed title band and under a
+   page's pinned control instead of being cut hard against it. The fades paint the rail's own solid tone, so they
+   only cover the scroller's 12px top padding (and the 8px page gap under a
+   pinned control). The title-band fades only appear once their list has
+   scrolled — at rest some pages open a heading inside that strip.
+   No CSS scroll timelines (see .transcript-scroll-fade in 12-transcript.css):
+   scroll-progress.ts writes each scroller's position onto it and onto these
+   fade hosts. */
+.session-sidebar {
+  --mx-rail-pin-bg: var(--mx-window-band);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .session-sidebar {
+  --mx-rail-pin-bg: var(--mx-mica-panel-solid);
+}
+.sidebar.session-sidebar > .session-panel-header {
+  position: relative;
+  z-index: 2;
+}
+.sidebar.session-sidebar > .session-panel-header::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  height: 12px;
+  background: linear-gradient(var(--mx-rail-pin-bg), transparent);
+  pointer-events: none;
+  /* Fades in over the list's first 12px of scroll; 0 (hidden) at rest and
+     for a list that cannot scroll. */
+  --mx-scroll-top: inherit;
+  opacity: clamp(0, var(--mx-scroll-top) / 12, 1);
+}
+/* A page's view switcher or search field stays reachable while its list
+   scrolls: it pins under the title band. Its outer shadows paint the rail's
+   solid tone — a 6px ring over the rows' hover overhang, then a soft tail
+   that fades the rows passing beneath — so the control keeps its own skin. */
+.session-sidebar-panels .schedules-page > :is(.sidebar-section-toolbar, .schedules-search) {
+  position: sticky;
+  /* Above the title band's fade, which would otherwise wash its top edge. */
+  z-index: 3;
+  top: 0;
+  /* The fading tail grows over the panel scroller's first 12px of scroll; at
+     rest the page's first heading sits right under the control. */
+  --mx-scroll-top: inherit;
+  --mx-pin-tail: clamp(0, var(--mx-scroll-top) / 12, 1);
+  box-shadow:
+    0 0 0 6px var(--mx-rail-pin-bg),
+    0 calc(6px * var(--mx-pin-tail)) calc(4px * var(--mx-pin-tail)) 0
+    color-mix(in srgb, var(--mx-rail-pin-bg) calc(100% * var(--mx-pin-tail)), transparent);
+}
+/* The pane and page between the panel scroller and its control pass the
+   scroller's position down. */
+.session-sidebar-panels :is(.schedules-pane, .schedules-page) {
+  --mx-scroll-top: inherit;
+}
+/* The side panel's own opaque surface: the sheet tone it paints on desktop,
+   the phone drawer and the right dock, and under dark Mica the solid panel
+   plate (Paper's 94% veil is matched by its opaque ink). */
+.workbench-side-panel {
+  --mx-side-panel-surface: var(--mx-sheet-surface);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]):not([data-easyhub-theme="light"], [data-easyhub-mobile-tabs])
+  .workbench-side-panel[data-side="left"] {
+  --mx-side-panel-surface: var(--mx-mica-panel-solid);
+}
+/* A pinned view switcher paints that surface (fill, ring and tail), so rows
+   scrolling under it never show through — --mx-rail-pin-bg is the frame
+   tone, transparent under Mica. */
+.session-sidebar-panels .schedules-page > .sidebar-section-toolbar {
+  --mx-rail-pin-bg: var(--mx-side-panel-surface);
+  background-color: var(--mx-rail-pin-bg);
+}
+/* Touch tabs (44px) outgrow the 30px bar; the bar grows with them so its
+   fill covers the whole control instead of rows showing under its lower half. */
+html[data-easyhub-mobile-tabs] .session-sidebar-panels .schedules-page > .sidebar-section-toolbar {
+  height: auto;
+}
+/* Rail pages list flat rows on a 4px
+   rhythm. A second line that is only prose (a workflow's description, a
+   project's path) leaves the row for its tooltip; one that carries data (an
+   agent's model, a schedule's cadence) stays on one ellipsized line, held
+   2px under its title so a row binds tighter than its neighbours. */
+.session-sidebar-panels .schedules-pane .schedules-list {
+  gap: 4px;
+}
+.session-sidebar-panels .schedules-pane .schedules-row.utilities-row {
+  padding-block: 6px;
+}
+.session-sidebar-panels
+  .schedules-pane:not(.workflows-pane, .projects-pane, .extensions-pane)
+  .schedules-row.sidebar-resource-row {
+  padding-block: 8px;
+}
+.session-sidebar-panels .schedules-pane .utilities-row-copy {
+  gap: 2px;
+}
+/* A disabled entry recedes as a whole row instead of wearing a status
+   badge on every line; the tooltip names the state. */
+.session-sidebar-panels .sidebar-resource-row[data-enabled="false"] .sidebar-resource-tag {
+  display: none;
+}
+.session-sidebar-panels .sidebar-resource-row[data-enabled="false"] .schedules-row-copy {
+  opacity: var(--mx-op-disabled);
+}
+/* Single-line resource rows are Sessions rows: 31px tall, the name on one
+   20px line. */
+.session-sidebar-panels .workflows-pane .schedules-row.utilities-row:not(.workflows-agent-summary-row),
+.session-sidebar-panels .projects-pane .schedules-row.utilities-row.projects-row {
+  height: 31px;
+  min-height: 31px;
+  padding-block: 0;
+}
+.session-sidebar-panels
+  .workflows-pane
+  .schedules-row.utilities-row:not(.workflows-agent-summary-row)
+  .utilities-row-copy
+  > small,
+.session-sidebar-panels .projects-pane .schedules-row.utilities-row.projects-row .utilities-row-copy > small {
+  display: none;
+}
+/* A data line sits a size AND an ink step under its title, so the name
+   leads and the model or cadence reads as a caption. It stays on the 13px supporting tier — 12 is reserved for
+   badges (01-tokens.css) — and the faint ink carries the step. The model
+   label's own parts follow that ink instead of the brighter meta ink. */
+.session-sidebar-panels .schedules-pane .utilities-row-copy > small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-supporting);
+}
+.session-sidebar-panels
+  .schedules-pane
+  .utilities-row-copy
+  > small
+  :is(.model-route-label-model, .model-route-label-effort),
+:is(.utility-dock .agent-activity-page, .composer-island-jobs)
+  .schedules-row-copy
+  small
+  :is(.model-route-label-model, .model-route-label-effort) {
+  color: inherit;
+}
+.session-sidebar-panels .schedules-row[draggable="true"] {
+  cursor: grab;
+}
+.session-sidebar-panels .schedules-row[draggable="true"]:active {
+  cursor: grabbing;
+}
+.session-sidebar-panels .schedules-row[data-reordering="true"] {
+  opacity: var(--mx-op-dim);
+}
+/* Accent insertion line with a left dot, same as session rows. */
+.session-sidebar-panels .schedules-row[data-drop-position] {
+  position: relative;
+}
+.session-sidebar-panels .schedules-row[data-drop-position]::before,
+.session-sidebar-panels .schedules-row[data-drop-position]::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: var(--mx-accent);
+}
+.session-sidebar-panels .schedules-row[data-drop-position]::after {
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 1px;
+}
+.session-sidebar-panels .schedules-row[data-drop-position]::before {
+  left: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.session-sidebar-panels .schedules-row[data-drop-position="before"]::after {
+  top: -1px;
+}
+.session-sidebar-panels .schedules-row[data-drop-position="before"]::before {
+  top: -4px;
+}
+.session-sidebar-panels .schedules-row[data-drop-position="after"]::after {
+  bottom: -1px;
+}
+.session-sidebar-panels .schedules-row[data-drop-position="after"]::before {
+  bottom: -4px;
+}
+/* One rail gap between Common Memory and the first project card — the same
+   rhythm the cards keep among themselves. The page's
+   own gap no longer reaches here: the Projects/Workflows section wrapper is
+   a plain block, so without this margin the two cards touched. */
+.session-sidebar-panels .projects-common-instructions {
+  /* Half the rail gap: with the page gap below it, the full step read as a
+     second section break. */
+  margin-bottom: calc(var(--mx-rail-gap) / 2);
+}
+/* 6px slot-to-name gap: the name opens at slot + 22 like a session row. */
+.session-sidebar-panels .schedules-row {
+  gap: 6px;
+  padding: var(--mx-rail-row-padding) var(--mx-rail-gutter);
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-rail-item-surface);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-rail-item-outline);
+  transition: background-color var(--mx-motion-ink);
+}
+/* Two-line rows share a 20px title, 2px gap, and 18px supporting line. */
+.session-sidebar-panels .schedules-row-copy b {
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: 20px;
+}
+.session-sidebar-panels .schedules-row-copy {
+  gap: 2px;
+}
+.session-sidebar-panels .schedules-row-copy small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-supporting);
+  line-height: 18px;
+}
+/* Hover is a background wash only — bumping the inset ring to the -active
+   tint made an outline flash in/out on every pass. The -active ring is reserved for persistent
+   states (.selected) and real input focus. The doubled class keeps the wash
+   one step above .selected, so a hovered selected card still shows it. */
+.session-sidebar-panels .schedules-row.schedules-row:hover {
+  background: var(--mx-hover);
+}
+.session-sidebar-panels .schedules-row.selected {
+  background: var(--mx-pressed);
+  box-shadow: none;
+}
+/* Projects open editors; the current path is not a persistent selection.
+   Hover still acknowledges that the row can be opened. */
+.session-sidebar-panels .projects-pane .projects-row.selected {
+  background: var(--mx-rail-item-surface);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-rail-item-outline);
+}
+.session-sidebar-panels .projects-pane .projects-row:hover {
+  background: var(--mx-hover);
+}
+.session-sidebar-panels .schedules-row:focus-visible,
+.session-sidebar-panels .schedules-row:has(:focus-visible),
+.session-sidebar-panels .projects-pane .projects-row:focus-visible,
+.session-sidebar-panels .projects-pane .projects-row:has(:focus-visible) {
+  outline: 0;
+  box-shadow: var(--mx-list-focus-ring);
+}
+.session-sidebar-panels .schedules-row.utilities-row {
+  width: 100%;
+  align-items: center;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+/* Settings-style resources use one functional glyph, one title/status line,
+   one supporting line, then one trailing chevron. */
+.session-sidebar-panels .utilities-row-copy {
+  gap: 2px;
+}
+.session-sidebar-panels .utilities-row .schedules-row-copy b {
+  line-height: 20px;
+}
+.session-sidebar-panels .sidebar-resource-title {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-sidebar-panels .sidebar-resource-title > b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-sidebar-panels .utilities-row-copy > small {
+  min-height: 16px;
+  display: block;
+  min-width: 0;
+  line-height: 16px;
+  overflow: hidden;
+  color: var(--mx-text-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-sidebar-panels .sidebar-resource-tag,
+.extensions-dialog .sidebar-resource-tag {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: var(--mx-hover);
+  box-shadow: none;
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-regular);
+  line-height: 1;
+  white-space: nowrap;
+}
+.session-sidebar-panels .sidebar-resource-tag[data-tone="warn"],
+.extensions-dialog .sidebar-resource-tag[data-tone="warn"] {
+  color: var(--mx-warning);
+  background: color-mix(in srgb, var(--mx-warning) 8%, var(--mx-bg-base));
+  box-shadow: none;
+}
+.session-sidebar-panels .sidebar-resource-tag[data-tone="danger"],
+.extensions-dialog .sidebar-resource-tag[data-tone="danger"] {
+  color: var(--mx-danger);
+  background: color-mix(in srgb, var(--mx-danger) 8%, var(--mx-bg-base));
+  box-shadow: none;
+}
+.session-sidebar-panels .sidebar-resource-tag[data-tone="ok"],
+.extensions-dialog .sidebar-resource-tag[data-tone="ok"] {
+  color: var(--mx-success);
+  background: color-mix(in srgb, var(--mx-success) 8%, var(--mx-bg-base));
+  box-shadow: none;
+}
+.session-sidebar-panels .sidebar-resource-row {
+  border: 0;
+  font: inherit;
+}
+/* A disabled entry only dims its icon so the list still reads as one column. */
+.session-sidebar-panels .sidebar-resource-row[data-enabled="false"] .sidebar-resource-icon {
+  opacity: var(--mx-op-disabled);
+}
+.session-sidebar-panels .utilities-row-chevron {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  align-self: center;
+  margin-left: auto;
+  /* The 16px chevron centers on the shared trailing line, not on the card's
+     12px gutter edge (which left it 20px in). */
+  margin-right: calc(var(--mx-rail-trailing-center) - var(--mx-rail-gutter) - 8px);
+  color: var(--mx-text-faint);
+  /* A flat row names its affordance under the pointer only. */
+  opacity: 0;
+  transition: opacity var(--mx-motion-ink);
+}
+.session-sidebar-panels .utilities-row:is(:hover, :focus-visible, :focus-within) .utilities-row-chevron {
+  opacity: 1;
+}
+.session-sidebar-panels .agent-route-summary {
+  max-width: 100%;
+  overflow: hidden;
+}
+.session-sidebar-panels .agent-route-summary > .model-route-label {
+  min-width: 0;
+  /* The summary lays out as a block here, so the label is an atomic
+     inline-block: without a cap it grew to its text and the row clipped it
+     mid-word ("XHig") instead of ending it in an ellipsis. */
+  max-width: 100%;
+  vertical-align: top;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-sidebar-panels .utilities-row:hover .utilities-row-chevron {
+  color: var(--mx-text-soft);
+}
+.session-sidebar-panels .row-overflow-trigger {
+  width: var(--mx-control-xs);
+  height: var(--mx-control-xs);
+  border-radius: var(--mx-radius-md);
+}
+/* Agents Dock: session categories lead, then compact role/model/tag rows. */
+.utility-dock .agent-activity-page {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 var(--mx-rail-gutter) 16px;
+  gap: 6px;
+}
+/* The session sidebar's frame: row pills 8px in from the dock edge (their
+   text on the header title's line), 4px top and 12px tail; the dock has no
+   side inset for the gutter to borrow, so the margin stays 0. */
+.utility-dock .schedules-page.agent-activity-page {
+  margin: 0;
+  padding: 4px 8px 12px;
+}
+.utility-dock .agent-group-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+/* The Agents header is the Sessions header (.session-panel-header): its
+   trailing icon lands on the Sessions header's ⋯ axis. */
+html:not([data-easyhub-mobile-tabs]) .utility-dock > .utility-dock-header.session-panel-header {
+  padding-right: 6px;
+}
+/* Agent titles and overflow triggers share the group's inner frame. */
+.utility-dock > .utility-dock-header[data-tab="agents"] {
+  padding-inline: var(--mx-rail-gutter);
+}
+.utility-dock :is(.agent-activity-page, .utility-dock-header) .row-overflow-trigger {
+  width: 24px;
+  height: 24px;
+} /* Secondary group actions reveal without shifting the title. Touch keeps
+   them visible; keyboard focus and an open menu always keep their anchor. */
+@media (hover: hover) {
+  .utility-dock .agent-activity-page .workflows-section-head .row-overflow-trigger {
+    opacity: 0;
+  }
+  .utility-dock .agent-activity-page .workflows-section-head:is(:hover, :focus-within) .row-overflow-trigger,
+  .utility-dock .agent-activity-page .workflows-section-head .row-overflow-trigger[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+.utility-dock .agent-session-heading {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mx-text);
+  text-align: left;
+  cursor: pointer;
+}
+.utility-dock .agent-session-heading h2 {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A group with work in progress shimmers its session name with the shared comet in 22-markdown.css. The
+   shimmer spans go block so a long name still ellipsizes like the plain
+   heading (the glint's copy ellipsizes in its own box). */
+.utility-dock .agent-session-heading h2 [data-component="text-shimmer"],
+.utility-dock .agent-session-heading h2 [data-slot="text-shimmer-char"] {
+  min-width: 0;
+  max-width: 100%;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.utility-dock .agent-session-chevron {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--mx-text-muted);
+  transform: translateY(1px);
+}
+.utility-dock .agent-session-heading:hover .agent-session-chevron {
+  color: var(--mx-text-soft);
+}
+.utility-dock .agent-activity-page > .workflows-models:first-child > .workflows-section-head {
+  margin-top: -6px;
+  padding-top: 0;
+}
+.utility-dock .agent-activity-status {
+  /* Running rows show only the clock; return the removed status-word width to
+     the agent name/tag while retaining a stable right-aligned time column. */
+  min-width: 42px;
+  flex: 0 0 auto;
+  /* The state word ends where the group heading's overflow dots end: the 18px glyph's dots stop 6px inside the 24px trigger,
+     which sits on the page edge, one card gutter outside this column. */
+  margin-right: calc(6px - var(--mx-rail-gutter));
+  display: grid;
+  /* Text-only status column (the row spinner is gone): ONE track, so every
+     card's state word lands on the same right axis. */
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  color: var(--mx-icon-muted);
+}
+.agent-route-summary {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.agent-route-summary > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Keep clocks and state words at the live app's shared weight.
+   The row centers this column across the name and model lines. */
+:is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+/* Match the live app's accent for work in progress. Waiting on its own
+   background work is the same run: same clock, same ink. */
+:is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed:is([data-state="running"], [data-state="waiting"]) {
+  color: var(--mx-text-accent);
+}
+/* Completion notice: an idle row whose session is still unseen reads in the
+   success hue — the hue alone marks it. It fades back to
+   the muted idle tone the moment the session is opened. */
+:is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed[data-state="done"] {
+  color: var(--mx-success);
+}
+/* A cancel is not a completion and not a rest. It never borrows the accented
+   "done" tone or the live running tone: a stopped row reads as stopped. */
+:is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed[data-state="cancelled"] {
+  color: var(--mx-danger);
+}
+/* Delivered but unproven (Windows git-bash survivors): the warning tone says
+   the process could not be confirmed gone, never that the cancel succeeded. */
+:is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed[data-state="cancel-unconfirmed"],
+:is(.utility-dock, .composer-island-jobs) .agent-activity-elapsed[data-state="unconfirmed"] {
+  color: var(--mx-warning);
+}
+/* Agents dock reuses the Workflows rail grammar. */
+.utility-dock .agent-activity-page .workflows-models,
+.utility-dock .agent-activity-page .schedules-list,
+.utility-dock .agent-activity-page .schedules-row {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+/* The section is a grid, and an `auto` track sizes to its widest item — the
+   nowrap session heading. A long title therefore stretched the track past the
+   dock and the cards inherited that width, so the right gutter changed per
+   title. minmax(0, 1fr) pins the
+   track to the dock width; the heading ellipsizes instead of pushing. */
+.utility-dock .agent-activity-page .workflows-models {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+.utility-dock .agent-activity-page .schedules-list {
+  gap: var(--mx-rail-list-gap);
+}
+.utility-dock .agent-activity-page .schedules-row {
+  gap: 8px;
+  padding: var(--mx-rail-row-padding) var(--mx-rail-gutter);
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-rail-item-surface);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-rail-item-outline);
+}
+.utility-dock .agent-activity-page :is(.agent-session-heading, .agent-pool-row) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.utility-dock .agent-activity-page .agent-pool-row {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.utility-dock .agent-activity-page .agent-pool-row:disabled {
+  cursor: default;
+}
+/* The row keeps its click cursor — opening is still the primary gesture — and
+   only fades while it is being dragged into the workspace. */
+.utility-dock .agent-activity-page .agent-pool-row[data-dragging="true"] {
+  opacity: var(--mx-op-dim);
+}
+/* Work rows: the brand mark grows into the contacts' visual family (bare,
+   silver); the row keeps its original two lines and trailing state. */
+.utility-dock .agent-activity-page .agent-pool-row {
+  align-items: center;
+}
+.utility-dock .agent-activity-page .agent-pool-row > .sidebar-resource-icon {
+  width: var(--agent-brand-size, 24px);
+  height: var(--agent-brand-size, 24px);
+  flex: 0 0 var(--agent-brand-size, 24px);
+  color: var(--mx-text-soft);
+}
+.utility-dock .agent-activity-page .agent-pool-row > .sidebar-resource-icon > svg {
+  width: 100%;
+  height: 100%;
+}
+.utility-dock .agent-activity-page .agent-pool-heading {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+/* Agent rows (AgentPoolRow) share their list's columns — mark, name over
+   model, step progress, state — so the step mark sits at the same place in
+   every row. The progress column exists while a listed agent has steps. */
+.agent-pool-list {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.agent-pool-list:has(.agent-todo-mark) {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+}
+.agent-pool-list:not(:has(.agent-todo-mark)) .agent-pool-progress {
+  display: none;
+}
+.agent-pool-list > .agent-pool-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+}
+.agent-pool-progress {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.utility-dock .agent-activity-page .agent-pool-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.utility-dock .agent-activity-page .schedules-row:hover {
+  background: var(--mx-hover);
+}
+.utility-dock .agent-activity-page .schedules-row-copy b {
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: 20px;
+}
+:is(.utility-dock .agent-activity-page, .composer-island-jobs) .schedules-row-copy small {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-supporting);
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Agent rows inherit the same padding and list gap as the other rail pages. */
+.utility-dock .agent-activity-page .schedules-row-copy {
+  gap: 2px;
+}
+.utility-dock .agent-chat-row {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  border-radius: var(--mx-radius-lg);
+}
+/* The session sidebar's row states (.session-sidebar .session-row): hover
+   fill, the focused tab's pressed fill, opaque tones in light, and the
+   neutral inner focus line instead of an outline. */
+.utility-dock .agent-chat-row {
+  transition: background-color var(--mx-motion-ink);
+}
+.utility-dock .agent-chat-row:hover {
+  background: var(--mx-hover);
+}
+.utility-dock .agent-chat-row.selected {
+  background: var(--mx-pressed);
+}
+:root[data-easyhub-theme="light"] .utility-dock .agent-chat-row:hover {
+  background: var(--mx-hover-opaque);
+}
+:root[data-easyhub-theme="light"] .utility-dock .agent-chat-row.selected {
+  background: var(--mx-pressed-opaque);
+}
+.utility-dock .agent-chat-row:has(> .agent-chat-row-main:focus-visible) {
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* Two lines in the sidebar's row grammar: the session row's 8px/12px inset
+   and 8px gap, the rail rows' 6px block padding. */
+.utility-dock .agent-chat-row-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px 10px 8px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.utility-dock .agent-chat-row-main:disabled {
+  cursor: default;
+}
+.utility-dock .agent-chat-row-main:focus-visible {
+  outline: none;
+}
+.utility-dock .agent-chat-row-main[data-dragging="true"] {
+  opacity: var(--mx-op-dim);
+}
+/* Contacts, messenger style. Silver throughout: only a failure mark is red.
+   The avatar is the bare mark, sized so a two-line row stays near the
+   sidebar's row height. */
+.utility-dock .agent-chat-avatar {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  /* No disc: the mark itself fills the avatar box, silver. */
+  color: var(--mx-text-soft);
+}
+.utility-dock .agent-activity-page .agent-chat-avatar > .sidebar-resource-icon {
+  width: 75%;
+  height: 75%;
+  flex: none;
+  color: inherit;
+}
+.utility-dock .agent-chat-body {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.utility-dock .agent-chat-title {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--mx-row-title-ink);
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.utility-dock .agent-chat-row:is(.selected, :hover, :focus-within) .agent-chat-title {
+  color: var(--mx-row-title-ink-active);
+}
+.utility-dock .agent-chat-time {
+  flex: none;
+  margin-left: auto;
+  color: var(--mx-text-time);
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-regular);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.utility-dock .agent-chat-preview {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-supporting);
+  line-height: var(--mx-line-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The status slot: exactly one of failure mark, spinner or unread count, at
+   the trailing edge under the time. */
+.utility-dock .agent-chat-status {
+  min-width: var(--mx-line-meta);
+  height: var(--mx-line-meta);
+  flex: none;
+  margin-left: auto;
+  display: inline-grid;
+  place-items: center;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.utility-dock .agent-chat-status[data-kind="error"] {
+  color: var(--mx-danger);
+}
+.utility-dock .agent-chat-status[data-kind="unread"] {
+  padding: 0 5px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-text-soft);
+  color: var(--mx-bg-base);
+}
+/* Count pills (a contact's unread count, a Lead row's member count): the
+   digits centre optically. A Latin UI face sets them, so the Korean face's
+   tall ascent cannot push them high, and line-height 1 leaves no half-leading
+   to ride on. */
+.utility-dock .agent-chat-status[data-kind="unread"],
+.utility-dock .agent-activity-page .dock-review-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  font-family: "Segoe UI", -apple-system, system-ui, var(--mx-font-sans);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+/* Contacts lead the list: Mixy, then each agent, one home thread per row. */
+.utility-dock .agent-contact-list {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.utility-dock .agent-chat-avatar {
+  position: relative;
+}
+/* KakaoTalk's desktop chat list (design/mockups/agents-pane): a 46px face,
+   the pup contained in it (viewBox cropped to the drawn pixels), top-aligned
+   with the name line; the row is a full-bleed square band across the pane
+   with a 20px left inset. Line one: bold name + muted time top-right; then
+   the preview, up to two lines, with the status pill under the time. A
+   name-only row (no messages yet) centres its name against the face. The
+   phone rule (07-mobile-chrome) only swaps the size variables. */
+.utility-dock .agent-chat-row[data-kind="contact"] {
+  /* 3px a mascot cell. */
+  --agent-contact-avatar-size: 48px;
+  --agent-contact-padding: 6px 8px 6px 10px;
+  --agent-contact-gap: 8px;
+  /* The app's own scale: name = UI size, time = meta size, the preview one
+     step under it (KakaoTalk PC's 12px), each on a fixed line so every row is
+     the same height and a line holds more of the message. */
+  --agent-contact-name: var(--mx-font-ui);
+  --agent-contact-name-line: var(--mx-line-ui);
+  --agent-contact-preview: var(--mx-font-micro);
+  --agent-contact-preview-line: var(--mx-line-micro);
+  /* The full text block (name + the preview's two reserved lines) plus the
+     6px block padding: a name-only row is as tall as every other row. */
+  --agent-contact-min-height: calc(var(--agent-contact-name-line) + 2 * var(--agent-contact-preview-line) + 12px);
+  --agent-contact-time: var(--agent-contact-preview);
+  /* Fits the widest COMPACT time label of the locale ("오후 12:59", "어제",
+     "12월 28일"), measured once in em of the time size with tabular figures
+     (agent-chat-summary.ts); an older numeric date wraps inside it. */
+  --agent-contact-side: max(calc(var(--agent-contact-time) * var(--agent-contact-time-ems, 4.6)), 28px);
+}
+.utility-dock .agent-chat-row[data-kind="contact"] > .agent-chat-row-main {
+  min-height: var(--agent-contact-min-height);
+  display: grid;
+  grid-template-columns: var(--agent-contact-avatar-size) minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--agent-contact-gap);
+  padding: var(--agent-contact-padding);
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-chat-avatar {
+  width: var(--agent-contact-avatar-size);
+  height: var(--agent-contact-avatar-size);
+}
+/* A switched-off bot stays listed, dimmed. */
+.utility-dock .agent-chat-row[data-agent-disabled="true"] > .agent-chat-row-main {
+  opacity: 0.55;
+}
+/* The text block: name | time, preview | status; the right column is always
+   reserved. The block always holds the name plus two preview lines, so the
+   row never changes height, and the lines actually shown centre inside it:
+   a one-line preview no longer leaves an empty line under the text. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-body {
+  display: grid;
+  /* The right column is as wide as its actual time/status, not a reserved
+     width: the name takes everything up to it. */
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  align-items: start;
+  align-content: center;
+  min-height: calc(var(--agent-contact-name-line) + 2 * var(--agent-contact-preview-line));
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-body > .agent-chat-title {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: baseline;
+  font-size: var(--agent-contact-name);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--agent-contact-name-line);
+}
+/* The right column: one stack of time then status, hugging the top, so the
+   time sits on the name line and a status badge just under it. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: start;
+  justify-self: end;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  /* Zero height: the status badge hangs under the time inside the block's
+     two-line floor, but never sizes the grid rows. Taller than a one-line
+     preview, it pushed the rows apart and moved the name when a turn started. */
+  height: 0;
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-chat-time {
+  margin: 0;
+  font-size: var(--agent-contact-time);
+  line-height: var(--agent-contact-name-line);
+}
+/* Unread: the time takes the accent, as a messenger marks a new message —
+   keyed off the row's own flag, since a running/attention/error badge takes
+   the status slot while the thread is still unread. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside[data-unread="true"] > .agent-chat-time {
+  color: var(--mx-accent);
+}
+/* A pinned Lead's mark: a quiet pin just before the time, on the name line;
+   the status stays under them. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside:has(> .agent-lead-pin) {
+  display: grid;
+  grid-template-columns: auto auto;
+  column-gap: 4px;
+  justify-items: end;
+  /* The pin and its gap come on top of the time column. */
+  max-width: calc(var(--agent-contact-side) + 14px);
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-lead-pin {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: center;
+  display: inline-flex;
+  color: var(--mx-text-faint);
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside:has(> .agent-lead-pin) > .agent-chat-time {
+  grid-column: 2;
+  grid-row: 1;
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside:has(> .agent-lead-pin) > .agent-chat-status {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+/* The name is one line; the preview up to two (KakaoTalk), both inside the
+   text column — never under the time/status column. The preview swaps
+   between the last message and "Working" as a turn starts and ends, and the
+   badge padding below moves its wrap; the body's fixed two-line floor above
+   keeps the row height steady while the preview itself sizes to its lines. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-body > .agent-chat-preview {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+  max-height: calc(2 * var(--agent-contact-preview-line));
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--mx-text-muted);
+  font-size: var(--agent-contact-preview);
+  line-height: var(--agent-contact-preview-line);
+}
+/* The time stays on the name line, so the preview takes the row's full width
+   under it; a status badge (unread count, spinner) sits under the time and
+   the preview only keeps clear of the badge, not the whole time column. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-body > .agent-chat-preview {
+  grid-column: 1 / -1;
+}
+.utility-dock
+  .agent-chat-row[data-kind="contact"]
+  .agent-contact-body:has(> .agent-contact-aside[data-has-status="true"])
+  > .agent-chat-preview {
+  padding-inline-end: 28px;
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-body {
+  min-width: 0;
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside {
+  min-width: 0;
+  max-width: var(--agent-contact-side);
+  white-space: nowrap;
+}
+/* The rare previous-year date wraps inside the compact column. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-chat-time {
+  max-width: 100%;
+  white-space: normal;
+  text-align: right;
+}
+/* A narrow pane (about 250px and under) gives the text its room back: the
+   face drops to the two text lines' height. */
+.utility-dock .agent-contact-list {
+  container-type: inline-size;
+}
+@container (max-width: 280px) {
+  .utility-dock .agent-chat-row[data-kind="contact"] {
+    --agent-contact-avatar-size: 32px;
+  }
+}
+/* One status (attention > error > running > unread); "99+" fits the compact
+   time column, so it never reaches the preview. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-chat-status {
+  min-width: 18px;
+  height: 18px;
+  margin: 0;
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-chat-status[data-kind="unread"] {
+  box-sizing: border-box;
+  padding: 0 5px;
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-semibold);
+  white-space: nowrap;
+}
+/* Failed: a filled "!" pill in the count's shape, red. Waiting on the user
+   shows the shared amber glyph (session-status.css) instead. */
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-chat-status[data-kind="error"] {
+  /* The running spinner's size (14px): the mark does not outgrow the slot. */
+  min-width: 14px;
+  height: 14px;
+  font-size: 10px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-bg-base);
+  font-weight: var(--mx-weight-strong);
+  line-height: 1;
+}
+.utility-dock .agent-chat-row[data-kind="contact"] .agent-contact-aside > .agent-chat-status[data-kind="error"] {
+  background: var(--mx-danger);
+}
+/* A group room's member count beside its name, quiet; a long name ellipsizes
+   before it, so the count always shows. */
+.utility-dock .agent-room-title {
+  display: flex;
+  align-items: baseline;
+}
+.utility-dock .agent-room-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.utility-dock .agent-room-member-count {
+  flex: none;
+  margin-left: 4px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  font-variant-numeric: tabular-nums;
+}
+/* Unread: a stronger name and a brighter preview; the count pill is the status. */
+.utility-dock .agent-chat-row:has(.agent-chat-status[data-kind="unread"]) .agent-chat-title {
+  font-weight: var(--mx-weight-strong);
+}
+.utility-dock .agent-chat-row:has(.agent-chat-status[data-kind="unread"]) .agent-chat-preview {
+  color: var(--mx-text-soft);
+}
+.utility-dock .agent-chat-avatar > .agent-contact-mascot {
+  width: 100%;
+  height: 100%;
+}
+.utility-dock .agent-activity-page .agent-chat-avatar > .sidebar-resource-icon > svg {
+  width: 100%;
+  height: 100%;
+}
+/* Mixy's badge: a filled silver star on a disc, on the avatar's lower edge. */
+.utility-dock .agent-contact-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 12px;
+  height: 12px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  /* Legible without a disc: a 2px ring in the pane's own background. */
+  background: var(--mx-bg-layer-2);
+  box-shadow: 0 0 0 2px var(--mx-window-band);
+  /* Deliberate exception to silver icons: Mixy's star is the mascot
+     palette's yellow. */
+  color: var(--mx-chart-gold);
+}
+/* A Lead's face is its provider's mark: a faint tinted plate filling the
+   avatar box, the icon centred. Tints come from tokens, so every skin reads. */
+.utility-dock .agent-chat-row[data-agent-lead] .agent-chat-avatar {
+  /* Not part of the row's open area: pointers fall through to the sub-agent
+     toggle laid over it, or to the plain row (default cursor, no open). */
+  pointer-events: none;
+}
+/* A Lead's mark sits on a faint plate in full ink; its sub-agents below keep
+   the bare mark, so the plate alone tells the Lead (design/mockups/
+   agent-subtree-distinction). */
+.utility-dock .agent-lead-plate {
+  width: calc(var(--agent-contact-avatar-size) * 0.833);
+  height: calc(var(--agent-contact-avatar-size) * 0.833);
+  display: grid;
+  place-items: center;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.utility-dock .agent-lead-plate > svg {
+  width: calc(var(--agent-contact-avatar-size) * 0.54);
+  height: calc(var(--agent-contact-avatar-size) * 0.54);
+}
+/* Work sessions follow the contacts after one hairline, no heading; the same
+   hairline sets Mixy (pinned on top) apart from the other bots. */
+.utility-dock :is(.agent-chat-divider, .agent-contact-divider) {
+  align-self: stretch;
+  height: 0;
+  margin: 6px 8px;
+  border: 0;
+  border-radius: 0;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+/* The header search filters in place: the rail's search field look. */
+.utility-dock .agent-pane-search,
+.studio-panel .agent-pane-search {
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--mx-control-xs);
+  margin: 0 0 4px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-1);
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-supporting);
+  outline: 0;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-rail-item-outline);
+}
+.utility-dock .agent-group-toolbar.session-panel-header-actions {
+  justify-content: flex-end;
+}
+/* Workflow settings sub-sections read as sidebar section headings on the 6px line,
+   with a real section break above each one. */
+.session-sidebar-panels .workflows-models {
+  gap: 2px;
+}
+.session-sidebar-panels .workflows-models > p {
+  display: none;
+}
+.session-sidebar-panels .workflows-models h2 {
+  /* The shared category heading height (.sidebar-recent-heading). */
+  height: 28px;
+  /* With the page's 8px gap: the shared 12px band after an open list. */
+  margin: 4px 0 0;
+  /* Bare section h2 (Default agents) walks the SAME gutter axis and ramp as
+     the wrapped section heads — it sat at 14px on the 6px line while its
+     siblings moved to 13px on the 14px gutter. */
+  padding: 0 var(--mx-rail-gutter);
+  display: flex;
+  align-items: center;
+  /* The rail's group label (--mx-rail-label-*, 01-tokens.css). */
+  color: var(--mx-rail-label-ink);
+  font-size: var(--mx-rail-label-size);
+  font-weight: var(--mx-rail-label-weight);
+  letter-spacing: 0;
+  line-height: var(--mx-line-ui);
+}
+/* First category under the panel header (measured live): the 32px head
+   centers a 20px text line, so the first label sat 12+6=18px under the
+   header hairline while every BOX opens on the 12px rhythm — and only 8px
+   above its own list. Pull exactly the
+   internal centering slack so the first category TEXT sits on the same
+   12px line; spacing below and every later section stay untouched. */
+.sidebar.session-sidebar > .session-sidebar-scroll > .sidebar-recent:first-child > .sidebar-recent-heading:first-child {
+  margin-top: -6px;
+}
+.session-sidebar-panels .workflows-packs > .workflows-section-head {
+  padding-top: 0;
+}
+.session-sidebar-panels .workflows-section-head {
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 0;
+}
+.session-sidebar-panels .workflows-section-head h2 {
+  flex: 1;
+  margin: 0;
+}
+.session-sidebar-panels .workflows-section-head > .schedules-new {
+  margin-right: calc(var(--mx-rail-trailing-center, 20px) - 14px);
+}
+/* Workflow and agent lists share the same two-line summary row. Model, effort,
+   and fast are edited only in the overflow-owned dialog. */
+.session-sidebar-panels .workflows-agent-summary-row > .row-overflow {
+  align-self: center;
+}
+.sidebar-collapsed .sidebar.session-sidebar {
+  width: 0;
+  min-width: 0;
+  max-width: 0;
+  flex: 0 0 0px;
+  flex-basis: 0px;
+  margin: 0;
+  padding-inline: 0;
+  border: 0;
+  visibility: hidden;
+  pointer-events: none;
+  box-shadow: none;
+}
+/* Phone drawer scrim: only the narrow-viewport media query displays it. */
+.sidebar-backdrop {
+  display: none;
+}
+.session-sidebar .task-link,
+.session-sidebar .session-row {
+  --session-row-action-surface: var(--mx-window-band);
+  position: relative;
+  /* Grok-web rail rhythm: 36px rows breathe like grok.com's nav; a 32px
+     row density reads packed next to it. */
+  height: 36px;
+  min-height: 36px;
+  gap: 8px;
+  padding: 0 var(--mx-rail-gutter);
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  background: transparent;
+  transition: background-color var(--mx-motion-ink);
+}
+.session-row-main {
+  min-width: 0;
+  overflow: hidden;
+  height: 100%;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.session-row[data-dragging="true"],
+.session-row[data-dragging="true"] .session-row-main {
+  cursor: grabbing;
+}
+.session-row-actions {
+  position: absolute;
+  z-index: 3;
+  top: 50%;
+  transform: translateY(-50%);
+  /* The last 24px button's center sits on the shared trailing centerline on
+     every row, the axis of the panel header's "+"; a dot or status hides
+     under it (11-sidebar-usage.css). */
+  right: calc(var(--mx-rail-trailing-center, 20px) - 12px);
+  height: 24px;
+  padding-left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  background: transparent;
+  pointer-events: none;
+}
+.session-row-action {
+  position: relative;
+  z-index: 1;
+  width: var(--mx-control-xs);
+  height: var(--mx-control-xs);
+  flex: 0 0 var(--mx-control-xs);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon-muted);
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+}
+.session-row:hover .session-row-action,
+/* Keyboard-only focus reveal: plain click focus kept the SELECTED row's
+   archive/delete cluster visible without hover. */
+.session-row:has(:focus-visible) .session-row-action,
+.session-row-action:focus-visible,
+.session-row.confirming-delete .session-row-action {
+  color: var(--mx-icon);
+  opacity: 1;
+  pointer-events: auto;
+}
+.session-row:hover .session-row-actions,
+.session-row:has(:focus-visible) .session-row-actions,
+.session-row.confirming-delete .session-row-actions {
+  background: linear-gradient(
+    to right,
+    transparent 0,
+    var(--session-row-action-surface) 10px,
+    var(--session-row-action-surface) 100%
+  );
+  pointer-events: auto;
+}
+.session-row-action:hover {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+.session-row-delete:hover,
+.session-row-delete-confirm:hover {
+  color: var(--mx-danger);
+}
+.session-row-action:disabled {
+  opacity: var(--mx-op-disabled);
+  pointer-events: none;
+}
+/* Archive carries the red tone; restore stays neutral. */
+.session-row-action.session-row-archive {
+  color: var(--mx-danger);
+}
+.session-row:hover .session-row-action.session-row-archive,
+.session-row:has(:focus-visible) .session-row-action.session-row-archive {
+  color: var(--mx-danger);
+  opacity: 1;
+}
+.session-row-action.session-row-archive:hover {
+  color: var(--mx-danger);
+  opacity: 1;
+}
+/* Favorite star: same 24px hit area, 14px glyph and reveal as the archive
+   button, in the full icon ink on row hover/focus. It is hidden at rest even
+   for a favorite (the Favorites section is the indicator); a favorite's star
+   is filled in the accent while revealed. */
+.session-row:hover .session-row-action.session-row-favorite,
+.session-row:has(:focus-visible) .session-row-action.session-row-favorite {
+  color: var(--mx-icon);
+  opacity: 1;
+}
+.session-row-action.session-row-favorite:hover {
+  color: var(--mx-text);
+  opacity: 1;
+}
+.session-row:hover .session-row-action.session-row-favorite.active,
+.session-row:has(:focus-visible) .session-row-action.session-row-favorite.active,
+.session-row-action.session-row-favorite.active:hover {
+  color: var(--mx-accent);
+}
+.session-row-action.session-row-favorite svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+}
+/* While an action cluster is revealed (star+archive, restore+delete, or the
+   delete confirmation, which is always shown) the title ends before its
+   buttons with a real ellipsis. At rest the row is untouched. */
+.session-row:hover:has(.session-row-action) .session-row-copy,
+.session-row:has(:focus-visible):has(.session-row-action) .session-row-copy,
+.session-row.confirming-delete:has(.session-row-action) .session-row-copy {
+  padding-right: 52px;
+}
+.session-row:hover:has(.session-row-action) .session-row-copy b,
+.session-row:has(:focus-visible):has(.session-row-action) .session-row-copy b,
+.session-row.confirming-delete:has(.session-row-action) .session-row-copy b {
+  text-overflow: ellipsis;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.session-row-action.session-row-restore {
+  color: var(--mx-icon);
+}
+.session-row-action.session-row-restore:hover {
+  color: var(--mx-text);
+}
+/* Delete-only row action (rename menu removed): the trash glyph reads as a
+   destructive affordance, so it carries the danger tone at rest and full
+   danger on hover. */
+.session-row-action.session-row-delete {
+  color: var(--mx-danger);
+  opacity: 0;
+}
+.session-row:hover .session-row-action.session-row-delete,
+.session-row:has(:focus-visible) .session-row-action.session-row-delete {
+  /* Full danger tone the moment the ROW is hovered — the generic action rule
+     above would otherwise keep it grey until the icon itself is hovered. */
+  color: var(--mx-danger);
+  opacity: 1;
+}
+.session-row-action.session-row-delete:hover {
+  color: var(--mx-danger);
+  opacity: 1;
+}
+.session-title-input {
+  position: absolute;
+  /* Centered in the 31px row and starting on the row's own text line: the
+     old 6px/10px insets with a fixed 24px height hung 5px below the row and
+     began 8px right of the title. The
+     2px left inset plus the 6px inner padding lands the caret on the 8px
+     title inset. */
+  top: 50%;
+  right: 8px;
+  left: 2px;
+  transform: translateY(-50%);
+  min-width: 0;
+  width: auto;
+  height: 24px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  /* Inline inputs focus with a 1px border-focus ring. */
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 0;
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-1);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  visibility: hidden;
+  pointer-events: none;
+}
+.session-row.editing .session-title-input {
+  visibility: visible;
+  pointer-events: auto;
+}
+.session-row.editing .session-row-main,
+.session-row.editing .session-row-actions {
+  visibility: hidden;
+  pointer-events: none;
+}
+.session-title-input[aria-invalid="true"] {
+  outline-color: var(--mx-danger);
+}
+/* No blue ring on list rows; keyboard focus uses the neutral inner line. */
+.session-sidebar .session-row-main:focus-visible {
+  outline: none;
+}
+.session-sidebar .session-row:has(.session-row-main:focus-visible) {
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* Rows and list surfaces show no blue Tab outline, but the sweep must not
+   swallow real controls — keyboard users need to see where focus is. Narrowed to non-control focus targets: every control that
+   wants no ring (rail buttons, menu items, composer ghost triggers, the SCM
+   commit button…) still opts out locally, and the canonical
+   `button:focus-visible` ring at the top of this sheet covers the rest. */
+:focus-visible:not(button, input, textarea, select, a) {
+  outline: none !important;
+}
+.effort-control .mx-select-trigger:focus-visible,
+.send-button:focus-visible {
+  box-shadow: none;
+}
+/* Double-click rename: the editor replaces the row button, so the row itself
+   must center the 24px input inside its 36px height and keep the focus ring
+   clear of the rail edges. */
+.session-row.editing {
+  padding: 0 var(--mx-rail-gutter) 0 0;
+}
+.session-sidebar .task-link {
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  cursor: pointer;
+}
+.session-sidebar .task-link:hover,
+.session-sidebar .session-row:hover {
+  --session-row-action-surface: var(--mx-bg-layer-1);
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.session-sidebar .session-row.selected {
+  --session-row-action-surface: var(--mx-bg-layer-2);
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+  /* Fill only, like the rail tile: a hairline around a one-line row read as
+     a boxed field. */
+  box-shadow: none;
+}
+/* Idle titles rest one ink step under the selected row's full ink — the
+   shared list-row roles (01-tokens.css). */
+.session-sidebar .session-row-copy b {
+  color: var(--mx-row-title-ink);
+}
+.session-sidebar .session-row:is(.selected, :hover) .session-row-copy b {
+  color: var(--mx-row-title-ink-active);
+}
+/* Every other rail list walks the same roles: title, then its supporting
+   line (description, path, model) one step under it. */
+.session-sidebar-panels .schedules-row-copy b,
+.utility-dock .agent-activity-page .schedules-row-copy b {
+  color: var(--mx-row-title-ink);
+}
+.session-sidebar-panels .schedules-row:is(.selected, :hover, :focus-visible) .schedules-row-copy b,
+.utility-dock .agent-activity-page .schedules-row:is(:hover, :focus-visible) .schedules-row-copy b {
+  color: var(--mx-row-title-ink-active);
+}
+/* Light rows: translucent hover/pressed backgrounds under OPAQUE action
+   gradients rendered a visible rectangle around the row actions. Use opaque
+   tones (light interaction tokens) and keep the action surface identical to
+   the row surface. */
+:root[data-easyhub-theme="light"] .session-sidebar .task-link:hover,
+:root[data-easyhub-theme="light"] .session-sidebar .session-row:hover {
+  --session-row-action-surface: var(--mx-hover-opaque);
+  background: var(--mx-hover-opaque);
+}
+:root[data-easyhub-theme="light"] .session-sidebar .session-row.selected {
+  --session-row-action-surface: var(--mx-pressed-opaque);
+  background: var(--mx-pressed-opaque);
+}
+/* The Agents pane scrolls exactly like the session sidebar: same gutter,
+   same edge fades (its margin is reset with its padding below). */
+.session-sidebar-scroll,
+.utility-dock .agent-activity-page {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  /* The track occupies the sidebar's existing 8px right inset instead of
+     taking another column away from every row. It can only give back what the
+     engine actually reserved: with overlay scrollbars the reserve is 0, and a
+     static -8px there slid every row (and its unread dot) 8px right of the
+     header "+" that sits outside this scroller. */
+  margin-right: calc(-1 * var(--mx-scrollbar-gutter));
+  /* Rows dissolve at whichever edge has more to scroll, like the transcript's
+     top edge. The fade lengths follow the position scroll-progress.ts
+     writes: 0 at an end the list rests on, 20px once there is content past
+     that edge; a list that cannot scroll keeps both at 0. */
+  /* A page's pinned control (view switcher or search field) is a child of
+     this scroller, so the mask would fade it too. --sidebar-pin-clear is the
+     scroller's inset plus that control's height: the mask stays fully opaque
+     down to it and the top fade starts right below it. */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 var(--sidebar-pin-clear, 0px),
+    transparent var(--sidebar-pin-clear, 0px),
+    #000 calc(var(--sidebar-pin-clear, 0px) + var(--sidebar-fade-top)),
+    #000 calc(100% - var(--sidebar-fade-bottom)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 var(--sidebar-pin-clear, 0px),
+    transparent var(--sidebar-pin-clear, 0px),
+    #000 calc(var(--sidebar-pin-clear, 0px) + var(--sidebar-fade-top)),
+    #000 calc(100% - var(--sidebar-fade-bottom)),
+    transparent 100%
+  );
+}
+/* Top grows over the first 4% of the scroll, bottom shrinks over the last 4%
+   (0 for a list that cannot scroll). The session panel's column and lists
+   fade by the same lengths (session-rail.css). */
+.session-sidebar-scroll,
+.utility-dock .agent-activity-page,
+.session-rail-body,
+.session-rail-bd[data-scroll] {
+  --sidebar-fade-top: calc(
+    20px *
+    clamp(0, var(--mx-scroll-top) / max(var(--mx-scroll-max), 1) / 0.04, 1) *
+    min(var(--mx-scroll-max), 1)
+  );
+  --sidebar-fade-bottom: calc(
+    20px *
+    clamp(0, (1 - var(--mx-scroll-top) / max(var(--mx-scroll-max), 1)) / 0.04, 1) *
+    min(var(--mx-scroll-max), 1)
+  );
+}
+/* Only the active page's pinned control counts (inactive panes stay mounted
+   but hidden). Each value is the container's top inset (4px desktop, 12px
+   phone) plus the control's height. */
+.session-sidebar-panels:has(.schedules-pane[data-surface-active="true"] > .schedules-page > .sidebar-section-toolbar) {
+  --sidebar-pin-clear: 34px;
+}
+.session-sidebar-panels:has(.schedules-pane[data-surface-active="true"] > .schedules-page > .schedules-search) {
+  --sidebar-pin-clear: 32px;
+}
+html[data-easyhub-mobile-tabs]
+  .session-sidebar-panels:has(
+    .schedules-pane[data-surface-active="true"] > .schedules-page > .sidebar-section-toolbar
+  ) {
+  --sidebar-pin-clear: calc(var(--mx-touch-min) + 17px);
+}
+html[data-easyhub-mobile-tabs]
+  .session-sidebar-panels:has(.schedules-pane[data-surface-active="true"] > .schedules-page > .schedules-search) {
+  --sidebar-pin-clear: calc(var(--mx-touch) + 12px);
+}
+/* --sidebar-fade-top/-bottom are registered in font-faces.css. */
+/* SessionSidebar preserves the first visible keyed row when activity-order
+   inserts above it. Native anchoring would apply a second, browser-dependent
+   correction and recreate the visible jump. Other rail panels keep native
+   anchoring because they do not use the keyed session-row compensation. */
+.session-sidebar-sessions > .session-sidebar-scroll {
+  overflow-anchor: none;
+}
+.sidebar-recent {
+  display: grid;
+  /* One shrinkable column: a long nowrap title must truncate, not widen the
+     track past the rail. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+}
+/* Row text shares the category label's left line; the row pill reaches 8px
+   past it on the left (its inner inset), the trailing edge is unchanged. */
+.session-sidebar-sessions .sidebar-recent > .session-list,
+.studio-panel .sidebar-recent > .session-list {
+  margin-left: -8px;
+}
+/* Sibling sections stay distinct without opening an oversized empty band. */
+.session-sidebar-scroll > .sidebar-recent + .sidebar-recent,
+.studio-panel > .sidebar-recent + .sidebar-recent {
+  margin-top: 2px;
+}
+/* Every open list ends with the same gap before the next category, whatever
+   the category order; collapsed headings stay stacked. The wide band is what
+   separates categories from rows (full-ink labels; a muted label read as a
+   row's supporting line in the two-line panels). */
+.session-sidebar-scroll > .sidebar-recent:has(> .session-list) + .sidebar-recent,
+.studio-panel > .sidebar-recent:has(> .session-list) + .sidebar-recent {
+  margin-top: 12px;
+}
+/* The Sessions surface: the scroller owns the 12px top inset below the
+   header's creation action. */
+.session-sidebar-sessions {
+  display: flex;
+  flex-direction: column;
+}
+.session-sidebar-sessions > .session-sidebar-scroll {
+  padding-top: var(--mx-rail-panel-content-top);
+}
+/* The header's scroll fade, as the launcher block drew it: 12px of the rail
+   background over the list's first 12px of scroll, hidden at rest. The
+   surface is already absolutely positioned, so it anchors the fade. */
+.session-sidebar-sessions > .session-sidebar-top-fade {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 12px;
+  background: linear-gradient(var(--mx-rail-pin-bg), transparent);
+  pointer-events: none;
+  --mx-scroll-top: inherit;
+  opacity: clamp(0, var(--mx-scroll-top) / 12, 1);
+}
+.sidebar-recent-heading {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  /* EXACTLY the row-pill inset (6px): session titles render at the same 6px
+     inside their pills, so header and titles share one left line. */
+  padding: 0 6px;
+  /* The rail's group label (--mx-rail-label-*, 01-tokens.css). */
+  color: var(--mx-rail-label-ink);
+  font-size: var(--mx-rail-label-size);
+  font-weight: var(--mx-rail-label-weight);
+  letter-spacing: 0;
+  line-height: var(--mx-line-ui);
+}
+.sidebar-recent-heading > span {
+  min-width: 0;
+  flex: 1;
+}
+.sidebar-recent-heading > small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+/* AFTER the base heading rules on purpose: the collapsible variant must win
+   order-dependent overrides. Same quiet label tier as the base heading above. */
+.sidebar-recent-heading.sidebar-heading-toggle {
+  position: relative;
+  height: 28px;
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: var(--mx-rail-label-size);
+  font-weight: var(--mx-rail-label-weight);
+  line-height: var(--mx-line-ui);
+  letter-spacing: 0;
+  color: var(--mx-rail-label-ink);
+  text-align: left;
+  cursor: pointer;
+}
+.sidebar-recent-heading.sidebar-heading-toggle:focus-visible {
+  outline: none;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-hover);
+  box-shadow: var(--mx-list-focus-ring);
+}
+.sidebar-recent-heading.sidebar-heading-toggle > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-recent-heading.sidebar-heading-toggle svg {
+  color: var(--mx-text-muted);
+  flex: 0 0 auto;
+  transform: translateY(1px);
+}
+.sidebar-category-header {
+  position: relative;
+  min-width: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+}
+.sidebar-category-header > .sidebar-heading-toggle {
+  position: static;
+  min-width: 0;
+  width: auto;
+  flex: 1 1 auto;
+}
+.sidebar-category-header > .row-overflow .row-overflow-trigger {
+  width: 28px;
+  height: 28px;
+  margin-right: calc(var(--mx-rail-trailing-center, 20px) - 14px);
+}
+/* Header actions appear on hover, keyboard focus or while their menu is open;
+   the slot keeps its width so the title never shifts. Touch has no hover, so
+   the ⋯ stays hidden there and a long-press on the header opens its menu
+   (touch-gestures.ts turns it into the contextmenu rowOverflowHostProps owns);
+   the header's status keeps the slot to itself. */
+@media (hover: none) {
+  .sidebar-category-header > .row-overflow .row-overflow-trigger {
+    visibility: hidden;
+  }
+}
+@media (hover: hover) {
+  .sidebar-category-header > .row-overflow .row-overflow-trigger {
+    opacity: 0;
+  }
+  .sidebar-category-header:hover > .row-overflow .row-overflow-trigger,
+  .sidebar-category-header:focus-within > .row-overflow .row-overflow-trigger,
+  .sidebar-category-header > .row-overflow .row-overflow-trigger[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+/* Projects section: a folder row per project. The row is the drag handle;
+   its trailing + starts a task in that project. */
+/* Grid/flex items default to min-width:auto, which lets a nowrap session
+   title widen the folder past the rail; every level must be shrinkable. */
+.project-group {
+  min-width: 0;
+}
+/* A project is its own category: the heading is the category heading, with
+   the project's name, the shared chevron and a hover-only + at its right. */
+.project-folder > .project-folder-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.project-folder > .project-folder-new {
+  position: absolute;
+  right: calc(var(--mx-rail-trailing-center, 20px) - 14px);
+  width: 28px;
+  height: 28px;
+}
+@media (hover: hover) {
+  .project-folder > .project-folder-new {
+    opacity: 0;
+  }
+  .project-folder:hover > .project-folder-new,
+  .project-folder:focus-within > .project-folder-new,
+  .project-folder > .project-folder-new[aria-expanded="true"] {
+    opacity: 1;
+  }
+}
+/* Inline project rename replaces the heading in place (same input skin as a
+   session rename). */
+.project-folder > .project-folder-rename {
+  right: 40px;
+  visibility: visible;
+  pointer-events: auto;
+}
+/* The name truncates before the + instead of running under it. */
+.session-sidebar .project-folder > .project-folder-toggle {
+  padding-right: 40px;
+}
+/* The 16px leading slot every row opens with, so all row names share one x (slot + 22):
+   bots show the avatar (.session-agent-avatar), rooms the people glyph,
+   sessions the chat bubble, a conversation with forks the fork glyph. */
+.session-row-slot {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: grid;
+  place-items: center;
+  color: var(--mx-text-muted);
+}
+/* Slot-to-title gap is 6px (the tab strip's bubble-to-title gap). */
+.session-sidebar .session-row-main:has(> .session-row-slot, > .session-agent-avatar),
+.session-sidebar .project-group-more {
+  gap: 6px;
+}
+/* A bare glyph (bubble, fork, branch) starts on the category text line, like
+   an avatar's edge does, instead of floating 3px in from the slot's centring. */
+.session-row-slot:not(.session-row-slot-room) {
+  justify-items: start;
+}
+.session-row-slot-room {
+  border-radius: 6px;
+  background: var(--mx-hover);
+  color: var(--mx-text-muted);
+}
+/* A git branch inside a project: a 28px sub-heading (8px above) with the
+   branch glyph in the slot, the name on the row-title line in the row-name
+   style, then the chevron. Its sessions follow as ordinary rows.
+   min-width: 0 keeps the full branch name from widening the list's grid track
+   (and every row in it) past the sidebar. Like the project heading, a long
+   name truncates 40px short of the edge so the chevron stays off the
+   trailing line. */
+.session-subheading {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 40px 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mx-text-muted);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+/* Under sub-headings the rows step in to the branch name's x (slot + 22). */
+.session-sidebar .project-session-list-split .session-row:not(.editing) {
+  padding-left: 30px;
+}
+/* The indent already marks a branch's session, so its title takes the chat
+   bubble's place on that line. */
+.session-sidebar .project-session-list-split .session-row-slot:has(> .session-row-chat-icon) {
+  display: none;
+}
+.project-session-list > .session-subheading:first-child {
+  margin-top: 0;
+}
+.session-subheading-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-row-title-ink);
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The heading toggle's 4px name-to-chevron step. */
+.session-subheading > svg:last-child {
+  flex: none;
+  margin-left: -2px;
+}
+/* Sections and project folders reorder by drag (shared
+   usePersistedListOrder): the heading/folder row is the grip, the whole
+   section/folder group is the drop target and carries the drop line. */
+.session-sidebar-sessions .sidebar-category-header[draggable="true"]:active {
+  cursor: grabbing;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-reordering="true"] {
+  opacity: var(--mx-op-dim);
+}
+/* Session rows reorder inside their own list (custom order): same drop line. */
+.session-sidebar-sessions .session-row[data-reordering="true"] {
+  opacity: var(--mx-op-dim);
+}
+/* A straight accent line between rows (not a band bent by the row radius),
+   with the same left dot as the folder insertion line. */
+.session-sidebar-sessions .session-row[data-drop-position] {
+  position: relative;
+}
+.session-sidebar-sessions .session-row[data-drop-position]::before,
+.session-sidebar-sessions .session-row[data-drop-position]::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: var(--mx-accent);
+}
+.session-sidebar-sessions .session-row[data-drop-position]::after {
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 1px;
+}
+.session-sidebar-sessions .session-row[data-drop-position]::before {
+  left: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.session-sidebar-sessions .session-row[data-drop-position="before"]::after {
+  top: -1px;
+}
+.session-sidebar-sessions .session-row[data-drop-position="before"]::before {
+  top: -4px;
+}
+.session-sidebar-sessions .session-row[data-drop-position="after"]::after {
+  bottom: -1px;
+}
+.session-sidebar-sessions .session-row[data-drop-position="after"]::before {
+  bottom: -4px;
+}
+/* Folder reorder: an accent insertion line with a dot at its left end sits in
+   the gap at the drop position (replacing the plain inset bar above). */
+.session-sidebar-sessions :is(.sidebar-recent, .project-group) {
+  position: relative;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position] {
+  box-shadow: none;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position]::before,
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position]::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: var(--mx-accent);
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position]::after {
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 1px;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position]::before {
+  left: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position="before"]::after {
+  top: -1px;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position="before"]::before {
+  top: -4px;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position="after"]::after {
+  bottom: -1px;
+}
+.session-sidebar-sessions :is(.sidebar-recent, .project-group)[data-drop-position="after"]::before {
+  bottom: -4px;
+}
+/* A session dragged over a valid project folder (or Favorites, or Recent)
+   outlines the whole group (header + its sessions); invalid targets get
+   nothing. The frame reaches the row pills' leading edge (the list's -8px,
+   which is also the scroller's padding edge, so nothing wider survives its
+   clip) and opens 4px above the heading and below the last row. */
+.session-sidebar-sessions .sidebar-recent[data-session-drop="true"]:not([data-drop-position])::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0 -4px -8px;
+  border: 1.5px solid var(--mx-accent);
+  border-radius: 8px;
+  pointer-events: none;
+}
+/* The floating chip that follows a dragged row. */
+.pane-native-drag-image.workspace-tab-ghost {
+  border-radius: 8px;
+}
+/* Header ⋯ (session order) takes the header action's 28px box and trailing
+   centerline; the menu's group labels are inert captions. */
+.session-panel-header-actions > .row-overflow {
+  margin-left: 0;
+}
+.session-panel-header-actions > .row-overflow .row-overflow-trigger {
+  width: 28px;
+  height: 28px;
+  margin-right: calc(var(--mx-rail-trailing-center, 20px) - 14px);
+}
+/* A ⋯ followed by another action (the Agents header's +) keeps the header's
+   4px rhythm; only the trailing item sits on the trailing centerline. */
+.session-panel-header-actions > .row-overflow:not(:last-child) .row-overflow-trigger {
+  margin-right: 0;
+}
+.project-group-more .session-row-copy b {
+  color: var(--mx-text-muted);
+  font-weight: var(--mx-weight-regular);
+}
+.session-sidebar .recent-session-list {
+  padding: 0;
+}
+/* Agents section: the 최근 row grammar with the bot's face in the 16px slot
+   (the Agents pane's avatar, scaled); an unread reply is only the row's dot. */
+.session-agent-avatar {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: grid;
+  place-items: center;
+  color: var(--mx-text-soft);
+}
+/* The mascot is a 16×12 drawing whose paint spans x 2..15: at the slot's 16px
+   it reads smaller than the 16px glyphs beside it. Drawn 18.5px wide (paint
+   ≈13.9px tall, like the bubble) and pulled 1.5px left so its painted edge sits
+   on the glyphs' left edge; it ends ≈6px before the name (slot + 22). */
+.session-agent-avatar {
+  justify-items: start;
+}
+.session-agent-avatar > .agent-contact-mascot {
+  width: 18.5px;
+  height: auto;
+  margin-left: -1.5px;
+}
+.session-agent-avatar > .agent-contact-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 9px;
+  height: 9px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--mx-bg-layer-2);
+  box-shadow: 0 0 0 1.5px var(--mx-window-band);
+  /* Mixy's star is the mascot palette's yellow, as in the Agents pane. */
+  color: var(--mx-chart-gold);
+}
+.session-agent-avatar > .agent-contact-badge > svg {
+  width: 7px;
+  height: 7px;
+}
+/* Session rows sit tighter than the 36px nav links: 31px keeps the 14px title
+   comfortable while the list stops reading airy. */
+.session-sidebar .session-row {
+  height: 31px;
+  min-height: 31px;
+}
+/* The side panels' (left rail and right dock) empty-state type: 14px/400
+   muted. The layout is the shared .mx-empty-state (18-surface-states.css). */
+.sidebar-section-empty,
+.utility-dock-empty,
+.schedules-empty,
+.dock-scm-clean,
+.visualize-pane .visualize-empty:not(.visualize-zoom-layer > .visualize-empty),
+.extensions-pane .settings-empty-list {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}

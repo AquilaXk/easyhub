@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
+import type { DesktopModelSelection, DesktopOrchestrationMode, DesktopWorkflowState } from '../shared/contract';
+import type { NavigationSelection } from './navigation';
+import type { Snapshot } from './desktop-types';
+import { mergeRoutePreference, routePreferenceStore } from './app-route-preference';
+import { navigationKey } from './text-format';
+import {
+  type DraftPanePrefs,
+  type ResolvedDraftPrefs,
+  emptyDraftPanePrefs,
+  rememberSnapshotModelSeed,
+  resolveDraftPrefs,
+  stagedLastNewTaskPrefs,
+  writeStoredDraftPanePrefs,
+} from './draft-pane-prefs-store';
+import { useFocusedDraftRoute } from './use-focused-draft-route';
+import { releaseWorktreeDraft } from './worktree-branch-model';
+import {
+  focusedDraftKey,
+  useHostMainRoute,
+  useHydrateDraftPrefs,
+  useReresolveDraftProjects,
+  useSnapshotDraftModelSelection,
+} from './use-draft-pane-prefs-sync';
+
+export {
+  type DraftPanePrefs,
+  type ResolvedDraftPrefs,
+  draftModelSelectionFromSnapshot,
+  resolvedStoredProjectPath,
+} from './draft-pane-prefs-store';
+
+export function useDraftPanePreferences({
+  selection,
+  selectionRef,
+  snapshot,
+  projectCatalogValidated,
+  preferredDraftProjectPath,
+  effectiveDraftProjectPath,
+}: {
+  selection: NavigationSelection;
+  selectionRef: MutableRefObject<NavigationSelection>;
+  snapshot: Snapshot;
+  projectCatalogValidated: boolean;
+  preferredDraftProjectPath: string;
+  effectiveDraftProjectPath(candidate: unknown): string;
+}) {
+  const [newTaskDeferred, setNewTaskDeferred] = useState(false);
+  const focused = useFocusedDraftRoute();
+  const {
+    paint: paintFocusedDraft,
+    setProjectPath: setNewTaskProjectPath,
+    setModelSelection: setNewTaskModelSelection,
+    setWorkflow: setNewTaskWorkflow,
+  } = focused;
+  const draftPanePrefs = useRef(new Map<string, DraftPanePrefs>());
+  const [, setDraftPrefsVersion] = useState(0);
+  const repaintDrafts = useCallback(() => setDraftPrefsVersion((value) => value + 1), []);
+  // The LAST staged model/workflow/project (any draft, persisted): every NEW
+  // draft seeds from it (user rule: a new task reuses the last cached
+  // settings; each pane then diverges independently).
+  const lastNewTaskPrefs = useRef<DraftPanePrefs | null>(null);
+  const draftSnapshotModelSeeds = useRef(new Map<string, DesktopModelSelection>());
+  const snapshotDraftModelSelection = useSnapshotDraftModelSelection(selection.kind, snapshot);
+  const { hostMainRoute, refreshHostMainRoute } = useHostMainRoute({
+    selectionRef,
+    draftPanePrefs,
+    setNewTaskModelSelection,
+    repaintDrafts,
+  });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: hostMainRoute is useHostMainRoute's ref, read when called
+  const inheritedDraftPrefs = useCallback((): ResolvedDraftPrefs => {
+    const last = lastNewTaskPrefs.current;
+    return {
+      // An explicit empty path means No project and must not fall through to a
+      // previous non-empty value. With no saved preference, seed the registry's
+      // most recently selected project.
+      projectPath: effectiveDraftProjectPath(
+        last?.projectPath ?? (focused.projectPathRef.current || preferredDraftProjectPath)
+      ),
+      // Painted only: a draft sends a route when the user picked one in it.
+      modelSelection:
+        hostMainRoute.current ??
+        snapshotDraftModelSelection ??
+        last?.modelSelection ??
+        focused.modelSelectionRef.current,
+      workflow: last?.workflow ?? focused.workflowRef.current ?? null,
+      orchestrationMode: last?.orchestrationMode ?? null,
+    };
+  }, [
+    effectiveDraftProjectPath,
+    focused.modelSelectionRef,
+    focused.projectPathRef,
+    focused.workflowRef,
+    preferredDraftProjectPath,
+    snapshotDraftModelSelection,
+  ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: hostMainRoute is useHostMainRoute's ref, read when called
+  const resolvedDraftPrefsFor = useCallback(
+    (draftKey: string): ResolvedDraftPrefs => {
+      rememberSnapshotModelSeed(draftSnapshotModelSeeds.current, draftKey, snapshotDraftModelSelection);
+      return resolveDraftPrefs({
+        entry: draftKey ? draftPanePrefs.current.get(draftKey) : undefined,
+        last: lastNewTaskPrefs.current,
+        seed: draftKey ? draftSnapshotModelSeeds.current.get(draftKey) : undefined,
+        snapshotDraftModelSelection,
+        hostMainRoute: hostMainRoute.current,
+        preferredDraftProjectPath,
+        effectiveDraftProjectPath,
+      });
+    },
+    [effectiveDraftProjectPath, preferredDraftProjectPath, snapshotDraftModelSelection]
+  );
+  const persistDraftPanePrefs = useCallback(() => {
+    try {
+      writeStoredDraftPanePrefs(draftPanePrefs.current, lastNewTaskPrefs.current);
+    } catch {
+      /* best-effort */
+    }
+  }, []);
+  const rememberDraftPanePrefs = useCallback(
+    (patch: Partial<DraftPanePrefs>, seedNextTask = true, draftKey = focusedDraftKey(selectionRef.current)) => {
+      if (!draftKey) return;
+      // A first-touch entry stays null-valued (inherit live): only the fields
+      // the user explicitly stages freeze on this pane.
+      const entry = draftPanePrefs.current.get(draftKey) ?? emptyDraftPanePrefs();
+      // Refresh insertion order so the persistence cap drops the oldest drafts.
+      draftPanePrefs.current.delete(draftKey);
+      draftPanePrefs.current.set(draftKey, { ...entry, ...patch });
+      if (seedNextTask) lastNewTaskPrefs.current = stagedLastNewTaskPrefs(lastNewTaskPrefs.current, patch);
+      persistDraftPanePrefs();
+      repaintDrafts();
+    },
+    [persistDraftPanePrefs, repaintDrafts, selectionRef]
+  );
+  // Hydrate BEFORE the focused-draft restore effect below (declaration order).
+  useHydrateDraftPrefs({
+    draftPanePrefs,
+    lastNewTaskPrefs,
+    refreshHostMainRoute,
+    persistDraftPanePrefs,
+    repaintDrafts,
+  });
+  // A stage names its draft when it comes from a pane's own controls (an
+  // unfocused pane's pickers); only the focused draft's working
+  // values follow it, the others repaint from their entry.
+  const stagesFocusedDraft = useCallback(
+    (draftKey?: string) => !draftKey || draftKey === focusedDraftKey(selectionRef.current),
+    [selectionRef]
+  );
+  const stageNewTaskProject = useCallback(
+    (projectPath: string, draftKey?: string) => {
+      const next = String(projectPath || '').trim();
+      if (stagesFocusedDraft(draftKey)) {
+        setNewTaskProjectPath(next);
+        setNewTaskDeferred(true);
+      }
+      rememberDraftPanePrefs({ projectPath: next }, true, draftKey);
+    },
+    [rememberDraftPanePrefs, setNewTaskProjectPath, stagesFocusedDraft]
+  );
+  const stageNewTaskModelSelection = useCallback(
+    (selection: DesktopModelSelection, draftKey?: string) => {
+      const remembered = routePreferenceStore.remember(selection);
+      if (stagesFocusedDraft(draftKey)) setNewTaskModelSelection(remembered);
+      rememberDraftPanePrefs({ modelSelection: remembered }, true, draftKey);
+    },
+    [rememberDraftPanePrefs, setNewTaskModelSelection, stagesFocusedDraft]
+  );
+  const rememberSessionRouteForNextTask = useCallback(
+    (selection: DesktopModelSelection, options?: { modelChoice?: boolean }) => {
+      const cachedModel = lastNewTaskPrefs.current?.modelSelection;
+      if (
+        options?.modelChoice !== true &&
+        (!cachedModel || cachedModel.provider !== selection.provider || cachedModel.model !== selection.model)
+      ) {
+        // Tuning inside an existing conversation never replaces the next-task model.
+        routePreferenceStore.remember(selection);
+        return;
+      }
+      // Same rule as staging: a route change may not materialize an inferred
+      // project into the cache (on a phone that value is often not loaded yet).
+      const cached = lastNewTaskPrefs.current ?? emptyDraftPanePrefs();
+      const modelSelection = mergeRoutePreference(cached.modelSelection, routePreferenceStore.remember(selection));
+      lastNewTaskPrefs.current = { ...cached, modelSelection };
+      // A successful session route becomes the seed for every draft that has no
+      // explicit model of its own; explicitly staged draft panes keep their
+      // per-pane entries unchanged.
+      const draftKey = focusedDraftKey(selectionRef.current);
+      if (!draftKey || !draftPanePrefs.current.get(draftKey)?.modelSelection) setNewTaskModelSelection(modelSelection);
+      persistDraftPanePrefs();
+      // Inheriting (null-model) draft panes render the cache live: repaint them.
+      repaintDrafts();
+    },
+    [persistDraftPanePrefs, repaintDrafts, selectionRef, setNewTaskModelSelection]
+  );
+  const stageNewTaskWorkflow = useCallback(
+    (workflow: DesktopWorkflowState, draftKey?: string) => {
+      if (stagesFocusedDraft(draftKey)) setNewTaskWorkflow(workflow);
+      rememberDraftPanePrefs({ workflow }, true, draftKey);
+    },
+    [rememberDraftPanePrefs, setNewTaskWorkflow, stagesFocusedDraft]
+  );
+  const stageNewTaskOrchestrationMode = useCallback(
+    (orchestrationMode: DesktopOrchestrationMode, draftKey?: string) =>
+      rememberDraftPanePrefs({ orchestrationMode }, true, draftKey),
+    [rememberDraftPanePrefs]
+  );
+  const clearNewTaskPreferences = useCallback(
+    (target?: NavigationSelection) => {
+      const current = target?.kind === 'new' ? target : selectionRef.current;
+      const focusedOwnsTarget =
+        current.kind === 'new' &&
+        selectionRef.current.kind === 'new' &&
+        navigationKey(selectionRef.current) === navigationKey(current);
+      if (!target || focusedOwnsTarget) {
+        setNewTaskModelSelection(null);
+        setNewTaskWorkflow(null);
+      }
+      // Retire the draft's entry (materialized into a session, or torn down) —
+      // but never write nulls into lastNewTaskPrefs: the just-used settings
+      // stay the seed for the NEXT new task (user rule).
+      const draftKey = focusedDraftKey(current);
+      if (!draftKey) return;
+      draftPanePrefs.current.delete(draftKey);
+      // The retired draft key may be reused (the "default" draft): a stale
+      // engine-derived seed would otherwise resurface in the next task.
+      draftSnapshotModelSeeds.current.delete(draftKey);
+      releaseWorktreeDraft(draftKey);
+      persistDraftPanePrefs();
+      repaintDrafts();
+    },
+    [persistDraftPanePrefs, repaintDrafts, selectionRef, setNewTaskModelSelection, setNewTaskWorkflow]
+  );
+  const resetNewTaskDraft = useCallback(
+    (projectPath: string | null, options: { projectless?: boolean } = {}) => {
+      // projectless (Ctrl+Alt+N): this draft alone is "No project"; the next
+      // task's seed (lastNewTaskPrefs) keeps the previous project.
+      if (options.projectless) {
+        setNewTaskProjectPath('');
+        setNewTaskDeferred(true);
+        rememberDraftPanePrefs({ projectPath: '' }, false);
+        paintFocusedDraft(inheritedDraftPrefs(), { projectPath: false });
+        return;
+      }
+      // null: nothing explicit to restore, so the project INHERITS as well —
+      // opening New task before the relay catalog lands must not freeze an empty
+      // choice into the entry.
+      if (projectPath === null) setNewTaskDeferred(true);
+      else stageNewTaskProject(projectPath);
+      paintFocusedDraft(inheritedDraftPrefs(), { projectPath: projectPath === null });
+    },
+    [inheritedDraftPrefs, paintFocusedDraft, rememberDraftPanePrefs, setNewTaskProjectPath, stageNewTaskProject]
+  );
+  // Focused-draft switch: restore THAT draft's staged prefs into the working
+  // singletons (or seed a first-seen draft from the inherited values), so
+  // Ctrl+N tabs and pane clicks never bleed prefs into each other.
+  const activeDraftKey = focusedDraftKey(selection);
+  useEffect(() => {
+    if (activeDraftKey) refreshHostMainRoute();
+  }, [activeDraftKey, refreshHostMainRoute]);
+  useEffect(() => {
+    if (!activeDraftKey) return;
+    // A null model/workflow stays INHERITED: resolution falls through to
+    // the stable last-cached settings, so pane focus cannot change the
+    // visible route and later session-route changes keep flowing in.
+    paintFocusedDraft(resolvedDraftPrefsFor(activeDraftKey));
+    if (draftPanePrefs.current.has(activeDraftKey)) return;
+    draftPanePrefs.current.set(activeDraftKey, emptyDraftPanePrefs());
+    persistDraftPanePrefs();
+    repaintDrafts();
+  }, [activeDraftKey, paintFocusedDraft, persistDraftPanePrefs, repaintDrafts, resolvedDraftPrefsFor]);
+  useReresolveDraftProjects({
+    projectCatalogValidated,
+    activeDraftKey,
+    draftPanePrefs,
+    lastNewTaskPrefs,
+    effectiveDraftProjectPath,
+    resolvedDraftPrefsFor,
+    setNewTaskProjectPath,
+    persistDraftPanePrefs,
+    repaintDrafts,
+  });
+
+  return {
+    clearNewTaskPreferences,
+    draftPanePrefs,
+    inheritedDraftPrefs,
+    lastNewTaskPrefs,
+    newTaskDeferred,
+    newTaskModelSelection: focused.modelSelection,
+    newTaskProjectPath: focused.projectPath,
+    newTaskWorkflow: focused.workflow,
+    newTaskOrchestrationMode: activeDraftKey ? resolvedDraftPrefsFor(activeDraftKey).orchestrationMode : null,
+    persistDraftPanePrefs,
+    rememberSessionRouteForNextTask,
+    resetNewTaskDraft,
+    resolvedDraftPrefsFor,
+    setDraftPrefsVersion,
+    setNewTaskDeferred,
+    stageNewTaskModelSelection,
+    stageNewTaskProject,
+    stageNewTaskWorkflow,
+    stageNewTaskOrchestrationMode,
+  };
+}

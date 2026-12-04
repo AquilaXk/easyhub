@@ -1,0 +1,387 @@
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { DesktopProjectSummary } from '../shared/contract';
+import { SidebarPanelBoundary } from './sidebar-panel-surface';
+import { isRemoteHostRenderer } from './remote-ui-projection';
+import type { SidebarPanelKey } from './app-shell-components';
+import type { ExtensionsSection } from './extension-sections';
+import type { useAppShellPanels } from './use-app-shell-panels';
+import { useStableEvent } from './use-stable-event';
+import type { SidebarViewGroup } from './sidebar-view-layout';
+import { InitialSurface } from './InitialSurface';
+import type { ProjectAddDialogHandle, ProjectAddDialogHost } from './ProjectAddDialogHost';
+import type { ProjectEditorDialog, ProjectEditorDialogHandle } from './ProjectEditorDialog';
+import { useDeferredModule } from './deferred-module';
+import { projectAddDialogModule, projectEditorDialogModule } from './first-screen-deferred';
+import { useDeferredOpen } from './use-deferred-open';
+
+type ShellPanels = ReturnType<typeof useAppShellPanels>;
+
+const SIDEBAR_PANEL_TITLES: Record<SidebarPanelKey, string> = {
+  schedules: 'Schedules',
+  webhooks: 'Webhooks',
+  projects: 'Projects',
+  workflows: 'Workflow',
+  extensions: 'Extensions',
+  skills: 'Skills',
+};
+
+type SidebarSurface = 'sessions' | 'schedules' | 'webhooks' | 'projects';
+
+/** Which sidebar surface is requested and which one is presented: a cold
+ *  destination keeps the outgoing surface's pixels until it can paint. */
+function useSidebarPresentation({
+  schedulesOpen,
+  webhooksOpen,
+  projectsOpen,
+  sidebarOpen,
+  viewGroups,
+  loadedSidebarPanels,
+  failedSidebarPanels,
+  mountedSidebarPanels,
+}: {
+  schedulesOpen: boolean;
+  webhooksOpen: boolean;
+  projectsOpen: boolean;
+  sidebarOpen: boolean;
+  viewGroups: readonly SidebarViewGroup[];
+  loadedSidebarPanels: ReadonlySet<string>;
+  failedSidebarPanels: ReadonlySet<string>;
+  mountedSidebarPanels: ReadonlySet<string>;
+}) {
+  let requestedSidebarSurface: SidebarSurface = 'sessions';
+  if (schedulesOpen) requestedSidebarSurface = 'schedules';
+  else if (webhooksOpen) requestedSidebarSurface = 'webhooks';
+  else if (projectsOpen) requestedSidebarSurface = 'projects';
+  const sidebarGroupFor = (surface: SidebarSurface): readonly SidebarPanelKey[] =>
+    surface === 'sessions' ? [] : (viewGroups.find((group) => group.includes(surface)) ?? [surface]);
+  const requestedSidebarGroup = sidebarGroupFor(requestedSidebarSurface);
+  const sidebarPanel = requestedSidebarSurface === 'sessions' ? null : requestedSidebarSurface;
+  const [sidebarTreeBooted, setSidebarTreeBooted] = useState(sidebarOpen);
+  useEffect(() => {
+    if (sidebarOpen && !sidebarTreeBooted) setSidebarTreeBooted(true);
+  }, [sidebarOpen, sidebarTreeBooted]);
+  const sidebarTreeMounted = sidebarOpen || sidebarTreeBooted;
+  const warmSidebarSurfaces = useRef<ReadonlySet<SidebarSurface>>(new Set(['sessions']));
+  const [laggedSidebarSurface, setLaggedSidebarSurface] = useState<SidebarSurface>('sessions');
+  const requestedSidebarPanelReady =
+    requestedSidebarSurface === 'sessions' ||
+    requestedSidebarGroup.every(
+      (panel) =>
+        (loadedSidebarPanels.has(panel) ||
+          // A failed chunk still has content to present: the panel-local
+          // unavailable state. It is presentable, never warm.
+          failedSidebarPanels.has(panel)) &&
+        mountedSidebarPanels.has(panel)
+    );
+  const requestedSidebarSurfaceWarm =
+    sidebarTreeMounted &&
+    (warmSidebarSurfaces.current.has(requestedSidebarSurface) ||
+      (requestedSidebarSurface !== 'sessions' &&
+        requestedSidebarGroup.every((panel) => loadedSidebarPanels.has(panel) && mountedSidebarPanels.has(panel))));
+  const presentedSidebarSurface: SidebarSurface = requestedSidebarSurfaceWarm
+    ? requestedSidebarSurface
+    : laggedSidebarSurface;
+  useLayoutEffect(() => {
+    if (laggedSidebarSurface === requestedSidebarSurface) return undefined;
+    if (requestedSidebarSurfaceWarm) {
+      // Presentation already followed the request during render; keep the
+      // cold fallback aligned so the NEXT cold destination lags from the
+      // surface the user is actually looking at.
+      setLaggedSidebarSurface(requestedSidebarSurface);
+      return undefined;
+    }
+    // A hidden sidebar has nothing to present: closing during a cold settle
+    // cancels the pending commit (cleanup below), and reopening restarts the
+    // full settle for the still-unresolved destination.
+    if (!sidebarOpen || !sidebarTreeMounted) return undefined;
+    if (!requestedSidebarPanelReady) return undefined;
+    setLaggedSidebarSurface(requestedSidebarSurface);
+    return undefined;
+  }, [
+    laggedSidebarSurface,
+    requestedSidebarPanelReady,
+    requestedSidebarSurface,
+    requestedSidebarSurfaceWarm,
+    sidebarOpen,
+    sidebarTreeMounted,
+  ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sidebarGroupFor is a pure lookup; re-runs only on the listed surface/mount state
+  useLayoutEffect(() => {
+    if (!sidebarTreeMounted) {
+      // The panel trees died with their host: nothing may claim to be warm.
+      warmSidebarSurfaces.current = new Set(['sessions']);
+      return;
+    }
+    // Warm means committed usable content: the panel is mounted, its module
+    // resolved, and it has actually been presented inside the open sidebar.
+    if (!sidebarOpen || presentedSidebarSurface === 'sessions') return;
+    const presentedGroup = sidebarGroupFor(presentedSidebarSurface);
+    if (!presentedGroup.every((panel) => loadedSidebarPanels.has(panel))) return;
+    if (!presentedGroup.every((panel) => mountedSidebarPanels.has(panel))) return;
+    if (warmSidebarSurfaces.current.has(presentedSidebarSurface)) return;
+    warmSidebarSurfaces.current = new Set([...warmSidebarSurfaces.current, presentedSidebarSurface]);
+  }, [loadedSidebarPanels, mountedSidebarPanels, presentedSidebarSurface, sidebarOpen, sidebarTreeMounted]);
+  const presentedSidebarGroup = sidebarGroupFor(presentedSidebarSurface);
+  const presentedSidebarPanel =
+    presentedSidebarSurface === 'sessions' ? null : (presentedSidebarGroup[0] ?? presentedSidebarSurface);
+  return { sidebarPanel, sidebarTreeMounted, presentedSidebarPanel };
+}
+
+/** The project dialogs (editor and add) hosted outside the sidebar panels,
+ *  plus the project actions the Projects panel and those dialogs share. */
+function useSidebarProjectActions({
+  projects,
+  refreshProjects,
+  renameProject,
+  removeProject,
+}: {
+  projects: DesktopProjectSummary[];
+  refreshProjects(): Promise<DesktopProjectSummary[]>;
+  renameProject(path: string, alias: string): unknown;
+  removeProject(path: string): unknown;
+}) {
+  const [revealedProject, setRevealedProject] = useState({ path: '', nonce: 0 });
+  const onProjectAddedRef = useRef<((path: string) => void) | null>(null);
+  const projectsCreate = useStableEvent(async (path: string, name?: string) => {
+    const host = window.easyhubDesktop;
+    if (!host) throw new Error('Desktop bridge is unavailable.');
+    await host.addProject(path);
+    if (name) await host.renameProject(path, name);
+    await refreshProjects();
+    // The Sessions tab expands and scrolls to the added (or already known) folder.
+    setRevealedProject((current) => ({ path, nonce: current.nonce + 1 }));
+    // "Move to project → New project…" finishes by moving its session here.
+    const onAdded = onProjectAddedRef.current;
+    onProjectAddedRef.current = null;
+    onAdded?.(path);
+  });
+  // Project rows carry no open action — the panel lists
+  // and edits projects; NEW TASK is minted from its own entries only.
+  const projectsRename = useStableEvent((path: string, alias: string) => void renameProject(path, alias));
+  const projectsRemove = useStableEvent((path: string) => void removeProject(path));
+  const projectsChooseFolder = useCallback(
+    // Remote surfaces browse the host in-app (ProjectListSection), never the OS chooser.
+    async () => (isRemoteHostRenderer() ? null : ((await window.easyhubDesktop?.chooseProject()) ?? null)),
+    []
+  );
+  const projectsMemoryControl = useCallback<
+    NonNullable<React.ComponentProps<ShellPanels['sidebarPanes']['projects']>['onMemoryControl']>
+  >(
+    async (input) =>
+      (
+        await window.easyhubDesktop.invokeCapability({
+          capability: 'memoryControl',
+          args: [input],
+        })
+      ).value,
+    []
+  );
+  const projectEditor = useDeferredOpen<ProjectEditorDialogHandle>(projectEditorDialogModule.load);
+  const ProjectEditor: typeof ProjectEditorDialog | undefined = useDeferredModule(projectEditorDialogModule, {
+    load: false,
+  })?.ProjectEditorDialog;
+  const openProjectSettings = useStableEvent((path: string) => projectEditor.request((handle) => handle.open(path)));
+  const projectEditorHost = ProjectEditor ? (
+    <ProjectEditor
+      ref={projectEditor.ref}
+      projects={projects}
+      onRename={projectsRename}
+      onRemove={projectsRemove}
+      onMemoryControl={projectsMemoryControl}
+    />
+  ) : null;
+  // One add-project dialog host outside the panels: the Projects panel action
+  // and the Sessions header menu both open it, and the phone drawer closing
+  // never unmounts it.
+  const projectAdd = useDeferredOpen<ProjectAddDialogHandle>(projectAddDialogModule.load);
+  const ProjectAdd: typeof ProjectAddDialogHost | undefined = useDeferredModule(projectAddDialogModule, {
+    load: false,
+  })?.ProjectAddDialogHost;
+  // `onAdded` runs once if this open ends in an added project; every other
+  // open replaces it, so an abandoned dialog never moves a later add.
+  const openProjectAdd = useStableEvent((onAdded?: (path: string) => void) => {
+    onProjectAddedRef.current = onAdded ?? null;
+    projectAdd.request((handle) => handle.open());
+  });
+  const projectAddHost = ProjectAdd ? (
+    <ProjectAdd
+      ref={projectAdd.ref}
+      projects={projects}
+      onChooseFolder={projectsChooseFolder}
+      onCreateProject={projectsCreate}
+    />
+  ) : null;
+  return {
+    revealedProject,
+    projectsRename,
+    projectsRemove,
+    projectsMemoryControl,
+    openProjectSettings,
+    projectEditorHost,
+    openProjectAdd,
+    projectAddHost,
+  };
+}
+
+export function useAppSidebarSurface({
+  schedulesOpen,
+  webhooksOpen,
+  projectsOpen,
+  sidebarOpen,
+  viewGroups,
+  loadedSidebarPanels,
+  failedSidebarPanels,
+  mountedSidebarPanels,
+  sidebarPanes,
+  markSidebarPanelFailed,
+  retrySidebarPanel,
+  runningAutomationNames,
+  projects,
+  projectsReady,
+  selectedProjectPath,
+  extensionsSection,
+  onExtensionsSectionChange,
+  closeSidebarForNavigation,
+  startTask,
+  openStudio,
+  openSession,
+  refreshProjects,
+  renameProject,
+  removeProject,
+}: {
+  schedulesOpen: boolean;
+  webhooksOpen: boolean;
+  projectsOpen: boolean;
+  sidebarOpen: boolean;
+  viewGroups: readonly SidebarViewGroup[];
+  loadedSidebarPanels: ReadonlySet<string>;
+  failedSidebarPanels: ReadonlySet<string>;
+  mountedSidebarPanels: ReadonlySet<string>;
+  sidebarPanes: ShellPanels['sidebarPanes'];
+  markSidebarPanelFailed(panel: SidebarPanelKey): void;
+  retrySidebarPanel(panel: SidebarPanelKey): void;
+  runningAutomationNames: { schedule: Set<string>; webhook: Set<string> };
+  projects: DesktopProjectSummary[];
+  projectsReady: boolean;
+  selectedProjectPath: string;
+  extensionsSection: ExtensionsSection;
+  onExtensionsSectionChange(section: ExtensionsSection): void;
+  closeSidebarForNavigation(): void;
+  startTask(): unknown;
+  /** Opens a Studio workspace tab in the focused pane. */
+  openStudio(): unknown;
+  openSession(sessionId: string): unknown;
+  refreshProjects(): Promise<DesktopProjectSummary[]>;
+  renameProject(path: string, alias: string): unknown;
+  removeProject(path: string): unknown;
+}) {
+  const { sidebarPanel, sidebarTreeMounted, presentedSidebarPanel } = useSidebarPresentation({
+    schedulesOpen,
+    webhooksOpen,
+    projectsOpen,
+    sidebarOpen,
+    viewGroups,
+    loadedSidebarPanels,
+    failedSidebarPanels,
+    mountedSidebarPanels,
+  });
+  const SchedulesPane = sidebarPanes.schedules;
+  const WebhooksPane = sidebarPanes.webhooks;
+  const ProjectsPane = sidebarPanes.projects;
+  const WorkflowsPane = sidebarPanes.workflows;
+  const ExtensionsPane = sidebarPanes.extensions;
+  const SkillsPane = sidebarPanes.skills;
+  const sidebarPanelTitle = presentedSidebarPanel ? SIDEBAR_PANEL_TITLES[presentedSidebarPanel] : '';
+  const sidebarNewTask = useStableEvent(() => {
+    closeSidebarForNavigation();
+    startTask();
+  });
+  // The Sessions panel's second fixed launcher row: Studio opens as a
+  // workspace tab exactly like New Task, so the phone drawer closes the same way before the tab lands.
+  const sidebarNewStudio = useStableEvent(() => {
+    closeSidebarForNavigation();
+    openStudio();
+  });
+  const sidebarResumeSession = useStableEvent((sessionId: string) => {
+    closeSidebarForNavigation();
+    openSession(sessionId);
+  });
+  const {
+    revealedProject,
+    projectsRename,
+    projectsRemove,
+    projectsMemoryControl,
+    openProjectSettings,
+    projectEditorHost,
+    openProjectAdd,
+    projectAddHost,
+  } = useSidebarProjectActions({ projects, refreshProjects, renameProject, removeProject });
+  const renderSidebarPanel = (panel: SidebarPanelKey, active: boolean): React.ReactNode => {
+    if (!mountedSidebarPanels.has(panel)) return null;
+    const label = SIDEBAR_PANEL_TITLES[panel];
+    let content: React.ReactNode;
+    if (panel === 'schedules') {
+      content = <SchedulesPane active={active} runningNames={runningAutomationNames.schedule} />;
+    } else if (panel === 'webhooks') {
+      content = <WebhooksPane active={active} runningNames={runningAutomationNames.webhook} />;
+    } else if (panel === 'extensions') {
+      content = (
+        <ExtensionsPane active={active} section={extensionsSection} onSectionChange={onExtensionsSectionChange} />
+      );
+    } else if (panel === 'skills') {
+      content = <SkillsPane active={active} />;
+    } else if (panel === 'workflows') {
+      content = (
+        <div
+          className="schedules-pane workflows-pane stable-surface-preserved stable-takeover-surface"
+          data-surface-active={active ? 'true' : 'false'}
+          inert={active ? undefined : true}
+          aria-hidden={active ? undefined : true}
+        >
+          <div className="schedules-page">
+            <WorkflowsPane active={active} />
+          </div>
+        </div>
+      );
+    } else {
+      content = (
+        <ProjectsPane
+          active={active}
+          projects={projects}
+          projectsReady={projectsReady}
+          selectedProjectPath={selectedProjectPath}
+          onAddProject={() => openProjectAdd()}
+          onRename={projectsRename}
+          onRemove={projectsRemove}
+          onMemoryControl={projectsMemoryControl}
+        />
+      );
+    }
+    return (
+      <SidebarPanelBoundary
+        label={label}
+        active={active}
+        onFailure={() => markSidebarPanelFailed(panel)}
+        onRetry={() => retrySidebarPanel(panel)}
+      >
+        <Suspense fallback={<InitialSurface />}>{content}</Suspense>
+      </SidebarPanelBoundary>
+    );
+  };
+
+  return {
+    presentedSidebarPanel,
+    sidebarNewTask,
+    sidebarNewStudio,
+    sidebarPanel,
+    sidebarPanelTitle,
+    sidebarResumeSession,
+    sidebarTreeMounted,
+    renderSidebarPanel,
+    openProjectSettings,
+    projectEditorHost,
+    projectAddHost,
+    openProjectAdd,
+    revealedProject,
+  };
+}

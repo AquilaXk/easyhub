@@ -1,0 +1,192 @@
+.browser-isolated-view {
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+.browser-isolated-surface {
+  position: absolute;
+  inset: 0;
+}
+
+.browser-isolated-pixels {
+  position: absolute;
+  inset: 0;
+}
+
+.browser-isolated-pixels > img,
+.browser-isolated-pixels > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.browser-isolated-pixels > [hidden] {
+  visibility: hidden;
+}
+
+.browser-isolated-input {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  pointer-events: none;
+}
+
+.browser-isolated-view .browser-remote-status {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.browser-input-recovery {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+}
+
+.browser-input-recovery > span {
+  flex: 1;
+}
+
+/* The page's own alert/confirm/prompt: the app's opaque dialog card, centred
+   at the top of the page as an ordinary browser places it (opaque, so
+   page text cannot show through the message). */
+.browser-page-prompt.mx-dialog {
+  position: absolute;
+  z-index: 2;
+  inset: 12px 0 auto;
+  width: min(420px, calc(100% - 24px));
+  margin: 0 auto;
+}
+.browser-page-prompt .mx-dialog-body p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.browser-page-prompt .mx-dialog-body input:not([type="radio"]) {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 12px;
+}
+/* A device chooser: one radio row per device on a recessed plate; the radio
+   and the name share the row's vertical centre. */
+.browser-device-list,
+.browser-page-prompt .mx-dialog-body .browser-device-empty {
+  margin-top: 12px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-1);
+}
+.browser-device-list {
+  padding: 4px;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 0;
+}
+/* The fieldset names the group for assistive tech; the card's text already
+   says it on screen. */
+.browser-device-list > legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.browser-device-list > label {
+  min-height: 40px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  cursor: pointer;
+}
+.browser-device-list > label > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.browser-device-list > label:hover,
+.browser-device-list > label:has(input:checked) {
+  background: var(--mx-hover);
+}
+.browser-device-list > label > input {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 0;
+  box-sizing: border-box;
+  border: 1.5px solid var(--mx-text-muted);
+  border-radius: 50%;
+  cursor: inherit;
+}
+.browser-device-list > label > input:checked {
+  border: 5px solid var(--mx-text);
+}
+.browser-device-list > label > input:focus-visible {
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.browser-page-prompt .mx-dialog-body .browser-device-empty {
+  min-height: 72px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+/* A permission prompt's "how long to remember" choice: label and select on
+   one line, wrapping under each other when the card is narrow. */
+.browser-page-prompt .mx-dialog-body .browser-permission-remember {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.browser-permission-remember > select {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 160px;
+  min-height: 32px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--mx-border);
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-1);
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-ui);
+}
+.browser-permission-remember > .browser-permission-remember-note {
+  flex: 1 0 100%;
+  color: var(--mx-warning);
+  font-size: var(--mx-font-meta);
+}
+.browser-permission-remember > select:focus-visible {
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.browser-permission-remember > select:disabled {
+  opacity: 0.6;
+}
+.browser-page-prompt .mx-dialog-body .browser-device-note {
+  margin-top: 10px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}

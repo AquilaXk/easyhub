@@ -1,0 +1,41 @@
+{
+  "name": "find",
+  "title": "Find Files",
+  "annotations": {
+    "title": "Find Files",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "compressible": true
+  },
+  "description": "Fuzzy file/dir path lookup; paths only (dirs end with /). Use when path is unknown but fragment is known; general: glob.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "description": "Filename/path fragment; space-separated fragments AND-match within one path."
+      },
+      "path": {
+        "type": "string",
+        "description": "Base directory; omit for the current Project."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Max paths; default 25; 0 uses the built-in cap of 1,000 paths. The output byte cap still applies."
+      },
+      "include_noise": {
+        "type": "boolean",
+        "description": "Also search gitignored trees."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  }
+}

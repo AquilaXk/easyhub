@@ -1,0 +1,24 @@
+{
+  "name": "@easyhub/relay",
+  "version": "1.5.3",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "EasyHub remote relay: pairs phone clients with a desktop over outbound WebSockets.",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "stage:web": "node scripts/stage-web.mjs",
+    "start": "node server.mjs",
+    "test": "node ../../scripts/test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "nodemailer": "^10.0.16",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,131 @@
+[package]
+name = "easyhub-spawn"
+version = "0.1.12"
+edition = "2021"
+
+[[bin]]
+name = "easyhub-spawn"
+path = "src/main.rs"
+
+# The library half is the core's `ProcessManager`, PTY, terminal tabs, `TaskRegistry` and ports
+# sampler. It exists only with the `core` feature, so the default build (the stdio-server binary
+# that ships today) compiles an empty library and none of its dependencies.
+[lib]
+name = "easyhub_spawn"
+path = "src/lib.rs"
+
+[features]
+default = []
+core = [
+    "dep:async-trait",
+    "dep:base64",
+    "dep:bytes",
+    "dep:easyhub-app-protocol",
+    "dep:easyhub-core-api",
+    "dep:easyhub-js",
+    "dep:easyhub-protocol",
+    "dep:easyhub-rt",
+    "dep:tokio",
+    "dep:tokio-util",
+    # Tool arguments list their unknown fields in the order the model wrote them.
+    "serde_json/preserve_order",
+    "tokio/time",
+    "windows-sys/Win32_System_IO",
+    "windows-sys/Win32_System_Console",
+    "windows-sys/Win32_System_Pipes",
+    "windows-sys/Win32_NetworkManagement_IpHelper",
+    "windows-sys/Win32_Networking_WinSock",
+]
+
+# The terminal size leases on a clock a test steps by hand (`EASYHUB_TERMINAL_LEASE_CLOCK`): only the tests and the phone
+# terminal replay's core (`easyhubd` built with `--features terminal-lease-clock`) enable it; no shipped artifact does.
+lease-clock = ["core"]
+
+# Every terminal tab runs the scripted shell (`crate::scripted::profile`) over pipes while `EASYHUB_TERMINAL_SCRIPTED_SHELL` is set, so a
+# replay compares exactly the bytes it typed: only the terminal lane replay's core (`easyhubd` built with `--features replay-controls`)
+# enables it; no shipped artifact does.
+scripted-shell = ["core"]
+
+# The tests of the library half run with `--features core-test`; the binary's own tests do not
+# see them.
+core-test = [
+    "core",
+    "lease-clock",
+    "easyhub-rt/test-support",
+    "easyhub-core-api/mock",
+    "tokio/rt-multi-thread",
+    "tokio/macros",
+    "tokio/time",
+    "tokio/test-util",
+    "windows-sys/Win32_System_Diagnostics_ToolHelp",
+]
+
+[[test]]
+name = "process_manager"
+required-features = ["core-test"]
+
+[[test]]
+name = "survivors"
+required-features = ["core-test"]
+
+[[test]]
+name = "exit_window"
+required-features = ["core-test"]
+
+[[test]]
+name = "atomic_job"
+required-features = ["core-test"]
+
+[[test]]
+name = "terminal"
+required-features = ["core-test"]
+
+[[test]]
+name = "services"
+required-features = ["core-test"]
+
+[[test]]
+name = "tasks_ports"
+required-features = ["core-test"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+easyhub-app-protocol = { path = "../core/crates/easyhub-app-protocol", optional = true }
+easyhub-core-api = { path = "../core/crates/easyhub-core-api", optional = true }
+easyhub-js = { path = "../core/crates/easyhub-js", optional = true }
+easyhub-protocol = { path = "../core/crates/easyhub-protocol", optional = true }
+easyhub-rt = { path = "../core/crates/easyhub-rt", optional = true }
+tokio = { version = "1", features = ["sync"], optional = true }
+tokio-util = { version = "0.7", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The core's crates are built here against the same patched sources as in their own workspace (`native/core/Cargo.toml`
+# `[patch.crates-io]`): `easyhub-js` calls what only the vendored `icu_collator` and `regress` have.
+[patch.crates-io]
+icu_collator = { path = "../core/vendor/icu_collator" }
+regress = { path = "../core/vendor/regress" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

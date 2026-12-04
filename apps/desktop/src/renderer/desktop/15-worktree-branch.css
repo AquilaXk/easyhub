@@ -1,0 +1,564 @@
+/* Composer branch chip: the third context chip, in the same ghost-chip grammar
+   as the project and workflow pills (15-composer.css). The menu is a body
+   portal opened ABOVE the chip, left-aligned, 2px gap (worktree-branch-model
+   branchMenuPosition, the same rule as OpenSelect's context pills). */
+.composer-branch-context {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon-muted);
+  background: transparent;
+}
+.composer-branch-context:hover,
+.composer-branch-context:focus-within,
+.composer-branch-context:has(.branch-chip-trigger[aria-expanded="true"]) {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+.branch-chip-trigger {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  outline: 0;
+  color: var(--mx-text);
+  background: transparent;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  white-space: nowrap;
+}
+.branch-chip-trigger:disabled {
+  opacity: var(--mx-op-disabled);
+}
+.branch-chip-trigger > svg {
+  flex: 0 0 auto;
+  color: var(--mx-icon-muted);
+}
+.branch-chip-label {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-branch-context .branch-chip-fork {
+  color: var(--mx-accent);
+}
+.composer-branch-context[data-recovery] .branch-chip-trigger > svg {
+  color: var(--mx-warning);
+}
+
+/* Sized by its rows; long branch names ellipsize at the cap. The foot wears
+   the island panels' buttons, so their tokens are set here too. */
+.branch-menu {
+  --composer-island-wash: var(--mx-hover);
+  --composer-island-rule: var(--mx-border-muted);
+  position: fixed;
+  z-index: var(--mx-menu-z-index);
+  width: max-content;
+  min-width: 280px;
+  max-width: min(420px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  /* Only when even the list's floor cannot fit the room left above the
+     anchor: the whole menu scrolls rather than cutting rows off. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.branch-menu-search-frame {
+  flex: 0 0 28px;
+  margin: 0 0 6px;
+}
+/* Inside a popup the field sits on the popup surface, like the model picker's
+   search; the rail's sunken sheet fill read as a black hole here. */
+.schedules-search.branch-menu-search-frame {
+  background: transparent;
+}
+/* The "…" trigger takes the end mark's place on hover or focus, the name
+   staying where it is; right-click opens the same menu. */
+.branch-row-shell {
+  position: relative;
+}
+.branch-row-shell > .branch-menu-item {
+  min-width: 0;
+}
+.branch-row-more {
+  position: absolute;
+  inset-block: 0;
+  right: 4px;
+  width: 26px;
+  height: 26px;
+  margin-block: auto;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+.branch-row-shell:is(:hover, :focus-within) > .branch-row-more,
+.branch-row-shell > .branch-row-more[aria-expanded="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+.branch-row-shell:is(:hover, :focus-within) > .branch-menu-item > :is(small, .branch-menu-check) {
+  visibility: hidden;
+}
+/* A row with no end mark keeps the "…" off the name's end. */
+.branch-row-shell:is(:hover, :focus-within) > .branch-menu-item:not(:has(> small, > .branch-menu-check)) {
+  padding-right: 34px;
+}
+/* Touch has no hover: a long-press opens the row's menu, so no "…" sits next
+   to the check. */
+@media (hover: none) {
+  .branch-row-shell:is(:hover, :focus-within) > .branch-row-more,
+  .branch-row-shell > .branch-row-more[aria-expanded="true"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .branch-row-shell:is(:hover, :focus-within) > .branch-menu-item > :is(small, .branch-menu-check) {
+    visibility: visible;
+  }
+  .branch-row-shell:is(:hover, :focus-within) > .branch-menu-item:not(:has(> small, > .branch-menu-check)) {
+    padding-right: 8px;
+  }
+}
+.branch-row-more:hover,
+.branch-row-more[aria-expanded="true"] {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.branch-row-more:focus-visible {
+  outline: 1px solid var(--mx-focus);
+  outline-offset: -1px;
+}
+/* Everything but the list keeps its own height: a notice, the search, the
+   actions and New branch never squeeze. */
+:is(.branch-menu, .branch-menu-body) > :not(.branch-menu-list) {
+  flex: none;
+}
+/* A notice wraps to the menu's width (it never widens the menu) above the
+   list, capped so a long refusal scrolls inside itself. */
+.branch-menu-notice {
+  width: 0;
+  min-width: 100%;
+  max-height: 96px;
+  margin: 0 0 6px;
+  padding: 4px 10px;
+  overflow-y: auto;
+  overflow-wrap: break-word;
+  word-break: keep-all;
+  scrollbar-width: thin;
+  color: var(--mx-warning);
+  font-size: var(--mx-font-meta);
+}
+/* The list sizes to its rows and scrolls past OpenSelect's 240px cap. It
+   gives way to a notice, but never below about three rows. */
+.branch-menu-list {
+  max-height: 240px;
+  flex: 0 1 auto;
+  overflow: auto;
+}
+:is(.branch-menu, .branch-menu-body):has(> .branch-menu-notice) > .branch-menu-list {
+  min-height: 96px;
+}
+html[data-easyhub-mobile-tabs] .branch-menu-item {
+  min-height: var(--mx-touch, 44px);
+}
+/* A row is one line at the panel's row height: its mark, the name (the only
+   thing cut), and at the end the current branch's check or a plain branch's
+   age. */
+.branch-menu-item {
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-align: left;
+}
+.branch-menu-item > svg {
+  flex: 0 0 auto;
+  color: var(--mx-text-muted);
+}
+.branch-menu-item > span {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* At least the "…"'s width, so it never lands on the name. */
+.branch-menu-item > small {
+  flex: 0 0 auto;
+  min-width: 26px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.branch-menu-item:hover:not([aria-disabled="true"]),
+.branch-menu-item:focus-visible {
+  outline: 0;
+  background: var(--mx-hover);
+}
+/* A row that cannot be picked (an unmanaged worktree's, a switch during a
+   transition) reads as unavailable. */
+.branch-menu-item[aria-disabled="true"] {
+  cursor: default;
+  opacity: var(--mx-op-disabled);
+}
+/* Groups are told apart by spacing and this small muted label, never rules. */
+.branch-menu-label {
+  height: 24px;
+  display: flex;
+  align-items: center;
+  margin: 6px 0 0;
+  padding: 0 8px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-regular);
+}
+/* "Other branches: N": the header of the folded group is its toggle. */
+.branch-menu-group-toggle {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.branch-menu-group-toggle:hover,
+.branch-menu-group-toggle:focus-visible {
+  outline: 0;
+  color: var(--mx-text);
+}
+.branch-menu-group-toggle > svg {
+  flex: none;
+}
+/* The foot, the same in every host: one line of buttons at any width, Clean
+   up at its end. A label the line cannot hold gives way to its icon
+   (useOneLineFoot), never to a second line. */
+.composer-island-panel-foot.branch-menu-foot {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.composer-island-panel-foot.branch-menu-foot .composer-island-button {
+  flex: 0 0 auto;
+  padding: 0 8px;
+  font-size: var(--mx-font-supporting);
+  white-space: nowrap;
+}
+.composer-island .composer-island-panel-foot.branch-menu-foot .composer-island-button {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.composer-island-panel-foot.branch-menu-foot .composer-island-button[data-icon-only] {
+  width: 28px;
+  justify-content: center;
+  padding: 0;
+}
+html[data-easyhub-mobile-tabs] .composer-island-panel-foot.branch-menu-foot .composer-island-button[data-icon-only] {
+  width: var(--mx-touch);
+}
+/* A long branch name reads over two lines before it is cut; a two-line row
+   keeps 6px above and below them. */
+html[data-easyhub-mobile-tabs] .branch-menu-item {
+  padding-block: 6px;
+}
+html[data-easyhub-mobile-tabs] .branch-menu-item > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-easyhub-mobile-tabs] .branch-menu-search-frame {
+  padding-inline: 7px;
+}
+.composer-island-panel-foot.branch-menu-foot .composer-island-button[data-icon-only] > span {
+  display: none;
+}
+.composer-island-panel-foot.branch-menu-foot .composer-island-button[data-pending][aria-disabled="true"] {
+  opacity: 1;
+}
+/* In the chip's popup the foot sits inside its padding and never sizes it. */
+.branch-menu > .branch-menu-foot {
+  width: 0;
+  min-width: 100%;
+  min-height: 0;
+  margin-top: 6px;
+  padding: 8px 2px 2px;
+}
+/* The current branch: the first row, washed; its icon stays monochrome. */
+.branch-menu-item[data-mark="current"] {
+  background: var(--mx-hover);
+}
+.branch-menu-match {
+  color: var(--mx-accent);
+  background: transparent;
+}
+.branch-menu-empty {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+/* Work is running: the reason leads the menu and no switch can start. */
+.branch-menu-notice[data-kind="locked"] {
+  margin: 0 0 6px;
+  padding: 4px 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border-radius: var(--mx-radius-md);
+  background: color-mix(in srgb, var(--mx-warning) 12%, transparent);
+}
+.branch-menu-item[data-mark="current"][aria-disabled="true"],
+.branch-menu-item[data-pending][aria-disabled="true"] {
+  opacity: 1;
+}
+.branch-menu-item > .progress-spinner-turn {
+  flex: 0 0 auto;
+  color: var(--mx-accent);
+}
+.branch-menu-item > .branch-menu-check {
+  color: var(--mx-accent);
+}
+/* The composer island's branch tab (BranchIslandPanel): the same body in the
+   island's panel grammar, the list capped like the island's other tab lists,
+   New branch or a worktree session's actions (View changes · Merge · Remove)
+   in the footer. */
+.branch-menu-body {
+  display: flex;
+  flex-direction: column;
+}
+.composer-island .composer-island-branch-panel .branch-menu-search-frame {
+  flex: 0 0 auto;
+  min-height: 32px;
+  margin: 0 0 6px;
+}
+.composer-island .composer-island-branch-panel .branch-menu-search-frame > .branch-menu-search {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-branch-panel .branch-menu-search-frame {
+  min-height: var(--mx-touch, 44px);
+}
+.branch-menu-body > .branch-menu-list {
+  max-height: min(320px, 40dvh);
+  margin-inline: -6px;
+  padding-inline: 6px;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+/* Its list scrolls itself: the panel body holds the search and list at the
+   shared inset, while the list's end margin absorbs its scrollbar gutter so
+   rows stay flush with the header and footer whether overflowing or not. */
+.composer-island .composer-island-branch-panel > .composer-island-pbody {
+  scrollbar-gutter: auto;
+  padding-inline: var(--island-panel-inset);
+}
+.composer-island .composer-island-branch-panel .branch-menu-body > .branch-menu-list {
+  margin-inline-start: -6px;
+  margin-inline-end: calc(-6px - var(--mx-scrollbar-gutter, 8px));
+  padding-inline: 0;
+  scrollbar-gutter: stable;
+}
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-branch-panel .branch-menu-body > .branch-menu-list {
+  margin-inline-end: -6px;
+  scrollbar-gutter: auto;
+}
+.composer-island .composer-island-branch-panel :is(.branch-menu-label, .branch-menu-item) {
+  padding-inline: 6px;
+}
+.composer-island .composer-island-branch-panel .branch-menu-label {
+  height: 28px;
+  gap: 4px;
+  margin: 6px 0 2px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-card-header-surface);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+}
+.composer-island .composer-island-branch-panel .branch-menu-label:first-child {
+  margin-top: 0;
+}
+.composer-island .composer-island-branch-panel .branch-menu-label:has(> .branch-menu-group-toggle) {
+  padding-inline: 0;
+}
+.composer-island .composer-island-branch-panel .branch-menu-label > .branch-menu-group-toggle {
+  padding-inline: 6px;
+}
+.composer-island .composer-island-branch-panel .branch-menu-label:has(> .branch-menu-group-toggle):hover {
+  background: var(--mx-hover);
+}
+html[data-easyhub-mobile-tabs]
+  .composer-island
+  .composer-island-branch-panel
+  .branch-menu-label:has(> .branch-menu-group-toggle) {
+  height: auto;
+  min-height: 40px;
+  align-items: stretch;
+}
+html[data-easyhub-mobile-tabs]
+  .composer-island
+  .composer-island-branch-panel
+  .branch-menu-label
+  > .branch-menu-group-toggle {
+  min-height: 40px;
+  align-self: stretch;
+}
+.composer-island .composer-island-branch-panel :is(.branch-menu-notice, .branch-menu-empty) {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.composer-island .composer-island-branch-panel .branch-menu-group-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-island .composer-island-branch-panel .branch-menu-group-count {
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--mx-row-title-ink);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+/* No list read yet (the segment reads it ahead, so this is rare): the list
+   holds its full height while loading rather than growing from one line. The
+   height its rows had when it was last open (inline, useStableMenuList)
+   wins. */
+.branch-menu-body > .branch-menu-list:has(> [data-loading]) {
+  min-height: min(320px, 40dvh);
+}
+/* While work runs no row can switch, which is most of the time: the list
+   stays in its ink instead of going grey, and a pressed row says why. */
+.branch-menu-body .branch-menu-item[data-locked][aria-disabled="true"] {
+  opacity: 1;
+}
+.branch-row-shell:hover > .branch-menu-item:not([aria-disabled="true"]) {
+  background: var(--mx-hover);
+}
+.branch-menu-body .branch-row-shell:hover > .branch-menu-item:not([aria-disabled="true"]) {
+  background: var(--composer-island-wash);
+}
+.branch-menu-body .branch-menu-item:hover:not([aria-disabled="true"]),
+.branch-menu-body .branch-menu-item:focus-visible,
+.branch-menu-body .branch-menu-item[data-mark="current"],
+.branch-menu-foot > .composer-island-button[data-selected] {
+  background: var(--composer-island-wash);
+}
+/* In the island's branch tab (in the pill and hosted by the session panel) a row is the left sidebar's session
+   row: a 14px glyph and the name 22px in, the name in the row ink at rest and full ink where the row is washed
+   (pointed at, focused, the current branch); its age on the figures' line. The group labels take the panel's
+   sub-label tier. */
+.composer-island-branch-panel .branch-menu-item {
+  color: var(--mx-row-title-ink);
+}
+.composer-island-branch-panel .branch-menu-item > svg:first-child,
+.composer-island-branch-panel .branch-menu-item > .progress-spinner-turn:first-child > svg {
+  width: 14px;
+  height: 14px;
+}
+.composer-island-branch-panel
+  .branch-menu-item:is(:hover:not([aria-disabled="true"]), :focus-visible, [data-mark="current"]),
+.composer-island-branch-panel .branch-row-shell:hover > .branch-menu-item:not([aria-disabled="true"]) {
+  color: var(--mx-row-title-ink-active);
+}
+.composer-island .composer-island-branch-panel .branch-menu-item[data-mark="current"] {
+  font-weight: var(--mx-weight-medium);
+}
+.composer-island-branch-panel .branch-menu-item > small {
+  line-height: var(--mx-line-meta);
+}
+.composer-island .composer-island-branch-panel .branch-menu-item > small {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+}
+.composer-island-branch-panel .branch-menu-label {
+  font-weight: var(--mx-weight-label);
+  line-height: var(--mx-line-meta);
+}
+.branch-menu-foot > [data-danger] {
+  color: var(--mx-danger);
+}
+
+/* "Worktree" with uncommitted project-folder files: a short scrolling
+   preview of the paths, then what each choice does. */
+.worktree-carry-paths {
+  max-height: 96px;
+  margin: 0 20px 10px;
+  padding: 6px 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-1);
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-mono, monospace);
+  font-size: var(--mx-font-meta);
+}
+.worktree-carry-paths > li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worktree-carry-choices {
+  margin: 0;
+  padding: 0 20px 4px;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+.worktree-carry-choices > li {
+  display: grid;
+  gap: 2px;
+  font-size: var(--mx-font-minor);
+}
+.worktree-carry-choices > li > span {
+  color: var(--mx-text-muted);
+}
+
+/* Source-control branch picker: occupancy marks beside the branch name. */
+.dock-scm-branch-main > .dock-scm-branch-mark {
+  flex: 0 0 auto;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.dock-scm-branch-row[data-occupancy="external"] .dock-scm-branch-main {
+  opacity: var(--mx-op-disabled);
+}

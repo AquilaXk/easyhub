@@ -1,0 +1,39 @@
+name: Stage easyhubd for every target
+description: >-
+  Downloads the easyhubd-<target> artifacts of easyhubd-build.yml and lays them out as
+  native/core/target/<target>/release/easyhubd[.exe] with easyhub-askpass[.exe] beside it, where apps/desktop/scripts/stage-core.mjs
+  takes them (it stages the app's own core and the four server cores, and fails naming
+  any target that is missing).
+inputs:
+  pattern:
+    description: Which easyhubd-<target> artifacts to take (the server bundles take the Unix targets only).
+    required: false
+    default: easyhubd-*
+  target:
+    description: The one target to take, in place of a pattern (a package takes its own).
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - if: inputs.target == ''
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        pattern: ${{ inputs.pattern }}
+        path: easyhubd-in
+    # By name into the folder a pattern gives each artifact: a pattern that matches one artifact unpacks it into `path` itself.
+    - if: inputs.target != ''
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: easyhubd-${{ inputs.target }}
+        path: easyhubd-in/easyhubd-${{ inputs.target }}
+    - shell: bash
+      run: |
+        set -euo pipefail
+        for dir in easyhubd-in/easyhubd-*; do
+          target=${dir##*/easyhubd-}
+          mkdir -p "native/core/target/$target/release"
+          cp "$dir"/easyhubd* "$dir"/easyhub-askpass* "native/core/target/$target/release/"
+          chmod +x "native/core/target/$target/release"/easyhubd* "native/core/target/$target/release"/easyhub-askpass*
+          echo "staged $target"
+        done

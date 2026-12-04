@@ -1,0 +1,99 @@
+const MEDIA_ROUTE = /^\/media\/([0-9a-fA-F-]{8,64})$/;
+// `download` streams a per-lease file download (one lease id, never cached).
+const ALLOWED_VARIANTS = new Set(['original', 'thumb', 'display', 'download']);
+// Renditions are content-addressed by asset id: an asset never changes bytes
+// under a stable id, so the client may keep them for a year.
+const CACHE_CONTROL = 'private, max-age=31536000, immutable';
+
+/** `{ assetId, variant }` for a media route, or null for anything else. */
+export function parseMediaRequest(pathname, searchParams) {
+  const match = MEDIA_ROUTE.exec(String(pathname || ''));
+  if (!match) return null;
+  const variant = String(searchParams?.get?.('variant') || 'original');
+  if (!ALLOWED_VARIANTS.has(variant)) return null;
+  return { assetId: match[1], variant };
+}
+
+export function mediaEtag(assetId, variant, bytes) {
+  return `"${assetId}-${variant}-${bytes}"`;
+}
+
+/**
+ * Resolve a Range header against a known size.
+ * Returns null for "no range", `{ start, end }` for a satisfiable one, and
+ * `{ unsatisfiable: true }` when the client asked outside the file.
+ */
+export function parseRange(header, size) {
+  const raw = String(header || '').trim();
+  if (!raw) return null;
+  // Only the single-range form is worth supporting; a multipart answer buys
+  // nothing for media playback and every player falls back to it.
+  const match = /^bytes=(\d*)-(\d*)$/.exec(raw);
+  if (!match || size <= 0) return { unsatisfiable: true };
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return { unsatisfiable: true };
+  let start;
+  let end;
+  if (!rawStart) {
+    // Suffix form: the LAST n bytes.
+    const length = Number(rawEnd);
+    if (!Number.isFinite(length) || length <= 0) return { unsatisfiable: true };
+    start = Math.max(0, size - length);
+    end = size - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Number(rawEnd) : size - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) {
+    return { unsatisfiable: true };
+  }
+  return { start, end: Math.min(end, size - 1) };
+}
+
+/**
+ * Status + headers + byte window for one media answer.
+ * @param {{
+ *   size: number,
+ *   mime: string,
+ *   assetId: string,
+ *   variant: string,
+ *   rangeHeader?: string | string[] | null,
+ *   ifNoneMatch?: string | string[] | null,
+ *   ifRange?: string | null,
+ *   cacheControl?: string,
+ * }} input
+ */
+export function mediaResponsePlan(input) {
+  const { size, mime, assetId, variant, rangeHeader, ifNoneMatch, ifRange, cacheControl = CACHE_CONTROL } = input;
+  const etag = mediaEtag(assetId, variant, size);
+  const headers = {
+    'Content-Type': mime || 'application/octet-stream',
+    'Cache-Control': cacheControl,
+    'Accept-Ranges': 'bytes',
+    ETag: etag,
+  };
+  if (String(ifNoneMatch || '') === etag) return { status: 304, headers, start: 0, end: -1 };
+  // A range of an entity the client no longer holds (If-Range names another validator) is answered with the whole current one.
+  const stale = ifRange !== undefined && ifRange !== null && String(ifRange) !== '' && String(ifRange) !== etag;
+  const range = stale ? null : parseRange(rangeHeader, size);
+  if (range?.unsatisfiable) {
+    return {
+      status: 416,
+      headers: { ...headers, 'Content-Range': `bytes */${size}` },
+      start: 0,
+      end: -1,
+    };
+  }
+  const start = range ? range.start : 0;
+  const end = range ? range.end : size - 1;
+  return {
+    status: range ? 206 : 200,
+    headers: {
+      ...headers,
+      'Content-Length': end - start + 1,
+      ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}),
+    },
+    start,
+    end,
+  };
+}

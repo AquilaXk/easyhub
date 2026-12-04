@@ -1,0 +1,1344 @@
+{
+  "name": "setup",
+  "title": "Setup",
+  "description": "Read or change EasyHub settings. Load the setup skill first (local-provider for local models). Secrets are never accepted.",
+  "annotations": {
+    "title": "Setup",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "openWorldHint": false,
+    "agentHidden": true
+  },
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "action"
+    ],
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "status",
+          "open",
+          "set_route",
+          "set_agent_route",
+          "set_web_search_route",
+          "set_workflow",
+          "set_output_style",
+          "set_profile",
+          "set_autoclear",
+          "set_compaction",
+          "set_memory_enabled",
+          "set_recap_enabled",
+          "set_web_search_enabled",
+          "set_instruction_files",
+          "set_auto_effort_base",
+          "set_builtin_enabled",
+          "install_builtin",
+          "install_local_model",
+          "start_local_installation",
+          "cancel_local_installation",
+          "set_local_idle_ttl",
+          "search_local_models",
+          "inspect_hf_model",
+          "register_hf_model",
+          "local_model_details",
+          "maintain_local_model",
+          "delete_local_model",
+          "set_system_shell",
+          "set_auto_update",
+          "set_ai_session_titles",
+          "set_quota_auto_resume",
+          "set_model_preferences",
+          "set_heartbeat_enabled",
+          "set_heartbeat_interval",
+          "set_reactions_enabled",
+          "forget_provider_auth",
+          "set_provider_account",
+          "add_mcp_server",
+          "save_mcp_server",
+          "remove_mcp_server",
+          "set_mcp_enabled",
+          "reconnect_mcp",
+          "set_disabled_skills",
+          "set_extension_scope",
+          "add_plugin",
+          "update_plugin",
+          "set_plugin_enabled",
+          "remove_plugin",
+          "enable_plugin_mcp",
+          "connect_connector",
+          "set_worktree_settings",
+          "set_network_proxy",
+          "reset_route_fallback",
+          "continue_in_model",
+          "schedule_quota_resume",
+          "cancel_quota_resume",
+          "set_cache_warming_enabled",
+          "read_agent_settings",
+          "read_project_connectors",
+          "set_agent_permission",
+          "set_agent_connector",
+          "set_agent_connector_tool",
+          "set_project_connector",
+          "restore_definition",
+          "set_bot_order",
+          "list_models",
+          "set_local_context",
+          "set_orchestration_mode",
+          "get_mcp_server",
+          "read_definition",
+          "create_definition",
+          "save_definition",
+          "delete_definition",
+          "save_automation",
+          "delete_automation",
+          "set_automation_enabled",
+          "run_automation",
+          "set_webhook_config",
+          "set_desktop_settings",
+          "set_appearance",
+          "save_project",
+          "remove_project",
+          "revoke_linked_device",
+          "set_activity_rail_pins",
+          "set_developer_option",
+          "add_hook_rule",
+          "set_hook_rule_enabled",
+          "delete_hook_rule",
+          "set_media_default"
+        ],
+        "description": "Pass only fields for this action."
+      },
+      "domain": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "model",
+          "agents",
+          "workflow",
+          "websearch",
+          "output-style",
+          "profile",
+          "autoclear",
+          "compaction",
+          "memory",
+          "features",
+          "local-provider",
+          "shell",
+          "providers",
+          "mcp",
+          "skills",
+          "plugins",
+          "update",
+          "onboarding",
+          "worktree",
+          "network-proxy",
+          "capabilities",
+          "developer",
+          "desktop",
+          "appearance",
+          "projects",
+          "connection",
+          "schedules",
+          "webhooks",
+          "hooks",
+          "media"
+        ],
+        "description": "status domain; default summary."
+      },
+      "detail": {
+        "type": "boolean",
+        "description": "status: include full details (providers, agents, schedules)."
+      },
+      "target": {
+        "type": "string",
+        "enum": [
+          "settings",
+          "providers",
+          "model",
+          "websearch",
+          "workflow",
+          "agents",
+          "outputstyle",
+          "theme",
+          "profile",
+          "autoclear",
+          "memory",
+          "mcp",
+          "skills",
+          "plugins",
+          "update",
+          "usage",
+          "doctor",
+          "context",
+          "developer",
+          "voice",
+          "connection"
+        ],
+        "description": "open target surface."
+      },
+      "route": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "fast": {
+            "type": "boolean"
+          },
+          "autoEffort": {
+            "type": "boolean",
+            "description": "Main/agent Auto reasoning."
+          },
+          "modelParameters": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "contextPercent": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 100,
+            "description": "Multiple of 10."
+          },
+          "contextTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Exact context tokens; overrides contextPercent."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "set_agent_route only: disable/re-enable agent."
+          },
+          "fallbacks": {
+            "type": "array",
+            "description": "Fallback chain (each on another provider); [] clears.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "provider",
+                "model"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "effort": {
+                  "type": "string"
+                },
+                "fast": {
+                  "type": "boolean"
+                },
+                "autoEffort": {
+                  "type": "boolean"
+                },
+                "modelParameters": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "contextPercent": {
+                  "type": "integer",
+                  "minimum": 10,
+                  "maximum": 100
+                },
+                "contextTokens": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        },
+        "description": "Partial route patch; provider \"\" inherits Main (agent/websearch)."
+      },
+      "agent": {
+        "type": "string",
+        "description": "Agent/bot id (lead = Mixy)."
+      },
+      "workflow": {
+        "type": "string",
+        "description": "Workflow pack id."
+      },
+      "style": {
+        "type": "string",
+        "description": "Output style id."
+      },
+      "profile": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "experienceLevel": {
+            "type": "string"
+          }
+        },
+        "description": "Partial profile patch; ids from status profile."
+      },
+      "autoclear": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "duration": {
+            "type": "string",
+            "description": "Idle window (e.g. \"45m\", \"2h\", \"unlimited\")."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider scope or \"default\"."
+          },
+          "reset": {
+            "type": "boolean"
+          },
+          "resetProvider": {
+            "type": "boolean"
+          },
+          "minContextPercent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          }
+        }
+      },
+      "compaction": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mainBufferTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mainBufferPercent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "onModelChange": {
+            "type": "boolean"
+          },
+          "summaryMode": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "maintainer",
+              "self"
+            ]
+          }
+        },
+        "description": "Compaction settings (tokens OR percent, not both)."
+      },
+      "enabled": {
+        "type": "boolean",
+        "description": "Toggle state."
+      },
+      "provider": {
+        "type": "string",
+        "description": "Provider id."
+      },
+      "hidden": {
+        "type": "boolean",
+        "description": "Hide model in /model."
+      },
+      "favorite": {
+        "type": "boolean",
+        "description": "Favorite model."
+      },
+      "instructionFiles": {
+        "type": "string",
+        "enum": [
+          "all",
+          "agents",
+          "claude",
+          "off"
+        ],
+        "description": "Instruction files to load."
+      },
+      "autoEffortBase": {
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "description": "Auto reasoning base level."
+      },
+      "name": {
+        "type": "string",
+        "description": "Target id (builtin feature, MCP server, plugin, provider, definition, option, or client)."
+      },
+      "accountId": {
+        "type": "string",
+        "description": "OAuth account id (status providers detail:true)."
+      },
+      "providerAccount": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "selectedId": {
+            "type": "string"
+          },
+          "auto": {
+            "type": "boolean"
+          },
+          "policy": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "limit",
+              "headroom"
+            ]
+          },
+          "useCredits": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rename": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "label"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string",
+                "maxLength": 80
+              }
+            }
+          }
+        },
+        "description": "OAuth account update."
+      },
+      "modelId": {
+        "type": "string",
+        "description": "Local model id."
+      },
+      "phase": {
+        "type": "string",
+        "enum": [
+          "runtime",
+          "model"
+        ],
+        "description": "Local install phase."
+      },
+      "jobId": {
+        "type": "string",
+        "description": "Local install jobId."
+      },
+      "idleTtlSeconds": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 86400,
+        "description": "Idle unload seconds (0 = never)."
+      },
+      "minutes": {
+        "type": "integer",
+        "enum": [
+          30,
+          60,
+          120,
+          240
+        ],
+        "description": "Heartbeat interval in minutes."
+      },
+      "query": {
+        "type": "string",
+        "description": "Hugging Face GGUF query."
+      },
+      "repository": {
+        "type": "string",
+        "description": "HF owner/model repo."
+      },
+      "filename": {
+        "type": "string",
+        "description": "GGUF filename (omit to list)."
+      },
+      "contextWindow": {
+        "type": "integer",
+        "minimum": 16384,
+        "maximum": 32768
+      },
+      "previewId": {
+        "type": "string"
+      },
+      "licenseAccepted": {
+        "type": "boolean"
+      },
+      "operation": {
+        "type": "string",
+        "enum": [
+          "verify",
+          "repair"
+        ]
+      },
+      "confirmationToken": {
+        "type": "string"
+      },
+      "command": {
+        "type": "string",
+        "description": "Shell command; \"\" = auto."
+      },
+      "server": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "originalName": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "stdio",
+              "http",
+              "streamable-http",
+              "sse",
+              "ws"
+            ]
+          },
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "env_vars": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "bearer_token_env_var": {
+            "type": "string"
+          },
+          "env_http_headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "startupTimeoutSec": {
+            "type": "number"
+          },
+          "toolTimeoutSec": {
+            "type": "number"
+          }
+        },
+        "description": "MCP server config (no inline secrets; null removes env/header key)."
+      },
+      "skills": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Full disabled skills list (<source>:<name> or bare <name>)."
+      },
+      "source": {
+        "type": "string",
+        "description": "Plugin Git URL, owner/repo, or local path."
+      },
+      "connector": {
+        "type": "string",
+        "enum": [
+          "airtable",
+          "confluence",
+          "dropbox",
+          "gmail",
+          "google-calendar",
+          "google-drive",
+          "hugging-face",
+          "jira",
+          "linear",
+          "notion",
+          "postgres",
+          "sentry",
+          "stripe",
+          "supabase",
+          "trello",
+          "vercel"
+        ],
+        "description": "Catalog service; shows connect card to user."
+      },
+      "kind": {
+        "type": "string",
+        "enum": [
+          "skills",
+          "mcp",
+          "plugins",
+          "image",
+          "video"
+        ],
+        "description": "Extension kind or media kind."
+      },
+      "projects": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "description": "Project roots; [] = every project."
+      },
+      "worktree": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "newTaskDefault": {
+            "type": "string",
+            "enum": [
+              "branch",
+              "worktree"
+            ]
+          },
+          "branchPrefix": {
+            "type": "string"
+          },
+          "sizeWarnBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "autoCleanup": {
+            "type": "boolean"
+          },
+          "maxWorktrees": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "unusedDays": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3650
+          },
+          "cleanupArchived": {
+            "type": "boolean"
+          },
+          "deleteBranch": {
+            "type": "boolean"
+          }
+        },
+        "description": "Partial worktree settings patch."
+      },
+      "networkProxy": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "system",
+              "manual",
+              "off"
+            ]
+          },
+          "url": {
+            "type": "string"
+          },
+          "exceptions": {
+            "type": "string"
+          }
+        },
+        "description": "Partial proxy patch (http/https/socks5 url for manual)."
+      },
+      "sessionId": {
+        "type": "string",
+        "description": "Target session id."
+      },
+      "actionKind": {
+        "type": "string",
+        "enum": [
+          "comment",
+          "review",
+          "message",
+          "email",
+          "publish",
+          "form",
+          "payment",
+          "delete",
+          "trash",
+          "browser_submit",
+          "browser_post",
+          "browser_upload"
+        ]
+      },
+      "permissionMode": {
+        "type": "string",
+        "enum": [
+          "ask",
+          "allow",
+          "block"
+        ],
+        "description": "block or ask (allow is desktop-only)."
+      },
+      "tool": {
+        "type": "string",
+        "description": "Tool name in connector."
+      },
+      "permission": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "needs_approval",
+          "disabled"
+        ],
+        "description": "Widening prompts user approval card."
+      },
+      "botOrder": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "maxItems": 500,
+        "description": "Bot display order (omit Mixy); [] = default."
+      },
+      "catalog": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "webSearch": {
+            "type": "boolean"
+          },
+          "refresh": {
+            "type": "boolean"
+          }
+        },
+        "description": "list_models query: omit for provider index, provider for rows, model for full options."
+      },
+      "localContextWindow": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 16384,
+        "description": "Local model context tokens; null = auto."
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "none",
+          "focused",
+          "balanced",
+          "swarm"
+        ],
+        "description": "Orchestration mode."
+      },
+      "definitionKind": {
+        "type": "string",
+        "enum": [
+          "workflow",
+          "agent",
+          "skill"
+        ]
+      },
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "originalName": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "bot",
+              "agent"
+            ],
+            "description": "Agent create only (fixed after creation)."
+          },
+          "whenToUse": {
+            "type": "string",
+            "description": "Skill trigger line; \"\" clears."
+          },
+          "toolDependencies": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "tool",
+                    "mcp"
+                  ]
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ]
+            }
+          }
+        }
+      },
+      "automationKind": {
+        "type": "string",
+        "enum": [
+          "schedule",
+          "webhook"
+        ]
+      },
+      "entry": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Schedule: 1-64 letters, digits, spaces, ., ·, _, - (starts with letter/digit); webhook: ^[a-z0-9][a-z0-9-]{0,63}$."
+          },
+          "newName": {
+            "type": "string",
+            "description": "Schedule rename with overwrite."
+          },
+          "description": {
+            "type": "string"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "time": {
+            "type": "string",
+            "description": "Cron expression (not with at)."
+          },
+          "at": {
+            "type": "string",
+            "description": "One-shot datetime (not with time)."
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "days": {
+            "type": "string",
+            "description": "Day selector (e.g. weekdays, mon,wed,fri)."
+          },
+          "parser": {
+            "type": "string",
+            "enum": [
+              "github",
+              "generic",
+              "stripe",
+              "sentry",
+              "telegram"
+            ]
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "image",
+                    "text",
+                    "pdf"
+                  ]
+                },
+                "name": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "mimeType": {
+                  "type": "string"
+                },
+                "data": {
+                  "type": "string",
+                  "description": "Plain text or base64 (image/PDF)."
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ]
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "owner": {
+            "type": "string",
+            "description": "Owner bot id (lead = Mixy); default caller bot."
+          },
+          "executorAgentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Enabled workflow sub-agent id (never a bot); null/\"\" clears."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Update existing entry; omitted fields preserved."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "webhook": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "domain": {
+            "type": "string"
+          }
+        }
+      },
+      "desktop": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "keepAwake": {
+            "type": "boolean"
+          },
+          "runInBackground": {
+            "type": "boolean"
+          },
+          "usagePinned": {
+            "type": "boolean"
+          },
+          "usageRailShortLong": {
+            "type": "boolean"
+          },
+          "usageAccountsExpanded": {
+            "type": "boolean"
+          },
+          "usageRailPercent": {
+            "type": "boolean"
+          },
+          "usageRailSlotsThree": {
+            "type": "boolean"
+          },
+          "usageRailSlotsAll": {
+            "type": "boolean"
+          },
+          "computerObserveOnly": {
+            "type": "boolean"
+          },
+          "browserAutoSignIn": {
+            "type": "boolean"
+          },
+          "browserHidDevices": {
+            "type": "boolean"
+          },
+          "saveChatLogins": {
+            "type": "boolean"
+          },
+          "notificationVolume": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 400
+          },
+          "sessionAutoArchiveDays": {
+            "type": "integer",
+            "enum": [
+              0,
+              1,
+              7,
+              14,
+              30,
+              90
+            ]
+          },
+          "sessionAutoDeleteDays": {
+            "type": "integer",
+            "enum": [
+              0,
+              7,
+              30,
+              90
+            ]
+          },
+          "botOverlay": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "position": {
+                "type": "string",
+                "enum": [
+                  "pinned",
+                  "pinnedHere",
+                  "free",
+                  "onScreen"
+                ]
+              },
+              "keepAbove": {
+                "type": "boolean"
+              },
+              "collapsed": {
+                "type": "boolean"
+              },
+              "autoAdvance": {
+                "type": "boolean"
+              },
+              "autoClose": {
+                "type": "boolean"
+              },
+              "scale": {
+                "type": "integer",
+                "enum": [
+                  50,
+                  60,
+                  70,
+                  80,
+                  90,
+                  100,
+                  110,
+                  120,
+                  130,
+                  140,
+                  150,
+                  160,
+                  170,
+                  180,
+                  190,
+                  200
+                ]
+              }
+            }
+          }
+        }
+      },
+      "appearance": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "theme": {
+            "type": "string",
+            "enum": [
+              "system",
+              "dark",
+              "white"
+            ]
+          },
+          "displayLanguage": {
+            "type": "string"
+          },
+          "sidePanels": {
+            "type": "string",
+            "enum": [
+              "close-left",
+              "close-right",
+              "close-both",
+              "keep-open"
+            ]
+          },
+          "sidePanelPosition": {
+            "type": "string",
+            "enum": [
+              "right",
+              "bottom",
+              "auto"
+            ]
+          },
+          "timeFormat": {
+            "type": "string",
+            "enum": [
+              "system",
+              "12h",
+              "24h"
+            ]
+          },
+          "uiScale": {
+            "type": "number",
+            "minimum": 0.85,
+            "maximum": 1.5
+          },
+          "codeSize": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 20
+          },
+          "codeLigatures": {
+            "type": "boolean"
+          },
+          "chatTextSize": {
+            "type": "string",
+            "enum": [
+              "small",
+              "default",
+              "large",
+              "extra-large"
+            ]
+          },
+          "markdownDefaultView": {
+            "type": "string",
+            "enum": [
+              "preview",
+              "rich",
+              "source"
+            ]
+          },
+          "linkPreview": {
+            "type": "boolean"
+          },
+          "toolActivityExpansion": {
+            "type": "string",
+            "enum": [
+              "collapsed",
+              "commands",
+              "all"
+            ]
+          },
+          "composerStyle": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "basic",
+              "detail"
+            ]
+          },
+          "questionAnswerConfirm": {
+            "type": "boolean"
+          },
+          "uiFont": {
+            "type": "string"
+          },
+          "codeFont": {
+            "type": "string"
+          },
+          "skinTransparency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "skinOuterTransparency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "skinMainTransparency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "colorTheme": {
+            "type": "string"
+          }
+        }
+      },
+      "hookRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tool": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny",
+              "block",
+              "modify",
+              "rewrite",
+              "ask"
+            ]
+          },
+          "match": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "cwd": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "patch": {
+            "type": "object"
+          },
+          "args": {
+            "type": "object"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "ruleIndex": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Hook rule index from status hooks."
+      },
+      "lane": {
+        "type": "string",
+        "description": "Media lane id; \"\" = Auto. Connector-credit lanes (such as dreamina) cannot be pinned by an agent."
+      },
+      "model": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "description": "Model id."
+      },
+      "project": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "projectPath": {
+        "type": "string",
+        "description": "Registered Project root."
+      },
+      "activityRailPins": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "sessions",
+            "agents",
+            "schedules",
+            "workflows",
+            "projects",
+            "extensions",
+            "skills",
+            "source-control",
+            "search",
+            "webhooks",
+            "studio"
+          ]
+        },
+        "description": "Ordered pinned activity rail items."
+      },
+      "riskAccepted": {
+        "type": "boolean",
+        "description": "User accepted developer option warning (allowAllActions is desktop-only)."
+      }
+    }
+  }
+}

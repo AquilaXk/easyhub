@@ -1,0 +1,268 @@
+/* Getting-started guide pinned to the left side panel's foot: a quiet pill
+   that unfolds its checklist upward, so the panel's list above only shrinks
+   while the guide is open. */
+.starter-guide {
+  /* The rail card values (10-rail-pages.css): the guide sits at the panel
+     foot, outside the sidebar scopes that declare them. */
+  --mx-rail-item-surface: color-mix(in srgb, var(--mx-text) 4.5%, transparent);
+  --mx-rail-item-outline: color-mix(in srgb, var(--mx-text) 6%, transparent);
+  flex: none;
+  margin: 8px 10px 10px;
+  display: grid;
+  /* A narrow panel shrinks the pill and ellipsizes its text instead of
+     letting the no-wrap text widen the column past the panel edge. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.starter-guide button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.starter-guide button:focus-visible {
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 0;
+}
+
+/* Checklist card: the rail's own card surface and outline, so the guide reads
+   as one more card in the panel above it. */
+.starter-guide-list {
+  margin: 0;
+  padding: 4px;
+  display: grid;
+  gap: 2px;
+  list-style: none;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-rail-item-surface);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-rail-item-outline);
+}
+.starter-guide-step {
+  width: 100%;
+  padding: 8px 10px;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  border-radius: var(--mx-radius-md);
+  text-align: left;
+  transition: background-color var(--mx-motion-ink);
+}
+/* Hover is the only plate: the next step already stands out by carrying its
+   explanation, so a second resting highlight read as a stuck selection. */
+.starter-guide-step:hover {
+  background: var(--mx-hover);
+}
+/* Marks are bare glyphs in the rail's icon ink: no ringed circle, no green
+   disc — a done step is a quiet check. */
+.starter-guide-step-mark {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  color: var(--mx-icon-muted);
+}
+.starter-guide-step[data-done="true"] .starter-guide-step-mark {
+  color: var(--mx-text-faint);
+}
+/* Korean breaks by 어절 and the last line never holds one orphan (the
+   22-markdown.css paragraph rules), in the step title and its hint alike. */
+.starter-guide-step-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+.starter-guide-step-text b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: 20px;
+}
+.starter-guide-step[data-done="true"] .starter-guide-step-text b {
+  color: var(--mx-text-faint);
+  font-weight: var(--mx-weight-medium);
+}
+.starter-guide-step-text small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+
+/* Completion notice: fades in over the pill the moment a step completes, over
+   every layer (Settings included), in exactly the pill's box (toastPosition):
+   one line that never sticks out of it. */
+.starter-guide-toast {
+  position: fixed;
+  z-index: calc(var(--mx-toast-z-index) + 60);
+  box-sizing: border-box;
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-radius: var(--mx-radius-pill);
+  /* A plain popup: only the check keeps the success ink. */
+  color: var(--mx-success);
+  background: var(--mx-popup-bg);
+  box-shadow:
+    var(--mx-popup-shadow),
+    inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  font-size: var(--mx-font-ui);
+  /* Clicks reach the pill under it. */
+  pointer-events: none;
+  animation: starter-guide-toast-in 200ms var(--mx-ease-standard);
+}
+.starter-guide-toast[data-phase="leaving"] {
+  animation: starter-guide-toast-out 200ms var(--mx-ease-standard) forwards;
+}
+.starter-guide-toast span {
+  color: var(--mx-text);
+}
+/* The step name ends in an ellipsis only when it cannot fit; the full name
+   stays the notice's live text. */
+.starter-guide-toast-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.starter-guide-toast svg {
+  flex: none;
+}
+.starter-guide-toast .starter-guide-count {
+  padding-left: 6px;
+  color: var(--mx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.starter-guide-toast .starter-guide-meter {
+  width: 40px;
+}
+/* The meter fills one step from its previous width; the last step's full meter
+   then turns success green. */
+.starter-guide-toast .starter-guide-meter > span {
+  transition:
+    width 700ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    background-color 200ms var(--mx-ease-standard) 700ms;
+}
+.starter-guide-toast[data-full="true"] .starter-guide-meter > span {
+  background: var(--mx-success);
+}
+@keyframes starter-guide-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes starter-guide-toast-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+/* After the last step the pill folds away under its fading notice. */
+.starter-guide[data-folding="true"] {
+  overflow: hidden;
+  interpolate-size: allow-keywords;
+  animation: starter-guide-fold 260ms var(--mx-ease-standard) forwards;
+}
+@keyframes starter-guide-fold {
+  to {
+    height: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+    opacity: 0;
+  }
+}
+
+/* The pill itself: the composer bar's surface and edge. */
+.starter-guide-pill {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-composer-surface);
+  box-shadow: var(--mx-composer-edge);
+}
+.starter-guide-toggle {
+  min-width: 0;
+  min-height: 32px;
+  flex: 1;
+  padding: 0 6px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--mx-radius-pill);
+  font-size: var(--mx-font-ui);
+}
+/* Hovering the toggle lights the whole pill, so the plate follows the pill's
+   own outline instead of a second capsule that stops short of X. */
+.starter-guide-pill {
+  transition: background-color var(--mx-motion-ink);
+}
+.starter-guide-pill:has(> .starter-guide-toggle:hover) {
+  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-composer-surface);
+}
+.starter-guide-title {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--mx-weight-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.starter-guide-count {
+  margin-left: auto;
+  flex: none;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.starter-guide-meter {
+  width: 32px;
+  height: 3px;
+  flex: none;
+  overflow: hidden;
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-text-muted) 28%, transparent);
+}
+.starter-guide-meter > span {
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+  /* Progress carries the accent — the
+     one bit of colour in the pill; not success green, it is not an alert. */
+  background: var(--mx-accent);
+  transition: width 300ms var(--mx-ease-standard);
+}
+.starter-guide-close {
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--mx-text-muted);
+}
+.starter-guide-close:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+@media (prefers-reduced-motion: reduce) {
+  .starter-guide-meter > span,
+  .starter-guide-toast .starter-guide-meter > span {
+    transition: none;
+  }
+  .starter-guide-toast,
+  .starter-guide-toast[data-phase="leaving"] {
+    animation: none;
+  }
+  /* No fold: the finished pill and its notice just go. */
+  .starter-guide-toast[data-phase="leaving"],
+  .starter-guide[data-folding="true"] {
+    animation: none;
+    visibility: hidden;
+  }
+}

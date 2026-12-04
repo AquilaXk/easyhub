@@ -1,0 +1,107 @@
+/* ── Pane side dock docked BELOW the chat (Settings → Side panel position) ──
+   PaneSideDock flags its pane cell with data-dock-placement="bottom" (desktop
+   only; the phone sheet keeps its overlay in 07-mobile-chrome.css). The cell
+   becomes one column and the dock takes a fifth row under everything else:
+     strip | surface stack (chat) | Problems bottom panel | footer | side dock
+   so the file editor's Problems panel (BottomPanel.tsx) stays inside the chat
+   column right above the dock and the two never overlap. The dock spans the
+   cell's full width at its own height (inline style, pane-side-dock-hooks). */
+.pane-cell[data-dock-placement="bottom"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+  /* The side an open inline dock closes the cell's frame on (pane-layout.css). */
+  --dock-right: 0;
+  --dock-below: 1;
+}
+.pane-cell[data-dock-placement="bottom"] > .pane-side-dock,
+.pane-cell[data-dock-placement="bottom"] > .pane-side-dock-spacer {
+  grid-column: 1;
+  grid-row: 5;
+}
+/* The panel fills the width; with a diff pair the diff fills instead and the
+   panel keeps its own (resizable) width on the right. */
+.pane-side-dock[data-placement="bottom"] .pane-side-dock-main > .workbench-side-panel[data-embedded="true"] {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  max-width: none;
+}
+.pane-side-dock[data-placement="bottom"]
+  .pane-dock-diff-column:not([hidden])
+  ~ .workbench-side-panel[data-embedded="true"] {
+  flex: 0 0 var(--workbench-side-panel-width);
+  width: var(--workbench-side-panel-width);
+}
+.pane-side-dock[data-placement="bottom"] .pane-dock-diff-column:not([hidden]) {
+  flex: 1 1 0;
+  width: auto;
+}
+.pane-side-dock[data-placement="bottom"] .pane-dock-diff-resize {
+  display: none;
+}
+.pane-side-dock[data-placement="bottom"] .pane-side-dock-header {
+  border-left: 0;
+}
+/* The height edge: a 12px hit area over the gap above the dock, accent line
+   while hovered or dragged (same grammar as the dock's width edge). */
+.pane-side-dock-height-resize {
+  position: absolute;
+  z-index: 6;
+  top: -8px;
+  left: 0;
+  right: 0;
+  height: 12px;
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+}
+.pane-side-dock-height-resize::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(50% - 1px);
+  height: 2px;
+  background: transparent;
+  pointer-events: none;
+  transition: background var(--mx-motion-chrome);
+}
+.pane-side-dock-height-resize:is(:hover, :active)::after {
+  background: var(--mx-focus);
+}
+
+@media (min-width: 761px) {
+  /* The joined desktop sheets: the chat's own frame stops above the dock row,
+     and the dock floats one sheet gap below it instead of beside it. */
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell[data-dock-placement="bottom"]::before,
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell[data-dock-placement="bottom"]::after {
+    grid-row: 1 / 5;
+  }
+  /* Holds exactly the row the inline dock took: its gap plus the frame's 1px
+     side above it, less the ring it reached into on the outer edge. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell[data-dock-placement="bottom"] > .pane-side-dock-spacer {
+    margin: calc(var(--mx-sheet-gap) + 1px) 0 calc(-1px * var(--edge-bottom, 1)) 0;
+  }
+  /* While the cells draw the frame (pane-layout.css --frame) the dock reaches
+     into the ring with the sheet, and its gap keeps 1px more for the frame's
+     bottom side above it. */
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-cell[data-dock-placement="bottom"]
+    > .pane-side-dock[data-open="true"]:not([data-overlay="true"]):not([data-expanded="true"]) {
+    margin: calc(var(--mx-sheet-gap) + 1px * var(--frame, 0) * var(--no-bottom, 0))
+      calc(-1px * var(--frame, 0) * var(--edge-right, 0)) calc(-1px * var(--frame, 0) * var(--edge-bottom, 0))
+      calc(-1px * var(--frame, 0) * var(--edge-left, 0));
+  }
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-split-row
+    > .pane-split-cell:first-child
+    .pane-cell[data-dock-placement="bottom"]
+    > .pane-side-dock[data-open="true"]:not([data-overlay="true"]):not([data-expanded="true"]) {
+    margin-right: 0;
+  }
+}

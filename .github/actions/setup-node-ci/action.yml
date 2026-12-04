@@ -1,0 +1,15 @@
+name: Set up Node 22
+description: >-
+  actions/setup-node for Node 22 with no npm download cache: restoring 205-459 MB took 4-16 s for npm ci runs that
+  finished in the same or less time without it, while adding ~1.15 GB per release to the 10 GB repository cache budget.
+inputs:
+  cache-dependency-path:
+    description: Accepted for caller compatibility; unused.
+    required: false
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: "22"
+        package-manager-cache: false

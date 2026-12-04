@@ -1,0 +1,23 @@
+import { createOcrCapturePreferenceStore } from '../input/capability-policy';
+import { createCaptureBackendMemory } from './capture-backend-memory';
+import { createCaptureImageDedupStore } from './capture-image-dedup';
+import { createOcrResultCache } from './capture-ocr';
+import { createVisualOnlyCache } from './capture-visual-only';
+
+export function createCaptureSessionStores() {
+  const visualOnly = createVisualOnlyCache();
+  const ocrPreferences = createOcrCapturePreferenceStore();
+  const imageDedup = createCaptureImageDedupStore();
+  const backendMemory = createCaptureBackendMemory();
+  const ocrCache = createOcrResultCache();
+
+  function releaseCaptureSession(sessionId: string): void {
+    ocrPreferences.release(sessionId);
+    visualOnly.releasePrefix(`${sessionId}\u0000`);
+    imageDedup.releasePrefix(`${sessionId}\u0000`);
+    backendMemory.releasePrefix(`${sessionId}\u0000`);
+    ocrCache.releasePrefix(`${sessionId}\u0000`);
+  }
+
+  return { visualOnly, ocrPreferences, imageDedup, backendMemory, ocrCache, releaseCaptureSession };
+}

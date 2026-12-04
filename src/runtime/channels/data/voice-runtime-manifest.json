@@ -1,0 +1,130 @@
+{
+  "version": "1.10.2",
+  "source": "ggml-org/whisper.cpp@306c88f4d1286aec1bf96e544632897886af5501",
+  "model": {
+    "id": "large-v3-turbo-q8_0",
+    "filename": "ggml-large-v3-turbo-q8_0.bin",
+    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
+    "sha256": "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+    "size": 874188075
+  },
+  "models": {
+    "standard": {
+      "id": "large-v3-turbo-q8_0",
+      "filename": "ggml-large-v3-turbo-q8_0.bin",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
+      "sha256": "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+      "size": 874188075
+    }
+  },
+  "ffmpeg": {
+    "version": "6.1.1-easyhub.1",
+    "source": "FFmpeg n6.1.1 minimal audio-transcode build",
+    "platforms": {
+      "win32-x64": {
+        "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/ffmpeg-win32-x64.gz",
+        "sha256": "618301e7d837c57ede80442a4ff5e29078c5570094ee0500c56d433fdb5638cb",
+        "size": 1241694,
+        "format": "gz",
+        "executable": "ffmpeg.exe"
+      },
+      "linux-x64": {
+        "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/ffmpeg-linux-x64.gz",
+        "sha256": "3277193e77007cd6906c6bbb8296001d102de2b51f1f8ebf9dd1931c4a7e83af",
+        "size": 1242154,
+        "format": "gz",
+        "executable": "ffmpeg"
+      },
+      "linux-arm64": {
+        "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/ffmpeg-linux-arm64.gz",
+        "sha256": "5d4b9a3a7806c871f421555aed9e253a5315111cdb6dc22b93cdc1ef0464aec8",
+        "size": 1192238,
+        "format": "gz",
+        "executable": "ffmpeg"
+      },
+      "darwin-arm64": {
+        "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/ffmpeg-darwin-arm64.gz",
+        "sha256": "502c13f794dc4a8c1952ffa31aef98cdc8d131cf5d7b846e80e0fe52ad2b08ae",
+        "size": 1176589,
+        "format": "gz",
+        "executable": "ffmpeg"
+      },
+      "darwin-x64": {
+        "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/ffmpeg-darwin-x64.gz",
+        "sha256": "757dab51df93ffe320bcc9eada0a4c6aa90e849b29066ce36e98ef815f1a6d41",
+        "size": 1307544,
+        "format": "gz",
+        "executable": "ffmpeg"
+      }
+    }
+  },
+  "platforms": {
+    "win32-x64": {
+      "variants": [
+        {
+          "id": "vulkan",
+          "requires": null,
+          "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/whisper-server-win32-x64-vulkan.zip",
+          "sha256": "4ea14bded3d6250fafca47747c10ae8e8310ea5dfabe6250bc40dd70a6afa6c6",
+          "size": 16732452,
+          "format": "zip",
+          "executable": "whisper-server.exe"
+        }
+      ]
+    },
+    "linux-x64": {
+      "variants": [
+        {
+          "id": "vulkan",
+          "requires": null,
+          "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/whisper-server-linux-x64-vulkan.zip",
+          "sha256": "260e338d81bd5fbcab413a5bb41f8d5161d47fd8e93539981c6fdd37a9d7caa0",
+          "size": 14333249,
+          "format": "zip",
+          "executable": "whisper-server"
+        }
+      ]
+    },
+    "linux-arm64": {
+      "variants": [
+        {
+          "id": "vulkan",
+          "requires": null,
+          "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/whisper-server-linux-arm64-vulkan.zip",
+          "sha256": "d5988b3b8f64d5e164a1f4e7d6a08561f8d0dd390ffba0fe1d658f488a9a09f3",
+          "size": 14229402,
+          "format": "zip",
+          "executable": "whisper-server"
+        }
+      ]
+    },
+    "darwin-arm64": {
+      "variants": [
+        {
+          "id": "metal",
+          "requires": null,
+          "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/whisper-server-darwin-arm64-metal.zip",
+          "sha256": "aa9c794250a4a6d5169c33c104ee042b3d31d66e7c0a598ca9d9f6da11b05504",
+          "size": 1330767,
+          "format": "zip",
+          "executable": "whisper-server"
+        }
+      ]
+    },
+    "darwin-x64": {
+      "variants": [
+        {
+          "id": "cpu",
+          "requires": null,
+          "url": "https://github.com/AquilaXk/easyhub/releases/download/voice-runtime-v1.10.2/whisper-server-darwin-x64-cpu.zip",
+          "sha256": "179ea9a100a57f18bcb06e5b57f584227cd5a9daea38faa51b1b3220da5ae30e",
+          "size": 1333240,
+          "format": "zip",
+          "executable": "whisper-server"
+        }
+      ]
+    }
+  },
+  "release_tag": "voice-runtime-v1.10.2",
+  "build_hash": "e2335221b12b0e260cb18b33d5ada733ea5c4d74ce62a811b538cddf4d787abb"
+}

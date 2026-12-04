@@ -1,0 +1,64 @@
+use std::sync::Arc;
+
+use easyhub_core_config::config::Config;
+use easyhub_core_ports::ports::domain_sessions::Obj;
+use easyhub_core_run::run_host::route_chain::BotRoutes;
+use easyhub_core_session::session::route_session::RouteConfig;
+
+use super::turn_inputs::BotRouteStore;
+
+pub struct ConfigRouteConfig {
+    config: Config,
+    bots: Arc<BotRouteStore>,
+}
+
+impl ConfigRouteConfig {
+    pub fn new(config: Config, bots: Arc<BotRouteStore>) -> Self {
+        Self { config, bots }
+    }
+}
+
+impl RouteConfig for ConfigRouteConfig {
+    fn agent_config(&self) -> Obj {
+        self.config.agent()
+    }
+
+    fn bots(&self) -> &(dyn BotRoutes + Send + Sync) {
+        &*self.bots
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use easyhub_core_api::mock::MockStatePublisher;
+    use easyhub_core_config::config::ConfigLanes;
+    use easyhub_rt::LaneToken as _;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_agent_config_is_the_live_snapshot_and_the_bots_are_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+        let path = dir.path().join("easyhub-config.json");
+        let bytes = serde_json::to_vec(&json!({ "agent": { "marker": 1 } })).unwrap();
+        let file = path.clone();
+        tokens
+            .durability_io
+            .submit(&CancellationToken::new(), move |lane| easyhub_statefile::write_file(lane, &file, &bytes, &easyhub_statefile::Opts::default()))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let (config, _) = Config::open(path, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
+        let bots = Arc::new(BotRouteStore::new(dir.path(), tokens.interactive_io));
+        let route_config = ConfigRouteConfig::new(config.clone(), bots.clone());
+        assert_eq!(route_config.agent_config(), config.agent());
+        assert_eq!(route_config.agent_config().get("marker"), Some(&json!(1)));
+        let given = route_config.bots() as *const (dyn BotRoutes + Send + Sync) as *const ();
+        assert!(std::ptr::eq(given, Arc::as_ptr(&bots) as *const ()), "the store itself, not a copy");
+    }
+}

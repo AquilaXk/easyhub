@@ -1,0 +1,157 @@
+// Wire: the optional fourth `synchronizeViews` parameter,
+//   { v: 1 }                                   (can hold a roster, holds none)
+//   { v: 1, e: epoch, r: version, n: count, ids: sha256(sorted ids) }
+// Roster versions come from main/remote-roster-log.ts; the desktop answers with
+// `__listCatch` or a full baseline. A desktop that predates it ignores the
+// parameter.
+import { viewResumeDigest, type ViewResumePoint } from './remote-view-resume';
+
+export const ROSTER_CLAIM_VERSION = 1;
+/** Bumped whenever the persisted record's meaning changes. */
+const ROSTER_FORMAT = 1;
+const MAX_ROSTER_ROWS = 10_000;
+const MAX_ROSTER_CHARS = 8 * 1024 * 1024;
+const SAVE_DELAY_MS = 2_000;
+const EPOCH_PATTERN = /^[A-Za-z0-9_-]{8,64}$/u;
+
+/** The stamp a sessions frame carries: the roster version it brought the
+ *  phone to. */
+export function readRosterStamp(payload: unknown): [string, number] | null {
+  const stamp = payload && typeof payload === 'object' ? (payload as { __roster?: unknown }).__roster : undefined;
+  if (!Array.isArray(stamp) || stamp.length !== 2) return null;
+  const [epoch, version] = stamp as unknown[];
+  return typeof epoch === 'string' &&
+    EPOCH_PATTERN.test(epoch) &&
+    Number.isSafeInteger(version) &&
+    (version as number) >= 0
+    ? [epoch, version as number]
+    : null;
+}
+
+export interface RosterStorage {
+  load(): Promise<unknown>;
+  save(record: unknown): Promise<void>;
+  clear(): Promise<void>;
+}
+
+interface RosterDecoder<T> {
+  resumePoint(): ViewResumePoint | null;
+  seed(held: ReadonlyArray<readonly [string, T]>): void;
+}
+
+interface RosterMirror<T> {
+  epoch: string;
+  version: number;
+  held: Array<[string, T]>;
+}
+
+export interface RemoteRosterCache {
+  /** The fourth `synchronizeViews` parameter. An empty decoder is seeded with
+   *  the rows the claim describes, so a catch-up applies on top of them. */
+  claim(): Promise<Record<string, unknown>>;
+  /** After every successfully decoded sessions frame. */
+  observe(payload: unknown): void;
+  /** Wipes memory and storage: unpair, credential change, failed check. */
+  clear(): void;
+}
+
+/** `scope` names the pairing (desktop + credential material); a record saved
+ *  under another scope is never read and is dropped on sight. */
+export function createRemoteRosterCache<T>(options: {
+  storage: RosterStorage | null;
+  scope: () => string | null;
+  decoder: RosterDecoder<T>;
+  /** The rebuilt rows differ from the desktop's: drop them and resync. */
+  onMismatch: () => void;
+  saveDelayMs?: number;
+}): RemoteRosterCache {
+  const { storage, decoder } = options;
+  let mirror: RosterMirror<T> | null = null;
+  /** The decoder holds exactly `mirror.held`. */
+  let current = false;
+  let generation = 0;
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  const scopeDigest = async (): Promise<string | null> => {
+    const scope = options.scope();
+    return scope ? viewResumeDigest(scope) : null;
+  };
+  const loadGeneration = generation;
+  const loaded: Promise<void> = (async () => {
+    const [record, scope] = await Promise.all([storage?.load(), scopeDigest()]);
+    if (!record || generation !== loadGeneration) return;
+    const saved = record as { format?: unknown; scope?: unknown; epoch?: unknown; version?: unknown; held?: unknown };
+    const stamp = readRosterStamp({ __roster: [saved.epoch, saved.version] });
+    if (
+      saved.format !== ROSTER_FORMAT ||
+      !scope ||
+      saved.scope !== scope ||
+      !stamp ||
+      !Array.isArray(saved.held) ||
+      saved.held.some((entry) => !Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string')
+    ) {
+      await storage?.clear();
+      return;
+    }
+    if (!mirror) mirror = { epoch: stamp[0], version: stamp[1], held: saved.held as Array<[string, T]> };
+  })().catch(() => undefined);
+  const save = async (): Promise<void> => {
+    saveTimer = null;
+    const snapshot = mirror;
+    const scope = await scopeDigest();
+    if (!storage || !snapshot || !scope || snapshot !== mirror) return;
+    if (snapshot.held.length > MAX_ROSTER_ROWS || JSON.stringify(snapshot.held).length > MAX_ROSTER_CHARS) {
+      await storage.clear();
+      return;
+    }
+    await storage.save({ format: ROSTER_FORMAT, scope, ...snapshot });
+  };
+  const clear = (): void => {
+    generation += 1;
+    mirror = null;
+    current = false;
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    saveTimer = null;
+    void storage?.clear().catch(() => undefined);
+  };
+  return {
+    async claim() {
+      await loaded;
+      const none = { v: ROSTER_CLAIM_VERSION };
+      const base = mirror;
+      if (!base) return none;
+      if (decoder.resumePoint()) {
+        if (!current) return none;
+      } else {
+        decoder.seed(base.held);
+        current = true;
+      }
+      const ids = base.held.map(([key]) => key).sort();
+      return { ...none, e: base.epoch, r: base.version, n: ids.length, ids: await viewResumeDigest(ids) };
+    },
+    observe(payload) {
+      const stamp = readRosterStamp(payload);
+      const point = decoder.resumePoint();
+      if (!stamp || !point) {
+        current = false;
+        return;
+      }
+      const held = point.held as Array<[string, T]>;
+      mirror = { epoch: stamp[0], version: stamp[1], held };
+      current = true;
+      const check = (payload as { __listCatch?: { digest?: unknown } }).__listCatch;
+      if (check) {
+        const expected = check.digest;
+        const checkedGeneration = generation;
+        void viewResumeDigest(held).then((digest) => {
+          if (digest === expected || generation !== checkedGeneration) return;
+          clear();
+          options.onMismatch();
+        });
+      }
+      if (saveTimer === null && storage) {
+        saveTimer = setTimeout(() => void save().catch(() => undefined), options.saveDelayMs ?? SAVE_DELAY_MS);
+      }
+    },
+    clear,
+  };
+}

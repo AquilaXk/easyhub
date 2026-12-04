@@ -1,0 +1,15 @@
+// EASYHUB_MODEL_PROXY=client: the server holds no model credentials; the connected desktop client runs every model call.
+export const MODEL_PROXY_ENV = 'EASYHUB_MODEL_PROXY';
+
+export function modelProxyClientMode(env = process.env) {
+  return env?.[MODEL_PROXY_ENV] === 'client';
+}
+
+/** The refusal every server-side credential refresh raises in this mode. */
+export function serverModelCredentialsDisabledError(what = 'model credentials') {
+  const error = new Error(
+    `${what} are not available on this server: ${MODEL_PROXY_ENV}=client runs every model call on the client PC.`
+  );
+  error.code = 'MODEL_CREDENTIALS_DISABLED';
+  return error;
+}

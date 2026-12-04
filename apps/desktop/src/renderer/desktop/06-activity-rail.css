@@ -1,0 +1,379 @@
+/* Desktop layer 06 — 48px activity rail and the side-panel frame.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Activity Bar: one 48px global rail on every surface. The top
+   cluster is the side-view icon bar (Sessions first, then the other
+   destinations); the foot hosts Usage and Settings. The adjacent side panel
+   collapses independently, exactly like a Primary Side Bar. */
+.activity-rail {
+  width: 48px;
+  min-width: 48px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  /* Nothing paints outside the rail column: in a short window the
+     destination list would spill past its squeezed box over the usage
+     readout below it. */
+  overflow: hidden;
+  border-right: 1px solid var(--mx-border-structure);
+  /* Activity-bar ink measured against VS Code side by side: inactive = white at 50%; a lower alpha of the off-white
+     text token reads darker than VS Code's rail on its band.
+     Hover/active = full foreground via the button rules below. */
+  color: rgb(255 255 255 / 50%);
+  background: var(--mx-window-band);
+  user-select: none;
+}
+/* Light band: the theme's dark ink at 65%. The mirrored 50% sat at exactly
+   3.0:1 on paper — the floor for icons — while dark's rail reads 5.3:1. */
+:root[data-easyhub-theme="light"] .activity-rail {
+  color: color-mix(in srgb, var(--mx-text) 65%, transparent);
+}
+/* Glyph and cell measured against VS Code on the same screen: a 44px cell pitch. The glyph steps down from the 24px
+   codicon em to 22px — the rail read
+   heavier than the 44px title band and the 14px tab glyphs beside it. The
+   destinations render lucide at size 24, so CSS sets the box for every
+   rail glyph. */
+.activity-rail > button > svg,
+.activity-rail .workbench-side-icon-bar.is-vertical > button > svg {
+  width: 22px;
+  height: 22px;
+}
+/* Lucide's message-square is a solid 20-unit block that fills its box, so at
+   the shared 22px it reads a size larger than the airier rail glyphs. */
+.activity-rail .workbench-side-icon-bar.is-vertical > button[data-side-view="sessions"] > svg {
+  width: 20px;
+  height: 20px;
+}
+/* Outrank Monaco's global codicon font shorthand even when its lazy CSS loads
+   after the rail, so Settings keeps the same 22px tier as the SVG destinations. */
+.activity-rail .codicon[class*="codicon-"] {
+  font-size: 22px;
+}
+/* Direct rail controls only: the usage popup nests its own buttons (rows,
+   detail actions) that must keep their list styling. */
+.activity-rail > button {
+  position: relative;
+  width: 47px;
+  height: 44px;
+  /* The cell is fixed, never a flex budget: the column's default shrink
+     squeezed the foot Settings button into a shorter box than the
+     destinations above it. */
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    color var(--mx-motion-ink),
+    background-color var(--mx-motion-ink);
+}
+.activity-rail > button:hover,
+.activity-rail > button:focus-visible {
+  color: var(--mx-text);
+  outline: 0;
+}
+/* Update slot (RailUpdateSlot): one cell above Usage, silver like every rail
+   icon (it is only present while an update waits, which is the signal); it
+   leaves the column when no update is waiting. A downloading slot wears a
+   progress ring around the glyph. */
+/* Accent badge (the former title-bar look): accent glyph on a tinted circle,
+   directly above Settings. Downloading drops the glyph; the accent ring
+   alone turns, its arc the progress. */
+.activity-rail > .rail-update-slot,
+.activity-rail > .rail-update-slot:hover:not(:disabled),
+.activity-rail > .rail-update-slot:focus-visible {
+  color: var(--mx-text-accent);
+}
+/* The update arrow is a call to act: heavier than the 1px chrome glyphs. */
+.activity-rail > .rail-update-slot > svg.lucide {
+  stroke-width: 2px;
+}
+.activity-rail > .rail-update-slot::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-text-accent) 20%, transparent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.activity-rail > .rail-update-slot:hover:not(:disabled)::after,
+.activity-rail > .rail-update-slot:focus-visible::after {
+  background: color-mix(in srgb, var(--mx-text-accent) 28%, var(--mx-bg-layer-1));
+}
+.activity-rail > .rail-update-slot > svg:not(.rail-update-ring) {
+  position: relative;
+  z-index: 1;
+}
+.activity-rail > .rail-update-slot:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.rail-update-ring {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  animation: rail-update-ring-spin 1.2s linear infinite;
+}
+@keyframes rail-update-ring-spin {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-update-ring {
+    animation: none;
+  }
+}
+.rail-update-ring circle {
+  fill: none;
+  stroke-width: 2;
+}
+.rail-update-ring-track {
+  stroke: color-mix(in srgb, var(--mx-text-accent) 22%, transparent);
+}
+.rail-update-ring-fill {
+  stroke: var(--mx-text-accent);
+  stroke-linecap: round;
+}
+.activity-rail > button.is-active,
+.activity-rail > button.selected {
+  color: var(--mx-text);
+}
+/* Selection grammar: a
+   rounded tile inset in the cell carries hover and selection. */
+.activity-rail > button::before,
+.workbench-side-icon-bar.is-vertical > button::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 4px 6px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-rail-tile-hover);
+  opacity: 0;
+  transition: opacity var(--mx-motion-ink);
+}
+.activity-rail {
+  --mx-rail-tile-hover: color-mix(in srgb, var(--mx-text) 6%, transparent);
+  /* Neutral selection — no blue in the chrome. */
+  --mx-rail-tile-active: color-mix(in srgb, var(--mx-text) 11%, transparent);
+}
+/* The tile's z-index:-1 stays inside its own button. Isolating the whole
+   rail instead trapped the usage flyout (a fixed child of the rail) in the
+   rail's layer, under the side panel. */
+.activity-rail > button,
+.workbench-side-icon-bar.is-vertical > button {
+  isolation: isolate;
+}
+.activity-rail > button:hover::before,
+.activity-rail > button:focus-visible::before,
+.workbench-side-icon-bar.is-vertical > button:hover::before {
+  opacity: 1;
+}
+.activity-rail > button.is-active::before,
+.activity-rail > button.selected::before,
+.workbench-side-icon-bar.is-vertical > button.active::before {
+  opacity: 1;
+  background: var(--mx-rail-tile-active);
+}
+.session-panel-title[draggable="true"] {
+  cursor: grab;
+}
+.session-panel-title[draggable="true"]:active {
+  cursor: grabbing;
+}
+/* The destination list is this icon bar; its own cell rule outranks the
+   generic rail button rule above, so it carries the same measured 44px cell. */
+.activity-rail > .workbench-side-icon-bar.is-vertical,
+.activity-rail > nav.workbench-side-icon-bar.is-vertical {
+  display: flex;
+  flex-direction: column;
+  min-height: 44px;
+}
+.workbench-side-icon-bar.is-vertical > button {
+  position: relative;
+  width: 47px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+}
+.workbench-side-icon-bar.is-vertical > button:hover,
+.workbench-side-icon-bar.is-vertical > button.active {
+  color: var(--mx-text);
+}
+/* Keyboard focus is a quiet inset, distinct from the persistent active bar. */
+.activity-rail > button:focus-visible {
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* Reorder: 2px accent line with an 8px dot at its left end, drawn on the
+   button itself; "inside" outlines the whole target. */
+.workbench-side-icon-bar.is-vertical > button[data-drop-position="before"] {
+  background-image:
+    radial-gradient(circle 4px at 4px 4px, var(--mx-accent) 98%, transparent),
+    linear-gradient(var(--mx-accent), var(--mx-accent));
+  background-position:
+    0 0,
+    0 3px;
+  background-size:
+    8px 8px,
+    100% 2px;
+  background-repeat: no-repeat;
+}
+.workbench-side-icon-bar.is-vertical > button[data-drop-position="after"] {
+  background-image:
+    radial-gradient(circle 4px at 4px 4px, var(--mx-accent) 98%, transparent),
+    linear-gradient(var(--mx-accent), var(--mx-accent));
+  background-position:
+    0 100%,
+    0 calc(100% - 3px);
+  background-size:
+    8px 8px,
+    100% 2px;
+  background-repeat: no-repeat;
+}
+.workbench-side-icon-bar.is-vertical > button[data-drop-position="inside"] {
+  outline: 1.5px solid var(--mx-accent);
+  outline-offset: -1.5px;
+  border-radius: var(--mx-radius-md);
+}
+/* Plain browser tab (no title band): the PC switcher heads the rail as one
+   more 44px cell with the same tile grammar; the link dot rides the glyph's
+   lower-right corner. */
+.activity-rail > .remote-pc-switcher-rail {
+  flex: 0 0 auto;
+  display: block;
+  max-width: none;
+  margin: 0;
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button {
+  position: relative;
+  isolation: isolate;
+  width: 47px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  transition: color var(--mx-motion-ink);
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button > svg {
+  width: 22px;
+  height: 22px;
+  color: inherit;
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 4px 6px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-rail-tile-hover);
+  opacity: 0;
+  transition: opacity var(--mx-motion-ink);
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  color: var(--mx-text);
+  background: transparent;
+  outline: 0;
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:is(:hover, :focus-visible)::before {
+  opacity: 1;
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button[aria-expanded="true"]::before {
+  opacity: 1;
+  background: var(--mx-rail-tile-active);
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button:focus-visible {
+  box-shadow: var(--mx-list-focus-ring);
+}
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-rail-button > .remote-pc-dot {
+  position: absolute;
+  top: 26px;
+  left: 29px;
+  box-shadow: 0 0 0 2px var(--mx-window-band);
+}
+/* The rail clips its column, so the PC menu floats beside the rail instead
+   of under the cell, and scrolls inside a short viewport. */
+.activity-rail > .remote-pc-switcher-rail > .remote-pc-menu {
+  position: fixed;
+  top: 4px;
+  left: 52px;
+  max-width: calc(100vw - 60px);
+  max-height: calc(var(--vvh, 100dvh) - 8px);
+  overflow-y: auto;
+}
+.activity-rail-spacer {
+  flex: 1 1 0;
+  min-height: 0;
+}
+/* Short windows: the destination list is the ONLY part that yields. It
+   scrolls inside its own 48px floor, so the usage readout and Settings keep
+   whole cells at every window height. The shrink factor sits far above the
+   usage stack's so the nav absorbs the entire deficit first. */
+.activity-rail > .sidebar-primary-nav {
+  min-height: 44px;
+  flex: 0 1000 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.activity-rail > .sidebar-primary-nav::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.workbench-side-panel {
+  position: relative;
+  width: var(--workbench-side-panel-width);
+  min-width: var(--workbench-side-panel-min-width);
+  max-width: var(--workbench-side-panel-max-width);
+  height: 100%;
+  flex: 0 0 var(--workbench-side-panel-width);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--mx-text);
+  background: var(--mx-window-band);
+}
+/* Paper: the navigation panel shares the reading canvas tone; only the
+   titlebar and rail keep the darker frame band. */
+:root[data-easyhub-theme="light"] .workbench-side-panel[data-side="left"] {
+  background: var(--mx-workspace-sheet);
+}
+.workbench-side-panel-content {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* The closed panel carries the `hidden` attribute; without this override the
+   class's display:flex beats the UA [hidden] rule and a collapsed side panel
+   lingers as an empty, inert strip. */
+.workbench-side-panel[hidden] {
+  display: none;
+}

@@ -1,0 +1,23 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use easyhub_agent::agent_tool::progress::ToolSilence;
+use easyhub_core_run::run_host::progress::WaitedJobs;
+use easyhub_tools::exec::ExecRuntime;
+
+use super::pool_inputs::AwaitedShells;
+
+pub struct ShellJobs(pub Arc<ExecRuntime>);
+
+impl WaitedJobs for ShellJobs {
+    fn silence(&self, ids: &[String], now_ms: i64) -> Option<ToolSilence> {
+        let silence = self.0.waited_silence(ids, now_ms.max(0) as u64)?;
+        Some(ToolSilence { task_id: silence.task_id, silent_ms: silence.silent_ms, hung: silence.hung })
+    }
+}
+
+impl AwaitedShells for ShellJobs {
+    fn awaited_owners(&self) -> HashSet<String> {
+        self.0.awaited_owners().into_iter().map(|owner| owner.as_str().to_owned()).collect()
+    }
+}

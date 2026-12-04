@@ -1,0 +1,9 @@
+{
+  "appId": "io.easyhub.app",
+  "appName": "EasyHub",
+  "webDir": "www",
+  "appendUserAgent": "EasyHubApp/1",
+  "server": {
+    "androidScheme": "https"
+  }
+}

@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import React, { act } from 'react';
+import { installTestDom } from '../test-support/test-dom.mjs';
+
+function api() {
+  return {
+    async readCapabilities(requests) {
+      return requests.map(() => ({ ok: true, value: null }));
+    },
+    async invokeCapability() {
+      return { value: null, snapshot: null };
+    },
+    async listProviderModels() {
+      return [];
+    },
+    async getSnapshot() {
+      return null;
+    },
+    async getUpdaterState() {
+      return { status: 'idle' };
+    },
+    async checkForDesktopUpdate() {
+      return { status: 'idle' };
+    },
+    subscribeState: () => () => {},
+    subscribeUpdaterState: () => () => {},
+  };
+}
+
+async function renderSettings(t, { remote, ssh = false, initialSection = null }) {
+  const { root, document, window } = installTestDom(t, {
+    rootId: 'root',
+    expose: ['HTMLElement', 'Node', 'Element', 'KeyboardEvent', 'MutationObserver'],
+  });
+  if (remote) {
+    window.easyhubRemoteServer = 'relay';
+    window.easyhubRemoteWindow = { hostId: 'a', hostName: 'Home PC' };
+    window.easyhubRemoteWindowSwitcher = {
+      listHosts: () => Promise.resolve([{ id: 'a', name: 'Home PC', online: true, lastConnectedAt: 1, current: true }]),
+      openHost: () => Promise.resolve(true),
+      manageConnections: () => Promise.resolve(true),
+    };
+  }
+  const desktop = api();
+  if (ssh) window.easyhubDesktop = { ...desktop, connection: { id: 'server', kind: 'ssh', name: 'Server' } };
+  const { SettingsView } = await import('./SettingsView');
+  await act(async () =>
+    root.render(React.createElement(SettingsView, { api: desktop, open: true, initialSection, onClose: () => {} }))
+  );
+  return document;
+}
+
+const railLabels = (document) =>
+  [...document.querySelectorAll('.easyhub-settings__rail-group button')].map((button) =>
+    button.getAttribute('aria-label')
+  );
+
+test('remote settings: This device group holds Display and Theme, the PC group holds the rest, pages carry a where badge', async (t) => {
+  const document = await renderSettings(t, { remote: true });
+  const groups = [...document.querySelectorAll('.easyhub-settings__rail-group')];
+  assert.equal(groups.length, 2);
+  assert.match(groups[0].querySelector('.easyhub-settings__rail-group-label').textContent, /This device/);
+  assert.deepEqual(
+    [...groups[0].querySelectorAll('button')].map((button) => button.getAttribute('aria-label')),
+    // Theme, skin, fonts and color themes are stored per device (localStorage).
+    ['Theme', 'Display']
+  );
+  assert.match(groups[1].querySelector('.easyhub-settings__rail-group-label').textContent, /Home PC/);
+  assert.ok(railLabels(document).includes('General'));
+  assert.ok(railLabels(document).includes('Notifications'));
+  // General (a PC page): badge names the PC and the device-local settings are gone.
+  assert.match(document.querySelector('.easyhub-settings__where').textContent, /Home PC/);
+  assert.equal(document.querySelector('.easyhub-settings__where').dataset.settingsWhere, 'pc');
+  assert.equal(document.body.textContent.includes('Display language'), false);
+  await act(async () => groups[0].querySelector('button[aria-label="Display"]').click());
+  assert.equal(document.querySelector('#easyhub-settings-title').textContent, 'Display');
+  assert.equal(document.querySelector('.easyhub-settings__where').dataset.settingsWhere, 'device');
+  assert.match(document.querySelector('.easyhub-settings__where').textContent, /This device/);
+  for (const title of ['Display language', 'Link preview', 'Side panels']) {
+    assert.ok(document.body.textContent.includes(title), title);
+  }
+});
+
+test('main PC settings: one nav in four headed sections, no badge, display settings on the Display page', async (t) => {
+  const document = await renderSettings(t, { remote: false });
+  assert.equal(document.querySelectorAll('.easyhub-settings__rail-group').length, 1);
+  assert.equal(document.querySelector('.easyhub-settings__rail-group-label'), null);
+  assert.deepEqual(
+    [...document.querySelectorAll('.easyhub-settings__rail-section')].map((node) => node.textContent),
+    ['Basics', 'AI behavior', 'Integrations', 'Support']
+  );
+  assert.equal(document.querySelector('.easyhub-settings__where'), null);
+  assert.ok(railLabels(document).includes('Notifications'));
+  assert.equal(document.body.textContent.includes('Display language'), false, 'General no longer holds it');
+  await act(async () => document.querySelector('.easyhub-settings__rail-group button[aria-label="Display"]').click());
+  assert.equal(document.querySelector('#easyhub-settings-title').textContent, 'Display');
+  for (const title of ['Display language', 'Side panels', 'Link preview']) {
+    assert.ok(document.body.textContent.includes(title), title);
+  }
+  assert.deepEqual(
+    [...document.querySelectorAll('.settings-group > header h3')].map((node) => node.textContent),
+    ['Language and time', 'Windows and panels', 'Composer', 'Conversation']
+  );
+  for (const title of ['Confirm question answers', 'Composer style']) {
+    assert.ok(document.body.textContent.includes(title), title);
+  }
+  assert.ok(
+    document.body.textContent.includes('Choose how many controls appear in the composer.'),
+    'the composer style shows its description'
+  );
+});
+
+test('SSH settings hide Notifications and redirect a direct request to General', async (t) => {
+  const document = await renderSettings(t, { remote: false, ssh: true, initialSection: 'notifications' });
+  assert.equal(railLabels(document).includes('Notifications'), false);
+  assert.equal(document.querySelector('#easyhub-settings-title').textContent, 'General');
+});

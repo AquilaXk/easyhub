@@ -1,0 +1,148 @@
+import {
+  generateSecureDesktopControllerKey,
+  isSecureDesktopControllerKey,
+  type SecureDesktopControllerKey,
+} from '../shared/secure-desktop-grant';
+import { readRemoteDeviceId, remotePairingKeys, REMOTE_PAIRING_STORAGE_KEYS } from './remote-pairing-recovery';
+import { defaultIdbFactory, openSingleStoreDatabase, type IdbFactory } from './remote-idb';
+
+const DATABASE = 'easyhub-remote-screen-controller';
+const STORE = 'keys';
+
+/** One transaction, settled when it COMPLETES with the value `work` reported. */
+async function transact<T>(
+  factory: IdbFactory,
+  mode: IDBTransactionMode,
+  work: (store: IDBObjectStore, report: (value: T) => void) => void
+): Promise<T> {
+  const database = await openSingleStoreDatabase(factory, DATABASE, STORE);
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      let reported: T | undefined;
+      const transaction = database.transaction(STORE, mode);
+      transaction.oncomplete = () => resolve(reported as T);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+      work(transaction.objectStore(STORE), (value) => {
+        reported = value;
+      });
+    });
+  } finally {
+    database.close();
+  }
+}
+
+/** A stored value that is a usable key: a valid public half and a private
+ *  ECDSA key that cannot be exported. Anything else is as good as absent. */
+function readStoredKey(value: unknown): SecureDesktopControllerKey | null {
+  if (!value || typeof value !== 'object') return null;
+  const { publicKey, privateKey } = value as Partial<SecureDesktopControllerKey>;
+  if (!isSecureDesktopControllerKey(publicKey)) return null;
+  if (privateKey?.type !== 'private' || privateKey.extractable) return null;
+  if (privateKey.algorithm?.name !== 'ECDSA') return null;
+  return { publicKey, privateKey };
+}
+
+/** The key stored for this pairing, or null when there is none. */
+export function loadControllerKey(
+  scope: string,
+  factory: IdbFactory = defaultIdbFactory()
+): Promise<SecureDesktopControllerKey | null> {
+  return transact<SecureDesktopControllerKey | null>(factory, 'readonly', (store, report) => {
+    const request = store.get(scope);
+    request.onsuccess = () => report(readStoredKey(request.result));
+  });
+}
+
+/** The key for this pairing, minted and stored first if there is none. The
+ *  check-and-store runs in one transaction, so two tabs racing to create it
+ *  end up sharing the first one stored. */
+export async function ensureControllerKey(
+  scope: string,
+  factory: IdbFactory = defaultIdbFactory()
+): Promise<SecureDesktopControllerKey> {
+  const existing = await loadControllerKey(scope, factory);
+  if (existing) return existing;
+  const fresh = await generateSecureDesktopControllerKey();
+  return transact<SecureDesktopControllerKey>(factory, 'readwrite', (store, report) => {
+    const request = store.get(scope);
+    request.onsuccess = () => {
+      const kept = readStoredKey(request.result);
+      if (kept) {
+        report(kept);
+        return;
+      }
+      store.put({ publicKey: fresh.publicKey, privateKey: fresh.privateKey }, scope);
+      report(fresh);
+    };
+  });
+}
+
+/** Forget this pairing's key (the PC was unpaired). */
+export async function clearControllerKey(scope: string, factory: IdbFactory = defaultIdbFactory()): Promise<void> {
+  await transact<undefined>(factory, 'readwrite', (store) => {
+    store.delete(scope);
+  });
+}
+
+/** The pairing a page belongs to: the storage key its credential lives under
+ *  (shim `pairingKeys.token`), which names one relay origin + one PC. */
+export function controllerKeyScopeFor(page: {
+  origin: string;
+  pathname: string;
+  cookie: string;
+  deviceLabel: string;
+}): string {
+  const deviceId = readRemoteDeviceId(page.pathname, page.cookie) || page.deviceLabel;
+  return remotePairingKeys(page.origin, deviceId).token;
+}
+
+function controllerKeyScope(): string {
+  let deviceLabel = '';
+  try {
+    deviceLabel = localStorage.getItem(REMOTE_PAIRING_STORAGE_KEYS.device) || '';
+  } catch {
+    /* the route or cookie still names the PC */
+  }
+  return controllerKeyScopeFor({
+    origin: location.origin,
+    pathname: location.pathname,
+    cookie: document.cookie,
+    deviceLabel,
+  });
+}
+
+/** The keys of one pairing, loaded once and kept for the page's life so a
+ *  grant can be signed without a database read in front of it. */
+export function createControllerKeys(scope: () => string = controllerKeyScope, factory?: IdbFactory) {
+  let cached: { scope: string; key: SecureDesktopControllerKey } | null = null;
+  let creating: Promise<SecureDesktopControllerKey> | null = null;
+  const remember = (key: SecureDesktopControllerKey, at: string): SecureDesktopControllerKey => {
+    cached = { scope: at, key };
+    return key;
+  };
+  return {
+    /** The existing key, or null; never creates one. */
+    async load(): Promise<SecureDesktopControllerKey | null> {
+      const at = scope();
+      if (cached?.scope === at) return cached.key;
+      const key = await loadControllerKey(at, factory);
+      return key ? remember(key, at) : null;
+    },
+    /** The key, created on first use (the install request needs it). */
+    ensure(): Promise<SecureDesktopControllerKey> {
+      const at = scope();
+      if (cached?.scope === at) return Promise.resolve(cached.key);
+      creating ??= ensureControllerKey(at, factory)
+        .then((key) => remember(key, at))
+        .finally(() => {
+          creating = null;
+        });
+      return creating;
+    },
+    async clear(): Promise<void> {
+      cached = null;
+      await clearControllerKey(scope(), factory);
+    },
+  };
+}

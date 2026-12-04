@@ -1,0 +1,83 @@
+import type { BrowserWindow, WebContents } from 'electron';
+
+import { DESKTOP_IPC, type DesktopBrowserOpenRequest } from '../../shared/contract';
+import type { BrowserSurfaceChange } from '../host/browser-surface-report';
+import type { BrowserGuestStateStore } from './host-state';
+import { type BrowserOpenDetail, browserOpenRequest, revealBrowserPage } from './page-reveal';
+import type { BrowserSessionRegistry } from './session-registry';
+
+/** How long an `open` waits for a panel to show its page before it reports
+ *  the reveal as pending: a first open loads the pane and attaches the page. */
+const REVEAL_SETTLE_MS = 3_000;
+
+interface BrowserSurfaceRequestsHost {
+  window: BrowserWindow;
+  sessions: BrowserSessionRegistry;
+  state: BrowserGuestStateStore;
+  /** True once a panel (or native view) on this PC shows the page; false
+   *  when none does within `timeoutMs` (display-tracking). */
+  waitUntilShown?(guest: WebContents, timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
+}
+
+export function createBrowserSurfaceRequests(host: BrowserSurfaceRequestsHost) {
+  const { window, sessions, state } = host;
+  const surfaceListeners = new Set<(change: BrowserSurfaceChange) => void>();
+
+  /** `handoff`: a takeover needs the user on the page, so the panel opens even
+   *  where they closed it. `detail`: what an agent's `open` showed, or why it
+   *  failed (browserOpenRequest). */
+  function requestBrowserSurface(
+    sessionId: string,
+    reveal: boolean | 'hide' | 'handoff',
+    detail?: BrowserOpenDetail
+  ): void {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) {
+      throw new Error('desktop window is unavailable');
+    }
+    const request: DesktopBrowserOpenRequest = browserOpenRequest(sessionId, reveal, detail);
+    window.webContents.send(DESKTOP_IPC.browserOpenRequested, request);
+    // A failed open reveals nothing, so the core is not told.
+    if (request.hide || (request.reveal === true && !request.error)) {
+      for (const listener of surfaceListeners) listener({ sessionId, tabId: request.tabId, surface: request });
+    }
+  }
+
+  /** Reveals and hides as `host/browser/surface` (registerBrowserSurfaceReport's source). */
+  function onSurfaceChanged(listener: (change: BrowserSurfaceChange) => void): () => void {
+    surfaceListeners.add(listener);
+    return () => surfaceListeners.delete(listener);
+  }
+
+  /** `open`: `shown` once a panel on screen displays the page; `pending` when
+   *  the session is not on screen (the shell holds the reveal until it is,
+   *  see use-agent-browser-surface-requests) or the user keeps its panel
+   *  closed. Throws when no panel can be asked or the page closes meanwhile. */
+  function revealPage(sessionId: string, guest: WebContents, signal?: AbortSignal): Promise<'shown' | 'pending'> {
+    return revealBrowserPage(
+      {
+        sessionIdForGuest: (page) => sessions.sessionIdForGuest(page),
+        selectGuest: (id, page) => sessions.selectGuest(id, page),
+        resumeAgentFollow: (id) => sessions.resumeAgentFollow(id),
+        requestSurface: (id, detail) => requestBrowserSurface(id, true, detail),
+        pageId: (page) => state.pageId(page),
+        waitUntilShown: host.waitUntilShown,
+      },
+      sessionId,
+      guest,
+      REVEAL_SETTLE_MS,
+      signal
+    );
+  }
+
+  /** A failed `open` tells the shell why (its owner conversation's line);
+   *  nothing is revealed for it. With no window to tell, there is no line. */
+  function reportOpenFailure(sessionId: string, error: string, tabId?: string): void {
+    try {
+      requestBrowserSurface(sessionId, true, { error, tabId });
+    } catch {
+      /* the window is gone: the tool reply still carries the failure */
+    }
+  }
+
+  return { requestBrowserSurface, revealPage, reportOpenFailure, onSurfaceChanged };
+}

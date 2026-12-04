@@ -1,0 +1,2084 @@
+/* Desktop layer 22 — Markdown prose, code blocks, transcript media.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Progress spinners (tab glyph, session rows, live-work chip) keep rotating
+   under reduced motion: freezing them leaves a broken-circle glyph that reads
+   as a stuck state. The rotation is small, slow, and status-essential. */
+
+.markdown-code {
+  max-width: 100%;
+  /* CARD rhythm (20px), same as tables, quotes and display math: at 10px the
+     code card sat at half a table's gap and the two never lined up in one
+     answer. Flow blocks (p/lists) keep 12, the section rule keeps 32. */
+  margin: 18px 0;
+  /* Painted, not clipped: a rounded clip around the code scroller keeps
+     Chromium from hit-testing wheel scrolls on the compositor. The header
+     band and the scroller round or stay clear on their own. */
+  border-radius: var(--mx-radius-lg);
+  /* Frameless card: the plate step off the sheet
+     is the edge; the language row is told apart by its tint band, not a line. */
+  background: var(--mx-bg-base);
+  box-shadow: none;
+}
+.markdown-code > header {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 12px;
+  border-bottom: 0;
+  border-radius: var(--mx-radius-lg) var(--mx-radius-lg) 0 0;
+  color: var(--mx-text-faint);
+  /* Header band: the same
+     neutral plate tint as table and diff headers; the code body stays clear. */
+  background: var(--mx-surface-plate);
+  /* A language label is metadata, and the shell's caption tier is 13/16 — at
+     14px it sat above the code it was describing. */
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.transcript .markdown-code:not(.tool-panel *) > header {
+  background: linear-gradient(var(--mx-surface-plate), var(--mx-surface-plate)), var(--mx-bg-base);
+}
+/* Parser fallback already uses the final code-block geometry and mono face.
+   Only the copy action arrives with the rich AST, inside the fixed header. */
+.markdown-code-fallback > header {
+  justify-content: flex-start;
+}
+.markdown-code-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.markdown-code-copy,
+.markdown-code-run {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-icon-muted);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+.markdown-code-copy:hover,
+.markdown-code-run:hover {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+.markdown-code-copy:active,
+.markdown-code-run:active {
+  color: var(--mx-icon);
+  background: var(--mx-pressed);
+}
+.markdown-code-copy:focus-visible,
+.markdown-code-run:focus-visible {
+  color: var(--mx-icon);
+  background: transparent;
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.markdown-code > pre {
+  max-width: 100%;
+  margin: 0;
+  /* Lines wrap (pre-wrap + overflow-wrap below), so nothing can overflow.
+     A scroll container here was never scrolled, yet it still made every wheel
+     over a code block hit-test on the main thread. */
+  overflow: visible;
+  /* The card paints the corners; a rounded scroller would clip them. */
+  border-radius: 0;
+  box-shadow: none;
+  /* Wrap long script lines instead of hiding them behind a horizontal
+     scroll. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+/* A reply's code is held in stretches of lines, each a box that can leave the
+   DOM for one of its height (markdown-code-lines). */
+.markdown-code code[data-md-lines],
+.markdown-code-lines {
+  display: block;
+}
+/* The code card is a hairline frame like every other container. */
+:root .markdown-code {
+  background: var(--mx-code-surface, color-mix(in srgb, var(--mx-text) 4%, transparent));
+  box-shadow: 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-text) 12%, transparent);
+}
+:root .markdown-code > pre {
+  background: transparent;
+}
+.tool-state.exited {
+  color: var(--mx-warning);
+}
+
+/* Chat interaction audit additions. */
+.conversation {
+  position: relative;
+  /* Height-queryable pane container: panels inside the pane (turn-review
+     diff) cap themselves against the PANE via cqh, not the window via vh —
+     in a split layout 60vh can exceed the pane and swallow it whole. */
+  container: conversation-pane / size;
+}
+.jump-to-latest {
+  position: absolute;
+  z-index: 9;
+  left: 50%;
+  /* Inside the transcript shell, which ends at the dock's top edge. */
+  /* One island-stage rhythm above the dock edge (the island pill's top, or the
+     composer's when no pill is shown). */
+  bottom: var(--island-stage-gap);
+  /* Ink-inverse circular chip: ink fill, surface-coloured arrow. Stays
+     mounted; showJump toggles aria-hidden, which drives the fade. */
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--mx-workspace-sheet);
+  background: var(--mx-text);
+  box-shadow: var(--mx-raised);
+  opacity: 1;
+  transition:
+    opacity 150ms ease,
+    translate 150ms ease;
+  transform: translateX(-50%);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .jump-to-latest {
+  color: var(--mx-mica-layer);
+}
+.jump-to-latest[aria-hidden="true"] {
+  opacity: 0;
+  translate: 0 4px;
+  pointer-events: none;
+}
+.jump-to-latest:hover,
+.jump-to-latest:focus-visible {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--mx-workspace-sheet) 14%, transparent),
+    color-mix(in srgb, var(--mx-workspace-sheet) 14%, transparent)
+  );
+}
+@media (prefers-reduced-motion: reduce) {
+  .jump-to-latest {
+    transition: opacity 150ms ease;
+  }
+  .jump-to-latest[aria-hidden="true"] {
+    translate: none;
+  }
+}
+/* Workspace tabs live inside each pane's strip row (editor groups). */
+.workspace-tabs-shell {
+  position: relative;
+  width: auto;
+  max-width: none;
+  /* The strip self-measures for tab layout widths: the shell must span the
+     full strip row (content-sized boxes cannot report available space). It
+     sits inside the workspace now, so it must NOT drag the window. */
+  min-width: 0;
+  flex: 1 1 0;
+  align-self: center;
+  -webkit-app-region: no-drag;
+  /* The scroll viewport and fixed + slot share one row. The button is a
+     sibling, never an overlay over minimum-width labels. */
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+/* Right-edge strip controls dock after the + button. The 116px floor is the
+   permanent three-button safe zone: 3 × 28px buttons + 2 × 6px gaps + the
+   child's 12px and this wrapper's 8px inline air. It remains when a surface
+   such as Studio renders no buttons, so tabs and + never invade the corner. */
+.workspace-tabs-trailing {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  min-width: 116px;
+  box-sizing: border-box;
+  padding-inline: 4px;
+}
+/* Dock child toggles at the strip's right end. One 28px slot per child with a 16px mark and 6px of
+   air between slots — the Claude Desktop tier; the pressed child re-inks to text on a quiet plate, and a
+   child that needs a session behind the pane (browser, terminal) dims on a
+   draft. */
+.pane-dock-toggles {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 6px;
+}
+/* ONE strip mark for the toggles and the + after the last tab: a 28px plate
+   with a 15px glyph on a 1.5px line (the tab glyphs' weight), muted at rest
+   and solid ink on its plate under the pointer. The + keeps its full-height
+   hit slot and draws this same plate inside it. The plate stays 28px in both:
+   a + glyph box padded to 24px landed on a half pixel, which Chromium snapped
+   0.5px below the toggles' centre line. */
+.pane-dock-toggle,
+.workspace-tab-new > .workspace-tab-new-mark {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: transparent;
+}
+.pane-dock-toggle {
+  cursor: pointer;
+}
+.pane-dock-toggle svg.lucide,
+.workspace-tab-new > .workspace-tab-new-mark svg.lucide {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5px;
+}
+.pane-dock-toggle:hover,
+.pane-dock-toggle:focus-visible,
+.workspace-tab-new:hover > .workspace-tab-new-mark,
+.workspace-tab-new:focus-visible > .workspace-tab-new-mark {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.pane-dock-toggle:hover,
+.pane-dock-toggle:focus-visible {
+  outline: none;
+}
+.pane-dock-toggle[aria-pressed="true"] {
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+}
+.pane-dock-toggle[aria-disabled="true"] {
+  color: var(--mx-text-faint);
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+}
+.workspace-utility-tab {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex: 1 1 auto;
+  overflow: hidden;
+  background: var(--mx-workspace-sheet);
+}
+.workspace {
+  position: relative;
+}
+.workspace-tabs-shell .workspace-tabs {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  /* Chrome flow: the run is CONTENT-sized, so the +
+     button rides right after the last tab instead of a far-edge slot;
+     the leftover row stays the shell's drag band. */
+  flex: 0 1 auto;
+}
+/* Fixed sibling slot: overflow is owned only by the tab viewport, so the last
+   label scrolls up to this edge rather than underneath the + surface. */
+.workspace-tabs-shell > .workspace-tab-new {
+  position: relative;
+  z-index: 3;
+}
+.workspace-tabs[data-group-dragging="true"] {
+  cursor: grabbing;
+}
+/* The tab X wears solid ink; the + takes the dock toggles' ink (above). */
+.workspace-tab-close {
+  color: var(--mx-text);
+}
+/* 02-base pins every lucide stroke to 1px in CSS, which beats the element's
+   strokeWidth attribute — a 1px cross reads as a lighter grey than solid
+   ink. Both marks share one real-pixel weight here. */
+.workspace-tab-close svg.lucide {
+  stroke-width: 1.5px;
+}
+.workspace-tab-close:hover,
+.workspace-tab-close:focus-visible {
+  color: var(--mx-text);
+}
+.workspace-tab.preview .workspace-tab-main > span {
+  font-style: italic;
+}
+.workspace-tab-dirty-glyph {
+  display: grid;
+  width: 14px;
+  height: 14px;
+  place-items: center;
+  color: currentColor;
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-micro);
+}
+.workspace-tab.dirty .workspace-tab-close:hover .workspace-tab-dirty-glyph::before {
+  content: "×";
+  font-size: 16px;
+}
+.workspace-tab.dirty .workspace-tab-close:hover .workspace-tab-dirty-glyph {
+  font-size: 0;
+}
+.workbench-explorer {
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workbench-explorer-root-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.workbench-explorer-root-row .workbench-explorer-root {
+  min-width: 0;
+  flex: 1;
+}
+@media (max-width: 760px) {
+  .workspace-tabs-shell {
+    width: auto;
+  }
+}
+@media (max-width: 480px) {
+  .workspace-tabs-shell {
+    width: auto;
+  }
+}
+
+/* Final surface pass: list, markdown, control, and
+   settings-dialog idioms applied to EasyHub-only capability surfaces. */
+.command-surface .easyhub-settings__body {
+  gap: 36px;
+}
+.command-surface .settings-group-body {
+  display: grid;
+  padding: 0 20px;
+}
+.command-surface .settings-group-body > p:not(.mx-empty-state) {
+  margin: 0;
+  padding: 20px 0;
+}
+.command-surface .settings-group-body > p {
+  color: var(--mx-text-muted);
+}
+.command-surface .settings-group-body > label {
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: var(--mx-hairline) solid var(--mx-border);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+}
+.command-surface .settings-group-body > label:last-child {
+  border-bottom: 0;
+}
+.command-surface input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  margin: 0;
+  border: 1px solid var(--mx-border-strong);
+  border-radius: var(--mx-radius-sm);
+  /* Checkbox checked fill is bg-accent (blue-600). */
+  accent-color: var(--mx-accent-bg);
+}
+.command-surface .settings-group-body > form input:not([type="checkbox"]) {
+  min-width: 120px;
+  height: 28px;
+  flex: 1;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  outline: 1px solid transparent;
+  color: var(--mx-text);
+  background: linear-gradient(180deg, var(--mx-alpha-light-2), transparent), var(--mx-bg-base);
+  box-shadow: var(--mx-button);
+}
+.command-surface .settings-group-body > button,
+.command-surface .settings-group-body > form button,
+.command-surface .settings-resource-actions button {
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  box-shadow: var(--mx-action-ring);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.command-surface .settings-group-body > button:hover:not(:disabled),
+.command-surface .settings-group-body > form button:hover:not(:disabled),
+.command-surface .settings-resource-actions button:hover:not(:disabled) {
+  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-action-bg);
+}
+.command-surface .settings-group-body > button:active:not(:disabled),
+.command-surface .settings-group-body > form button:active:not(:disabled),
+.command-surface .settings-resource-actions button:active:not(:disabled) {
+  background: linear-gradient(var(--mx-pressed), var(--mx-pressed)), var(--mx-action-bg);
+}
+.command-surface .settings-group-body > button:disabled,
+.command-surface .settings-group-body > form button:disabled,
+.command-surface .settings-resource-actions button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.command-surface .settings-resource-actions button.danger {
+  color: var(--mx-danger);
+}
+
+/* Restrained transcript heading ladder: prose structure stays visible without
+   breaking the shared 15/24 rhythm into a second typographic system. */
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  color: var(--mx-text);
+  /* Content weight is a TWO-step ramp — 450 prose, 650 emphasis — and headings
+     take the emphasis step. The 600 chrome tier put h4 (15/600) BELOW inline
+     `**strong**` (15/650) at the same size, so a bold lead-in outranked the
+     heading above it and read as the real section title. Size and ink carry
+     the heading ladder; weight only answers "emphasized or not". */
+  font-weight: var(--mx-weight-semibold);
+  /* A heading is a short line: balance keeps it from dropping one orphan word
+     (or one Hangul 어절) onto a second line. */
+  text-wrap: balance;
+}
+/* An unfinished ATX marker (# → ## → …) has no visible title yet. Its
+   heading-level margins otherwise shrink between tokens and bounce the
+   bottom-pinned transcript. Real text reveals the normal heading immediately. */
+.markdown.streaming :is(h1, h2, h3, h4, h5, h6):empty {
+  display: none;
+}
+/* Phrases of a streamed reply (markdown-stream-fade.ts). The wrappers are
+   plain inline elements and only opacity animates, so the fade costs no
+   layout. Each fade's duration and its offset on the reply timeline (negative
+   when an element is re-created mid-fade) are set inline when its element is
+   created. A list item fades only its marker (its words fade themselves);
+   table rows, quotes, rules and inline code fade whole with their first word.
+   Once its fade ended a phrase is unwrapped, unless a press or the selection
+   stands in its reply. */
+[data-stream-fade],
+[data-stream-fade-box="box"] {
+  animation: markdown-stream-fade var(--mx-fade-ms, 150ms) linear backwards;
+  animation-delay: var(--mx-fade-delay, 0ms);
+}
+[data-stream-fade-box="marker"]::marker {
+  animation: markdown-stream-fade-marker var(--mx-fade-ms, 150ms) linear backwards;
+  animation-delay: var(--mx-fade-delay, 0ms);
+}
+@keyframes markdown-stream-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes markdown-stream-fade-marker {
+  from {
+    color: transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-stream-fade],
+  [data-stream-fade-box="box"],
+  [data-stream-fade-box="marker"]::marker {
+    animation: none;
+  }
+}
+/* Heading ladder — surveyed chat renderers land near 17/15/13px, 1.65/1.35/
+   1.15em, or 3xl→sm: every rung must differ from BODY, not just from the
+   rung above — size carries h1-h3, ink carries h4-h6. h4 sits at body size, so
+   with the same ink it was indistinguishable from an inline `**strong**`
+   lead-in, which is why the tail is muted rather than sized up. */
+/* No underline rule: an h1 hairline turns a chat answer into a README page
+   (chat renderers leave h1 bare). Size + the top margin
+   already open the section. */
+/* Literal metrics, like the other content headings, and the ladder is capped
+   at 18: a 20px h1 ran 1.33x the body, and Hangul fills its line box edge to
+   edge so it read larger still. Line heights stay
+   literal too — the 22px chrome step gave a 20px heading a 1.1 ratio and a
+   two-line title closed up on itself. */
+.markdown h1 {
+  margin: 28px 0 8px;
+  font-size: calc(17px * var(--mx-content-scale, 1));
+  font-weight: var(--mx-weight-strong);
+  line-height: var(--mx-line-body);
+}
+/* h2 is the heading a reply repeats most: one step under h1 (1.07x the body)
+   at the emphasis weight, since a second 18px/700 rung made every section
+   title the loudest text on screen. h3 sits at body size; its full ink sets
+   it apart from the muted h4. */
+.markdown h2 {
+  margin: 24px 0 8px;
+  font-size: calc(16px * var(--mx-content-scale, 1));
+  font-weight: var(--mx-weight-strong);
+  line-height: var(--mx-line-body);
+}
+.markdown h3 {
+  margin: 20px 0 6px;
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-strong);
+  line-height: var(--mx-line-body);
+}
+/* Body size, so INK is what separates it from an inline bold lead-in. */
+.markdown h4 {
+  margin: 18px 0 6px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-body);
+  line-height: var(--mx-line-body);
+}
+.markdown h5 {
+  margin: 14px 0 6px;
+  font-size: calc(14px * var(--mx-content-scale, 1));
+  line-height: var(--mx-line-body);
+}
+/* h6 remains the quiet final rung through ink rather than another size. */
+.markdown h6 {
+  margin: 14px 0 6px;
+  color: var(--mx-text-muted);
+  font-size: calc(13px * var(--mx-content-scale, 1));
+  line-height: var(--mx-line-body);
+}
+/* Inline emphasis stays on the prose size but must READ as bold: 500, then 600,
+   both washed out against the 450 prose weight, so strong takes its own 650 instance. */
+.markdown strong,
+.markdown b {
+  color: inherit;
+  font-weight: var(--mx-weight-semibold);
+}
+.markdown :is(h1, h2, h3, h4, h5, h6) :is(strong, b) {
+  font-weight: inherit;
+}
+/* ONE list gutter for every marker kind: a 16px marker column plus an 8px gap
+   IS the indent step, so •, 1., 10. and task checkboxes all open their text on
+   the same x, and each nesting level adds exactly one step. Two baselines used
+   to run at once (32px prose lists vs an 18px task list) and the wider step
+   pushed a third level out to 96px, halving the text column in narrow panes. */
+.markdown {
+  --mx-md-indent: 24px;
+}
+/* A list opens close under its lead-in sentence (8px) and keeps the full
+   block gap after it. */
+.markdown ul,
+.markdown ol {
+  margin: 8px 0 14px;
+  padding-left: var(--mx-md-indent);
+}
+/* A NESTED list lives inside its parent item, so the flow-block margin belongs
+   to the outermost list alone — otherwise every level opened a 12px hole
+   between the parent line and its own children. */
+.markdown li > ul,
+.markdown li > ol {
+  margin: 6px 0 0;
+}
+/* TIGHT items are single lines and belong to one block: a flat 10px scattered
+   a three-item list into three paragraphs (reference density is
+   4-8px). A LOOSE item carries its own <p> and IS a paragraph, so it
+   keeps the wider gap that separates prose blocks. */
+/* Tight items read as one list: 6px under a 26px line spread a two-bullet
+   list to a 32px pitch, half again Codex's. */
+.markdown li {
+  margin-bottom: 4px;
+}
+.markdown li:has(> p) {
+  margin-bottom: 7px;
+}
+/* The last item's gap separates nothing: it collapsed through its list and
+   the reply's body, so a reply ending in a list held 2px (12px loose) past
+   its text while streaming — space the completion footer's margin then
+   absorbed, nudging the followed thread up at every such turn end. */
+.markdown li:last-child {
+  margin-bottom: 0;
+}
+/* The marker is structure, not decoration — faint ink lost the ordinal
+   numbers against the prose they index. */
+.markdown li::marker {
+  color: var(--mx-text-muted);
+}
+/* Depth-varied ordinals (1. → a. → i.), the ladder the TUI renderer already
+   numbers by hand: three nested levels of bare decimals gave every level the
+   same "1." and the indent alone had to carry the nesting. */
+.markdown ol ol {
+  list-style-type: lower-alpha;
+}
+.markdown ol ol ol {
+  list-style-type: lower-roman;
+}
+/* Closing blocks never push their own container open: `p:last-child` covered
+   only paragraphs, so a quote or item ending in a list, table or code card
+   still paid the block margin twice. */
+.markdown blockquote > :last-child,
+.markdown li > :last-child {
+  margin-bottom: 0;
+}
+.markdown blockquote {
+  margin: 18px 0;
+  /* A quote is a muted run behind a soft rule: no plate, no second accent. */
+  padding: 0 0 0 14px;
+  border-left: 3px solid var(--mx-border);
+  color: var(--mx-text-muted);
+}
+.markdown blockquote > :first-child {
+  margin-top: 0;
+}
+/* Every table is wrapped in .markdown-table by markdownComponents, and that
+   wrapper owns the box (width, margin, scroll) — only the collapse model is
+   the table's own; `.markdown-table table` further down sets the table's width. */
+.markdown table {
+  /* Separate with no spacing reads the same as collapse (cells only draw a
+     bottom hairline) and lets the header's outer cells take a corner radius. */
+  border-collapse: separate;
+  border-spacing: 0;
+  /* A table is a data block, not prose: one step under the 15/26 reading
+     rhythm keeps more of a row on one line, which is what stops a wide table
+     from turning into a scroll strip in a split pane. */
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-emphasis);
+  /* Cells' top and bottom padding; a scrolling table's bar may use the
+     last row's (below). */
+  --markdown-cell-pad-block: 8px;
+}
+.markdown th,
+.markdown td {
+  padding: var(--markdown-cell-pad-block) 12px;
+  /* No width floor: cells wrap to the column first. A per-cell floor times
+     many columns would send a table that could wrap into a sideways scroll. */
+  min-width: 0;
+  border-bottom: var(--mx-hairline) solid var(--mx-border);
+  text-align: left;
+  vertical-align: top;
+  /* Cells wrap between words (keep-all holds Hangul words together). Not
+     `anywhere`: auto layout sizes a column's floor by its min-content, and
+     `anywhere` shrinks that to ONE character, so a long prose column starved
+     short ones ("진행 중", "작업") into a letter per line. `break-word` keeps
+     each word as the floor and still cuts a token only when it overflows. */
+  overflow-wrap: break-word;
+  word-break: keep-all;
+  /* Fixed-width digits: a table is where numbers stack, and proportional
+     figures made the columns of counts and sizes wobble row to row. */
+  font-variant-numeric: tabular-nums;
+}
+/* Chinese and Japanese have no spaces: under keep-all a whole run is one
+   unbreakable word, so a cell holding Han or Kana (marked by
+   markdown-components) breaks between characters like normal CJK text. */
+.markdown :is(th, td)[data-cjk] {
+  word-break: normal;
+}
+/* Per-cell padding is the one width a cell cannot shed (text breaks anywhere),
+   so a many-column table spends less of a narrow column on it. */
+@container (max-width: 639px) {
+  .markdown th,
+  .markdown td {
+    padding: var(--markdown-cell-pad-block) 6px;
+  }
+}
+/* At phone width only a many-column table shrinks its cells to a hairline
+   gap; a few columns keep a readable gap between them. */
+@container (max-width: 419px) {
+  .markdown table {
+    --markdown-cell-pad-block: 6px;
+  }
+  .markdown th,
+  .markdown td {
+    padding: var(--markdown-cell-pad-block) 6px;
+  }
+  .markdown table[data-wide] tr :is(th, td) {
+    padding: var(--markdown-cell-pad-block) 3px;
+  }
+}
+/* Up to three columns have the room at any width: their text keeps the
+   12px inset of the code block and the cards around the table. */
+@container (max-width: 639px) {
+  .markdown table[data-narrow] tr :is(th, td) {
+    padding-inline: 12px;
+  }
+}
+/* A path or URL is one unbreakable word: as a column floor it would push the
+   table past the pane, so only these tokens may break anywhere. */
+.markdown :is(th, td) a {
+  overflow-wrap: anywhere;
+}
+/* On a phone every file link and mention may break anywhere
+   (shell-overrides.css), so beside columns of unbreakable words its column
+   would be squeezed to a few letters a line; it keeps room for a readable
+   piece of the path, never more than the whole path, and a table that no
+   longer fits scrolls. The floor sits on the link's own box so a cell's
+   other text does not count as path. */
+@supports (min-width: calc-size(max-content, min(size, 16ch))) {
+  html[data-easyhub-mobile-tabs] .markdown :is(th, td) .markdown-path-link {
+    display: inline-block;
+    min-width: calc-size(max-content, min(size, 16ch));
+  }
+}
+/* A word-wide floor times many columns outgrows a narrow pane (12 columns of
+   8-letter words are ~800px at 375px), so a table of six or more columns goes
+   back to cutting anywhere: it must fit the pane before its words stay whole. */
+.markdown table[data-wide] tr :is(th, td) {
+  overflow-wrap: anywhere;
+}
+.markdown th {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+  background: var(--mx-surface-plate);
+}
+.markdown tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Finished transcript surfaces: constrain rich content without clipping controls or borders. */
+.thread,
+.message,
+.message-body,
+.markdown,
+.tool-card,
+.code-diff,
+.diff-file {
+  min-width: 0;
+}
+.message.user {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+/* Hangul line-breaking: with the default `word-break: normal` the browser may
+   break Korean at ANY syllable, so wrapped prose cut words mid-어절 on every
+   line and the ragged edge read as noise. `keep-all` holds each word together;
+   `overflow-wrap: anywhere` still breaks the long URL/path tokens that would
+   otherwise overflow the column, and `text-wrap: pretty` keeps the last line
+   from ending on a single orphan word. */
+.markdown p,
+.markdown li,
+.markdown blockquote {
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+/* Every place Markdown is mounted: a long URL or token breaks instead of
+   running past the column. Surfaces without the transcript's `.markdown`
+   scope (agent task cards, agent bubbles, room speech) keep their own look;
+   this rule changes only text that would overflow. */
+:is(.markdown, .message-body, .mx-task-card-answer, .mx-routine-summary)
+  :is(h1, h2, h3, h4, h5, h6, p, li, blockquote, dt, dd) {
+  overflow-wrap: anywhere;
+}
+/* A reply streaming in breaks its lines greedily: `pretty` re-balances a
+   paragraph's last lines on every word that arrives, so words already shown
+   jumped a line down and back up while the reply grew (phone CLS 0.16–0.21).
+   It stays greedy once settled, so finishing reflows nothing. */
+.markdown.streamed :is(p, li, blockquote) {
+  text-wrap: wrap;
+}
+/* Plain-text stand-in while the lazy markdown chunk streams in. */
+.markdown-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Inline code and links share ONE blue ink. Code keeps the host weight while links
+   take medium plus a firm underline, so the two never read as one kind. Headings and strong stay neutral. Code
+   carries no chip (tint, padding, radius, ring): color and a box are two
+   marks for one meaning, and the box squashes against the glyphs. */
+.markdown :not(pre) > code {
+  /* Subtle chip: body ink on a faint ink-tinted plate with a hairline, mono
+     slightly under the prose size. Links stay the only coloured run. */
+  padding: 1px 5px;
+  border: var(--mx-hairline) solid color-mix(in srgb, var(--mx-text) 12%, transparent);
+  border-radius: 6px;
+  color: inherit;
+  background: color-mix(in srgb, var(--mx-text) 6%, transparent);
+  font-size: 0.9em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  /* Inline code runs INSIDE a sentence, so it keeps the host's face and size
+     and lets COLOUR alone carry the distinction. Mono belongs to the code CARD, where the text is read as code
+     rather than prose; carried into a sentence it set a second, wider optical
+     body mid-line, and the .88em correction that needed still read oversized
+     beside Pretendard. Inheriting also covers every tier at once — 15px prose,
+     an 18px h1, a table cell — with no per-tier override. Fenced blocks keep
+     var(--mx-font-mono) from base layer 02. */
+  font-family: var(--mx-font-mono);
+  overflow-wrap: anywhere;
+}
+
+/* Attachment cards above a user bubble, right-aligned with it: a thumbnail
+   while the submitting window still holds the image bytes, icon + filename
+   (+ dimensions) after a restart. */
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.markdown-local-image {
+  display: inline-block;
+  vertical-align: middle;
+  min-width: 48px;
+  min-height: 48px;
+  max-width: min(100%, 360px);
+  appearance: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md, 6px);
+  overflow: hidden;
+  background: var(--mx-bg-layer-1);
+  cursor: zoom-in;
+}
+.markdown-local-image:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.markdown-local-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+}
+/* Links wear the inline-code ink:
+   the underline and, for files, the type glyph carry the affordance, and a
+   medium weight lifts it a step off the 400 prose.
+   A healed explicit link still streaming shares that ink. Ink and underline
+   live in ONE rule so an edit cannot retune half a link. */
+.markdown a,
+.markdown .markdown-link-pending {
+  color: var(--mx-md-code);
+  font-weight: inherit;
+}
+/* A file mention that was not found (or not yet) is a span, so it stays
+   plain text: an underline would promise a click that does nothing. Neither
+   ink nor underline changes geometry, so verifying a mention cannot reflow
+   the line. */
+.markdown a {
+  text-decoration: underline;
+  /* 75%, not 45%: the underline is what separates a link from same-ink
+     inline code, so it must read at a glance. */
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 3px;
+}
+.markdown a:hover {
+  text-decoration-color: currentColor;
+}
+/* Explicit file links keep their icon and caption on one line. */
+.markdown .markdown-path-link,
+.tool-path-link {
+  white-space: nowrap;
+}
+/* An automatic file mention is the reply's own text in every state (pending,
+   missing, verified): it wraps as that text does, and a verified one only
+   gains the link ink and underline above, which change no glyph width or
+   line height. */
+.markdown .markdown-path-mention {
+  white-space: inherit;
+}
+/* Only a caption wider than its whole line (markdown-file-link-fit.ts) wraps,
+   filling each line: with overflow-wrap the break after the icon would come
+   first and leave the icon alone on its line. */
+.markdown .markdown-path-link[data-overlong] {
+  white-space: normal;
+  word-break: break-all;
+}
+.markdown a > .seti-icon,
+.markdown .markdown-path-link .seti-icon,
+.tool-path-link .seti-icon {
+  /* Keep the glyph atomic so the link underline stays on the file name. */
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  margin-right: 4px;
+  font-size: 1.15em;
+  vertical-align: middle;
+  text-decoration: none;
+}
+.markdown a > .seti-icon,
+.markdown .markdown-path-link .seti-icon {
+  /* Reserve glyph geometry even during the first Seti font load. */
+  width: 1em;
+  height: 1em;
+  justify-content: center;
+}
+/* A plain web link carries no globe: the underline already marks it. */
+.markdown a > .seti-icon[data-icon-kind="external"] {
+  display: none;
+}
+/* Inline SVG glyphs (folder, globe, slides, archive) fill the same box. */
+.seti-icon.link-glyph > svg {
+  width: 1em;
+  height: 1em;
+}
+/* Tool card subject that names a file: same affordance as a chat link, as a
+   button reset to inline text (it is its own control beside the header's
+   disclosure button). */
+.tool-path-link {
+  display: inline;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: inherit;
+  letter-spacing: inherit;
+  /* The row's own quiet ink: a blue link would be the one coloured run in an
+     otherwise grey operational line. The
+     underline carries the affordance, as in chat links. */
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+}
+.tool-path-link:hover {
+  text-decoration-color: currentColor;
+}
+.tool-path-link:focus-visible {
+  border-radius: var(--mx-radius-sm);
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.markdown a:focus-visible {
+  border-radius: var(--mx-radius-sm);
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+/* The frame paints the rounded card; while the table fits, the box inside
+   stays a square plain box. A radius on a scroller (or any rounded clip
+   around it) keeps Chromium from hit-testing wheel scrolls on the compositor,
+   so every wheel over a table waited on the main thread. */
+.markdown-table-frame {
+  max-width: 100%;
+  margin: 18px 0;
+  /* Grok-web table container: rounded card with a hairline ring and a tinted
+     header band instead of a naked full-bleed grid. */
+  border-radius: var(--mx-radius-lg);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.markdown > .markdown-unit:first-child > :first-child {
+  margin-top: 0;
+}
+.markdown > .markdown-unit:last-child > :last-child {
+  margin-bottom: 0;
+}
+/* The ring is painted outside the frame's box, and a reply's closing block has
+   its margin stripped (`.markdown > :last-child`), so the transcript row
+   (overflow: clip) ended exactly at the frame's edge and clipped the ring's
+   bottom line. A closing table frame or code card keeps one hairline of
+   margin for the ring. */
+.markdown > .markdown-table-frame:last-child,
+.markdown > .markdown-code:last-child,
+.markdown > .markdown-unit:last-child > .markdown-table-frame:last-child,
+.markdown > .markdown-unit:last-child > .markdown-code:last-child,
+.markdown blockquote > .markdown-table-frame:last-child,
+.markdown blockquote > .markdown-code:last-child,
+.markdown li > .markdown-table-frame:last-child,
+.markdown li > .markdown-code:last-child {
+  margin-bottom: var(--mx-hairline);
+}
+.markdown-table-frame:has(> .markdown-table:focus-visible) {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.markdown-table {
+  width: 100%;
+  max-width: 100%;
+  background: transparent;
+}
+/* A table wider than its frame scrolls inside it (MarkdownTable marks it).
+   The scroller rounds with the frame so a scrolled header band stays inside
+   its corners; only a table that scrolls pays that radius's main-thread hit
+   test. */
+.markdown-table[data-overflowing] {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-inline: contain;
+  border-radius: var(--mx-radius-lg);
+}
+/* On desktop the bar is the pointer's control and the sign that columns lie
+   past the edge. It lies over the last row's bottom padding, which the table
+   gives back, so marking a table overflowing (mid-stream too) does not grow
+   it; a bar taller than that padding adds only the difference, and no cell
+   content goes under it. An overlay bar reserves nothing, so nothing is
+   given back for it. */
+html:not([data-easyhub-mobile-tabs]) .markdown-table[data-overflowing] > table {
+  margin-bottom: calc(-1 * min(var(--mx-scrollbar-gutter), var(--markdown-cell-pad-block, 0px)));
+}
+/* The scroller clips an outset ring at its edges. */
+.markdown-table[data-overflowing] a:focus-visible {
+  outline-offset: -2px;
+}
+/* The phone hides the bar (07-mobile-chrome.css) and pans; an edge with
+   columns past it fades instead (data-fade-start/-end). Desktop has no fade:
+   a masked scroller paints no bar. */
+html[data-easyhub-mobile-tabs] .markdown-table[data-overflowing] {
+  --markdown-table-fade-start: 0px;
+  --markdown-table-fade-end: 0px;
+}
+html[data-easyhub-mobile-tabs] .markdown-table[data-overflowing][data-fade-start] {
+  --markdown-table-fade-start: 32px;
+}
+html[data-easyhub-mobile-tabs] .markdown-table[data-overflowing][data-fade-end] {
+  --markdown-table-fade-end: 32px;
+}
+html[data-easyhub-mobile-tabs] .markdown-table[data-overflowing]:is([data-fade-start], [data-fade-end]) {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--markdown-table-fade-start),
+    #000 calc(100% - var(--markdown-table-fade-end)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--markdown-table-fade-start),
+    #000 calc(100% - var(--markdown-table-fade-end)),
+    transparent 100%
+  );
+}
+.markdown-table:focus-visible {
+  outline: none;
+}
+/* The header band's outer cells round themselves into the frame's corners. */
+.markdown-table tr:first-child > th:first-child {
+  border-top-left-radius: var(--mx-radius-lg);
+}
+.markdown-table tr:first-child > th:last-child {
+  border-top-right-radius: var(--mx-radius-lg);
+}
+.markdown-table table {
+  /* Fill the pane and WRAP. `max-content` sized every column to its longest
+     unbroken line, so a single prose cell pushed the whole table into
+     horizontal scroll while the pane still had room — the columns never got
+     the chance to divide the width they had. Auto layout splits the pane by
+     content and cells wrap; only words that still do not fit make the table
+     wider than its frame, which then scrolls it. */
+  width: 100%;
+  margin: 0;
+  display: table;
+  overflow: visible;
+  table-layout: auto;
+}
+.markdown-code > pre,
+.diff-fallback {
+  overscroll-behavior-inline: contain;
+}
+.tool-header {
+  overflow: hidden;
+}
+.tool-title {
+  min-width: 0;
+  overflow: hidden;
+}
+.tool-title b,
+.tool-title b [data-component="text-shimmer"],
+.tool-title b [data-slot="text-shimmer-char"] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-title small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-state,
+.tool-header > svg {
+  flex: 0 0 auto;
+}
+.diff-file > header {
+  min-width: 0;
+}
+.diff-file > header b {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-review-status {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text-muted);
+  background: var(--mx-chip-bg);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+  white-space: nowrap;
+}
+.turn-review-status[data-status="A"] {
+  color: var(--mx-success);
+}
+.turn-review-status[data-status="D"] {
+  color: var(--mx-danger);
+}
+.turn-review-status[data-status="M"] {
+  color: var(--mx-warning);
+}
+.diff-stats {
+  flex: 0 0 auto;
+  display: inline-flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+/* Conventional review colors: additions green, deletions red (app-wide). */
+.diff-stats i {
+  color: var(--mx-success);
+  font-style: normal;
+}
+.diff-stats em {
+  color: var(--mx-danger);
+  font-style: normal;
+}
+.diff-loading {
+  min-height: 96px;
+  display: grid;
+  place-items: center;
+  color: var(--mx-text-faint);
+  background: var(--mx-bg-deep);
+  font-size: var(--mx-font-minor);
+}
+.diff-loading .desktop-loading-spinner {
+  width: 24px;
+  height: 24px;
+}
+/* The review bar's inline diff box: same fill, hairline ring and corner.
+   .approval-detail is the call itself (the command, path or URL). */
+.approval-detail {
+  display: block;
+  max-height: min(24vh, 160px);
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-1);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-meta);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Composer cluster: animated status text, compact message navigation, context,
+   count-aware tools, and a dedicated critical tool-error surface. */
+[data-component="text-shimmer"] {
+  /* Slow sweep (2000ms read rushed). Applies to the status verb and running
+     tool-title glow alike. The sweep steps at 24 fps on the running mark's
+     shared 1/24 s grid (14-live-activity.css): a cycle is a whole number of
+     frames, one pose each. A smooth sweep alone kept the compositor and GPU
+     drawing at the display's refresh rate for as long as a label ran. */
+  --text-shimmer-frames: 96;
+  --text-shimmer-duration: calc(var(--text-shimmer-frames) * 1s / 24);
+  /* The ink the band rests on. A label that already sits at full ink (the
+     Agents dock session name) lowers it one tier instead of down to faint. */
+  --text-shimmer-base: var(--mx-text-faint);
+  display: inline-flex;
+  align-items: baseline;
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+}
+[data-component="text-shimmer"] [data-slot="text-shimmer-char"] {
+  display: inline-block;
+  white-space: pre;
+}
+[data-component="text-shimmer"][data-active="true"] [data-slot="text-shimmer-char"] {
+  position: relative;
+  color: var(--text-shimmer-base);
+}
+/* The sweep is a lit copy of the label seen through a moving soft window: the
+   window slides across while the copy inside slides back by the same distance,
+   so the copy stays on the glyphs. Both are transform animations, which the
+   compositor runs without restyling or repainting per frame (a
+   background-position sweep repainted the text at the display's refresh rate
+   for as long as anything was running).
+   Keyframes must stay plain percentages: a var() in them keeps the animation
+   off the compositor. The geometry lives on the boxes instead. The window
+   starts half a band left of the label and is label + band + rest wide, so
+   moving it by its own -50%..50% carries the band's centre from just off the
+   left edge to past the right one plus the rest run (in cells). The copy is
+   as wide as the window and padded so its text starts on the label's first
+   glyph and ellipsizes at the label's width. The default band is one
+   label-width of soft light. */
+[data-component="text-shimmer"] [data-slot="text-shimmer-glint"] {
+  --text-shimmer-band: calc(var(--text-shimmer-cells, 12) * 1ch);
+  --text-shimmer-rest-run: calc(var(--text-shimmer-rest, 0) * 1ch);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--text-shimmer-band) / -2);
+  right: calc(-1 * (var(--text-shimmer-band) / 2 + var(--text-shimmer-rest-run)));
+  pointer-events: none;
+  user-select: none;
+  mask-image: linear-gradient(
+    90deg,
+    transparent calc(50% - var(--text-shimmer-band) / 2),
+    #000 50%,
+    transparent calc(50% + var(--text-shimmer-band) / 2)
+  );
+  /* Two keyframes, so steps() divides the whole cycle: one pose per frame.
+     `end` never shows the 50% pose, which is the next cycle's first. */
+  animation: text-shimmer-window var(--text-shimmer-duration) steps(var(--text-shimmer-frames), end) infinite;
+}
+[data-component="text-shimmer"] [data-slot="text-shimmer-glint"]::before {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  padding-left: calc(var(--text-shimmer-band) / 2);
+  padding-right: calc(var(--text-shimmer-band) / 2 + var(--text-shimmer-rest-run));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-shimmer-glint, var(--mx-text));
+  animation: text-shimmer-window-copy var(--text-shimmer-duration) steps(var(--text-shimmer-frames), end) infinite;
+}
+@keyframes text-shimmer-window {
+  from {
+    transform: translateX(-50%);
+  }
+  to {
+    transform: translateX(50%);
+  }
+}
+@keyframes text-shimmer-window-copy {
+  from {
+    transform: translateX(50%);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+/* Shared glint for the live-activity verb and running Agents-dock title.
+   A narrow, pale peak with symmetric soft edges reads as reflected light,
+   not a long accent-colored wipe. Keep the real glyphs at their original
+   ink and weight: only the transparent overlay clips its color to text. */
+.live-activity [data-component="text-shimmer"],
+.utility-dock .agent-session-heading h2 [data-component="text-shimmer"] {
+  /* Band and rest lengths use terminal cells (CJK counted as 2).
+     Advance at 100ms (2.4 frames of 1/24 s) per cell; cap long titles at a
+     3.2s (76.8-frame) cycle; round the cycle to whole frames (2200ms -> 53
+     frames = 2208.33ms). */
+  --text-shimmer-comet: 4;
+  --text-shimmer-rest: 3;
+  --text-shimmer-frames: round(
+    min(calc((var(--text-shimmer-cells, 12) + var(--text-shimmer-comet) + var(--text-shimmer-rest)) * 2.4), 76.8)
+  );
+}
+/* A heading breathes longer between passes than the status verb. */
+.utility-dock .agent-session-heading h2 [data-component="text-shimmer"] {
+  --text-shimmer-rest: 5;
+}
+.live-activity [data-component="text-shimmer"][data-active="true"] [data-slot="text-shimmer-char"],
+.utility-dock
+  .agent-session-heading
+  h2
+  [data-component="text-shimmer"][data-active="true"]
+  [data-slot="text-shimmer-char"] {
+  color: inherit;
+}
+/* One pass per cycle: a comet-wide accent glint that clears the right edge
+   by the rest run before the next pass. */
+.live-activity [data-component="text-shimmer"] [data-slot="text-shimmer-glint"],
+.utility-dock .agent-session-heading h2 [data-component="text-shimmer"] [data-slot="text-shimmer-glint"] {
+  --text-shimmer-band: calc(var(--text-shimmer-comet) * 1ch);
+  /* The old painted comet tinted full-ink text with translucent accent at its
+     edges; a single lit colour needs more accent to read on white glyphs. */
+  --text-shimmer-glint: color-mix(in oklch, var(--mx-accent) 45%, white);
+}
+/* Android WebView: the desktop sweep runs two transform animations (window and
+   counter-sliding copy) on separate compositor layers that must stay in
+   lockstep, over a wider-than-label box that ellipsizes its copy. In the
+   WebView the layers drift apart (the lit copy lands beside the glyphs, a
+   doubled/dotted fragment between the verb and the byline) and the CJK label
+   overflows the ch-based box so the copy ends in "…". Here the lit copy is
+   pinned exactly over the label — no transform, no clipping glyph — and ONE
+   mask window slides across it. The window is stepped from script, not by a
+   CSS animation: WebView re-evaluated the stepped animation at every vsync,
+   between its steps too (~160ms of main thread a second). Each step
+   decorative-motion-sync.ts writes the step index to --text-shimmer-step; the
+   position is the keyframes' interpolation, from `calc(-1 * band)` (step
+   0) toward `calc(100% + rest-run)` (step `frames`, which `end` never shows).
+   The `animation` shorthand stays with the name `none`, so the script reads
+   the cadence (duration, steps) and the pause rules' play state from here. */
+html[data-easyhub-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"] {
+  left: 0;
+  right: 0;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 50%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 50%, transparent);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: var(--text-shimmer-band) 100%;
+  mask-size: var(--text-shimmer-band) 100%;
+  --text-shimmer-mask-position: calc(
+      -1 *
+      var(--text-shimmer-band) +
+      (100% + var(--text-shimmer-rest-run) + var(--text-shimmer-band)) *
+      var(--text-shimmer-step, 0) /
+      var(--text-shimmer-frames)
+    )
+    0;
+  -webkit-mask-position: var(--text-shimmer-mask-position);
+  mask-position: var(--text-shimmer-mask-position);
+  transform: none;
+  animation: none var(--text-shimmer-duration) steps(var(--text-shimmer-frames), end) infinite;
+}
+html[data-easyhub-mobile-tabs] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"]::before {
+  padding: 0;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre;
+  transform: none;
+  animation: none;
+}
+.context-usage {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--mx-text-faint);
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-floating);
+}
+.context-usage svg {
+  position: absolute;
+  inset: 4px;
+  width: 20px;
+  height: 20px;
+  transform: rotate(-90deg);
+}
+.context-usage circle {
+  fill: none;
+  stroke-width: 2;
+}
+.context-usage-track {
+  stroke: var(--mx-border-strong);
+}
+.context-usage-value {
+  stroke: var(--mx-text-accent);
+  stroke-linecap: round;
+}
+/* DELIBERATE sub-micro exception: the readout sits INSIDE a 20px ring, where
+   the 11px micro floor would overflow the stroke. It is a gauge label, not a
+   sentence — the ring itself carries the reading. */
+.context-usage small {
+  font-size: 8px;
+  font-weight: var(--mx-weight-regular);
+  font-variant-numeric: tabular-nums;
+}
+[data-component="tool-status-title"],
+[data-component="tool-count-summary"],
+[data-component="tool-count-label"] {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+/* Failed tools stay visually quiet (TUI parity): no red band or card
+   tint — only a failure that arrives on a retained live card blinks. Restored
+   history mounts already failed and must not replay the signal. */
+.tool-card.failed .tool-icon,
+.tool-state.failed {
+  color: var(--mx-danger);
+}
+.tool-state.warning {
+  color: var(--mx-warning);
+}
+.tool-card.failed.failure-arrived .tool-icon svg {
+  animation: tool-failed-blink 700ms ease-in-out 2;
+}
+@keyframes tool-failed-blink {
+  50% {
+    opacity: var(--mx-op-ghost);
+  }
+}
+/* Successful tool work is the transcript baseline, not an alert. Keep settled
+   child rows neutral under the ListTree activity group; rare failures and
+   warnings retain their semantic colors below. */
+.tool-card .tool-icon {
+  transition: color 150ms ease;
+}
+.tool-card.settled .tool-icon {
+  color: var(--mx-icon-muted);
+}
+.tool-card:not(.settled) .tool-icon {
+  color: var(--mx-text-muted);
+}
+/* Re-assert outcome colors AFTER settled green (equal specificity — source
+   order decides). Warning means the invocation returned but its work failed
+   or only part of a mutation committed; red is total invocation failure. */
+.tool-card.failed .tool-icon {
+  color: var(--mx-danger);
+}
+.tool-card.warning .tool-icon {
+  color: var(--mx-warning);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-card.failed.failure-arrived .tool-icon svg {
+    animation: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* The active rule carries [data-active="true"]; matching its specificity
+     lets source order restore the plain ink under reduced motion. */
+  [data-component="text-shimmer"][data-active="true"] [data-slot="text-shimmer-char"] {
+    color: inherit;
+  }
+  [data-component="text-shimmer"] [data-slot="text-shimmer-glint"] {
+    display: none;
+  }
+  .live-activity-status,
+  .turn-status,
+  .turn-status::before,
+  .turn-status-icon,
+  .compaction-divider,
+  .compaction-icon {
+    animation: none;
+  }
+}
+:root[data-easyhub-motion="paused"] .spin,
+:root[data-easyhub-motion="paused"] .session-row-spinner,
+:root[data-easyhub-motion="paused"] .workspace-tab-status,
+:root[data-easyhub-motion="paused"] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"],
+:root[data-easyhub-motion="paused"] [data-component="text-shimmer"] [data-slot="text-shimmer-glint"]::before,
+:root[data-easyhub-motion="paused"] .tool-card:not(.settled) .tool-icon {
+  animation-play-state: paused !important;
+}
+/* A sweep nobody can see holds still, on the same signals as the running
+   mark (14-live-activity.css): a transcript row outside the virtualizer's
+   visible range, a parked conversation, a retained pane surface, a dock pane
+   that is not the open dock's active view. Its cadence is unchanged. :root
+   outranks the phone's single-mask sweep rule, which restates the animation
+   shorthand (and with it a running play state). */
+:root
+  :is(
+    .transcript-virtual-row[data-offscreen="true"],
+    [data-conversation-parked="true"],
+    [data-retained],
+    .utility-dock-pane[data-surface-active="false"]
+  )
+  [data-component="text-shimmer"]
+  [data-slot="text-shimmer-glint"],
+:root
+  :is(
+    .transcript-virtual-row[data-offscreen="true"],
+    [data-conversation-parked="true"],
+    [data-retained],
+    .utility-dock-pane[data-surface-active="false"]
+  )
+  [data-component="text-shimmer"]
+  [data-slot="text-shimmer-glint"]::before {
+  animation-play-state: paused;
+}
+
+/* Finished composer and command surfaces. These rules intentionally stay
+   scoped to EasyHub-owned controls while keeping the dock/menu rhythm. */
+.composer {
+  overflow: visible;
+  isolation: isolate;
+}
+.composer textarea {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 180px;
+  resize: none;
+  caret-color: var(--mx-text);
+}
+.composer textarea:disabled {
+  opacity: var(--mx-op-dim);
+  cursor: wait;
+}
+.composer-footer {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.composer-tool,
+.model-trigger,
+.effort-control .mx-select-trigger,
+.send-button {
+  transition:
+    color var(--mx-motion-ink),
+    background var(--mx-motion-ink),
+    box-shadow var(--mx-motion-ink),
+    opacity var(--mx-motion-ink);
+}
+.composer-tool:focus-visible,
+.model-trigger:focus-visible,
+.effort-control .mx-select-trigger:focus-visible,
+.send-button:focus-visible {
+  outline: 0;
+  box-shadow: 0 0 0 2px var(--mx-focus);
+}
+/* Composer/route controls: no :active press-flash (see the press-flash
+   sweep note above) — hover styling already marks the interactive surface. */
+.route-controls {
+  min-width: 0;
+  max-width: calc(100% - 56px);
+  /* Shrink-to-fit, not lane-filling: the context gauge sits IMMEDIATELY
+     right of the model label, so the selector
+     must not reserve the footer's leftover width. Long labels still shrink
+     and ellipsize under the same max-width cap. */
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.model-trigger {
+  width: max-content;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+.model-trigger > span {
+  min-width: 0;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.composer-goal-dialog textarea {
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+/* Goal: the lead segment of the composer island (15-composer.css owns the
+   island and the segment chrome). Closed it is numbers only: the progress
+   ring, n/m and elapsed time (the time drops on a narrow island). Open, the
+   island becomes the Goal tab (ring · n/m · elapsed): the task drawer with
+   its controls under it. */
+.session-goal-island {
+  position: relative;
+  min-width: 0;
+  display: flex;
+}
+.session-goal-trigger {
+  color: var(--mx-text);
+}
+.session-goal-island[data-open="true"] {
+  display: block;
+}
+.session-goal-island[data-open="true"] > .session-goal-trigger {
+  display: none;
+}
+/* The island's goal-time step (useIslandFit): the figures stay, closer. */
+.composer-island:is([data-fit~="goal-time"]:where(:not([data-measuring])), [data-measuring~="goal-time"])
+  .session-goal-trigger {
+  gap: 5px;
+  padding-inline: 8px;
+}
+.composer-island:is([data-fit~="goal-time"]:where(:not([data-measuring])), [data-measuring~="goal-time"])
+  .session-goal-trigger-time {
+  display: none;
+}
+/* The approval card and flashes hide the pill even with the Goal tab open. */
+.composer-island[data-expanded="goal"] .composer-island-pill:not([hidden]) {
+  height: auto;
+  display: block;
+  padding: 0;
+}
+.composer-island[data-expanded="goal"] .composer-island-pill > :not(.session-goal-island) {
+  display: none;
+}
+/* A finished Goal's dismiss: a round button after the closed segment. The
+   open tab carries its own, so this one leaves with the trigger. */
+.session-goal-dismiss {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  flex: none;
+  place-items: center;
+  margin-inline: -2px 1px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.session-goal-dismiss:hover:not(:disabled),
+.session-goal-dismiss:focus-visible {
+  color: var(--mx-text);
+  background: var(--composer-island-wash);
+  outline: none;
+}
+.session-goal-dismiss:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.session-goal-island[data-open="true"] > .session-goal-dismiss {
+  display: none;
+}
+/* State tint: the ring, the status label and the budget bar share one hue
+   per state. Static: the Goal segment never animates. */
+.session-goal-island,
+.session-rail-todo-figure {
+  --goal-tint: var(--mx-accent);
+}
+:is(.session-goal-island, .session-rail-todo-figure)[data-state="paused"],
+:is(.session-goal-island, .session-rail-todo-figure)[data-state="stopped"] {
+  --goal-tint: var(--mx-text-muted);
+}
+:is(.session-goal-island, .session-rail-todo-figure)[data-state="blocked"] {
+  --goal-tint: var(--mx-danger);
+}
+:is(.session-goal-island, .session-rail-todo-figure)[data-state="waiting"] {
+  --goal-tint: var(--mx-warning);
+}
+:is(.session-goal-island, .session-rail-todo-figure)[data-state="complete"] {
+  --goal-tint: var(--mx-success);
+}
+.session-goal-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--goal-tint);
+}
+.session-goal-ring {
+  display: block;
+  flex: none;
+}
+.session-goal-ring-track {
+  stroke: var(--mx-meter-track);
+}
+.session-goal-progress,
+.session-goal-time {
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.session-goal-progress {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.session-goal-time {
+  font-weight: var(--mx-weight-regular);
+}
+.session-goal-meta,
+.session-goal-meta-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.session-goal-meta-time,
+.session-goal-trigger-time {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.session-goal-trigger-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.session-goal-drawer {
+  display: none;
+}
+.session-goal-island[data-open="true"] .session-goal-drawer {
+  display: block;
+}
+.session-goal-body {
+  max-height: 60dvh;
+  box-sizing: border-box;
+  display: grid;
+  /* The content row MUST be allowed to shrink under this max-height. As an
+     auto row it kept its max-content size, so a long checklist pushed the
+     stop confirmation past the clip: the button was still there, but the
+     press landed on the composer behind it.
+     With minmax(0, 1fr) the task list scrolls and the rows below it stay
+     inside the panel. */
+  grid-template-rows: minmax(0, 1fr);
+  grid-auto-rows: auto;
+  gap: 10px;
+  padding: 12px 14px;
+  overflow: hidden;
+}
+.session-goal-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: var(--mx-hairline) solid var(--composer-island-rule);
+}
+/* The content row is the one that scrolls when the drawer hits its
+   max-height; the header and the controls row stay put. */
+.session-goal-content {
+  min-height: 0;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* A 24px fade at the bottom edge, only while more content waits below. */
+.session-goal-content[data-fade="true"] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+.session-goal-tasks {
+  display: grid;
+  gap: 10px;
+}
+.session-goal-group {
+  display: grid;
+  gap: 2px;
+}
+/* The list's headings ("Remaining", the "Rest" and "Done" folds, a phase's
+   name) are one voice: the same type, the same height, starting on the rows'
+   mark column. A fold carries its chevron after its words. */
+.session-goal-group-label {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+}
+.session-goal-group-count,
+.session-goal-fold-count {
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--mx-row-title-ink);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.session-goal-tasks ul {
+  display: grid;
+  align-content: start;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.session-goal-tasks ul[hidden] {
+  display: none;
+}
+.session-goal-fold {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: calc(100% + 12px);
+  min-height: 28px;
+  margin-inline: -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--mx-text-muted);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  text-align: left;
+  cursor: pointer;
+}
+.composer-island .session-goal-fold {
+  background: var(--mx-card-header-surface);
+  border-radius: var(--mx-radius-md);
+}
+.session-goal-fold:hover,
+.session-goal-fold:focus-visible,
+.composer-island .session-goal-fold:hover,
+.composer-island .session-goal-fold:focus-visible {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+  outline: none;
+}
+.session-goal-fold > svg {
+  transform: rotate(-90deg);
+  transition: transform 0.15s;
+}
+.session-goal-fold[aria-expanded="true"] > svg {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-goal-fold > svg {
+    transition: none;
+  }
+}
+.session-goal-link {
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mx-text-muted);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.session-goal-link:hover,
+.session-goal-link:focus-visible {
+  color: var(--mx-text);
+  outline: none;
+}
+/* One note slot under the status line: a blocker, a wait or an error, text
+   only. Tinted by state; neutral otherwise. */
+.session-goal-note {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--composer-island-wash);
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  overflow-wrap: anywhere;
+}
+.session-goal-note[data-tone="blocked"],
+.session-goal-note[data-tone="error"] {
+  background: color-mix(in srgb, var(--mx-danger) 10%, transparent);
+}
+.session-goal-note[data-tone="waiting"] {
+  background: color-mix(in srgb, var(--mx-warning) 11%, transparent);
+}
+.session-goal-tasks li {
+  min-width: 0;
+  min-height: 32px;
+  box-sizing: border-box;
+  display: grid;
+  /* Mirrors .session-goal-title-region: icon column + 6px gap, no extra
+     inline padding, so rows align with the collapsed header. */
+  grid-template-columns: var(--mx-icon-md) minmax(0, 1fr);
+  align-items: start;
+  column-gap: 10px;
+  padding: 6px 0;
+  border-radius: 9px;
+  background: transparent;
+}
+/* The running row reads by its ink and weight; rows that need the user or are
+   stalled tint with their state. Text names the state too, not colour alone. */
+.session-goal-tasks li[data-status="in_progress"] > div > span {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.session-goal-tasks li.session-goal-phase {
+  display: block;
+  min-height: 0;
+  padding: 5px 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  overflow-wrap: anywhere;
+}
+.session-goal-task-note {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  overflow-wrap: anywhere;
+}
+.session-goal-task-note {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.session-goal-tab-label {
+  font-weight: var(--mx-weight-medium);
+}
+.session-goal-statusline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.session-goal-statusline-state {
+  color: var(--goal-tint);
+  font-weight: var(--mx-weight-medium);
+}
+.session-goal-tasks li > span {
+  width: var(--mx-icon-md);
+  /* Match the text line box so the glyph centers on the first line. */
+  height: var(--mx-line-ui);
+  display: grid;
+  place-items: center;
+  transform: translateX(-2px);
+  /* A waiting step's ring is quieter than any text beside it. */
+  color: color-mix(in srgb, var(--mx-text) 30%, transparent);
+}
+.session-goal-tasks li > span > svg {
+  width: 12px;
+  height: 12px;
+}
+.session-goal-tasks li[data-status="completed"] > span {
+  color: var(--mx-success);
+}
+.session-goal-tasks li[data-status="in_progress"] > span {
+  color: var(--mx-text-accent);
+}
+/* Retired work stays readable but visibly out of the running. Never struck
+   through: a dropped row was abandoned, not accomplished. */
+.session-goal-tasks li[data-status="abandoned"] > span {
+  color: var(--mx-text-faint);
+}
+.session-goal-tasks li[data-status="abandoned"] > div {
+  opacity: var(--mx-op-dim);
+}
+.session-goal-tasks li > div {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.session-goal-tasks li > div > span {
+  overflow-wrap: anywhere;
+  color: var(--mx-row-title-ink);
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.session-goal-details {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+}
+.session-goal-title {
+  margin: 0;
+  max-width: 100%;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-ui);
+  overflow-wrap: anywhere;
+}
+/* The objective under the title: muted, wrapped, 3 lines before "Show more". */
+.session-goal-objective-full {
+  margin: 0;
+  max-width: 100%;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.session-goal-title[data-clamped="true"],
+.session-goal-objective-full[data-clamped="true"] {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.session-goal-status {
+  display: grid;
+  gap: 7px;
+}
+.session-goal-budget {
+  height: 3px;
+  display: block;
+  border-radius: 2px;
+  background: var(--mx-meter-track);
+  overflow: hidden;
+}
+.session-goal-budget > i {
+  height: 100%;
+  display: block;
+  border-radius: 2px;
+  background: var(--goal-tint);
+}
+/* The stop confirmation fills the controls row in place. */
+.session-goal-confirm {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.session-goal-confirm-msg {
+  margin: 0 auto 0 0;
+  min-width: 0;
+  flex: 1 1 200px;
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.session-goal-actions {
+  display: flex;
+  gap: 6px;
+}
+.session-goal-tasks li:is([data-status="completed"], [data-status="abandoned"]) > div > span {
+  color: var(--mx-text-muted);
+}
+
+html[data-easyhub-mobile-tabs] .session-goal-dismiss {
+  width: 28px;
+  height: 28px;
+}
+html[data-easyhub-mobile-tabs] .composer-island .session-goal-control {
+  height: auto;
+  min-height: var(--mx-touch, 44px);
+  padding-inline: 12px;
+}
+/* Phone drawer rows: at a finger's row height and the phone's 14/20 body
+   line. */
+html[data-easyhub-mobile-tabs] .session-goal-body {
+  padding: 12px 14px;
+}
+html[data-easyhub-mobile-tabs] .session-goal-fold,
+html[data-easyhub-mobile-tabs] .session-goal-link {
+  min-height: var(--mx-touch, 44px);
+}
+html[data-easyhub-mobile-tabs] .session-goal-fold {
+  width: 100%;
+  margin-inline: 0;
+}
+/* The phone's rows have no inline inset: its headings start with them. */
+html[data-easyhub-mobile-tabs] :is(.session-goal-group-label, .session-goal-tasks li.session-goal-phase),
+html[data-easyhub-mobile-tabs] .session-goal-fold {
+  padding-inline: 0;
+}
+/* The island's fold is a plate: its label sits 12px inside it. */
+html[data-easyhub-mobile-tabs] .composer-island .session-goal-fold {
+  padding-inline: 12px;
+}
+html[data-easyhub-mobile-tabs] .session-goal-tasks li {
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 6px;
+  padding: 8px 0;
+}
+html[data-easyhub-mobile-tabs] .session-goal-tasks li > span {
+  width: 16px;
+  height: 20px;
+}
+html[data-easyhub-mobile-tabs] .session-goal-tasks li > span > svg {
+  width: 14px;
+  height: 14px;
+}
+html[data-easyhub-mobile-tabs] .session-goal-tasks li > div > span {
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}

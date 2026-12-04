@@ -1,0 +1,1971 @@
+/* Desktop layer 28 — Usage tables, explorer rows, seti icon font.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+.usage-table-shell {
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  /* The Settings group card's edge. */
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-card-outline);
+  /* Its visible width is what an empty table's line centres in. */
+  container-type: inline-size;
+}
+.usage-table {
+  width: 100%;
+  min-width: 620px;
+  /* separate+0 keeps the row hairlines while letting the sticky header
+     carry its own border (collapse drops borders from sticky cells). */
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+.usage-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 12px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border);
+  color: var(--mx-text-faint);
+  background: var(--mx-bg-layer-1);
+  text-align: left;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  letter-spacing: var(--mx-tracking-wide);
+  line-height: var(--mx-line-meta);
+  text-transform: uppercase;
+}
+.usage-table td {
+  padding: 7px 12px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border);
+  vertical-align: middle;
+}
+.usage-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.usage-provider-cell {
+  min-width: 0;
+}
+.usage-provider-cell b,
+.usage-provider-cell span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.usage-provider-cell b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-minor);
+}
+.usage-provider-cell span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.usage-plan {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-semibold);
+  letter-spacing: var(--mx-tracking-wide);
+  line-height: var(--mx-line-meta);
+}
+.usage-plan[data-plan="subscription"] {
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+}
+.usage-plan[data-plan="api"] {
+  background: var(--mx-hover);
+}
+/* An empty table stays a table: its one body row takes the card's height
+   under the header (the extra height goes to the body, not the header), and
+   the line rides the card's visible width, so a table wider than the card
+   (the request log's 908px) still shows it centred in view. */
+.usage-table:has(> tbody > tr > .usage-empty) {
+  height: 100%;
+}
+.usage-empty {
+  padding: 12px 0 !important;
+  color: var(--mx-text-muted);
+}
+.usage-empty > .mx-empty-state {
+  position: sticky;
+  left: 0;
+  width: 100cqi;
+}
+/* First-open skeleton: same table geometry as loaded rows, so the modal never
+   collapses into a "Loading…" strip and barely reflows when data lands. */
+.usage-skeleton-row td {
+  height: 45px;
+}
+.usage-skeleton {
+  display: inline-block;
+  max-width: 100%;
+  height: 10px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-bg-layer-2);
+  animation: usage-skeleton-breathe 1.4s ease-in-out infinite;
+}
+.usage-provider-cell .usage-skeleton {
+  display: block;
+}
+.usage-provider-cell .usage-skeleton + .usage-skeleton {
+  margin-top: 6px;
+  height: 8px;
+  opacity: var(--mx-op-dim);
+}
+@keyframes usage-skeleton-breathe {
+  0%,
+  100% {
+    opacity: var(--mx-op-dim);
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .usage-skeleton {
+    animation: none;
+  }
+}
+
+/* Usage dialog (/usage, ℹ️ in the usage flyout): what was SPENT and what is
+   LEFT. Eight numeric columns need more room than the quota table, and the
+   provider rows expand in place into their models. */
+.easyhub-settings-layer:has(> .command-surface[data-surface="stats"]) {
+  /* The layer's insets on every window size: the caption bar above stays
+     clear and the margin below never closes. */
+  padding-block: var(--settings-layer-safe-top) var(--settings-layer-safe-bottom);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+}
+.command-surface[data-surface="stats"] {
+  width: min(1040px, calc(100vw - 32px));
+  /* Stops at 760 on a tall window; the body scrolls. */
+  height: min(760px, var(--settings-panel-height));
+  max-height: 100%;
+  grid-template-rows: minmax(0, 1fr);
+}
+.command-surface[data-surface="stats"] .easyhub-settings__panel {
+  max-height: 100%;
+  /* Keep the lower inset outside the scroller, even with every model open. */
+  padding-bottom: 24px;
+}
+/* The BODY is the scroller. Handing the scroll to the panel inside it looked
+   equivalent and was not: that panel sizes itself around its content, so it
+   never overflowed its own box and never produced a scrollbar, while the body
+   clipped whatever ran past the dialog. On a short viewport that silently ate
+   the provider table. */
+.command-surface[data-surface="stats"] .easyhub-settings__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  gap: 0;
+  padding: 20px 20px 0;
+}
+.stats-surface {
+  --stats-input: var(--mx-chart-purple);
+  --stats-output: var(--mx-chart-teal);
+  --stats-cache: var(--mx-chart-gold);
+  --stats-provider-color: var(--mx-chart-grey);
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 0;
+  gap: 12px;
+}
+.stats-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.stats-ranges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.stats-period {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+.stats-period-label {
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.stats-period-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: var(--mx-hairline) solid var(--mx-border);
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.stats-period-arrow svg {
+  width: 14px;
+  height: 14px;
+}
+.stats-period-arrow:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.stats-period-arrow:disabled {
+  opacity: var(--mx-op-dim);
+  cursor: default;
+}
+.stats-range {
+  height: 26px;
+  padding: 0 12px;
+  border: var(--mx-hairline) solid var(--mx-border);
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  cursor: pointer;
+}
+.stats-range:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* Chips are flat pills without an outline, and the chosen chip inverts to
+   the ink colour. The limit-window switch uses the same chips, so one row
+   never shows two selection styles. */
+:root :is(.stats-range, .stats-period-arrow, .quota-window) {
+  border-color: transparent;
+  background: var(--mx-hover);
+}
+:root
+  :is(.stats-range:not(.is-active), .stats-period-arrow, .quota-window:not([aria-pressed="true"])):hover:not(
+    :disabled
+  ) {
+  background: var(--mx-pressed);
+}
+:root :is(.stats-range.is-active, .quota-window[aria-pressed="true"]) {
+  border-color: transparent;
+  color: var(--mx-bg-base);
+  background: var(--mx-text);
+  box-shadow: none;
+}
+:root .quota-windows {
+  gap: 6px;
+  padding: 0;
+  background: transparent;
+}
+:root .quota-window {
+  height: 26px;
+  padding: 0 12px;
+  font-weight: var(--mx-weight-regular);
+}
+.stats-range.is-active {
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+  border-color: var(--mx-border-strong);
+}
+.stats-range:disabled {
+  cursor: default;
+}
+.stats-custom {
+  position: relative;
+  display: inline-flex;
+}
+/* The editor hangs off its own chip instead of pushing the cards down a row.
+   It opens toward the start edge because that chip closes the range row. */
+.stats-custom-range {
+  position: absolute;
+  z-index: 3;
+  top: calc(100% + 6px);
+  inset-inline-end: 0;
+  display: grid;
+  /* An absolute panel shrink-to-fits its CHIP, which is far narrower than the
+     calendar it holds. Sizing by the content is what keeps the grid whole. */
+  width: max-content;
+  gap: 10px;
+  padding: 10px;
+  border: var(--mx-hairline) solid var(--mx-border-strong);
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.stats-custom-range > button {
+  justify-self: end;
+  height: 30px;
+}
+/* Phone: the finger-sized calendar is wider than the room left of the
+   "custom" chip, so the editor hangs off the whole range row instead and
+   spans it edge to edge. */
+html[data-easyhub-mobile-tabs] .stats-ranges {
+  position: relative;
+}
+html[data-easyhub-mobile-tabs] .stats-custom {
+  position: static;
+}
+html[data-easyhub-mobile-tabs] .stats-custom-range {
+  inset-inline: 0;
+  width: auto;
+  justify-items: center;
+}
+html[data-easyhub-mobile-tabs] .stats-custom-range > button {
+  height: var(--mx-touch-min);
+}
+.stats-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+}
+.stats-value-skeleton {
+  width: 6ch;
+}
+.stats-surface[data-loading="true"] .stats-table thead {
+  visibility: hidden;
+}
+.stats-trend-skeleton {
+  width: 100%;
+  flex: none;
+}
+.stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-card-outline);
+}
+/* Card ramp: caption 13 (the app's meta tier — 11px uppercase sat two steps
+   under it), figure at the page-title tier so it leads the table's 14px
+   numbers. */
+.stats-card small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stats-card b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-page-title);
+  font-weight: var(--mx-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--mx-line-page-title);
+  letter-spacing: var(--mx-tracking-tight);
+}
+.stats-table {
+  min-width: 760px;
+  table-layout: auto;
+}
+/* Numeric columns: the header sits on the same right edge as its values. */
+.stats-table th {
+  text-align: right;
+}
+/* The provider name opens its cell and the chevron follows it, so the header,
+   provider names, model names and share bar all share the cell's own edge. */
+.stats-table th:first-child {
+  text-align: left;
+}
+.stats-table th:first-child,
+.stats-table td:first-child {
+  width: 20%;
+}
+.stats-table th:not(:first-child),
+.stats-table td:not(:first-child) {
+  width: auto;
+  font-variant-numeric: tabular-nums;
+  /* "963만" split across two lines once the column tightened on a phone. */
+  white-space: nowrap;
+}
+/* Share hugs the provider column: content width only, so the slack goes to
+   the numeric columns instead of opening a gap after the provider name. */
+.stats-table th.stats-share-col,
+.stats-table td.stats-share-cell {
+  width: 1%;
+}
+.stats-table td:not(:first-child) {
+  text-align: right;
+}
+.stats-sort {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+.stats-sort:hover {
+  color: var(--mx-text);
+}
+.stats-sort[data-active="true"] {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-semibold);
+}
+.stats-sort[data-active="true"]::after {
+  content: " ↓";
+}
+.stats-table td:not(:first-child) {
+  color: var(--mx-text);
+}
+.stats-table .stats-total-cell,
+.stats-table .stats-cost-cell {
+  font-weight: var(--mx-weight-semibold);
+}
+/* Provider groups own their own <tbody>. The summary row carries a slightly
+   lighter background and a top hairline so the group hierarchy is clear. */
+.stats-provider td {
+  border-bottom: 0;
+}
+.stats-provider-row td {
+  background: var(--mx-bg-layer-1);
+  border-top: var(--mx-hairline) solid var(--mx-border);
+}
+/* The sticky header carries the same plate tint as every other header band, layered over the dialog's
+   own opaque surface so scrolled rows never show through it. */
+:root .usage-table th {
+  background: linear-gradient(var(--mx-surface-plate), var(--mx-surface-plate)), var(--mx-bg-base);
+}
+/* The opaque sticky header and rows paint over an inset ring, so the table
+   card draws its frame as a real border, outside its children. */
+:root .usage-table-shell {
+  border: var(--mx-hairline) solid var(--mx-border-muted);
+  box-shadow: none;
+}
+:root :is(.stats-provider-row td, .quota-history-pager, .quota-history-table tr[data-active="true"] td) {
+  background: transparent;
+}
+.stats-provider:first-of-type .stats-provider-row td {
+  border-top: 0;
+}
+.stats-provider-cell {
+  position: relative;
+  min-width: 0;
+}
+.stats-provider-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.stats-provider-toggle:disabled {
+  cursor: default;
+}
+.stats-provider-toggle svg {
+  width: var(--mx-icon-sm);
+  height: var(--mx-icon-sm);
+  flex: none;
+}
+.stats-provider-toggle .stats-provider-chevron {
+  width: 10px;
+  height: 10px;
+  color: var(--mx-text-faint);
+}
+.stats-provider[data-open="false"] .stats-provider-chevron {
+  transform: rotate(-90deg);
+}
+.stats-provider-toggle:disabled .stats-provider-chevron {
+  visibility: hidden;
+}
+.stats-provider-toggle b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-minor);
+}
+/* Share of total tokens: aligned under the provider name, constrained to a
+   neat compact bar width. */
+.stats-provider-share {
+  display: flex;
+  align-items: center;
+  margin-top: 5px;
+}
+.stats-share {
+  width: 90px;
+  max-width: 90px;
+  flex: none;
+  min-width: 0;
+  display: block;
+  height: 3px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-bg-layer-2);
+  overflow: hidden;
+}
+.stats-share i {
+  display: block;
+  height: 100%;
+  border-radius: var(--mx-radius-pill);
+  background: var(--stats-provider-color);
+}
+.stats-provider-share small {
+  flex: none;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--mx-line-meta);
+}
+.stats-provider[data-open="true"] .stats-provider-toggle b {
+  color: var(--mx-text);
+}
+.stats-model-row td {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+.stats-model-row .stats-total-cell,
+.stats-model-row .stats-cost-cell {
+  font-weight: var(--mx-weight-regular);
+}
+.stats-model-cell {
+  color: var(--mx-text);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+/* The plan badge is one token wide; letting it wrap broke the row into two
+   lines on a narrow shell. */
+.stats-provider-toggle .usage-plan {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Token mix and daily trend share a card shell. Cache outweighs real traffic
+   by orders of magnitude on a long session, which is exactly why it is shown
+   as a proportion here instead of being folded into the token total. */
+.stats-mix,
+.stats-trend {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-card-outline);
+}
+.stats-mix header,
+.stats-trend header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.stats-mix header {
+  min-height: 1lh;
+}
+.stats-mix h4,
+.stats-trend h4 {
+  margin: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+}
+.stats-mix header span,
+.stats-trend header span {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* The period controls own grouping; the chart only switches its metric. */
+.stats-trend header {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.stats-trend header .stats-grains {
+  flex: 0 0 auto;
+  align-self: center;
+}
+.stats-trend header > span {
+  margin-inline-start: auto;
+}
+.stats-grains .stats-range {
+  height: 22px;
+  padding: 0 10px;
+}
+.stats-mix-bar {
+  display: flex;
+  height: 8px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-bg-layer-2);
+  overflow: hidden;
+}
+.stats-mix-bar > i {
+  display: block;
+  height: 100%;
+}
+.stats-mix-bar > i[data-part="input"],
+.stats-mix li > i[data-part="input"] {
+  background: var(--stats-input);
+}
+.stats-mix-bar > i[data-part="output"],
+.stats-mix li > i[data-part="output"] {
+  background: var(--stats-output);
+}
+.stats-mix li > i[data-part="cache"] {
+  background: var(--stats-cache);
+}
+.stats-mix-bar > i[data-part="empty"] {
+  background: transparent;
+}
+.stats-mix ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.stats-mix li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.stats-mix li > i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--mx-radius-pill);
+}
+.stats-mix li b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
+}
+.stats-trend-bars {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 72px;
+}
+.stats-trend-bar {
+  display: flex;
+  align-items: flex-end;
+  flex: 1 1 0;
+  min-width: 2px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.stats-trend-fill {
+  display: flex;
+  /* Bands stack from the bottom in the legend's order, so the same provider
+     sits at the same depth in every bar. */
+  flex-direction: column-reverse;
+  width: 100%;
+  /* A quiet day is still a day: without a floor its bar rounds to nothing and
+     the date silently disappears from the series. */
+  min-height: 3px;
+  border-radius: var(--mx-radius-hair) var(--mx-radius-hair) 0 0;
+  overflow: hidden;
+  background: var(--stats-provider-color);
+}
+.stats-trend-bar:hover .stats-trend-fill,
+.stats-trend-bar[aria-expanded="true"] .stats-trend-fill {
+  filter: brightness(1.15);
+}
+.stats-trend-detail {
+  position: absolute;
+  z-index: 5;
+  width: min(320px, calc(100vw - 64px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  pointer-events: none;
+}
+.stats-trend-detail[data-pinned="true"] {
+  pointer-events: auto;
+}
+.stats-trend-detail-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.stats-trend-detail-heading > b {
+  min-width: 0;
+}
+.stats-trend-detail-heading button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+html[data-easyhub-mobile-tabs] .stats-trend-detail-heading button {
+  width: var(--mx-touch, 44px);
+  height: var(--mx-touch, 44px);
+}
+.stats-trend-detail-heading svg {
+  width: 14px;
+  height: 14px;
+}
+.stats-trend-detail-totals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.stats-trend-detail-totals dt {
+  color: var(--mx-text-muted);
+}
+.stats-trend-detail-totals dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.stats-trend-detail ul {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: var(--mx-hairline) solid var(--mx-border);
+}
+.stats-trend-detail li,
+.stats-trend-detail li > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.stats-trend-detail li {
+  justify-content: space-between;
+}
+.stats-trend-detail li > b {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.stats-trend-detail li i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--stats-provider-color);
+}
+/* Same footprint as the bars, so switching between an empty and a busy
+   period does not move the table below. */
+.stats-trend-empty {
+  height: 72px;
+  border: var(--mx-hairline) dashed var(--mx-border);
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-micro);
+}
+/* Today has one bucket, not a full-width striped banner. */
+.stats-trend-bars[data-single="true"] {
+  justify-content: center;
+}
+.stats-trend-bars[data-single="true"] > .stats-trend-bar {
+  flex: 0 1 24px;
+}
+.stats-trend footer[data-single="true"] {
+  justify-content: center;
+}
+/* An idle day keeps its slot in the calendar as a hairline rather than
+   disappearing and pulling the surrounding days together. */
+.stats-trend-fill[data-empty="true"] {
+  background: var(--mx-border);
+}
+.stats-trend-fill[data-future="true"] {
+  opacity: 0.35;
+}
+.stats-trend-fill > b {
+  display: block;
+  width: 100%;
+  background: var(--stats-provider-color);
+}
+/* Chart inks do not reuse focus, warning or success UI semantics. */
+.stats-surface [data-usage-provider="cursor-oauth"] {
+  --stats-provider-color: var(--mx-chart-orange);
+}
+.stats-surface :is([data-usage-provider="openai"], [data-usage-provider="openai-oauth"]) {
+  --stats-provider-color: var(--mx-chart-teal);
+}
+.stats-surface :is([data-usage-provider="anthropic"], [data-usage-provider="anthropic-oauth"]) {
+  --stats-provider-color: var(--mx-chart-purple);
+}
+.stats-surface :is([data-usage-provider="xai"], [data-usage-provider="grok-oauth"]) {
+  --stats-provider-color: var(--mx-chart-gold);
+}
+.stats-surface :is([data-usage-provider="opencode-go"], [data-usage-provider="opencode-go-oauth"]) {
+  --stats-provider-color: var(--mx-chart-green);
+}
+.stats-surface [data-usage-provider="easyhub-local"] {
+  --stats-provider-color: var(--mx-chart-grey);
+}
+.stats-surface [data-usage-provider="openrouter"] {
+  --stats-provider-color: var(--mx-chart-blue);
+}
+.stats-surface [data-usage-provider="gemini"] {
+  --stats-provider-color: var(--mx-chart-pink);
+}
+.stats-surface [data-usage-provider="deepseek"] {
+  --stats-provider-color: var(--mx-chart-sky);
+}
+.stats-trend-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  /* The provider list arrives asynchronously. Reserve two lines instead of
+     moving the table when the list first appears or wraps on a narrow shell. */
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  height: calc(2lh + 4px);
+  overflow-y: auto;
+}
+.stats-trend-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.stats-trend-legend li > i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--stats-provider-color);
+}
+.stats-trend footer {
+  display: flex;
+  min-height: 1lh;
+  justify-content: space-between;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-micro);
+  font-variant-numeric: tabular-nums;
+}
+.stats-error {
+  margin: 0;
+}
+.stats-refresh-status {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.stats-surface > .usage-table-shell {
+  flex: 0 0 auto;
+  min-height: 140px;
+}
+/* In the usage dialog the surface and its table claim the full body height
+   from the first frame: rows arriving (or none at all) never resize the table
+   and shift the layout; more rows than fit scroll the body. */
+.command-surface[data-surface="stats"] .easyhub-settings__body > .pane-surface-gate > .pane-surface-gate-content,
+.command-surface[data-surface="stats"] .command-surface-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 0;
+}
+.command-surface[data-surface="stats"] .stats-surface,
+.command-surface[data-surface="stats"] .stats-surface > .usage-table-shell:not(.quota-history) {
+  flex: 1 0 auto;
+}
+/* The history card holds only its own rows; the loading floor above left a
+   blank band under a single in-progress window. */
+.stats-surface > .usage-table-shell.quota-history {
+  min-height: 0;
+}
+/* Request log: the status and model filters close the chip row. */
+.request-log-filters {
+  display: inline-flex;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+/* Session has no width: it takes whatever the fixed columns leave. */
+.request-log-table {
+  min-width: 908px;
+}
+/* Room for an earlier day's date beside a clock with seconds. */
+.request-log-table .request-log-col-time {
+  width: 156px;
+}
+/* Wide enough for a full model name ("Claude Sonnet 4.5") and its fallback line. */
+.request-log-table .request-log-col-model {
+  width: 232px;
+}
+.request-log-table .request-log-col-tokens {
+  width: 72px;
+}
+.request-log-table .request-log-col-duration {
+  width: 92px;
+}
+.request-log-table :is(.request-log-col-cost, .request-log-col-status) {
+  width: 76px;
+}
+.request-log-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.request-log-table td:not(.request-log-session, .request-log-model, .request-log-time) {
+  overflow: visible;
+  text-overflow: clip;
+}
+.request-log-table .request-log-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.request-log-time,
+.request-log-session span,
+.request-log-model small,
+.request-log-status[data-status="completed"] {
+  color: var(--mx-text-muted);
+}
+.request-log-time {
+  font-variant-numeric: tabular-nums;
+}
+/* Marks a background run the user cannot open: a small muted tag ahead of the name. */
+.request-log-internal {
+  margin-inline-end: 6px;
+  padding: 0 6px;
+  border-radius: var(--mx-radius-sm, 4px);
+  background: var(--mx-hover);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-style: normal;
+}
+.request-log-model b,
+.request-log-model small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.request-log-model b {
+  font-weight: var(--mx-weight-regular, 400);
+}
+/* A fallback row pairs the model asked for, muted, with the one that
+   answered: names on the first line, their providers under each. */
+.request-log-pair {
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto minmax(0, auto);
+  column-gap: 6px;
+  justify-content: start;
+}
+.request-log-requested {
+  color: var(--mx-text-muted);
+}
+.request-log-model small {
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.request-log-status:is([data-status="substituted"], [data-status="retried"]),
+.mx-menu-item:has(.request-log-tone:is([data-status="substituted"], [data-status="retried"])) {
+  color: var(--mx-warning);
+}
+.request-log-status[data-status="failed"],
+.mx-menu-item:has(.request-log-tone[data-status="failed"]) {
+  color: var(--mx-danger);
+}
+/* The tone marker only colours its menu option. */
+.mx-select-leading:has(> .request-log-tone) {
+  display: none;
+}
+.request-log-more td {
+  height: 1px;
+  padding: 0 !important;
+  border: 0 !important;
+}
+/* Usage dialog header: its two questions are tabs standing in for the title
+   (the heading stays for assistive technology), and the header shares the
+   body's left edge. */
+.command-surface[data-surface="stats"] .easyhub-settings__header {
+  padding-left: 20px;
+}
+.easyhub-settings__header h1.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+/* Tabs that do not fit (a phone, a long locale) scroll sideways under their
+   own edge instead of running under the close button. */
+.command-surface-tabs {
+  align-self: stretch;
+  align-items: stretch;
+  gap: 20px;
+  min-width: 0;
+  margin-inline-end: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.command-surface-tabs::-webkit-scrollbar {
+  display: none;
+}
+.command-surface-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: var(--mx-text-muted);
+  background: none;
+  box-shadow: none;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.command-surface-tab:hover,
+.command-surface-tab.is-active {
+  color: var(--mx-text);
+  background: none;
+}
+.command-surface-tab.is-active::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -0.5px;
+  height: 2px;
+  border-radius: var(--mx-radius-hair) var(--mx-radius-hair) 0 0;
+  background: var(--mx-text);
+}
+/* A card may add one line under its figure: what it means right now. */
+.stats-card em {
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-style: normal;
+  line-height: var(--mx-line-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quota-surface .stats-card em {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+/* A pace worth noticing tints the line that says so, never the figure: a
+   subscription used hard on purpose is not an alarm. */
+.stats-card:is([data-tone="warning"], [data-tone="danger"]) em {
+  color: var(--mx-warning);
+}
+
+/* Subscription usage: the provider's own quota meter over time. A model's
+   ink follows its rank in the period, so it keeps one colour across the mix,
+   the chart, its hover card and the table. */
+.quota-surface {
+  --quota-series-0: var(--mx-chart-purple);
+  --quota-series-1: var(--mx-chart-teal);
+  --quota-series-2: var(--mx-chart-gold);
+  --quota-series-3: var(--mx-chart-blue);
+  --quota-series-4: var(--mx-chart-pink);
+  --quota-series-5: var(--mx-chart-green);
+  --quota-series-other: var(--mx-chart-mauve);
+  --quota-series-outside: var(--mx-chart-grey);
+  --quota-series-unattributed: color-mix(in srgb, var(--mx-chart-grey) 45%, transparent);
+}
+.quota-surface [data-series="0"] {
+  --quota-ink: var(--quota-series-0);
+}
+.quota-surface [data-series="1"] {
+  --quota-ink: var(--quota-series-1);
+}
+.quota-surface [data-series="2"] {
+  --quota-ink: var(--quota-series-2);
+}
+.quota-surface [data-series="3"] {
+  --quota-ink: var(--quota-series-3);
+}
+.quota-surface [data-series="4"] {
+  --quota-ink: var(--quota-series-4);
+}
+.quota-surface [data-series="5"] {
+  --quota-ink: var(--quota-series-5);
+}
+.quota-surface [data-series="other"] {
+  --quota-ink: var(--quota-series-other);
+}
+.quota-surface [data-series="outside"] {
+  --quota-ink: var(--quota-series-outside);
+}
+.quota-surface [data-series="unattributed"] {
+  --quota-ink: var(--quota-series-unattributed);
+}
+.quota-surface [data-series="remaining"] {
+  --quota-ink: transparent;
+}
+.quota-surface .stats-mix-bar > i[data-series],
+.quota-surface .stats-mix li > i[data-series],
+.quota-surface .stats-trend-detail li i[data-series] {
+  background: var(--quota-ink);
+}
+.quota-surface .stats-mix li > i[data-series="remaining"] {
+  box-shadow: inset 0 0 0 1px var(--mx-border-strong);
+}
+.quota-selectors {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+/* The subscription picker, and beside it the account picker of a
+   subscription with several accounts, sit in the chip row at chip height.
+   The shared trigger sets line-height 1, which clipped descenders under its
+   overflow. */
+.quota-subscription.mx-select-root {
+  min-width: 150px;
+}
+.quota-account.mx-select-root {
+  min-width: 110px;
+}
+:is(.quota-subscription, .quota-account).mx-select-root .mx-select-trigger {
+  height: 26px;
+  gap: 6px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--mx-radius-pill);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+}
+:is(.quota-subscription, .quota-account).mx-select-root .mx-select-value {
+  line-height: var(--mx-line-meta);
+}
+.quota-subscription.mx-select-root .mx-select-leading {
+  display: inline-flex;
+  flex: none;
+}
+.quota-subscription.mx-select-root .mx-select-leading svg {
+  width: 14px;
+  height: 14px;
+  color: var(--mx-text);
+  transform: none;
+}
+/* Limit windows: one segmented control, a step below the dialog's tabs and a
+   step above the period chips. */
+.quota-windows {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-bg-layer-2);
+}
+.quota-window {
+  height: 22px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-meta);
+  cursor: pointer;
+}
+.quota-window:hover:not(:disabled) {
+  color: var(--mx-text);
+}
+.quota-window[aria-pressed="true"] {
+  color: var(--mx-text);
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-button);
+}
+.quota-window:disabled {
+  cursor: default;
+}
+.quota-empty {
+  border: var(--mx-hairline) dashed var(--mx-border);
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.quota-empty b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-semibold);
+}
+
+/* The chart: a plot box with a left gutter for the percent labels. Strokes
+   keep their width in the stretched viewBox; every label is HTML over it. */
+/* The meter keeps its subscription's own ink whatever the pace; the pace
+   note on the card and the run-out marker say how it is going. */
+.quota-trend {
+  --quota-line: var(--stats-provider-color);
+}
+.quota-chart,
+.quota-chart-skeleton {
+  position: relative;
+  height: 172px;
+}
+.quota-chart {
+  padding: 18px 4px 0 40px;
+}
+.quota-chart-skeleton {
+  display: block;
+  width: 100%;
+}
+.quota-chart-plot {
+  position: relative;
+  height: 100%;
+}
+.quota-chart-plot > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.quota-chart-plot :is(path, line) {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+.quota-chart-grid {
+  stroke: var(--mx-border);
+  stroke-width: 0.5;
+}
+.quota-chart-limit {
+  stroke: var(--mx-border-strong);
+  stroke-width: 1;
+}
+.quota-chart-pace {
+  stroke: var(--mx-text-faint);
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
+/* The area under the meter fades from its line down to the baseline. */
+.quota-chart-plot .quota-chart-area {
+  stroke: none;
+}
+.quota-chart-area-top {
+  stop-color: var(--quota-line);
+  stop-opacity: 0.3;
+}
+.quota-chart-area-bottom {
+  stop-color: var(--quota-line);
+  stop-opacity: 0.02;
+}
+.quota-chart-line {
+  stroke: var(--quota-line);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.quota-chart-unmeasured {
+  stroke: var(--mx-text-faint);
+  stroke-width: 1.5;
+  stroke-dasharray: 1 4;
+  stroke-linecap: round;
+}
+.quota-chart-forecast {
+  stroke: var(--quota-line);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+  opacity: 0.8;
+}
+/* Each model's layer of the area under the meter, flat in its mix ink: the
+   colours alone part the layers, and only the meter line strokes the top
+   (per-layer edges stacked a tangle of lines under it). */
+.quota-chart-plot .quota-chart-stack {
+  stroke: none;
+}
+/* Each layer fades from a clear ink at the top to a whisper at the baseline:
+   distinct hues without a solid slab. */
+.quota-chart-stack-top {
+  stop-color: var(--quota-ink);
+  stop-opacity: 0.75;
+}
+.quota-chart-stack-bottom {
+  stop-color: var(--quota-ink);
+  stop-opacity: 0.12;
+}
+/* Over the model layers the meter's top edge takes a neutral ink: in the
+   provider's own colour it matched the first model's layer. */
+.quota-trend[data-stacked="true"] .quota-chart-line {
+  stroke: var(--mx-text);
+  stroke-width: 1.5;
+  stroke-opacity: 0.85;
+}
+/* Now: a hairline, with the time still to come faintly shaded after it. */
+.quota-chart-now {
+  stroke: var(--mx-text-faint);
+  stroke-width: 1;
+}
+.quota-chart-ahead {
+  fill: color-mix(in srgb, var(--mx-text) 3%, transparent);
+}
+/* A zero-length round-capped stroke: a dot the stretched viewBox cannot squash. */
+.quota-chart-dot {
+  stroke: var(--quota-line);
+  stroke-width: 7;
+  stroke-linecap: round;
+}
+.quota-chart-y,
+.quota-chart-marker,
+.quota-chart-peak {
+  position: absolute;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-micro);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--mx-line-meta);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.quota-chart-y {
+  left: -6px;
+  transform: translate(-100%, -50%);
+}
+.quota-chart-marker {
+  color: var(--quota-line);
+  font-weight: var(--mx-weight-semibold);
+  transform: translate(0, calc(-100% - 6px));
+}
+.quota-chart-marker[data-side="end"] {
+  transform: translate(-100%, calc(-100% - 6px));
+}
+.quota-chart-peak {
+  color: var(--mx-text-muted);
+  transform: translate(-50%, calc(-100% - 4px));
+}
+.quota-chart-slots {
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+.quota-chart-slot {
+  flex: 0 0 auto;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+button.quota-chart-slot {
+  cursor: pointer;
+}
+/* A slot running now lights what has passed of it; the rest, still to come,
+   is only hatched over the shade of the time ahead. */
+button.quota-chart-slot:hover,
+button.quota-chart-slot[aria-expanded="true"] {
+  --quota-slot-lit: color-mix(in srgb, var(--mx-text) 6%, transparent);
+  --quota-slot-hatch: color-mix(in srgb, var(--mx-text) 10%, transparent);
+  background:
+    linear-gradient(var(--quota-slot-lit), var(--quota-slot-lit)) left / var(--quota-slot-elapsed, 100%) 100% no-repeat,
+    repeating-linear-gradient(135deg, var(--quota-slot-hatch) 0 1px, transparent 1px 5px) right /
+    calc(100% - var(--quota-slot-elapsed, 100%)) 100% no-repeat;
+}
+/* A running slot's card: what was read up to now, then the forecast. */
+.stats-trend-detail .quota-slot-split {
+  margin-top: 12px;
+  padding-top: 0;
+  border-top: 0;
+}
+.quota-chart-axis {
+  position: relative;
+  height: 1lh;
+  margin-inline: 40px 4px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-micro);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--mx-line-meta);
+}
+.quota-chart-axis span {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.quota-chart-axis .quota-chart-axis-now {
+  color: var(--mx-text-muted);
+}
+/* The legend names the models only, each by its ink dot. */
+.quota-legend li > i[data-series] {
+  width: 8px;
+  height: 8px;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  background: var(--quota-ink);
+}
+/* Window history: a table card like the model table, headed by its column
+   labels, with a pager band below the rows once they run past a page. */
+.quota-history {
+  flex: none;
+}
+.quota-history-pager {
+  /* A narrow shell scrolls the table sideways; the pager stays in view. */
+  position: sticky;
+  left: 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: var(--mx-hairline) solid var(--mx-border);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-1);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.quota-history-pager .stats-period-arrow {
+  width: 22px;
+  height: 22px;
+}
+/* The rows still belong to the page before the one asked for. */
+.quota-history[aria-busy="true"] tbody {
+  opacity: 0.6;
+}
+.quota-history-table {
+  min-width: 560px;
+}
+.quota-history-estimate {
+  margin-inline-start: 6px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-micro);
+}
+.quota-history-table tr[data-active="true"] td {
+  background: var(--mx-bg-layer-1);
+}
+.quota-history-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  color: var(--mx-text);
+  background: none;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.quota-history-open .usage-plan {
+  flex: none;
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+}
+.quota-history-open:hover {
+  text-decoration: underline;
+}
+
+/* Narrow shells — the web build on a phone, or a split window. Ten columns
+   cannot fit, so they fold in two stages. The raw input/output/cache split goes
+   first; the hit rate and speed fold only on the narrowest screens. Numeric columns
+   retain their intrinsic width, including currency signs and partial markers. */
+@media (max-width: 900px) {
+  .stats-table {
+    min-width: 0;
+  }
+  .stats-table th.stats-breakdown,
+  .stats-table td.stats-breakdown {
+    display: none;
+  }
+  .stats-table th:first-child,
+  .stats-table td:first-child {
+    width: 34%;
+  }
+}
+@media (max-width: 680px) {
+  .command-surface[data-surface="stats"] .easyhub-settings__body {
+    padding: 10px;
+  }
+  .stats-controls {
+    align-items: center;
+  }
+  .stats-period {
+    margin-inline-start: 0;
+    flex-wrap: wrap;
+  }
+  .stats-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  /* TOK/S (the fourth column in the token and subscription tables) stays;
+     the other optional columns fold away. */
+  .stats-table th.stats-optional:not(:nth-child(4)),
+  .stats-table td.stats-optional:not(:nth-child(4)) {
+    display: none;
+  }
+  /* The name column takes what the numbers leave and truncates with an
+     ellipsis; max-width 0 lets an auto-layout cell shrink below its text. */
+  .stats-table th:first-child,
+  .stats-table td:first-child {
+    width: 100%;
+    max-width: 0;
+  }
+  .stats-model-cell {
+    white-space: nowrap;
+  }
+  .stats-model-cell .usage-model-toggle {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    color: inherit;
+    background: none;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .stats-model-cell .usage-model-label {
+    display: flex;
+  }
+  .stats-model-cell .usage-model-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stats-model-cell .usage-model-fast {
+    flex: none;
+    white-space: pre;
+  }
+  /* A tap unclips the name in place; the Fast marker keeps its own line end. */
+  .stats-model-cell[data-expanded="true"] {
+    white-space: normal;
+  }
+  .stats-model-cell[data-expanded="true"] .usage-model-name {
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+  /* The share bar follows the narrowed name column instead of spilling over it. */
+  .stats-share {
+    width: 90px;
+    max-width: 100%;
+    flex: 0 1 auto;
+  }
+  .stats-provider-share {
+    min-width: 0;
+  }
+  /* Six columns share a phone: the numbers take the smaller body size and
+     tighter gutters, and a provider's plan badge may drop under its name. */
+  .stats-table th:not(:first-child),
+  .stats-table td:not(:first-child) {
+    padding-inline: 3px;
+    font-size: var(--mx-font-micro);
+  }
+  /* A two-word header ("Est. value") wraps rather than widening its column. */
+  .stats-table th:not(:first-child) {
+    letter-spacing: 0;
+    white-space: normal;
+  }
+  .stats-table th:first-child,
+  .stats-table td:first-child {
+    padding-inline: 8px 4px;
+  }
+  .stats-provider-toggle {
+    flex-wrap: wrap;
+  }
+}
+
+/* Markdown supplement (append-only): GFM leftovers the base sheet never
+   covered — hr, images, task lists — plus KaTeX display math geometry. */
+.markdown hr {
+  height: 1px;
+  /* One step above the h1 top margin (24px) so a rule still reads as the
+     loudest separator without punching a hole through a chat answer. */
+  margin: 24px 0;
+  border: 0;
+  background: var(--mx-border-muted);
+}
+.markdown img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--mx-radius-md);
+}
+/* GFM column alignment arrives as the `align` ATTRIBUTE, and a browser maps
+   that to a presentational hint — weaker than ANY author rule. The base
+   `text-align: left` therefore discarded every `:--:` and `--:` column, which
+   is exactly where the tabular figures were supposed to line up. */
+.markdown :is(th, td)[align="left"] {
+  text-align: left;
+}
+.markdown :is(th, td)[align="center"] {
+  text-align: center;
+}
+.markdown :is(th, td)[align="right"] {
+  text-align: right;
+}
+/* A quote inside a quote must not stack a second plate on the first: the bar
+   already marks the nesting. */
+.markdown blockquote blockquote {
+  background: none;
+}
+/* Loose lists wrap every item's content in <p>, which then inherited the 12px
+   prose margin and doubled each bullet gap. Reference markdown.css collapses
+   the first paragraph into the marker line instead. */
+.markdown li > p:first-child {
+  display: inline;
+  margin: 0;
+}
+.markdown li > p + p {
+  display: block;
+  margin-top: 8px;
+}
+/* A response that opens with a heading must not push its own turn down by the
+   heading's block margin (reference markdown.css `> *:first-child`). */
+.markdown > :first-child {
+  margin-top: 0;
+}
+/* …and the closing block must not push the NEXT turn away either: only <p>
+   was reset before, so any answer ending in a list, table or code card left a
+   12-20px tail on top of the thread's own row gap. */
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+/* GFM strikethrough: struck text is superseded content, so it recedes to the
+   muted tier instead of staying full-ink behind a line. */
+.markdown del {
+  color: var(--mx-text-muted);
+}
+/* GFM footnotes are a trailing apparatus, not more body: a rule closes the
+   answer, the list steps one size down, and the ↩ back-links drop the prose
+   underline. The generated "Footnotes" heading is .sr-only (styles.css). */
+.markdown section[data-footnotes] {
+  margin-top: 32px;
+  padding-top: 12px;
+  border-top: 1px solid var(--mx-border);
+  color: var(--mx-text-muted);
+  /* The apparatus keeps its own metrics: 13px text inheriting the 26px prose
+     rhythm rode at a 2.0 ratio and read looser than the body it annotates. */
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-ui);
+}
+.markdown section[data-footnotes] li {
+  margin-bottom: 4px;
+}
+.markdown a[data-footnote-backref] {
+  text-decoration: none;
+}
+.markdown ul.contains-task-list {
+  padding-left: var(--mx-md-indent);
+  list-style: none;
+}
+/* The checkbox IS this list's marker, so it hangs back into the marker column
+   (13px box right-aligned in the 16px column, then the shared 8px gap) instead
+   of sitting inside the text column and opening a second baseline. */
+.markdown li.task-list-item > input[type="checkbox"] {
+  margin: 0 8px 0 -21px;
+  vertical-align: -2px;
+  accent-color: var(--mx-accent-bg);
+}
+/* KaTeX's own 1.21em ran visibly larger than the 15px prose around it. */
+.markdown .katex {
+  font-size: 1.05em;
+}
+.markdown .katex-display {
+  /* Display math is a CARD block like tables and code (18px), not a flow
+     block: at 14px it sat between the two rhythms and matched neither. */
+  margin: 18px 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-inline: contain;
+}
+
+/* highlight.js ink over the shared code card, Dark+/Light+ class.
+   Explicit-language fences only; the ramps are named per appearance
+   (--mx-tone-dark-syntax-* / --mx-tone-light-syntax-*, 01-tokens.css): each
+   theme block picks its own, and a skin whose plate is the other tone picks
+   the plate's (33-skin.css). */
+:root {
+  --mx-syntax-comment: var(--mx-tone-dark-syntax-comment);
+  --mx-syntax-keyword: var(--mx-tone-dark-syntax-keyword);
+  --mx-syntax-control: var(--mx-tone-dark-syntax-control);
+  --mx-syntax-string: var(--mx-tone-dark-syntax-string);
+  --mx-syntax-number: var(--mx-tone-dark-syntax-number);
+  --mx-syntax-type: var(--mx-tone-dark-syntax-type);
+  --mx-syntax-function: var(--mx-tone-dark-syntax-function);
+  --mx-syntax-variable: var(--mx-tone-dark-syntax-variable);
+  --mx-syntax-meta: var(--mx-tone-dark-syntax-meta);
+}
+:root[data-easyhub-theme="light"] {
+  --mx-syntax-comment: var(--mx-tone-light-syntax-comment);
+  --mx-syntax-keyword: var(--mx-tone-light-syntax-keyword);
+  --mx-syntax-control: var(--mx-tone-light-syntax-control);
+  --mx-syntax-string: var(--mx-tone-light-syntax-string);
+  --mx-syntax-number: var(--mx-tone-light-syntax-number);
+  --mx-syntax-type: var(--mx-tone-light-syntax-type);
+  --mx-syntax-function: var(--mx-tone-light-syntax-function);
+  --mx-syntax-variable: var(--mx-tone-light-syntax-variable);
+  --mx-syntax-meta: var(--mx-tone-light-syntax-meta);
+}
+.markdown-code .hljs-comment,
+.markdown-code .hljs-quote {
+  color: var(--mx-syntax-comment);
+}
+.markdown-code .hljs-keyword,
+.markdown-code .hljs-selector-tag,
+.markdown-code .hljs-built_in,
+.markdown-code .hljs-literal,
+.markdown-code .hljs-tag {
+  color: var(--mx-syntax-keyword);
+}
+.markdown-code .hljs-doctag,
+.markdown-code .hljs-formula {
+  color: var(--mx-syntax-control);
+}
+.markdown-code .hljs-string,
+.markdown-code .hljs-regexp {
+  color: var(--mx-syntax-string);
+}
+.markdown-code .hljs-number,
+.markdown-code .hljs-symbol,
+.markdown-code .hljs-bullet {
+  color: var(--mx-syntax-number);
+}
+.markdown-code .hljs-title,
+.markdown-code .hljs-section {
+  color: var(--mx-syntax-function);
+}
+.markdown-code .hljs-title.class_,
+.markdown-code .hljs-type,
+.markdown-code .hljs-selector-class,
+.markdown-code .hljs-selector-id {
+  color: var(--mx-syntax-type);
+}
+.markdown-code .hljs-attr,
+.markdown-code .hljs-attribute,
+.markdown-code .hljs-variable,
+.markdown-code .hljs-template-variable,
+.markdown-code .hljs-name,
+.markdown-code .hljs-params {
+  color: var(--mx-syntax-variable);
+}
+.markdown-code .hljs-meta {
+  color: var(--mx-syntax-meta);
+}
+/* Diff lines read as review colours: green added, red removed, each a tinted
+   full-width line (orange and pink looked alike). */
+.markdown-code .hljs-addition,
+.markdown-code .hljs-deletion {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+}
+.markdown-code .hljs-addition {
+  color: var(--mx-success);
+  background: color-mix(in srgb, var(--mx-success) 13%, transparent);
+}
+.markdown-code .hljs-deletion {
+  color: var(--mx-danger);
+  background: color-mix(in srgb, var(--mx-danger) 13%, transparent);
+}
+.markdown-code .hljs-emphasis {
+  font-style: italic;
+}
+/* Highlighted emphasis joins the content ramp instead of standing alone at
+   700 — the code card has no third weight tier. */
+.markdown-code .hljs-strong {
+  font-weight: var(--mx-weight-strong);
+}
+
+/* -- Explorer tree (ExplorerTree) ---------------------------------------- */
+/* Selection follows list.activeSelectionBackground vs
+   list.inactiveSelectionBackground: the stronger tint and the focus outline
+   need the tree's keyboard focus; a blurred tree keeps a quieter selection. */
+.dock-file-row.explorer-selected {
+  background-color: color-mix(in srgb, var(--mx-focus) 10%, transparent);
+}
+.dock-files-tree:focus-within .dock-file-row.explorer-selected {
+  background-color: color-mix(in srgb, var(--mx-focus) 18%, transparent);
+}
+.dock-files-tree:focus-within .dock-file-row.explorer-focused {
+  outline: 1px solid color-mix(in srgb, var(--mx-focus) 55%, transparent);
+  outline-offset: -1px;
+}
+.dock-file-row.explorer-cut {
+  opacity: var(--mx-op-dim);
+}
+/* Multi-item drag badge: rendered off-screen, used only as the drag image. */
+.explorer-drag-badge {
+  position: fixed;
+  top: -100px;
+  left: -100px;
+  padding: 2px 8px;
+  border-radius: var(--mx-radius-sm);
+  border: var(--mx-hairline) solid var(--mx-border-muted);
+  background: var(--mx-workspace-sheet);
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  white-space: nowrap;
+}
+.dock-file-row.explorer-drop-target,
+.dock-files-tree.explorer-drop-root {
+  background-color: transparent;
+  outline: 1.5px solid var(--mx-accent);
+  outline-offset: -1.5px;
+  border-radius: var(--mx-radius-md);
+}
+.dock-files-tree:focus {
+  outline: none;
+}
+/* Twistie column: 16px reserved on every row; the chevron rotates like the
+   monaco tree codicon (collapsed = -90deg). */
+.explorer-twistie {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--mx-text-muted);
+}
+.explorer-twistie svg {
+  transition: transform var(--mx-motion-ink);
+}
+.explorer-twistie.collapsed svg {
+  transform: rotate(-90deg);
+}
+/* Indent guides only while the tree is hovered/focused — the
+   tree's "onHover" default. One 1px hairline per
+   ancestor level, landing on that ancestor's twistie center. */
+.dock-files-tree:is(:hover, :focus-within) .dock-file-row[data-guides] {
+  background-image: repeating-linear-gradient(to right, var(--mx-border-muted) 0 1px, transparent 1px 8px);
+  background-size: var(--guide-size);
+  background-position: calc(var(--mx-explorer-inset, 12px) + 8px) 0;
+  background-repeat: no-repeat;
+}
+.dock-file-menu button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+/* Context-menu grammar: separator-grouped items with right-aligned
+   keybinding hints. */
+.dock-file-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+.dock-file-menu-key {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.dock-file-menu-sep {
+  margin: 4px 2px;
+  border: 0;
+  border-top: 1px solid var(--mx-border-muted);
+}
+/* Inline create/rename editor (input-box grammar). */
+.explorer-edit-row {
+  position: relative;
+  overflow: visible;
+}
+.explorer-edit-box {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.explorer-edit-box input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  color: var(--mx-text);
+  background: color-mix(in srgb, var(--mx-text) 6%, transparent);
+  border: 1px solid var(--mx-focus);
+  border-radius: var(--mx-radius-hair);
+  padding: 0 4px;
+  height: 20px;
+  outline: none;
+}
+.explorer-edit-box[data-problem="error"] input {
+  border-color: var(--mx-danger);
+}
+.explorer-edit-box[data-problem="warning"] input {
+  border-color: var(--mx-warning);
+}
+.explorer-edit-message {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 40;
+  padding: 3px 6px;
+  font-size: var(--mx-font-meta);
+  line-height: 1.35;
+  color: var(--mx-grey-50);
+  background: var(--mx-danger);
+  border-radius: 0 0 var(--mx-radius-hair) var(--mx-radius-hair);
+  white-space: normal;
+}
+.explorer-edit-message.warning {
+  background: var(--mx-warning);
+  color: var(--mx-bg-deep);
+}
+/* Seti icon font (its @font-face lives in font-faces.css). */
+.seti-icon {
+  /* biome-ignore lint/a11y/useGenericFontNames: icon font; a generic fallback would render glyph codes as text. */
+  font-family: "seti";
+  font-style: normal;
+  font-weight: var(--mx-weight-regular);
+  /* Seti renders at 150% of the row font. */
+  font-size: var(--mx-icon-md);
+  line-height: 1;
+  width: var(--mx-icon-sm);
+  flex: none;
+  text-align: center;
+  /* The generated table is Seti's DARK colour set (see seti-icons.ts header).
+     ExplorerTree hands it over as --seti-color instead of an inline color, so
+     the light surfaces below can retune it. */
+  color: var(--seti-color, var(--mx-icon-muted));
+  -webkit-font-smoothing: antialiased;
+}
+/* Seti ships no light variant, and its dark accents land between 1.7:1
+   (#cbcb41 json/js) and 2.1:1 (#8dc149 sh/cs) on paper — invisible. Darkening
+   the SAME hue keeps the language identity while clearing the 3:1 floor for
+   non-text glyphs, instead of flattening the icons to one grey. */
+:root[data-easyhub-theme="light"] .seti-icon {
+  color: color-mix(in srgb, var(--seti-color, var(--mx-icon-muted)) 65%, #000);
+}

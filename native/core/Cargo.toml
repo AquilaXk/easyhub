@@ -1,0 +1,461 @@
+# EasyHub Rust core workspace. Owner: WP-INTEGRATE (WORK-PACKAGES §1 rule 3).
+# Crate list and layering: SPEC §3.2. Edition 2024, one [[bin]] `easyhubd` in `easyhub-cli`.
+#
+# The existing native tools (native/easyhub-spawn, -patch, -graph, -computer,
+# -secure-desktop) are NOT members: each is a standalone edition-2021 package with its
+# own Cargo.lock, `--locked --manifest-path` CI/release builds and per-crate target/ dirs
+# (see .github/workflows/{spawn,patch,graph}-release.yml, release-gate.yml). The core links
+# the libraries of four of them through packages inside this root that build their sources
+# (crates/easyhub-{spawn,patch,graph,secure-desktop}): a path package outside the root is
+# identified by its absolute path, which made every crate above it named differently in
+# each checkout, so no checkout could reuse another's compiled libraries. Every package of
+# the core's build stays inside this root.
+[workspace]
+resolver = "3"
+members = [
+    "crates/easyhub-protocol",
+    "crates/easyhub-app-protocol",
+    "crates/easyhub-core-api",
+    "crates/easyhub-rt",
+    "crates/easyhub-rt/feature-off",
+    "crates/easyhub-fsio",
+    "crates/easyhub-fonts",
+    "crates/easyhub-testkit",
+    "crates/easyhub-js",
+    "crates/easyhub-browser-policy",
+    "crates/easyhub-browser-rules",
+    "crates/easyhub-browser-engine",
+    "crates/easyhub-trace",
+    "crates/easyhub-statefile",
+    "crates/easyhub-store",
+    "crates/easyhub-ledger",
+    "crates/easyhub-migrate",
+    "crates/easyhub-ai",
+    "crates/easyhub-sandboxing",
+    "crates/easyhub-tools",
+    "crates/easyhub-agent",
+    "crates/easyhub-mcp",
+    "crates/easyhub-secrets",
+    "crates/easyhub-services",
+    "crates/easyhub-workspace",
+    "crates/easyhub-scm",
+    "crates/easyhub-remote",
+    "crates/easyhub-exthost",
+    "crates/easyhub-graph-host",
+    "crates/easyhub-search-host",
+    "crates/easyhub-core-base",
+    "crates/easyhub-core-review",
+    "crates/easyhub-core-config",
+    "crates/easyhub-core-files",
+    "crates/easyhub-core-ports",
+    "crates/easyhub-core-rooms",
+    "crates/easyhub-core-goal",
+    "crates/easyhub-core-domains",
+    "crates/easyhub-core-run",
+    "crates/easyhub-core-agents",
+    "crates/easyhub-core-session",
+    "crates/easyhub-core-session-replays",
+    "crates/easyhub-acp",
+    "crates/easyhub-core-prompt",
+    "crates/easyhub-core",
+    "crates/easyhub-core-replays",
+    "crates/easyhub-app-server",
+    "crates/easyhub-app-server-transport",
+    "crates/easyhub-app-server-daemon",
+    "crates/easyhub-app-server-client",
+    "crates/easyhub-askpass",
+    "crates/easyhub-relay",
+    "crates/easyhub-ssh",
+    "crates/easyhub-connections",
+    "crates/easyhub-exthost-worker",
+    "crates/easyhub-highlight",
+    "crates/easyhub-imaging",
+    "crates/easyhub-image-egress",
+    "crates/easyhub-image-vault",
+    "crates/easyhub-jssyntax",
+    "crates/easyhub-launch",
+    "crates/easyhub-markdown-ansi",
+    "crates/easyhub-office",
+    "crates/easyhub-office-com",
+    "crates/easyhub-office-crypto",
+    "crates/easyhub-ooxml-text",
+    "crates/easyhub-pdf-codec",
+    "crates/easyhub-session-view",
+    "crates/easyhub-skill-scripts",
+    "crates/easyhub-term",
+    "crates/easyhub-termtext",
+    "crates/easyhub-tui-style",
+    "crates/easyhub-view-model",
+    "crates/easyhub-office-base",
+    "crates/easyhub-office-pdf",
+    "crates/easyhub-office-design",
+    "crates/easyhub-office-quality",
+    "crates/easyhub-ooxml",
+    "crates/easyhub-raster",
+    "crates/easyhub-entry",
+    "crates/easyhub-repl",
+    "crates/easyhub-tui-widgets",
+    "crates/easyhub-tui",
+    "crates/easyhub-office-author",
+    "crates/easyhub-xlsx-formula",
+    "crates/easyhub-pdf",
+    "crates/easyhub-cli",
+    "crates/easyhub-alloc-report",
+    "crates/easyhub-workspace-hack",
+]
+# Inside the root but not members, as the tools were before (see the header): a member is selected by `--workspace`
+# with its default features (easyhub-patch's `resource`, which the core turns off), so a workspace build and a `-p`
+# build would compile it, and every crate above it, twice. Cargo names a path package by its path relative to the root
+# whether or not it is a member.
+exclude = [
+    "crates/easyhub-spawn",
+    "crates/easyhub-patch",
+    "crates/easyhub-graph",
+    "crates/easyhub-secure-desktop",
+    "vendor/ast-grep-core",
+    "vendor/fancy-regex",
+    "vendor/icu_collator",
+    "vendor/regress",
+    "vendor/rtc",
+    "vendor/rtc-ice",
+    "vendor/rtc-turn",
+    "vendor/webrtc",
+]
+
+[workspace.package]
+version = "1.5.3" # == root package.json version; scripts/check-release-version.mjs enforces it
+edition = "2024"
+publish = false
+
+# RL §13 bans (WP-RT): the ban list is in clippy.toml. A crate that owns a banned item (easyhub-fsio,
+# easyhub-testkit) carries a crate-local clippy.toml; other crates route through easyhub-fsio, no #[allow].
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+
+# ~47 packages build in parallel on one PC: keep dev/test artefacts small (no incremental
+# cache, no debug info) so the shared target groups stay within disk budget and links stay short.
+# Test failure locations do not need debug info; set CARGO_PROFILE_DEV_DEBUG=line-tables-only
+# for line numbers in backtraces.
+[profile.dev]
+debug = false
+incremental = false
+
+# The programs easyhubd-build.yml ships (easyhubd, easyhub, easyhub-askpass; easyhub-relay through `release-relay`) are release
+# builds with the symbol tables stripped. They are not LTO linked: a thin-LTO link of easyhubd took about 30 minutes of a four-core runner, twice a
+# target (easyhub links the same core), and the Windows binary it made was 382 MB against 386 MB without it (measured
+# 2026-11-27). codegen-units stays at cargo's release default (16): one unit would cost a multiple of the wall time of a
+# cold build for a few percent of size. Nothing reads a symbol table of these binaries (the build id kept by the Linux
+# link argument is a note, not a symbol).
+#
+# A panic aborts the process: the unwind paths (landing pads, unwind tables, .pdata) were 158 MiB of the Windows easyhubd,
+# 404.5 MB unwinding against 238.8 MB aborting (release-local, 2026-11-28). The panic hook still runs first, so the crash
+# record names the panic (easyhub-app-server-daemon crash_record.rs), and a development build ends the same way
+# (`easyhub_rt::abort_on_panic`). The test profile unwinds whatever this says, as the test harness needs.
+[profile.release]
+strip = "symbols"
+codegen-units = 16
+panic = "abort"
+
+# The build `update:dev:fast` installs on the PC that builds it (apps/desktop/scripts/dev-update-windows.ps1): release
+# with more codegen units, for a shorter build. Never CI or a published build. Cargo sets a build script's PROFILE to
+# `release` for any profile inheriting it, so build-support/dev_only.rs refuses the development-only features here as in
+# `release`.
+[profile.release-local]
+inherits = "release"
+codegen-units = 64
+
+# The relay is one server for every user: a panic in one connection's handler is answered (500, a dead socket, a logged
+# frame) and the others go on, so it unwinds. Every build of the shipped relay names this profile
+# (apps/desktop/scripts/linux-build-core-old-glibc.sh for easyhubd-build.yml and deploy-remote.ps1 -LocalRelayBuild, and
+# release-gate.yml relay-rust).
+[profile.release-relay]
+inherits = "release"
+panic = "unwind"
+
+# Registry and git dependencies are compiled optimised; the workspace's own crates stay unoptimised, so an edit
+# rebuilds as fast as before. A dependency is compiled once per checkout and never again on an edit, while the
+# tests spend their processor time inside them (SQLite, sha2, serde_json, tokio). Measured 2026-11-10 on five
+# crates' suites (2,618 tests, eight threads, busy PC), twice each: 202 s and 184 s before, 148 s and 123 s
+# after; a log-reading store test 61 s -> 21 s; a migration crash matrix 222 -> 87 processor seconds.
+[profile.dev.package."*"]
+debug = false
+opt-level = 3
+
+# tiny-skia is a port of Skia's lowp pipeline, whose unsigned 16-bit lane arithmetic wraps by design: a blend such as overlay or
+# hard light computes both branches of a lane select and keeps one, and the branch that is dropped is a subtraction that goes
+# below zero for ordinary input (a source of rgba(30,60,220,0.6) over a dest of rgba(220,40,40,0.8): the green lane,
+# sa*da - 2*(sa-s)*(da-d) = 31212 - 40248). A release build wraps and selects the other branch; with the overflow check on, the
+# dependency panics (u16x16_t.rs:157) and aborts the canvas twin. The check stays off for this one dependency.
+[profile.dev.package.tiny-skia]
+debug = false
+opt-level = 3
+overflow-checks = false
+
+# avif-parse asserts (debug builds only) that a box it read was read to its end, where a release build returns an error for
+# it: a container libheif refuses must be the refusal the tests pin, not a panic in the parser.
+[profile.dev.package.avif-parse]
+debug = false
+opt-level = 3
+debug-assertions = false
+
+[workspace.dependencies]
+# Internal crates (layering: SPEC §3.2; protocol/api crates at the bottom).
+easyhub-protocol = { path = "crates/easyhub-protocol" }
+easyhub-app-protocol = { path = "crates/easyhub-app-protocol" }
+easyhub-core-api = { path = "crates/easyhub-core-api" }
+easyhub-rt = { path = "crates/easyhub-rt" }
+easyhub-fsio = { path = "crates/easyhub-fsio" }
+easyhub-fonts = { path = "crates/easyhub-fonts" }
+easyhub-testkit = { path = "crates/easyhub-testkit" }
+easyhub-js = { path = "crates/easyhub-js" }
+easyhub-browser-policy = { path = "crates/easyhub-browser-policy" }
+easyhub-browser-engine = { path = "crates/easyhub-browser-engine" }
+easyhub-trace = { path = "crates/easyhub-trace" }
+# The patch engine Node runs, linked as a library (WP-TOOLS-FS apply_patch). Default features off:
+# the Windows version resource belongs to the standalone helper executable, not to the core.
+easyhub-patch = { path = "crates/easyhub-patch", default-features = false }
+# The process manager, PTY and terminal tabs (WP-PROC), the resident search engine (WP-GRAPH-GIT) and the secure-desktop
+# bridge (WP-COMPUTER): the core's builds of native/easyhub-{spawn,graph,secure-desktop} (see `exclude` above).
+easyhub-spawn = { path = "crates/easyhub-spawn" }
+easyhub-graph = { path = "crates/easyhub-graph" }
+easyhub-secure-desktop = { path = "crates/easyhub-secure-desktop" }
+easyhub-statefile = { path = "crates/easyhub-statefile" }
+easyhub-store = { path = "crates/easyhub-store" }
+easyhub-ledger = { path = "crates/easyhub-ledger" }
+easyhub-migrate = { path = "crates/easyhub-migrate" }
+easyhub-ai = { path = "crates/easyhub-ai" }
+easyhub-sandboxing = { path = "crates/easyhub-sandboxing" }
+easyhub-tools = { path = "crates/easyhub-tools" }
+easyhub-agent = { path = "crates/easyhub-agent" }
+easyhub-mcp = { path = "crates/easyhub-mcp" }
+easyhub-secrets = { path = "crates/easyhub-secrets" }
+easyhub-services = { path = "crates/easyhub-services" }
+easyhub-workspace = { path = "crates/easyhub-workspace" }
+easyhub-scm = { path = "crates/easyhub-scm" }
+easyhub-remote = { path = "crates/easyhub-remote" }
+easyhub-exthost = { path = "crates/easyhub-exthost" }
+easyhub-graph-host = { path = "crates/easyhub-graph-host" }
+easyhub-search-host = { path = "crates/easyhub-search-host" }
+easyhub-core-base = { path = "crates/easyhub-core-base" }
+easyhub-core-review = { path = "crates/easyhub-core-review" }
+easyhub-core-config = { path = "crates/easyhub-core-config" }
+easyhub-core-files = { path = "crates/easyhub-core-files" }
+easyhub-core-ports = { path = "crates/easyhub-core-ports" }
+easyhub-core-rooms = { path = "crates/easyhub-core-rooms" }
+easyhub-core-goal = { path = "crates/easyhub-core-goal" }
+easyhub-core-domains = { path = "crates/easyhub-core-domains" }
+easyhub-core-run = { path = "crates/easyhub-core-run" }
+easyhub-core-agents = { path = "crates/easyhub-core-agents" }
+easyhub-core-session = { path = "crates/easyhub-core-session" }
+easyhub-acp = { path = "crates/easyhub-acp" }
+easyhub-core-prompt = { path = "crates/easyhub-core-prompt" }
+easyhub-core = { path = "crates/easyhub-core" }
+easyhub-app-server = { path = "crates/easyhub-app-server" }
+easyhub-app-server-transport = { path = "crates/easyhub-app-server-transport" }
+easyhub-app-server-daemon = { path = "crates/easyhub-app-server-daemon" }
+easyhub-app-server-client = { path = "crates/easyhub-app-server-client" }
+# Wired by CORE-WIRE-G1 (s2b-scaffold); not members yet: their module files land in later waves (see members above).
+easyhub-ssh = { path = "crates/easyhub-ssh" }
+easyhub-connections = { path = "crates/easyhub-connections" }
+easyhub-office-base = { path = "crates/easyhub-office-base" }
+easyhub-office-pdf = { path = "crates/easyhub-office-pdf" }
+easyhub-office-design = { path = "crates/easyhub-office-design" }
+easyhub-office-quality = { path = "crates/easyhub-office-quality" }
+easyhub-ooxml = { path = "crates/easyhub-ooxml" }
+easyhub-raster = { path = "crates/easyhub-raster" }
+easyhub-entry = { path = "crates/easyhub-entry" }
+easyhub-repl = { path = "crates/easyhub-repl" }
+easyhub-tui-widgets = { path = "crates/easyhub-tui-widgets" }
+easyhub-tui = { path = "crates/easyhub-tui" }
+easyhub-office-author = { path = "crates/easyhub-office-author" }
+easyhub-cli = { path = "crates/easyhub-cli" }
+easyhub-xlsx-formula = { path = "crates/easyhub-xlsx-formula" }
+easyhub-pdf = { path = "crates/easyhub-pdf" }
+easyhub-exthost-worker = { path = "crates/easyhub-exthost-worker" }
+easyhub-highlight = { path = "crates/easyhub-highlight" }
+easyhub-imaging = { path = "crates/easyhub-imaging" }
+easyhub-image-egress = { path = "crates/easyhub-image-egress" }
+easyhub-image-vault = { path = "crates/easyhub-image-vault" }
+easyhub-jssyntax = { path = "crates/easyhub-jssyntax" }
+easyhub-launch = { path = "crates/easyhub-launch" }
+easyhub-markdown-ansi = { path = "crates/easyhub-markdown-ansi" }
+easyhub-office = { path = "crates/easyhub-office" }
+easyhub-office-com = { path = "crates/easyhub-office-com" }
+easyhub-office-crypto = { path = "crates/easyhub-office-crypto" }
+easyhub-ooxml-text = { path = "crates/easyhub-ooxml-text" }
+easyhub-pdf-codec = { path = "crates/easyhub-pdf-codec" }
+easyhub-session-view = { path = "crates/easyhub-session-view" }
+easyhub-skill-scripts = { path = "crates/easyhub-skill-scripts" }
+easyhub-term = { path = "crates/easyhub-term" }
+easyhub-termtext = { path = "crates/easyhub-termtext" }
+easyhub-tui-style = { path = "crates/easyhub-tui-style" }
+easyhub-view-model = { path = "crates/easyhub-view-model" }
+easyhub-askpass = { path = "crates/easyhub-askpass" }
+easyhub-relay = { path = "crates/easyhub-relay" }
+
+# External crates. Versions match codex-rs/Cargo.toml wherever Codex uses the same crate;
+# the few not in Codex are marked. Declared once here, referenced with `workspace = true`.
+aes-gcm = "0.10.3" # not in Codex (WP-REMOTE: relay E2EE, media frames, RFC 8291 payloads)
+anyhow = "1"
+arc-swap = "1.9.0"
+async-trait = "0.1.92" # not in Codex
+base64 = "0.22.1"
+base64ct = { version = "1.8.3", features = ["alloc"] } # constant-time base64url of JWK private scalars (as elliptic-curve 0.13's JWK importer)
+bytes = "1.10.1"
+chrono = "0.4.43"
+deadpool-postgres = "0.14" # not in Codex (it uses sqlx); memory store pool
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-30", "directml"] } # not in Codex; embedding inference, ONNX Runtime 1.30 loaded at run time
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] } # not in Codex; memory + session_search over Postgres
+unicode-normalization = "0.1" # NFKC for the embedding tokenizer normalizer and import folding
+unicode-segmentation = "1" # grapheme clusters for the Goal title clip (Intl.Segmenter)
+chrono-tz = "0.10" # not in Codex (schedule timezones)
+iana-time-zone = "0.1.65" # the OS zone for easyhub_js::time (JS Date local time)
+clap = "4"
+crossbeam-channel = "0.5.15"
+dirs = "6"
+secret-service = "4" # not in Codex's pins; the pure-Rust (zbus) Secret Service client behind the Linux keychain (easyhub-secrets)
+security-framework = "3" # not in Codex's pins; the macOS keychain items `security add-generic-password` reads and writes (easyhub-secrets)
+zbus = { version = "4.4", default-features = false } # not in Codex's pins; D-Bus error types behind the Linux keychain (easyhub-secrets)
+dom_query = "0.29" # not in Codex (web extraction)
+dom_smoothie = "0.19" # not in Codex (web extraction)
+encoding_rs = "0.8" # not in Codex (web charset decoding)
+fancy-regex = "0.19" # not in Codex (MCP outputSchema: ajv-formats' url pattern; already in the tree through jsonschema)
+flate2 = "1.1.8"
+futures = { version = "0.3", default-features = false }
+gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
+globset = "0.4"
+nucleo-matcher = "0.3.1" # find: the fuzzy path ranking easyhub-graph's search server uses (same version)
+hkdf = "0.12.4" # not in Codex (WP-REMOTE)
+jsonschema = { version = "0.60", default-features = false } # not in Codex (WP-AI-COMPAT: tool input schema acceptance, 2020-12 meta-schema + $ref resolution)
+x25519-dalek = { version = "3", features = ["static_secrets"] } # not in Codex (WP-AI-COMPAT: MiMo login payload key agreement)
+hmac = "0.12.1"
+http = "1.3.1"
+http-body-util = "0.1.5"
+hyper = { version = "1.12", default-features = false, features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+ignore = "0.4.23"
+grep = "0.3.2" # not in Codex: ripgrep's library crates, as Node's resident search server uses them (WP-WS FileService::search_text)
+hashbrown = "0.17" # not in Codex: id-keyed lookup tables of the code graph (already in the tree through indexmap)
+indexmap = "2.12.0"
+insta = "1.46.3"
+libc = "0.2.182"
+notify = "8.2.0"
+once_cell = "1.20.2"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"] } # not in Codex (WP-REMOTE)
+pretty_assertions = "1.4.1"
+rand = "0.9"
+ttf-parser = "=0.25.1"
+tiny-skia = "=0.11.4"
+rustybuzz = "=0.20.1"
+unicode-script = "0.5"
+unicode-bidi = "0.3"
+rayon = "1" # not in Codex; WP-GRAPH-GIT parallel graph parse (same major as easyhub-graph)
+pulldown-cmark = { version = "0.13", default-features = false }
+rcgen = "0.14" # dev only: throwaway TLS certificates for fake-server tests
+regex = "1.12.3"
+ring = "0.17.14" # RS256 signing of the Vertex AI service-account JWT (already in the rustls graph)
+trash = "5.2" # not in Codex: OS recycle bin for projectFs/trash (WP-WS), as Node's shell.trashItem
+regress = "0.10" # not in Codex: ECMAScript-syntax regex engine for user-facing text search (WP-WS)
+reqwest = { version = "0.12", default-features = false, features = ["charset", "cookies", "http2", "macos-system-configuration", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] } # not in Codex (it uses sqlx)
+rustls = { version = "0.23.46", default-features = false }
+rustls-native-certs = "0.8"
+schemars = "0.8.22"
+semver = "1.0"
+serde = { version = "1", features = ["rc", "derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] } # Node keeps key insertion order: config file writes and provider request bytes depend on it; numbers parse correctly rounded so stored bodies keep Node's values bit for bit
+serde_yaml = "0.9.34"
+serial_test = "3.2.0"
+sha1 = "0.10" # not in Codex (1.4.5 message-id seeds and dev log standing are SHA-1)
+sha2 = "0.10"
+icu_collator = "2" # ICU collation for `localeCompare` parity (tools/toolsStatus ordering, WP-TOOLS-ORCH)
+icu_locale_core = "2"
+sys-locale = "0.3" # the process's default locale, as Node's ICU resolves it
+shlex = "1.3.0"
+socket2 = { version = "0.6", features = ["all"] } # not in Codex's pins list; already in the tokio/hyper graph
+h2 = "0.4.21" # error types of reqwest's HTTP/2 failures (transport fault mapping); 0.4.21 allows Google HTTPServer2's interleaved padded empty DATA frames (#1014)
+similar = "2.7.0"
+strum = "0.27.2"
+strum_macros = "0.28.0"
+tempfile = "3.23.0"
+thiserror = "2.0.17"
+tiktoken = { version = "5.7.3", default-features = false, features = ["vocab-o200k_base"] } # not in Codex (the Context view counts GPT text with the published vocabulary)
+time = "0.3.47"
+tokio = "1"
+tokio-rustls = { version = "0.26.4", default-features = false }
+tokio-stream = "0.1.18"
+tokio-test = "0.4"
+# Codex pins openai-oss-forks git revisions of tokio-tungstenite/tungstenite, which add a
+# `proxy` feature; the crates.io releases used here have none, so it is not requested.
+# Each crate names the features it uses (client connect, server handshake, TLS).
+tokio-tungstenite = { version = "0.28.0", default-features = false }
+tokio-util = "0.7.18"
+httparse = "1.10" # the response head of the Node-equal HTTP/1.1 client (`easyhub-ai` `transport::node_http`)
+brotli = { version = "9.1", default-features = false, features = ["std"] } # `content-encoding: br`, which undici's fetch decodes
+toml = "1.2"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.22"
+ts-rs = "11"
+tungstenite = { version = "0.27.0", features = ["deflate"] }
+same-file = "1" # WP-SVC-MISC: import opens the file it verified
+url = "2"
+uuid = "1"
+webpki-roots = "1.0.11"
+walkdir = "2.5.0"
+which = "8"
+windows-sys = "0.61.2"
+wiremock = "0.6"
+zstd = "0.13"
+zip = { version = "9", default-features = false, features = ["deflate"] } # WP-SVC-MISC: tidy engine archives
+oem_cp = { version = "2", default-features = false, features = ["alloc"] } # CP437 entry names of ZIPs without the UTF-8 flag, as zip 2 decoded them
+zeroize = "1" # s2b-scaffold: easyhub-ssh (1.9.1 already in the lock and the workspace-hack)
+# WP-WEBRTC: sans-I/O WebRTC stack and its async layer (same release, pinned together), libvpx
+# VP8 encoder (prebuilt static libvpx, checksum-verified at build), pure-Rust JPEG decoder.
+webrtc = "=0.21.1" # not in Codex
+rtc = "=0.21.1" # not in Codex; protocol core under `webrtc`
+shiguredo_libvpx = "=2026.2.0-canary.3" # not in Codex
+jpeg-decoder = { version = "0.3", default-features = false } # not in Codex
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "tiff", "webp"] } # s3-04: JPEG encoder (image::codecs::jpeg::JpegEncoder) for the set-of-marks burn-in; jpeg-encoder 0.6 is not cached
+dunce = "1.0.5"
+moxcms = "0.8.0"
+zune-core = { version = "0.5.1", default-features = false }
+zune-jpeg = "0.5.12"
+tree-sitter = "0.27"
+tree-sitter-javascript = "0.25"
+unicode-ident = "1"
+aes = "0.8.4"
+md-5 = "0.10.6"
+tar = { version = "0.4.45", default-features = false } # the Open XML validator tarball reader
+portable-pty = "0.9.0"
+vte = "0.14.1"
+signal-hook = "0.3.18"
+windows = { version = "0.62.2", default-features = false }
+libwebp-sys = "=0.9.6"
+
+[patch.crates-io]
+# The same 0.19.2 with a stop a thread may set that a match reads at bounded intervals of counted steps
+# (native/core/vendor/fancy-regex/EASYHUB.md): an MCP output schema's pattern ends when its call is cancelled.
+fancy-regex = { path = "vendor/fancy-regex" }
+# ast-grep-core 0.45.3 whose composite matchers do not copy an unchanged capture environment (native/core/vendor/ast-grep-core/EASYHUB.md).
+ast-grep-core = { path = "vendor/ast-grep-core" }
+icu_collator = { path = "vendor/icu_collator" }
+# regress 0.10.5 with a start-anchored match tried at one position under the `utf16` feature (native/core/vendor/regress/EASYHUB.md).
+regress = { path = "vendor/regress" }
+# webrtc 0.21.1 that gathers TURN relay candidates over TCP and TLS as well as UDP, each connection owned with its TURN
+# client (native/core/vendor/webrtc/EASYHUB.md). `webrtc = "=0.21.1"` above pins the base the four copies are of.
+webrtc = { path = "vendor/webrtc" }
+# rtc 0.21.1 whose local relay candidate keeps the transport of its TURN allocation in its event and stats entry
+# (native/core/vendor/rtc/EASYHUB.md).
+rtc = { path = "vendor/rtc" }
+# rtc-turn 0.21.1 whose Allocate completes under one id across its wire transactions (native/core/vendor/rtc-turn/EASYHUB.md).
+rtc-turn = { path = "vendor/rtc-turn" }
+# rtc-ice 0.21.1 whose agent can take back a local candidate whose transport is gone (native/core/vendor/rtc-ice/EASYHUB.md).
+rtc-ice = { path = "vendor/rtc-ice" }

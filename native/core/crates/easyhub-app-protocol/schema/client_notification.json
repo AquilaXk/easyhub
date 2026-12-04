@@ -1,0 +1,2604 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BrowserChildSession": {
+      "properties": {
+        "frameId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "frameId",
+        "sessionId",
+        "url"
+      ],
+      "type": "object"
+    },
+    "BrowserDismissedDialog": {
+      "description": "The last dialog the host dismissed by itself.",
+      "properties": {
+        "at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why nobody saw it: `unreachable` (its bridge request never reached the host) or `early` (it fired before the bridge was installed). Absent from an older host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "message",
+        "type"
+      ],
+      "type": "object"
+    },
+    "BrowserEngineEvent": {
+      "description": "One CDP event of the allowlist (`BROWSER_ENGINE_EVENT_METHODS`), or a synthetic `EasyHub.*` one.",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "params": true,
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "t": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "method",
+        "params",
+        "t"
+      ],
+      "type": "object"
+    },
+    "BrowserPageActor": {
+      "enum": [
+        "agent",
+        "person"
+      ],
+      "type": "string"
+    },
+    "BrowserPendingDialog": {
+      "description": "A JavaScript dialog the page is blocked on.",
+      "properties": {
+        "bridge": {
+          "description": "The dialog belongs to the bridge's own page, not the person's.",
+          "type": "boolean"
+        },
+        "defaultPrompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "openedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bridge",
+        "message",
+        "openedAt",
+        "type"
+      ],
+      "type": "object"
+    },
+    "BrowserPendingFileChooser": {
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "openedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "receiverKey": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "openedAt",
+        "receiverKey"
+      ],
+      "type": "object"
+    },
+    "BrowserRefusedRequest": {
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "url"
+      ],
+      "type": "object"
+    },
+    "BrowserStreamAckParams": {
+      "description": "`browser/streamAck` (phone → core notification, Node's `browserRemoteStreamAck([sessionId, seq])`): the phone painted the `browser/frame` of `seq`, so its next (newest) frame of the session may go out.",
+      "properties": {
+        "seq": {
+          "format": "double",
+          "type": "number"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "BrowserUserInputReason": {
+      "enum": [
+        "pointer",
+        "key",
+        "dialog",
+        "takeover",
+        "filePicker"
+      ],
+      "type": "string"
+    },
+    "ClientActivityParams": {
+      "description": "`client/activity`: sent on user input, at most once per 60 s (client-side rate).",
+      "properties": {
+        "at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at"
+      ],
+      "type": "object"
+    },
+    "ClientDraftRouteParams": {
+      "description": "`client/draftRoute`: sent when a client's active New Task draft selects or releases ACP providers.",
+      "properties": {
+        "providers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "providers"
+      ],
+      "type": "object"
+    },
+    "ClientPerfLogParams": {
+      "properties": {
+        "line": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "line"
+      ],
+      "type": "object"
+    },
+    "ComputerPointerReleasedParams": {
+      "description": "Params of `computer/pointerReleased` (desktop -> core notification): the user moved the real pointer over an agent arrow, so the core ends that session's pointer hold.",
+      "properties": {
+        "sessionThreadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionThreadId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserEventsParams": {
+      "description": "`host/browser/events` (host to core notification): ordered with the page's other notifications on the same writer; a batch stays under 200 KiB serialized.",
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/definitions/BrowserEngineEvent"
+          },
+          "type": "array"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "pageId",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "HostBrowserFrameParams": {
+      "description": "`host/browser/frame` (host → core notification, Node's `browserRemoteFrame` desktop operation): a frame of a viewed session (`DesktopRemoteBrowserStreamFrame`) without its picture bytes. When `frame.image` is present (`{mimeType: \"image/jpeg\"}`, no `data`), the picture is the next X17 frame of the session's stream on the same connection, and the core sends the frame once it has the picture; a frame without `image` carries facts only.",
+      "properties": {
+        "frame": true,
+        "tabId": {
+          "description": "The session, as in `host/browser/viewFrames`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "frame",
+        "tabId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageFactsParams": {
+      "description": "`host/browser/page/facts` (host to core notification).",
+      "properties": {
+        "facts": {
+          "$ref": "#/definitions/PageFacts"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "facts",
+        "pageId",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageParams": {
+      "description": "`host/browser/page` (host → core notification): what a viewed browser page shows now — the document and the geometry its stream locked (Node's `source.page()` and `remoteMedia.geometryChanged`). `geometry` is `null` when the stream ended. The core's X17 frames carry pixels only; the phone's input coordinates need this.",
+      "properties": {
+        "documentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "geometry": {
+          "description": "`{generation, cssWidth, cssHeight, deviceScaleFactor, pixelWidth, pixelHeight}`."
+        },
+        "tabId": {
+          "description": "The browser session a phone streams (`sessionId` of its `browser/stream`; the source `browser:<id>` of its live-view signals), as in `host/browser/viewFrames`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tabId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserSurfaceParams": {
+      "description": "`host/browser/surface` (host → core notification): the window process's browser host asked its window to reveal or hide a session's browser surface (`browserRemoteOpen`). The core publishes it as `ui/openRequested { kind: \"browser\" }` so every attached client, paired phones included, opens the same surface. Fields are `UiOpenBrowser`'s.",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handoff": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hide": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reveal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "tabId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserUserInputParams": {
+      "description": "`host/browser/userInput` (host to core notification): the person holds the page, or lets go.",
+      "properties": {
+        "held": {
+          "type": "boolean"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/definitions/BrowserUserInputReason"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "until": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "held",
+        "pageId",
+        "reason",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "HostComputerScopeAdmission": {
+      "enum": [
+        "closed",
+        "unconfirmed"
+      ],
+      "type": "string"
+    },
+    "HostComputerScopeCleanup": {
+      "enum": [
+        "pending",
+        "complete",
+        "unconfirmed"
+      ],
+      "type": "string"
+    },
+    "HostComputerScopeReport": {
+      "description": "The desktop's acknowledgement of one revoked scope (the same shape as the native helper's report line).",
+      "properties": {
+        "admission": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/HostComputerScopeAdmission"
+            }
+          ],
+          "description": "Whether the desktop's context of the scope refuses every effect from now on."
+        },
+        "cleanup": {
+          "$ref": "#/definitions/HostComputerScopeCleanup"
+        },
+        "revision": {
+          "default": 0,
+          "description": "The scope's report revision at the desktop: 1 for its first revocation's report, one more at each change after it. The core applies a report only when its revision is newer than the one it holds (absent from an older desktop: 0).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "scope": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unfinished": {
+          "description": "Those still unfinished at this answer.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unfinished_at_closure": {
+          "description": "Calls handed over under the scope and unfinished at its first closure: a diagnostic, not a promise.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unknown_executors": {
+          "description": "Executors below the desktop whose closure is not known yet.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "admission",
+        "cleanup",
+        "scope",
+        "unfinished",
+        "unfinished_at_closure"
+      ],
+      "type": "object"
+    },
+    "HostComputerScopeReportParams": {
+      "description": "Params of `host/computer/scopeReport` (desktop -> core notification): a revoked scope's report changed after the answer to `host/computer/revokeScopes` (its snapshot): an ordinary release or a compensation returned, an executor ended.",
+      "properties": {
+        "report": {
+          "$ref": "#/definitions/HostComputerScopeReport"
+        }
+      },
+      "required": [
+        "report"
+      ],
+      "type": "object"
+    },
+    "HostNotificationClickedParams": {
+      "properties": {
+        "connectionId": {
+          "description": "The server connection the clicked notification was for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "HostPowerParams": {
+      "properties": {
+        "event": {
+          "$ref": "#/definitions/PowerEvent"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object"
+    },
+    "HostUpdateReportParams": {
+      "description": "Today's `DesktopUpdaterState`.",
+      "properties": {
+        "state": true
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "HostWindowClosedParams": {
+      "description": "`host/window/closed`, host to core: a window the core asked for is gone; `byUser` unless the app is quitting.",
+      "properties": {
+        "byUser": {
+          "type": "boolean"
+        },
+        "connectionId": {
+          "type": "string"
+        },
+        "windowToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "byUser",
+        "connectionId"
+      ],
+      "type": "object"
+    },
+    "ModelProxyEventParams": {
+      "description": "Electron → server core: one streamed event of a `model/proxy/execute` request.",
+      "properties": {
+        "event": {
+          "$ref": "#/definitions/ProxyEvent"
+        },
+        "requestId": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "event",
+        "requestId"
+      ],
+      "type": "object"
+    },
+    "ModelProxyHeartbeatParams": {
+      "description": "Electron → server core: these `model/proxy/execute` requests are still being run; the first beat of a request claims it, each renews its lease.",
+      "properties": {
+        "requestIds": {
+          "items": {
+            "$ref": "#/definitions/RequestId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requestIds"
+      ],
+      "type": "object"
+    },
+    "ModelProxyRunCancelParams": {
+      "description": "Electron → its local core: stop the `modelProxy/run` run `run_id` (the abort of a `model/proxy/cancel`).",
+      "properties": {
+        "runId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "runId"
+      ],
+      "type": "object"
+    },
+    "PageFacts": {
+      "description": "Everything the core needs to know about a page's state; `seq` rises with every change the host reports, so a gap is a lost event.",
+      "properties": {
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserPageActor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "alive": {
+          "type": "boolean"
+        },
+        "background": {
+          "type": "boolean"
+        },
+        "childSessions": {
+          "items": {
+            "$ref": "#/definitions/BrowserChildSession"
+          },
+          "type": "array"
+        },
+        "crashed": {
+          "type": "boolean"
+        },
+        "dismissedDialog": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserDismissedDialog"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "documentId": {
+          "type": "string"
+        },
+        "fault": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "loadId": {
+          "description": "Changes when a document is loaded and stays when only the URL changed inside it (a pushState or hash navigation gives a new `document_id` and keeps this one); the console log and the failure list belong to it. Absent: the `document_id` stands for it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "loading": {
+          "type": "boolean"
+        },
+        "mainFrameLoading": {
+          "type": "boolean"
+        },
+        "openedPopups": {
+          "description": "The page ids of popups this page opened.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "pendingDialog": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserPendingDialog"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pendingFileChooser": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserPendingFileChooser"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refusedRequests": {
+          "items": {
+            "$ref": "#/definitions/BrowserRefusedRequest"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "userInputAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "zoom": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "alive",
+        "background",
+        "childSessions",
+        "crashed",
+        "documentId",
+        "loading",
+        "mainFrameLoading",
+        "openedPopups",
+        "pageId",
+        "seq",
+        "title",
+        "url",
+        "visible",
+        "zoom"
+      ],
+      "type": "object"
+    },
+    "PowerEvent": {
+      "enum": [
+        "suspend",
+        "resume"
+      ],
+      "type": "string"
+    },
+    "ProcessInputParams": {
+      "properties": {
+        "bytesB64": {
+          "type": "string"
+        },
+        "processHandle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytesB64",
+        "processHandle"
+      ],
+      "type": "object"
+    },
+    "ProxyCounters": {
+      "description": "The input-cache counters of one response, absent kept apart from zero (`cache_tail::Counters`).",
+      "properties": {
+        "created": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "created1h": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "created5m": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "read": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProxyEvent": {
+      "description": "One stream event of an attempt (`StreamEvent`).",
+      "oneOf": [
+        {
+          "properties": {
+            "item": {
+              "$ref": "#/definitions/ProxyItemKind"
+            },
+            "phase": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ProxyPhase"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "itemStart"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "item",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "textDelta"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "reasoningDelta"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A progress update of the turn: shown like text, no part of the answer's content.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "progressDelta"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "replay": {
+              "$ref": "#/definitions/ProxyReplay"
+            },
+            "type": {
+              "enum": [
+                "reasoningReplay"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "replay",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "toolCallStart"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A compat indexed tool call that started under a synthesized id received its provider id on a later chunk (`StreamEvent::ToolCallIdRenamed`).",
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "toolCallIdRenamed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "from",
+            "to",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "toolCallArgsDelta"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "delta",
+            "id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "call": {
+              "$ref": "#/definitions/ProxyToolCall"
+            },
+            "type": {
+              "enum": [
+                "toolCallDone"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "call",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "usage"
+              ],
+              "type": "string"
+            },
+            "usage": {
+              "$ref": "#/definitions/ProxyUsage"
+            }
+          },
+          "required": [
+            "type",
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "refusal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "citation"
+              ],
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "serverToolBlock"
+              ],
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "providerKeepalive"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Semantic progress of the stream that has no delta event of its own (`StreamEvent::Progress`).",
+          "properties": {
+            "kind": {
+              "$ref": "#/definitions/ProxyProgress"
+            },
+            "type": {
+              "enum": [
+                "progress"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What one wire chunk reports for everything it carries; `null`: transport only (`StreamEvent::ChunkProgress`).",
+          "properties": {
+            "kind": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ProxyProgress"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "chunkProgress"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The assistant text the turn returns when it is not what the deltas folded to (`StreamEvent::FinalContent`).",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "finalContent"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The tool calls the turn returns when they are not the ones dispatched live (`StreamEvent::ReturnedCalls`).",
+          "properties": {
+            "calls": {
+              "items": {
+                "$ref": "#/definitions/ProxyToolCall"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "returnedCalls"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "calls",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Anthropic extended-thinking blocks, verbatim and ordered (`StreamEvent::ThinkingBlocks`).",
+          "properties": {
+            "type": {
+              "enum": [
+                "thinkingBlocks"
+              ],
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": true,
+            "type": {
+              "enum": [
+                "providerState"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A display-only transcript notice raised while preparing the request (`StreamEvent::Notice`).",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "notice"
+              ],
+              "type": "string"
+            },
+            "warn": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "message",
+            "type",
+            "warn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model that answered when it is not the one the request named (`StreamEvent::ServedModel`).",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "servedModel"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Provider facts the committed assistant turn keeps, Anthropic's fallback record (`StreamEvent::ProviderMetadata`).",
+          "properties": {
+            "type": {
+              "enum": [
+                "providerMetadata"
+              ],
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The id the provider gave the response, which the usage ledger books the send under (`StreamEvent::ResponseId`).",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "responseId"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The roster account that served the answer (`StreamEvent::AccountRouting`, Node `providerMetadata.accountRouting`).",
+          "properties": {
+            "accountId": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "sessionAccountId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "accountRouting"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "accountId",
+            "provider",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The account pool moves on to the next account (`StreamEvent::AccountStage`, Node `onStageChange('reconnecting')`); credential-shaped text in the message is redacted.",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "accountSwitching"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "message",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A fallback account became the selected one (`StreamEvent::AccountStage`, Node `onStageChange('account-changed')`). The PC's account id never leaves it (Node's `scalarDetail` drops it): provider and time only.",
+          "properties": {
+            "at": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "accountChanged"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "provider",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool of the request the PC's adapter left out for its input schema (`ToolExclusionReport`, Node `onToolExcluded`); credential-shaped text in each string is redacted.",
+          "properties": {
+            "index": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "message": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "pointer": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "toolExcluded"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "index",
+            "message",
+            "name",
+            "pointer",
+            "reason",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The send went out once more on another wire after a refusal; the session's new `wireRoute`, whole (`StreamEvent::WireRerouted`, Node `wireReroute`).",
+          "properties": {
+            "route": true,
+            "type": {
+              "enum": [
+                "wireRerouted"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "route",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model began its output, which the usage ledger times the first-output wait from (`StreamEvent::OutputStarted`, Node `firstOutputAt`).",
+          "properties": {
+            "type": {
+              "enum": [
+                "outputStarted"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Anthropic's content-block summary of the turn (`StreamEvent::ContentSummary`, Node `hasThinkingContent` / `contentBlockTypes`).",
+          "properties": {
+            "block_types": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "has_thinking": {
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "contentSummary"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "block_types",
+            "has_thinking",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`pricing_model`: the catalog model the send bills as when it differs from the one sent. `request_ms`: the request's wall time as the usage ledger measured it (Node `usageDurationMs`).",
+          "properties": {
+            "pricingModel": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requestMs": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "stop": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ProxyStop"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "completed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attempt failed and a retry begins: everything its events showed is dropped.",
+          "properties": {
+            "type": {
+              "enum": [
+                "attemptDiscarded"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A retried attempt reported usage before it died; it is billed once, here.",
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "attemptAbandoned"
+              ],
+              "type": "string"
+            },
+            "usage": {
+              "$ref": "#/definitions/ProxyUsage"
+            }
+          },
+          "required": [
+            "type",
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A POST of a [`ProxyCall::SessionSend`] is about to go out: the session's owner judges it now, before any byte of it is sent. `ask` names this POST in the owner's verdict and in its settlement; `route` is the serving account's namespace as an opaque digest (never a credential); `manifest` the cache layout of the body it sends.",
+          "properties": {
+            "ask": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "manifest": {
+              "$ref": "#/definitions/ProxyManifest"
+            },
+            "route": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "tailAsk"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "ask",
+            "manifest",
+            "route",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What the POST the owner admitted under `ask` reported (`null`: no usage arrived), once.",
+          "properties": {
+            "ask": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "counters": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ProxyCounters"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "tailSettle"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "ask",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyItemKind": {
+      "enum": [
+        "text",
+        "reasoning",
+        "tool"
+      ],
+      "type": "string"
+    },
+    "ProxyManifest": {
+      "description": "The cache layout of the body a POST sends (`cache_tail::WireManifest`); digests are 64 lowercase hex digits.",
+      "properties": {
+        "boundaries": {
+          "description": "The prefix digest after each block, in wire order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "markers": {
+          "items": {
+            "$ref": "#/definitions/ProxyMarker"
+          },
+          "type": "array"
+        },
+        "tail": {
+          "description": "The index in `markers` of the marker that covers the session's transcript.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "boundaries",
+        "markers"
+      ],
+      "type": "object"
+    },
+    "ProxyMarker": {
+      "description": "One `cache_control` marker of the body a POST sends (`cache_tail::Marker`).",
+      "properties": {
+        "block": {
+          "description": "The ordinal of the marked block in wire order.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "digest": {
+          "description": "The prefix digest through the marked block, 64 lowercase hex digits.",
+          "type": "string"
+        },
+        "ttlMs": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "zone": {
+          "$ref": "#/definitions/ProxyZone"
+        }
+      },
+      "required": [
+        "block",
+        "digest",
+        "ttlMs",
+        "zone"
+      ],
+      "type": "object"
+    },
+    "ProxyPhase": {
+      "enum": [
+        "commentary",
+        "finalAnswer"
+      ],
+      "type": "string"
+    },
+    "ProxyProgress": {
+      "enum": [
+        "semantic",
+        "reasoning",
+        "text",
+        "tool"
+      ],
+      "type": "string"
+    },
+    "ProxyReplay": {
+      "properties": {
+        "items": true,
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "items",
+        "owner"
+      ],
+      "type": "object"
+    },
+    "ProxyStop": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "endTurn"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "toolUse"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "maxTokens"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "stopSequence"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "contentFilter"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "refusal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "continueTurn"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "other"
+              ],
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyToolCall": {
+      "properties": {
+        "arguments": true,
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nativeType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "arguments",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProxyUsage": {
+      "properties": {
+        "cacheReadTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cacheWrite1hTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cacheWriteTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "costTicks": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "inputTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "outputTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "raw": true,
+        "reasoningIncomplete": {
+          "default": false,
+          "description": "`reasoningTokensComplete === false` on an aggregate.",
+          "type": "boolean"
+        },
+        "reasoningTokens": {
+          "description": "Absent when the provider reported none; an explicit 0 stays 0.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cacheReadTokens",
+        "cacheWrite1hTokens",
+        "cacheWriteTokens",
+        "inputTokens",
+        "outputTokens"
+      ],
+      "type": "object"
+    },
+    "ProxyZone": {
+      "description": "Where a cache marker sits on the wire (`cache_tail::Zone`).",
+      "enum": [
+        "tools",
+        "system",
+        "messages"
+      ],
+      "type": "string"
+    },
+    "RemoteConnectionTimelineParams": {
+      "description": "Client notification `remote/connectionTimeline` (paired phone → core): the phone's own account of a slow reconnect (phase, state and issue tokens with ms offsets), Node's `reportConnectionTimeline`. The core writes it to its log as Node's PC did (`remote-relay-client-calls.ts:181-186`): the first 1500 UTF-16 units, without any character outside `[A-Za-z0-9_=@:. -]`, as `[easyhub-remote-timeline] client=<the relay client id's first 8 units> <text>`, nothing when that leaves no text. Only an attached relay connection is heard. No response.",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "format": "int64",
+          "type": "integer"
+        }
+      ]
+    },
+    "ScreenDisplaysParams": {
+      "additionalProperties": false,
+      "description": "Params of `browser/screenDisplays` (a granted phone's request, Node's `browserRemoteScreenDisplays`) and of `host/screen/displays` (core → host): none. Both answer `RemoteScreenDisplaySummary[]` (`apps/desktop/src/shared/remote-webrtc.ts`), unchanged.",
+      "type": "object"
+    },
+    "ScreenIndicatorStopParams": {
+      "additionalProperties": false,
+      "description": "Params of `host/screen/indicator/stop` (desktop to core): the pill's Stop was pressed for the session of `screen_id`.",
+      "properties": {
+        "screenId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "screenId"
+      ],
+      "type": "object"
+    },
+    "SetupDeclinedParams": {
+      "description": "`setup/declined`, from a Desktop window: it was told the setup change `id` (its conversation's `setupUiRequest`) but does not show that conversation, so it will not claim it. The core answers the change once every window it told has declined or closed.",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "TerminalInputParams": {
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "tabId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "tabId"
+      ],
+      "type": "object"
+    },
+    "TerminalResizeParams": {
+      "properties": {
+        "claim": {
+          "description": "A phone showing the terminal claims the PTY size (Node's `termResize` `phoneOwner`): the claim holds for 30 s unless renewed, the newest claim owns, and zero columns or rows with `claim` release it. Without `claim` the resize is ignored while any claim stands.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cols": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "rows": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "tabId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cols",
+        "rows",
+        "tabId"
+      ],
+      "type": "object"
+    },
+    "UiNewTabCreatedParams": {
+      "description": "Client notification `ui/newTab/created` (UI → core): the pane created the tab that request `openRequestId` (a `ui/openRequested` visualize open with `openUrl`) asked for, and this is the page's agent-facing id (`p…`), Node's `watchNewTab(...).page`.\n\nSemantics, from `main/browser/new-tab-waiters.ts`: the core starts waiting when it publishes the open and answers the agent's `open` with this page id. Only a report whose `sessionId` and `openRequestId` both match the pending open settles it, once; a tab nobody named (the user's \"+\"), another request's tab or a different session's says nothing about it. There is no negative report: a pane that drops or replaces the request sends nothing, so the wait ends with no page id after 3000 ms, or when the open is cancelled, a new open reuses the request id, or the session's browser is released. With no page id the agent is told to find the page with the browser tool's `list_tabs`.",
+      "properties": {
+        "openRequestId": {
+          "type": "string"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "openRequestId",
+        "pageId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "UiScreenSessionsChangedParams": {
+      "description": "Client notification `ui/screenSessions/changed` (UI → core): the sessions the user is looking at right now. Node asks `isSessionOnScreen(sessionId)` (`screen-sessions.ts`) at each delivery: true only while the window is visible, not minimized and focused, and its page reports painting that session. The host applies those window conditions itself, so this is the effective set: empty while the window is hidden, minimized or unfocused, or its page is gone (reload, navigation, renderer crash). It is a full replacement, sent on every change of the set (a report from the page, focus, blur, minimize, hide, show) and once when the UI attaches. The core treats a session as on screen only while it is in the latest set, and treats a detached UI as an empty set. No response.\n\nA paired phone sends the same notification over its relay connection, with its page visibility and app foreground applied. `browserId` is the id its direct Web Push subscription is keyed by (Node's `setForeground(visible, browserId)`): at most 64 UTF-16 units, kept until the phone states another, and ignored on every connection that is not a relay connection.\n\nOn a relay connection two more optional fields carry what Node's phone sent as `setForeground` and `setVisualizePanels`: `foreground` (false = the app is backgrounded; a connection starts in the foreground) and `visualizeSessionIds` (the sessions whose visualize panel the page shows; none until stated). Each is kept until the phone states another, and ignored on every connection that is not a relay connection. A paired phone counts as viewing a session's visualize panel (`hostState` key `remoteViewing`) only while attached, in the foreground and with that session in `visualizeSessionIds` (Node's `clientViewsSessionLane`).",
+      "properties": {
+        "browserId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "foreground": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sessionIds": {
+          "description": "Absent only from a paired phone stating one of the other fields alone (Node's `setForeground` or `setVisualizePanels`): its last set stays. A UI's notification without it changes nothing.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "visualizeSessionIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "UiTerminalRunClaimedParams": {
+      "description": "Client notification `ui/terminalRun/claimed` (UI → core): a pane now shows the terminal of a `ui/openRequested` terminal open that carried `requestId`.\n\nNo response. The core waits for the claim 2000 ms (the renderer's 1500 ms shown-wait plus 500 ms for the claim's trip back) and then settles the run as `shown: false`, reported to the agent as running in the background; with no UI attached it settles `shown: false` at once. A claim settles its run once: a claim for an unknown or already-settled id has no effect.",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Client notifications (X11): they take no in-flight slot.",
+  "oneOf": [
+    {
+      "description": "No params; changes no state.",
+      "properties": {
+        "method": {
+          "enum": [
+            "initialized"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "terminal/input"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TerminalInputParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Ignored while a phone's claim stands, unless the sender claims (`claim`).",
+      "properties": {
+        "method": {
+          "enum": [
+            "terminal/resize"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TerminalResizeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "process/input"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ProcessInputParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "client/activity"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ClientActivityParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "client/draftRoute"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ClientDraftRouteParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "client/perfLog"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ClientPerfLogParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "host/power"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostPowerParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "host/update/report"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostUpdateReportParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The window process's browser host revealed or hid a session's surface (an agent's explicit `open`/`hide`); the core publishes it as `ui/openRequested { kind: \"browser\" }`.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/browser/surface"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserSurfaceParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A display was added, removed or rescaled on the desktop: the core reads `host/computer/displays` again and every phone screen session renews its geometry.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/screen/displaysChanged"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ScreenDisplaysParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The pill's Stop was pressed: the core ends the screen session of `screenId` (the desktop sends one per session the pill shows).",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/screen/indicator/stop"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ScreenIndicatorStopParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "What a viewed browser page shows now: its document and locked geometry (`null` = ended).",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/browser/page"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A viewed browser page's frame facts; a picture announced in them follows as the next X17 frame of the stream.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/browser/frame"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserFrameParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Ordered CDP events of a page (allowlisted); the host flushes a page's queued events before any response about that page.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/browser/events"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserEventsParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A page's facts changed.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/browser/page/facts"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageFactsParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The person took hold of a page, or let go.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/browser/userInput"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserUserInputParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The phone painted a JPEG-view frame (`browser/frame`): its next one may go out.",
+      "properties": {
+        "method": {
+          "enum": [
+            "browser/streamAck"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/BrowserStreamAckParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "host/notification/clicked"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostNotificationClickedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A window the core asked for with `host/window/open` is gone; `byUser` unless the app is quitting.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/window/closed"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostWindowClosedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The user moved the real pointer over an agent arrow: the core ends that session's pointer hold.",
+      "properties": {
+        "method": {
+          "enum": [
+            "computer/pointerReleased"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ComputerPointerReleasedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A revoked automation scope's report changed at the desktop (a release or compensation returned, an executor ended): the report with its per-scope revision, so the core applies only a newer one than the snapshot or report it holds.",
+      "properties": {
+        "method": {
+          "enum": [
+            "host/computer/scopeReport"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerScopeReportParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "One streamed event of a `model/proxy/execute` request.",
+      "properties": {
+        "method": {
+          "enum": [
+            "model/proxy/event"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ModelProxyEventParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The PC still runs these `model/proxy/execute` requests (every 5 s); the first claims a request.",
+      "properties": {
+        "method": {
+          "enum": [
+            "model/proxy/heartbeat"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ModelProxyHeartbeatParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stops the `modelProxy/run` run `runId` of the sender.",
+      "properties": {
+        "method": {
+          "enum": [
+            "modelProxy/cancel"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ModelProxyRunCancelParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The pane created the tab a `ui/openRequested` visualize open asked for.",
+      "properties": {
+        "method": {
+          "enum": [
+            "ui/newTab/created"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/UiNewTabCreatedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A pane shows the terminal of a `ui/openRequested` terminal open.",
+      "properties": {
+        "method": {
+          "enum": [
+            "ui/terminalRun/claimed"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/UiTerminalRunClaimedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The sessions the user is looking at (the desktop notifier's `isSessionOnScreen`).",
+      "properties": {
+        "method": {
+          "enum": [
+            "ui/screenSessions/changed"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/UiScreenSessionsChangedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A paired phone's account of a slow reconnect, for the core's log.",
+      "properties": {
+        "method": {
+          "enum": [
+            "remote/connectionTimeline"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/RemoteConnectionTimelineParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Desktop window does not show the conversation of a setup change it was told: it will not claim it.",
+      "properties": {
+        "method": {
+          "enum": [
+            "setup/declined"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/SetupDeclinedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ClientNotification"
+}

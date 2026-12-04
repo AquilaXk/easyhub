@@ -1,0 +1,836 @@
+/* Desktop layer 11 — Usage flyout, provider quota meters.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Rail usage popup: the subscription meters float from the rail foot as an
+   account-style flyout. It mirrors the usage-detail chrome and sits above
+   toasts; the provider account picker it opens rides the menu layer above it. */
+.rail-usage-popup {
+  position: fixed;
+  z-index: 1090;
+  left: 56px;
+  bottom: var(--rail-usage-popup-bottom, 48px);
+  /* ActivityRail supplies the popup width inline (sidebar default + 88),
+     so PC and phone open the same widened flyout with room for the meter. */
+  max-height: min(560px, calc(var(--vvh, 100dvh) - var(--rail-usage-popup-bottom, 48px) - 52px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  animation: mx-menu-in var(--mx-motion-chrome);
+}
+.rail-usage-popup[data-state="closed"] {
+  display: none;
+}
+.sidebar-usage {
+  display: grid;
+  gap: 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+}
+/* Every grid child clamps to the flyout track: `min-width: auto` let the
+   list's min-content blow the 280px popup open and clip the right column. */
+.sidebar-usage > * {
+  min-width: 0;
+}
+/* No hairlines in the flyout: title band, providers and reset band part by spacing alone. */
+.sidebar-usage-heading.session-panel-header {
+  min-width: 0;
+  padding: 0 4px 0 12px;
+  border-bottom: 0;
+}
+.sidebar-usage-heading.session-panel-header::after {
+  display: none;
+}
+/* The ··· menu trigger: muted ink, lifted while its menu is open. */
+.sidebar-usage-heading .sidebar-usage-menu {
+  color: var(--mx-text-muted);
+}
+.sidebar-usage-heading .sidebar-usage-menu[aria-expanded="true"] {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* ··· menu panel (portaled, row-overflow-menu grammar): pin check row, group
+   label, then the rail bar mode as check-marked radios (hints are tooltips). */
+.row-overflow-menu.usage-menu {
+  width: 220px;
+  --mx-menu-row-height: 30px;
+}
+/* Long translations wrap instead of truncating; the check stays on the first
+   line. */
+.row-overflow-menu.usage-menu > button {
+  align-items: flex-start;
+}
+.row-overflow-menu.usage-menu .row-overflow-label {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.row-overflow-menu.usage-menu .row-overflow-check {
+  margin-top: -1px;
+}
+.row-overflow-menu.usage-menu > button[role="menuitemradio"][aria-checked="true"] {
+  font-weight: var(--mx-weight-semibold);
+}
+.usage-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--mx-border-muted);
+}
+.usage-menu-group {
+  padding: 6px 10px 2px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-semibold);
+}
+/* The roster is ONE grid whose columns the credit and reset-credit lines
+   subgrid (label | value | value | control). Quota windows do not use it:
+   they are self-contained two-line blocks. The side inset lives here, not on
+   the rows: a subgrid's own padding would eat into its edge columns.
+   Groups sit on borderless plates: each provider row paints its plate 8px past the
+   columns, so the 14px inset leaves the plate 6px off the popup edge and
+   the text 8px inside it; the reset band takes the same plate and edges. */
+.sidebar-usage-list {
+  display: grid;
+  grid-template-columns: fit-content(84px) minmax(64px, 1fr) 38px minmax(52px, max-content);
+  column-gap: 6px;
+  row-gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 14px 6px;
+  border: 0;
+  isolation: isolate;
+}
+.sidebar-usage > .pane-surface-gate {
+  background: transparent;
+}
+/* The loading cover holds a calm height; once revealed, the flyout hugs its
+   roster so a single provider leaves no empty band below it. */
+.sidebar-usage > .pane-surface-gate[data-ready="false"] {
+  min-height: 180px;
+}
+.sidebar-usage > .pane-surface-gate > .pane-surface-gate-content {
+  display: block;
+}
+.sidebar-usage-content {
+  min-width: 0;
+  display: grid;
+  gap: 0;
+}
+/* One calm provider section: identity on top, then its quota windows. The
+   header → windows distance is the meters' own 8px margin, so no row gap. */
+.sidebar-usage-row {
+  position: relative;
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 0;
+  padding: 8px 0;
+  border: 0;
+  border-radius: 0;
+  color: var(--mx-text);
+  background: transparent;
+  text-align: left;
+}
+.sidebar-usage-row::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 -8px;
+  border-radius: var(--mx-radius-md);
+  /* A faint plate, no frame: hairline frames and thick meter tracks make the
+     flyout look heavy. */
+  background: color-mix(in srgb, var(--mx-text) 4%, transparent);
+  pointer-events: none;
+}
+.sidebar-usage-provider-icon {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 50%;
+  color: var(--mx-text);
+  background: transparent;
+}
+.sidebar-usage-provider-icon svg {
+  width: var(--mx-icon-md);
+  height: var(--mx-icon-md);
+}
+.sidebar-usage-line {
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sidebar-usage-line > b {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-rail-label-ink);
+  font-size: var(--mx-rail-label-size);
+  font-weight: var(--mx-rail-label-weight);
+  line-height: var(--mx-line-minor);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-usage-line > small {
+  margin-left: auto;
+  /* The reset schedule may lose its tail, never the popup edge. */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-row-meta-ink);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+/* Quota block: windows stack 10px apart, 8px under the header. */
+.sidebar-usage-meters {
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+}
+/* Two lines per window: label · full reset · percent (baseline), then the
+   full-width track. */
+.sidebar-usage-meter {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 8px;
+  row-gap: 5px;
+  align-items: baseline;
+}
+/* Reset text ends flush with the row edge, so every row's time lines up
+   under the header's "…" action. */
+.sidebar-usage-meter > em {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: 12px;
+  font-style: normal;
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-usage-meter > small {
+  white-space: nowrap;
+  /* The window label (7D, 5H) steps back so the percent leads. */
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+}
+.sidebar-usage-meter > i {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+  height: 3px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-meter-track);
+}
+.sidebar-usage-meter > i > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  /* Same quiet/default → warning → danger ladder as the pinned rail meter. */
+  background: var(--mx-meter-fill);
+}
+.sidebar-usage-meter.tone-warning > i > i {
+  background: var(--mx-meter-warning);
+}
+.sidebar-usage-meter.tone-danger > i > i {
+  background: var(--mx-meter-danger);
+}
+.sidebar-usage-meter > b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  /* One weight under the provider names, so each row reads name first and
+     the figure second. */
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-usage-meter.tone-warning > b {
+  color: var(--mx-warning);
+}
+.sidebar-usage-meter.tone-danger > b {
+  color: var(--mx-danger);
+}
+.sidebar-usage-meter-empty {
+  grid-template-columns: minmax(0, 1fr);
+}
+.sidebar-usage-meter-empty > small {
+  color: var(--mx-text-faint);
+  font-weight: var(--mx-weight-regular);
+  white-space: normal;
+}
+/* Header right side: the brand name never truncates; these shrink instead. */
+.sidebar-usage-line > b {
+  flex: none;
+}
+.sidebar-usage-line > small.sidebar-usage-account-count,
+.sidebar-usage-line > .provider-account-picker-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+.sidebar-usage-line > .provider-account-picker-wrap {
+  display: flex;
+}
+.sidebar-usage-line > small.sidebar-usage-account-count + .provider-account-picker-wrap,
+.sidebar-usage-line > .provider-account-picker-wrap + small {
+  margin-left: 0;
+}
+.sidebar-usage-line > .provider-account-picker-wrap > .provider-account-picker-trigger.has-label {
+  width: auto;
+  min-width: 0;
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  color: var(--mx-text-muted);
+  font-size: 12px;
+}
+.provider-account-picker-trigger.has-label > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.provider-account-picker-trigger.has-label > svg {
+  flex: none;
+}
+/* Expanded accounts: one block per account in roster order, 14px apart; the
+   account's windows sit 22px in. */
+.sidebar-usage-account {
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: block;
+}
+.sidebar-usage-line + .sidebar-usage-account {
+  margin-top: 8px;
+}
+.sidebar-usage-account + .sidebar-usage-account {
+  margin-top: 14px;
+}
+/* Credit lines follow the windows (the row does not gap its children). */
+.sidebar-usage-meters ~ .sidebar-usage-credit,
+.sidebar-usage-account ~ .sidebar-usage-credit,
+.sidebar-usage-credit ~ .sidebar-usage-reset-credit,
+.sidebar-usage-meters ~ .sidebar-usage-reset-credit,
+.sidebar-usage-account ~ .sidebar-usage-reset-credit {
+  margin-top: 6px;
+}
+.sidebar-usage-account > .sidebar-usage-meters {
+  margin-top: 8px;
+  padding-left: 22px;
+}
+.sidebar-usage-account-line {
+  min-width: 0;
+  min-height: 20px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.sidebar-usage-account-email {
+  min-width: 0;
+  /* Shrinks first: the name only gives way once the email is gone. */
+  flex: 0 100 auto;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-usage-account-name {
+  flex: 0 0.01 auto;
+  min-width: 24px;
+  min-height: 24px;
+  margin: -2px 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sidebar-usage-account-name:disabled {
+  cursor: default;
+}
+.sidebar-usage-account-name:hover:not(:disabled),
+.sidebar-usage-account-name:focus-visible {
+  color: var(--mx-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  outline: 0;
+}
+.sidebar-usage-account-inuse {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mx-text-muted);
+  font-size: 12px;
+}
+.sidebar-usage-account-inuse::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mx-success);
+}
+.sidebar-usage-account-limit {
+  margin-left: auto;
+  flex: none;
+  color: var(--mx-danger);
+  font-size: 12px;
+}
+/* A provider name or meter opens that subscription's usage over time. */
+.sidebar-usage-line > b[role="button"],
+.sidebar-usage-meter[role="button"] {
+  cursor: pointer;
+}
+.sidebar-usage-line > b[role="button"]:hover,
+.sidebar-usage-meter[role="button"]:hover > :is(small, em) {
+  color: var(--mx-text);
+}
+.sidebar-usage-line > b[role="button"]:focus-visible,
+.sidebar-usage-meter[role="button"]:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+  border-radius: var(--mx-radius-md);
+}
+/* Reset credits keep their individual expiry and action visible. */
+.sidebar-usage-reset-credit {
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: subgrid;
+}
+/* Credit and reset lines share the meter columns: label under the window
+   label, value from the track start, control flush with the reset column. */
+.sidebar-usage-credit,
+.sidebar-usage-reset-line {
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 24px;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  font-size: var(--mx-font-supporting);
+  line-height: var(--mx-line-meta);
+}
+.sidebar-usage-credit > small,
+.sidebar-usage-reset-line > small {
+  grid-column: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-row-meta-ink);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-regular);
+  letter-spacing: var(--mx-tracking-wide);
+}
+.sidebar-usage-credit-value {
+  grid-column: 2 / 4;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.sidebar-usage-credit-value > b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-usage-credit-value > b.is-in-use {
+  color: var(--mx-warning);
+}
+.sidebar-usage-credit-value > .sidebar-usage-credit-limit {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+}
+.sidebar-usage-credit-badge {
+  padding: 0 6px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-warning);
+  background: var(--mx-hover);
+  font-size: var(--mx-font-micro);
+  font-style: normal;
+  line-height: var(--mx-line-micro);
+}
+.sidebar-usage-credit-switch {
+  position: relative;
+  grid-column: 4;
+  justify-self: end;
+  width: 28px;
+  height: 16px;
+  padding: 0;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-meter-track);
+  cursor: pointer;
+}
+.sidebar-usage-credit-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--mx-text);
+  transition: transform 120ms ease;
+}
+.sidebar-usage-credit-switch[aria-checked="true"] {
+  background: var(--mx-accent);
+}
+.sidebar-usage-credit-switch[aria-checked="true"]::after {
+  transform: translateX(12px);
+}
+.sidebar-usage-credit-switch:focus-visible,
+.sidebar-usage-reset-info:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.sidebar-usage-reset-line button {
+  min-height: 22px;
+  border: 1px solid transparent;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  font-size: var(--mx-font-meta);
+  white-space: nowrap;
+}
+.sidebar-usage-reset-line > .sidebar-usage-reset-use {
+  grid-column: 4;
+  justify-self: end;
+  padding: 0 10px;
+}
+.sidebar-usage-reset-line .sidebar-usage-reset-info {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  min-height: 16px;
+  height: 16px;
+  margin-left: 2px;
+  padding: 0;
+  color: var(--mx-text-muted);
+  background: transparent;
+}
+/* The details expand in place under the reset line, so the popup's own scroll
+   reaches every ticket; floating below the last row, the popup and the usage
+   list clipped them (#324). Each expiry stands in the value column, right
+   under "N left", with no box or per-ticket label of its own. */
+.sidebar-usage-reset-popover {
+  grid-column: 2 / -1;
+  margin: -2px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  row-gap: 2px;
+}
+.sidebar-usage-reset-popover small {
+  color: var(--mx-row-meta-ink);
+  font-size: var(--mx-font-supporting);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-usage-reset-popover small.is-soon {
+  color: var(--mx-warning);
+}
+.sidebar-usage-reset-confirmation {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+.sidebar-usage-reset-confirmation p,
+.sidebar-usage-reset-notice {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.sidebar-usage-reset-actions button {
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  font-size: var(--mx-font-meta);
+}
+.sidebar-usage-reset-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+.sidebar-usage-reset-actions button:last-child {
+  color: var(--mx-text-accent);
+  background: var(--mx-pressed);
+}
+.sidebar-usage-reset-credit button:disabled {
+  opacity: var(--mx-op-disabled);
+}
+.sidebar-usage-reset-notice {
+  padding: 8px 12px;
+}
+/* Collapsed section heading keeps the unread signal visible. */
+.sidebar-heading-dot {
+  position: absolute;
+  z-index: 2;
+  right: calc(var(--mx-rail-trailing-center, 20px) - 3.5px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 7px;
+  height: 7px;
+  margin: 0;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+/* Collapsed section heading: running / needs-you / failure mark, same slot. */
+.sidebar-heading-status {
+  position: absolute;
+  z-index: 2;
+  right: calc(var(--mx-rail-trailing-center, 20px) - 7px);
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+}
+/* The status and the header's ⋯ share that slot: the ⋯ takes it on hover,
+   focus (any, incl. a mouse click; matches the ⋯ reveal rule) or while its menu is open; touch hides the ⋯ and
+   long-presses instead, so the status keeps the slot. Right-click and the keyboard reach the menu either way. */
+@media (hover: hover) {
+  .sidebar-category-header:is(:hover, :focus-within):has(> .row-overflow)
+    :is(.sidebar-heading-status, .sidebar-heading-dot),
+  .sidebar-category-header:has(> .row-overflow [aria-expanded="true"])
+    :is(.sidebar-heading-status, .sidebar-heading-dot) {
+    visibility: hidden;
+  }
+}
+/* Outranks the heading toggle's muted glyph colour. */
+.sidebar-category-header .sidebar-heading-status .session-row-spinner {
+  color: var(--mx-status-running);
+}
+.session-list {
+  gap: 1px;
+  padding: 0;
+}
+.session-row-copy {
+  display: block;
+  gap: 0;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+/* Only a live row yields space to the trailing spinner. The 18px inset ends
+   4px before its 12px glyph; settled titles keep the complete row width. */
+.session-row.working .session-row-copy {
+  padding-right: 18px;
+}
+.session-row-copy b {
+  display: block;
+  overflow: hidden;
+  color: var(--mx-text);
+  /* ITEM tier (chrome ramp): 14px, one size over the 13px group labels. */
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  letter-spacing: 0;
+  text-overflow: clip;
+  white-space: nowrap;
+  /* Fade-out: long titles dissolve at the row edge instead of
+     hard-clipping into the border. */
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+}
+/* Session rows fade only a title that overflows (data-overflow is measured in
+   the row); a title that fits keeps its full ink to the edge. */
+.session-row-main .session-row-copy b {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.session-row-main .session-row-copy b[data-overflow="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+}
+/* Fork groups: the original leads with a fork glyph and ends its title with a
+   disclosure chevron; each fork starts its title where the original's does
+   (the shared 20px leading slot holds the glyph). */
+.session-row-fork-icon,
+.session-row-chat-icon {
+  flex: 0 0 auto;
+  color: var(--mx-text-muted);
+}
+/* A deleted bot's archived chat leads with the face the bot left. */
+.session-row-bot-face {
+  width: 16px;
+  height: 16px;
+}
+.session-row-fork-icon[data-fork="root"] {
+  color: var(--mx-icon-muted);
+}
+/* The heading's 12px chevron in a 24px target: pulled 8px back over the
+   row's 6px gap, its glyph lands 4px after the title, as a heading's does. */
+.session-row-fork-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--mx-control-xs);
+  min-width: var(--mx-control-xs);
+  height: var(--mx-control-xs);
+  margin-left: -8px;
+  padding: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  cursor: pointer;
+}
+/* A long original ends in an ellipsis before its chevron, not a fade. */
+.session-row-main:has(.session-row-fork-toggle) .session-row-copy b[data-overflow="true"] {
+  text-overflow: ellipsis;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.session-row-fork-toggle:hover {
+  background: var(--mx-hover);
+}
+/* A span role=button: the sheet's outline sweep for non-controls takes its
+   outline, so it marks focus like a heading toggle does. */
+.session-row-fork-toggle:focus-visible {
+  background: var(--mx-hover);
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* The title hugs its text so the chevron sits right after it; the trailing
+   clearance the other rows give their copy moves to the whole button. */
+.session-sidebar .session-row .session-row-main:has(.session-row-fork-toggle) .session-row-copy {
+  flex: 0 1 auto;
+  padding-right: 0;
+}
+.session-sidebar .session-row.working .session-row-main:has(.session-row-fork-toggle),
+.session-sidebar .session-row:has(.session-row-unread-dot) .session-row-main:has(.session-row-fork-toggle) {
+  padding-right: 18px;
+}
+.session-sidebar .session-row:hover:has(.session-row-action) .session-row-main:has(.session-row-fork-toggle),
+.session-sidebar
+  .session-row:has(:focus-visible):has(.session-row-action)
+  .session-row-main:has(.session-row-fork-toggle),
+.session-sidebar
+  .session-row.confirming-delete:has(.session-row-action)
+  .session-row-main:has(.session-row-fork-toggle) {
+  padding-right: 52px;
+}
+/* Neutral row fills (no accent tint); quiet titles sit one step under marked,
+   hovered and selected ones. A filled row's actions clear its title without a
+   second fade surface. */
+.session-sidebar {
+  --session-row-hover-fill: rgba(255, 255, 255, 0.06);
+  --session-row-selected-fill: rgba(255, 255, 255, 0.14);
+}
+/* Light moves its own ghost fills (grey 9% / 17%) by the steps dark took
+   (8% to 6%, 12% to 14%). */
+:root[data-easyhub-theme="light"] .session-sidebar {
+  --session-row-hover-fill: rgba(119, 119, 119, 0.07);
+  --session-row-selected-fill: rgba(119, 119, 119, 0.2);
+}
+/* A skin's plate decides the tone, whatever the theme: its guarded fills. */
+:root[data-easyhub-skin] .session-sidebar {
+  --session-row-hover-fill: var(--mx-skin-fill);
+  --session-row-selected-fill: var(--mx-skin-fill-strong);
+}
+/* Over the light theme's opaque row fills and the joined sheet's action
+   surface (pane-layout.css). */
+:root .session-sidebar .session-sidebar-sessions .session-row:not(.selected):hover {
+  --session-row-action-surface: transparent;
+  background: var(--session-row-hover-fill);
+}
+:root .session-sidebar .session-sidebar-sessions .session-row.selected {
+  --session-row-action-surface: transparent;
+  background: var(--session-row-selected-fill);
+}
+.session-sidebar .session-row-copy b {
+  color: color-mix(in srgb, var(--mx-text) 72%, transparent);
+}
+.session-sidebar
+  .session-row:is(
+    .selected,
+    :hover,
+    :has(:focus-visible),
+    :has(.session-row-attention, .session-row-unread-dot, .session-row-spinner)
+  )
+  .session-row-copy
+  b {
+  color: var(--mx-text);
+}
+.session-sidebar .session-row.selected .session-row-copy b {
+  font-weight: var(--mx-weight-medium);
+}
+/* Groups sit 16px apart, open or folded, and the first 8px under the header. */
+.session-sidebar .session-sidebar-sessions > .session-sidebar-scroll > .sidebar-recent + .sidebar-recent {
+  margin-top: 16px;
+}
+html:not([data-easyhub-mobile-tabs]) .session-sidebar .session-sidebar-sessions > .session-sidebar-scroll {
+  padding-top: 8px;
+}
+/* Unread activity dot: the session gained messages while it
+   was not the viewed conversation. */
+.session-row-unread-dot {
+  /* The 7px dot and 12px spinner share the rail's trailing centerline with
+     the header "+", section "…", and framed resource chevrons. */
+  position: absolute;
+  z-index: 2;
+  right: calc(var(--mx-rail-trailing-center, 20px) - 3.5px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 7px;
+  height: 7px;
+  margin: 0;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+/* The absolute dot reserves no flow space: unread rows keep the same
+   text clearance the working rows use. */
+.session-row:has(.session-row-unread-dot) .session-row-copy {
+  padding-right: 18px;
+}
+/* The action cluster keeps one position on every row, so the archive button
+   is always where the pointer expects it; while revealed it covers the
+   trailing dot, status or mute bell, which hides underneath. */
+.session-row:hover:has(.session-row-action) :is(.session-row-unread-dot, .session-row-status, .session-row-muted),
+.session-row:has(:focus-visible):has(.session-row-action)
+  :is(.session-row-unread-dot, .session-row-status, .session-row-muted),
+.session-row.confirming-delete:has(.session-row-action)
+  :is(.session-row-unread-dot, .session-row-status, .session-row-muted) {
+  opacity: 0;
+}

@@ -1,0 +1,112 @@
+# Builds easyhub-computer and easyhub-graph (and the main-process module
+# easyhub_main_native.node) inside manylinux_2_28 (glibc 2.28) so the native tools'
+# floor does not follow the glibc of the CI runner. (The patch engine and the
+# process manager are libraries of the core: no standalone binary of either is
+# built, packaged or run by the app.) (The packaged Linux app's overall floor is glibc 2.31, set by the
+# runtime built on ubuntu:20.04.) Called by the release workflow (once per
+# run) and by standalone linux-desktop-verify runs; the artifact name is
+# unique per run, so never call this twice in one run with upload_artifact
+# left on. Deploy also calls it with upload_artifact: false right after a
+# native version bump, only to warm the per-tool caches the release's own call
+# then hits. Consumers download the native-tools-glibc228-<arch> artifact and point
+# EASYHUB_NATIVE_TOOLS_OVERRIDE_DIR / EASYHUB_COMPUTER_NATIVE_BIN at it.
+name: linux-native-tools
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit SHA to build (defaults to the caller's github.sha)"
+        required: false
+        type: string
+        default: ""
+      upload_artifact:
+        description: "Upload native-tools-glibc228-<arch>; false only warms the tool caches (the name is unique per run, so a second upload in one run would fail)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: native-tools-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x64, image: "quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae" }
+          - { runner: ubuntu-24.04-arm, arch: arm64, image: "quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6" }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: ./.github/actions/assert-sha
+        with:
+          expected: ${{ inputs.ref || github.sha }}
+      # One exact-key cache per tool (no restore-keys: a prefix hit would ship a
+      # binary built from other sources). A tool's key follows its own crate,
+      # the build script and the digest-pinned build image, so a change to one
+      # tool rebuilds just that tool and a new image rebuilds all. Release cargo target dirs are deliberately not cached.
+      - name: Cache built easyhub-computer
+        id: cache-computer
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native-out/easyhub-computer
+          key: native-glibc228-${{ matrix.arch }}-computer-${{ matrix.image }}-${{ hashFiles('native/easyhub-computer/**', 'apps/desktop/scripts/linux-build-native-old-glibc.sh') }}
+      - name: Cache built easyhub-graph
+        id: cache-graph
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native-out/easyhub-graph
+          key: native-glibc228-${{ matrix.arch }}-graph-${{ matrix.image }}-${{ hashFiles('native/easyhub-graph/**', 'apps/desktop/scripts/linux-build-native-old-glibc.sh') }}
+      # Deploy rewrites the workspace version in native/core/Cargo.toml and in the lock files on every release; the digest
+      # (scripts/cargo-cache-key.mjs) keeps every dependency, feature and patch but not that number.
+      - name: Resolve the version-neutral main-native Cargo key
+        id: main-native-cargo
+        run: echo "key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/easyhub-main-native/Cargo.lock)" >> "$GITHUB_OUTPUT"
+      - name: Cache built easyhub_main_native.node
+        id: cache-main-native
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native-out/easyhub_main_native.node
+          key: native-glibc228-${{ matrix.arch }}-main-native-${{ matrix.image }}-${{ steps.main-native-cargo.outputs.key }}-${{ hashFiles('native/easyhub-main-native/**', '!native/easyhub-main-native/Cargo.lock', 'native/core/crates/easyhub-browser-rules/**', 'native/core/crates/easyhub-js/**', 'native/core/vendor/icu_collator/**', 'apps/desktop/scripts/linux-build-native-old-glibc.sh') }}
+      - name: Select the tools that missed their cache
+        id: missing
+        env:
+          HIT_COMPUTER: ${{ steps.cache-computer.outputs.cache-hit }}
+          HIT_GRAPH: ${{ steps.cache-graph.outputs.cache-hit }}
+          HIT_MAIN_NATIVE: ${{ steps.cache-main-native.outputs.cache-hit }}
+        run: |
+          missing=()
+          [[ "$HIT_COMPUTER" == true ]] || missing+=(computer)
+          [[ "$HIT_GRAPH" == true ]] || missing+=(graph)
+          [[ "$HIT_MAIN_NATIVE" == true ]] || missing+=(main-native)
+          echo "tools=${missing[*]}" >> "$GITHUB_OUTPUT"
+      - name: Build the missing tools concurrently (glibc 2.28)
+        if: steps.missing.outputs.tools != ''
+        run: |
+          mkdir -p native-out
+          docker run --rm -e EASYHUB_NATIVE_TOOLS="${{ steps.missing.outputs.tools }}" -v "$PWD:/w" ${{ matrix.image }} bash /w/apps/desktop/scripts/linux-build-native-old-glibc.sh 2>&1 | tee native-out/build.log
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Require both tools and the main-process module
+        run: |
+          for tool in computer graph; do
+            test -f "native-out/easyhub-$tool"
+          done
+          test -f native-out/easyhub_main_native.node
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.upload_artifact
+        with:
+          name: native-tools-glibc228-${{ matrix.arch }}
+          path: native-out/
+          if-no-files-found: error
+          # github.event is the dispatch of a calling Deploy: a release rehearsal's artifacts (unmerged code) live one day.
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}

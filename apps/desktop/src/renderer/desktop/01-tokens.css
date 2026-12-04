@@ -1,0 +1,771 @@
+/* Desktop layer 01 — Design tokens, theme palettes, surface/ink ramps.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/*
+ * Desktop visual layer.
+ * Geometry and interaction values for the desktop UI chrome,
+ * shared by every renderer surface.
+ *
+ * Token architecture — layered contract, low → high. The light block and
+ * the TUI palettes injected by desktop-theme.ts override layers 2-6 only;
+ * primitives are shared by every theme.
+ *   1. Primitives  — raw grey/alpha/hue ramps. Components reach for the
+ *      semantic layers instead, unless a value is truly theme-invariant
+ *      (ink over photos, the web's white canvas).
+ *   2. Surfaces    — shell depth stack, back → front:
+ *      bg-deep < window band (titlebar + side rails) < workspace sheet
+ *      (main panel) < bg-base (cards/composer/menus) < layer-1..3
+ *      (raised steps) < bg-contrast (highest plate).
+ *   3. Ink         — text, icons, borders.
+ *   4. Interaction — focus/hover/pressed/scrim/accent plates.
+ *   5. Status      — danger/warning/success + their bg plates.
+ *   6. Elevation   — raised/floating/overlay/button shadows.
+ */
+:root {
+  /* ── 1. Primitives ── */
+  --mx-grey-50: #fff;
+  --mx-grey-100: #fafafa;
+  --mx-grey-200: #f2f2f2;
+  --mx-grey-300: #eee;
+  --mx-grey-400: #dbdbdb;
+  --mx-grey-500: #aeaeae;
+  --mx-grey-600: #808080;
+  --mx-grey-700: #5c5c5c;
+  --mx-grey-800: #3a3a3a;
+  --mx-grey-900: #2e2e2e;
+  --mx-grey-1000: #242424;
+  --mx-grey-1100: #161616;
+  --mx-grey-1200: #080808;
+  --mx-alpha-light-2: #ffffff05;
+  --mx-alpha-light-6: #ffffff0f;
+  --mx-alpha-light-8: #ffffff14;
+  --mx-alpha-light-10: #ffffff1a;
+  --mx-alpha-light-16: #ffffff29;
+  --mx-alpha-light-20: #ffffff33;
+  --mx-alpha-light-30: #ffffff4d;
+  --mx-alpha-light-40: #ffffff66;
+  --mx-alpha-dark-24: #0000003d;
+  --mx-alpha-dark-30: #0000004d;
+  --mx-alpha-dark-40: #00000066;
+  --mx-alpha-dark-45: #00000073;
+  --mx-red-500: #f17471;
+  --mx-red-1200: #461516;
+  --mx-yellow-500: #f2cf76;
+  /* Warning plate: amber hue at low chroma so it does not add a warm cast to the neutral ramp. */
+  --mx-yellow-1200: #443f2e;
+  --mx-amber-500: #f59e0b;
+  --mx-amber-600: #d97706;
+  --mx-green-500: #6bd586;
+  --mx-green-900: #1d783c;
+  --mx-green-1200: #14361d;
+  --mx-avatar-shadow: #00000066;
+
+  /* ── 2. Surfaces ──
+     Dark content sits inside a slightly lighter sidebar/frame. Cards and
+     the composer keep their existing raised tones; only the shell's broad
+     surfaces deepen. A small blue offset keeps these near-black neutrals
+     from looking brown beside warm content. */
+  --mx-bg-deep: #101013;
+  --mx-window-band: #18181b;
+  --mx-workspace-sheet: #111113;
+  --mx-bg-base: #222225;
+  --mx-bg-layer-1: #2a2a2d;
+  --mx-bg-layer-2: #323236;
+  --mx-bg-layer-3: #3d3d41;
+  --mx-bg-contrast: #5c5c61;
+  /* Surface-base: translucent plate used by chat bubbles. */
+  --mx-surface-plate: rgba(255, 255, 255, 0.035);
+  /* Container grammar, every theme: cards (settings groups, usage groups,
+     code blocks, tables, charts) have no fill of their own — one hairline
+     frame on whatever surface holds them. Controls and chips are flat fills. */
+  --mx-item-surface: transparent;
+  --mx-item-outline: var(--mx-card-outline);
+  /* A card's header row (a table's th, a tool call's row line) is the one
+     filled part of a card: a faint plate over the card's own (sheet)
+     background, so header and body stay one surface. Every theme gets it
+     through --mx-surface-plate. */
+  --mx-card-header-surface: var(--mx-surface-plate);
+  /* Prompt card and user bubble: a half step above the island frame, so the
+     composer reads as the place to type without outshining the island and
+     the hairline cards around it (design/mockups/composer-tone, A). The
+     drop's negative spread keeps it below and beside the card: nothing
+     darkens the strip above it, where the changed-files plate sits. */
+  --mx-composer-surface: color-mix(in srgb, var(--mx-bg-base) 87.5%, var(--mx-bg-layer-1));
+  --mx-composer-lift: 0 12px 24px -4px rgb(0 0 0 / 16%);
+  /* The status island's frame keeps its original blend over the earlier
+     #1c1c1f sheet, so it still floats one step above the darker sheet. */
+  --mx-island-frame: color-mix(in srgb, var(--mx-bg-base) 62%, #1c1c1f);
+  --mx-user-bubble: var(--mx-composer-surface);
+  /* Terminal canvas and ink stay dark-theme paired in every app theme. */
+  --mx-terminal-bg: #121215;
+  --mx-terminal-fg: #e9e9e9;
+}
+/* The type scale is declared on the root AND re-declared on the chat scope
+   (transcript + composer typing row), where --mx-content-scale carries the
+   per-device "Chat text size" (chat-text-size-preference.ts). Custom
+   properties resolve where they are declared, so the root resolves every
+   token at scale 1 — chrome keeps its size — and only the chat scope
+   computes them scaled for its descendants. */
+:root,
+.transcript,
+.composer-input-row {
+  /* ── Type scale ── */
+  /* One chrome ramp on SIX real sizes — 12 badge · 13 meta · 14 item ·
+     15 category · 16 panel title · 20 page title. The semantic aliases below
+     are the shared contract for left, right, and bottom rails; local surfaces
+     should not collapse panel and category headings onto the same size.
+     micro is RESERVED for counters/badges/pills — readable sentences,
+     captions with names, and button labels start at meta. 12 is the Windows
+     11 type ramp's floor for regular text (Caption 12/16); 11 sat under it. Content scales (markdown headings,
+     onboarding hero, editor titles) stay literal. */
+  --mx-font-micro: calc(12px * var(--mx-content-scale, 1));
+  --mx-font-meta: calc(13px * var(--mx-content-scale, 1));
+  --mx-font-minor: calc(14px * var(--mx-content-scale, 1));
+  /* Settings → Theme → Code size sets --mx-code-scale on the root
+     (appearance/font-settings.ts); unset it is 1. */
+  --mx-font-code: calc(13px * var(--mx-content-scale, 1) * var(--mx-code-scale, 1));
+  --mx-font-ui: calc(14px * var(--mx-content-scale, 1));
+  --mx-font-emphasis: calc(15px * var(--mx-content-scale, 1));
+  --mx-font-body: calc(15px * var(--mx-content-scale, 1));
+  --mx-font-panel-title: calc(16px * var(--mx-content-scale, 1));
+  /* Rail panel titles (세션, 에이전트 …): the 16px panel tier — 18 read too
+     large — in the title band (--mx-rail-panel-band).
+     The band matches the PANE tab strip (43px row + 1px edge) so the side
+     panel's head and the workspace's tab row read as one line. A taller band
+     looks detached from the strip; a shorter one reads cramped under a
+     selection plate. */
+  --mx-rail-panel-title: calc(16px * var(--mx-content-scale, 1));
+  --mx-rail-panel-band: 44px;
+  /* Air between that band and a panel's first box. The band's own lower
+     half already leaves ~16px under the title, so the content adds only a
+     small step — every rail page (Sessions, Agents, Schedules, Workflows,
+     Projects, Extensions) opens on this one value. */
+  --mx-rail-panel-content-top: 4px;
+  /* Rail GROUP LABEL — the one style every list heading in a side panel
+     wears (Sessions 자동화/최근, Workflows 작업 규칙/기본 에이전트/에이전트,
+     Extensions 빌트인/플러그인, the Agents dock's session names). Change it
+     here only; the panels read these three values and declare no type of
+     their own. What groups ranks ABOVE what it groups,
+     so every cue points one way: heavier AND brighter than the 14/400 rows,
+     one size under the 16px panel title. */
+  --mx-rail-label-size: var(--mx-font-item);
+  /* 500, not 600: at 600 the labels out-shouted the rows and the panel
+     title together. Full ink and one weight step still rank them above the rows. */
+  --mx-rail-label-weight: var(--mx-weight-medium);
+  --mx-rail-label-ink: var(--mx-text);
+  /* Page-scale titles and figures: the Settings page title, the large
+     command dialogs (Context, Usage, Doctor) and a dashboard card's figure.
+     A clear step over the 16 panel tier, as the Fluent subtitle (20/28),
+     Geist and Primer titles step to 20 — 15 and 16 alone told the page and
+     its sections apart by weight only. */
+  --mx-font-page-title: calc(20px * var(--mx-content-scale, 1));
+  --mx-line-page-title: calc(28px * var(--mx-content-scale, 1));
+  --mx-font-category: var(--mx-font-emphasis);
+  --mx-font-item: var(--mx-font-ui);
+  --mx-font-supporting: var(--mx-font-meta);
+  /* Line-height ladder, default pair per font tier (dense rows may sit
+     one step tighter on purpose; box-height centering keeps its px value
+     through the token). 15/17/19/23 strays converged to the pair;
+     content headings (markdown h1-h3, onboarding hero, recovery card)
+     keep literal metrics like their font sizes. */
+  --mx-line-micro: calc(16px * var(--mx-content-scale, 1));
+  --mx-line-meta: calc(16px * var(--mx-content-scale, 1));
+  --mx-line-minor: calc(18px * var(--mx-content-scale, 1));
+  --mx-line-ui: calc(20px * var(--mx-content-scale, 1));
+  --mx-line-emphasis: calc(22px * var(--mx-content-scale, 1));
+  --mx-line-body: calc(24px * var(--mx-content-scale, 1));
+  /* PROSE ONLY, one step above the body rung. 15/24 is the same 1.6 the Latin
+     references set, but Hangul (and CJK generally) fills its line box edge to
+     edge, so the identical ratio reads packed.
+     1.73 is the CJK reading band, and it also gives Thai/Devanagari/Arabic
+     marks the vertical room the tighter box clipped. Chrome rows keep 24.
+     Korean replies read cleaner at 26 (15/26) once paragraphs, lists and
+     headings sit on the 14px block rhythm in 12-transcript/22-markdown. */
+  --mx-line-prose: calc(26px * var(--mx-content-scale, 1));
+}
+/* The chat scope reads the root's per-device scale. Literal content metrics
+   inside the scope (markdown headings, tool-card captions, diff rows)
+   multiply by the same --mx-content-scale. Settings → Theme → UI size
+   (--mx-ui-scale, appearance/font-settings.ts, capped 0.85-1.5) scales the
+   whole ramp: the root and, multiplied with the chat size, the chat scope.
+   Unset, both stay 1 and chrome keeps its size. */
+:root {
+  --mx-content-scale: var(--mx-ui-scale, 1);
+}
+.transcript,
+.composer-input-row {
+  --mx-content-scale: calc(var(--mx-ui-scale, 1) * var(--mx-chat-scale, 1));
+}
+:root {
+  /* Tracking, two steps beside the 0 base: tight for 14px+ headings,
+     wide for uppercase micro labels/badges. Sub-.015em strays dropped to
+     0; content strays (onboarding hero -.45px, PR title -.015em,
+     masked-input 2px) stay literal. */
+  --mx-tracking-tight: -0.01em;
+  --mx-tracking-wide: 0.04em;
+  /* TWO-step chrome weight ramp (a modern UI ramp:
+     Body/Label = 400, Strong = 600 — no middle step). The old ramp kept a
+     500 tier that 121 rules used as their DEFAULT, so a 600 heading only
+     ever cleared its rows by half a step and nothing read as emphasized. 500 is no longer the shell's DEFAULT — a
+     control that needs emphasis takes 600 and everything else rests at 400 —
+     but the tier survives where 13px chrome must hold its own: the transcript
+     status line and the workspace tab labels. Pretendard Hangul at 600 reads
+     heavier than the mono rows beside it, and 400 disappears under them, so
+     13px/500 is the weight that sits right in both places. It is a LABEL
+     tier — do not let it creep back into body text or row copy.
+     Transcript prose reads at 400 like the reference chat apps: 450 made
+     every paragraph look bold beside Codex. */
+  --mx-weight-regular: 400;
+  --mx-weight-body: 400;
+  --mx-weight-medium: 500;
+  --mx-weight-semibold: 600;
+  /* Markdown `strong` only. 600 over the 400 prose still did not register
+     as emphasis in Hangul; the variable faces
+     carry a real 650 instance — weight synthesis stays disabled —
+     which clears the body by 250 while staying off the 700 display tier. */
+  --mx-weight-strong: 650;
+  /* A row or field LABEL beside its value (Settings rows). Semibold is the
+     heading tier; a label sits one step under it. */
+  --mx-weight-label: var(--mx-weight-medium);
+  /* Opacity ladder, five tiers between the functional 0/1: ghost .35
+     (always-visible disabled arrows) < dim .55 (cut/waiting content,
+     skeleton low) < disabled .6 (standard disabled controls) < secondary
+     .72 (companion glyphs) < soft .85 (near-full rest states). Strays
+     (.25/.3, .4-.5, .58/.6, .65/.7, .8/.9) converged to the nearest
+     tier; the .999 compositing hack stays literal. */
+  --mx-op-ghost: 0.35;
+  /* 0.6, not 0.45: at 0.45 a disabled row fell to ~2:1 in BOTH themes — an
+     uninstalled extension, a busy action — and read as missing, not as
+     unavailable. 0.6 keeps the label near 4:1
+     and is still an unmistakable step under a live control. */
+  --mx-op-disabled: 0.6;
+  --mx-op-dim: 0.55;
+  --mx-op-secondary: 0.72;
+  --mx-op-soft: 0.85;
+
+  /* ── 3. Ink: text, icons, borders ── */
+  --mx-text: #e9e9e9;
+  --mx-text-muted: #a8a8a8;
+  /* Message times: the muted ink tinted toward the accent, so a time never
+     reads as the caption or preview text beside it (follows themes/skins). */
+  --mx-text-time: color-mix(in srgb, var(--mx-text-muted) 70%, var(--mx-accent));
+  /* Faint IS muted: AA leaves no room for a lighter third grey, and a one-shade
+     step is unreadable. The ladder has two greys, soft (85% of the ink) and
+     muted; the name stays so call sites keep saying "this is the quietest
+     text here". */
+  --mx-text-faint: var(--mx-text-muted);
+  /* Soft ink: one step under full text. Mix keeps it theme-adaptive. */
+  --mx-text-soft: color-mix(in srgb, var(--mx-text) 85%, transparent);
+  /* Resting ink of an idle pane tab's label and glyph, under the selected
+     tab's full ink. 78% still read as the same color as the selection. 67% is the bottom of an
+     even 100 / 83 / 67 ladder with a background pane's selection. */
+  --mx-tab-idle-ink: color-mix(in srgb, var(--mx-text) 67%, transparent);
+  /* List-row ink roles, ONE rule for every rail list (sessions, agents,
+     workflows, projects, extensions): the title rests a step under full ink
+     and lifts on hover or selection; the supporting line sits under it. The
+     panels had drifted — sessions at soft, the rest at full ink with their
+     model line as bright as the name. */
+  --mx-row-title-ink: var(--mx-text-soft);
+  --mx-row-title-ink-active: var(--mx-text);
+  --mx-row-meta-ink: var(--mx-text-muted);
+  /* Brand accent = Google's own blue. The Material 3
+     indigo tones this replaces sat near hue 275 and read pale violet rather
+     than the Google indigo they were meant to echo. Dark takes the 400 rung
+     #669df6: the 300 rung #8ab4f8 read pastel at 9:1 on the sheet, where the
+     reference dark themes hold their link blue at 6-7:1 (VS Code #4daafc,
+     Primer #4493f8). The 400 rung itself then read too saturated, and the 300/400 midpoint #78a8f7 still read
+     dim and a shade violet, so dark moved to GitHub's dark link blue #79b8ff
+     (the sky blue inline code wore before it joined the accent), then to the
+     deeper #5bb0ff at nearly the same hue, which reads crisper on the sheet.
+     Paper takes the 800 rung (light block below).
+     It lives on the THEME, not on a surface attribute, so the web shell
+     paints the same accent as the desktop window. */
+  --mx-text-accent: var(--mx-tone-dark-text-accent);
+  --mx-accent: var(--mx-text-accent);
+  /* Markdown inline-code ink stays a SEPARATE token from the brand accent.
+     Both are blue now, but code ink answers to "reads as code/reference"
+     (GitHub #79b8ff on dark; on paper one rung under GitHub's #0969da) while
+     the accent answers to the brand, so a future accent move must not drag
+     inline code with it. The role stays its own token, but its value is the
+     accent: a separate near-identical blue would be indistinguishable. */
+  --mx-md-code: var(--mx-text-accent);
+  /* Neutral glyphs share the same ink ramp as their companion labels so
+     chrome icons never drift darker or pick up a separate color cast. */
+  --mx-icon: var(--mx-text);
+  --mx-icon-muted: var(--mx-text-muted);
+  /* Neutral hairlines, strong enough that the sidebar/dock/tab-strip seams
+     read crisply (#2b2b2b-class). */
+  --mx-border-muted: rgba(255, 255, 255, 0.09);
+  --mx-border: rgba(255, 255, 255, 0.125);
+  /* Workbench seams (titlebar, rail, sidebar, docks, pane splits) share the
+     muted weight: fewer, lighter lines carry the structure. */
+  --mx-border-structure: var(--mx-border-muted);
+  --mx-border-strong: rgba(255, 255, 255, 0.24);
+
+  /* ── 4. Interaction ── */
+  /* Neutral focus ring in BOTH themes. Only keyboard navigation onto a control swaps in
+     the accent (02-base.css). Defined here once so the light block cannot
+     outrank a later override. */
+  --mx-focus: var(--mx-border-strong);
+  /* 8 / 12: 6% hover (1.15:1) would be quieter than the reference dark
+     themes (VS Code 1.19, Primer 1.20, Radix 1.32). */
+  --mx-hover: rgba(255, 255, 255, 0.08);
+  --mx-pressed: rgba(255, 255, 255, 0.12);
+  /* Opaque hover/pressed equivalents for rows that stack OPAQUE action
+     gradients on top (a translucent wash under them renders a visible
+     rectangle around the actions). */
+  --mx-hover-opaque: color-mix(in srgb, var(--mx-text) 8%, var(--mx-bg-base));
+  --mx-pressed-opaque: color-mix(in srgb, var(--mx-text) 12%, var(--mx-bg-base));
+  /* One shell-wide scrollbar ink; registry themes inject
+     their own pair from the TUI palette. */
+  --mx-scrollbar-thumb: color-mix(in srgb, var(--mx-text) 24%, transparent);
+  --mx-scrollbar-thumb-hover: color-mix(in srgb, var(--mx-text) 42%, transparent);
+  /* Meter graphics have their own contrast target; status text keeps its
+     readable ink even when a theme uses brighter warning/danger fills. */
+  --mx-meter-track: color-mix(in srgb, var(--mx-text) 13%, transparent);
+  --mx-meter-fill: color-mix(in srgb, var(--mx-text) 52%, transparent);
+  --mx-meter-warning: var(--mx-warning);
+  --mx-meter-danger: var(--mx-danger);
+  /* The v2 token sheet says alpha-light-30 for the dark scrim, but the
+     the desktop shell dims dialogs DARK; a white haze over a dark
+     shell reads as washed out. Dim with black in both themes. */
+  --mx-scrim: rgba(0, 0, 0, 0.5);
+  /* Over-media plates (badges/actions on thumbnails and stages) and the
+     ink on top of them — theme-invariant by design. */
+  --mx-media-scrim: rgba(0, 0, 0, 0.55);
+  --mx-media-scrim-hover: rgba(0, 0, 0, 0.72);
+  --mx-media-danger: rgba(200, 40, 40, 0.55);
+  --mx-on-media: #fff;
+  /* Accent SURFACE, one rung deeper than the accent ink: Google blue 700
+     carries white button text at 5:1, where the 600 used for text/links
+     lands at 4:1 — under AA for the recovery button's label. Paired with the
+     contrast-button hover overlay (dark: alpha-dark-24, light: alpha-light-12). */
+  --mx-accent-bg: #1967d2;
+  /* Declared only by a user JSON theme (appearance/theme-tokens.ts), so the
+     built-in look is the consumers' own fallback and an ink-derived default
+     still resolves inside a skin's plate scope: --mx-accent-fg (text on
+     --mx-accent-bg), --mx-selection (::selection), --mx-code-surface and
+     --mx-code-ink (markdown code cards). */
+  --mx-contrast-hover: var(--mx-alpha-dark-24);
+  /* Flat action washes: ONE overlay over the family's own plate, composed
+     once here so no state rule re-spells the gradient stack. */
+  --mx-flat-press: linear-gradient(var(--mx-pressed), var(--mx-pressed)), var(--mx-bg-base);
+  --mx-flat-press-danger: linear-gradient(var(--mx-pressed), var(--mx-pressed)), var(--mx-danger-bg);
+  --mx-flat-hover-contrast: linear-gradient(var(--mx-contrast-hover), var(--mx-contrast-hover)), var(--mx-bg-contrast);
+  --mx-flat-press-contrast:
+    linear-gradient(var(--mx-contrast-hover), var(--mx-contrast-hover)),
+    linear-gradient(var(--mx-contrast-hover), var(--mx-contrast-hover)), var(--mx-bg-contrast);
+
+  /* ── 5. Status ── */
+  /* Each appearance's semantic inks and fills, by name: the theme blocks
+     pick theirs, and a skin whose plate is the other tone (a light plate
+     under Dark) picks the plate's (33-skin.css), so link, status and diff
+     colours stay readable on the paper the skin decided. */
+  --mx-tone-dark-text-accent: #5bb0ff;
+  --mx-tone-dark-danger-bg: #4a1618;
+  --mx-tone-dark-danger: #ff6e69;
+  --mx-tone-dark-warning-bg: #4a3913;
+  --mx-tone-dark-warning: #ffb52e;
+  --mx-tone-dark-success-bg: #123d20;
+  --mx-tone-dark-success: #3ddc6e;
+  --mx-tone-dark-success-border: var(--mx-green-900);
+  /* One rung above GitHub's #a371f7, which read 3.8:1 on the raised plates. */
+  --mx-tone-dark-merged: #bb94fa;
+  --mx-tone-light-text-accent: #0a5fd1;
+  --mx-tone-light-danger-bg: #fdeaea;
+  --mx-tone-light-danger: #c8201f;
+  --mx-tone-light-warning-bg: #fff3d9;
+  /* #cb9f34 washed out for modified-file names on the white sheet (~2.5:1),
+     and GitHub-light attention gold #9a6700 still fell under 4.5:1 on the
+     band and raised plates; #8f6000 still dipped to 4.3 on layer-3, so one
+     more rung keeps the warm hue legible on every plate. */
+  --mx-tone-light-warning: #a35200;
+  --mx-tone-light-meter-warning: #b77900;
+  --mx-tone-light-meter-danger: #cf4249;
+  --mx-tone-light-success-bg: #e1f7e7;
+  /* Google Green 800: #198b43 read 3.7-4.4:1 on the paper plates. */
+  --mx-tone-light-success: #077528;
+  --mx-tone-light-success-border: #a9e5b8;
+  --mx-tone-light-merged: #6d3fc4;
+  /* highlight.js ramps, one per appearance (read in 28-usage-explorer.css). */
+  --mx-tone-dark-syntax-comment: #78aa68;
+  --mx-tone-dark-syntax-keyword: #5aa9ff;
+  --mx-tone-dark-syntax-control: #d096f5;
+  --mx-tone-dark-syntax-string: #f0a070;
+  --mx-tone-dark-syntax-number: #8fd18a;
+  --mx-tone-dark-syntax-type: #3fd0b4;
+  --mx-tone-dark-syntax-function: #e8cf70;
+  --mx-tone-dark-syntax-variable: #8fd0ff;
+  --mx-tone-dark-syntax-meta: #f58585;
+  /* A calm light ramp. The stock Light+ primaries (#0000ff, #a31515, #008000)
+     were built for a white editor; on the tinted code plates they read as
+     harsh, dated ink. Every hue keeps >= 4.5:1 on the code plates: not only
+     the layer-1 plate but the translucent skin code plate (33-skin.css) over
+     the darkest tinted skin card (rgb 215 213 225), where the first ramp
+     (#646b78 comment, #b8420a string, ...) fell to 3.7-4.4:1; each of those
+     hues is one step deeper, same hue. */
+  --mx-tone-light-syntax-comment: #565c67;
+  --mx-tone-light-syntax-keyword: #0a55c4;
+  --mx-tone-light-syntax-control: #842dc1;
+  --mx-tone-light-syntax-string: #a03909;
+  --mx-tone-light-syntax-number: #05675d;
+  --mx-tone-light-syntax-type: #0a647c;
+  --mx-tone-light-syntax-function: #7a5700;
+  --mx-tone-light-syntax-variable: #1f4fa6;
+  --mx-tone-light-syntax-meta: #ae2626;
+  --mx-danger-bg: var(--mx-tone-dark-danger-bg);
+  --mx-danger: var(--mx-tone-dark-danger);
+  --mx-warning-bg: var(--mx-tone-dark-warning-bg);
+  --mx-warning: var(--mx-tone-dark-warning);
+  --mx-success-bg: var(--mx-tone-dark-success-bg);
+  --mx-success: var(--mx-tone-dark-success);
+  --mx-success-border: var(--mx-tone-dark-success-border);
+  --mx-merged: var(--mx-tone-dark-merged);
+
+  /* ── 6. Elevation (dark values) ── */
+  --mx-switch-off:
+    inset 0 calc(var(--mx-hairline) * -1) 0 var(--mx-alpha-light-10),
+    inset 0 0 0 var(--mx-hairline) var(--mx-alpha-light-16);
+  --mx-switch-on:
+    inset 0 calc(var(--mx-hairline) * -1) 0 var(--mx-alpha-light-10),
+    inset 0 0 0 var(--mx-hairline) var(--mx-alpha-light-16);
+  --mx-switch-thumb-shadow: 0 0.5px 0.5px var(--mx-alpha-dark-40);
+  /* Switch thumb outline: invisible-on-purpose in dark (white on white
+     thumb), a soft ink line in light so the off thumb reads on the track. */
+  --mx-switch-thumb-border: var(--mx-grey-50);
+  --mx-raised:
+    0 2px 4px var(--mx-alpha-dark-30), 0 1px 2px var(--mx-alpha-dark-30),
+    0 0 0 var(--mx-hairline) var(--mx-alpha-light-16), 0 -0.5px 0 var(--mx-alpha-light-6);
+  /* The composer wears the status island's edge: a half-pixel inner hairline
+     over the raised shadow, so the two read as one material. */
+  --mx-composer-edge: inset 0 0 0 0.5px var(--mx-border), var(--mx-raised);
+  --mx-floating:
+    0 8px 16px var(--mx-alpha-dark-30), 0 4px 8px var(--mx-alpha-dark-30),
+    0 0 0 var(--mx-hairline) var(--mx-alpha-light-16), 0 -0.5px 0 var(--mx-alpha-light-6);
+  --mx-overlay:
+    0 16px 32px var(--mx-alpha-dark-30), 0 8px 16px var(--mx-alpha-dark-30),
+    0 0 0 var(--mx-hairline) var(--mx-alpha-light-16), 0 -0.5px 0 var(--mx-alpha-light-6);
+  /* Soft contact shadow under cards/rows (composer, context dock, model
+     rows). Dark shades with its own deepest surface; light overrides with a
+     real ink tint, because a paper-grey "shadow" disappears on paper. */
+  --mx-shadow-tint: var(--mx-bg-deep);
+  /* Chart inks: ONE categorical palette for every data surface (usage mix,
+     quota series, provider trends, context categories), muted mid-tones on
+     the dark plates, the same hues one step deeper on light. They never
+     reuse focus/success/warning/danger semantics. The usage and context
+     charts share this one palette. */
+  --mx-chart-purple: #b3a3da;
+  --mx-chart-teal: #71bcb0;
+  --mx-chart-gold: #d4ba78;
+  --mx-chart-blue: #8fa9d4;
+  --mx-chart-pink: #d58eaa;
+  --mx-chart-green: #8cb77c;
+  --mx-chart-mauve: #c49fbd;
+  --mx-chart-orange: #d59b79;
+  --mx-chart-sky: #80b6ca;
+  --mx-chart-violet: #b58bc3;
+  --mx-chart-grey: #9a9fa7;
+  /* Quiet chip/segmented-control plate. Dark lifts with a white wash; light
+     overrides with an ink wash — a white wash vanishes on white. */
+  --mx-chip-bg: var(--mx-alpha-light-6);
+  /* Buttons are flat: one hairline boundary, no drop or bevel. */
+  --mx-button: 0 0 0 var(--mx-hairline) var(--mx-alpha-light-20);
+  --mx-button-contrast: 0 0 0 var(--mx-hairline) var(--mx-alpha-light-40);
+
+  /* ── Popup surface ──
+     ONE skin for everything that floats or modals over the shell — menus,
+     popovers, pickers, tooltips, toasts, dialog cards. The context gauge card is the reference: the
+     page's own base plate, a single half-pixel strong hairline, the floating
+     elevation. Theme-neutral because every value resolves through a themed
+     token. Dialog cards take the one-notch-larger card radius; everything
+     that hangs off a control keeps the compact radius. */
+  /* The page's base plate: the border and the shadow lift a popup, never a
+     brighter fill. */
+  --mx-popup-bg: var(--mx-bg-base);
+  --mx-popup-border: var(--mx-hairline) solid var(--mx-border);
+  /* The border owns the edge; elevation must not draw a second bright ring. */
+  /* Same reach as before (the toast lane's padding holds 0 12px 28px), only
+     a deeper ink. */
+  --mx-popup-shadow: 0 12px 28px rgb(0 0 0 / 28%), 0 2px 6px rgb(0 0 0 / 16%);
+  --mx-popup-radius: var(--mx-radius-xl);
+  --mx-popup-radius-card: var(--mx-radius-sheet);
+  --mx-menu-inset: 6px;
+  --mx-menu-row-height: 30px;
+  /* Body-level stacking scale (fixed or portaled layers): modal scrims sit
+     under toasts, every transient menu, picker and sheet rides the menu layer
+     above both, and tooltips top it so a control inside a menu still shows
+     its label. Stacking inside one component keeps small local values. */
+  --mx-dialog-z-index: 940;
+  --mx-toast-z-index: 1000;
+  --mx-menu-z-index: 10010;
+  --mx-tooltip-z-index: calc(var(--mx-menu-z-index) + 100);
+  --mx-dialog-inset: 20px;
+  --mx-list-focus-ring: inset 0 0 0 1px var(--mx-border-strong);
+  /* Quiet pressable plate inside a popup (the context card's Compact button):
+     a 4% ink tint under a muted hairline, so it reads as a button on the same
+     base plate without a filled block. */
+  --mx-popup-action-bg: color-mix(in srgb, var(--mx-text) 4%, transparent);
+  /* Secondary action buttons (settings rows, dialog bodies): a flat hover
+     fill with no ring, like the chips. */
+  --mx-action-bg: var(--mx-hover);
+  --mx-action-ring: none;
+  /* The one card frame: the muted structure hairline. */
+  --mx-card-outline: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  /* The app's one hover wash: at 4% a hovered tab sat at 1.09:1 on the sheet,
+     half the step every other hover takes. */
+  --mx-plate-hover: var(--mx-hover);
+  /* Selected rides the app's pressed fill (a selected session row's too), a
+     clear step over the hover wash. */
+  --mx-plate-selected: var(--mx-pressed);
+  /* Dialog footer buttons are flat fills like every other button. */
+  --mx-popup-action-ring: none;
+  --mx-popup-action-ring-hover: none;
+  /* Hover bridge geometry — the transparent frame that JOINS a card to the
+     control it hangs off. Reach clears
+     the card's 6px offset and still overlaps the control, so no hairline of
+     unhovered ground survives a zoom rounding; spread runs the frame past both
+     card edges, so an approach that drifts sideways lands on it too. Both stay
+     inside the card, which is inside the slot: the pointer never leaves. */
+  --mx-popup-bridge-reach: 8px;
+  --mx-popup-bridge-spread: 12px;
+
+  /* ── Base typography, metrics, motion ── */
+  color: var(--mx-text);
+  background: var(--mx-bg-deep);
+  /* ONE family for the whole shell, Pretendard-led, so a mixed label
+     ("Git 브랜치", "세션 4개") renders Latin and Hangul at one ink density.
+     Pretendard's Latin is Inter-metric-compatible. Only Pretendard and
+     JetBrains Mono ship in the bundle (bootstrap-styles.ts); the rest of each
+     stack is the OS fallback. Mono is the TUI stack.
+     Settings → Theme prepends the user's UI / code family to these
+     stacks (--mx-font-ui-user / --mx-font-mono-user hold `"Family",`, set
+     by appearance/font-settings.ts); unset they are empty and the built-in
+     stack applies unchanged. */
+  --mx-font-prose-base:
+    "Pretendard Variable", Pretendard, "Malgun Gothic", "Segoe UI", -apple-system, "Apple SD Gothic Neo", sans-serif;
+  --mx-font-prose: var(--mx-font-ui-user,) var(--mx-font-prose-base);
+  --mx-font-sans: var(--mx-font-prose);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  letter-spacing: 0;
+  /* Pretendard has no italic face. Allow slanted emphasis/preview labels,
+     but keep variable-font weights real rather than synthesizing bold. */
+  font-synthesis: style;
+  /* The code fonts carry no Hangul: Korean in code falls to the prose font,
+     never the system's oversized monospace fallback. */
+  --mx-font-mono-base:
+    "JetBrains Mono Variable", "JetBrains Mono", Consolas, "SF Mono", Menlo, "Pretendard Variable", Pretendard,
+    "Malgun Gothic", "Apple SD Gothic Neo", monospace;
+  --mx-font-mono: var(--mx-font-mono-user,) var(--mx-font-mono-base);
+  --titlebar-height: 35px;
+  /* ── Motion scale ── THREE clocks and THREE curves for the whole shell. The
+     numbers are the ones the shell had already converged on by hand: 85 for
+     ink-only feedback that must land before the eye follows it, 120 for
+     chrome that appears or turns in place, 180 for a surface that TRAVELS.
+     Anything that loops on its own rhythm — spinners, pulses, shimmer,
+     progress fills — keeps its own duration: it is a signal, not a
+     transition. */
+  --mx-motion-fast: 85ms;
+  --mx-motion-base: 120ms;
+  --mx-motion-slow: 180ms;
+  /* Standard carries ink and small chrome; emphasized carries travel; exit
+     ACCELERATES away, because a surface that is leaving must not decelerate
+     into a place it no longer occupies. One spring curve serves every
+     surface so two entering side by side settle on the same frame. */
+  --mx-ease-standard: ease-out;
+  --mx-ease-emphasized: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --mx-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  /* Ready-made pairs for the two cases the shell repeats most. */
+  --mx-motion-ink: var(--mx-motion-fast) var(--mx-ease-standard);
+  --mx-motion-chrome: var(--mx-motion-base) var(--mx-ease-standard);
+  /* One side-panel clock: desktop width expansion, mobile sheets, scrims, and
+     the dock unmount timer all finish on the same frame. */
+  --mx-side-panel-duration: var(--mx-motion-slow);
+  --mx-side-panel-easing: var(--mx-ease-emphasized);
+  --mx-side-panel-motion: var(--mx-side-panel-duration) var(--mx-side-panel-easing);
+  --mx-sheet-motion: var(--mx-side-panel-motion);
+  /* Overlay height base: desktop = layout viewport; the mobile shell swaps
+     in the tracked visual viewport so the soft keyboard never clips
+     dialogs, menus, or sheets. */
+  --vvh: 100vh;
+  /* Visible-height CEILING for anything pinned to the screen. --vvh is a JS
+     mirror of visualViewport, and a mirror can over-report: while a mobile URL
+     bar retracts, and on an edge-to-edge viewport that reaches behind system
+     UI, it names more height than the screen actually shows. A sheet that
+     trusts it alone pushes its own bottom — and any pinned footer, like Source
+     Control's commit button — under the browser chrome. `dvh` is the browser's OWN answer to the
+     same question, so the smaller of the two always wins: the variable still
+     shrinks a sheet for the soft keyboard, and the unit caps it at what is
+     really on screen. */
+  --mx-visible-height: min(var(--vvh, 100dvh), 100dvh);
+  /* ── Side-sheet width ────────────────────────────────────────────────────
+     Every overlay side surface — the phone drawers and the narrow-window
+     sheets — sizes from ONE expression instead of each surface inventing its
+     own ratio. The 78% ratio reads right on a phone in portrait; the floor
+     keeps a session row legible on a small screen; the ceiling is the desktop
+     sidebar's own maximum (MAX_SIDEBAR_WIDTH, session-sidebar.tsx); and the
+     peek guarantees the surface BEHIND the sheet never disappears entirely. The phone layer
+     re-declares the same expression in dp, with the projection factor
+     divided out. */
+  --mx-side-sheet-min: 260px;
+  --mx-side-sheet-max: 420px;
+  --mx-side-sheet-peek: 48px;
+  --mx-side-sheet-width: min(
+    max(78vw, var(--mx-side-sheet-min)),
+    var(--mx-side-sheet-max),
+    calc(100vw - var(--mx-side-sheet-peek))
+  );
+}
+
+/* Reduced motion, at the SOURCE: collapsing the scale itself retimes every
+   tokenized transition and the whole panel/sheet family from one place. The
+   per-rule `animation: none` blocks in the layers below stay as the safety
+   net for keyframe loops, which no duration token can reach. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --mx-motion-fast: 1ms;
+    --mx-motion-base: 1ms;
+    --mx-motion-slow: 1ms;
+  }
+}
+
+:root[data-easyhub-theme="light"] {
+  /* Neutral paper: equal RGB channels keep the chrome free of a violet
+     cast. Shared by desktop, browser and APK surfaces. */
+
+  /* ── 2. Surfaces (back → front) ──
+     Grok Bot's light ladder: subtle grey sidebar (#f7f7f7), near-white
+     reading canvas (#fcfcfc), white popups and prompt card. Controls, chips,
+     bubbles and selections are flat grey fills; cards keep one hairline. */
+  --mx-bg-deep: #e8e8e8;
+  --mx-window-band: #f7f7f7;
+  --mx-workspace-sheet: #fcfcfc;
+  --mx-bg-base: #ffffff;
+  --mx-bg-layer-1: #f3f3f3;
+  --mx-bg-layer-2: #eeeeee;
+  --mx-bg-layer-3: #e8e8e8;
+  --mx-bg-contrast: #141414;
+  --mx-surface-plate: rgba(119, 119, 119, 0.09);
+  /* Paper: the prompt card stays white; the bubble is Grok's grey fill. */
+  --mx-composer-surface: var(--mx-bg-base);
+  --mx-composer-lift: 0 2px 8px -2px rgb(0 0 0 / 4%);
+  --mx-island-frame: color-mix(in srgb, var(--mx-bg-base) 62%, var(--mx-workspace-sheet));
+  --mx-user-bubble: var(--mx-bg-layer-2);
+
+  /* ── 3. Ink ── */
+  /* Body ink matches dark's prose contrast on the reading canvas (15.5:1,
+     #e9e9e9 on #111113), so switching themes keeps the same text weight.
+     Muted stays AA on layer-3; status and link colors stay semantic. */
+  --mx-text: #222222;
+  --mx-text-muted: #606060;
+  --mx-text-faint: var(--mx-text-muted);
+  /* Google Blue 800 for INK: the 700 rung #1967d2 fell to 4.2:1 on the grey
+     plates. The filled accent surface (--mx-accent-bg) keeps 700. */
+  --mx-text-accent: var(--mx-tone-light-text-accent);
+  --mx-accent: var(--mx-text-accent);
+  --mx-md-code: var(--mx-text-accent);
+  --mx-icon: var(--mx-text);
+  --mx-icon-muted: var(--mx-text-muted);
+  /* Grok's weak / default / strong hairlines. */
+  --mx-border-muted: rgba(20, 20, 20, 0.1);
+  --mx-border: rgba(20, 20, 20, 0.15);
+  --mx-border-structure: var(--mx-border-muted);
+  --mx-border-strong: rgba(20, 20, 20, 0.3);
+
+  /* ── 4. Interaction ── */
+  --mx-focus: var(--mx-border-strong);
+  /* Grok's ghost hover / selected fills. */
+  --mx-hover: rgba(119, 119, 119, 0.09);
+  --mx-pressed: rgba(119, 119, 119, 0.17);
+  /* The same two fills flattened over the #fcfcfc navigation panel, for rows
+     that stack opaque action gradients on top. */
+  --mx-hover-opaque: #f0f0f0;
+  --mx-pressed-opaque: #e6e6e6;
+  --mx-scrim: rgba(20, 20, 20, 0.5);
+  --mx-accent-bg: #1967d2;
+  --mx-contrast-hover: rgba(255, 255, 255, 0.122);
+
+  /* ── 5. Status ── (values: the light tone set in the :root block) */
+  --mx-danger-bg: var(--mx-tone-light-danger-bg);
+  --mx-danger: var(--mx-tone-light-danger);
+  --mx-warning-bg: var(--mx-tone-light-warning-bg);
+  --mx-warning: var(--mx-tone-light-warning);
+  --mx-meter-track: #ededed;
+  --mx-meter-fill: #737373;
+  --mx-meter-warning: var(--mx-tone-light-meter-warning);
+  --mx-meter-danger: var(--mx-tone-light-meter-danger);
+  --mx-success-bg: var(--mx-tone-light-success-bg);
+  --mx-success: var(--mx-tone-light-success);
+  --mx-success-border: var(--mx-tone-light-success-border);
+  --mx-merged: var(--mx-tone-light-merged);
+
+  /* ── 6. Elevation (light values) ── */
+  --mx-switch-off:
+    inset 0 1px 1px rgba(0, 0, 0, 0.078), inset 0 0.5px 0.5px rgba(0, 0, 0, 0.078),
+    inset 0 0 0 var(--mx-hairline) rgba(0, 0, 0, 0.102);
+  --mx-switch-on:
+    inset 0 2px 2px rgba(0, 0, 0, 0.102), inset 0 1px 1px rgba(0, 0, 0, 0.102),
+    inset 0 0 0 var(--mx-hairline) rgba(0, 0, 0, 0.2);
+  --mx-switch-thumb-shadow: 0 0.5px 0.5px rgba(0, 0, 0, 0.4);
+  --mx-switch-thumb-border: rgba(0, 0, 0, 0.25);
+  /* Resting cards stay nearly flat; floating menus retain their elevation. */
+  --mx-raised: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 var(--mx-hairline) rgba(0, 0, 0, 0.1);
+  --mx-floating:
+    0 8px 16px rgba(0, 0, 0, 0.08), 0 4px 8px rgba(0, 0, 0, 0.06), 0 0 0 var(--mx-hairline) rgba(0, 0, 0, 0.12);
+  --mx-overlay:
+    0 16px 32px rgba(0, 0, 0, 0.1), 0 8px 16px rgba(0, 0, 0, 0.08), 0 0 0 var(--mx-hairline) rgba(0, 0, 0, 0.12);
+  --mx-shadow-tint: rgba(0, 0, 0, 0.22);
+  --mx-popup-shadow: 0 12px 28px rgb(0 0 0 / 12%), 0 2px 6px rgb(0 0 0 / 6%);
+  --mx-popup-bg: var(--mx-bg-base);
+  --mx-chart-purple: #8066b0;
+  --mx-chart-teal: #398e82;
+  --mx-chart-gold: #a88435;
+  --mx-chart-blue: #4f6fa8;
+  --mx-chart-pink: #b0557a;
+  --mx-chart-green: #5a8a4a;
+  --mx-chart-mauve: #9a6a92;
+  --mx-chart-orange: #c37d50;
+  --mx-chart-sky: #5a95b1;
+  --mx-chart-violet: #ab7cbb;
+  --mx-chart-grey: #7b8088;
+  --mx-chip-bg: rgba(0, 0, 0, 0.05);
+  --mx-button: 0 0 0 var(--mx-hairline) rgba(0, 0, 0, 0.141);
+  --mx-button-contrast: 0 0 0 var(--mx-hairline) #3a3a3a;
+}
+
+/* Per-theme semantic tokens are injected from the canonical TUI registry. */
+
+/* Theme swaps rewrite the whole surface/ink axis in one commit. The shell's
+   own 85-120ms color transitions would then retime per element and the switch
+   reads as a staggered wipe. desktop-theme.ts marks the swap and drops the
+   flag two frames later, so ONLY transitions pause — spinners and other
+   keyframe animations keep running. */
+:root[data-easyhub-theme-swap] *,
+:root[data-easyhub-theme-swap] *::before,
+:root[data-easyhub-theme-swap] *::after {
+  transition: none !important;
+}
+
+*,
+*::before,
+*::after {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* Hinting stays ON shell-wide: geometricPrecision drops Windows hinting
+     and lets 11-13px chrome stems land off-pixel, which renders them as
+     half-grey blur. Linear metrics only pay off
+     on the 15px+ reading surfaces, so the flag is scoped to those below. */
+  text-rendering: auto;
+}
+.message-body,
+.markdown {
+  text-rendering: geometricPrecision;
+}
+/* Settings → Theme → Code ligatures off. Coding ligatures (=>, !=, …)
+   are contextual alternates in JetBrains Mono, Fira Code and Cascadia, so
+   this turns them off everywhere while prose keeps its standard ligatures. */
+:root[data-easyhub-mono-ligatures="off"] {
+  font-variant-ligatures: no-contextual;
+}

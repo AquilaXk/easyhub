@@ -1,0 +1,51 @@
+[package]
+name = "easyhub-ssh"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+easyhub-rt = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-statefile = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
+easyhub-core-api = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-app-protocol = { workspace = true }
+easyhub-app-server-client = { workspace = true }
+easyhub-workspace = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net", "io-util"] }
+zeroize = { workspace = true }
+rand = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+tempfile = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-server-client = { workspace = true, features = ["test-support"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }

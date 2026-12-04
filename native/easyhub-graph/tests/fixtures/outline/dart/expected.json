@@ -1,0 +1,135 @@
+[
+  {
+    "name": "package:demo/a.dart",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "./local.dart",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "package:demo/a.dart",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": true,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "sample.g.dart",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "User",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "class"
+  },
+  {
+    "name": "greet",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "label",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "label",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "+",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "_secret",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": false,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "Loggable",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "mixin"
+  },
+  {
+    "name": "log",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "Status",
+    "symbolType": "enum",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "enum"
+  },
+  {
+    "name": "StatusX",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "extension"
+  },
+  {
+    "name": "isReady",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "_Hidden",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": false,
+    "easyhubKind": "class"
+  },
+  {
+    "name": "add",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "_privateTopLevel",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": false,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "_PrivateMixin",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": false,
+    "easyhubKind": "mixin"
+  }
+]

@@ -1,0 +1,226 @@
+import { errorMessage } from '../shared/common';
+import { screen } from 'electron';
+
+import { getLinuxComputerReadiness } from '../../../shared/core-src/runtime/computer-bridge/linux-readiness.mjs';
+import { usesGnomeHelper } from '../host/gnome-helper';
+import type { ComputerPresenceSource } from '../presence/mirror';
+import { computerUseCoordinator, type ComputerUseSnapshot } from '../session/coordinator';
+import { createComputerOverlayController, type ComputerUseOverlayControls } from './controls';
+import { createComputerUseCursorOverlay } from './cursor-overlay';
+import { createGnomeIndicator } from './gnome-indicator';
+import { computerUseOverlayPresentation } from './model';
+import { createOverlayFade } from './overlay-fade';
+import { setComputerUsePillShown } from './overlay-presence';
+import { createStopShortcut } from './stop-shortcut';
+import { createOverlayWindows } from './overlay-windows';
+import { renderComputerOverlayWindows } from './render-windows';
+
+export type { ComputerUseOverlayControls } from './controls';
+
+/** How long the hidden pill windows are kept for the next command before their renderers are released. */
+export const OVERLAY_IDLE_RETIRE_MS = 5 * 60_000;
+
+export interface ComputerUseOverlay {
+  dispose(): void;
+}
+
+/** Test seams for the GNOME shell path; production passes none. */
+export interface ComputerUseOverlaySeams {
+  indicator?: Pick<ReturnType<typeof createGnomeIndicator>, 'show' | 'dispose'>;
+  helperReady?: () => Promise<boolean>;
+}
+
+/** Where the pill's and the arrows' snapshots come from: the in-process coordinator, or the core-driven presence
+ *  mirror (`computer/presence/mirror.ts`, through `host/computer-pill.ts`). */
+export type ComputerUseSnapshotSource = ComputerPresenceSource;
+
+export function createComputerUseOverlay(
+  controls: ComputerUseOverlayControls,
+  locale = 'en',
+  seams: ComputerUseOverlaySeams = {},
+  source: ComputerUseSnapshotSource = computerUseCoordinator
+): ComputerUseOverlay {
+  // GNOME Wayland: a client window cannot refuse focus, so no Electron window may exist while an agent drives.
+  const gnome = Boolean(seams.indicator) || usesGnomeHelper();
+  const indicator = seams.indicator ?? (gnome ? createGnomeIndicator(locale) : null);
+  const cursorOverlay = gnome ? { dispose(): void {} } : createComputerUseCursorOverlay(source);
+  let disposed = false;
+  let latestSnapshot: ComputerUseSnapshot = source.snapshot();
+  let latestPresentation = computerUseOverlayPresentation(latestSnapshot, locale);
+  /** Pending re-assert of the bounds that a first show may have shifted. */
+  let settleTimer: NodeJS.Timeout | null = null;
+  let renderRevision = 0;
+  const controller = createComputerOverlayController(controls, () => {
+    if (!disposed) scheduleRender();
+  });
+  const windows = createOverlayWindows({
+    locale,
+    controls,
+    controller,
+    presentation: () => latestPresentation,
+    isDisposed: () => disposed,
+    requestRender: () => scheduleRender(),
+  });
+  const fade = createOverlayFade({
+    liveEntries: windows.liveEntries,
+    visible: () => latestPresentation.visible,
+    onHidden: () => {
+      setComputerUsePillShown(false);
+      armIdleRetire();
+    },
+  });
+
+  let retireTimer: NodeJS.Timeout | null = null;
+  const cancelIdleRetire = (): void => {
+    if (retireTimer) clearTimeout(retireTimer);
+    retireTimer = null;
+  };
+  function armIdleRetire(): void {
+    // One timer per hidden stretch: a repeated hide report must not postpone it.
+    if (retireTimer || disposed) return;
+    retireTimer = setTimeout(() => {
+      retireTimer = null;
+      if (!disposed && !latestPresentation.visible) windows.destroyAll();
+    }, OVERLAY_IDLE_RETIRE_MS);
+    retireTimer.unref?.();
+  }
+
+  const stop = (): void => {
+    void controller.invoke('stop', latestPresentation.sessionIds);
+  };
+
+  // Windows applies DPI and frame correction to a transparent window only after its first show.
+  const settleShownBounds = (): void => {
+    if (settleTimer) return;
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      if (disposed) return;
+      windows.repositionAll(true);
+    }, 0);
+    settleTimer.unref?.();
+  };
+
+  const helperReady =
+    seams.helperReady ??
+    (async (): Promise<boolean> => (await getLinuxComputerReadiness()).capabilities.windows.state === 'ready');
+
+  const render = async (): Promise<void> => {
+    stopShortcut.ensure();
+    const currentRender = ++renderRevision;
+    const revision = latestSnapshot.revision;
+    const presentation = computerUseOverlayPresentation(latestSnapshot, locale, {
+      ...controller.state(),
+      shortcutUnavailable: stopShortcut.unavailable(),
+    });
+    latestPresentation = presentation;
+    if (presentation.visible) cancelIdleRetire();
+    const shellDraws = indicator ? await helperReady() : false;
+    // Disposal may have happened while readiness was pending: nothing below
+    // may run, or it would set presence that no subscription is left to clear.
+    if (disposed) return;
+    if (indicator && shellDraws) {
+      if (currentRender !== renderRevision) return;
+      windows.forgetRendered();
+      fade.hideAll();
+      // The shell draws this pill; claim its slot for the remote pill too.
+      if (presentation.visible) setComputerUsePillShown(true, 'shell');
+      await indicator.show(presentation);
+      if (currentRender === renderRevision && !presentation.visible) setComputerUsePillShown(false, 'shell');
+      return;
+    }
+    if (!presentation.visible) {
+      windows.forgetRendered();
+      fade.hideAll();
+      return;
+    }
+    fade.keepShown();
+    // Claim the top slot before the pill appears, so a remote pill already
+    // there steps below rather than being drawn over.
+    setComputerUsePillShown(true);
+    await windows.syncToDisplays();
+    if (disposed) return;
+    if (currentRender !== renderRevision) return;
+    if (latestSnapshot.revision !== revision) {
+      scheduleRender();
+      return;
+    }
+    windows.repositionAll();
+    const entries = windows.liveEntries();
+    const appearing = entries.filter((entry) => !entry.window.isVisible());
+    await renderComputerOverlayWindows(
+      entries,
+      presentation,
+      currentRender,
+      () =>
+        !disposed &&
+        currentRender === renderRevision &&
+        latestSnapshot.revision === revision &&
+        latestPresentation.visible
+    );
+    if (appearing.some((entry) => !entry.window.isDestroyed() && entry.window.isVisible())) settleShownBounds();
+  };
+
+  /** This overlay is the user's only signal that an agent is driving their
+   * desktop, so a render that dies must not vanish without a trace. */
+  const scheduleRender = (): void => {
+    void render().catch((error) => {
+      console.warn('[computer-overlay] render_failed', errorMessage(error));
+    });
+  };
+
+  const stopShortcut = createStopShortcut(
+    () => {
+      // The pill leaves between commands, but a turn that used the computer can
+      // still use it again: the emergency Stop reaches every such session.
+      const active =
+        latestPresentation.visible ||
+        latestPresentation.sessionIds.length > 0 ||
+        latestSnapshot.userControlActive ||
+        latestSnapshot.cleanupState !== 'ready';
+      if (active) stop();
+    },
+    () => disposed
+  );
+  stopShortcut.ensure();
+  const unsubscribe = source.subscribe((snapshot) => {
+    if (latestSnapshot.userControlActive && !snapshot.userControlActive) windows.resetRendererFailures();
+    latestSnapshot = snapshot;
+    if (!snapshot.userControlActive && snapshot.cleanupState === 'ready') controller.clearResolvedError();
+    scheduleRender();
+  });
+  const onDisplaysChanged = (): void => {
+    if (disposed) return;
+    if (latestPresentation.visible) {
+      // Visible: create windows for new displays and reposition existing ones.
+      scheduleRender();
+      return;
+    }
+    // Hidden: windows for new displays are created lazily on the next visible render.
+    windows.dropWindowsForMissingDisplays(screen.getAllDisplays());
+    windows.repositionAll();
+  };
+  screen.on('display-metrics-changed', onDisplaysChanged);
+  screen.on('display-added', onDisplaysChanged);
+  screen.on('display-removed', onDisplaysChanged);
+
+  return {
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      unsubscribe();
+      fade.dispose();
+      cancelIdleRetire();
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = null;
+      screen.removeListener('display-metrics-changed', onDisplaysChanged);
+      screen.removeListener('display-added', onDisplaysChanged);
+      screen.removeListener('display-removed', onDisplaysChanged);
+      stopShortcut.dispose();
+      indicator?.dispose();
+      windows.destroyAll();
+      setComputerUsePillShown(false);
+      setComputerUsePillShown(false, 'shell');
+      cursorOverlay.dispose();
+    },
+  };
+}

@@ -1,0 +1,12 @@
+[package]
+name = "easyhub-askpass"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "easyhub-askpass"
+path = "src/main.rs"

@@ -1,0 +1,84 @@
+/* Desktop layer 05 — desktop-body layout, pane fences, side-panel toggles.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+.desktop-body {
+  position: relative;
+  z-index: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 0;
+  overflow: hidden;
+  /* Flat layout: panels sit flush — no floating gaps —
+     and hairlines carry the structure. The top line lives here (not on the
+     topbar) so the Windows caption overlay cannot cover it. */
+  padding: 0;
+  border-top: 1px solid var(--mx-border-structure);
+  background: var(--mx-window-band);
+}
+/* Layout-transparent on PC at every width: the Activity Rail stays docked and
+   only the side panel floats at ≤760px (shell-overrides.css). The phone shell
+   promotes this group into one physical drawer (07-mobile-chrome.css), so its
+   rail and session panel can never expose separate first-frame geometry. */
+.sidebar-drawer-frame {
+  display: contents;
+}
+/* UI chrome is not selectable text: double-clicking menus would leave
+   selection marks on them. Content surfaces — transcript, composer — stay
+   selectable. */
+.sidebar.session-sidebar,
+.workspace-tabs-shell,
+.bottom-panel-tabs,
+.workspace-empty {
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Pane selection fence (PaneWorkspace marks the pane a drag began in): the
+   browser keeps ONE Selection for the whole document, so dragging out of a
+   pane would paint every row it passes over. While the pointer
+   is down, the other panes stop accepting selection — the same boundary VS
+   Code's editor groups keep. Cross-pane selection is the deliberate cost. */
+:root[data-pane-selecting] .pane-leaf:not([data-selecting]) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Transcript drag fence. When the pointer leaves the transcript, Chromium
+   sends the range's moving end to the nearest selectable position in DOM
+   order — with the composer frozen that was whatever text came after it, so the cursor lost its place. With NOTHING
+   else selectable for the gesture the only candidates left are the transcript's own rows, so a drag below clamps
+   to its last row and a drag above to its first; native autoscroll then
+   reveals the rest. Typing in the composer is unaffected (button up). */
+:root[data-transcript-selecting] body {
+  user-select: none;
+  -webkit-user-select: none;
+}
+:root[data-transcript-selecting] [data-transcript-selection-root] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+/* Desktop side-panel toggles commit their FINAL layout synchronously in one
+   frame — workbench grammar. No snapshots, no
+   interpolation: crossfading old/new text left afterimages and font shimmer
+   over the reflowing workspace. Mobile sheets keep their overlay slide via
+   --mx-sheet-motion because they never reflow the workspace. */
+.main-panel {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  background: var(--mx-workspace-sheet);
+}
+/* Desktop panes keep their declared floors. If the window or a nested split
+   cannot hold every floor, scroll the workbench instead of silently shrinking
+   the sidebar, workspace, dock, or editor groups below their contracts. */
+@media (min-width: 761px) {
+  .desktop-body {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .main-panel {
+    flex: 1 1 var(--desktop-workspace-min-width, 360px);
+    min-width: 0;
+    max-width: none;
+    overflow: auto;
+  }
+}

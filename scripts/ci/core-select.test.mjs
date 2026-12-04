@@ -1,0 +1,580 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync, lstatSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname, relative } from 'node:path';
+import test from 'node:test';
+
+import { SYSTEMS, selectCore, TESTS_PER_LEG } from './core-select.mjs';
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'core-select-')));
+test.after(() => {
+  assert.equal(realpathSync(dirname(root)), realpathSync(tmpdir()));
+  assert.equal(lstatSync(root).isSymbolicLink(), false);
+  rmSync(root, { recursive: true, force: true });
+});
+
+function file(path, text) {
+  const full = join(root, path);
+  assert.ok(!relative(root, full).startsWith('..'));
+  mkdirSync(join(full, '..'), { recursive: true });
+  writeFileSync(full, text);
+}
+const tests = (n) => Array.from({ length: n }, (_, i) => `#[test]\nfn t${i}() {}\n`).join('');
+const crate = (name, deps = []) => ({
+  name,
+  manifest_path: join(root, 'native/core/crates', name, 'Cargo.toml'),
+  dependencies: deps.map((dep) => ({ name: dep })),
+  targets: name === 'easyhub-relay' ? [{ kind: ['test'], 'required-features': ['test-support'] }] : [],
+});
+const metadata = {
+  packages: [
+    crate('alpha'),
+    crate('beta', ['alpha']),
+    crate('gamma', ['beta', 'serde']),
+    crate('delta'),
+    crate('easyhub-workspace-hack'),
+  ],
+};
+file('native/core/crates/alpha/src/lib.rs', tests(3));
+file('native/core/crates/alpha/tests/it.rs', tests(2));
+file('native/core/crates/beta/src/lib.rs', tests(1));
+file('native/core/crates/beta/tests/wire.rs', 'let p = root.join("benchmarks").join("recorded").join("wire.json");\n');
+file(
+  'native/core/crates/gamma/src/lib.rs',
+  'const RULES: &str = include_str!("../../../../../src/defaults/rules.json");\n'
+);
+file('native/core/crates/delta/src/lib.rs', '#[tokio::test]\nasync fn d() {}\n');
+file(
+  'native/core/crates/delta/src/fixtures_tests.rs',
+  'let dir = base.join("fixtures/delta-set");\n#[test]\nfn f() {}\n'
+);
+file('native/core/crates/easyhub-workspace-hack/src/lib.rs', '');
+
+const select = (changed, extra = {}) => selectCore({ root, changed, metadata, ...extra });
+const packages = (result) => result.core_packages.split(' ').filter(Boolean);
+
+test('a changed library selects its crate and every crate that depends on it, through the chain', () => {
+  const result = select(['native/core/crates/alpha/src/lib.rs']);
+  assert.equal(result.core_scope, 'packages');
+  assert.deepEqual(packages(result), ['alpha', 'beta', 'gamma']);
+  assert.equal(result.core_archive_args, '-p alpha -p beta -p gamma');
+  assert.equal(result.core_filter, 'package(=alpha) | package(=beta) | package(=gamma)');
+});
+
+test('a changed leaf crate selects only itself', () => {
+  assert.deepEqual(packages(select(['native/core/crates/gamma/src/lib.rs'])), ['gamma']);
+});
+
+test('test changes propagate because a tests path is not exclusive ownership proof', () => {
+  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/it.rs'])), ['alpha', 'beta', 'gamma']);
+  assert.deepEqual(packages(select(['native/core/crates/delta/src/fixtures_tests.rs'])), ['delta']);
+});
+
+test("a crate's manifest is not a test-only file: it reaches the crates above", () => {
+  assert.deepEqual(packages(select(['native/core/crates/beta/Cargo.toml'])), ['beta', 'gamma']);
+});
+
+test('shared fixtures and product inputs select all even when a literal reader is known', () => {
+  for (const path of [
+    `native/core/${'fixtures'}/delta-set/golden.json`,
+    'benchmarks/token-lang/suite.json',
+    'src/defaults/rules.json',
+  ])
+    assert.equal(select([path]).core_scope, 'all');
+});
+
+test('a fixture or product file no crate names selects the whole workspace, never nothing', () => {
+  for (const path of [
+    `native/core/${'fixtures'}/orphan/x.json`,
+    'src/unread/file.mjs',
+    'packages/protocol/src/index.ts',
+    'apps/relay/deploy/coturn/turnserver.conf',
+    'apps/desktop/src/shared/native-ui-catalogs.json',
+  ]) {
+    const result = select([path]);
+    assert.equal(result.core_scope, 'all', path);
+    assert.equal(result.core_archive_args, '--workspace');
+    assert.equal(result.core_filter, 'all()');
+    assert.equal(result.core_packages, '');
+  }
+});
+
+test("the build's own inputs and the gate itself reach every crate", () => {
+  for (const path of [
+    'native/core/Cargo.lock',
+    'native/core/Cargo.toml',
+    'native/core/.config/nextest.toml',
+    'native/core/.cargo/config.toml',
+    'native/core/build-support/dev_only.rs',
+    'native/core/crates/easyhub-workspace-hack/Cargo.toml',
+    'rust-toolchain.toml',
+    '.github/workflows/release-gate.yml',
+    '.github/actions/install-nextest/action.yml',
+    'scripts/ci/core-select.mjs',
+  ]) {
+    assert.equal(select([path]).core_scope, 'all', path);
+  }
+});
+
+test('a Node or benchmark test file outside the crates selects no archive build', () => {
+  for (const path of [
+    'scripts/ci/core-select.test.mjs',
+    'scripts/rust-core/tree-helper.test.mjs',
+    'src/runtime/x.test.mjs',
+    'benchmarks/token-lang/measure-exec.test.mjs',
+    'benchmarks/terminal-bench-2.1/harness/tests/test_x.py',
+  ])
+    assert.equal(select([path]).core_build, false, path);
+  assert.equal(select(['benchmarks/token-lang/fixture.json']).core_scope, 'all');
+});
+
+test('the standalone nextest config does not select workspace builds or tests', () => {
+  const config = 'native/.config/nextest-standalone.toml';
+  assert.equal(select([config]).core_build, false);
+  assert.deepEqual(packages(select([config, 'native/core/crates/delta/src/lib.rs'])), ['delta']);
+});
+
+test('a path outside the core inputs selects no core job, on a pull request and on a push', () => {
+  for (const path of [
+    'docs/internal/plan.md',
+    'apps/desktop/src/renderer/app.tsx',
+    'apps/relay/server.mjs',
+    '.github/workflows/mobile-ios.yml',
+    'CHANGELOG.md',
+    'removed-shared-input.json',
+  ]) {
+    const result = select([path]);
+    assert.equal(result.core_scope, 'none', path);
+    assert.equal(result.core_build, false);
+    assert.deepEqual(JSON.parse(result.core_systems), []);
+  }
+});
+
+test('outside the full gate the core runs on Linux: the crates a change can affect, every crate for an input outside them', () => {
+  for (const [path, scope] of [
+    ['native/core/crates/delta/src/lib.rs', 'packages'],
+    ['src/defaults/rules.json', 'all'],
+    ['rust-toolchain.toml', 'all'],
+  ]) {
+    const result = select([path]);
+    assert.equal(result.core_scope, scope, path);
+    assert.deepEqual(JSON.parse(result.core_systems), ['linux']);
+    assert.deepEqual([result.core_macos, result.core_windows], [false, false]);
+    assert.deepEqual(JSON.parse(result.build_matrix_linux).include, [{ os: 'linux', runner: 'ubuntu-22.04' }]);
+    assert.deepEqual(
+      JSON.parse(result.core_real_matrix).include.map((entry) => entry.os),
+      ['linux']
+    );
+  }
+  assert.deepEqual(packages(select(['native/core/crates/delta/src/lib.rs'])), ['delta']);
+});
+
+test('clippy and the plain compile run where the archive is built; doctests only for the doctest packages the selection holds', () => {
+  file('native/core/crates/easyhub-core-api/src/lib.rs', '/// ```\n/// assert!(true);\n/// ```\npub fn f() {}\n');
+  const withDoc = { packages: [...metadata.packages, crate('easyhub-core-api', ['alpha'])] };
+  const lint = (result) => JSON.parse(result.lint_matrix).include.map((entry) => entry.os);
+  assert.deepEqual(lint(select(['native/core/crates/delta/src/lib.rs'], { metadata: withDoc })), ['linux']);
+  assert.deepEqual(lint(select([], { all: true, metadata: withDoc })), ['linux', 'macos', 'windows']);
+  assert.deepEqual(lint(select(['docs/notes.md'], { metadata: withDoc })), []);
+  assert.deepEqual(
+    JSON.parse(select(['native/core/crates/delta/src/lib.rs'], { metadata: withDoc }).core_doctests),
+    []
+  );
+  assert.deepEqual(JSON.parse(select(['native/core/crates/alpha/src/lib.rs'], { metadata: withDoc }).core_doctests), [
+    'easyhub-core-api',
+  ]);
+  assert.deepEqual(JSON.parse(select([], { all: true, metadata: withDoc }).core_doctests), ['easyhub-core-api']);
+  rmSync(join(root, 'native/core/crates/easyhub-core-api'), { recursive: true });
+});
+
+test("a stored program's key moves with the inputs its build compiles, and with no other crate", () => {
+  const where = realpathSync(mkdtempSync(join(tmpdir(), 'core-store-')));
+  try {
+    const member = (name, deps = []) => ({
+      name,
+      manifest_path: join(where, 'native/core/crates', name, 'Cargo.toml'),
+      dependencies: deps.map(([dep, kind = null]) => ({ name: dep, kind })),
+    });
+    const meta = {
+      packages: [
+        member('easyhub-cli', [['alpha'], ['codegen', 'build'], ['probe', 'dev']]),
+        member('easyhub-relay'),
+        member('alpha'),
+        member('codegen'),
+        member('probe'),
+        member('named'),
+        member('zeta'),
+      ],
+    };
+    for (const crate of meta.packages) {
+      const dir = join(where, 'native/core/crates', crate.name, 'src');
+      mkdirSync(dir, { recursive: true });
+      // a real reach into `named`; `zeta` only named in a comment and a string
+      const cli =
+        '// like native/core/crates/zeta\nconst PAGE: &str = include_str!("../../named/page.html");\nconst NAME: &str = "crates/zeta";\n' +
+        'const MANIFEST: &str = include_str!("../../../../../src/runtime/manifest.json");\n';
+      writeFileSync(join(dir, 'lib.rs'), crate.name === 'easyhub-cli' ? cli : '');
+    }
+    // a reach from a test file the program's build does not compile
+    mkdirSync(join(where, 'native/core/crates/alpha/tests'), { recursive: true });
+    writeFileSync(join(where, 'native/core/crates/alpha/tests/it.rs'), '#[path = "../../zeta/src/lib.rs"] mod zeta;\n');
+    // a crate outside the workspace (not in `cargo metadata`), built from a standalone tool's sources
+    const write = (path, text) => {
+      mkdirSync(join(where, path, '..'), { recursive: true });
+      writeFileSync(join(where, path), text);
+    };
+    write('native/core/Cargo.toml', '[workspace.dependencies]\nshim = { path = "crates/shim" }\n');
+    write('native/core/crates/easyhub-cli/Cargo.toml', '[dependencies]\nshim.workspace = true\n');
+    write('native/core/crates/shim/Cargo.toml', '[lib]\npath = "../../../easyhub-tool/src/lib.rs"\n');
+    write('native/core/crates/shim/build.rs', '');
+    write('native/easyhub-tool/src/lib.rs', 'mod inner;\n');
+    write('native/easyhub-tool/src/inner.rs', '');
+    const files = [
+      'native/core/Cargo.toml',
+      'native/core/crates/easyhub-cli/Cargo.toml',
+      'native/core/crates/shim/Cargo.toml',
+      'native/core/crates/shim/build.rs',
+      'native/easyhub-tool/src/lib.rs',
+      'native/easyhub-tool/src/inner.rs',
+      ...meta.packages.map((crate) => `native/core/crates/${crate.name}/src/lib.rs`),
+      'native/core/crates/alpha/tests/it.rs',
+      'native/core/Cargo.lock',
+      'src/runtime/manifest.json',
+      'src/runtime/unread.json',
+      'scripts/ci/gate.mjs',
+      'docs/notes.md',
+    ];
+    const stage = (changed = '') =>
+      files.map((path, i) => `100644 ${(path === changed ? 'f' : String(i % 10)).repeat(40)} 0\t${path}`);
+    const keys = (changed) => selectCore({ root: where, changed: [], metadata: meta, stage: stage(changed) });
+    const base = keys();
+    assert.notEqual(base.store_key_easyhubd, base.store_key_easyhubd_dev);
+    for (const path of [
+      'native/core/crates/alpha/src/lib.rs',
+      'native/core/crates/codegen/src/lib.rs',
+      'native/core/crates/named/src/lib.rs',
+      'native/core/Cargo.lock',
+      'src/runtime/manifest.json',
+      'native/core/crates/shim/build.rs',
+      'native/easyhub-tool/src/lib.rs',
+      'native/easyhub-tool/src/inner.rs',
+    ])
+      assert.notEqual(keys(path).store_key_easyhubd, base.store_key_easyhubd, path);
+    assert.equal(keys('native/easyhub-tool/src/inner.rs').store_key_relay, base.store_key_relay);
+    // a dev-dependency, a crate the build does not reach, a core input no compiled source reads, this gate's scripts
+    for (const path of [
+      'native/core/crates/probe/src/lib.rs',
+      'native/core/crates/zeta/src/lib.rs',
+      'src/runtime/unread.json',
+      'scripts/ci/gate.mjs',
+      'docs/notes.md',
+    ])
+      assert.equal(keys(path).store_key_easyhubd, base.store_key_easyhubd, path);
+    assert.equal(keys('src/runtime/manifest.json').store_key_relay, base.store_key_relay, 'the relay reads no manifest');
+    assert.equal(keys('native/core/crates/alpha/src/lib.rs').store_key_relay, base.store_key_relay);
+    assert.equal(select([]).store_key_easyhubd, undefined, 'no key without the tracked files');
+  } finally {
+    rmSync(where, { recursive: true, force: true });
+  }
+});
+
+test('the full gate (a call, a manual full run) selects every crate on the three systems whatever changed', () => {
+  const result = select([], { all: true });
+  assert.equal(result.core_scope, 'all');
+  assert.equal(result.core_tests, 3 + 2 + 1 + 1 + 1 + 0);
+  assert.deepEqual(JSON.parse(result.core_systems), ['linux', 'macos', 'windows']);
+  assert.deepEqual([result.core_macos, result.core_windows], [true, true]);
+  // Linux's and macOS's archives are one build on one runner each; Windows builds in the job that tests
+  for (const os of ['linux', 'macos'])
+    assert.deepEqual(
+      JSON.parse(result[`build_matrix_${os}`]).include.map((entry) => entry.os),
+      [os]
+    );
+  assert.equal(result.windows_build, 'windows-2022');
+  // a system whose own build runner is online builds its archive there, and easyhub-m4-gate never builds an archive
+  const buildRunners = (ownMachines) => {
+    const run = select([], { all: true, ownMachines });
+    return [
+      ...['linux', 'macos'].map((os) => JSON.parse(run[`build_matrix_${os}`]).include[0].runner),
+      run.windows_build,
+    ];
+  };
+  assert.deepEqual(buildRunners([]), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
+  assert.deepEqual(buildRunners(['easyhub-m4-gate']), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
+  assert.deepEqual(buildRunners(['easyhub-m4-build']), ['ubuntu-22.04', 'easyhub-m4-build', 'windows-2022']);
+  assert.deepEqual(buildRunners(['easyhub-pc', 'easyhub-m4-build', 'another']), [
+    'ubuntu-22.04',
+    'easyhub-m4-build',
+    'easyhub-pc',
+  ]);
+  assert.deepEqual(buildRunners(['easyhub-pc2']), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
+  assert.deepEqual(buildRunners(['easyhub-pc-linux']), ['easyhub-pc-linux', 'macos-15', 'windows-2022']);
+  assert.deepEqual([...new Set(JSON.parse(result.test_matrix_macos).include.map((leg) => leg.runner))], ['macos-15']);
+  // macOS gate jobs split across easyhub-m4-build (archive build, tests, pg), easyhub-m4-build2 (lint, side),
+  // and easyhub-m4-gate (core-real only, so waiting for arm64 easyhubd cannot deadlock easyhub-m4-build2)
+  const macRunners = (ownMachines) => {
+    const run = select([], { all: true, ownMachines });
+    const of = (matrix) => JSON.parse(run[matrix]).include.find((entry) => entry.os === 'macos').runner;
+    return [run.macos_gate, run.macos_side, of('lint_matrix'), of('core_real_matrix')];
+  };
+  assert.deepEqual(macRunners([]), ['macos-15', 'macos-15', 'macos-15', 'macos-15']);
+  assert.deepEqual(macRunners(['easyhub-m4-gate']), ['macos-15', 'macos-15', 'macos-15', 'easyhub-m4-gate']);
+  assert.deepEqual(macRunners(['easyhub-m4-gate', 'easyhub-m4-build', 'easyhub-m4-build2', 'easyhub-pc']), [
+    'easyhub-m4-build',
+    'easyhub-m4-build2',
+    'easyhub-m4-build2',
+    'easyhub-m4-gate',
+  ]);
+  assert.deepEqual(macRunners(['easyhub-m4-build']), ['easyhub-m4-build', 'macos-15', 'macos-15', 'macos-15']);
+  assert.deepEqual(macRunners(['easyhub-m4-build2']), [
+    'macos-15',
+    'easyhub-m4-build2',
+    'easyhub-m4-build2',
+    'macos-15',
+  ]);
+  // an online test runner takes its system's tests in one leg, on the machine that built the archive
+  const onOwn = select([], { all: true, ownMachines: ['easyhub-pc', 'easyhub-m4-build'] });
+  assert.deepEqual(
+    JSON.parse(onOwn.test_matrix_macos).include.map((leg) => [leg.runner, leg.part, leg.of]),
+    [['easyhub-m4-build', 1, 1]]
+  );
+  // a release commit whose base passed the full gate: no crate, and the shipped easyhubd of every system
+  const shipped = select([], { shipped: true });
+  assert.deepEqual(
+    [shipped.core, shipped.core_build, shipped.easyhubd_linux, shipped.easyhubd_windows],
+    [false, false, false, false]
+  );
+  assert.deepEqual(
+    JSON.parse(shipped.core_real_matrix).include.map((entry) => entry.os),
+    ['linux', 'macos', 'windows']
+  );
+  // Windows builds and tests in one job, on the PC while it is on
+  assert.equal(onOwn.windows_build, 'easyhub-pc');
+  assert.equal(select([], { all: true, ownMachines: ['easyhub-m4-build'] }).windows_build, 'windows-2022');
+  assert.deepEqual([...new Set(JSON.parse(onOwn.test_matrix_linux).include.map((leg) => leg.runner))], ['ubuntu-22.04']);
+  assert.deepEqual(
+    JSON.parse(result.core_real_matrix).include.map((entry) => `${entry.os}:${entry.target}`),
+    ['linux:x86_64-unknown-linux-gnu', 'macos:aarch64-apple-darwin', 'windows:x86_64-pc-windows-msvc']
+  );
+  assert.equal(result.core_pg_macos, false, 'the fixture holds no Postgres crate');
+});
+
+test("the standalone native tools are the core's crates of the same name", () => {
+  const withSpawn = {
+    packages: [...metadata.packages, crate('easyhub-spawn'), crate('user', ['easyhub-spawn'])],
+  };
+  file('native/core/crates/easyhub-spawn/src/lib.rs', '');
+  file('native/core/crates/user/src/lib.rs', '');
+  const result = selectCore({ root, changed: ['native/easyhub-spawn/src/lib.rs'], metadata: withSpawn });
+  assert.deepEqual(packages(result), ['easyhub-spawn', 'user']);
+  assert.equal(
+    selectCore({ root, changed: ['native/easyhub-spawn/tests/atomic_job.rs'], metadata: withSpawn }).core_scope,
+    'all'
+  );
+});
+
+test("the relay's test-support feature is named only when the relay is built", () => {
+  const withRelay = { packages: [...metadata.packages, crate('easyhub-relay')] };
+  file('native/core/crates/easyhub-relay/src/lib.rs', '');
+  assert.equal(
+    selectCore({ root, changed: ['native/core/crates/easyhub-relay/src/lib.rs'], metadata: withRelay }).core_features,
+    'easyhub-relay/test-support'
+  );
+  assert.equal(
+    selectCore({ root, changed: ['native/core/crates/delta/src/lib.rs'], metadata: withRelay }).core_features,
+    ''
+  );
+  assert.equal(
+    selectCore({ root, changed: [], all: true, metadata: withRelay }).core_features,
+    'easyhub-relay/test-support'
+  );
+});
+
+// Windows has no legs: one job builds and tests there.
+const legsOf = (result) =>
+  Object.fromEntries(
+    SYSTEMS.filter((system) => system.maxLegs).map((system) => [
+      system.os,
+      JSON.parse(result[`test_matrix_${system.os}`]).include.map((leg) => `${leg.os}:${leg.part}/${leg.of}`),
+    ])
+  );
+
+test('every system the product ships on gets its own test matrix with as many legs as the tests need', () => {
+  const small = select(['native/core/crates/delta/src/lib.rs']);
+  assert.equal(small.core_build, true);
+  // a pull request tests on Linux
+  assert.deepEqual(legsOf(small), { linux: ['linux:1/1'], macos: [] });
+  assert.deepEqual(legsOf(select([], { all: true })), {
+    linux: ['linux:1/1'],
+    macos: ['macos:1/1'],
+  });
+
+  // Enough tests for three legs on each system (Linux takes 3,000 a leg, macOS 4,000), and for more than the most a run has:
+  // macOS stops at three, Linux at six.
+  file('native/core/crates/delta/src/many.rs', tests(TESTS_PER_LEG * 2 + 1));
+  const three = legsOf(select([], { all: true }));
+  assert.deepEqual([three.linux.length, three.macos.length], [3, 3]);
+  file('native/core/crates/delta/src/more.rs', tests(TESTS_PER_LEG * 5));
+  const big = legsOf(select([], { all: true }));
+  assert.deepEqual(big.linux, ['linux:1/6', 'linux:2/6', 'linux:3/6', 'linux:4/6', 'linux:5/6', 'linux:6/6']);
+  assert.deepEqual(big.macos, ['macos:1/3', 'macos:2/3', 'macos:3/3']);
+  rmSync(join(root, 'native/core/crates/delta/src/many.rs'));
+  rmSync(join(root, 'native/core/crates/delta/src/more.rs'));
+});
+
+const daemons = (result) => ['linux', 'windows'].filter((os) => result[`easyhubd_${os}`]);
+
+test('an empty diff still builds the Linux daemon needed by desktop replay, and no archive', () => {
+  assert.deepEqual(JSON.parse(select([]).easyhubd_matrix_linux).include, []);
+  const result = select([], { easyhubdDev: true });
+  assert.equal(result.core, false);
+  assert.equal(result.core_build, false);
+  assert.deepEqual(daemons(result), ['linux']);
+  assert.deepEqual(JSON.parse(result.easyhubd_matrix_linux).include, [
+    { os: 'linux', runner: 'ubuntu-22.04', exe: '' },
+  ]);
+  assert.deepEqual(
+    JSON.parse(select([], { easyhubdDev: true, ownMachines: ['easyhub-pc'] }).easyhubd_matrix_linux).include,
+    [{ os: 'linux', runner: 'ubuntu-22.04', exe: '' }]
+  );
+  assert.deepEqual(
+    JSON.parse(select([], { easyhubdDev: true, ownMachines: ['easyhub-pc-linux'] }).easyhubd_matrix_linux).include,
+    [{ os: 'linux', runner: 'easyhub-pc-linux', exe: '' }]
+  );
+  // When core-build-linux already takes easyhub-pc-linux, easyhubd-linux stays on ubuntu-22.04 so neither queues
+  const partialOnOwn = select(['native/core/crates/delta/src/lib.rs'], {
+    easyhubdDev: true,
+    ownMachines: ['easyhub-pc-linux'],
+  });
+  assert.deepEqual(JSON.parse(partialOnOwn.build_matrix_linux).include, [
+    { os: 'linux', runner: 'easyhub-pc-linux' },
+  ]);
+  assert.deepEqual(JSON.parse(partialOnOwn.easyhubd_matrix_linux).include, [
+    { os: 'linux', runner: 'ubuntu-22.04', exe: '' },
+  ]);
+  const fullOnOwn = select([], { all: true, easyhubdDev: true, ownMachines: ['easyhub-pc-linux'] });
+  assert.deepEqual(JSON.parse(fullOnOwn.build_matrix_linux).include, [{ os: 'linux', runner: 'easyhub-pc-linux' }]);
+  assert.deepEqual(JSON.parse(fullOnOwn.easyhubd_matrix_linux).include, [
+    { os: 'linux', runner: 'ubuntu-22.04', exe: '' },
+  ]);
+  assert.deepEqual(legsOf(result), { linux: [], macos: [] });
+  assert.deepEqual(daemons(select([])), []);
+});
+
+test('the Windows boot asks for the Windows dev daemon alone, beside the archive when there is one', () => {
+  assert.deepEqual(JSON.parse(select([]).easyhubd_matrix_windows).include, []);
+  const hosted = select([], { easyhubdWindows: true });
+  assert.deepEqual(daemons(hosted), ['windows']);
+  assert.deepEqual(JSON.parse(hosted.easyhubd_matrix_windows).include, [
+    { os: 'windows', runner: 'windows-2022', exe: '.exe' },
+  ]);
+  assert.deepEqual(JSON.parse(select([], { easyhubdWindows: true, ownMachines: ['easyhub-pc-linux'] }).easyhubd_matrix_windows).include, [
+    { os: 'windows', runner: 'windows-2022', exe: '.exe' },
+  ]);
+  assert.deepEqual(JSON.parse(select([], { easyhubdWindows: true, ownMachines: ['easyhub-pc', 'easyhub-pc2'] }).easyhubd_matrix_windows).include, [
+    { os: 'windows', runner: 'windows-2022', exe: '.exe' },
+  ]);
+  // core-tests-windows builds on easyhub-pc; the dev daemon stays hosted, and easyhub-pc2 builds release easyhubd alone
+  const fullOnOwn = select([], { all: true, easyhubdWindows: true, ownMachines: ['easyhub-pc', 'easyhub-pc2'] });
+  assert.equal(fullOnOwn.windows_build, 'easyhub-pc');
+  assert.deepEqual(JSON.parse(fullOnOwn.easyhubd_matrix_windows).include, [
+    { os: 'windows', runner: 'windows-2022', exe: '.exe' },
+  ]);
+  const both = select(['native/core/crates/delta/src/lib.rs'], { easyhubdWindows: true });
+  assert.equal(both.core_build, true);
+  assert.deepEqual(daemons(both), ['windows']);
+});
+
+test('an archive with the entry tests selects core-entry and the Linux dev daemon without either slow Node lane', () => {
+  file('native/core/crates/easyhub-entry/tests/node_free.rs', '#[test]\n#[ignore]\nfn entry() {}\n');
+  const withEntry = { packages: [...metadata.packages, crate('easyhub-entry')] };
+  const nextest = select(['.github/actions/install-nextest/action.yml', 'native/.config/nextest-standalone.toml'], {
+    metadata: withEntry,
+  });
+  assert.deepEqual([nextest.core_entry, daemons(nextest)], [true, ['linux']]);
+  // test legs alone need no daemon: the partitions depend on the archives only
+  const other = select(['native/core/crates/delta/src/lib.rs'], { metadata: withEntry });
+  assert.deepEqual([other.core, other.core_entry, daemons(other)], [true, false, []]);
+});
+
+test('the matrices are what the workflow reads: runner, nextest download name and executable suffix per system', () => {
+  const [linux, macos, windows] = SYSTEMS;
+  assert.deepEqual([linux.runner, linux.nextest, linux.exe], ['ubuntu-22.04', 'linux', '']);
+  assert.deepEqual([macos.runner, macos.nextest, macos.exe], ['macos-15', 'mac', '']);
+  assert.deepEqual([windows.runner, windows.nextest, windows.exe], ['windows-2022', 'windows-tar', '.exe']);
+});
+
+test('a crate that includes another crate test module is selected without a Cargo dependency', () => {
+  file('native/core/crates/delta/src/shared.rs', '#[path = "../../alpha/tests/it.rs"] mod shared;');
+  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/it.rs'])), ['alpha', 'beta', 'delta', 'gamma']);
+  assert.deepEqual(packages(select(['native/core/crates/alpha/tests/deleted.rs'])), [
+    'alpha',
+    'beta',
+    'delta',
+    'gamma',
+  ]);
+});
+
+test('a dev dependency, a test-only reader and a prose mention do not carry a change to further crates', () => {
+  const dev = (name, deps, devDeps) => ({
+    ...crate(name, deps),
+    dependencies: [...deps.map((dep) => ({ name: dep })), ...devDeps.map((dep) => ({ name: dep, kind: 'dev' }))],
+  });
+  // base <- user (normal); base <- probe (dev only) <- above (normal); walker's tests walk base's folder; walker <- top
+  const graph = {
+    packages: [
+      crate('base'),
+      crate('user', ['base']),
+      dev('probe', [], ['base']),
+      crate('above', ['probe']),
+      crate('walker'),
+      crate('top', ['walker']),
+      crate('prose'),
+    ],
+  };
+  for (const name of ['base', 'user', 'probe', 'above', 'walker', 'top'])
+    file(`native/core/crates/${name}/src/lib.rs`, '');
+  file('native/core/crates/walker/tests/guard.rs', 'const LIBRARIES: &[&str] = &["base"];\n');
+  file('native/core/crates/prose/src/lib.rs', '// see base/src/lib.rs\n/// (`base` owns it)\nfn f() {}\n');
+  assert.deepEqual(packages(select(['native/core/crates/base/src/lib.rs'], { metadata: graph })), [
+    'base',
+    'probe',
+    'user',
+    'walker',
+  ]);
+});
+
+test('gated target features and the real worker binary travel with the archive', () => {
+  const worker = crate('easyhub-exthost-worker');
+  worker.targets = [{ kind: ['bin'], 'required-features': ['test-support'] }];
+  file('native/core/crates/easyhub-exthost-worker/src/lib.rs', '');
+  const result = selectCore({
+    root,
+    changed: ['native/core/crates/gamma/src/lib.rs'],
+    metadata: { packages: [...metadata.packages, worker] },
+  });
+  assert.ok(packages(result).includes('easyhub-exthost-worker'));
+  assert.match(result.core_features, /easyhub-exthost-worker\/test-support/);
+});
+
+test('the Postgres-backed tests get a Linux leg per profile whose crate the archive holds, and one macOS job outside a pull request', () => {
+  const withPg = (...names) => {
+    for (const name of names) file(`native/core/crates/${name}/src/lib.rs`, tests(1));
+    return { packages: [...metadata.packages, ...names.map((name) => crate(name))] };
+  };
+  const legs = (result) => JSON.parse(result.core_pg_matrix).include.map((leg) => `${leg.os}:${leg.profile}`);
+  const macos = (result) => [result.core_pg_macos, JSON.parse(result.core_pg_macos_profiles)];
+  const both = withPg('easyhub-services', 'easyhub-app-server-daemon');
+  const all = selectCore({ root, changed: [], all: true, metadata: both });
+  assert.equal(all.core_pg, true);
+  assert.deepEqual(legs(all), ['linux:services-pg', 'linux:pg']);
+  assert.deepEqual(macos(all), [true, ['services-pg', 'pg']]);
+  // a pull request that changes the services crate: its profile on Linux; the daemon is not in the archive; no macOS job
+  const services = selectCore({ root, changed: ['native/core/crates/easyhub-services/src/lib.rs'], metadata: both });
+  assert.deepEqual(legs(services), ['linux:services-pg']);
+  assert.deepEqual(macos(services), [false, []]);
+  // a change elsewhere in the workspace selects neither crate: no Postgres job
+  const other = select(['native/core/crates/delta/src/lib.rs']);
+  assert.deepEqual([other.core_pg, other.core_pg_matrix], [false, '{"include":[]}']);
+  assert.equal(selectCore({ root, changed: [], metadata: both }).core_pg, false);
+});

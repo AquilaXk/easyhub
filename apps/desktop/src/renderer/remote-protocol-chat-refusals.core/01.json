@@ -1,0 +1,234 @@
+{
+  "manifest": {
+    "binary": "easyhubd.exe",
+    "binarySha256": "33576c616f4dcd40ff0368a0de6aa24d7dad2c0061f041603c12358462f60775",
+    "binaryBuilt": "2026-11-30T06:30:28.200Z",
+    "builtFrom": {
+      "sources": 4085,
+      "sourceSha256": "60ced772f4a110dbf84456841d2f0b2b7159d6cd68d7606cad6feafb949bb665"
+    },
+    "recorder": {
+      "remote-protocol-chat-refusals.record.mjs": "8a83b24571295d757d22288df375140a8ac60cb85ad2651addeb8882a714a3e3",
+      "../../../../packages/protocol-client/src/client.ts": "4f18f7e27237e9fa940efdd10759eb220cffcf52f3eb5d8ca627c65464645419",
+      "../main/protocol/service-route.ts": "690a6ca7093920aba55215e7739abc3413870b250c2a1a91a5e1007e88facaf5",
+      "../shared/core-lanes/service-route.ts": "b19b37fd0bc43d42ac4294703fbdeecf10b374c330b189dae9ec3efa95531117",
+      "remote-protocol-chat-abort-live.mjs": "5d10e6876730d0039543bb940897ad5afd37ca62cb0ae313b7aeb3bf3f002c07",
+      "remote-protocol-chat-record-core.mjs": "7e0a168df80f41c6bfcc9187833801a1e0d43575264564337d41d1e9ee717174",
+      "remote-protocol-chat-fixtures.mjs": "ae57c73cc70d9fc8fd4aad854bed0acc4bbb98d1276aabcca24d5327b2f03465",
+      "remote-protocol-chat-abort-procs.mjs": "eb6e2eda5ea17fe03fe9028a7f98bad0333046ac56b31cd290d0c4a300dedf69"
+    },
+    "harness": {
+      "lib/deadline.mjs": "d89fb8c88b96bcb122df03c55964d2fa40d7cd0bbe36325d6ab8aa7878073539",
+      "lib/env.mjs": "82db6eb9fc98ebada1c7c16390f49cd76db69c2e93dd1cc3e08700354acad333",
+      "lib/fake-provider.mjs": "36ee1b6ae07ae493cc4157499549e4d9b6d49fcff04b40b86b10f96e43760497",
+      "lib/pg-version.json": "5e8cca4e89784fde84e58ee38173ac8202f9975ef9295a80dc1570fce8b977fc",
+      "lib/proc.mjs": "55b1e92d2fac78d4e46780f544a2e7d0929f9661bb76e71aac83ae8f238d8979",
+      "lib/scenarios.mjs": "75d46bacf4228ead41af47ef5cbd27b21e06db6ef17de7ef7e85d7f20b42e527",
+      "lib/stage.mjs": "d735f8c50206694c217588f05b8a3c606ce2ba3ad4a248009d8a5d99aa528e3c"
+    },
+    "clientVersion": "1.5.0",
+    "source": "running easyhubd serve, isolated env (the public harness remote-protocol-chat-harness/lib, pinned above), driven over the WebSocket JSON-RPC protocol"
+  },
+  "thread": "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b",
+  "project": "C:\\easyhub-chat-record\\refusals-vAFUBb\\ws\\a",
+  "unregistered": "C:\\easyhub-chat-record\\refusals-vAFUBb\\ws\\never-registered",
+  "cases": [
+    {
+      "name": "abortSession-idle",
+      "call": "abortSession",
+      "args": [
+        "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b",
+        {}
+      ],
+      "request": {
+        "method": "turn/interrupt",
+        "params": {
+          "threadId": "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b"
+        }
+      },
+      "reply": {
+        "result": {
+          "cancelRequested": false,
+          "aborted": false,
+          "restoreText": "",
+          "pastedImages": null,
+          "pastedTexts": null,
+          "discardPastedImages": null,
+          "discardPastedTexts": null,
+          "restoredSubmissionIds": []
+        }
+      }
+    },
+    {
+      "name": "submitToSession-empty",
+      "call": "submitToSession",
+      "args": [
+        "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b",
+        "",
+        {
+          "id": "refusals-empty"
+        }
+      ],
+      "request": {
+        "method": "turn/start",
+        "params": {
+          "threadId": "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b",
+          "input": {
+            "prompt": "",
+            "options": {
+              "clientSubmissionId": "refusals-empty"
+            }
+          }
+        }
+      },
+      "reply": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "reason": "invalidParams",
+            "path": "/input/prompt",
+            "expected": "prompt is invalid."
+          },
+          "message": "invalidParams"
+        }
+      }
+    },
+    {
+      "name": "submitToSession-blank",
+      "call": "submitToSession",
+      "args": [
+        "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b",
+        "   ",
+        {
+          "id": "refusals-blank"
+        }
+      ],
+      "request": {
+        "method": "turn/start",
+        "params": {
+          "threadId": "sess_37444_1796020288597_1796020288597_c94909afc54a4d998a6d12aaa4d8a87b",
+          "input": {
+            "prompt": "   ",
+            "options": {
+              "clientSubmissionId": "refusals-blank"
+            }
+          }
+        }
+      },
+      "reply": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "reason": "invalidParams",
+            "path": "/input/prompt",
+            "expected": "prompt is invalid."
+          },
+          "message": "invalidParams"
+        }
+      }
+    },
+    {
+      "name": "submitNewTask-empty",
+      "call": "submitNewTask",
+      "args": [
+        "",
+        {
+          "id": "refusals-new-empty"
+        },
+        {}
+      ],
+      "request": {
+        "method": "thread/start",
+        "params": {
+          "kind": "task",
+          "draft": {},
+          "initialInput": {
+            "prompt": "",
+            "options": {
+              "clientSubmissionId": "refusals-new-empty"
+            }
+          }
+        }
+      },
+      "reply": {
+        "error": {
+          "code": -32602,
+          "data": {
+            "reason": "invalidParams",
+            "path": "/initialInput/prompt",
+            "expected": "prompt is invalid."
+          },
+          "message": "invalidParams"
+        }
+      }
+    },
+    {
+      "name": "openAgentHome-unknown-agent",
+      "call": "openAgentHome",
+      "args": [
+        "nobody"
+      ],
+      "request": {
+        "method": "agent/home/open",
+        "params": {
+          "agentId": "nobody"
+        }
+      },
+      "reply": {
+        "error": {
+          "code": -32600,
+          "data": {
+            "reason": "domainError",
+            "domain": "agent",
+            "message": "Agent \"nobody\" is not available."
+          },
+          "message": "domainError"
+        }
+      }
+    },
+    {
+      "name": "provideSecretInput-unknown-id",
+      "call": "provideSecretInput",
+      "args": [
+        "secret_abcdefgh12345",
+        "value"
+      ],
+      "request": {
+        "method": "approval/provideSecret",
+        "params": {
+          "requestId": "secret_abcdefgh12345",
+          "secret": "value"
+        }
+      },
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "name": "startProjectTask-unknown",
+      "call": "startProjectTask",
+      "args": [
+        "C:\\easyhub-chat-record\\refusals-vAFUBb\\ws\\never-registered"
+      ],
+      "request": {
+        "method": "project/directory",
+        "params": {
+          "path": "C:\\easyhub-chat-record\\refusals-vAFUBb\\ws\\never-registered",
+          "owner": true
+        }
+      },
+      "reply": {
+        "error": {
+          "code": -32600,
+          "data": {
+            "reason": "domainError",
+            "domain": "workspace",
+            "code": "PROJECT_UNAVAILABLE",
+            "message": "Project is not available."
+          },
+          "message": "domainError"
+        }
+      }
+    }
+  ]
+}

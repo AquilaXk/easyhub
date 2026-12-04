@@ -1,0 +1,41 @@
+{
+  "name": "edit",
+  "title": "Edit",
+  "annotations": {
+    "title": "Edit",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "openWorldHint": false,
+    "compressible": false,
+    "compressibleLossless": true
+  },
+  "description": "Exact replacement in one file. old_string matches once unless replace_all:true (or N same-response calls share old_string with N distinct new_strings, in order). Normalizes EOL/NFC/smart quotes/dashes/NBSP; trims trailing spaces except .md/.mdx/.diff/.patch; whole-line delete drops EOL. Batch independent edits against existing text; keep intervening lines verbatim.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string"
+      },
+      "old_string": {
+        "type": "string",
+        "description": "Target text. Empty only to create/fill empty file; never overwrites."
+      },
+      "new_string": {
+        "type": "string",
+        "description": "Replacement (empty deletes). Must differ unless creating empty file."
+      },
+      "replace_all": {
+        "type": "boolean",
+        "default": false,
+        "description": "Replace all."
+      }
+    },
+    "required": [
+      "file_path",
+      "old_string",
+      "new_string"
+    ],
+    "additionalProperties": false
+  }
+}

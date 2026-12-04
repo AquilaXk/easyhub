@@ -1,0 +1,55 @@
+/*
+ * Desktop visual layer — index.
+ * The stylesheet is split into ordered layers under ./desktop/. Every layer is
+ * a verbatim slice of the original cascade: later layers deliberately override
+ * earlier ones, so this import order is behaviour, not style. Add a new rule to
+ * the layer that owns its surface; never re-sort the list.
+ */
+/* KaTeX's layer is imported by font-faces.css (its font faces must stay out
+   of this conditional-rule sheet). */
+
+@import "./desktop/01-tokens.css";
+@import "./desktop/02-base.css";
+@import "./desktop/03-titlebar.css";
+@import "./desktop/04-workspace-tabs.css";
+@import "./desktop/05-shell.css";
+@import "./desktop/06-activity-rail.css";
+@import "./desktop/07-mobile-chrome.css";
+@import "./desktop/08-mobile-tabs.css";
+@import "./desktop/09-sidebar-chrome.css";
+@import "./desktop/10-rail-pages.css";
+@import "./desktop/11-sidebar-usage.css";
+@import "./desktop/12-transcript.css";
+@import "./desktop/13-tool-cards.css";
+@import "./desktop/14-live-activity.css";
+@import "./desktop/15-composer.css";
+@import "./desktop/15-approval-prompt.css";
+@import "./desktop/15-worktree-branch.css";
+@import "./desktop/16-overlays.css";
+@import "./desktop/17-settings.css";
+@import "./desktop/18-surface-states.css";
+@import "./desktop/19-studio.css";
+@import "./desktop/20-automation.css";
+/* Layer 21 is imported by the lazy OnboardingWizard module. Its selectors are
+   wizard-scoped, and Vite loads the chunk stylesheet before rendering it.
+   Shell rules that must apply without opening the wizard live in
+   shell-overrides.css below. */
+@import "./desktop/22-markdown.css";
+@import "./desktop/23-route-editor.css";
+@import "./desktop/24-context-dock.css";
+@import "./desktop/25-scm-dock.css";
+@import "./desktop/26-editor.css";
+@import "./desktop/27-search-review.css";
+@import "./desktop/28-usage-explorer.css";
+@import "./desktop/30-dialogs.css";
+@import "./desktop/33-skin.css";
+@import "./desktop/date-range-picker.css";
+@import "./desktop/error-notice.css";
+/* The shared session/agent status set: after every surface layer it recolors. */
+@import "./desktop/session-status.css";
+/* Narrow-window layout, phone composer lane and reduced-motion safety net:
+   eager, and last so they override every base layer above. */
+@import "./desktop/shell-overrides.css";
+/* Layer 31 (Extensions rail) is imported by ExtensionsView.tsx for the same
+   reason as layer 21: the pane is a lazy chunk whose stylesheet Vite resolves
+   before it renders, and it still lands after every layer listed here. */

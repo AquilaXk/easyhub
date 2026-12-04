@@ -1,0 +1,802 @@
+/* Desktop layer 21 — Guided setup wizard.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Guided setup — full-window welcome flow (easyhub primitives):
+   hero card, clickable progress bars, per-step titles, step transitions. */
+/* The layer (scrim, centring, caption reserve) and the card skin (plate,
+   hairline, elevation, entry motion, fixed 720 height) are the dialog
+   system's (30-dialogs.css); this layer owns only the wizard's own width,
+   inner gutter and type. Fixed height: the card must not
+   resize between steps; sparse steps fill it with taller portrait cards. */
+.onboarding-dialog {
+  /* Height follows the step (short steps no longer leave a dead band under
+     the card); the 540px floor keeps step-to-step jumps small, the layer's
+     720px cap keeps long steps scrolling inside the body. */
+  height: auto;
+  min-height: min(540px, 100%);
+  max-height: min(720px, 100%);
+  width: min(980px, calc(100vw - 48px));
+  padding: 26px 34px 22px;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.onboarding-dialog > header {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+.onboarding-top-actions {
+  flex: none;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+/* The close box is the dialog system's shared 26px ghost square. */
+/* Clickable progress bars: the visible bar stays 4px, the ::before plate
+   keeps hover/click targeting reliable. */
+.onboarding-top-actions > nav {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.onboarding-progress-bar {
+  position: relative;
+  width: 26px;
+  height: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-text-muted) 28%, transparent);
+  cursor: pointer;
+  transition:
+    width 300ms var(--mx-ease-standard),
+    background-color 300ms var(--mx-ease-standard);
+}
+.onboarding-progress-bar::before {
+  content: "";
+  position: absolute;
+  inset: -8px -4px;
+}
+/* Phone: the bar's tap row reaches the touch minimum. */
+html[data-easyhub-mobile-tabs] .onboarding-progress-bar::before {
+  inset: calc((100% - var(--mx-touch-min)) / 2) -4px;
+}
+.onboarding-progress-bar:hover:not(:disabled):not(.active) {
+  background: color-mix(in srgb, var(--mx-text-muted) 48%, transparent);
+}
+.onboarding-progress-bar.complete {
+  background: color-mix(in srgb, var(--mx-text) 55%, transparent);
+}
+.onboarding-progress-bar.active {
+  width: 42px;
+  background: var(--mx-text);
+}
+.onboarding-progress-count {
+  margin-left: 6px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+}
+/* Per-step hero heading */
+.onboarding-hero {
+  min-width: 0;
+  flex: 1;
+}
+/* Margins are set here, not inherited from settings.css (the dialog <p>/<h1>
+   reset), which is not guaranteed to be loaded alongside the wizard. */
+.onboarding-dialog h1 {
+  margin: 0;
+  color: var(--mx-text);
+  font-size: 29px;
+  font-weight: var(--mx-weight-semibold);
+  line-height: 1.15;
+  letter-spacing: -0.45px;
+}
+.onboarding-hero p {
+  margin: 10px 0 0;
+  max-width: 640px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+/* The scroll gutter lives OUTSIDE the content column (negative margin into
+   the dialog padding), so the card's right edge lines up with the footer. */
+.onboarding-body {
+  min-height: 0;
+  flex: 1;
+  margin-top: 16px;
+  margin-right: -24px;
+  padding-right: 14px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
+}
+/* The shared gate is a flex sheet (workspace background, own clipping); the
+   wizard body owns scrolling and width, so the gate must become a transparent
+   block that grows with its content (the sheet made the 뜬 dark strip). */
+.onboarding-body > .pane-surface-gate {
+  min-height: 240px;
+  width: 100%;
+  flex: 0 0 auto;
+  /* Steps pin to the top under the hero: a vertically centered card moved
+     every time a step or its state changed height. */
+  margin-block: 0;
+  display: block;
+  overflow: visible;
+  background: transparent;
+}
+/* The 240px floor exists for the loading spinner only; once revealed it
+   would push short content (output tiles) off vertical center. */
+.onboarding-body > .pane-surface-gate[data-ready="true"] {
+  min-height: 0;
+  /* Fill the body so a single-card step can centre in it instead of
+     hugging the top with a dead band underneath. */
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+.onboarding-body > .pane-surface-gate > .pane-surface-gate-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  height: auto;
+}
+.onboarding-ready-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+/* Step entry fades only: a translateY pushed the incoming step past the
+   scroll box for a few frames, so a scrollbar flashed on every step change. The 20px gap is the
+   wizard's section rhythm at the default install size. */
+.onboarding-step-view {
+  flex: 1;
+  display: grid;
+  align-content: start;
+  gap: 20px;
+  animation: onboarding-step-in var(--mx-motion-slow) var(--mx-ease-standard);
+}
+/* Short single-card steps (profile, Git, Star) sit on the body's optical
+   centre instead of leaving a dead band under the card; the long provider
+   step keeps its top start and scrolls. */
+.onboarding-step-view:has(> .onboarding-card:only-child) {
+  align-content: center;
+  padding-bottom: 24px;
+}
+/* One grammar for every step: what it is on the left, what you do on the
+   right. Every card and list row shares one 24px inset, one 48px icon and
+   one title size. */
+.onboarding-card:not(.onboarding-profile-card) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 32px;
+  row-gap: 12px;
+  align-items: center;
+  padding: 24px;
+}
+.onboarding-card:not(.onboarding-profile-card) > * {
+  grid-column: 1 / -1;
+}
+.onboarding-card:not(.onboarding-profile-card)
+  > :is(.onboarding-card-head, .onboarding-card-text, .onboarding-repo-meta, .github-device-code) {
+  grid-column: 1;
+}
+.onboarding-card:not(.onboarding-profile-card) > .onboarding-card-actions {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+}
+.onboarding-card:has(> .onboarding-repo-meta) > .onboarding-card-actions {
+  grid-row: 1 / span 3;
+}
+.onboarding-card .onboarding-card-icon {
+  width: 48px;
+  height: 48px;
+}
+.onboarding-card .onboarding-card-title {
+  font-size: 17px;
+}
+.onboarding-card:not(.onboarding-profile-card) .onboarding-card-actions {
+  min-width: 150px;
+}
+.onboarding-card:not(.onboarding-profile-card) .onboarding-card-actions > small {
+  margin: 0 0 4px;
+  text-align: center;
+}
+/* Button ladder: the row's main action is the filled contrast plate, every
+   secondary action is an outlined ghost, so what to press is obvious. */
+/* Direct children only: the OAuth sign-in popup renders inside the row's
+   action slot and keeps the dialog system's own button ladder. */
+.onboarding-card-actions > button:not(.ghost):not(.starred),
+.onboarding-provider-list > form > button:not(.ghost),
+.onboarding-provider-action > button:not(.ghost) {
+  color: var(--mx-grey-100);
+  background: var(--mx-bg-contrast);
+  box-shadow: var(--mx-button-contrast);
+  font-weight: var(--mx-weight-semibold);
+}
+.onboarding-card-actions > button:not(.ghost):not(.starred):hover:not(:disabled),
+.onboarding-provider-list > form > button:not(.ghost):hover:not(:disabled),
+.onboarding-provider-action > button:not(.ghost):hover:not(:disabled) {
+  color: var(--mx-grey-100);
+  background: var(--mx-flat-hover-contrast);
+  box-shadow: var(--mx-button-contrast);
+}
+@keyframes onboarding-step-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .onboarding-step-view {
+    animation: none;
+  }
+  .onboarding-progress-bar {
+    transition: none;
+  }
+}
+/* Row actions: the footer ladder is the dialog system's; rows keep one notch
+   denser and wear the popup's quiet action plate (the usage card's Compact
+   button) so a button reads as a button on the same base plate. */
+.onboarding-provider-list button,
+.onboarding-card-actions button {
+  /* 32px: the same height as the wizard's fields, so a row's input and its
+     buttons share one line. */
+  min-height: 32px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-popup-action-bg);
+  box-shadow: var(--mx-popup-action-ring);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  cursor: pointer;
+}
+.onboarding-card-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.onboarding-provider-list button:hover:not(:disabled),
+.onboarding-card-actions button:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  box-shadow: var(--mx-popup-action-ring-hover);
+}
+/* Secondary actions (Forget/Disable/Cancel/Download) go ghost so each row
+   keeps ONE plated action. A hairline still reads as a BUTTON — the quiet twin differs by ink, not by losing its frame. */
+.onboarding-provider-list button.ghost,
+.onboarding-card-actions button.ghost {
+  color: var(--mx-text-muted);
+  background: var(--mx-action-bg);
+  box-shadow: none;
+}
+.onboarding-provider-list button.ghost:hover:not(:disabled),
+.onboarding-card-actions button.ghost:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+  box-shadow: none;
+}
+/* Separated row cards instead of one tall sheet: the stack keeps an even
+   rhythm and no half-cut hairline at the fold. The rows are FLAT — a hairline ring on the card's own
+   plate, a hover wash, no lift gradient and no drop shadow. */
+.onboarding-provider-list {
+  display: grid;
+  gap: 0;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  overflow: hidden;
+}
+.onboarding-provider-list > form,
+.onboarding-provider-row {
+  min-height: 0;
+  padding: 12px 24px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  transition: background-color var(--mx-motion-ink);
+}
+.onboarding-provider-list > form + form,
+.onboarding-provider-row + .onboarding-provider-row {
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.onboarding-provider-list > form:hover,
+.onboarding-provider-row:hover {
+  background: var(--mx-hover);
+}
+/* Provider rows: the state sits under the name for every kind, and the OAuth
+   action shares the API rows' action column. */
+.onboarding-provider-state {
+  color: var(--mx-text-muted);
+}
+.onboarding-provider-state.connected {
+  color: var(--mx-success);
+}
+.onboarding-provider-row > .onboarding-provider-action > button {
+  width: 100%;
+}
+/* Shared control columns: title | get-key link | input 240 |
+   Forget | main action. The list owns the tracks and every row subgrids
+   them, so inputs and buttons line up across rows, the main action always
+   ends on the list's right edge, and an unused Forget slot collapses. */
+.onboarding-provider-list {
+  /* The edge tracks carry the rows' 24px insets (a subgrid's padding lands on
+     its edge tracks): the action slot keeps a full 92px and the name its
+     cell's 150px floor, so a tight card takes width from the input instead of
+     running the name under the get-key link. The link and Forget never wrap;
+     where even this does not fit, the rows wrap (the media rule below). */
+  grid-template-columns:
+    minmax(calc(150px + 24px), 1fr) max-content minmax(150px, 240px) max-content
+    calc(92px + 24px);
+  column-gap: 10px;
+}
+.onboarding-provider-list > form,
+.onboarding-provider-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+.onboarding-provider-list > form > *,
+.onboarding-provider-row > * {
+  grid-row: 1;
+}
+.onboarding-provider-list > form > div + button {
+  grid-column: 2;
+}
+.onboarding-provider-list form > input {
+  grid-column: 3;
+  width: 100%;
+  min-width: 0;
+}
+.onboarding-provider-list > form > button.ghost:last-child,
+.onboarding-provider-row > button.ghost:last-child {
+  grid-column: 4;
+}
+.onboarding-provider-list > form > input + button,
+.onboarding-provider-row > .onboarding-provider-action,
+.onboarding-provider-row:not(:has(> .onboarding-provider-action)) > button.ghost:last-child {
+  grid-column: 5;
+}
+/* Saved secrets show a masked value instead of an empty password box. */
+.onboarding-provider-list input.masked {
+  color: var(--mx-text-faint);
+  letter-spacing: 2px;
+}
+.onboarding-model-section {
+  display: grid;
+  gap: 10px;
+}
+.onboarding-model-section > h3 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-semibold);
+  letter-spacing: var(--mx-tracking-wide);
+  text-transform: uppercase;
+}
+/* The trailing hairline makes each category read as a divider, not a stray
+   label. */
+.onboarding-model-section > h3::after {
+  content: "";
+  flex: 1;
+  height: var(--mx-hairline);
+  background: var(--mx-border);
+}
+.onboarding-provider-list form > div,
+.onboarding-provider-row > div {
+  min-width: 150px;
+  flex: 1;
+  display: grid;
+}
+.onboarding-provider-list form > div,
+.onboarding-provider-row > div {
+  grid-column: 1;
+  gap: 5px;
+}
+.onboarding-provider-list b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: 1;
+}
+.onboarding-provider-list small {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+/* ONE control skin for every wizard field, identical to the dialog system's: 32px, 8px radius, hairline at rest, the
+   keyboard ring tucked one pixel off the field. */
+.onboarding-provider-list input,
+.onboarding-profile-fields input,
+.onboarding-dialog .mx-select-root .mx-select-trigger {
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  outline: 1px solid transparent;
+  outline-offset: 0;
+  color: var(--mx-text);
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-button);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.onboarding-provider-list input:hover:not(:disabled),
+.onboarding-profile-fields input:hover:not(:disabled),
+.onboarding-dialog .mx-select-root .mx-select-trigger:hover:not(:disabled) {
+  box-shadow: var(--mx-button-contrast);
+}
+.onboarding-provider-list input:focus,
+.onboarding-profile-fields input:focus,
+.onboarding-dialog .mx-select-root .mx-select-trigger:focus-visible {
+  outline-color: var(--mx-focus);
+  box-shadow: var(--mx-button);
+}
+.onboarding-provider-list input::placeholder,
+.onboarding-profile-fields input::placeholder {
+  color: var(--mx-text-faint);
+}
+.onboarding-provider-list input {
+  min-width: 150px;
+}
+.onboarding-provider-list .connected {
+  color: var(--mx-success);
+  font-size: var(--mx-font-meta);
+}
+/* Step prose primitives */
+.onboarding-note {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+/* One card grammar for every step (profile, Git, star): the full body width
+   like the provider lists, so every step shares the hero's left edge; a
+   left-aligned head (44px icon + title + pills), body copy, and a hairline
+   action row — moving between steps never shifts the frame. */
+.onboarding-card {
+  width: 100%;
+  display: grid;
+  gap: 12px;
+  padding: 22px 26px 18px;
+  border-radius: var(--mx-radius-lg);
+  text-align: left;
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.onboarding-card-head {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.onboarding-card-icon {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+}
+.onboarding-card-icon.round {
+  border-radius: 50%;
+}
+/* Connected GitHub: round avatar with a soft success ring. */
+.onboarding-card-icon.avatar {
+  overflow: hidden;
+  border-radius: 50%;
+  box-shadow:
+    inset 0 0 0 var(--mx-hairline) var(--mx-border),
+    0 0 0 4px color-mix(in srgb, var(--mx-success) 16%, transparent);
+}
+.onboarding-card-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.onboarding-card-heading {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+/* Card copy owns its margins: settings.css (which zeroes dialog <p>) is not
+   loaded with the wizard, so the UA's 1em paragraph margins leaked in. */
+.onboarding-card-title,
+.onboarding-card-text,
+.onboarding-card-meta {
+  margin: 0;
+}
+.onboarding-card-title {
+  min-width: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-semibold);
+}
+.onboarding-card-text {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+}
+.onboarding-card-meta {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+}
+/* Actions sit bottom-right over a hairline; a note takes the left. */
+.onboarding-card-actions {
+  margin-top: 4px;
+  padding-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.onboarding-card-actions > small {
+  margin-right: auto;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+}
+/* GitHub-style meta row: product facts instead of language/license trivia. */
+.onboarding-repo-meta {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+}
+.onboarding-repo-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.onboarding-repo-meta i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--mx-success);
+}
+/* Starred state gets a visible amber celebration instead of a dimmed gray. */
+.onboarding-card-actions button.starred,
+.onboarding-card-actions button.starred:disabled {
+  color: var(--mx-warning);
+  background: color-mix(in srgb, var(--mx-warning) 10%, var(--mx-bg-base));
+  box-shadow: none;
+  opacity: 1;
+  cursor: default;
+}
+/* Profile setup card: settings-style rows (label and hint left, control
+   right) under the shared card head; the last row's own padding closes the
+   card, so the card's bottom inset shrinks to match. */
+.onboarding-profile-card {
+  padding: 0;
+  gap: 0;
+}
+.onboarding-profile-card > .onboarding-card-head {
+  padding: 24px 24px 20px;
+}
+.onboarding-profile-card > .onboarding-profile-fields {
+  padding: 0 24px 4px;
+}
+/* Live initial avatar: adopts the primary-button identity, so the letter you
+   type paints the same chrome the app uses for its main action. */
+.onboarding-profile-avatar.has-initial {
+  color: var(--mx-grey-100);
+  background: linear-gradient(
+    135deg,
+    var(--mx-bg-contrast),
+    color-mix(in srgb, var(--mx-bg-contrast) 55%, var(--mx-success))
+  );
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--mx-bg-contrast) 16%, transparent);
+  font-size: 19px;
+  font-weight: var(--mx-weight-semibold);
+}
+.onboarding-profile-fields {
+  display: grid;
+}
+.onboarding-profile-fields label {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 15px 0;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.onboarding-profile-fields label > span {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+}
+.onboarding-profile-fields b {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+.onboarding-profile-fields small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+/* Profile inputs wear the shared wizard field skin declared above. */
+.onboarding-profile-fields input,
+.onboarding-profile-fields .mx-select-root {
+  flex: none;
+  width: 220px;
+}
+.onboarding-pill {
+  padding: 2.5px 9px;
+  border-radius: var(--mx-radius-pill);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+}
+.onboarding-pill.ok {
+  color: var(--mx-success);
+  background: var(--mx-success-bg);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-success-border);
+}
+.onboarding-pill.warn {
+  color: var(--mx-warning);
+  background: var(--mx-warning-bg);
+  box-shadow: none;
+}
+.onboarding-pill.neutral {
+  color: var(--mx-text-muted);
+  background: var(--mx-hover);
+  box-shadow: none;
+}
+.onboarding-dialog > footer {
+  flex: none;
+  margin-top: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  /* No hairline: like every other card, the button row alone closes the
+     card. */
+  padding-top: 12px;
+}
+/* margin-left keeps Back/Next right-aligned on the last step, where Skip
+   is not rendered. */
+.onboarding-dialog > footer > div {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+}
+.onboarding-dialog button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: wait;
+}
+/* Short windows (down to the 600px minimum height): tighter chrome keeps
+   the profile and Git steps inside the dialog without a scrollbar. */
+@media (max-height: 660px) {
+  .onboarding-dialog {
+    padding: 18px 30px 14px;
+  }
+  .onboarding-dialog h1 {
+    font-size: 23px;
+  }
+  .onboarding-hero p {
+    margin-top: 6px;
+  }
+  .onboarding-body {
+    margin-top: 12px;
+  }
+  .onboarding-dialog > footer {
+    margin-top: 10px;
+    padding-top: 8px;
+  }
+  .onboarding-profile-fields label {
+    padding-block: 9px;
+  }
+}
+
+/* Narrower than the one-row grid needs for the longest translation (German
+   needs about 873px in the shipped fonts, so 880px leaves rendering slack),
+   each row wraps instead: an API row's name and state on one line, its
+   controls on the next with the input taking the room they leave, the main
+   action still last. */
+@media (min-width: 641px) and (max-width: 880px) {
+  .onboarding-provider-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .onboarding-provider-list > form,
+  .onboarding-provider-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+  }
+  .onboarding-provider-list > form > div {
+    flex: 1 0 100%;
+  }
+  .onboarding-provider-list form > input {
+    flex: 1 1 150px;
+  }
+  .onboarding-provider-list > form > input + button,
+  .onboarding-provider-row > .onboarding-provider-action {
+    order: 1;
+  }
+}
+
+@media (max-width: 640px) {
+  .onboarding-layer {
+    padding: 0;
+  }
+  .onboarding-dialog {
+    width: 100vw;
+    height: var(--vvh, 100vh);
+    padding: 20px 18px 16px;
+    border-radius: 0;
+  }
+  .onboarding-dialog h1 {
+    font-size: 23px;
+  }
+  .onboarding-dialog > header {
+    flex-direction: column-reverse;
+    gap: 14px;
+  }
+  .onboarding-top-actions {
+    width: 100%;
+    margin-top: 0;
+    justify-content: space-between;
+  }
+  .onboarding-card:not(.onboarding-profile-card),
+  .onboarding-provider-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .onboarding-card:not(.onboarding-profile-card) > .onboarding-card-actions {
+    grid-column: 1;
+    grid-row: auto;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+  .onboarding-provider-list > form,
+  .onboarding-provider-row,
+  .onboarding-profile-fields label {
+    display: flex;
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .onboarding-profile-fields label {
+    gap: 8px;
+  }
+  .onboarding-profile-fields input,
+  .onboarding-profile-fields .mx-select-root {
+    width: 100%;
+  }
+  .onboarding-provider-list form > input,
+  .onboarding-provider-list input {
+    width: 100%;
+  }
+}

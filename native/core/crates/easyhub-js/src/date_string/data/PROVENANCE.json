@@ -1,0 +1,34 @@
+{
+  "archiveUrl": "https://raw.githubusercontent.com/nodejs/node/v22.20.0/deps/icu-small/source/data/in/icudt77l.dat.bz2",
+  "archiveSha256": "488a0a666ba33dace736d0788a8973729c8d83f3f4966d0fed1be7ad162d4729",
+  "readArchive": "icudt77l.used.dat.bz2",
+  "readArchiveSha256": "130c51a654802f71117cbf02c9093192a108874b1f1c77d8b3597d1863814681",
+  "readArchiveMadeBy": "reduce-icu-data.py",
+  "icu": "77.1",
+  "cldr": "47.0",
+  "tz": "2025b",
+  "zoneLocales": 526,
+  "numberLocales": 936,
+  "zones": 639,
+  "uncompressedBytes": 2299937,
+  "compressedBytes": 371010,
+  "dataSha256": "c4c8697b5b518aad8a52a74a487b92396cc02a00ba66d7720c583e4371422106",
+  "localeDataBytes": 57361,
+  "localeDataSha256": "0873cdb1db2a6e0ecd5b999c3328eea923248098d912e59549109a21a9a627d6",
+  "sourceContracts": [
+    {
+      "file": "uloc.cpp",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.20.0/deps/icu-small/source/common/uloc.cpp",
+      "sha256": "e328baa18e585b0e6daaa0a69966cc7a6f342de858ba235a54c0d65997411206"
+    },
+    {
+      "file": "uloc_tag.cpp",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.20.0/deps/icu-small/source/common/uloc_tag.cpp",
+      "sha256": "3728199c43f842791609b4e1c6e2926e517b0a2c512cdb52193c68a074ad23df"
+    }
+  ],
+  "licenses": {
+    "LICENSE.icu": "451167c55c0fa447cc2d5632714f5e3c567fe4f1e1badefab2c1333852198aca",
+    "LICENSE.v8": "81680185f0cb339021e3b73714499264de72f33b17cfdb0c14f400de6d95cf0e"
+  }
+}

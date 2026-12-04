@@ -1,0 +1,85 @@
+[package]
+name = "easyhub-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The loop talks to providers and tools through the domain traits in
+# `easyhub-core-api` (injected as `Arc<dyn …>`). From `easyhub-ai` and
+# `easyhub-tools` it reuses shared pieces instead of copying them: for example the
+# effort projection, the route reads of `service::admin_route` and the error
+# presenter of `service::error_text`; the tool policy behind `env::PolicyGate` and
+# the `orch` ports the agent tool implements.
+easyhub-core-api = { workspace = true }
+easyhub-ai = { workspace = true }
+easyhub-tools = { workspace = true }
+easyhub-imaging = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+futures = { workspace = true, features = ["std"] }
+jsonschema = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "rt", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[features]
+# Test-only: gates in the streamed dispatch of edits (`test_hooks`). No normal build enables it.
+test-support = []
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "test-util"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-protocol = { workspace = true }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-trace = { workspace = true, features = ["flush-probe"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-protocol = { workspace = true }
+easyhub-agent = { path = ".", features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["probe"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

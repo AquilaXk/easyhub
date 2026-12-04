@@ -1,0 +1,30 @@
+{
+  "version": "0.7.34",
+  "_comment": "Rewritten by .github/workflows/patch-release.yml on each tagged release. assets maps platformKey (process.platform-process.arch, e.g. win32-x64, linux-x64, darwin-arm64) to { url, sha256 } of the easyhub-patch binary on the GitHub release. A local cargo build under native/easyhub-patch/target/release always takes precedence; otherwise the binary is fetched per this manifest into the data dir (apply is native-only — no JS apply engine).",
+  "assets": {
+    "darwin-arm64": {
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/patch-v0.7.34/easyhub-patch-darwin-arm64",
+      "sha256": "b7e2bd6649ae64801d7f2720fea11fdd8e52ca2fcc21fedb717691cc6f8e6341"
+    },
+    "darwin-x64": {
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/patch-v0.7.34/easyhub-patch-darwin-x64",
+      "sha256": "d0d11eda8b65ee34a3b510eb9f3a57970e977076cd9c8854bf336ec62e3f6d23"
+    },
+    "linux-arm64": {
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/patch-v0.7.34/easyhub-patch-linux-arm64",
+      "sha256": "cb3a530dd68e18edef1cc01025ee89c1b4296f847b76a8f6ea8110710b66912e"
+    },
+    "linux-x64": {
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/patch-v0.7.34/easyhub-patch-linux-x64",
+      "sha256": "4743bb6b23db574f282df0a2744ca4b5b2a7e5049533cf00bc26b93ce235231c"
+    },
+    "win32-arm64": {
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/patch-v0.7.34/easyhub-patch-win32-arm64.exe",
+      "sha256": "626496b0a2f804f769c20f8d1f6d35d9caab89b8ddb38c5e320ba1d146bf84f6"
+    },
+    "win32-x64": {
+      "url": "https://github.com/AquilaXk/easyhub/releases/download/patch-v0.7.34/easyhub-patch-win32-x64.exe",
+      "sha256": "03c73fe9895dad6684060e7b0155bb41a8dc96ad75c49c9c9b550cbec27afd1d"
+    }
+  }
+}

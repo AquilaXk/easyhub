@@ -1,0 +1,115 @@
+[package]
+name = "easyhub-mcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[features]
+# Inline lane executors and the stdio mock server binary used by the integration suite.
+test-support = ["easyhub-rt/test-support"]
+
+[[bin]]
+name = "easyhub-mcp-mock-server"
+path = "mock/server.rs"
+test = false
+required-features = ["test-support"]
+
+[dependencies]
+# `providers::file_text::inline_file_kind`: the one classifier of inline file kinds, which a resource blob is sorted by.
+easyhub-ai = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-statefile = { workspace = true }
+easyhub-workspace = { workspace = true }
+easyhub-tools = { workspace = true }
+easyhub-secrets = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+# The tools' `outputSchema`, checked on every result as the MCP SDK client does.
+jsonschema = { workspace = true }
+# The `url` format's lookaheads, as `ajv-formats` writes them.
+fancy-regex = { workspace = true }
+futures = { workspace = true, features = ["std", "alloc"] }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream"] }
+# The Gmail app-password check speaks IMAP and SMTP over TLS itself.
+rustls = { workspace = true, features = ["ring", "std"] }
+rustls-native-certs = { workspace = true }
+tokio-rustls = { workspace = true, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "process", "io-util", "macros", "net", "signal"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+webpki-roots = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_JobObjects"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+# A stdio server leads a session the core's warden ends with the core (`easyhub_spawn::warden`).
+easyhub-spawn = { workspace = true, features = ["core"] }
+
+[build-dependencies]
+serde_json = { workspace = true }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+easyhub-mcp = { path = ".", features = ["test-support"] }
+# The steps at which a match reads its stop (`fancy_regex::interrupt::probe`).
+fancy-regex = { workspace = true, features = ["perf", "probe", "std", "unicode", "variable-lookbehinds"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+# A throwaway certificate for the fake Gmail servers.
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-protocol = { workspace = true }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-protocol = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

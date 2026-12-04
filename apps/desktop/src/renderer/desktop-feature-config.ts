@@ -1,0 +1,72 @@
+/**
+ * Internal desktop feature locks.
+ *
+ * Set an entry to false and rebuild the desktop app. This is intentionally
+ * source-controlled configuration: it has no user-facing settings UI and no
+ * localStorage override.
+ */
+type DesktopFeatureId =
+  | 'sessions'
+  | 'projects'
+  | 'extensions'
+  | 'schedules'
+  | 'webhooks'
+  | 'usage'
+  | 'settings'
+  | 'agents'
+  | 'explorer'
+  | 'sourceControl'
+  | 'pullRequests';
+
+const DESKTOP_FEATURES: Readonly<Record<DesktopFeatureId, boolean>> = {
+  sessions: true,
+  projects: true,
+  extensions: true,
+  schedules: true,
+  webhooks: true,
+  usage: true,
+  settings: true,
+  agents: true,
+  explorer: true,
+  sourceControl: true,
+  pullRequests: false,
+};
+
+type DesktopSidebarDestination =
+  | 'sessions'
+  | 'projects'
+  | 'workflows'
+  | 'extensions'
+  | 'skills'
+  | 'schedules'
+  | 'webhooks';
+
+export type DesktopUtilityDockTab = 'agents' | 'search' | 'source-control' | 'pull-requests';
+
+const UTILITY_DOCK_FEATURES: Readonly<Record<DesktopUtilityDockTab, DesktopFeatureId>> = {
+  agents: 'agents',
+  search: 'explorer',
+  'source-control': 'sourceControl',
+  'pull-requests': 'pullRequests',
+};
+
+const UTILITY_DOCK_TABS: readonly DesktopUtilityDockTab[] = ['agents', 'search', 'source-control', 'pull-requests'];
+
+export function desktopFeatureEnabled(feature: DesktopFeatureId): boolean {
+  return DESKTOP_FEATURES[feature];
+}
+
+export function desktopSidebarDestinationEnabled(destination: DesktopSidebarDestination): boolean {
+  if (destination === 'workflows') return desktopFeatureEnabled('projects');
+  return desktopFeatureEnabled(destination === 'skills' ? 'extensions' : destination);
+}
+
+export function desktopUtilityDockTabEnabled(tab: DesktopUtilityDockTab): boolean {
+  return desktopFeatureEnabled(UTILITY_DOCK_FEATURES[tab]);
+}
+
+function firstEnabledDesktopUtilityDockTab(): DesktopUtilityDockTab | null {
+  return UTILITY_DOCK_TABS.find(desktopUtilityDockTabEnabled) ?? null;
+}
+
+export const hasDesktopUtilityDockFeature = firstEnabledDesktopUtilityDockTab() !== null;

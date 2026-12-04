@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "note": "Archived runs that count as history for a preset fingerprint although their run directory is no longer next to the new run. An entry is used only when its fingerprint equals the current run's and <runDir>/result.json exists. Two sol-xhigh entries from 2026-08-15 (5e53...) were removed: their run directories are no longer on disk and the preset fingerprint has since changed with the route profiles (retired debugger role, effort judge), so they could never match; see git history for them.",
+  "runs": []
+}

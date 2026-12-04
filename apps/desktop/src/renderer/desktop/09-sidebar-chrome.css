@@ -1,0 +1,351 @@
+/* Desktop layer 09 — Rail usage toggle, sidebar shell, resize handle.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Pinned usage: the rail button trades the pie glyph for a
+   per-brand stack — each provider's icon over its usage bar, no figure. It
+   keeps the rail's own ink, so hover and the open flyout brighten it like
+   Settings below. */
+/* No min-height: the block is exactly its rows, the numbers
+   rail-usage-pin-room.ts budgets (one slot is one 44px rail cell). */
+.activity-rail > .sidebar-usage-toggle.is-pinned {
+  height: auto;
+  /* Yields only after the destination nav has hit its floor, and clips its
+     own last brand row instead of overflowing onto the Settings cell. */
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.rail-usage-pin-stack {
+  display: grid;
+  justify-items: center;
+  width: 100%;
+}
+/* One 44px slot on the rail's cell pitch. The mark and its meter are one
+   unit, standing low in the cell: the ink spans 15-34px and the capsule
+   37-40px. A thin bar leaves the 22px between two rail glyphs looking empty,
+   so the unit keeps 16px to the Settings gear's ink under it. */
+.rail-usage-pin-brand {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 44px;
+}
+/* A 25px box inks about 18px. Odd, like the 23px capsule: an even box in the
+   47px rail stands on a half pixel and is painted half a pixel to the right
+   of the capsule under it. */
+.rail-usage-pin-mark {
+  position: absolute;
+  top: 12px;
+  left: calc(50% - 12.5px);
+  width: 25px;
+  height: 25px;
+}
+/* The flyout's meter in miniature: 23x3, a little wider than the mark, so it
+   reads as a gauge and not as a line under the logo. Odd, to start on a whole
+   pixel of the 47px rail. */
+.rail-usage-pin-meter {
+  position: absolute;
+  top: 37px;
+  left: calc(50% - 11.5px);
+  width: 23px;
+  height: 7px;
+  overflow: visible;
+}
+/* The capsule is the gauge's own ink, faint: an empty one still reads as a
+   meter at zero. Not --mx-meter-track, which the light rail band swallows. */
+.rail-usage-pin-track {
+  --rail-usage-pin-track: color-mix(in srgb, var(--mx-meter-fill) 30%, transparent);
+  fill: var(--rail-usage-pin-track);
+}
+/* Calm resting fill (a blue fill at rest is too eye-catching): quiet ink until
+   the warning/danger tones below take over. Each bar tones by its own window. */
+.rail-usage-pin-fill {
+  fill: var(--mx-meter-fill);
+}
+/* The toned fill carries the tone alone, so it takes the status text inks,
+   not the brighter meter fills. */
+.rail-usage-pin-fill.tone-warning {
+  fill: var(--mx-warning);
+}
+.rail-usage-pin-fill.tone-danger {
+  fill: var(--mx-danger);
+}
+/* The optional figure under the meter: the slot grows by its line (the heights
+   rail-usage-pin-room.ts budgets), a 2px gap under one bar or two. */
+.rail-usage-pin-stack[data-usage-figures="one"] .rail-usage-pin-brand {
+  height: 55px;
+}
+.rail-usage-pin-stack[data-usage-figures="two"] .rail-usage-pin-brand {
+  height: 59px;
+}
+.rail-usage-pin-figure {
+  position: absolute;
+  top: 42px;
+  left: 0;
+  width: 100%;
+  color: var(--mx-text-muted);
+  font-size: 10px;
+  line-height: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.rail-usage-pin-stack[data-usage-figures="two"] .rail-usage-pin-figure {
+  top: 46px;
+}
+.rail-usage-pin-figure.tone-warning {
+  color: var(--mx-warning);
+}
+.rail-usage-pin-figure.tone-danger {
+  color: var(--mx-danger);
+}
+/* Loading: a dashed line in the track's ink under a dimmed mark, never
+   mistaken for the solid empty capsule of a 0% slot. */
+.rail-usage-pin-brand[aria-busy="true"] .rail-usage-pin-track {
+  stroke: var(--rail-usage-pin-track);
+  stroke-dasharray: 2 2;
+}
+.rail-usage-pin-brand[aria-busy="true"] svg[data-provider-icon] {
+  opacity: var(--mx-op-dim);
+}
+/* One optical box per brand mark: the glyphs ink the 40-unit viewBox very
+   differently, so inline sizing reads ragged. */
+.rail-usage-pin-mark > svg[data-provider-icon] {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 25px;
+  height: 25px;
+}
+/* The sparkle/star marks carry far less ink than the knot/letterforms —
+   one step up keeps their optical size on the same line. */
+.rail-usage-pin-mark > svg:is([data-provider-icon="synthetic"], [data-provider-icon="google"]) {
+  inset: -2px;
+  width: 29px;
+  height: 29px;
+}
+/* Expanded accounts: the account index sits on the mark's bottom-right
+   corner, clear of the bar, bright for the account in use, muted for the
+   others. */
+.rail-usage-pin-mark > sup {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  bottom: 3px;
+  display: grid;
+  place-items: center;
+  min-width: 9px;
+  height: 9px;
+  padding: 0 1px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-window-band);
+  box-shadow: 0 0 0 1px var(--mx-window-band);
+  color: var(--mx-text-muted);
+  font-size: 8px;
+  font-weight: 600;
+  line-height: 9px;
+}
+.rail-usage-pin-mark > sup.is-selected {
+  color: var(--mx-text);
+}
+/* Scroll chevrons of the slot stack: no background, 8px glyph, a 24x24 hit
+   area that costs 12px of layout; only the side with more slots shows one. */
+.rail-usage-pin-step-row {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  flex: none;
+  justify-items: center;
+  width: 100%;
+}
+.rail-usage-pin-step {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: -6px 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--mx-text-muted);
+  opacity: 0.7;
+  cursor: pointer;
+}
+.rail-usage-pin-step:hover,
+.rail-usage-pin-step:focus-visible {
+  color: var(--mx-text);
+  opacity: 1;
+  outline: 0;
+}
+/* ONE hairline per seam: the sidebar already draws its right edge and the
+   activity rail its own — the main panel adding a second left hairline
+   doubled the divider to 2px whenever the sidebar was open. */
+.workspace {
+  position: relative;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--mx-workspace-sheet);
+  box-shadow: none;
+}
+
+/* Session-only sidebar, using compact list density and states. */
+.sidebar.session-sidebar {
+  position: relative;
+  width: var(--session-sidebar-width, 300px);
+  min-width: var(--session-sidebar-min-width, 232px);
+  max-width: var(--session-sidebar-max-width, 420px);
+  height: 100%;
+  flex: 0 0 var(--session-sidebar-width, 300px);
+  margin: 0;
+  /* Keep the footer one rail inset above the physical window floor. The
+     scroll region absorbs this space, so Settings never sinks into the
+     clipped bottom edge even when the session list is full. No TOP inset:
+     the panel header forms the same 36px band as the workspace tab strip
+     next to it. */
+  padding: 0 8px 8px;
+  border: 0;
+  /* Structure line: the session rail separates from the main
+     area with a hairline instead of relying on the band gap alone. */
+  border-right: 1px solid var(--mx-border-structure);
+  border-radius: 0;
+  /* Grok-web rail, BOTH themes: the sidebar sits flat on the window band —
+     no card, no shadow — so only the content sheet floats. */
+  background: transparent;
+  box-shadow: none;
+  overflow: hidden;
+}
+/* Panel title: shares the workspace tab strip's exact 36px band and owns the
+   top 15px tier. No closing hairline: the band simply gives way to the list. */
+.session-panel-header {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* Roomy title band shared with every rail page title. */
+  height: var(--mx-rail-panel-band);
+  padding: 0 4px 0 6px;
+  color: var(--mx-text);
+  font-size: var(--mx-rail-panel-title);
+  /* The 16px size already ranks the title over the 14px labels; 600 on top
+     of it read heavy. */
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-emphasis);
+  letter-spacing: 0;
+  user-select: none;
+}
+/* ONE vertical rhythm for every rail page: content opens --mx-rail-panel-content-top
+   under the title band and closes 12px before the panel bottom. In-page
+   gaps stay 8. */
+.sidebar.session-sidebar > .session-sidebar-scroll,
+.session-sidebar-sessions > .session-sidebar-scroll {
+  padding-block: var(--mx-rail-panel-content-top) 12px;
+}
+.session-panel-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-panel-indexing {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+/* View actions: the active rail panel portals its primary
+   action into the title row, so the panel never prints a second header. */
+.session-panel-header-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.session-panel-action {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.session-panel-action:hover:not(:disabled),
+.session-panel-action:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  outline: 0;
+}
+.session-panel-action:focus-visible {
+  box-shadow: var(--mx-list-focus-ring);
+}
+.session-panel-action {
+  transition:
+    color var(--mx-motion-ink),
+    background-color var(--mx-motion-ink);
+}
+.session-panel-action:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+/* Collapse clips a fixed inner layout instead of reflowing every label at
+   each intermediate width. This keeps font rasterization and row identity
+   stable while the outer rail animates. */
+.sidebar.session-sidebar > .session-panel-header,
+.sidebar.session-sidebar > .session-sidebar-sessions,
+.sidebar.session-sidebar > .session-sidebar-scroll {
+  width: 100%;
+  min-width: calc(var(--session-sidebar-min-width, 232px) - 16px);
+}
+/* Desktop rail: mirror the dock's fixed-edge clip. The inner layout holds
+   the rail's OPEN width (not just the 232px floor), anchored to the fixed
+   left edge, so collapse/expand is a pure right-edge clip with zero rewrap
+   between the open width and the floor (a rewrap makes the left edge jump
+   unlike the right). The ≤760px drawer keeps the floor-based minimum above because its
+   width is viewport-capped below the resizable open width. */
+@media (min-width: 761px) {
+  .sidebar.session-sidebar > .session-panel-header,
+  .sidebar.session-sidebar > .session-sidebar-sessions,
+  .sidebar.session-sidebar > .session-sidebar-scroll {
+    min-width: calc(var(--session-sidebar-width, 260px) - 16px);
+  }
+}
+.session-sidebar-resize {
+  position: absolute;
+  z-index: 4;
+  top: 10px;
+  right: -5px;
+  bottom: 10px;
+  width: 10px;
+  border-radius: var(--mx-radius-pill);
+  outline: 0;
+  cursor: col-resize;
+  touch-action: none;
+}
+.session-sidebar-resize::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  border-radius: var(--mx-radius-pill);
+  background: transparent;
+  transition: background var(--mx-motion-ink);
+}
+.session-sidebar-resize:hover::after,
+.session-sidebar-resize:focus-visible::after,
+body.session-sidebar-resizing .session-sidebar-resize::after {
+  background: var(--mx-focus);
+}
+body.session-sidebar-resizing {
+  cursor: col-resize;
+  user-select: none;
+}

@@ -1,0 +1,12 @@
+{
+  "outputStyle": "simple",
+  "agent": {
+    "mcpServers": {},
+    "profile": { "title": "", "language": "system", "experienceLevel": "" },
+    "recap": { "enabled": true }
+  },
+  "channels": {},
+  "memory": {
+    "cycle1": { "interval": "10m" }
+  }
+}

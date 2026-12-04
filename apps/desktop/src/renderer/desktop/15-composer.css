@@ -1,0 +1,4151 @@
+/* Desktop layer 15 — Prompt dock, model/effort selects, dictation.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Prompt input: 42px one-line bar (agent-chat.css) and 28px controls. The composer keeps a
+   real floor gap instead of hugging the
+   window edge. */
+.composer-region,
+.studio-dock {
+  width: 100%;
+  max-width: var(--pane-column);
+  margin: 0 auto;
+  /* Same reading frame as the rows above it — both read the pane ladder. */
+  padding: 0 var(--pane-inset) 16px;
+}
+/* The dock is a layout sibling below the transcript shell, which ends at the
+   dock's top edge; the transcript's scroller runs on under the dock at the
+   conversation's whole height (12-transcript.css), so a dock change moves the
+   shell's edge and the timeline's bottom inset, never the scroller's size. */
+.conversation > .composer-region,
+.studio-shell > .studio-dock {
+  position: relative;
+  z-index: 10;
+  /* Never taller than the pane: when the dock's members need more than the
+     pane holds, the dock shrinks, and inside it only the island slot gives
+     up room (it scrolls). Composer, quota and /btw keep their size. */
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.conversation > .composer-region > :not(.composer-island-slot),
+.studio-shell > .studio-dock > * {
+  flex: none;
+}
+/* The strip fades the last --transcript-fade of the viewport into the sheet at
+   the transcript/dock boundary. Keep it outside the scrolling layer: masking
+   the viewport makes scrolling repaint the masked content. */
+.conversation,
+.studio-shell {
+  --transcript-fade: 24px;
+}
+.conversation > .transcript-shell::after,
+.studio-shell > .studio-stage-host::after {
+  content: "";
+  position: absolute;
+  z-index: 8;
+  inset-inline: 0;
+  bottom: 0;
+  height: var(--transcript-fade);
+  pointer-events: none;
+  /* Mica clears workspace-sheet, but the pane beneath the rows is painted
+     with sheet-surface: use that same opaque colour. */
+  background: linear-gradient(to bottom, transparent, var(--mx-sheet-surface, var(--mx-workspace-sheet)));
+}
+/* The island slot's resting height is its pill plus the stage's floor gap.
+   Pill, stage and the draft's context bar all read these properties, so the
+   bar cannot drift from the slot it stands in for (phones set the pill below). */
+.conversation {
+  /* The transcript's jump-to-latest chip reads the same stage gap. */
+  --island-stage-gap: 12px;
+}
+.composer-region {
+  --island-pill-height: 34px;
+  --island-stage-gap: 12px;
+  --island-rest-height: calc(var(--island-pill-height) + var(--island-stage-gap));
+}
+/* A draft's context bar takes the session island slot's resting height with
+   its controls centred in it: the first submit swaps bar for island without
+   moving the transcript. */
+.composer-context-bar {
+  min-height: var(--island-rest-height);
+  max-height: 56px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ── Composer island ──────────────────────────────────────────────────────
+   One island above a session's composer carries every status (Goal, jobs,
+   changed files, model mismatch), expands upward in place, grows into the
+   tool approval card and flashes short notices. Its slot is in the dock's
+   flow: the island's real height plus the 12px gap above the input while it
+   carries something, and no box at all once it carries nothing. The approval
+   card takes real room (bounded below), so the transcript's bottom inset
+   grows with it; expanded panels float over the transcript instead and leave
+   the slot at its collapsed height.
+   ComposerIsland owns the slot's height (--island-slot-height, px) and its
+   data-presence: "open" while something is carried, "grace" for a short
+   hold after the last content left (content returning within it moves
+   nothing), "closing" while the height eases to 0, then "closed".
+   --island-slot-height is registered in font-faces.css. */
+.composer-island-slot {
+  position: relative;
+  z-index: 9;
+  /* The one dock member that yields room: slot, stage and an expanded island
+     shrink together, so the island is bounded by what the other members
+     leave in the pane. */
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* The island rests on the slot's floor, next to the input. */
+  justify-content: flex-end;
+  pointer-events: none;
+}
+/* Owned by ComposerIsland (set before the first paint). Whole pixels on every
+   frame of the easing: a fractional dock top would leave the end-pinned tail
+   a sub-pixel off its 24px. */
+.composer-island-slot[data-presence] {
+  height: round(var(--island-slot-height), 1px);
+}
+/* Closed: the slot takes no space. */
+.composer-island-slot[data-presence="closed"] {
+  display: none;
+}
+.composer-island-slot:is([data-measuring], [data-mode="pill"]) > .composer-island-stage {
+  flex-shrink: 0;
+}
+/* An expanded panel overlays the transcript instead of taking dock room. The
+   stage keeps its collapsed height (pill + gap) out of flow, so the slot
+   measures the same as collapsed and the transcript's bottom inset never moves.
+   The panel hangs down from the pill's top edge and is lifted by its own
+   height less one pill: its layout origin stays put (nothing is reported as
+   shifting) while it paints above the pill's place on the slot's floor. The
+   slot must not clip it. */
+.composer-island-slot[data-mode="panel"] {
+  overflow: visible;
+}
+.composer-island-slot[data-mode="panel"] > .composer-island-stage {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  box-sizing: border-box;
+  height: calc(var(--island-rest-pill-height, var(--island-pill-height)) + var(--island-stage-gap));
+}
+.composer-island-slot[data-mode="panel"] > .composer-island-stage > .composer-island {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  margin-inline: auto;
+  width: fit-content;
+  transform: translateY(calc(-100% + var(--island-rest-pill-height, var(--island-pill-height))));
+}
+.composer-island-stage {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* 12px above the input: close enough to read as the composer's own chrome
+     while leaving it room to breathe (the mobile dock uses the same gap). */
+  padding-bottom: var(--island-stage-gap);
+  pointer-events: none;
+  container: composer-island / inline-size;
+}
+.composer-island {
+  /* The status island's frame: one opaque blend of the base and the sheet,
+     ringed by a half-pixel hairline and the raised shadow. */
+  --composer-island-bg: var(--mx-island-frame);
+  --composer-island-edge: inset 0 0 0 0.5px var(--mx-border), var(--mx-raised);
+  --composer-island-wash: var(--mx-hover);
+  --composer-island-rule: var(--mx-border-muted);
+  /* A panel opens as wide as the pill at rest (--island-rest-width, set on
+     the stage by useIslandFit) between a floor that holds every panel's
+     header, footer and rows in every locale and the Goal drawer's sentence
+     width; the one inset its header, list and footer share. */
+  --island-panel-min: 440px;
+  --island-panel-max: 680px;
+  --island-panel-width: clamp(
+    var(--island-panel-min),
+    var(--island-rest-width, var(--island-panel-max)),
+    var(--island-panel-max)
+  );
+  --island-panel-inset: 14px;
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 18px;
+  color: var(--mx-text);
+  background: var(--composer-island-bg);
+  box-shadow: var(--composer-island-edge);
+  overflow: hidden;
+  /* One step above the transcript's meta lines: inside the dark pill the
+     same 13px read smaller than the rows around it. */
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-label);
+  line-height: var(--mx-line-ui);
+  letter-spacing: -0.005em;
+  pointer-events: auto;
+}
+/* Nothing to carry: the island vanishes; its slot follows after the grace
+   (ComposerIsland; same content test as ISLAND_CONTENT there). */
+.composer-island:not(
+  :has(
+    .composer-island-seg,
+    .session-goal-island,
+    .composer-island-approval,
+    .composer-island-flash,
+    .composer-island-quota,
+    .turn-review-bar
+  )
+) {
+  visibility: hidden;
+}
+/* Expanded, the approval card takes real room in the dock and a panel floats
+   over the transcript. Neither takes the pane: past this bound it scrolls
+   inside, and in a pane too short for even that the approval card shrinks to
+   what the composer and the other dock members leave (the slot's flex bound
+   above). */
+.composer-island:is([data-mode="panel"], [data-mode="approval"]) {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: max(160px, 100cqh - 240px);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+/* A panel floats up from the composer's floor, so it is capped to the real
+   room above that floor (measured by ComposerIsland; no minimum that could
+   exceed it) and scrolls inside past that. */
+.composer-island[data-mode="panel"] {
+  max-height: var(--island-panel-room, max(96px, 100cqh - 240px));
+}
+/* Collapsed, the island is one capsule like its pill row. */
+.composer-island:is([data-mode="pill"], [data-mode="flash"]) {
+  border-radius: var(--mx-radius-pill);
+}
+.composer-island-pill {
+  min-width: 0;
+  height: var(--island-pill-height);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  border-radius: var(--mx-radius-pill);
+  white-space: nowrap;
+}
+.composer-island-pill[hidden] {
+  display: none;
+}
+.composer-island-seg,
+.composer-island .session-goal-trigger {
+  position: relative;
+  min-width: 0;
+  height: 26px;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.composer-island-seg:hover:not(:disabled),
+.composer-island-seg:focus-visible,
+.composer-island-seg[aria-expanded="true"],
+.composer-island .session-goal-trigger:hover,
+.composer-island .session-goal-trigger:focus-visible {
+  color: var(--mx-text);
+  background: var(--composer-island-wash);
+  outline: none;
+}
+.composer-island-seg:disabled {
+  cursor: default;
+}
+/* An undecided segment's room (IslandSegmentPending): its last advance so the
+   arriving segment moves nothing. */
+.composer-island-pill > .composer-island-reserve {
+  flex: none;
+  height: 26px;
+}
+/* The divider between the work group (Goal, agents, shells) and the git group
+   (branch, files, git action): drawn only while both groups have something. */
+.composer-island-divider {
+  display: none;
+  width: var(--mx-hairline);
+  height: 16px;
+  flex: none;
+  margin: 0 2px;
+  background: var(--mx-border);
+}
+.composer-island-pill
+  > :is(.composer-island-seg, .session-goal-island)
+  ~ .composer-island-divider:has(~ .composer-island-seg) {
+  display: block;
+}
+/* The git action ends the pill as a plain segment. */
+.composer-island-pill > .composer-island-seg.composer-island-git {
+  gap: 0;
+  padding: 0;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  cursor: default;
+}
+.composer-island-git[data-open] {
+  color: var(--mx-text);
+  background: var(--composer-island-wash);
+}
+.composer-island-git > button {
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.composer-island-git > button:focus-visible {
+  outline: 1px solid var(--mx-accent);
+  outline-offset: -1px;
+}
+/* The segment's glyph in the other segments' muted ink (.composer-island-seg-icon). */
+.composer-island-git > button > svg {
+  flex: none;
+  color: var(--mx-text-muted);
+}
+.composer-island-git-main {
+  gap: 6px;
+  padding: 0 9px;
+}
+.composer-island:is([data-fit~="git-word"]:where(:not([data-measuring])), [data-measuring~="git-word"])
+  .composer-island-git-main
+  > span {
+  display: none;
+}
+.composer-island:is([data-fit~="git-word"]:where(:not([data-measuring])), [data-measuring~="git-word"])
+  .composer-island-git-main {
+  padding: 0 8px;
+}
+/* The branch and git tabs expand the island upward in place, like the files
+   menu (their panels are rendered beside their segments in the pill). */
+.composer-island:is([data-expanded="branch"], [data-expanded="git"]) .composer-island-pill:not([hidden]) {
+  height: auto;
+  display: block;
+  padding: 0;
+}
+.composer-island[data-expanded="branch"] .composer-island-pill > :not(.composer-island-branch-panel),
+.composer-island[data-expanded="git"] .composer-island-pill > :not(.composer-island-git-panel) {
+  display: none;
+}
+:is(.composer-island-branch-panel, .composer-island-git-panel) {
+  white-space: normal;
+}
+.composer-island-branch-tab-name {
+  min-width: 0;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-island-git-rows {
+  display: flex;
+  flex-direction: column;
+}
+/* A row: the action's icon and label, and its own Run at the right. */
+.composer-island-git-row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline: -6px;
+  padding: 0 6px;
+  /* The left sidebar's row wash: its radius and its ink step. */
+  border-radius: var(--mx-radius-lg);
+  transition: background-color var(--mx-motion-ink);
+}
+.composer-island-git-row:hover {
+  background: var(--composer-island-wash);
+}
+/* The label on the left sidebar's row rule: a 14px glyph in the 16px mark column and 6px to the name (a session
+   row's slot), the name in the row ink at rest and full ink pointed at or focused. */
+.composer-island-git-label {
+  min-width: 0;
+  min-height: 32px;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  color: var(--mx-row-title-ink);
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.composer-island-git-row:is(:hover, :focus-within) > .composer-island-git-label {
+  color: var(--mx-row-title-ink-active);
+}
+.composer-island-git-label > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-right: 2px;
+  color: var(--mx-icon-muted);
+}
+.composer-island-git-label > span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Run on the button tier, its mark as a foot button's: 14px, 8px from its label, the icon ink at rest. */
+.composer-island-git-row > .composer-island-git-run {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.composer-island-git-run > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--mx-icon-muted);
+}
+.composer-island-git-run:hover:not(:disabled) > svg {
+  color: inherit;
+}
+/* Only text that can ellipsize gives way on a narrow island: the Goal while
+   it still shows its title. Counts never shrink. */
+.composer-island-pill > .composer-island-seg,
+.composer-island-pill:has(> .composer-island-seg ~ .composer-island-seg) > .session-goal-island {
+  flex-shrink: 0;
+}
+.composer-island-seg-warning svg {
+  color: var(--mx-warning);
+  flex: none;
+}
+.composer-island-seg-sub {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.composer-island-dot,
+.composer-island-pulse {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+}
+.composer-island-dot {
+  background: var(--mx-warning);
+}
+.composer-island-pulse {
+  background: var(--mx-accent);
+  animation: composer-island-pulse 1.6s ease-in-out infinite;
+}
+@keyframes composer-island-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-island-pulse {
+    animation: none;
+  }
+}
+.composer-island-mark-slot {
+  width: 6px;
+  height: 6px;
+  display: inline-flex;
+  flex: none;
+}
+.composer-island-seg-word,
+.composer-island-seg-num {
+  font-variant-numeric: tabular-nums;
+}
+.composer-island-seg-count,
+.composer-island-seg-num {
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+}
+.composer-island-seg-branch .composer-island-seg-label {
+  color: var(--mx-text-soft);
+  font-weight: var(--mx-weight-medium);
+}
+.composer-island-seg-branch:is(:hover:not(:disabled), :focus-visible, [aria-expanded="true"])
+  .composer-island-seg-label {
+  color: var(--mx-text);
+}
+.composer-island-seg-text {
+  min-width: 0;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-island-seg > svg {
+  flex: none;
+}
+.composer-island-pill > .composer-island-seg.composer-island-seg-shell {
+  flex-shrink: 1;
+}
+.composer-island-dot-idle {
+  background: var(--mx-text-faint, var(--mx-text-muted));
+  opacity: 0.6;
+}
+/* An agent blocked on the user's approval: the warning hue, never a pulse. */
+.composer-island-attention {
+  color: var(--mx-warning);
+  flex: none;
+}
+/* Count segments (agents, shells, files) lead with their glyph at every
+   width, the same 14px/1.6 stroke as the Goal state icon; a narrow island
+   swaps their words for the bare count (the segment sets both below). */
+.composer-island-seg-word {
+  display: var(--island-seg-word, inline);
+}
+.composer-island-seg-num {
+  display: var(--island-seg-count, none);
+}
+.composer-island-seg-num::before {
+  content: attr(data-count);
+}
+.composer-island-seg-icon {
+  display: inline-block;
+  flex: none;
+  color: var(--mx-text-muted);
+}
+/* The pill's labels give way one step at a time (useIslandFit): data-fit
+   lists the steps taken, in its order (git-word, files-word, files-lines,
+   shell-word, agents-word, resume-time, goal-time, branch-cap, branch-glyph,
+   resume-glyph, tight). A fit reads a form under data-measuring instead,
+   which names that form's steps and lays the pill out at its natural width
+   over the form shown. */
+.composer-island[data-measuring] > .composer-island-pill {
+  width: max-content;
+}
+.composer-island[data-mode="panel"][data-measuring-rest] > .composer-island-pill {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  position: fixed;
+  visibility: hidden;
+  pointer-events: none;
+  max-width: var(--island-measure-room, 100%);
+}
+.composer-island[data-mode="panel"][data-measuring-rest][data-measuring] > .composer-island-pill {
+  width: max-content;
+  max-width: none;
+}
+/* A count segment whose words gave way: its glyph and bare count, closer. */
+.composer-island:is([data-fit~="agents-word"]:where(:not([data-measuring])), [data-measuring~="agents-word"])
+  .composer-island-seg-agents,
+.composer-island:is([data-fit~="shell-word"]:where(:not([data-measuring])), [data-measuring~="shell-word"])
+  .composer-island-seg-shell,
+.composer-island:is([data-fit~="files-word"]:where(:not([data-measuring])), [data-measuring~="files-word"])
+  .turn-review-segment {
+  --island-seg-word: none;
+  --island-seg-count: inline-block;
+  gap: 5px;
+  padding-inline: 8px;
+}
+.composer-island:is([data-fit~="files-lines"]:where(:not([data-measuring])), [data-measuring~="files-lines"])
+  .composer-island-seg.turn-review-segment
+  .diff-stats {
+  display: none;
+}
+/* The branch segment (BranchIslandSegment) is the one whose text gives way
+   by width: capped, it shows the short name (no branch prefix, no base), so
+   long and short names keep one width and may still squeeze to a readable
+   width; past that only its glyph stays. */
+.composer-island-pill > .composer-island-seg.composer-island-seg-branch {
+  flex-shrink: 1;
+}
+.composer-island-seg-prefix {
+  color: var(--mx-text-muted);
+  font-weight: var(--mx-weight-regular);
+}
+/* A branch or worktree move is running: a spinner takes the glyph's 14px slot,
+   so the segment never narrows or shifts while it runs. */
+.composer-island-seg-branch > .progress-spinner-turn {
+  display: inline-flex;
+  flex: none;
+  color: var(--mx-accent);
+}
+.composer-island:is([data-fit~="branch-cap"]:where(:not([data-measuring])), [data-measuring~="branch-cap"])
+  .composer-island-seg-branch {
+  gap: 5px;
+  padding-inline: 8px;
+}
+.composer-island:is([data-fit~="branch-cap"]:where(:not([data-measuring])), [data-measuring~="branch-cap"])
+  .composer-island-seg-branch
+  :is(.composer-island-seg-prefix, .composer-island-seg-sub) {
+  display: none;
+}
+.composer-island:is([data-fit~="branch-cap"]:where(:not([data-measuring])), [data-measuring~="branch-cap"])
+  .composer-island-seg-branch
+  .composer-island-seg-text {
+  max-width: 104px;
+}
+.composer-island:is([data-fit~="branch-glyph"]:where(:not([data-measuring])), [data-measuring~="branch-glyph"])
+  .composer-island-seg-branch
+  .composer-island-seg-text {
+  display: none;
+}
+/* A waiting quota resume gives way to its time alone, then to its clock. */
+.composer-island-seg-resume > .composer-island-seg-time {
+  display: none;
+}
+.composer-island:is([data-fit~="resume-time"]:where(:not([data-measuring])), [data-measuring~="resume-time"])
+  .composer-island-seg-resume
+  > :is(.composer-island-seg-text, .composer-island-seg-sub) {
+  display: none;
+}
+.composer-island:is([data-fit~="resume-time"]:where(:not([data-measuring])), [data-measuring~="resume-time"])
+  .composer-island-seg-resume
+  > .composer-island-seg-time {
+  display: inline;
+}
+.composer-island:is([data-fit~="resume-glyph"]:where(:not([data-measuring])), [data-measuring~="resume-glyph"])
+  .composer-island-seg-resume
+  > .composer-island-seg-time {
+  display: none;
+}
+/* The last step: every segment tightens (the git segment's spacing lives on
+   its buttons, never its container), and a pill still wider than its room
+   takes another line instead of running past the pane's edge. */
+.composer-island:is([data-fit~="tight"]:where(:not([data-measuring])), [data-measuring~="tight"])
+  :is(.composer-island-seg:not(.composer-island-git), .session-goal-trigger) {
+  gap: 4px;
+  padding-inline: 6px;
+}
+.composer-island[data-mode="pill"]:is([data-fit~="tight"]:where(:not([data-measuring])), [data-measuring~="tight"]) {
+  border-radius: 18px;
+}
+.composer-island:is([data-mode="pill"], [data-measuring-rest]):is(
+    [data-fit~="tight"]:where(:not([data-measuring])),
+    [data-measuring~="tight"]
+  )
+  > .composer-island-pill {
+  height: auto;
+  min-height: var(--island-pill-height);
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 5px;
+  padding-block: 4px;
+}
+/* A wrapped pill spaces its segments with the flex gap, which no line starts
+   with; the group divider is a plain hairline there, and a segment that opens
+   a line (data-line-start, useIslandFit) draws none. */
+.composer-island:is([data-mode="pill"], [data-measuring-rest]):is(
+    [data-fit~="tight"]:where(:not([data-measuring])),
+    [data-measuring~="tight"]
+  )
+  > .composer-island-pill
+  > :is(.composer-island-seg, .session-goal-island) {
+  margin-inline-start: 0;
+}
+.composer-island:is([data-mode="pill"], [data-measuring-rest]):is(
+    [data-fit~="tight"]:where(:not([data-measuring])),
+    [data-measuring~="tight"]
+  )
+  > .composer-island-pill
+  > .composer-island-divider {
+  display: none;
+}
+.composer-island[data-mode="pill"]:is([data-fit~="tight"]:where(:not([data-measuring])), [data-measuring~="tight"])
+  > .composer-island-pill
+  > :is(.composer-island-seg, .session-goal-island)
+  ~ .composer-island-divider
+  ~ :is(.composer-island-seg, .session-goal-island):not(
+    .composer-island-divider ~ :is(.composer-island-seg, .session-goal-island) ~ *,
+    [data-line-start]
+  )::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  inset-inline-start: -3px;
+  width: var(--mx-hairline);
+  height: 14px;
+  background: var(--mx-border);
+  transform: translateY(-50%);
+}
+.composer-island[data-mode="pill"]:is([data-fit~="tight"]:where(:not([data-measuring])), [data-measuring~="tight"])
+  > .composer-island-pill
+  > [data-line-start]::before {
+  content: none;
+}
+/* The files menu: every changed file in one scrolling list (dir muted, name,
+   +/− counts), with Delete history and View changes fixed below. */
+.turn-review-files-list {
+  min-height: 0;
+  max-height: min(240px, 36dvh);
+  padding: 8px calc(var(--island-panel-inset) - var(--mx-scrollbar-gutter, 8px) - 6px) 8px
+    calc(var(--island-panel-inset) - 6px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.turn-review-files-list:empty {
+  display: none;
+}
+/* Its list scrolls itself: the panel body only holds it and the fixed banded footer. */
+.composer-island-panel.turn-review-files-panel > .composer-island-pbody {
+  scrollbar-gutter: auto;
+  padding: 0;
+  overflow: hidden;
+}
+.composer-island .turn-review-files-empty {
+  margin: 0;
+  padding: 16px var(--island-panel-inset);
+}
+.composer-island .turn-review-files-menu > [role="alert"] {
+  margin: 0 var(--island-panel-inset) 8px;
+}
+.turn-review-files-row {
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 6px;
+  border: 0;
+  /* The left sidebar's rows: their radius, title ink at rest and active
+     pointed at, the neutral inner line for keyboard focus. */
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-row-title-ink);
+  background: transparent;
+  font: inherit;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-align: left;
+  transition: background-color var(--mx-motion-ink);
+  cursor: pointer;
+}
+.turn-review-files-row:hover,
+.turn-review-files-row:focus-visible {
+  outline: none;
+  color: var(--mx-row-title-ink-active);
+  background: var(--composer-island-wash);
+}
+.turn-review-files-row:focus-visible {
+  box-shadow: var(--mx-list-focus-ring);
+}
+.turn-review-files-path {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* The folder gives way first; the name keeps its room until it alone
+   overflows. */
+.turn-review-files-dir {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text-muted);
+}
+.turn-review-files-name {
+  min-width: 0;
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.turn-review-files-row > .diff-stats {
+  flex: none;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.turn-review-files-row > .diff-stats i {
+  color: var(--mx-success);
+  font-style: normal;
+}
+.turn-review-files-row > .diff-stats em {
+  color: var(--mx-danger);
+  font-style: normal;
+}
+.turn-review-files-foot > .composer-island-button.danger {
+  color: var(--mx-danger);
+} /* Inline, so the literal space between +a and −b shows. */
+.turn-review-segment .diff-stats {
+  display: inline;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.turn-review-segment .diff-stats i {
+  color: var(--mx-success);
+  font-style: normal;
+}
+.turn-review-segment .diff-stats em {
+  color: var(--mx-danger);
+  font-style: normal;
+}
+/* Expanded tabs: one panel family with a header (title chip, counts, close),
+   a body and a footer (IslandPanelHead / IslandPanelFoot). */
+.composer-island-panel {
+  width: var(--island-panel-width);
+  max-width: 100%;
+}
+.composer-island-approval {
+  width: 560px;
+  max-width: 100%;
+}
+/* The mobile layout's panels keep one width, the screen's on a phone held
+   upright. */
+html[data-easyhub-mobile-tabs] .composer-island {
+  --island-panel-width: 560px;
+}
+/* The Goal drawer takes the panels' width. The pill is nowrap; the drawer's
+   text wraps inside the panel. */
+.composer-island .session-goal-panel {
+  width: var(--island-panel-width);
+  max-width: 100%;
+  white-space: normal;
+}
+html[data-easyhub-mobile-tabs] .composer-island .session-goal-panel {
+  width: var(--island-panel-max);
+}
+/* Wrapped panel text breaks between words, Korean included, never inside one
+   (a word longer than the line still breaks). */
+:is(.composer-island-panel, .composer-island .session-goal-panel) {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+/* A panel never takes more than the room above the composer: the header and
+   footer keep their height and only the body scrolls, so the close button
+   and the panel's actions stay in reach when the room is short (a phone's
+   keyboard is up, a short window). Panels a segment carries inside the pill
+   (files, branch, git, the Goal drawer) take the bound through the pill, so
+   the island itself never scrolls: its scrollbar would widen it. */
+.composer-island-stage > .composer-island[data-mode="panel"] {
+  display: flex;
+  flex-direction: column;
+}
+.composer-island-stage > .composer-island[data-mode="panel"] > .composer-island-pill:not([hidden]),
+.composer-island-panel,
+.composer-island-stage > .composer-island[data-mode="panel"] .session-goal-island[data-open="true"],
+.composer-island .session-goal-island[data-open="true"] > .session-goal-drawer,
+.composer-island .session-goal-panel {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* The pill's Goal segment keeps its width (flex-shrink: 0 above); open, it
+   gives way in height like the drawer's body. */
+.composer-island-stage > .composer-island[data-mode="panel"] .session-goal-island[data-open="true"],
+.composer-island .session-goal-panel > .session-goal-body {
+  min-height: 0;
+  flex: 0 1 auto;
+}
+.composer-island-stage > .composer-island[data-mode="panel"] > .composer-island-pill:not([hidden]) {
+  align-items: stretch;
+}
+.composer-island-panel > :is(.composer-island-phead, .composer-island-panel-foot) {
+  flex: none;
+}
+/* While the island's height glides (useIslandGlide) its box is held taller or
+   shorter than its content: the panel fills the box and its body takes or
+   gives the difference, so the head stays on the box's top edge and the foot
+   on its bottom edge, which the bottom-anchored panel holds still. */
+.composer-island-stage > .composer-island[data-mode="panel"] > .composer-island-panel {
+  flex: 1 1 auto;
+}
+.composer-island-stage > .composer-island[data-mode="panel"] > .composer-island-panel > .composer-island-pbody {
+  flex-grow: 1;
+}
+.composer-island-phead {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+}
+.composer-island .composer-island-phead {
+  min-height: 42px;
+  gap: 8px;
+  padding: 0 8px 0 var(--island-panel-inset);
+  background: var(--mx-card-header-surface);
+  border-bottom: var(--mx-hairline) solid var(--composer-island-rule);
+}
+/* The panel's name, starting on the body's inset: the title tier the session
+   panel's categories wear (item size, label weight). */
+.composer-island-tab {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 calc(var(--island-panel-inset) - 8px);
+  border: 0;
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-label);
+  line-height: var(--mx-line-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.composer-island .composer-island-tab {
+  min-width: 0;
+  flex: 0 1 auto;
+  padding: 0;
+}
+/* A head's count (HeadFigures), lifted to active figure ink and weight. */
+.composer-island-head-count {
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.composer-island-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  margin-inline-start: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.composer-island-close:hover,
+.composer-island-close:focus-visible {
+  color: var(--mx-text);
+  background: var(--composer-island-wash);
+  outline: none;
+}
+.composer-island-pbody {
+  margin: 0;
+  padding: 10px 14px 12px;
+}
+.composer-island-phead + .composer-island-pbody {
+  padding-top: 0;
+}
+.composer-island .composer-island-phead + .composer-island-pbody {
+  padding-top: 8px;
+}
+.composer-island .composer-island-panel.turn-review-files-panel > .composer-island-phead + .composer-island-pbody {
+  padding-top: 0;
+}
+.composer-island .session-goal-panel > .session-goal-body {
+  padding: 0;
+  gap: 0;
+}
+/* The cap below is the room; useWholeRowList ends the list at the last row
+   that fits whole under it (the rows are its offset children). */
+.composer-island-jobs {
+  position: relative;
+  max-height: min(320px, 40dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+/* Shell rows share their list's columns (icon, command, state, buttons), so
+   a clock gaining a digit or a button changing its label moves no other
+   row's text. The state and button columns hold the common widths. */
+ul.composer-island-jobs {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-content: start;
+  column-gap: 8px;
+}
+ul.composer-island-jobs > .composer-island-row {
+  /* One line, the command's title, on the agent rows' 32px pitch. */
+  min-height: 32px;
+  padding-block: 0;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+}
+.composer-island-row-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+/* IslandColumnSizer: the state column's every label, unseen, in that column
+   (the third of both lists, in the island's panels and in the session
+   panel's Agents and Shells alike), so the column keeps one width while
+   clocks tick and states change; capped so a rare long word does not take a
+   narrow panel's names (the session panel takes the narrow cap,
+   session-rail.css). */
+.composer-island-col-sizer {
+  grid-column: 3;
+  max-width: 9rem;
+  height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  visibility: hidden;
+  list-style: none;
+}
+.composer-island-col-sizer > * {
+  white-space: nowrap;
+}
+@container composer-island (max-width: 479px) {
+  .composer-island-col-sizer {
+    max-width: 5.5rem;
+  }
+}
+/* More rows below the fold: a shadow over the list's bottom edge. */
+.composer-island-jobs[data-more] + .composer-island-panel-foot {
+  box-shadow: 0 -10px 12px -10px color-mix(in srgb, var(--mx-shadow-tint) 80%, transparent);
+}
+/* Agent and shell rows share the Agents pane's row grammar: icon, a name over
+   a supporting line, and a right column. The pane's own sizes and tones are
+   shared through the selectors in 10-rail-pages.css and 30-dialogs.css. */
+.composer-island-row {
+  min-height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-block: 6px;
+}
+.composer-island-row > .schedules-row-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.composer-island-row .sidebar-resource-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  color: var(--mx-icon-muted);
+}
+.composer-island-row .agent-pool-heading {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.composer-island-row .agent-pool-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-island-row .agent-route-summary > .model-route-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-island-row .composer-island-shell-command {
+  color: var(--mx-row-title-ink);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  font-weight: var(--mx-weight-regular);
+}
+.composer-island .composer-island-row .composer-island-shell-command {
+  font-size: var(--mx-font-item);
+  line-height: var(--mx-line-ui);
+}
+.composer-island-row .schedules-row-copy > small.composer-island-row-error {
+  color: var(--mx-danger);
+}
+.composer-island .composer-island-row .schedules-row-copy > small.composer-island-row-error {
+  display: block;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+/* Running rows show only the clock, like the Agents pane: one stable right
+   column for clocks and end states, then the row's button. */
+.composer-island-row .agent-activity-status {
+  flex: none;
+  min-width: 42px;
+  text-align: right;
+  /* The status word sits in a box built like the row's button: the button's
+     height, and the button label's line height, centered. A free-height box
+     (its own 21px line) put the word's baseline on a different device pixel
+     than the label's, 1-2px apart at 100%-150% display scaling. */
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--island-row-button-height, 26px);
+  line-height: var(--island-row-button-line, var(--mx-line-meta));
+}
+/* An agent's step list: a 12px ring and n/m in the row's progress column. */
+.agent-todo-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.agent-todo-mark > svg {
+  display: block;
+  color: var(--mx-accent);
+}
+/* A finished background shell: muted until the user dismisses it (or, after
+   a clean exit, until it is dismissed on its own). Ended reads muted, failed
+   in the danger hue. */
+.composer-island-row[data-finished="true"] .agent-pool-name {
+  color: var(--mx-text-muted);
+}
+.composer-island-jobs .composer-island-row .agent-activity-elapsed[data-state="done"] {
+  color: var(--mx-text-muted);
+}
+.composer-island-jobs .composer-island-row .agent-activity-elapsed[data-state="failed"] {
+  color: var(--mx-danger);
+}
+.composer-island-row-dismiss {
+  flex: none;
+}
+/* A row's worded button on the button tier, its label on the state's line
+   (over the island buttons' `font: inherit`). */
+.composer-island-button.composer-island-row-dismiss {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--island-row-button-line, var(--mx-line-meta));
+}
+/* Stop and Dismiss: a mark in a square button, one column down the list, in
+   the strong ink of a control at rest; pointed at, the button's wash. */
+.composer-island-row-dismiss[data-icon] {
+  min-width: 0;
+  width: 28px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  color: var(--mx-text);
+  box-shadow: none;
+}
+.composer-island ul.composer-island-jobs .composer-island-row-dismiss[data-icon] {
+  background: transparent;
+}
+.composer-island ul.composer-island-jobs .composer-island-row-dismiss[data-icon]:hover:not(:disabled),
+.composer-island ul.composer-island-jobs .composer-island-row-dismiss[data-icon]:focus-visible {
+  background: var(--mx-pressed);
+}
+/* The row's last icon stands under the head's close mark inside the 14px inset. */
+.composer-island .composer-island-row-actions > .composer-island-row-dismiss[data-icon]:last-child {
+  margin-right: -6px;
+}
+.composer-island-pill > .composer-island-seg.composer-island-seg-shell[data-finished="true"] {
+  color: var(--mx-text-muted);
+}
+/* Agents (AgentGroupList, AgentIslandRow), built as the session panel's
+   To-do list: a kind line as To-do's "Remaining 6" line, then its agents one
+   to-do row each on the list's shared columns: the step ring in the column of
+   a to-do's state circle (the rows' 16px mark column), the agent's name on
+   the rows' text line taking the room left, the step figure, and the state.
+   The figure and state columns are right-aligned and shared down the list;
+   the state column is as wide as its longest label (IslandColumnSizer), so a
+   clock gaining a digit or a row changing state moves no other row's
+   columns. A kind after rows starts 8px lower, no rule between them. Rows
+   and kind lines wash like the left sidebar's rows, `--island-row-bleed`
+   past the list's text lines (the island body's own inset; the session
+   panel's rows' 8px there). */
+.composer-island-jobs.composer-island-agents.agent-pool-list {
+  --island-agent-row: 32px;
+  --island-kind-row: var(--mx-control-sm);
+  --island-row-bleed: min(6px, calc(var(--island-panel-inset) - var(--mx-scrollbar-gutter, 8px)));
+  --island-row-bleed-end: var(--island-row-bleed);
+  grid-template-columns: var(--mx-icon-md, 16px) minmax(0, 1fr) auto;
+  /* The rows' 6px (the left sidebar's slot-to-name gap), over the list's own. */
+  column-gap: 6px;
+  row-gap: 0;
+  /* Rows keep their height when the body is given more room than they fill. */
+  align-content: start;
+}
+.composer-island-agent-item + .composer-island-agent-group {
+  margin-top: 8px;
+}
+.composer-island-agents :is(.composer-island-agent-fold, .agent-pool-row) {
+  margin: 0 calc(-1 * var(--island-row-bleed-end)) 0 calc(-1 * var(--island-row-bleed));
+  padding: 0 var(--island-row-bleed-end) 0 var(--island-row-bleed);
+  border-radius: var(--mx-radius-lg);
+  transition: background-color var(--mx-motion-ink);
+}
+.composer-island-agents :is(.composer-island-agent-fold, .agent-pool-row:not(:disabled)):hover {
+  background: var(--mx-hover);
+}
+.composer-island-agents .agent-pool-row:is(:not(:disabled):hover, :focus-visible) {
+  color: var(--mx-row-title-ink-active);
+}
+.composer-island-agents :is(.composer-island-agent-fold, .agent-pool-row):focus-visible {
+  outline: none;
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* Rows abut, so no end padding: a list cut at a whole row (useWholeRowList)
+   shows none of the next. */
+.composer-island-panel > .composer-island-pbody.composer-island-jobs.composer-island-agents {
+  padding-bottom: 0;
+}
+.composer-island-agent-group,
+.composer-island-agent-item,
+.composer-island-agents .agent-pool-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+}
+/* A kind's line, To-do's "Remaining 6" line: the kind from the heads' left
+   line (and the short model only where two kinds of one name and provider
+   differ by it), the chevron, then at the line's end the mark of whether any
+   is not finished and how many. The quiet tier: the supporting size, the
+   label weight, the muted ink. */
+.composer-island-agent-fold {
+  grid-column: 1 / -1;
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--island-kind-row);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: none;
+  color: var(--mx-text-muted);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-label);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  text-align: start;
+  cursor: pointer;
+}
+.composer-island .composer-island-agent-fold {
+  background: var(--mx-card-header-surface);
+  margin-bottom: 2px;
+}
+.composer-island .composer-island-agents .composer-island-agent-fold:hover {
+  background: var(--mx-hover);
+}
+.composer-island-agent-fold:hover {
+  color: var(--mx-row-title-ink-active);
+}
+.composer-island-agent-fold-name {
+  flex: none;
+  white-space: nowrap;
+}
+.composer-island-agent-fold-count {
+  flex: none;
+  font-weight: var(--mx-weight-regular);
+}
+.composer-island .composer-island-agent-fold-count {
+  color: var(--mx-row-title-ink);
+  font-weight: var(--mx-weight-medium);
+}
+/* What stands after the chevron (the mark, the count) ends the line. */
+.composer-island-agent-fold-cv + * {
+  margin-left: auto;
+}
+.composer-island-agent-fold-cv {
+  flex: none;
+  color: var(--mx-text-muted);
+  transform: translateY(1px);
+}
+/* A to-do row: the row's height, its mark column, its text line. */
+.composer-island-agents .agent-pool-row {
+  width: auto;
+  min-width: 0;
+  min-height: var(--island-agent-row);
+  box-sizing: border-box;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  /* Every agent's name is a row name, as a left sidebar session row's: the regular weight, the row ink at rest and
+     the full ink pointed at, at work or finished: its ring and its state say which. */
+  color: var(--mx-row-title-ink);
+  font: inherit;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-align: start;
+  cursor: pointer;
+  user-select: none;
+}
+/* The ring where a to-do's state circle stands, its 14px box drawn 2px left
+   as that glyph's is, so its ink meets the heads' left line. */
+.composer-island-agents .agent-row-ring {
+  width: var(--mx-icon-md);
+  height: var(--mx-icon-md);
+  display: grid;
+  place-items: center;
+  color: var(--mx-text-accent);
+  transform: translateX(-2px);
+}
+.composer-island-agents .agent-row-ring > [data-state="complete"] {
+  color: var(--mx-success);
+}
+.composer-island-agents .agent-row-ring > [data-state="dropped"] {
+  color: var(--mx-text-faint);
+}
+/* The step figure and separator inside the trailing meta cluster. */
+.composer-island-agents .agent-row-steps {
+  color: var(--mx-row-meta-ink);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.composer-island .composer-island-agents .agent-row-steps {
+  font-size: var(--mx-font-meta);
+}
+.composer-island .composer-island-agents .agent-row-steps[data-active="true"] {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.composer-island-agents .agent-row-meta-sep {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  line-height: var(--mx-line-meta);
+}
+.composer-island .composer-island-agents .agent-row-meta-sep {
+  font-size: var(--mx-font-meta);
+}
+/* A status beside a panel's chip (the branch tab's), quiet: on its line while
+   it fits, wrapping in the room before the close button. */
+.composer-island-phead-meta {
+  min-width: 0;
+  flex: 1 1 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-inline-start: 8px;
+  color: var(--mx-text-muted);
+  /* The head figures' tier, as the session panel's heads read. */
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.composer-island .composer-island-phead-meta {
+  display: block;
+  margin-inline-start: 4px;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-island-phead-meta b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+/* The usage readout as the agents panel's footer line: flush with the
+   footer's inset, and not a button. */
+.composer-island-panel > .composer-island-panel-foot > .composer-usage-readout {
+  padding-inline: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-supporting);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  cursor: default;
+}
+.composer-island-agents .agent-pool-row:disabled {
+  cursor: default;
+}
+.composer-island-agents .agent-pool-row > .schedules-row-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.composer-island-agents .agent-pool-row[data-dragging="true"] {
+  opacity: var(--mx-op-dim);
+}
+/* The name takes all the room the columns after it leave; cut only past it. */
+.composer-island-agents .agent-pool-heading {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.composer-island-agents .agent-pool-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  font-weight: inherit;
+}
+.composer-island-agents .agent-activity-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+  text-align: right;
+}
+/* The brand mark is a box of its own height, centred on its line. */
+.composer-island-agents .sidebar-resource-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+/* One weight down the list: a state is set apart by its ink, a figure by its size. */
+.composer-island-jobs .agent-activity-elapsed {
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.composer-island .composer-island-jobs .agent-activity-elapsed {
+  font-size: var(--mx-font-meta);
+}
+/* The list starts under the header band and ends 4px clear of the foot's rule. */
+.composer-island-panel > .composer-island-pbody.composer-island-jobs.composer-island-agents {
+  padding-top: 0;
+}
+.composer-island .composer-island-panel > .composer-island-pbody.composer-island-jobs.composer-island-agents {
+  padding-top: 8px;
+}
+.composer-island-agents + .composer-island-panel-foot {
+  margin-top: 4px;
+}
+.composer-island-quota .composer-island-pbody {
+  padding: 14px 16px 12px;
+}
+.composer-island-quota .composer-island-ptitle svg {
+  color: var(--mx-warning);
+  flex: none;
+}
+/* The quota banner: one pill line in the island's material at the
+   composer's width, between the island and the prompt input. Only the icon
+   carries the warning hue. */
+.composer-quota-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  box-sizing: border-box;
+  margin-bottom: 8px;
+  padding: 5px 5px 5px 14px;
+  border-radius: 999px;
+  color: var(--mx-text);
+  background: var(--mx-island-frame);
+  box-shadow:
+    inset 0 0 0 0.5px var(--mx-border),
+    var(--mx-raised);
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-label);
+  line-height: var(--mx-line-ui);
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+}
+.composer-quota-card-icon {
+  flex: none;
+  color: var(--mx-warning);
+}
+/* Title, reset and guidance never wrap. Title and reset keep their full
+   width (the text block cannot shrink below them); only the guidance takes
+   the remaining room, and when it runs out it is hidden (keeping its box, so
+   the overflow measurement stays stable). */
+.composer-quota-card-text {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.composer-quota-card-text > * {
+  flex: none;
+}
+/* `contain: inline-size` keeps the guidance's text out of the line's
+   minimum width, so it is the only part that gives way. */
+.composer-quota-card-text > .composer-quota-card-guide {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  contain: inline-size;
+}
+.composer-quota-card-title {
+  font-weight: var(--mx-weight-semibold);
+}
+.composer-quota-card-reset,
+.composer-quota-card-guide {
+  color: var(--mx-text-muted);
+}
+.composer-quota-card[data-guidance-hidden="true"] .composer-quota-card-guide {
+  visibility: hidden;
+}
+/* The island's primary button, as a pill: a still clock while off, a
+   spinning loader while the resume is reserved. */
+.composer-quota-card .composer-quota-card-resume {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px 0 10px;
+  border-radius: 999px;
+  font-weight: var(--mx-weight-semibold);
+}
+.composer-quota-card-resume-icon {
+  flex: none;
+}
+.composer-quota-card-resume[data-reserved="true"] .composer-quota-card-resume-icon {
+  animation: var(--mx-motion-spin);
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-quota-card-resume[data-reserved="true"] .composer-quota-card-resume-icon {
+    animation: none;
+  }
+}
+.composer-island-ptitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-label);
+  line-height: var(--mx-line-ui);
+}
+.composer-island-pnote {
+  margin: 4px 0 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.composer-island-pfoot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 8px;
+}
+/* The agents, shell and branch panels' footer (IslandPanelFoot), below the
+   list: the panel's line or actions on the left, its tidy action at the right
+   end, which never leaves the row's last slot. */
+.composer-island-panel-foot {
+  min-height: 44px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px var(--island-panel-inset);
+  border-top: 0;
+  background:
+    linear-gradient(var(--composer-island-rule), var(--composer-island-rule)) top /
+    calc(100% - 2 * var(--island-panel-inset)) var(--mx-hairline) no-repeat;
+}
+.composer-island :is(.composer-island-panel-foot, .turn-review-files-foot, .session-goal-controls) {
+  min-height: 44px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 7px var(--island-panel-inset) 8px;
+  border-top: var(--mx-hairline) solid var(--composer-island-rule);
+  background: color-mix(in srgb, var(--mx-card-header-surface) 70%, transparent);
+}
+.composer-island .turn-review-files-foot,
+.composer-island .session-goal-controls {
+  justify-content: flex-end;
+  margin: 0;
+}
+.composer-island-foot-meta {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+}
+.composer-island-panel > .composer-island-pbody:has(+ .composer-island-panel-foot) {
+  padding-bottom: 8px;
+}
+/* Every panel body scrolls inside the panel with the same inset as its
+   header and footer; the scrollbar has a reserved gutter on both edges, so
+   the bar never sits against the text, and rows keep their width when the
+   list starts to overflow. */
+.composer-island-panel > .composer-island-pbody {
+  min-height: 0;
+  flex: 0 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable both-edges;
+  padding-inline: calc(var(--island-panel-inset) - var(--mx-scrollbar-gutter, 8px));
+}
+/* The Goal drawer's scrolling content keeps the panel's text inset with its
+   scrollbar in a gutter of its own. */
+.composer-island .session-goal-content {
+  scrollbar-gutter: stable both-edges;
+  margin-inline: 0;
+  padding: 8px calc(var(--island-panel-inset) - var(--mx-scrollbar-gutter, 8px)) 10px;
+}
+/* The usage line takes the footer's free room on the action's row, never a
+   row of its own: it starts from nothing (a basis of 0, so the row never
+   wraps for it), FittedReadout drops its parts to the room the action leaves,
+   and what a measure misses is cut at its end. The action keeps its end. */
+.composer-island-panel-foot > .composer-usage-readout.composer-island-summary {
+  min-width: 0;
+  flex: 1 1 0;
+}
+.composer-island-panel-foot-end {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+/* A foot's buttons on the button tier, as the session panel's foot reads: the mark 8px from its label (a left
+   sidebar row's), resting in the icon ink as the sidebar's action icons do and taking the label's ink pointed at. */
+.composer-island-panel-foot .composer-island-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.composer-island-panel-foot .composer-island-button > svg {
+  flex: none;
+  color: var(--mx-icon-muted);
+}
+.composer-island-panel-foot .composer-island-button:hover:not(:disabled, [aria-disabled="true"]) > svg {
+  color: inherit;
+}
+.composer-island-panel-foot .composer-island-button[aria-disabled="true"] {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.composer-island-button,
+.composer-island .session-goal-control {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: var(--mx-button);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  cursor: pointer;
+}
+.composer-island-button:hover:not(:disabled),
+.composer-island .session-goal-control:hover:not(:disabled) {
+  background: var(--mx-hover);
+}
+.composer-island .session-goal-control[data-quiet="true"] {
+  background: transparent;
+  color: var(--mx-text-muted);
+}
+.composer-island .session-goal-control:hover:not(:disabled),
+.composer-island .session-goal-control:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.composer-island .session-goal-control[data-primary="true"] {
+  font-weight: var(--mx-weight-medium);
+  background: color-mix(in srgb, var(--mx-accent) 16%, transparent);
+  box-shadow: inset 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-accent) 34%, transparent);
+}
+.composer-island .session-goal-control[data-primary="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mx-accent) 24%, transparent);
+}
+.composer-island .session-goal-control[data-danger="true"] {
+  font-weight: var(--mx-weight-medium);
+  color: var(--mx-danger);
+  background: color-mix(in srgb, var(--mx-danger) 14%, transparent);
+  box-shadow: inset 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-danger) 30%, transparent);
+}
+.composer-island .session-goal-control[data-danger="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mx-danger) 22%, transparent);
+}
+.composer-island-button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.composer-island .session-goal-control:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.composer-island-button-primary,
+.composer-island-button-primary:hover {
+  /* A theme's accent-text (unset: the same white). */
+  color: var(--mx-accent-fg, var(--mx-grey-50));
+  background: var(--mx-accent-bg);
+  box-shadow: none;
+  font-weight: var(--mx-weight-medium);
+}
+/* ask_user question card and its answered record wear the turn-changes card's
+   grammar (27-search-review.css): hairline frame on the transcript, plate
+   header with an icon plate, rows divided by hairlines, and its text action
+   and ghost button classes. Frame only; logic is in the TSX. */
+.question-card,
+.ask-user-record {
+  position: relative;
+  display: block;
+  width: 560px;
+  max-width: 100%;
+  margin: 4px 0 12px;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+  outline: none;
+}
+/* Drawn over the children, as on the turn-changes card, so row hover fills
+   never hide the edge. */
+.question-card::after,
+.ask-user-record::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  pointer-events: none;
+}
+.question-head {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 12px;
+  background: var(--mx-card-header-surface);
+  border-radius: var(--mx-radius-lg) var(--mx-radius-lg) 0 0;
+}
+.question-head:last-child {
+  border-radius: var(--mx-radius-lg);
+}
+.question-icon {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-hover);
+  color: var(--mx-accent);
+  font-weight: 700;
+}
+.question-icon[data-tone="done"] {
+  color: var(--mx-success);
+}
+.question-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.question-title strong {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--mx-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.question-close {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  color: var(--mx-text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+.question-close:hover {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.question-meta,
+.ask-user-record-via,
+.question-hint {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.question-meta {
+  white-space: nowrap;
+}
+.question-text {
+  padding: 10px 12px 6px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+  font-weight: var(--mx-weight-medium);
+  overflow-wrap: anywhere;
+}
+.question-options {
+  display: grid;
+  padding: 0 0 4px;
+}
+.question-option {
+  min-height: 36px;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.question-option:hover {
+  background: var(--mx-hover);
+}
+.question-option[data-selected] {
+  background: color-mix(in srgb, var(--mx-accent) 10%, transparent);
+}
+.question-card :is(button, input):focus-visible {
+  outline: 2px solid var(--mx-accent);
+  outline-offset: -2px;
+}
+.question-box {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1.5px var(--mx-text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.question-box[data-kind="radio"] {
+  border-radius: 50%;
+}
+/* Picked check and radio carry the same weight: an accent ring with an
+   accent mark, no solid fill. */
+.question-option[data-selected] .question-box {
+  box-shadow: inset 0 0 0 1.5px var(--mx-accent);
+  color: var(--mx-accent);
+}
+.question-option[data-selected] .question-box[data-kind="radio"] {
+  background: radial-gradient(circle, var(--mx-accent) 0 3.5px, transparent 4px);
+}
+.question-key {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--mx-border-muted);
+  color: var(--mx-text-muted);
+  font: 11px / 18px var(--mx-font-mono);
+  text-align: center;
+}
+.question-option-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.question-option-label {
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.question-option-desc {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta, 13px);
+  line-height: 16px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.question-rec {
+  margin-left: 6px;
+  color: var(--mx-accent);
+  font-size: 12px;
+  font-weight: 400;
+}
+.question-other {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  padding: 6px 12px 6px 38px;
+  cursor: text;
+}
+.question-other:hover,
+.question-other:focus-within {
+  background: var(--mx-hover);
+}
+.question-other input {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--mx-text);
+  font: inherit;
+  font-weight: 400;
+}
+.question-card .question-other input:focus-visible {
+  outline: none;
+}
+.question-other input::placeholder {
+  color: var(--mx-text-muted);
+}
+.question-foot {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 6px 12px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.question-hint {
+  flex: 1;
+  min-width: 0;
+}
+/* Answered record: one row per question, the question above its picks. */
+.ask-user-record-question {
+  min-height: 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.ask-user-record-q {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta, 13px);
+  overflow-wrap: anywhere;
+}
+.ask-user-record-answers {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+.ask-user-record-chip {
+  max-width: 100%;
+  padding: 0 8px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-hover);
+  font-size: var(--mx-font-meta, 13px);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.ask-user-record-typed {
+  overflow-wrap: anywhere;
+}
+.ask-user-record-none {
+  color: var(--mx-text-muted);
+}
+.ask-user-record-note {
+  padding: 8px 12px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.question-card :disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+/* The "decide later" chip's need mark (a login takeover, ApprovalCard.tsx). */
+.question-chip .question-need {
+  color: var(--mx-warning);
+}
+/* ✕ = decide later: the card folds into one line that reopens it. */
+.question-chip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  margin: 4px 0 12px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-bg-layer-1);
+  color: var(--mx-text-soft);
+  font-size: var(--mx-font-meta);
+  min-height: 36px;
+  gap: 8px;
+  padding: 0 10px;
+  border: 0;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  font-family: inherit;
+  cursor: pointer;
+}
+.question-chip:hover {
+  background: var(--mx-hover);
+}
+.question-chip:focus-visible {
+  outline: 2px solid var(--mx-accent);
+  outline-offset: 2px;
+}
+.question-chip-open {
+  margin-left: 4px;
+  color: var(--mx-accent);
+  font-weight: var(--mx-weight-medium);
+}
+/* One width for every decision card, so the question and approval cards never
+   drift apart: coding mode keeps the question card's 560px; agent mode (a home
+   thread or a room, agent-chat-mode.ts) narrows both to the bubble column, on
+   the bubbles' left edge (--mx-agent-bubble-inset, agent-chat.css) with the
+   same gutters. */
+.question-card[data-agent-mode],
+.question-chip[data-agent-mode] {
+  margin-inline-start: var(--mx-agent-bubble-inset, 0px);
+  max-width: calc(100% - var(--mx-agent-bubble-inset, 0px));
+}
+.question-card[data-agent-mode] {
+  width: min(var(--mx-agent-bubble-max, 400px), 72%);
+}
+html[data-easyhub-mobile-tabs] .question-card[data-agent-mode] {
+  width: min(var(--mx-agent-bubble-max, 100%), 86%);
+}
+html[data-easyhub-mobile-tabs] .question-option,
+html[data-easyhub-mobile-tabs] .question-other,
+html[data-easyhub-mobile-tabs] .question-chip {
+  min-height: var(--mx-touch-min);
+}
+/* A narrow card stacks the meta under the title instead of cutting the title. */
+html[data-easyhub-mobile-tabs] .question-title {
+  display: grid;
+  gap: 0;
+}
+html[data-easyhub-mobile-tabs] .question-meta {
+  white-space: normal;
+}
+.composer-island-flash {
+  height: var(--island-pill-height);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  white-space: nowrap;
+}
+.composer-island-flash > svg {
+  flex: none;
+  color: var(--mx-text-muted);
+}
+html[data-easyhub-mobile-tabs] .composer-island {
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-minor);
+}
+/* The phone pill is 36px: slot and draft bar follow through the properties. */
+html[data-easyhub-mobile-tabs] .composer-region {
+  --island-pill-height: 36px;
+}
+html[data-easyhub-mobile-tabs] :is(.composer-island-seg, .composer-island .session-goal-trigger) {
+  height: 28px;
+  padding-inline: 11px;
+}
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-seg.composer-island-git {
+  gap: 0;
+  padding-inline: 0;
+}
+html[data-easyhub-mobile-tabs] :is(.composer-island-dot, .composer-island-pulse) {
+  width: 6px;
+  height: 6px;
+}
+/* Panel controls share the Goal controls' 32px touch box; the header and
+   rows are tall enough to hold it. */
+html[data-easyhub-mobile-tabs] .composer-island-phead {
+  min-height: 44px;
+  padding-inline: 8px;
+}
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-phead {
+  min-height: 44px;
+  padding: 0 8px 0 var(--island-panel-inset);
+}
+html[data-easyhub-mobile-tabs] .composer-island-tab {
+  height: 32px;
+  gap: 7px;
+  padding-inline: 11px;
+}
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-tab {
+  padding-inline: 0;
+}
+/* The header's close button: a 44px tap area, its glyph kept where the 32px
+   box put it. */
+html[data-easyhub-mobile-tabs] .composer-island-close {
+  width: 44px;
+  height: 44px;
+  margin-inline-end: -6px;
+}
+html[data-easyhub-mobile-tabs] :is(.composer-island-close, .composer-island-flash) > svg {
+  width: 16px;
+  height: 16px;
+}
+/* Touch targets: every panel button takes the 44px touch tier; the footer
+   row grows around it with its own 7/8px. */
+html[data-easyhub-mobile-tabs] .composer-island-button {
+  height: var(--mx-touch);
+  padding-inline: 12px;
+}
+/* A long branch name in a panel head reads over two lines before it is cut;
+   the head row grows with it. */
+html[data-easyhub-mobile-tabs] .composer-island-phead .composer-island-tab:has(> .composer-island-branch-tab-name) {
+  height: auto;
+  min-height: 32px;
+}
+html[data-easyhub-mobile-tabs] .composer-island-phead .composer-island-branch-tab-name,
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-git-panel .composer-island-phead-meta {
+  max-width: none;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* The Git head already names the branch; the foot keeps only its counts. */
+html[data-easyhub-mobile-tabs] .composer-island-git-panel .composer-island-foot-branch {
+  display: none;
+}
+/* A row's mark (Stop, Dismiss) keeps no label padding, which pushed it off
+   its box's center, and takes the 32px box that places the head's close
+   mark, so it stands in that mark's column. */
+html[data-easyhub-mobile-tabs] .composer-island-row-dismiss[data-icon] {
+  width: 32px;
+  padding: 0;
+}
+html[data-easyhub-mobile-tabs]
+  :is(.composer-island-panel-foot, .composer-island .turn-review-files-foot, .composer-island .session-goal-controls) {
+  min-height: 56px;
+  column-gap: 8px;
+}
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-git-row {
+  min-height: var(--mx-touch, 44px);
+}
+/* Run takes the whole 44px row here, so the rows stand apart. */
+html[data-easyhub-mobile-tabs] .composer-island .composer-island-git-rows {
+  row-gap: 6px;
+}
+/* The scrollbars are hidden here: no gutter to make up for. */
+html[data-easyhub-mobile-tabs] .composer-island .session-goal-content {
+  margin-inline: 0;
+  padding: 8px var(--island-panel-inset) 12px;
+}
+html[data-easyhub-mobile-tabs] .turn-review-files-list {
+  padding: 8px calc(var(--island-panel-inset) - 6px);
+  scrollbar-gutter: auto;
+}
+/* Long shell names read whole on a narrow panel: two lines before the
+   ellipsis. An agent's row stays one line, its name giving way. */
+@container composer-island (max-width: 479px) {
+  ul.composer-island-jobs .agent-pool-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+html[data-easyhub-mobile-tabs] .composer-island-pbody {
+  padding: 10px 14px 12px;
+}
+html[data-easyhub-mobile-tabs] .composer-island-quota .composer-island-pbody {
+  padding: 14px 16px 12px;
+}
+html[data-easyhub-mobile-tabs] .composer-island-pfoot {
+  gap: 6px;
+  padding-top: 8px;
+}
+/* On touch a kind's fold and an agent's row keep the touch floor; 32px is the
+   pointer's pitch (in the session panel too). */
+html[data-easyhub-mobile-tabs] .composer-island-jobs {
+  max-height: min(360px, 40dvh);
+}
+html[data-easyhub-mobile-tabs] .composer-island-jobs.composer-island-agents.agent-pool-list {
+  --island-agent-row: var(--mx-touch-main);
+  --island-kind-row: var(--mx-touch-main);
+}
+html[data-easyhub-mobile-tabs] .composer-island-row {
+  min-height: var(--mx-touch-row-main);
+  gap: 10px;
+  --island-row-button-height: 40px;
+  --island-row-button-line: var(--mx-line-minor);
+}
+html[data-easyhub-mobile-tabs] .composer-island-ptitle {
+  gap: 8px;
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+html[data-easyhub-mobile-tabs] .composer-island-flash {
+  gap: 8px;
+  padding-inline: 16px;
+}
+/* Project / workflow pills: one shared ghost-chip grammar. At rest the chip
+   paints no plate or ring (it reads as part of the prompt area, not a second
+   box above it); the container owns the hover/expanded wash, and the inner
+   select trigger must never paint its own fill or the chip splits into two
+   highlight regions. */
+.composer-project-context,
+.composer-workflow-context {
+  min-width: 112px;
+  height: 28px;
+  gap: 0;
+  padding-left: 8px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon-muted);
+  background: transparent;
+  box-shadow: none;
+}
+/* The project pill hugs its label. */
+.composer-project-context {
+  min-width: 0;
+}
+.context-pill-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.context-pill-select .mx-select-trigger {
+  width: 100%;
+  height: 28px;
+  gap: 4px;
+  padding: 0 6px 0 4px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  /* Same ink tier as the model trigger. */
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.project-context-select .mx-select-trigger {
+  /* The chevron sits against the label in the text ink, as on the workflow
+     pill and the model trigger beside it. */
+  gap: 0;
+  padding: 0 8px 0 4px;
+  outline: 0;
+  box-shadow: none;
+  line-height: var(--mx-line-ui);
+}
+.project-context-select .mx-select-trigger > svg {
+  width: var(--mx-icon-sm);
+  height: var(--mx-icon-sm);
+  flex: 0 0 var(--mx-icon-sm);
+  color: currentColor;
+  stroke: currentColor;
+}
+.project-context-select .mx-select-value {
+  line-height: var(--mx-line-ui);
+}
+.context-pill-select .mx-select-trigger:hover:not(:disabled),
+.context-pill-select .mx-select-trigger[aria-expanded="true"],
+.context-pill-select .mx-select-trigger:focus-visible,
+.context-pill-select .mx-select-trigger:active:not(:disabled) {
+  background: transparent;
+  box-shadow: none;
+  /* Ghost chip: the pill container owns the focus read, never the trigger. */
+  outline: 0;
+}
+.composer-project-context:hover,
+.composer-project-context:focus-within,
+.composer-project-context:has(.mx-select-trigger[aria-expanded="true"]),
+.composer-workflow-context:hover,
+.composer-workflow-context:focus-within,
+.composer-workflow-context:has(.mx-select-trigger[aria-expanded="true"]) {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+.composer-project-context:hover .mx-select-trigger,
+.composer-project-context:focus-within .mx-select-trigger,
+.composer-workflow-context:hover .mx-select-trigger,
+.composer-workflow-context:focus-within .mx-select-trigger {
+  color: var(--mx-text);
+}
+.workflow-context-select .mx-select-value {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The prompt card: a rounder, one-step-raised plate with no outline — the
+   shell's raised edge plus a soft drop lift it off the sheet. */
+.composer {
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sheet);
+  background: var(--mx-composer-surface);
+  box-shadow: var(--mx-composer-edge), var(--mx-composer-lift);
+  /* Keep textarea autosize layout inside the composer formatting context.
+     Paint containment belongs on the textarea itself: placing it here clips
+     the absolute slash/mention palettes that intentionally open above it. */
+  contain: layout style;
+  transition: box-shadow var(--mx-motion-ink);
+}
+.composer:focus-within {
+  border: 0;
+  box-shadow: var(--mx-composer-edge), var(--mx-composer-lift);
+}
+.composer textarea:focus,
+.composer textarea:focus-visible {
+  outline: 0;
+  box-shadow: none;
+}
+.composer textarea {
+  min-height: 28px;
+  /* A keystroke must not invalidate the virtual transcript paint, while
+     sibling palettes remain free to paint outside the composer card. */
+  contain: paint;
+  /* Chromium-native autosize: replaces the per-keystroke JS reflow. */
+  field-sizing: content;
+  max-height: 180px;
+  overflow-y: auto;
+  /* Past five lines the field scrolls (wheel, caret, keys) without painting
+     a bar inside the typing card. */
+  scrollbar-width: none;
+  padding: 6px var(--composer-text-inset) 2px;
+  color: var(--mx-text);
+  /* Same single-face rule as .message-body: typed Korean+Latin must not mix
+     Geist/Pretendard ink densities inside one sentence. */
+  font-family: var(--mx-font-prose);
+  /* The typing surface matches the submitted message exactly: one 15/24
+     content line at the same optical reading weight. */
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-body);
+  line-height: var(--mx-line-body);
+  letter-spacing: 0;
+}
+.composer textarea::placeholder {
+  color: var(--mx-text-faint);
+}
+.composer-footer {
+  gap: 0;
+}
+/* A card with no line under it (the session panel holds the line's controls,
+   or the "simple" style shows none) closes its region on the panels' 12px,
+   not flush on the pane's edge. */
+html:not([data-easyhub-mobile-tabs]) .composer-region > form.composer:last-child {
+  margin-bottom: 12px;
+}
+/* The slim line under the card: the usage readout at the left end, the model
+   picker and the context gauge at the right end. Popups open upward from it. */
+.composer-model-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 36px;
+  margin-top: 4px;
+  padding: 0 8px;
+}
+/* Pre-chat: project / workflow / branch pickers at the line's left end. */
+.composer-model-line > .composer-model-line-context {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 2px;
+}
+.composer-model-line-controls {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+/* A server window on the server's own logins: the pill before the model name. */
+.composer-server-account {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 22px;
+  margin-right: 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--mx-hover);
+  color: var(--mx-text);
+  font-size: 12px;
+  font-weight: var(--mx-weight-semibold);
+  white-space: nowrap;
+}
+/* In the card the selector kept 56px of the footer for the actions beside it;
+   here it shares only with the gauge, and a percentage of this shrink-to-fit
+   group would cut its own label. It keeps its natural width and gives way only
+   once the readout has (the readout shrinks 1000× faster). */
+.composer-model-line .route-controls {
+  max-width: 100%;
+}
+/* The readout is muted text (no hover card) that opens the Usage view on
+   click. It never shrinks: the component measures the line and drops parts
+   (cache hit, then the token total, then the whole readout) to fit; the
+   ellipsis only catches a measuring miss. The agents panel's usage footer is
+   the same readout (FittedReadout), not clickable. */
+:is(.composer-model-line, .composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout[hidden] {
+  display: none;
+}
+:is(.composer-model-line, .composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout {
+  display: flex;
+  align-items: center;
+  gap: var(--readout-gap, 8px); /* ITEM_GAP in composer-usage-readout.tsx, or FittedReadout's own gap */
+  flex: 0 0 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: none;
+  overflow: hidden;
+  color: var(--mx-text-faint);
+  font-family: inherit;
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+/* The agents' usage on a panel's foot is read, not passed over: its figures in
+   the text ink, their icons kept quiet. */
+:is(.composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout {
+  color: var(--mx-text);
+}
+:is(.composer-island-panel-foot, .session-rail-ft) > .composer-usage-readout .composer-readout-item > svg {
+  color: var(--mx-text-faint);
+}
+/* One icon + value item: the icon in the readout's own muted colour (a failure
+   is the one red dot). Geometry matches ICON_WIDTH / DOT_WIDTH / ICON_GAP in
+   composer-usage-readout.tsx. */
+.composer-readout-item {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.composer-readout-item > svg {
+  flex: none;
+}
+/* The worded form's `·`: with the item's 3px gap, as far from its item as the gap after it. */
+.composer-readout-sep {
+  margin-left: calc(var(--readout-gap, 8px) - 3px);
+}
+.composer-readout-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mx-danger);
+}
+/* Hover answers like the model trigger beside it: a wash and the text colour. */
+.composer-model-line > .composer-usage-readout:hover,
+.composer-model-line > .composer-usage-readout:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* Composer style "detail": a muted icon + "workflow · mode" left of the model
+   trigger, a hairline between (under the card: at the line's right end, no
+   hairline). No box; hover answers like the readout. The workflow name and the
+   effort label are never dropped: a line too narrow for them is the card. */
+.composer-route-label {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: none;
+  color: var(--mx-text-muted);
+  font-family: inherit;
+  font-size: var(--mx-font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.composer-route-label:hover,
+.composer-route-label:focus-visible,
+.composer-route-label[aria-expanded="true"] {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* The label's own menu under the card (ComposerRouteChoices): one column of
+   the route sheet's option rows, scrolling past its room. */
+.composer-route-choices {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.composer-route-label > svg {
+  flex: none;
+}
+.composer-route-label-workflow {
+  color: var(--mx-text-soft);
+}
+.composer-route-divider {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--mx-border);
+}
+/* Under the card: "basic" centres the readout, "detail" puts the readout at
+   the left and the route label at the right end. */
+.composer-model-line[data-card="basic"] > .composer-usage-readout {
+  margin-inline: auto;
+}
+.composer-model-line[data-card] > .composer-route-label {
+  margin-left: auto;
+}
+/* The card (Composer.tsx `card`: a phone, or a PC bar too narrow for its
+   items): the typing band, then the + and the model with its
+   gauge at the left, the mic and send at the right. 88 in all: a 44 band whose
+   24 line sits centred over the 44 control row, its text on the same edge as
+   the transcript and the + glyph below it. */
+html form.composer.composer[data-card] {
+  min-height: 88px;
+}
+/* The PC dock's floor gap is the line under the composer (agent-chat.css keeps
+   the region's own at 2px); the "simple" card has no line, so the region keeps
+   the gap itself rather than hug the window edge. */
+html:not([data-easyhub-mobile-tabs]) .composer-region:has(> form.composer[data-card]):not(:has(> .composer-model-line)) {
+  padding-bottom: 12px;
+}
+html form.composer.composer[data-card] > .composer-input-row {
+  flex: 0 0 100%;
+  order: 0;
+}
+html form.composer.composer[data-card] textarea {
+  min-height: 44px;
+  padding: 10px var(--composer-text-inset);
+}
+html form.composer.composer[data-card] > .composer-footer {
+  position: relative;
+  display: flex;
+  flex: 0 0 100%;
+  order: 1;
+  align-items: center;
+  min-width: 0;
+  height: 44px;
+}
+html form.composer.composer[data-card] > .composer-footer > .composer-tool {
+  margin-block: 0;
+}
+html form.composer.composer[data-card] .composer-footer > .composer-model-line-controls {
+  margin-left: 0;
+}
+html form.composer.composer[data-card] .composer-primary-actions {
+  margin-block: 0;
+  margin-left: auto;
+}
+/* The model pill keeps its natural width (the line's own rule above does the
+   same): a percentage cap of this shrink-to-fit group cut its label short. */
+html form.composer.composer[data-card] .composer-footer .route-controls {
+  max-width: 100%;
+}
+/* The gauge's card opens upward from the card's row, anchored to the row. */
+html form.composer.composer[data-card] .composer-footer .session-context-indicator {
+  position: static;
+}
+html form.composer.composer[data-card] .composer-footer .session-context-popover {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+/* Flipped upward, the hover bridge hangs below the card and also crosses the
+   8px between the row's edge and the gauge inside it. */
+html form.composer.composer[data-card] .composer-footer .session-context-popover::before {
+  top: auto;
+  bottom: calc(-1 * (var(--mx-popup-bridge-reach) + 8px));
+  height: calc(var(--mx-popup-bridge-reach) + 8px);
+}
+/* A PC's row is wide: the card opens from the row's left end, by the gauge,
+   not from the far right end the aside's rule gives it (a phone's row is as
+   narrow as the card). */
+html:not([data-easyhub-mobile-tabs]) form.composer.composer[data-card] .composer-footer .session-context-popover {
+  right: auto;
+  left: 0;
+}
+/* Context gauge right after the model trigger. The gauge keeps its island slot; only its card flips UPWARD here, since
+   the line is the last thing above the window's bottom edge. */
+.composer-model-aside {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  margin-left: 2px;
+}
+/* Ring height = the model label's em box: the 20-unit viewBox draws an 18.5-unit outer diameter at stroke 2.5,
+   so a 15px box lands the ring at ~14px — the label's --mx-font-ui — on the
+   same 28px center line the trigger's 20px text line sits on. */
+.composer-model-aside .session-context-indicator svg {
+  width: 15px;
+  height: 15px;
+}
+.composer-model-aside .session-context-indicator circle {
+  stroke-width: 2.5;
+}
+/* An empty ring says nothing: the gauge appears once there is a reading. */
+.composer-model-aside .session-context-indicator[data-active="false"] {
+  display: none;
+}
+.composer-model-line .session-context-popover {
+  top: auto;
+  bottom: calc(100% + 6px);
+  transform: translateY(2px);
+}
+/* The gauge sits at the line's RIGHT end, so its card grows leftward. */
+.composer-model-aside .session-context-popover {
+  left: auto;
+  right: 0;
+}
+.composer-model-line .session-context-indicator[data-open="true"] .session-context-popover {
+  transform: translateY(0);
+}
+/* Card flipped upward, so the frame that joins it to its control hangs BELOW it. */
+.composer-model-line .session-context-popover::before {
+  top: auto;
+  bottom: calc(-1 * var(--mx-popup-bridge-reach));
+}
+/* This stable group owns right alignment. The mic is conditional, so making
+   the mic own the auto margin pulled Send left whenever voice was unavailable. */
+.composer-primary-actions {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+}
+/* Push-to-talk dictation states on the mic tool. */
+.composer-mic {
+  margin-right: 8px;
+}
+/* The live signal moved into the overlay below, so the mic stays a plain
+   disc: a ring outside the border box would read as a circle larger than
+   the send disc beside it (desktop + phone).
+   Hover/focus must not repaint the recording fill. */
+.composer-mic.is-recording,
+.composer-mic.is-recording:hover,
+.composer-mic.is-recording:focus-visible {
+  color: var(--mx-grey-100);
+  /* LONGHAND on purpose: the phone paints this disc INSIDE a 44 touch target
+     with background-clip: content-box, and the `background` shorthand resets
+     that clip. A tap leaves :hover stuck on touch, which let the shorthand win
+     on specificity, spill the fill across the padding, and draw the recording
+     disc larger than the send disc beside it on the phone. */
+  background-color: var(--mx-accent-bg);
+}
+.composer-mic.is-transcribing {
+  color: var(--mx-text-muted);
+}
+/* Preparing: the mic is opening but nothing is captured yet. A dimmed,
+   pulsing glyph with no fill, so it never reads as the live recording disc. */
+.composer-mic.is-preparing > svg,
+.composer-dictation-preparing {
+  color: var(--mx-text-muted);
+  animation: composer-mic-preparing 1100ms ease-in-out infinite;
+}
+@keyframes composer-mic-preparing {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+.composer-mic-spinner {
+  animation: var(--mx-motion-spin);
+}
+/* Recording overlay.
+   It covers the typing surface ONLY — the 44px footer band below stays live so
+   stop/send remain reachable, and the draft underneath is never disturbed. */
+.composer-dictation-overlay {
+  position: absolute;
+  z-index: 3;
+  inset: 0 0 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 0 16px;
+  border-radius: var(--mx-radius-sheet) var(--mx-radius-sheet) 0 0;
+  background: var(--mx-composer-surface);
+}
+.composer-dictation-meter {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+}
+/* One shared level drives every bar; the per-bar gain shapes the envelope so
+   the row reads as a voice instead of five identical blocks. */
+.composer-dictation-meter > span {
+  width: 3px;
+  height: 24px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-accent-bg);
+  transform: scaleY(calc(0.14 + var(--mx-dictation-level, 0) * var(--mx-dictation-gain, 1) * 0.86));
+  transition: transform var(--mx-motion-fast) linear;
+}
+.composer-dictation-elapsed {
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.composer-dictation-cancel {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+  background: transparent;
+}
+.composer-dictation-cancel:hover,
+.composer-dictation-cancel:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.composer-dictation-status {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid var(--mx-border-muted);
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-composer-surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  animation: composer-dictation-status-enter var(--mx-motion-slow) var(--mx-ease-emphasized);
+}
+.composer-dictation-status[data-state="recording"] .composer-dictation-cancel {
+  margin-left: 2px;
+}
+.composer-dictation-progress {
+  width: 24px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+.composer-dictation-progress > span {
+  width: 2px;
+  height: 16px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-text-muted);
+  transform-origin: center;
+  animation: composer-dictation-progress 900ms cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.composer-dictation-progress > span:nth-child(2),
+.composer-dictation-progress > span:nth-child(4) {
+  animation-delay: -720ms;
+}
+.composer-dictation-progress > span:nth-child(3) {
+  animation-delay: -540ms;
+}
+@keyframes composer-dictation-status-enter {
+  from {
+    opacity: 0;
+    transform: translateY(2px) scale(0.985);
+  }
+}
+@keyframes composer-dictation-progress {
+  0%,
+  100% {
+    opacity: 0.38;
+    transform: scaleY(0.28);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+.composer-tool,
+.send-button,
+.effort-control select {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon);
+  background: transparent;
+  box-shadow: none;
+}
+.composer-tool:hover,
+.composer-tool:focus-visible,
+.effort-control select:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* Attach + and mic match the composer control text ink (model trigger). */
+.composer-tool {
+  color: var(--mx-text);
+}
+/* Cursor-style composer circles, FLAT.
+   Send is a solid ink disc; the mic stays a quiet ghost circle until it
+   actually records. Placed after the shared 28px rule so 6px cannot win. */
+.composer-mic,
+.send-button {
+  border-radius: var(--mx-radius-pill);
+}
+/* Cursor-weight glyphs inside the circles: the default row stroke reads
+   wispy at 16px on a filled disc. */
+.composer-mic svg.lucide,
+.send-button svg.lucide {
+  stroke-width: 1.75px;
+}
+/* The mic outline is airy at 16px next to the filled send arrow: one icon step
+   up (18px) in the same 28px box as the send disc. */
+.composer-mic:not(.is-recording) > svg.lucide {
+  width: var(--mx-icon-lg);
+  height: var(--mx-icon-lg);
+}
+.composer-mic.is-recording > svg.lucide {
+  width: var(--mx-icon-xs);
+  height: var(--mx-icon-xs);
+  stroke: none;
+}
+/* The send disc is ink — white on dark, near-black on paper — with the arrow
+   cut in the sheet tone. */
+.send-button {
+  color: var(--mx-workspace-sheet);
+  /* Longhand for the same clip reason as the recording mic above. */
+  background-color: var(--mx-text);
+  background-image: none;
+  box-shadow: none;
+}
+/* A mid-grey wash dims the white disc and lifts the ink one alike. */
+.send-button:hover:not(:disabled) {
+  background-image: linear-gradient(rgb(128 128 128 / 20%), rgb(128 128 128 / 20%));
+  background-color: var(--mx-text);
+}
+/* Stop keeps the contrast disc (grey on dark, ink on paper) and its square. */
+.send-button.stop {
+  color: var(--mx-grey-100);
+  background-color: var(--mx-bg-contrast);
+}
+.send-button.stop:hover:not(:disabled) {
+  background-image: linear-gradient(var(--mx-contrast-hover), var(--mx-contrast-hover));
+  background-color: var(--mx-bg-contrast);
+}
+.send-button:focus-visible {
+  outline: 0;
+  box-shadow: 0 0 0 1px var(--mx-border-strong);
+}
+.send-button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-dictation-status {
+    animation: none;
+  }
+  .composer-dictation-progress > span {
+    animation: none;
+    opacity: var(--mx-op-secondary);
+    transform: scaleY(0.45);
+  }
+  .composer-dictation-meter > span {
+    transition: none;
+  }
+  .composer-mic-spinner {
+    animation: none;
+  }
+  .composer-mic.is-preparing > svg,
+  .composer-dictation-preparing {
+    animation: none;
+    opacity: 0.55;
+  }
+}
+.route-controls {
+  gap: 2px;
+}
+.model-trigger,
+.effort-control select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+/* The 28px square icon-button sizing above must not apply to the effort
+   select: it renders text and needs its natural width and line box. */
+.effort-control select {
+  width: auto;
+  min-width: 0;
+  appearance: none;
+  line-height: 28px;
+  padding-right: 20px;
+}
+.effort-control {
+  position: relative;
+}
+.model-trigger:hover,
+.model-trigger:focus-visible,
+.effort-control select:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.mx-select-root.route-select,
+.effort-control .mx-select-root.route-select {
+  width: max-content;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+.mx-select-root.route-select .mx-select-trigger {
+  width: max-content;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  gap: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: none;
+  font-family: inherit;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.mx-select-root.route-select .mx-select-value {
+  max-width: 220px;
+  overflow: hidden;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mx-select-root.route-select .mx-select-trigger > svg {
+  width: var(--mx-icon-sm);
+  height: var(--mx-icon-sm);
+  flex: 0 0 var(--mx-icon-sm);
+  color: currentColor;
+  stroke: currentColor;
+}
+.mx-select-root.route-select .mx-select-trigger:hover:not(:disabled),
+.mx-select-root.route-select .mx-select-trigger[aria-expanded="true"]:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* Workflow and delegation pills (단독 …) take the project pill's ghost
+   grammar: no plate or ring at rest, one wash
+   on hover, focus or while the list is open. */
+.composer-route-workflow {
+  width: max-content;
+  min-width: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: none;
+}
+.composer-route-workflow .workflow-context-select .mx-select-value {
+  max-width: 220px;
+}
+.composer-route-workflow:hover,
+.composer-route-workflow:focus-within,
+.composer-route-workflow:has(.mx-select-trigger[aria-expanded="true"]) {
+  background: var(--mx-hover);
+}
+.composer-route-workflow .mx-select-trigger:hover:not(:disabled),
+.composer-route-workflow .mx-select-trigger[aria-expanded="true"]:not(:disabled) {
+  background: transparent;
+}
+.model-trigger:focus-visible {
+  outline: 0;
+}
+.model-trigger > span {
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+.slash-palette {
+  animation: mx-menu-in var(--mx-motion-chrome);
+}
+@keyframes mx-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.model-search {
+  height: 32px;
+  margin: 2px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-icon-muted);
+  background: transparent;
+}
+.model-search:focus-within {
+  background: var(--mx-hover);
+}
+.model-search input {
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.model-search input:focus,
+.model-search input:focus-visible {
+  outline: 0;
+  box-shadow: none;
+}
+.model-search button {
+  width: 20px;
+  height: 20px;
+  padding: 2px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-icon-muted);
+  background: transparent;
+}
+.model-search button:hover {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+@keyframes mx-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.model-provider-add {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon-muted);
+  cursor: pointer;
+}
+.model-provider-add:hover,
+.model-provider-add:focus-visible {
+  color: var(--mx-icon);
+  outline: none;
+}
+.model-catalog-body {
+  width: 100%;
+  position: relative;
+}
+.model-catalog-body > .pane-surface-gate {
+  width: 100%;
+  min-height: 280px;
+  background: transparent;
+}
+/* The gate must forward the catalog's definite height to the list; a block
+   content box neutralized .model-catalog-list's flex:1, so .model-list grew to
+   its full content height and never scrolled. */
+.model-catalog-body > .pane-surface-gate > .pane-surface-gate-content {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.model-catalog-list {
+  gap: 14px;
+  padding: 0 14px 14px;
+}
+.model-search-wrapper {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  align-self: stretch;
+  margin-bottom: 2px;
+}
+.model-catalog-panel .model-search {
+  width: 100%;
+  height: auto;
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 10px;
+  gap: 10px;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-icon-muted);
+  background: linear-gradient(180deg, var(--mx-alpha-light-2), transparent 70%), var(--mx-bg-layer-1);
+  box-shadow:
+    inset 0 0 0 var(--mx-hairline) var(--mx-border-muted),
+    0 1px 2px color-mix(in srgb, var(--mx-shadow-tint) 38%, transparent);
+}
+.model-search-container {
+  min-width: 0;
+  min-height: 20px;
+  display: flex;
+  flex: 1 0 0;
+  align-items: center;
+  gap: 8px;
+}
+.model-catalog-panel .model-search:focus-within {
+  color: var(--mx-icon);
+  background: var(--mx-bg-layer-1);
+  box-shadow: inset 0 0 0 1px var(--mx-border-strong);
+}
+.model-catalog-panel .model-search input {
+  line-height: var(--mx-line-ui);
+  min-height: 20px;
+  font-size: var(--mx-font-ui);
+}
+.model-list {
+  gap: 16px;
+  padding: 0 2px 12px;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.model-list::-webkit-scrollbar {
+  display: none;
+}
+.model-group {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.model-group:last-child {
+  padding-bottom: 8px;
+}
+.model-items {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  align-self: stretch;
+  gap: 6px;
+}
+.model-option-row {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 56px;
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-align: left;
+  scroll-margin-top: 28px;
+  transition:
+    background var(--mx-motion-ink),
+    box-shadow var(--mx-motion-ink);
+}
+.model-option-row:hover,
+.model-option-row:focus-visible,
+.model-option-row[data-active="true"] {
+  outline: 0;
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+}
+.model-option-row[aria-selected="true"] {
+  background: linear-gradient(180deg, var(--mx-alpha-light-2), transparent 65%), var(--mx-bg-layer-2);
+  box-shadow: inset 0 0 0 1px var(--mx-border-strong);
+}
+.model-option-row[aria-selected="true"]:hover,
+.model-option-row[aria-selected="true"]:focus-visible,
+.model-option-row[aria-selected="true"][data-active="true"] {
+  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-bg-layer-2);
+}
+.model-row-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+}
+.model-row-title {
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.model-row-source {
+  margin-left: 2px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.model-row-copy strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+  padding-bottom: 2px;
+}
+.model-row-copy > small {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-bottom: 2px;
+}
+.model-empty {
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text-muted);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+/* Popup section label: one 28px box (a slash row's height), the 13px label
+   centred in it, inset to where the rows' own content starts. */
+.model-group h3,
+.slash-palette header {
+  min-height: 28px;
+  padding: 0 8px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-meta);
+  letter-spacing: 0;
+  text-transform: none;
+}
+.model-group h3 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+}
+.model-group h3::after {
+  content: "";
+  flex: 1;
+  height: var(--mx-hairline);
+  margin-left: 10px;
+  background: var(--mx-border-muted);
+}
+.model-group--provider h3 {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  align-self: stretch;
+  margin: 0;
+  background: transparent;
+}
+.model-provider-add {
+  background: transparent;
+  box-shadow: none;
+}
+.model-provider-add:hover,
+.model-provider-add:focus-visible {
+  background: var(--mx-hover);
+  box-shadow: none;
+}
+.model-provider-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.model-provider-heading svg {
+  width: 16px;
+  height: 16px;
+  color: var(--mx-icon);
+}
+.model-notice {
+  margin: 4px 6px 8px;
+  padding: 7px 9px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-2);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.slash-palette button {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 12px;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text);
+  background: transparent;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: 1;
+}
+.slash-palette button:hover,
+.slash-palette button[aria-selected="true"] {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.slash-palette {
+  padding: 4px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+/* Slash rows start their text 12px in; the label starts on the same line. */
+.slash-palette header {
+  padding: 0 12px;
+  color: var(--mx-text-faint);
+}
+.slash-palette button {
+  grid-template-columns: 136px minmax(0, 1fr);
+}
+.slash-palette.mention-palette button {
+  grid-template-columns: 18px minmax(0, 1fr);
+}
+/* Jump back to a message: one full-width line per message in full ink, on
+   the + menu's row box. The slash grid squeezed it into the 136px command
+   column, muted. */
+.slash-palette.message-selector button {
+  display: flex;
+  height: auto;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-radius: var(--mx-radius-md);
+  line-height: var(--mx-line-ui);
+}
+.slash-palette.message-selector button span {
+  flex: 1;
+  color: var(--mx-text);
+}
+.mention-palette button > svg {
+  color: var(--mx-icon-muted);
+}
+.mention-palette .mention-path > span {
+  color: var(--mx-text-muted);
+}
+.mention-palette .mention-path strong {
+  color: var(--mx-text);
+}
+/* Matched characters, in both the Recent and the project group. */
+.mention-palette .mention-path b {
+  color: var(--mx-text-accent);
+  font-weight: var(--mx-weight-semibold);
+}
+/* Recent rows carry a muted "Changed" / "Mentioned" chip on the right. */
+.slash-palette.mention-palette button.mention-recent {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+}
+.mention-palette .mention-chip {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-regular);
+  white-space: nowrap;
+}
+/* The project group's label sits a little apart from the Recent rows above. */
+.mention-palette button + header {
+  margin-top: 4px;
+}
+/* `$` skill mentions. A recognised token is accent ink on a soft accent
+   fill, in the composer (painted on the layer behind the textarea) and in the
+   sent user message alike. */
+:root {
+  --mx-skill-token-ink: var(--mx-text-accent);
+  --mx-skill-token-fill: rgba(91, 176, 255, 0.14);
+}
+:root[data-easyhub-theme="light"] {
+  --mx-skill-token-fill: rgba(10, 95, 209, 0.1);
+}
+.skill-mention-token {
+  /* The fill reaches 2px past the glyphs without moving them: the padding
+     and the negative margin cancel, so wrapping matches unstyled text. */
+  margin: 0 -2px;
+  padding: 0 2px;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-skill-token-ink);
+  background: var(--mx-skill-token-fill);
+}
+.slash-palette.mention-palette.skill-mention-palette button[role="option"] {
+  grid-template-columns: 18px 150px minmax(0, 1fr);
+}
+.skill-mention-palette .skill-mention-name {
+  overflow: hidden;
+  color: var(--mx-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skill-mention-palette .skill-mention-name b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-semibold);
+}
+.skill-mention-palette .skill-mention-description {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Empty, searching and no-match states of the `@` and `$` palettes: the
+   shared .mx-empty-state in muted ink; the settings link inline in accent ink. */
+.slash-palette.mention-palette > p[role="status"] {
+  color: var(--mx-text-muted);
+}
+.slash-palette.skill-mention-palette .skill-mention-settings,
+.slash-palette.skill-mention-palette .skill-mention-settings:hover {
+  display: inline;
+  width: auto;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  color: var(--mx-text-accent);
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+.slash-palette.skill-mention-palette .skill-mention-settings:hover {
+  text-decoration: underline;
+}
+@media (max-width: 520px) {
+  .slash-palette.mention-palette.skill-mention-palette button[role="option"] {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+  .skill-mention-palette .skill-mention-description {
+    display: none;
+  }
+}
+/* The highlight layer sits behind the textarea in the same box; the layer
+   copies the textarea's live type and padding (composer-skill-mentions.tsx).
+   While it paints, the textarea keeps only its caret and selection. */
+.composer-text-field {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.composer-text-field > textarea {
+  position: relative;
+}
+/* Beside the suggested text, which shows as the placeholder. */
+.composer-suggestion-accept {
+  flex: none;
+  align-self: flex-start;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: var(--mx-hover);
+  font: inherit;
+  font-size: var(--mx-font-minor);
+  cursor: pointer;
+}
+.composer-suggestion-accept:hover,
+.composer-suggestion-accept:focus-visible {
+  color: var(--mx-text);
+}
+.composer-skill-highlight {
+  position: absolute;
+  overflow: hidden;
+  margin: 0;
+  border-color: transparent;
+  color: var(--mx-text);
+  pointer-events: none;
+  user-select: none;
+}
+/* A recognised leading /command: ink only, so glyph widths never change. */
+.composer-slash-token {
+  color: var(--mx-text-accent);
+}
+.composer textarea.has-skill-mentions {
+  color: transparent;
+}
+/* State F: a mentioned skill that is switched off. One line under the card;
+   sending is not blocked. */
+.composer-skill-status {
+  margin: 8px var(--composer-text-inset, 18px) 0;
+  color: var(--mx-danger);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+/* State E: the skills a sent message applied, under the bubble. */
+.message.user .message-applied-skills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin: 6px 6px 0 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.message-applied-skill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-1);
+}
+.slash-palette code {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+.slash-palette button span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+}
+.slash-palette p {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+}
+.inline-error {
+  display: none;
+}
+
+/* TUI L2 activity lives beside Context in the session header. */
+.composer-region {
+  position: relative;
+}
+.composer-attachments {
+  box-sizing: border-box;
+  max-width: 100%;
+  align-items: flex-start;
+  gap: 8px;
+  /* The row scrolls sideways and so clips vertically: the top padding holds
+     the corner buttons that sit 6px outside each card, the bottom 2px keeps
+     the focus ring. */
+  padding: 10px 10px 2px;
+  margin-bottom: -2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* Attachment cards (composer, automation editors, sent messages): one size
+   for every kind — an image is its own thumbnail; anything else shows a
+   picture of its content (first page, code or prose minimap, else the drawn
+   sheet) above a 24px bar with its name and a small coloured type word. */
+.attachment-card {
+  --file-mini-char: 1.2px;
+  --file-mini-unit: 2px;
+  --file-mini-row: 2.5px;
+  --file-mini-gap: 2.5px;
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  box-sizing: border-box;
+  width: 104px;
+  height: 80px;
+  border: var(--mx-hairline) solid var(--mx-border);
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+  transition:
+    background var(--mx-motion-ink),
+    border-color var(--mx-motion-ink);
+}
+.attachment-card:hover,
+.attachment-card:focus-within {
+  background: var(--mx-bg-layer-3);
+}
+.attachment-card:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.attachment-card.thumb {
+  border-color: transparent;
+  background: transparent;
+}
+.attachment-card.thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: var(--mx-radius-lg);
+}
+.attachment-card-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  background: transparent;
+  cursor: zoom-in;
+}
+.attachment-card-open:focus-visible,
+.attachment-card-body:focus-visible,
+.attachment-card-file:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.attachment-card-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 7px 8px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+button.attachment-card-body {
+  cursor: pointer;
+}
+.attachment-card-body > svg {
+  flex: 0 0 auto;
+  color: var(--mx-icon-muted);
+}
+/* Non-image card: thumbnail area over the name bar, clipped to the card's
+   corners (the card itself must not clip its corner buttons). */
+.attachment-card-file {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: calc(var(--mx-radius-lg) - var(--mx-hairline));
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+button.attachment-card-file {
+  cursor: pointer;
+}
+.attachment-card-shot {
+  position: relative;
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-height: 0;
+  overflow: hidden;
+}
+.attachment-card-shot > .file-sheet {
+  width: auto;
+  height: 44px;
+}
+/* One paper frame for a rendered page and the minimaps: inset by equal side
+   margins, top-aligned, running off the plate under the name bar. The frame
+   is a box (not the image), so the page fills it with cover from the top
+   instead of keeping its own width. */
+.attachment-card-frame {
+  position: absolute;
+  inset: 6px 8px -10px;
+  overflow: hidden;
+  border-radius: 3px;
+  box-shadow: 0 1px 4px var(--mx-alpha-dark-30);
+}
+.attachment-card-frame > .file-minimap {
+  padding: 6px 7px;
+}
+.attachment-card-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+  background: var(--mx-bg-layer-1);
+}
+.attachment-card-bar > .attachment-card-name {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-card-bar > .file-type-word {
+  font-size: 9.5px;
+}
+.attachment-card-name {
+  display: -webkit-box;
+  width: 100%;
+  overflow: hidden;
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-medium);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.attachment-card-meta {
+  color: var(--mx-text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.attachment-card-edit,
+.attachment-card-remove {
+  position: absolute;
+  z-index: 2;
+  top: -6px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-icon);
+  background: var(--mx-bg-layer-3);
+  box-shadow: var(--mx-button);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--mx-motion-ink);
+}
+.attachment-card-remove {
+  right: -6px;
+}
+.attachment-card-edit {
+  right: 18px;
+}
+.attachment-card:hover > .attachment-card-edit,
+.attachment-card:hover > .attachment-card-remove,
+.attachment-card:focus-within > .attachment-card-edit,
+.attachment-card:focus-within > .attachment-card-remove {
+  opacity: 1;
+}
+.attachment-card-remove:hover {
+  color: var(--mx-danger);
+}
+.attachment-card-remove:disabled {
+  cursor: default;
+  opacity: 0;
+}
+.composer-paste-dialog textarea {
+  min-height: 320px;
+  resize: vertical;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-ui);
+  white-space: pre-wrap;
+}
+.task-drop-overlay {
+  position: absolute;
+  z-index: 30;
+  inset: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px dashed var(--mx-border-strong);
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: color-mix(in srgb, var(--mx-bg-layer-2) 92%, transparent);
+  backdrop-filter: blur(3px);
+  pointer-events: none;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.composer {
+  z-index: 1;
+}
+/* The context popover opens inside the composer; lift the composer over the
+   island slot (z-index 9) while it is open so the status pill cannot cover it. */
+.composer:has(.session-context-indicator[data-open="true"]) {
+  z-index: 10;
+}
+
+/* Shared menu/select primitive used by settings and composer controls. */
+.mx-select-root {
+  position: relative;
+  min-width: 0;
+}
+.mx-select-trigger {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  outline: 1px solid transparent;
+  color: var(--mx-text);
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-button);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: 1;
+  text-align: left;
+  cursor: default;
+}
+.mx-select-root[data-trigger-style="settings"] .mx-select-trigger {
+  height: 32px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 6px 6px 12px;
+  background: var(--mx-bg-base);
+  box-shadow: var(--mx-button);
+}
+.mx-select-root[data-trigger-style="settings"] .mx-select-trigger:hover:not(:disabled),
+.mx-select-root[data-trigger-style="settings"] .mx-select-trigger[aria-expanded="true"] {
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-button);
+}
+/* A bare chevron in muted ink, like every other select (polish pass: the
+   boxed up/down grabber read as a native stepper). */
+.mx-select-root[data-trigger-style="settings"] .mx-select-trigger svg {
+  width: 16px;
+  height: 16px;
+  color: var(--mx-icon-muted);
+}
+.mx-select-trigger:hover:not(:disabled),
+.mx-select-trigger[aria-expanded="true"] {
+  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-bg-base);
+}
+.mx-select-trigger:focus-visible {
+  outline: 0;
+  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-bg-base);
+  box-shadow: none;
+}
+/* Settings/action triggers press like the buttons they read as; the composer
+   and schedules ghost variants keep their own transparent treatment. */
+.mx-select-trigger:active:not(:disabled),
+.mx-select-root[data-trigger-style="settings"] .mx-select-trigger:active:not(:disabled) {
+  background: var(--mx-flat-press);
+}
+.mx-select-trigger:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: not-allowed;
+}
+.mx-select-value {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mx-select-trigger svg {
+  flex: 0 0 auto;
+  color: var(--mx-icon-muted);
+  transition: transform var(--mx-motion-ink);
+}
+.mx-select-trigger[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+/* /btw side-question tray: a rail inset one card radius on each side of the
+   prompt card, with rounded top corners, whose lower edge tucks one card
+   radius under the card, so the card keeps all four corners; never part of
+   the transcript. */
+.btw-card {
+  position: relative;
+  z-index: 0;
+  margin: 0 var(--mx-radius-sheet) calc(-1 * var(--mx-radius-sheet));
+  padding-bottom: var(--mx-radius-sheet);
+  overflow: hidden;
+  color: var(--mx-text);
+  background: var(--mx-bg-base);
+  border-radius: var(--mx-radius-sheet) var(--mx-radius-sheet) 0 0;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  animation: btw-tray-rise 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes btw-tray-rise {
+  from {
+    transform: translateY(8px);
+    opacity: 0.4;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btw-card {
+    animation: none;
+  }
+}
+.composer-region:has(.btw-card) .composer {
+  position: relative;
+  z-index: 1;
+}
+.btw-head {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 12px;
+}
+/* Question and answer read on the transcript's prose tier (.message-body).
+   The question takes the row; the actions sit at the far end. */
+.btw-question {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--mx-font-prose);
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-body);
+  line-height: var(--mx-line-prose);
+  color: var(--mx-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btw-icon {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  color: var(--mx-text-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  cursor: pointer;
+}
+.btw-icon:hover,
+.btw-icon:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  outline: 0;
+}
+.btw-head + .btw-body {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+html[data-easyhub-mobile-tabs] .slash-palette button,
+html[data-easyhub-mobile-tabs] .slash-palette.message-selector button {
+  min-height: var(--mx-touch, 44px);
+}
+@media (max-width: 520px) {
+  html[data-easyhub-mobile-tabs] .slash-palette button {
+    grid-template-columns: 96px minmax(0, 1fr);
+  }
+  html[data-easyhub-mobile-tabs] .slash-palette.mention-palette button {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+  html[data-easyhub-mobile-tabs] .slash-palette.mention-palette button.mention-recent {
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+  }
+}
+html[data-easyhub-mobile-tabs] .btw-icon {
+  width: var(--mx-touch, 44px);
+  height: var(--mx-touch, 44px);
+}
+html[data-easyhub-mobile-tabs] .turn-review-files-row {
+  min-height: var(--mx-touch, 44px);
+}
+html[data-easyhub-mobile-tabs] .composer-paste-dialog textarea {
+  min-height: min(320px, 40dvh);
+}
+.btw-body {
+  max-height: min(40dvh, calc(var(--vvh, 100dvh) * 0.4));
+  padding: 0 14px 14px;
+  overflow: auto;
+  font-family: var(--mx-font-prose);
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-body);
+  line-height: var(--mx-line-prose);
+  color: var(--mx-text);
+}
+.btw-body .markdown p {
+  margin: 0 0 12px;
+}
+/* A narrow tray: headings one step above the prose, lists on a shallow indent,
+   rules at half the transcript's spacing. */
+.btw-body .markdown :is(h1, h2, h3, h4) {
+  margin: 4px 0 8px;
+  font-size: var(--mx-font-panel-title);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-prose);
+}
+.btw-body .markdown :is(ul, ol) {
+  margin: 0 0 12px;
+  padding-inline-start: 20px;
+}
+.btw-body .markdown hr {
+  margin: 12px 0;
+}
+/* More answer below the fold: fade the bottom edge. */
+.btw-body[data-more="true"] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+}
+/* The tray head already sets the answer's top edge. */
+.btw-body .markdown > :first-child {
+  margin-top: 0;
+}
+.btw-body .markdown > :last-child {
+  margin-bottom: 0;
+}
+.btw-failed {
+  color: var(--mx-danger);
+}
+/* A side chat's passage and its later questions: muted runs between the answers. */
+.btw-quote,
+.composer-quote blockquote,
+.message.user .message-body .message-quote {
+  margin: 0;
+  padding: 0 0 0 12px;
+  border-left: 3px solid var(--mx-border);
+  color: var(--mx-text-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.btw-quote {
+  margin-bottom: 8px;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.btw-turn {
+  margin-bottom: 14px;
+}
+.btw-asked {
+  margin: 0 0 6px;
+  color: var(--mx-text-muted);
+}
+.btw-reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px 8px;
+  padding: 0 4px 0 10px;
+  border-radius: var(--mx-radius-md);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+}
+.btw-reply input,
+.reply-selection-ask input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0;
+  font-family: var(--mx-font-prose);
+  font-size: var(--mx-font-ui);
+  color: var(--mx-text);
+  background: transparent;
+  border: 0;
+  outline: 0;
+}
+.btw-reply input::placeholder,
+.reply-selection-ask input::placeholder {
+  color: var(--mx-text-muted);
+}
+.btw-reply-send,
+.reply-selection-send {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  color: var(--mx-bg-base);
+  background: var(--mx-text);
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.btw-reply-send:disabled,
+.reply-selection-send:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+/* The passages the next message quotes, above its text. */
+.composer-quotes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 12px 10px 0 16px;
+  list-style: none;
+}
+.composer-quote {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.composer-quote blockquote {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  font-family: var(--mx-font-prose);
+  font-size: var(--mx-font-ui);
+  line-height: 22px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.composer-quote-remove {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  color: var(--mx-text-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  cursor: pointer;
+}
+.composer-quote-remove:hover,
+.composer-quote-remove:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  outline: 0;
+}
+.message.user .message-body .message-quote {
+  margin-bottom: 6px;
+}
+html[data-easyhub-mobile-tabs] .composer-quote-remove {
+  width: var(--mx-touch, 44px);
+  height: var(--mx-touch, 44px);
+  margin: -10px -10px -10px 0;
+}
+.btw-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mx-font-ui);
+  font-size: var(--mx-font-ui);
+  color: var(--mx-text-muted);
+}
+
+/* In the transcript the question card and its answered record span the reply column like the turn-changes card, not a 560px strip. */
+.transcript-virtual-row-content :is(.question-card:not([data-agent-mode]), .ask-user-record) {
+  width: 100%;
+}

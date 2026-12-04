@@ -1,0 +1,46 @@
+// Who decided this device's theme / UI language: the user here ('local') or the host PC ('host'). A paired browser adopts the host's choice only while the setting is not local.
+// Values stored before this marker carry no source: they count as local only when they differ from the default.
+import { safeLocalStorage } from './local-storage';
+
+const SOURCE_KEY = 'easyhub.display-preference-source.v1';
+
+export type DisplaySetting = 'theme' | 'language';
+type Source = 'local' | 'host';
+
+function readSources(): Partial<Record<DisplaySetting, Source>> {
+  try {
+    const parsed = JSON.parse(safeLocalStorage()?.getItem(SOURCE_KEY) || '{}') as Record<string, unknown>;
+    const sources: Partial<Record<DisplaySetting, Source>> = {};
+    for (const setting of ['theme', 'language'] as const) {
+      if (parsed[setting] === 'local' || parsed[setting] === 'host') sources[setting] = parsed[setting];
+    }
+    return sources;
+  } catch {
+    return {};
+  }
+}
+
+function writeSource(setting: DisplaySetting, source: Source): void {
+  try {
+    const sources = readSources();
+    sources[setting] = source;
+    safeLocalStorage()?.setItem(SOURCE_KEY, JSON.stringify(sources));
+  } catch {
+    /* storage-less hosts keep no marker; the value itself is then not persisted either */
+  }
+}
+
+export function markLocalDisplayChoice(setting: DisplaySetting): void {
+  writeSource(setting, 'local');
+}
+
+/** Also how a device returns to following the host: the value is replaced on the next sync. */
+export function markHostDisplayChoice(setting: DisplaySetting): void {
+  writeSource(setting, 'host');
+}
+
+/** `storedValueIsNonDefault` decides pre-marker values (see the header). */
+export function hasLocalDisplayChoice(setting: DisplaySetting, storedValueIsNonDefault: boolean): boolean {
+  const source = readSources()[setting];
+  return source ? source === 'local' : storedValueIsNonDefault;
+}

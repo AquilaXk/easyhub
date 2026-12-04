@@ -1,0 +1,932 @@
+//! The edit engine behind `edit`: dialect normalization, the line-ending plan, and the two ways of
+//! applying a plan. Everything here is pure text in, text or model-facing error out.
+
+use std::cmp::Reverse;
+use std::sync::OnceLock;
+
+use easyhub_core_api::domain::tool::EditOccurrence;
+use easyhub_core_api::domain::tool::ToolError;
+use easyhub_core_api::domain::tool::ToolErrorCode;
+use easyhub_js::js_trim;
+use easyhub_js::js_words;
+use easyhub_js::utf16_len;
+use unicode_normalization::char::decompose_canonical;
+
+use super::common::fail;
+use super::hints::nearest_line;
+
+pub(super) fn same_strings_error(shown: Option<&str>, content: &str, old: &str) -> ToolError {
+    let mut target = old.to_owned();
+    if find_occurrences(content, &target).is_empty() && has_eol(&target) {
+        for eol in ["\r\n", "\n", "\r"] {
+            let candidate = convert_eol(&target, eol);
+            if candidate != target && !find_occurrences(content, &candidate).is_empty() {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    let positions = find_occurrences(content, &target);
+    let place = shown.map(|s| format!(" in {s}")).unwrap_or_default();
+    let detail = match positions.len() {
+        0 => format!("old_string is not present{place}"),
+        1 => {
+            let line = content[..positions[0]].matches('\n').count() + 1;
+            format!("text is already present{place} at line {line}")
+        }
+        n => format!("text is already present {n} times{place}{}", match_line_hint(content, &target)),
+    };
+    super::common::invalid("new_string", "same_as_old", format!("Error: old_string and new_string are identical — no change made ({detail})"))
+}
+
+fn conflict(matches: u32, text: String) -> ToolError {
+    fail(ToolErrorCode::Conflict { matches }, text)
+}
+
+// ---- dialect: replacement hygiene, typographic rematch, deletion absorption ----
+
+/// Trailing spaces and tabs of lines that end with a line break inside `text`; the final
+/// unterminated segment is kept verbatim because the replacement may end mid-line.
+fn strip_trailing_blanks(text: &str) -> String {
+    let last = text.split('\n').count() - 1;
+    text.split('\n')
+        .enumerate()
+        .map(|(i, seg)| {
+            if i == last {
+                return seg.to_owned();
+            }
+            match seg.strip_suffix('\r') {
+                Some(body) => format!("{}\r", body.trim_end_matches([' ', '\t'])),
+                None => seg.trim_end_matches([' ', '\t']).to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One UTF-16 unit with dashes, curly quotes and unusual spaces folded to ASCII. Every folded
+/// character is a single unit on both sides, so a hit in the folded text maps onto the file's own
+/// units at the same offsets.
+fn fold_unit(u: u16) -> u16 {
+    match u {
+        0x2010..=0x2015 | 0x2212 => u16::from(b'-'),
+        0x2018..=0x201B => u16::from(b'\''),
+        0x201C..=0x201F => u16::from(b'"'),
+        0x00A0 | 0x2002..=0x200A | 0x202F | 0x205F | 0x3000 => u16::from(b' '),
+        other => other,
+    }
+}
+
+fn opens_quote(prev: Option<char>) -> bool {
+    matches!(prev, None | Some(' ' | '\t' | '\n' | '\r' | '(' | '[' | '{' | '\u{2014}' | '\u{2013}'))
+}
+
+fn is_letter(c: char) -> bool {
+    static LETTER: OnceLock<regex::Regex> = OnceLock::new();
+    let re = LETTER.get_or_init(|| regex::Regex::new(r"^\p{L}$").expect("static pattern"));
+    re.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Plain quotes of `chars[range]` take the matched span's curly style: open or close by position,
+/// an apostrophe between two letters closes.
+fn apply_file_quote_style_range(span: &str, chars: &[char], range: std::ops::Range<usize>) -> String {
+    let has_double = span.contains(['\u{201C}', '\u{201D}']);
+    let has_single = span.contains(['\u{2018}', '\u{2019}']);
+    if !has_double && !has_single {
+        return chars[range].iter().collect();
+    }
+    let mut out = String::with_capacity(range.len());
+    for i in range {
+        let c = chars[i];
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        if c == '"' && has_double {
+            out.push(if opens_quote(prev) { '\u{201C}' } else { '\u{201D}' });
+        } else if c == '\'' && has_single {
+            let prev_letter = prev.is_some_and(is_letter);
+            let next_letter = chars.get(i + 1).copied().is_some_and(is_letter);
+            out.push(if prev_letter && next_letter {
+                '\u{2019}'
+            } else if opens_quote(prev) {
+                '\u{2018}'
+            } else {
+                '\u{2019}'
+            });
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Preserves the file's original typographic characters across the unchanged prefix and suffix of
+/// `old` -> `new`, and applies the span's curly-quote style to the changed middle.
+fn restore_typographic(span: &str, old: &str, new: &str) -> String {
+    let span_chars: Vec<char> = span.chars().collect();
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    if span_chars.len() != old_chars.len() {
+        return apply_file_quote_style_range(span, &new_chars, 0..new_chars.len());
+    }
+    let prefix = old_chars.iter().zip(&new_chars).take_while(|(a, b)| a == b).count();
+    let max_suffix = old_chars.len().min(new_chars.len()) - prefix;
+    let suffix = old_chars.iter().rev().zip(new_chars.iter().rev()).take(max_suffix).take_while(|(a, b)| a == b).count();
+    let mid_end = new_chars.len() - suffix;
+
+    let mut out = String::with_capacity(new.len().max(span.len()));
+    out.extend(&span_chars[..prefix]);
+    if prefix < mid_end {
+        out.push_str(&apply_file_quote_style_range(span, &new_chars, prefix..mid_end));
+    }
+    out.extend(&span_chars[old_chars.len() - suffix..]);
+    out
+}
+
+/// `old` missed byte-exact but matches after the 1:1 fold: the file's own span, with the
+/// replacement keeping the file's typography in unchanged prefix/suffix and quote style in the
+/// changed middle. Refuses ambiguous multi-matches when `replace_all` is off; with `replace_all`
+/// every span must be identical, so no occurrence is silently skipped.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+fn typographic_rematch(content: &str, old: &str, new: &str, replace_all: bool) -> Result<Option<(String, String)>, ToolError> {
+    let units: Vec<u16> = content.encode_utf16().collect();
+    let folded: Vec<u16> = units.iter().copied().map(fold_unit).collect();
+    let want: Vec<u16> = old.encode_utf16().map(fold_unit).collect();
+    let len = want.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    let protect_crlf = old != "\r";
+    let mut first: Option<&[u16]> = None;
+    let mut all_same = true;
+    let mut count = 0usize;
+    let mut lines: Vec<usize> = Vec::new();
+    let mut line = 1usize;
+    let mut at = 0usize;
+    while at + len <= folded.len() {
+        if folded[at..at + len] == want[..] {
+            let splits = protect_crlf
+                && ((units[at] == u16::from(b'\n') && at > 0 && units[at - 1] == u16::from(b'\r'))
+                    || (units[at + len - 1] == u16::from(b'\r') && units.get(at + len) == Some(&u16::from(b'\n'))));
+            if !splits {
+                let slice = &units[at..at + len];
+                match first {
+                    None => first = Some(slice),
+                    Some(f) if slice != f => all_same = false,
+                    _ => {}
+                }
+                count += 1;
+                if lines.len() < 8 {
+                    lines.push(line);
+                }
+            }
+        }
+        if units[at] == u16::from(b'\n') {
+            line += 1;
+        }
+        at += 1;
+    }
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let old_units: Vec<u16> = old.encode_utf16().collect();
+    if first == &old_units[..] && all_same {
+        return Ok(None);
+    }
+    let span = String::from_utf16_lossy(first);
+    if count > 1 && !replace_all {
+        let hint = format_line_hint(&lines, count);
+        let message = format!(
+            "old_string found {count} times{hint} (matched after typographic normalization); add surrounding lines to make it unique, or set replace_all to true to change every occurrence"
+        );
+        return Err(conflict(count as u32, format!("Error: edit failed ({message}){}", failure_excerpt(content, &span, &message))));
+    }
+    if first == &old_units[..] || (replace_all && !all_same) {
+        return Ok(None);
+    }
+    let styled = restore_typographic(&span, old, new);
+    Ok(Some((span, styled)))
+}
+
+/// The replacement, `old_string`, and whether typographic normalization matched.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+pub(super) fn dialect(
+    content: &str,
+    preserve_trailing_blanks: bool,
+    mut old: String,
+    mut new: String,
+    replace_all: bool,
+) -> Result<(String, String, bool), ToolError> {
+    if !preserve_trailing_blanks {
+        new = strip_trailing_blanks(&new);
+    }
+    let mut typographic = false;
+    if !content.contains(&old)
+        && let Some((span, styled)) = typographic_rematch(content, &old, &new, replace_all)?
+    {
+        old = span;
+        new = styled;
+        typographic = true;
+    }
+    Ok((old, new, typographic))
+}
+
+/// Extends a deleted span over its immediately following line break when the match covers whole
+/// line(s) (starts at line start, does not itself start or end with a break, and sits right before
+/// a break).
+fn absorb_eol(bytes: &[u8], start: usize, end: usize) -> usize {
+    let slice = &bytes[start..end];
+    if slice.is_empty() || matches!(slice[0], b'\n' | b'\r') || matches!(slice[slice.len() - 1], b'\n' | b'\r') {
+        return end;
+    }
+    if start > 0 && !matches!(bytes[start - 1], b'\n' | b'\r') {
+        return end;
+    }
+    if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
+        end + 2
+    } else if matches!(bytes.get(end), Some(b'\n' | b'\r')) {
+        end + 1
+    } else {
+        end
+    }
+}
+
+// ---- line-ending plan ----
+
+fn has_eol(text: &str) -> bool {
+    text.contains(['\r', '\n'])
+}
+
+fn convert_eol(text: &str, eol: &str) -> String {
+    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+    if eol == "\n" { lf } else { lf.replace('\n', eol) }
+}
+
+/// The first line break of `text`, `\r\n` counting as one.
+fn first_eol(text: &str) -> Option<&'static str> {
+    let at = text.find(['\r', '\n'])?;
+    Some(if text[at..].starts_with("\r\n") {
+        "\r\n"
+    } else if text[at..].starts_with('\n') {
+        "\n"
+    } else {
+        "\r"
+    })
+}
+
+/// The convention around one match: the style inside the matched span, else the terminator of the
+/// line the match sits on. Only the replaced span adopts it.
+fn surrounding_eol(content: &str, start: usize, end: usize, matched: &str) -> Option<&'static str> {
+    if matched.contains("\r\n") {
+        return Some("\r\n");
+    }
+    if matched.contains('\n') {
+        return Some("\n");
+    }
+    if matched.contains('\r') {
+        return Some("\r");
+    }
+    if let Some(after) = first_eol(&content[end..]) {
+        return Some(after);
+    }
+    let before = &content[..start];
+    let nl = before.rfind('\n');
+    let cr = before.rfind('\r');
+    if nl.is_some_and(|n| n > 0 && before.as_bytes()[n - 1] == b'\r') {
+        return Some("\r\n");
+    }
+    if nl.is_some() || cr.is_some() {
+        let (n, c) = (nl.map_or(-1, |n| n as isize), cr.map_or(-1, |c| c as isize));
+        return Some(if n > c { "\n" } else { "\r" });
+    }
+    None
+}
+
+/// Whether `content[at..at + len]` cuts a `\r\n` line break in half at either boundary.
+fn splits_crlf(content: &str, at: usize, len: usize) -> bool {
+    let bytes = content.as_bytes();
+    let slice = &bytes[at..at + len];
+    (slice.first() == Some(&b'\n') && at > 0 && bytes[at - 1] == b'\r') || (slice.last() == Some(&b'\r') && bytes.get(at + len) == Some(&b'\n'))
+}
+
+fn find_occurrences(content: &str, needle: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let protect_crlf = needle != "\r";
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let mut from = 0;
+    while let Some(rel) = content[from..].find(needle) {
+        let at = from + rel;
+        if protect_crlf && splits_crlf(content, at, needle.len()) {
+            from = at + step;
+            continue;
+        }
+        out.push(at);
+        from = at + needle.len();
+    }
+    out
+}
+
+struct Plan {
+    old: String,
+    rebased: bool,
+    positions: Vec<usize>,
+    replacements: Vec<String>,
+    uniform: bool,
+}
+
+/// `old` is rebased onto the file's own line endings for matching only, and every occurrence gets
+/// its own replacement speaking that occurrence's local convention.
+fn plan_eol(content: &str, old: &str, new: &str) -> Plan {
+    let mut match_old = old.to_owned();
+    let mut rebased = false;
+    let mut positions = find_occurrences(content, &match_old);
+    if positions.is_empty() && has_eol(&match_old) {
+        for eol in ["\r\n", "\n", "\r"] {
+            let candidate = convert_eol(&match_old, eol);
+            if candidate != match_old {
+                let found = find_occurrences(content, &candidate);
+                if !found.is_empty() {
+                    match_old = candidate;
+                    positions = found;
+                    rebased = true;
+                    break;
+                }
+            }
+        }
+    }
+    let replacements: Vec<String> = positions
+        .iter()
+        .map(|&at| {
+            if !has_eol(new) {
+                return new.to_owned();
+            }
+            match surrounding_eol(content, at, at + match_old.len(), &match_old) {
+                Some(eol) => convert_eol(new, eol),
+                None => new.to_owned(),
+            }
+        })
+        .collect();
+    let uniform = replacements.iter().all(|r| r == new);
+    Plan { old: match_old, rebased, positions, replacements, uniform }
+}
+
+// ---- appliers ----
+
+/// The edited text, replacement count, and whether typographic normalization matched, or the
+/// model-facing failure. `utf8` is false for a UTF-16 file, which only the exact applier splices.
+/// `occupation` is a same-anchor batch member's `editOccurrence`: when `skip + expected`
+/// occurrences remain, the occurrence after `skip` earlier-written matches is consumed; any other
+/// count falls through to strict ambiguity/not-found handling.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+pub(super) fn apply(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    utf8: bool,
+    occupation: Option<EditOccurrence>,
+    shown: Option<&str>,
+) -> Result<(String, usize, bool), ToolError> {
+    let plan = plan_eol(content, old, new);
+    if !plan.positions.is_empty() && plan.replacements.iter().all(|r| *r == plan.old) {
+        return Err(same_strings_error(shown, content, &plan.old));
+    }
+    if let Some(occ) = occupation
+        && !replace_all
+    {
+        let needed = (occ.skip as usize).saturating_add(occ.expected as usize);
+        if occ.expected >= 1 && needed >= 2 && plan.positions.len() == needed {
+            let idx = occ.skip as usize;
+            let at = plan.positions[idx];
+            return Ok((format!("{}{}{}", &content[..at], plan.replacements[idx], &content[at + plan.old.len()..]), 1, false));
+        }
+        if occ.skip > 0 && plan.positions.len() <= occ.skip as usize {
+            let message = "old_string not found";
+            return Err(conflict(0, format!("Error: edit failed ({message}){}", failure_excerpt(content, &plan.old, message))));
+        }
+    }
+    let absorb = occupation.is_none();
+    if !utf8 || plan.rebased || !plan.uniform {
+        let (out, count) = apply_exact(content, &plan, replace_all, absorb)?;
+        return Ok((out, count, false));
+    }
+    apply_tiered(content, &plan.old, new, replace_all, absorb)
+}
+
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> Result<(String, usize), ToolError> {
+    let n = plan.positions.len();
+    if n == 0 {
+        let message = "old_string not found";
+        return Err(conflict(0, format!("Error: edit failed ({message}){}", failure_excerpt(content, &plan.old, message))));
+    }
+    if n > 1 && !replace_all {
+        let message = format!("old_string found {n} times");
+        return Err(conflict(
+            n as u32,
+            format!(
+                "Error: edit failed ({message}{}; pass replace_all:true or extend old_string){}",
+                match_line_hint(content, &plan.old),
+                failure_excerpt(content, &plan.old, &message)
+            ),
+        ));
+    }
+    let bytes = content.as_bytes();
+    let count = if replace_all { n } else { 1 };
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    for k in 0..count {
+        let at = plan.positions[k];
+        let mut end = at + plan.old.len();
+        if absorb && plan.replacements[k].is_empty() {
+            end = absorb_eol(bytes, at, end);
+        }
+        out.push_str(&content[cursor..at]);
+        out.push_str(&plan.replacements[k]);
+        cursor = end;
+    }
+    out.push_str(&content[cursor..]);
+    Ok((out, count))
+}
+
+enum Miss {
+    NotFound(String),
+    Many(usize),
+}
+
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+fn apply_tiered(content: &str, old: &str, new: &str, replace_all: bool, absorb: bool) -> Result<(String, usize, bool), ToolError> {
+    let (spans, tier) = match locate(content, old, replace_all) {
+        Ok(found) => found,
+        Err(Miss::NotFound(hint)) => {
+            let message = format!("old_string not found{hint}");
+            return Err(conflict(0, format!("Error: edit failed ({message}){}", failure_excerpt(content, old, &message))));
+        }
+        Err(Miss::Many(n)) => {
+            let message = format!("old_string found {n} times; add surrounding lines to make it unique, or set replace_all to true to change every occurrence");
+            let hinted = message.replacen(&format!("found {n} times"), &format!("found {n} times{}", match_line_hint(content, old)), 1);
+            return Err(conflict(n as u32, format!("Error: edit failed ({hinted}){}", failure_excerpt(content, old, &message))));
+        }
+    };
+    let bytes = content.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    let count = spans.len();
+    let loose = !matches!(tier, Tier::Exact);
+    for (start, mut end) in spans {
+        if absorb && new.is_empty() {
+            end = absorb_eol(bytes, start, end);
+        }
+        out.extend_from_slice(&bytes[cursor..start]);
+        if !new.is_empty() {
+            let replacement = if loose { restore_loose(&content[start..end], old, new, tier, bytes) } else { preserve_eol(new, &bytes[start..end], bytes) };
+            out.extend_from_slice(&replacement);
+        }
+        cursor = end;
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    // Spans fall on character boundaries and the replacement is text.
+    Ok((String::from_utf8(out).expect("spliced text stays valid UTF-8"), count, loose))
+}
+
+fn is_view_boundary(v: &View, k: usize) -> bool {
+    k == 0 || k == v.chars.len() || v.spans[k - 1].0 != v.spans[k].0
+}
+
+fn view_byte_offset(v: &View, k: usize, total_len: usize) -> usize {
+    if k == 0 {
+        0
+    } else if k == v.chars.len() {
+        total_len
+    } else {
+        v.spans[k].0
+    }
+}
+
+/// Keeps `span`'s original bytes across the unchanged prefix and suffix of `old` -> `new` under a
+/// loose `tier`, styling curly quotes and line endings only in the changed middle.
+fn restore_loose(span: &str, old: &str, new: &str, tier: Tier, file: &[u8]) -> Vec<u8> {
+    let span_v = view(span, tier);
+    let old_v = view(old, tier);
+    let new_v = view(new, tier);
+    if span_v.chars.len() != old_v.chars.len() {
+        let styled = if matches!(tier, Tier::Curly) {
+            let new_chars: Vec<char> = new.chars().collect();
+            apply_file_quote_style_range(span, &new_chars, 0..new_chars.len())
+        } else {
+            new.to_owned()
+        };
+        return preserve_eol(&styled, span.as_bytes(), file);
+    }
+
+    let old_len = old_v.chars.len();
+    let new_len = new_v.chars.len();
+    let mut prefix = old_v.chars.iter().zip(&new_v.chars).take_while(|(a, b)| a == b).count();
+    while prefix > 0 && !(is_view_boundary(&span_v, prefix) && is_view_boundary(&old_v, prefix) && is_view_boundary(&new_v, prefix)) {
+        prefix -= 1;
+    }
+    let max_suffix = old_len.min(new_len) - prefix;
+    let mut suffix = old_v.chars.iter().rev().zip(new_v.chars.iter().rev()).take(max_suffix).take_while(|(a, b)| a == b).count();
+    while suffix > 0
+        && !(is_view_boundary(&span_v, old_len - suffix) && is_view_boundary(&old_v, old_len - suffix) && is_view_boundary(&new_v, new_len - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let span_prefix_end = view_byte_offset(&span_v, prefix, span.len());
+    let span_suffix_start = view_byte_offset(&span_v, old_len - suffix, span.len());
+    let new_mid_start = view_byte_offset(&new_v, prefix, new.len());
+    let new_mid_end = view_byte_offset(&new_v, new_len - suffix, new.len());
+
+    let mut out = Vec::with_capacity(new.len().max(span.len()));
+    out.extend_from_slice(&span.as_bytes()[..span_prefix_end]);
+    if new_mid_start < new_mid_end {
+        let mid = if matches!(tier, Tier::Curly) {
+            let new_chars: Vec<char> = new.chars().collect();
+            let char_start = new[..new_mid_start].chars().count();
+            let char_end = char_start + new[new_mid_start..new_mid_end].chars().count();
+            apply_file_quote_style_range(span, &new_chars, char_start..char_end)
+        } else {
+            new[new_mid_start..new_mid_end].to_owned()
+        };
+        out.extend_from_slice(&preserve_eol_part(&mid, span.as_bytes(), file, span_suffix_start == span.len()));
+    }
+    out.extend_from_slice(&span.as_bytes()[span_suffix_start..]);
+    out
+}
+
+// ---- tiered location ----
+
+#[derive(Clone, Copy)]
+enum Tier {
+    Exact,
+    Curly,
+    Nfc,
+    Crlf,
+}
+
+fn fold_curly(c: char) -> char {
+    match c {
+        '\u{2018}'..='\u{201B}' => '\'',
+        '\u{201C}'..='\u{201F}' => '"',
+        other => other,
+    }
+}
+
+/// `s` as one entry per normalized char, each paired with the byte span of the source it covers.
+struct View {
+    chars: Vec<char>,
+    spans: Vec<(usize, usize)>,
+}
+
+fn view(s: &str, tier: Tier) -> View {
+    let mut chars = Vec::new();
+    let mut spans = Vec::new();
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let span = (i, i + c.len_utf8());
+        match tier {
+            Tier::Exact => {
+                chars.push(c);
+                spans.push(span);
+            }
+            Tier::Curly => {
+                chars.push(fold_curly(c));
+                spans.push(span);
+            }
+            Tier::Nfc => decompose_canonical(c, |d| {
+                chars.push(d);
+                spans.push(span);
+            }),
+            Tier::Crlf => {
+                if c == '\r'
+                    && let Some(&(j, '\n')) = it.peek()
+                {
+                    it.next();
+                    chars.push('\n');
+                    spans.push((i, j + 1));
+                    continue;
+                }
+                chars.push(c);
+                spans.push(span);
+            }
+        }
+    }
+    View { chars, spans }
+}
+
+fn find_aligned(source: &str, view: &View, needle: &[char], protect_crlf: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= view.chars.len() {
+        if view.chars[i..i + needle.len()] == *needle && aligned(source, view, i, needle.len(), protect_crlf) {
+            out.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A match is usable only when it starts at the first unit of a source char, ends at the last, and
+/// does not cut a `\r\n` line break in half.
+fn aligned(source: &str, view: &View, m: usize, len: usize, protect_crlf: bool) -> bool {
+    let start_ok = m == 0 || view.spans[m].0 != view.spans[m - 1].0;
+    let last = m + len - 1;
+    let end_ok = last + 1 == view.chars.len() || view.spans[last].1 != view.spans[last + 1].1;
+    let crlf_ok = !protect_crlf || !splits_crlf(source, view.spans[m].0, view.spans[last].1 - view.spans[m].0);
+    start_ok && end_ok && crlf_ok
+}
+
+/// Occurrences counting overlaps: `aa` in `aaa` is two.
+fn count_overlapping(source: &str, view: &View, needle: &[char], protect_crlf: bool) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i + needle.len() <= view.chars.len() {
+        if view.chars[i..i + needle.len()] == *needle && aligned(source, view, i, needle.len(), protect_crlf) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn locate(source: &str, old: &str, replace_all: bool) -> Result<(Vec<(usize, usize)>, Tier), Miss> {
+    let protect_crlf = old != "\r";
+    for tier in [Tier::Exact, Tier::Curly, Tier::Nfc, Tier::Crlf] {
+        let v = view(source, tier);
+        let needle = view(old, tier).chars;
+        if needle.is_empty() {
+            continue;
+        }
+        let matches = find_aligned(source, &v, &needle, protect_crlf);
+        if matches.is_empty() {
+            continue;
+        }
+        if !replace_all {
+            let overlap = count_overlapping(source, &v, &needle, protect_crlf);
+            if overlap > 1 {
+                return Err(Miss::Many(overlap));
+            }
+        }
+        let chosen = if replace_all { &matches[..] } else { &matches[..1] };
+        return Ok((chosen.iter().map(|&m| (v.spans[m].0, v.spans[m + needle.len() - 1].1)).collect(), tier));
+    }
+    Err(Miss::NotFound(nearest_match_hint(source, old)))
+}
+
+/// First file line holding the longest token of `old`'s first non-blank line.
+fn nearest_match_hint(source: &str, old: &str) -> String {
+    let keyword = old.lines().find(|line| !line.trim().is_empty()).and_then(|line| line.split_whitespace().max_by_key(|token| token.len())).unwrap_or("");
+    if keyword.chars().count() < 4 {
+        return String::new();
+    }
+    for (index, line) in source.lines().enumerate() {
+        if line.contains(keyword) {
+            let trimmed = line.trim();
+            let content: String = trimmed.chars().take(120).collect();
+            let ellipsis = if trimmed.chars().count() > 120 { "…" } else { "" };
+            return format!("; nearest match on line {}: {content}{ellipsis}", index + 1);
+        }
+    }
+    String::new()
+}
+
+/// The replacement with the line endings of the slice it replaces; a file that mixes endings is
+/// never given endings it did not already use.
+fn preserve_eol(new: &str, slice: &[u8], file: &[u8]) -> Vec<u8> {
+    preserve_eol_part(new, slice, file, true)
+}
+
+fn preserve_eol_part(new: &str, slice: &[u8], file: &[u8], keep_trailing_cr: bool) -> Vec<u8> {
+    let slice_str = String::from_utf8_lossy(slice);
+    let has_crlf = slice_str.contains("\r\n");
+    let has_lf = slice_str.contains('\n');
+    if !has_crlf && !has_lf {
+        if file.contains(&b'\r') && !file.contains(&b'\n') {
+            return new.replace("\r\n", "\n").replace('\n', "\r").into_bytes();
+        }
+        if !file.windows(2).any(|w| w == b"\r\n") {
+            return new.as_bytes().to_vec();
+        }
+        for i in 0..file.len() {
+            if file[i] == b'\n' && (i == 0 || file[i - 1] != b'\r') {
+                return new.as_bytes().to_vec();
+            }
+        }
+        return new.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
+    }
+    let lf = new.replace("\r\n", "\n");
+    let mut result = if has_crlf { lf.replace('\n', "\r\n") } else { lf };
+    if keep_trailing_cr && slice_str.ends_with('\r') && !result.ends_with('\r') && !result.ends_with('\n') {
+        result.push('\r');
+    }
+    result.into_bytes()
+}
+
+// ---- failure text ----
+
+fn format_line_hint(lines: &[usize], total: usize) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = lines.iter().take(8).map(usize::to_string).collect();
+    if total > parts.len() {
+        parts.push("…".to_owned());
+    }
+    format!(" at lines {}", parts.join(", "))
+}
+
+/// ` at lines 1, 3` for the first eight non-overlapping occurrences, `, …` when there are more.
+fn match_line_hint(content: &str, old: &str) -> String {
+    let positions = find_occurrences(content, old);
+    let lines: Vec<usize> = positions.iter().take(8).map(|p| content[..*p].matches('\n').count() + 1).collect();
+    format_line_hint(&lines, positions.len())
+}
+
+/// The line number after `nearest match on line `, matched without regard to ASCII case.
+fn nearest_match_line(text: &str) -> Option<usize> {
+    const KEY: &[u8] = b"nearest match on line ";
+    let bytes = text.as_bytes();
+    let at = (0..bytes.len().saturating_sub(KEY.len() - 1)).find(|&i| bytes[i..i + KEY.len()].eq_ignore_ascii_case(KEY))?;
+    let digits: String = text[at + KEY.len()..].chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some(digits.parse::<usize>().unwrap_or(usize::MAX))
+}
+
+fn excerpt_center(source: &str, lines: &[String], old: &str, error_text: &str) -> Option<usize> {
+    if let Some(n) = nearest_match_line(error_text) {
+        return Some(n.saturating_sub(1));
+    }
+    if !old.is_empty()
+        && let Some(at) = source.find(old)
+    {
+        return Some(source[..at].matches('\n').count());
+    }
+    let mut tokens: Vec<&str> = js_words(old).filter(|t| utf16_len(t) >= 4).collect();
+    tokens.sort_by_key(|t| Reverse(utf16_len(t)));
+    for token in tokens.into_iter().take(5) {
+        if let Some(hit) = lines.iter().position(|l| l.contains(token)) {
+            return Some(hit);
+        }
+    }
+    let wanted = old.split('\n').find(|l| !js_trim(l).is_empty())?;
+    nearest_line(lines, wanted, 0)
+}
+
+fn failure_excerpt(content: &str, old: &str, error_text: &str) -> String {
+    let source = content.replace("\r\n", "\n");
+    let lines: Vec<String> = source.split('\n').map(str::to_owned).collect();
+    let Some(center) = excerpt_center(&source, &lines, old, error_text) else {
+        return format!("\ncurrent file has {} line(s) and contains nothing resembling old_string — verify the path and re-read before retrying.", lines.len());
+    };
+    let start = center.saturating_sub(3);
+    let end = lines.len().min(start.saturating_add(10));
+    let mut rows: Vec<String> = Vec::new();
+    let mut chars = 0;
+    for raw in lines.get(start..end).unwrap_or_default() {
+        let shown = if utf16_len(raw) > 240 { format!("{}…", easyhub_js::slice_utf16(raw, 240)) } else { raw.clone() };
+        chars += utf16_len(&shown) + 1;
+        if chars > 3000 {
+            rows.push("…".to_owned());
+            break;
+        }
+        rows.push(shown);
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    format!("\ncurrent file excerpt lines {}-{} (use exact current text for retry):\n{}", start + 1, start + rows.len(), rows.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_full(content: &str, preserve_blanks: bool, old: &str, new: &str, replace_all: bool) -> Result<(String, usize, bool), ToolError> {
+        let (old, new, dialect_typo) = dialect(content, preserve_blanks, old.to_owned(), new.to_owned(), replace_all)?;
+        if old == new {
+            return Err(same_strings_error(None, content, &old));
+        }
+        let (next, count, apply_typo) = apply(content, &old, &new, replace_all, true, None, None)?;
+        Ok((next, count, dialect_typo || apply_typo))
+    }
+
+    fn run(content: &str, preserve_blanks: bool, old: &str, new: &str, replace_all: bool) -> Result<(String, usize), ToolError> {
+        let (next, count, _) = run_full(content, preserve_blanks, old, new, replace_all)?;
+        Ok((next, count))
+    }
+
+    #[test]
+    fn delete_with_leading_newline_does_not_join_lines() {
+        let (next, count) = run("use a;\nuse b;\nuse c;\n", false, "\nuse b;", "", false).unwrap();
+        assert_eq!(next, "use a;\nuse c;\n");
+        assert_eq!(count, 1);
+
+        let (crlf_next, crlf_count) = run("use a;\r\nuse b;\r\nuse c;\r\n", false, "\nuse b;", "", false).unwrap();
+        assert_eq!(crlf_next, "use a;\r\nuse c;\r\n");
+        assert_eq!(crlf_count, 1);
+    }
+
+    #[test]
+    fn delete_mid_line_suffix_does_not_join_next_line() {
+        let (next, count) = run("let a = 1; // drop\nlet b = 2;\n", false, " // drop", "", false).unwrap();
+        assert_eq!(next, "let a = 1;\nlet b = 2;\n");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn delete_whole_line_absorbs_its_trailing_break() {
+        let (next, count) = run("use a;\nuse b;\nuse c;\n", false, "use b;", "", false).unwrap();
+        assert_eq!(next, "use a;\nuse c;\n");
+        assert_eq!(count, 1);
+
+        let (first, _) = run("use a;\nuse b;\n", false, "use a;", "", false).unwrap();
+        assert_eq!(first, "use b;\n");
+
+        let (rebased, count) = run("a\r\nb\r\nc\r\n", false, "b\nc", "", false).unwrap();
+        assert_eq!(rebased, "a\r\n");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn delete_replace_all_counts_and_replaces_every_occurrence() {
+        let (next, count) = run("foo\nx foo y\n", false, "foo", "", true).unwrap();
+        assert_eq!(next, "x  y\n");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn delete_rejects_ambiguous_occurrences_when_only_one_ends_a_line() {
+        let err = run("foo bar\nfoo\n", false, "foo", "", false).unwrap_err();
+        assert_eq!(err.code, ToolErrorCode::Conflict { matches: 2 });
+    }
+
+    #[test]
+    fn mid_line_replacement_preserves_trailing_space() {
+        let (next, count) = run("let msg = \"Hello \" + name;\n", false, "Hello ", "Hi ", false).unwrap();
+        assert_eq!(next, "let msg = \"Hi \" + name;\n");
+        assert_eq!(count, 1);
+
+        let (spaced, _) = run("f(Some(&thread),x)\n", false, "Some(&thread),", "Some(&thread), ", false).unwrap();
+        assert_eq!(spaced, "f(Some(&thread), x)\n");
+
+        let (multi, _) = run("old\n", false, "old", "let a = 1;  \nlet b = ", false).unwrap();
+        assert_eq!(multi, "let a = 1;\nlet b = \n");
+    }
+
+    #[test]
+    fn preserve_trailing_blanks_keeps_diff_context_lines() {
+        let diff = "@@ -1,2 +1,2 @@\n a\n \n+b\n";
+        let (next, count) = run(diff, true, "+b\n", " \n+c\n", false).unwrap();
+        assert_eq!(next, "@@ -1,2 +1,2 @@\n a\n \n \n+c\n");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn typographic_rematch_preserves_em_dash_and_nbsp_outside_changed_text() {
+        let (next, count, typo) = run_full("a \u{2014} b\n", false, "a - b", "a - c", false).unwrap();
+        assert_eq!(next, "a \u{2014} c\n");
+        assert_eq!(count, 1);
+        assert!(typo);
+
+        let (fr, _, fr_typo) = run_full("inconnu\u{00a0}; suite\n", false, "inconnu ; suite", "absent ; suite", false).unwrap();
+        assert_eq!(fr, "absent\u{00a0}; suite\n");
+        assert!(fr_typo);
+
+        let (quoted, _, q_typo) = run_full("say \u{201C}hi\u{201D}\n", false, "say \"hi\"", "tell \"bye\"", false).unwrap();
+        assert_eq!(quoted, "tell \u{201C}bye\u{201D}\n");
+        assert!(q_typo);
+
+        let (_, _, exact_typo) = run_full("a - b\n", false, "a - b", "a - c", false).unwrap();
+        assert!(!exact_typo);
+    }
+
+    #[test]
+    fn occupation_skips_occurrences_written_by_earlier_group_members() {
+        let (next, count, _) = apply("x = 10\ny = 2\nx = 1\n", "x = 1", "x = 20", false, true, Some(EditOccurrence { expected: 1, skip: 1 }), None).unwrap();
+        assert_eq!(next, "x = 10\ny = 2\nx = 20\n");
+        assert_eq!(count, 1);
+
+        let err = apply("x = 10\ny = 2\n", "x = 1", "x = 20", false, true, Some(EditOccurrence { expected: 1, skip: 1 }), None).unwrap_err();
+        assert_eq!(err.code, ToolErrorCode::Conflict { matches: 0 });
+    }
+
+    #[test]
+    fn same_strings_error_reports_presence_and_line_without_reread_prompt() {
+        let present = same_strings_error(Some("a.rs"), "one\ntwo\nthree\n", "two");
+        assert!(present.message_for_model.contains("line 2"), "{}", present.message_for_model);
+        assert!(!present.message_for_model.contains("re-read"), "{}", present.message_for_model);
+
+        let many = same_strings_error(Some("a.rs"), "dup\nmid\ndup\n", "dup");
+        assert!(many.message_for_model.contains("2 times") && many.message_for_model.contains("1, 3"), "{}", many.message_for_model);
+
+        let absent = same_strings_error(Some("a.rs"), "one\ntwo\n", "missing");
+        assert!(absent.message_for_model.contains("not present"), "{}", absent.message_for_model);
+        assert!(!absent.message_for_model.contains("re-read"), "{}", absent.message_for_model);
+    }
+}

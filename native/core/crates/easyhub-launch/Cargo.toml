@@ -1,0 +1,85 @@
+[package]
+name = "easyhub-launch"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The test-only core `fake_core` (src/bin/fake_core.rs): writes discovery as `easyhubd serve` does and can crash. Never shipped.
+fake-core = []
+
+[[bin]]
+name = "fake_core"
+path = "src/bin/fake_core.rs"
+required-features = ["fake-core"]
+
+[dependencies]
+# Discovery (`Discovery::read`) and the client error a version refusal arrives as.
+easyhub-app-server-client = { workspace = true }
+easyhub-statefile = { workspace = true }
+easyhub-store = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-rt = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# The process table (src/process): processes and their start times, and the loopback sockets a process listens on.
+windows-sys = { workspace = true, features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+easyhub-testkit = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["probe"] }
+easyhub-acp = { workspace = true, features = ["test-support"] }
+easyhub-agent = { workspace = true, features = ["test-support"] }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-server = { workspace = true, features = ["replay-controls"] }
+easyhub-app-server-daemon = { workspace = true, features = ["replay-controls", "test-hooks"] }
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-core = { workspace = true, features = ["count-work", "replay-bytes", "test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-core-config = { workspace = true, features = ["count-work"] }
+easyhub-core-domains = { workspace = true, features = ["count-work"] }
+easyhub-core-review = { workspace = true, features = ["test-support"] }
+easyhub-core-rooms = { workspace = true, features = ["test-support"] }
+easyhub-core-run = { workspace = true, features = ["replay-controls", "test-support"] }
+easyhub-core-session = { workspace = true, features = ["crash-gates", "replay-settled", "test-support", "virtual-clock"] }
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-launch = { path = ".", features = ["fake-core"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-migrate = { workspace = true, features = ["crash-hook"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-trace = { workspace = true, features = ["flush-probe"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+easyhub-app-server-client = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

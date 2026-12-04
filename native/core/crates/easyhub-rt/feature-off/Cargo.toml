@@ -1,0 +1,47 @@
+# easyhub-rt's own sources and tests, built as the product builds the crate: `virtual-clock` off. In the workspace every test
+# build turns that feature on for easyhub-rt (unify-test-features.py), so its tests without it run from here, and nothing
+# else of the workspace is built:
+#   <build-tools>\cargo-gate.ps1 test -p easyhub-rt-feature-off
+[package]
+name = "easyhub-rt-feature-off"
+version.workspace = true
+edition.workspace = true
+publish = false
+build = "../build.rs"
+
+[lib]
+name = "easyhub_rt"
+path = "../src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["test-support"]
+test-support = []
+virtual-clock = ["tokio/test-util", "dep:chrono"]
+
+[dependencies]
+arc-swap = { workspace = true }
+chrono = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio-util = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../../easyhub-workspace-hack" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-rt-feature-off = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

@@ -1,0 +1,1899 @@
+/* Suppress CSS transitions and iframe/webview hit-testing during active
+   horizontal/vertical drag resizing so pointermove stays at 60fps. */
+html[data-resizing="true"],
+html[data-resizing="true"] * {
+  transition-duration: 0s !important;
+}
+html[data-resizing="true"] iframe,
+html[data-resizing="true"] webview {
+  pointer-events: none !important;
+}
+
+/* Split-pane workspace chrome. Kept out of desktop.css so the pane layout is
+   self-contained and the shell integration lands as one import. */
+.pane-split {
+  display: flex;
+  flex: 1 1 0%;
+  /* Side panels resize the available workbench width. Split chains must
+     accept that final width instead of propagating intrinsic transcript/code
+     widths outside the task panel. */
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-split-row {
+  flex-direction: row;
+}
+.pane-split-column {
+  flex-direction: column;
+}
+.pane-split-cell {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-leaf {
+  display: flex;
+  flex: 1 1 0%;
+  /* Chat-appropriate floor (the composer needs more than a 220x70 floor).
+     Height floor is 1.5x the width floor. */
+  min-width: min(320px, 100%);
+  min-height: min(480px, 100%);
+  /* The floor is the ONLY intrinsic size: without size containment the
+     composer's content min-width bubbled up and overflowed the window even
+     when the floors fit. */
+  contain: size;
+  overflow: hidden;
+  position: relative;
+  isolation: isolate;
+  /* The pane container (easyhub-pane) is the .pane-cell inside: a single
+     pane has a cell but no leaf. */
+}
+/* Monaco's fixed context view remains inside its leaf stacking context.
+   Lift the focused leaf above sibling panes so their tab close buttons and
+   chrome cannot paint through a menu that crosses a split boundary. */
+.pane-leaf:has(> .pane-cell.is-focused) {
+  z-index: 4;
+}
+/* An expanded dock, browser or terminal is a fixed sheet over the whole main
+   panel, but it stacks inside its leaf (isolation above): lift that leaf over
+   the split handles (5), or their hairline paints across the sheet. */
+.pane-leaf:has(
+  .pane-side-dock[data-expanded="true"],
+  .pane-side-dock-header[data-surface-expanded="true"],
+  .session-browser-surface-container[data-expanded="true"][data-parked="false"],
+  .session-terminal-surface-container[data-expanded="true"][data-parked="false"]
+) {
+  z-index: 6;
+}
+.pane-resize-handle {
+  position: relative;
+  /* Consume one visual pixel; the transparent pseudo-element below preserves
+     a forgiving seven-pixel drag target without opening a dark gutter. */
+  flex: 0 0 1px;
+  /* Above the lifted FOCUSED leaf (4): the 6px hit target below lives inside
+     the second cell, and with the browser pane focused that cell covered it,
+     leaving a 1px handle nobody could grab. */
+  z-index: 5;
+  background: transparent;
+}
+.pane-split-row > .pane-resize-handle {
+  cursor: col-resize;
+}
+.pane-split-column > .pane-resize-handle {
+  cursor: row-resize;
+}
+.pane-resize-handle::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  background: transparent;
+}
+.pane-split-row > .pane-resize-handle::before {
+  top: 0;
+  bottom: 0;
+  /* Keep the forgiving seven-pixel target, but place it wholly in the second
+     cell. Extending into the first cell covered the trailing scrollbar and a
+     vertical scrollbar drag could be captured as a pane resize. */
+  left: 0;
+  right: -6px;
+}
+.pane-split-column > .pane-resize-handle::before {
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: -6px;
+}
+.pane-resize-handle::after {
+  /* The line's thickness: 1px at rest, the accent while hovered or dragged. */
+  --pane-handle-line: 1px;
+  content: "";
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: var(--mx-border-structure);
+  transition:
+    background var(--mx-motion-chrome),
+    left var(--mx-motion-chrome),
+    top var(--mx-motion-chrome),
+    width var(--mx-motion-chrome),
+    height var(--mx-motion-chrome);
+}
+/* Centred by layout, not a translate: the line is offset from the 1px
+   divider by half the difference of the two thicknesses (0 at rest, −1px for
+   the 3px accent), so it lands on the divider's own pixels, snapped like its
+   box. Translated from the split's fractional position it was anti-aliased
+   into the next pixel column, where a crossing divider's plate (painted while
+   the cells draw the frame) covered that half at the T-junction: a dock
+   opening shifted the junction by up to 16 levels. Auto margins could not
+   centre the accent: wider than the divider, it fell back to a 0 offset. */
+.pane-split-row > .pane-resize-handle::after {
+  top: 0;
+  bottom: 0;
+  left: calc(50% - var(--pane-handle-line) / 2);
+  width: var(--pane-handle-line);
+}
+.pane-split-column > .pane-resize-handle::after {
+  left: 0;
+  right: 0;
+  top: calc(50% - var(--pane-handle-line) / 2);
+  height: var(--pane-handle-line);
+}
+.pane-split-row > .pane-resize-handle:hover::after,
+.pane-split-row > .pane-resize-handle.is-dragging::after,
+.pane-split-column > .pane-resize-handle:hover::after,
+.pane-split-column > .pane-resize-handle.is-dragging::after {
+  --pane-handle-line: 2px;
+}
+.pane-resize-handle:hover,
+.pane-resize-handle.is-dragging {
+  background: transparent;
+}
+.pane-resize-handle:hover::after,
+.pane-resize-handle.is-dragging::after {
+  background: var(--mx-focus);
+}
+
+/* Bottom panel shell (BottomPanel.tsx). */
+.bottom-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow: hidden;
+  /* One seam token for every workbench boundary (rail/sidebar/tab strip):
+     the stronger --mx-border here read as a visibly heavier line. */
+  border-top: 1px solid var(--mx-border-structure);
+  position: relative;
+  color: var(--mx-text);
+  background: var(--mx-window-band);
+}
+/* Inline (wide) open is instant — same one-frame commit as the left sidebar. Only the ≤940px sheet below keeps
+   its slide-in motion. */
+/* Floor-overlap state: the panel rides OVER the pane bottom once the pane is
+   at its floor — lift it above the workspace and read as a covering sheet. */
+.bottom-panel[data-overlaying="true"] {
+  z-index: 7;
+  box-shadow: 0 -8px 20px var(--mx-alpha-dark-30);
+}
+/* ≤940px: the bottom panel joins the SHEET grammar: a fixed card over the
+   workspace with the side sheets' rounding/ring/shadow language, sliding
+   in from its own (bottom) edge. App-level exclusivity guarantees only
+   one sheet at a time in this band. */
+@media (max-width: 940px) {
+  .bottom-panel {
+    position: fixed;
+    z-index: 38;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    max-height: calc(100% - var(--titlebar-height) - 48px);
+    border-top: 0;
+    border-radius: var(--mx-radius-sheet) var(--mx-radius-sheet) 0 0;
+    box-shadow: var(--mx-overlay);
+  }
+  /* The PC's Activity Rail stays docked beside the sheet, as beside the ≤760px
+     side sheet (shell-overrides.css): Usage and Settings stay in reach. */
+  :root:not([data-easyhub-mobile-tabs]) .bottom-panel {
+    left: 48px;
+  }
+  .bottom-panel:not([data-settled="true"]) {
+    animation: bottom-sheet-in var(--mx-sheet-motion);
+  }
+  /* Exit mirrors the entry. The panel is held for the sheet clock with
+     data-state="closed" so CSS has an element left to slide back out. */
+  .bottom-panel {
+    transition: transform var(--mx-sheet-motion);
+  }
+  .bottom-panel[data-state="closed"] {
+    transform: translateY(calc(100% + 16px));
+    animation: none;
+    pointer-events: none;
+  }
+  /* Overlay ring like the side sheets: painted above children, immune to
+     the desktop-body clip and opaque bands. */
+  .bottom-panel::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--mx-border-muted);
+  }
+}
+@keyframes bottom-sheet-in {
+  from {
+    transform: translateY(calc(100% + 16px));
+  }
+}
+/* Responsive band crossings are layout corrections, not user gestures.
+   Explicitly suppress both inline and sheet opening animations for them. */
+.bottom-panel[data-motion="instant"] {
+  animation: none;
+  transition: none;
+}
+/* The panel clips its overflow (and the sheet frames it), so the hit area sits
+   INSIDE the panel's top edge: a 6px band over the 1px divider (the panel's
+   border-top), never outside where it would be clipped. Hover/drag paints the
+   same --mx-focus line as the pane resize handles, 2px thick. */
+.bottom-panel-resize {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: row-resize;
+  z-index: 4;
+  background: transparent;
+  transition: background var(--mx-motion-chrome);
+}
+.bottom-panel-resize:hover,
+.bottom-panel-resize.is-dragging {
+  background: linear-gradient(var(--mx-focus), var(--mx-focus)) top / 100% 2px no-repeat;
+}
+.bottom-panel-tabs {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  height: 36px;
+  /* Bottom-rail tabs use the shared 13px item tier; the panel band itself is
+     structural chrome, not another 15px panel title. */
+  padding: 0 8px 0 4px;
+  border-bottom: 1px solid var(--mx-border);
+}
+.bottom-panel-tab-region {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  display: flex;
+  flex: 1 1 auto;
+  overflow: visible;
+}
+.bottom-panel-tab-list {
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  /* Tabs are the panel's navigation — they never truncate ("TERMIN…");
+     the Problems filter box is the element that yields width instead. */
+  flex: 0 0 auto;
+  overflow: hidden;
+}
+.bottom-panel-tab {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: var(--mx-op-secondary);
+  font: inherit;
+  height: 36px;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  padding: 0 8px;
+  text-transform: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity var(--mx-motion-ink);
+}
+.bottom-panel-tab-count {
+  min-width: 16px;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-grey-50);
+  background: var(--mx-accent-bg);
+  font-style: normal;
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-meta);
+}
+.bottom-panel-tab:hover {
+  opacity: var(--mx-op-soft);
+}
+.bottom-panel-tab.is-active {
+  opacity: 1;
+  font-weight: var(--mx-weight-medium);
+}
+.bottom-panel-tabs-spacer {
+  flex: 0 0 0;
+}
+.bottom-panel-header-actions {
+  width: clamp(140px, 22vw, 240px);
+  min-width: 90px;
+  display: flex;
+  flex: 0 1 240px;
+  justify-content: flex-end;
+}
+.bottom-panel-toolbar {
+  min-width: 0;
+  height: 30px;
+  display: flex;
+  flex: 0 0 30px;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 6px 0 12px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  color: var(--mx-text-muted);
+  background: var(--mx-window-band);
+}
+.bottom-panel-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: var(--mx-op-secondary);
+  font: inherit;
+  min-height: 24px;
+  width: 28px;
+  font-size: var(--mx-font-ui);
+  padding: 0;
+  cursor: pointer;
+}
+.bottom-panel-close:hover {
+  opacity: 1;
+}
+.problems-panel-actions {
+  min-width: 0;
+  width: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.problems-panel-actions > button,
+.problems-panel-filter > button {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.problems-panel-actions > button:hover,
+.problems-panel-actions > button[aria-pressed="true"],
+.problems-panel-filter > button:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.problems-panel-filter {
+  /* Preferred width with a hard shrink floor: in a narrow pane the filter
+     gives way first so tabs, counters, and the "…" menu all stay visible. */
+  width: auto;
+  flex: 0 1 clamp(160px, 26vw, 380px);
+  min-width: 90px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 5px;
+  border: 1px solid var(--mx-border-muted);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-base);
+}
+.bottom-panel-header-actions .problems-panel-filter {
+  width: 100%;
+  flex: 1 1 auto;
+}
+.problems-panel-filter:focus-within {
+  border-color: var(--mx-focus);
+}
+.problems-panel-filter input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  color: var(--mx-text);
+  background: transparent;
+  font: inherit;
+  font-size: var(--mx-font-minor);
+}
+.problems-filter-toggle {
+  width: auto !important;
+  grid-auto-flow: column;
+  gap: 3px;
+  padding-inline: 4px !important;
+  font-size: var(--mx-font-micro);
+}
+.problems-filter-toggle[data-severity="error"] svg {
+  color: var(--mx-danger);
+}
+.problems-filter-toggle[data-severity="warning"] svg {
+  color: var(--mx-warning);
+}
+.problems-filter-toggle[data-severity="info"] svg {
+  color: var(--mx-focus);
+}
+/* The "…" trigger sits on the same 24px control grammar as its siblings. */
+.problems-panel-actions .row-overflow-trigger {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.problems-panel-actions .row-overflow-trigger:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.problems-panel-actions .row-overflow-trigger svg {
+  width: 16px;
+  height: 16px;
+}
+.bottom-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  contain: paint;
+}
+.bottom-panel-body > .stable-surface-layer {
+  width: 100%;
+  height: 100%;
+}
+.workbench-panel-surface {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workbench-panel-surface.utility-dock-pane {
+  position: relative;
+  inset: auto;
+  padding: 0;
+}
+.problems-tree,
+.problems-table {
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 4px 0 12px;
+  outline: 0;
+}
+.problems-file-row,
+.problem-tree-row,
+.problem-table-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  border: 0;
+  color: var(--mx-text);
+  background: transparent;
+  cursor: pointer;
+}
+.problems-file-row:hover,
+.problems-file-row:focus-visible,
+.problem-tree-row:hover,
+.problem-tree-row:focus-visible,
+.problem-table-row:hover,
+.problem-table-row:focus-visible {
+  background: var(--mx-hover);
+  outline: 0;
+}
+.problems-file-row {
+  height: 22px;
+  gap: 5px;
+  padding: 0 10px;
+  font-size: var(--mx-font-minor);
+}
+.problems-file-row[aria-expanded="true"] > svg:first-child {
+  transform: rotate(90deg);
+}
+.problems-file-row b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.problems-file-row small {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.problems-file-row i {
+  margin-left: 3px;
+  color: var(--mx-text-muted);
+  font-style: normal;
+  font-size: var(--mx-font-micro);
+}
+.problem-tree-row {
+  min-height: 22px;
+  gap: 6px;
+  padding: 1px 8px 1px 31px;
+  font-size: var(--mx-font-minor);
+}
+.problem-tree-row > svg {
+  flex: 0 0 auto;
+}
+.problem-tree-row[data-severity="1"] > svg {
+  color: var(--mx-danger);
+}
+.problem-tree-row[data-severity="2"] > svg {
+  color: var(--mx-warning);
+}
+.problem-tree-row[data-severity="3"] > svg,
+.problem-tree-row[data-severity="4"] > svg {
+  color: var(--mx-focus);
+}
+.problem-tree-row > span {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+}
+.problem-tree-row b,
+.problem-tree-row small,
+.problem-tree-row em {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.problem-tree-row b {
+  font-weight: var(--mx-weight-regular);
+}
+.problem-tree-row small {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.problem-tree-row em {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-style: normal;
+}
+.problem-quick-fix {
+  width: 22px;
+  height: 20px;
+  flex: 0 0 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-warning);
+  background: transparent;
+  opacity: 0;
+}
+.problem-tree-row:hover .problem-quick-fix,
+.problem-tree-row:focus-within .problem-quick-fix {
+  opacity: 1;
+}
+.problem-quick-fix:hover {
+  background: var(--mx-hover);
+}
+.problems-table-header,
+.problem-table-row {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(140px, 0.45fr) 90px;
+}
+.problems-table-header {
+  height: 24px;
+  align-items: center;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--mx-border-muted);
+  color: var(--mx-text-muted);
+  background: var(--mx-surface-plate);
+  font-size: var(--mx-font-meta);
+}
+.problem-table-row {
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: var(--mx-font-minor);
+}
+.problem-table-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.problem-table-row > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Pane cells: chrome around each leaf inside the split workspace.
+   A two-column grid: the strip and surface stack fill column one and the
+   per-pane side dock (icon strip + panel) hugs column two at full height. */
+.pane-cell {
+  position: relative;
+  display: grid;
+  /* The MAIN content keeps the workspace floor — side
+     columns yield or overlay before the conversation can be crushed. */
+  grid-template-columns: minmax(min(360px, 100%), 1fr) auto;
+  /* strip | surface stack | bottom panel (Problems…). The dock spans all
+     three rows, so it keeps the cell's full height with or without a panel. */
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  /* Every pane follows the same inset/column ladder from ITS width, not the
+     outer workbench. Declared on the cell, which every pane has (a single
+     pane renders it straight into .main-panel, a split wraps it in a
+     .pane-leaf, the phone carousel in an item), so `@container easyhub-pane`
+     matches in all three. A size container (container-type) only applies
+     inline-size and style containment: fixed descendants (Monaco context
+     menus) stay anchored to the viewport (checked in Electron's Chromium). */
+  container-name: easyhub-pane;
+  container-type: inline-size;
+}
+.pane-cell > .workspace-tabs-shell {
+  grid-column: 1;
+  grid-row: 1;
+}
+.pane-cell > .pane-surface-stack {
+  grid-column: 1;
+  grid-row: 2;
+}
+.pane-cell > .bottom-panel {
+  grid-column: 1;
+  grid-row: 3;
+}
+.pane-cell > .pane-footer-slot {
+  grid-column: 1;
+  grid-row: 4;
+  min-width: 0;
+}
+.pane-cell > .pane-footer-slot:empty {
+  display: none;
+}
+.pane-cell > .pane-side-dock,
+.pane-cell > .pane-side-dock-spacer {
+  grid-column: 2;
+  grid-row: 1 / span 4;
+}
+/* Holds the dock's column while an in-flow surface (file, diff, Changes) is
+   expanded over the main panel, so the conversation never reflows. */
+.pane-side-dock-spacer {
+  box-sizing: border-box;
+  pointer-events: none;
+  visibility: hidden;
+}
+/* Expanded in-flow dock: a fixed sheet over the main panel (inline left/top/
+   width/height, set from expandedDockRect), above the pane strip like an
+   expanded browser/terminal. */
+.pane-side-dock[data-expanded="true"] {
+  z-index: 40;
+  margin: 0;
+  box-shadow: var(--mx-floating);
+}
+
+/* ── Per-pane right dock ──
+   The former window-level right side panel now belongs to each pane. Closed it renders nothing; expanded it docks a
+   side surface with its own horizontal tab header to the pane's right edge. */
+.pane-side-dock {
+  position: relative;
+  /* Keep the outside resize edge above the conversation's surface stack. */
+  z-index: 2;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+  background: var(--mx-window-band);
+}
+/* ONE unit-wide header line — just the child icons,
+   spanning [diff | panel], height matched to the PANE tab strip. */
+/* Same title band as the left side panel: the shared rail title band, flowing into its list with no hairline
+   under it. */
+.pane-side-dock-header {
+  flex: 0 0 var(--mx-rail-panel-band);
+  height: var(--mx-rail-panel-band);
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  border-bottom: 0;
+  /* Continues the embedded panel's left hairline up through the header, so
+     the divider runs the dock's full height. */
+  border-left: 1px solid var(--mx-border-structure);
+}
+/* An expanded browser/terminal widens this header across the main panel
+   (surface-slots.ts sets its left/top/width), so the title and X span the
+   enlarged surface below it and cover the pane tab strip. */
+.pane-side-dock-header[data-surface-expanded="true"] {
+  position: fixed;
+  z-index: 41;
+  border-left: 0;
+  background: var(--mx-window-band);
+}
+/* The strip's + is lifted to z-index 3 inside the pane cell; the dock (2)
+   rises above it while its header is widened over the strip. */
+.pane-side-dock:has(> .pane-side-dock-header[data-surface-expanded="true"]) {
+  z-index: 4;
+}
+/* The session panel (session-rail.css, 3) shows beside a dock only below the
+   conversation (a dock open at the side covers it): the dock's height edge,
+   reaching up over the panel, stays above it. */
+.pane-cell:has(> .session-rail:not([hidden])) > .pane-side-dock:not([data-expanded="true"]) {
+  z-index: 4;
+}
+/* Mica clears --mx-window-band inside the main panel; the widened header must
+   stay opaque over the pane strip, so it takes the dock's own solid plate. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .pane-side-dock-header[data-surface-expanded="true"] {
+  background: var(--mx-mica-panel-solid);
+}
+.pane-side-dock-main {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: visible;
+}
+.pane-side-dock .workbench-side-panel[data-embedded="true"] {
+  height: 100%;
+  /* The content wrapper still clips its children; the resize edge must not
+     be clipped by the panel itself. */
+  overflow: visible;
+  min-width: min(var(--workbench-side-panel-min-width), 100%);
+  /* Width is fully MEASURED by the dock host: the unit
+     always leaves the conversation its floor, so no band cap is needed. */
+  max-width: none;
+}
+.pane-side-dock .workbench-side-panel[data-side="right"] > .workbench-side-panel-resize,
+.pane-dock-diff-resize {
+  /* Persistent browser/terminal hosts paint above the entire pane. Keep
+     the hit target wholly outside their bounds, not underneath them. */
+  /* Absolute positioning starts inside the panel's 1px left border. */
+  left: -9px;
+  width: 8px;
+  touch-action: none;
+  user-select: none;
+}
+.pane-side-dock .workbench-side-panel-resize::after,
+.pane-dock-diff-resize::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 1px;
+  background: var(--mx-border-structure);
+  pointer-events: none;
+}
+/* The divider is the header's and panel's own left border, which runs the
+   dock's full height; this resize edge covers only the panel body, so its
+   resting line stopped short of the header. It shows only while grabbed. The diff column keeps its line. */
+.pane-side-dock .workbench-side-panel-resize::after {
+  background: transparent;
+}
+.pane-side-dock .workbench-side-panel-resize:is(:hover, :active, :focus-visible)::after,
+.pane-dock-diff-resize:is(:hover, :active)::after {
+  width: 3px;
+  background: var(--mx-focus);
+}
+/* Touch: the 12px grab edge is far under a fingertip. An invisible extension
+   toward the conversation brings it to a 44px target without moving the line
+   (the ::before belongs to the handle, so its pointer events are the handle's).
+   The phone sheet hides the handle outright: it is the full screen. */
+@media (pointer: coarse) {
+  .pane-side-dock .workbench-side-panel[data-side="right"] > .workbench-side-panel-resize::before,
+  .pane-dock-diff-resize::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -32px;
+    right: 0;
+  }
+}
+/* ── Dock surface stack (browser / diff under the side-tab header) ──
+   The header's children render STANDALONE below it. Surfaces stay mounted in a layer
+   stacked over the panel body — display:none would wedge a browser guest —
+   and the showing side wins by z-index/opacity, like pane surface slots. */
+.pane-side-dock .workbench-side-panel-surfaces {
+  position: absolute;
+  z-index: 1;
+  /* The unit header lives on the DOCK now; the embedded panel is headerless,
+     so the surface layer covers its whole body. */
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.pane-side-dock .workbench-side-panel-surfaces[data-active="true"] {
+  z-index: 3;
+  opacity: 1;
+  pointer-events: auto;
+}
+.workbench-side-surface-slot {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  /* Windows Mica clears --mx-workspace-sheet inside .workbench-side-panel
+     (03-titlebar.css), which left the slot transparent over the panel body
+     beneath it. --mx-sheet-ink is the solid copy taken at the root. */
+  background: var(--mx-sheet-ink, var(--mx-workspace-sheet));
+}
+.workbench-side-surface-slot[data-surface-active="true"] {
+  z-index: 2;
+}
+/* Side file: the editor and its Problems split share the slot's height under
+   the strip; the editor takes whatever the split leaves, so it relayouts (its
+   ResizeObserver) when the split opens, closes or is dragged. */
+.pane-side-file-body {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* Files surface: header row over the explorer tree, which fills and scrolls. */
+.pane-dock-files {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pane-dock-files-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pane-side-file-editor {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pane-side-file-tab > .side-file-persistent-surface {
+  flex-direction: column;
+}
+.pane-side-file-editor > .editor-pane,
+.side-file-persistent-surface > .editor-pane {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+}
+/* One slot per file tab; the editor in it follows its file (side-file-editor-portals)
+   and only the active tab's slot shows. */
+.pane-side-file-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pane-side-file-tab[hidden] {
+  display: none;
+}
+.pane-side-file-problems {
+  position: relative;
+  flex: 0 0 auto;
+  max-height: 70%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--mx-border-muted);
+  background: var(--mx-workspace-sheet);
+}
+.pane-side-file-problems-resize {
+  position: absolute;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  top: -3px;
+  height: 6px;
+  cursor: row-resize;
+}
+.pane-side-file-problems-head {
+  flex: none;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 12px;
+  font-size: var(--mx-font-minor);
+  color: var(--mx-text-muted);
+}
+.pane-side-file-problems-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* Narrow pane: even the minimum unit would crush the conversation below its
+   360px floor, so the WHOLE unit — header, panel, browser, diff pair — floats
+   over the pane instead. The dock host MEASURES its own
+   cell, so no fixed viewport-width bands are needed. */
+.pane-side-dock[data-overlay="true"] {
+  position: absolute;
+  z-index: 30;
+  top: 0;
+  bottom: 0;
+  /* Its column's end line is auto, so `right` counts from the cell's padding
+     edge; while the cells draw the frame (pane-layout's --frame) the cell's
+     1px padding is the frame's ring, not the dock's. */
+  right: calc(1px * var(--frame, 0) * var(--edge-right, 0));
+  box-shadow: var(--mx-overlay);
+  background: var(--mx-window-band);
+}
+/* ── Diff pair column ──
+   A diff opens PAIRED to the LEFT of the panel view, under the same header selection. The column
+   keeps its own draggable width; the unit total is the measured pair. */
+.pane-dock-diff-column {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: var(--pane-dock-diff-width, 480px);
+  flex: 0 0 var(--pane-dock-diff-width, 480px);
+  overflow: visible;
+  border-left: 1px solid var(--mx-border-structure);
+  background: var(--mx-workspace-sheet);
+}
+/* A closed diff column leaves the flow but KEEPS its box: display:none would
+   zero the diff wrapper, and the diff library answers any wrapper resize by
+   re-laying out every row — as costly as the unmount it replaces. Parked
+   off the dock's left edge, invisible and inert, until its tree is dropped. */
+.pane-dock-diff-column[hidden] {
+  display: flex;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 100%;
+  /* Skip the contents wholesale instead of inheriting visibility down to
+     every row: that restyle + pre-paint walk over a large diff cost ~50ms on
+     the close commit. */
+  content-visibility: hidden;
+  pointer-events: none;
+  /* content-visibility hides the CONTENTS only: the column's own opaque
+     sheet background still painted, and with the dock folded that 480px box
+     landed over the pane — covering the tab strip's labels, icons and dock
+     toggles right of the active tab while hit-testing (pointer-events:none)
+     reported the labels as visible. Clip
+     the box's own painting to nothing; unlike visibility:hidden this touches
+     no descendant style, so the close commit stays as cheap as intended. */
+  clip-path: inset(100%);
+}
+.pane-dock-diff-resize {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  bottom: 0;
+  cursor: col-resize;
+}
+.pane-dock-diff-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+/* The phone keeps its fixed right sheet; the pair column has no place in
+   that band. */
+html[data-easyhub-mobile-tabs] .pane-dock-diff-column {
+  display: none;
+}
+/* ── Sheet framing (desktop) ──
+   The icon rail sits flat on a darker base; the LEFT side tab panel, the
+   pane cells and the right docks form ONE joined, rounded surface (Codex
+   style) with single 1px dividers and --mx-sheet-gap only on its outer left /
+   right / bottom edges. Expanded and overlay docks float as separate sheets.
+   The dock column reserves its width (grid column 2), so the conversation is
+   never overlapped. Phone/remote keep their own layout. */
+:root {
+  /* The dock header row and the pane tab strip row share this height. */
+  --mx-dock-header-height: 44px;
+  /* Codex-tight: the window frame already adds its own edge, so the sheets sit
+     2px from the rail, the window edges and each other. */
+  --mx-sheet-gap: 2px;
+  --mx-sheet-radius: 10px;
+  --mx-sheet-surface: var(--mx-sheet-ink, var(--mx-workspace-sheet));
+  --mx-shell-base: color-mix(in srgb, var(--mx-workspace-sheet) 68%, #000);
+}
+:root[data-easyhub-theme="light"] {
+  --mx-shell-base: var(--mx-window-band);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]),
+html[data-window-material="mica"][data-easyhub-theme="light"] {
+  --mx-shell-base: transparent;
+}
+@media (min-width: 761px) {
+  :root:not([data-easyhub-mobile-tabs]) .app-shell,
+  :root:not([data-easyhub-mobile-tabs]) .desktop-body,
+  :root:not([data-easyhub-mobile-tabs]) .activity-rail {
+    background: var(--mx-shell-base);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .desktop-body {
+    border-top-color: transparent;
+  }
+  /* ONE joined surface: left panel | workspace cell(s) | dock. The left
+     panel and .main-panel share a single divider (the panel's right border);
+     .main-panel draws the outer top / right / bottom edge and paints the
+     sheet tone inside its rounded border. Splits and docks add one 1px
+     divider each (resize handle / dock border-left). The outer edges keep
+     --mx-sheet-gap from the rail, the window's right edge and its bottom. */
+  :root:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] {
+    /* The base rule's height:100% would push the margin below the window. */
+    height: calc(100% - var(--mx-sheet-gap));
+    align-self: flex-start;
+    margin: 0 0 var(--mx-sheet-gap) var(--mx-sheet-gap);
+    border: 1px solid var(--mx-border);
+    border-radius: var(--mx-sheet-radius) 0 0 var(--mx-sheet-radius);
+    background: var(--mx-sheet-surface);
+    box-shadow: none;
+    /* Visible so the resize handle can straddle the right border; the content
+       wrapper below clips and rounds the panel's own body. */
+    overflow: visible;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] > .workbench-side-panel-content {
+    border-radius: calc(var(--mx-sheet-radius) - 1px) 0 0 calc(var(--mx-sheet-radius) - 1px);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .session-sidebar {
+    --mx-rail-pin-bg: var(--mx-shell-base);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .session-sidebar .task-link,
+  :root:not([data-easyhub-mobile-tabs]) .session-sidebar .session-row {
+    --session-row-action-surface: var(--mx-shell-base);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .main-panel {
+    margin: 0 var(--mx-sheet-gap) var(--mx-sheet-gap) 0;
+    border: 1px solid var(--mx-border);
+    /* The left panel's right border is the divider. */
+    border-left: 0;
+    border-radius: 0 var(--mx-sheet-radius) var(--mx-sheet-radius) 0;
+    /* The plate under the panes; the cells and dividers paint it themselves
+       while they draw the frame (--frame below), so it reads the same. */
+    --mx-workspace-plate: var(--mx-sheet-surface);
+    background: var(--mx-workspace-plate);
+    box-shadow: none;
+    /* No clip: a rounded clip around the transcript scroller keeps Chromium
+       from hit-testing it on the compositor, so every wheel event waited on
+       the main thread. Whatever reaches an outer corner rounds itself
+       instead (the corner rules below). */
+    overflow: visible;
+  }
+  /* The rail is flat: the sheets carry every border. Mica draws its own seam
+     whenever the sidebar folds; it sat beside the first border, a double line. */
+  :root:not([data-easyhub-mobile-tabs]) .app-shell .activity-rail,
+  :root:not([data-easyhub-mobile-tabs]) .app-shell.sidebar-collapsed .activity-rail {
+    border-right-color: transparent;
+  }
+  /* Folded sidebar: the workspace is the leftmost element and takes the left
+     corners and its own left edge. */
+  :root:not([data-easyhub-mobile-tabs]) .app-shell.sidebar-collapsed .main-panel {
+    margin-left: var(--mx-sheet-gap);
+    border-left: 1px solid var(--mx-border);
+    border-radius: var(--mx-sheet-radius);
+  }
+  /* Workspace cell = strip + surface stack + footer: flat rows of the joined
+     surface (no borders or gaps of their own). The stack shows the sheet
+     painted beneath it. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .workspace-tabs-shell,
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .pane-surface-stack,
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .pane-footer-slot {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background: var(--mx-sheet-surface);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .pane-surface-stack {
+    background: transparent;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .pane-footer-slot {
+    overflow: hidden;
+  }
+  /* Outer corners. Nothing that holds the transcript scroller may clip with
+     a radius (see .main-panel above), so each layer that reaches a corner of
+     the sheet rounds itself. Flags per cell: 1 = the side lies on the
+     sheet's outer edge, 0 = a neighbour cell follows; the left corners are
+     outer only while the sidebar is folded. --mx-cell-corner is the radius
+     inside the sheet's 1px border. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell {
+    --no-top: 1;
+    --no-bottom: 1;
+    --no-left: 1;
+    --open-right: 1;
+    --folded: 0;
+    --mx-cell-corner: calc(var(--mx-sheet-radius) - 1px);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .app-shell.sidebar-collapsed .pane-cell {
+    --folded: 1;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-column > .pane-split-cell:last-child .pane-cell {
+    --no-top: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-column > .pane-split-cell:first-child .pane-cell {
+    --no-bottom: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-row > .pane-split-cell:last-child .pane-cell {
+    --no-left: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-row > .pane-split-cell:first-child .pane-cell {
+    --open-right: 0;
+  }
+  /* The sheet's ring: which sides of a box of the split chain lie on the main
+     panel's outer edge (1) or face a neighbour pane (0), inherited down the
+     chain. --frame is 1 while the cells draw the frame (the data-inline-dock
+     rule below sets it on the panel). */
+  :root:not([data-easyhub-mobile-tabs]) .main-panel {
+    --frame: 0;
+    --edge-top: 1;
+    --edge-right: 1;
+    --edge-bottom: 1;
+    --edge-left: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .app-shell.sidebar-collapsed .main-panel {
+    --edge-left: 1;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-row > .pane-split-cell:first-child {
+    --edge-right: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-row > .pane-split-cell:last-child {
+    --edge-left: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-column > .pane-split-cell:first-child {
+    --edge-bottom: 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-column > .pane-split-cell:last-child {
+    --edge-top: 0;
+  }
+  /* While the cells draw the frame the main panel's border only turns
+     transparent, so the panel's content box, and with it every split's
+     allocation, stays exactly as it was. Each box of the split chain reaches
+     1px into that ring on the sides it lies on and pads the same 1px back: its
+     content box stays put, so no pane edge, divider, strip, chat or composer
+     moves. Only the cell frames (::before/::after) and an inline dock reach
+     into the ring, where the panel's border was. */
+  :root:not([data-easyhub-mobile-tabs]) .main-panel :is(.pane-split, .pane-split-cell, .pane-leaf, .pane-cell) {
+    margin: calc(-1px * var(--frame) * var(--edge-top)) calc(-1px * var(--frame) * var(--edge-right))
+      calc(-1px * var(--frame) * var(--edge-bottom)) calc(-1px * var(--frame) * var(--edge-left));
+    padding: calc(1px * var(--frame) * var(--edge-top)) calc(1px * var(--frame) * var(--edge-right))
+      calc(1px * var(--frame) * var(--edge-bottom)) calc(1px * var(--frame) * var(--edge-left));
+  }
+  /* A divider lies between two cells' plates, where the panel's plate showed
+     through: while the cells draw the frame it paints that plate itself, and
+     where it meets the ring, the ring's border over it (two offset shadows:
+     the border over the plate), so its hairline, its column and the ring
+     above and below it read exactly as with no dock open. */
+  :root:not([data-easyhub-mobile-tabs]) .main-panel .pane-resize-handle {
+    background: color-mix(in srgb, var(--mx-workspace-plate) calc(100% * var(--frame)), transparent);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .main-panel .pane-split-row > .pane-resize-handle {
+    box-shadow:
+      0 calc(-1px * var(--frame) * var(--edge-top)) 0 0 var(--mx-border),
+      0 calc(-1px * var(--frame) * var(--edge-top)) 0 0 var(--mx-workspace-plate),
+      0 calc(1px * var(--frame) * var(--edge-bottom)) 0 0 var(--mx-border),
+      0 calc(1px * var(--frame) * var(--edge-bottom)) 0 0 var(--mx-workspace-plate);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .main-panel .pane-split-column > .pane-resize-handle {
+    box-shadow:
+      calc(-1px * var(--frame) * var(--edge-left)) 0 0 0 var(--mx-border),
+      calc(-1px * var(--frame) * var(--edge-left)) 0 0 0 var(--mx-workspace-plate),
+      calc(1px * var(--frame) * var(--edge-right)) 0 0 0 var(--mx-border),
+      calc(1px * var(--frame) * var(--edge-right)) 0 0 0 var(--mx-workspace-plate);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .workspace-tabs-shell {
+    border-top-left-radius: calc(var(--mx-cell-corner) * var(--no-top) * var(--no-left) * var(--folded));
+    border-top-right-radius: calc(var(--mx-cell-corner) * var(--no-top) * var(--open-right));
+    overflow: hidden;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-surface-handoff-layer,
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .pane-footer-slot {
+    border-bottom-right-radius: calc(var(--mx-cell-corner) * var(--no-bottom) * var(--open-right));
+    border-bottom-left-radius: calc(var(--mx-cell-corner) * var(--no-bottom) * var(--no-left) * var(--folded));
+  }
+  /* Covers over the rows sit on the handoff layer, which already paints the
+     same tone into the corner: a wider curve keeps their edge off the
+     sheet's border, so the corner is anti-aliased once, as a clip did. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-surface-cover,
+  :root:not([data-easyhub-mobile-tabs]) .conversation > .transcript-shell::after {
+    border-bottom-right-radius: calc(2 * var(--mx-cell-corner) * var(--no-bottom) * var(--open-right));
+    border-bottom-left-radius: calc(2 * var(--mx-cell-corner) * var(--no-bottom) * var(--no-left) * var(--folded));
+  }
+  /* The conversation's own sheet would paint square over the corner; the
+     handoff layer beneath it carries the same tone. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-conversation-slot > .conversation-persistent-surface > .workspace {
+    background: transparent;
+  }
+  /* The scrollbar thumb stops above the rounded corner instead of being
+     clipped by it, and above the dock floating over the scroller's bottom. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell .transcript::-webkit-scrollbar-track {
+    margin-bottom: max(
+      calc(var(--mx-cell-corner) * var(--no-bottom) * var(--open-right)),
+      var(--transcript-dock-inset, 0px)
+    );
+  }
+  /* An overlay dock's shadow reaches the cell edge: cut it on the sheet's
+     corner curve, as the panel clip did. */
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-cell
+    > .pane-side-dock[data-open="true"][data-overlay="true"]:not([data-expanded="true"]) {
+    clip-path: inset(
+      0 calc(-1 * var(--mx-sheet-gap)) calc(-1 * var(--mx-sheet-gap)) -100vw round 0
+        calc(var(--mx-cell-corner) * var(--no-top) * var(--open-right))
+        calc(var(--mx-cell-corner) * var(--no-bottom) * var(--open-right)) 0
+    );
+  }
+  /* Split cells meet on ONE hairline: the resize handle, whose hover / drag
+     accent line stays. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-resize-handle::after {
+    background: var(--mx-border);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-resize-handle:is(:hover, .is-dragging)::after {
+    background: var(--mx-focus);
+  }
+  /* While an inline dock is open the workspace is NOT wrapped by .main-panel's
+     frame (the dock must stay outside it): each pane cell draws its own sheet
+     frame instead (::before = surface, ::after = border), with the same joined
+     rules as before. A side of the frame is drawn only on the composite's
+     outer edge, next to the left panel divider (none), or where a dock follows
+     (its right border and corners). Flags: 1 = outer edge, 0 = neighbour.
+     "An inline dock is open" is the column's data-inline-dock, held by the
+     docks themselves (useInlineDockFlag), not a :has() over the column: that
+     re-walked every node of it, a hidden diff panel included, per keystroke.
+     The repeated attribute keeps the (0,5,0) specificity of the
+     `.main-panel:has(.pane-side-dock[data-open="true"]:not(…):not(…))` it
+     replaces, so the cascade is unchanged. */
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock] {
+    --frame: 1;
+    border-color: transparent;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell {
+    isolation: isolate;
+  }
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell:has(> .pane-side-dock[data-open="true"]:not([data-overlay="true"]):not([data-expanded="true"])) {
+    --open-right: max(var(--edge-right), var(--dock-right, 1));
+    --no-bottom: max(var(--edge-bottom), var(--dock-below, 0));
+  }
+  /* (Above: the frame closes on the dock's side — the right, or below the
+     column for a dock below the chat, where pane-side-dock-bottom.css sets
+     --dock-right: 0 and --dock-below: 1; its other sides keep their ring
+     flags.) */
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell::before,
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell::after {
+    content: "";
+    grid-column: 1;
+    grid-row: 1 / -1;
+    /* Each drawn side sits 1px outside the column: in the ring on an outer
+       edge, in the dock's extra 1px of gap beside an inline dock. */
+    margin: calc(-1px * var(--no-top)) calc(-1px * var(--open-right)) calc(-1px * var(--no-bottom))
+      calc(-1px * var(--no-left) * var(--folded));
+    pointer-events: none;
+    border-radius: calc(var(--mx-sheet-radius) * var(--no-top) * var(--no-left) * var(--folded))
+      calc(var(--mx-sheet-radius) * var(--no-top) * var(--open-right))
+      calc(var(--mx-sheet-radius) * var(--no-bottom) * var(--open-right))
+      calc(var(--mx-sheet-radius) * var(--no-bottom) * var(--no-left) * var(--folded));
+  }
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell::before {
+    z-index: -1;
+    /* What the panel painted under the panes (a skin's veil included). */
+    background: var(--mx-workspace-plate);
+  }
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-cell::after {
+    /* Under the column, over the surface (::before, earlier in tree order):
+       the layers the panel's own border sat in, so the rows' rounded corners
+       overlap its anti-aliased edge exactly as they do with no dock open. Its
+       sides lie in the ring and the dock gap, outside every row. */
+    z-index: -1;
+    border: 0 solid var(--mx-border);
+    border-top-width: calc(1px * var(--no-top));
+    border-right-width: calc(1px * var(--open-right));
+    border-bottom-width: calc(1px * var(--no-bottom));
+    border-left-width: calc(1px * var(--no-left) * var(--folded));
+  }
+  /* The dock: a separate floating sheet. Overlay: inset inside the pane with
+     its shadow. Inline: --mx-sheet-gap from the workspace sheet on its left
+     (the main panel's own margins give the window-edge and bottom gaps),
+     level with the workspace top. Expanded: flush in .main-panel's content
+     box (see expandedSheetBounds): no border, gap or shadow, only the inner
+     radius of the panel's outer corners (fixed boxes are not clipped by it). */
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock {
+    background: transparent;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock[data-open="true"] {
+    margin: 0 var(--mx-sheet-gap) var(--mx-sheet-gap) 0;
+    border: 1px solid var(--mx-border);
+    border-radius: var(--mx-sheet-radius);
+    background: var(--mx-sheet-surface);
+  }
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock[data-open="true"]:not([data-overlay="true"]):not([data-expanded="true"]) {
+    /* While the cells draw the frame (--frame), the dock reaches into the
+       ring with the sheet and keeps 1px more gap for the frame's side. */
+    margin: calc(-1px * var(--frame, 0) * var(--edge-top, 0)) calc(-1px * var(--frame, 0) * var(--edge-right, 0))
+      calc(-1px * var(--frame, 0) * var(--edge-bottom, 0)) calc(var(--mx-sheet-gap) + 1px * var(--frame, 0));
+    box-shadow: none;
+  }
+  :root:not([data-easyhub-mobile-tabs]):not([data-surface-expanded][data-surface-expanded][data-surface-expanded])
+    .main-panel[data-inline-dock="true"][data-inline-dock][data-inline-dock][data-inline-dock]
+    .pane-split-row
+    > .pane-split-cell:first-child
+    .pane-cell
+    > .pane-side-dock[data-open="true"]:not([data-overlay="true"]):not([data-expanded="true"]) {
+    margin-right: var(--mx-sheet-gap);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock[data-open="true"][data-expanded="true"] {
+    margin: 0;
+    border: 0;
+    border-radius: 0 calc(var(--mx-sheet-radius) - 1px) calc(var(--mx-sheet-radius) - 1px) 0;
+    box-shadow: none;
+    overflow: hidden;
+  }
+  :root:not([data-easyhub-mobile-tabs])[data-sidebar-collapsed][data-sidebar-collapsed]
+    .pane-side-dock[data-open="true"][data-expanded="true"] {
+    border-radius: calc(var(--mx-sheet-radius) - 1px);
+  }
+  /* Holds the dock's column while the dock is expanded: exactly the room the
+     inline dock took — its gap plus the frame's 1px side on the left, and on
+     the right the ring it reached into on the outer edge, else the gap
+     before the neighbour pane — so expanding and collapsing never move the
+     conversation. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock-spacer {
+    margin: 0 calc(var(--mx-sheet-gap) * (1 - var(--edge-right, 1)) - 1px * var(--edge-right, 1)) 0
+      calc(var(--mx-sheet-gap) + 1px);
+  }
+  /* Every corner of a sheet dock follows the sheet radius without clipping the
+     resize edges that sit just outside it. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock:not([data-expanded="true"]) .pane-side-dock-main,
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock:not([data-expanded="true"]) .workbench-side-panel-content,
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock:not([data-expanded="true"]) .workbench-side-surface-slot {
+    border-radius: calc(var(--mx-sheet-radius) - 1px);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock .workbench-side-surface-slot {
+    overflow: hidden;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock:not([data-expanded="true"]) .pane-side-dock-chrome {
+    border-radius: calc(var(--mx-sheet-radius) - 1px) calc(var(--mx-sheet-radius) - 1px) 0 0;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock-header[data-surface-expanded="true"] {
+    border-radius: 0 calc(var(--mx-sheet-radius) - 1px) 0 0;
+  }
+  :root:not([data-easyhub-mobile-tabs])[data-sidebar-collapsed][data-sidebar-collapsed]
+    .pane-side-dock-header[data-surface-expanded="true"] {
+    border-radius: calc(var(--mx-sheet-radius) - 1px) calc(var(--mx-sheet-radius) - 1px) 0 0;
+  }
+  /* Under Mica the left sheet keeps the panel plate it had before the sheet
+     framing (03-titlebar.css), so only a faint trace of the material shows. */
+  html:is([data-window-material="mica"], [data-easyhub-skin]):not([data-easyhub-mobile-tabs])
+    .workbench-side-panel[data-side="left"] {
+    background: var(--mx-mica-panel-solid);
+  }
+  html[data-window-material="mica"][data-easyhub-theme="light"]:not([data-easyhub-mobile-tabs], [data-easyhub-skin])
+    .workbench-side-panel[data-side="left"] {
+    background: color-mix(in srgb, var(--mx-sheet-ink) 94%, transparent);
+  }
+  /* Terminal and browser roots are fixed overlays measured from the dock
+     slot, so no ancestor clip reaches them: round them to the dock sheet.
+     Expanded, they fill .main-panel's content box flush: no border or shadow,
+     only the inner corners of the panel's frame. */
+  :root:not([data-easyhub-mobile-tabs]) .session-terminal-surface-container,
+  :root:not([data-easyhub-mobile-tabs]) .session-browser-surface-container {
+    border-radius: calc(var(--mx-sheet-radius) - 1px);
+    overflow: hidden;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .session-terminal-surface-container[data-expanded="true"],
+  :root:not([data-easyhub-mobile-tabs]) .session-browser-surface-container[data-expanded="true"] {
+    border: 0;
+    border-radius: 0 calc(var(--mx-sheet-radius) - 1px) calc(var(--mx-sheet-radius) - 1px) 0;
+    box-shadow: none;
+  }
+  :root:not([data-easyhub-mobile-tabs])[data-sidebar-collapsed][data-sidebar-collapsed]
+    .session-terminal-surface-container[data-expanded="true"],
+  :root:not([data-easyhub-mobile-tabs])[data-sidebar-collapsed][data-sidebar-collapsed]
+    .session-browser-surface-container[data-expanded="true"] {
+    border-radius: calc(var(--mx-sheet-radius) - 1px);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock .workbench-side-panel[data-embedded="true"] {
+    border-left: 0;
+    background: transparent;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-dock-diff-column {
+    border-left: 0;
+    border-right: 1px solid var(--mx-border);
+    background: var(--mx-sheet-surface);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock:not([data-expanded="true"]) .pane-dock-diff-column,
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock:not([data-expanded="true"]) .pane-dock-diff-body {
+    border-bottom-left-radius: calc(var(--mx-sheet-radius) - 1px);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-side-dock-chrome {
+    flex: 0 0 var(--mx-dock-header-height);
+  }
+  /* Vertical resize handles. Left panel and the diff-pair divider: a 13px hit
+     area centred on the 1px divider, accent 1px at rest / 3px active over its
+     pixel. Dock: a 12px hit area centred in the --mx-sheet-gap (2px) between
+     the workspace sheet and the dock sheet (it overlaps both borders), accent
+     2px centred in that gap. Past the divider the hit area may sit under a native browser /
+     terminal view, which paints above the DOM; the part before it stays usable. */
+  :root:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] > .workbench-side-panel-resize {
+    right: -7px;
+    width: 13px;
+  }
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize,
+  :root:not([data-easyhub-mobile-tabs]) .pane-dock-diff-resize {
+    /* Gap [D-2, D), padding edge D+1: D-7 .. D+5, centre D-1. */
+    left: -8px;
+    width: 12px;
+  }
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .pane-dock-diff-column:not([hidden])
+    ~ .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize {
+    left: -7px;
+    width: 13px;
+  }
+  :root:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] > .workbench-side-panel-resize::after,
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize::after,
+  :root:not([data-easyhub-mobile-tabs]) .pane-dock-diff-resize::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: calc(50% - 1px);
+    right: auto;
+    width: 2px;
+    background: transparent;
+    pointer-events: none;
+    transition: background var(--mx-motion-chrome);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] > .workbench-side-panel-resize::after,
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .pane-dock-diff-column:not([hidden])
+    ~ .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize::after {
+    left: calc(50% - 0.5px);
+    width: 1px;
+  }
+  :root:not([data-easyhub-mobile-tabs])
+    .workbench-side-panel[data-side="left"]
+    > .workbench-side-panel-resize:is(:hover, :active, :focus-visible)::after,
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .pane-dock-diff-column:not([hidden])
+    ~ .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize:is(:hover, :active, :focus-visible)::after {
+    left: calc(50% - 1.5px);
+    width: 3px;
+  }
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize:is(:hover, :active, :focus-visible)::after,
+  :root:not([data-easyhub-mobile-tabs]) .pane-dock-diff-resize:is(:hover, :active)::after {
+    background: var(--mx-focus);
+  }
+  :root:not([data-easyhub-mobile-tabs])
+    .workbench-side-panel[data-side="left"]
+    > .workbench-side-panel-resize:is(:hover, :active, :focus-visible)::after,
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-side-dock
+    .pane-dock-diff-column:not([hidden])
+    ~ .workbench-side-panel[data-side="right"]
+    > .workbench-side-panel-resize:is(:hover, :active, :focus-visible)::after {
+    background: var(--mx-focus);
+  }
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-row > .pane-resize-handle::before {
+    left: -6px;
+    right: -6px;
+  }
+  /* The accent: 3px, one pixel either side of the divider's. */
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-row > .pane-resize-handle:is(:hover, .is-dragging)::after,
+  :root:not([data-easyhub-mobile-tabs]) .pane-split-column > .pane-resize-handle:is(:hover, .is-dragging)::after {
+    --pane-handle-line: 3px;
+  }
+}
+
+/* ── Left sidebar diff column ──
+   Source Control on the LEFT opens its diff paired to the RIGHT of the
+   sidebar, the same column grammar
+   as the pane dock pair above: own draggable width, hidden-not-unmounted on
+   close, overlay over the workspace when the pair would crush it. */
+.sidebar-diff-column {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  width: var(--sidebar-diff-width, 480px);
+  flex: 0 0 var(--sidebar-diff-width, 480px);
+  overflow: visible;
+  border-right: 1px solid var(--mx-border-structure);
+  background: var(--mx-workspace-sheet);
+}
+.sidebar-diff-column[hidden] {
+  display: flex;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 100%;
+  content-visibility: hidden;
+  pointer-events: none;
+  clip-path: inset(100%);
+}
+.sidebar-diff-column[data-overlay="true"] {
+  position: absolute;
+  z-index: 30;
+  top: 0;
+  bottom: 0;
+  left: var(--sidebar-diff-left, 0px);
+  height: auto;
+  box-shadow: var(--mx-overlay);
+}
+.sidebar-diff-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.sidebar-diff-resize {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  bottom: 0;
+  right: -4px;
+  width: 8px;
+  cursor: col-resize;
+}
+html[data-easyhub-mobile-tabs] .sidebar-diff-column {
+  display: none;
+}
+@media (max-width: 760px) {
+  .sidebar-diff-column {
+    display: none;
+  }
+}
+.pane-surface-stack {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-surface-handoff-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--mx-workspace-sheet);
+}
+.pane-surface-handoff-layer[data-pane-surface-handoff="true"] {
+  z-index: 2;
+  pointer-events: none;
+}
+.pane-surface-handoff-layer > .workspace {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+}
+.pane-surface-handoff-layer > .stable-pane-surface[data-surface-active="false"] {
+  position: absolute;
+  /* The handoff layer already starts below the 35px tab strip. Inactive
+     Studio/terminal/diff slots must stay mounted without consuming flex
+     height or applying the strip offset a second time. */
+  inset: 0;
+}
+.pane-surface-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-chat-surface {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-chat-surface > .conversation {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.pane-conversation-slot {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-conversation-slot > .conversation-persistent-surface {
+  /* A newly split draft mounts through a movable portal host. Pin that host to
+     the slot's used box instead of relying on percentage height propagation:
+     during a split Chromium could resolve the fresh host at intrinsic height,
+     collapse .transcript-shell to zero, and leave the composer at the top. */
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.pane-conversation-slot[data-conversation-parked="true"] {
+  z-index: 0;
+  pointer-events: none;
+}
+/* Recent sessions stay mounted under the shown one. Hidden content
+   keeps its rendering state (layout, scroll offsets) but skips style, layout
+   and paint until it is shown again. */
+.pane-conversation-slot > .conversation-persistent-surface[data-retained] {
+  content-visibility: hidden;
+  pointer-events: none;
+}
+/* The conversation a pane is switching to is laid out at its real size, with its rows mounted and its reader placed,
+   behind the one the pane still shows; the pane hands over in the commit it can be shown (pane-presentation.ts). */
+.pane-conversation-slot > .conversation-persistent-surface[data-preparing] {
+  opacity: 0;
+  pointer-events: none;
+}
+.pane-conversation-slot > .conversation-persistent-surface > .workspace {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+}
+/* Empty-state card for a parked non-session pane (draft / project / file). */
+.pane-placeholder {
+  flex: 1 1 auto;
+  border: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--mx-font-body);
+  opacity: var(--mx-op-disabled);
+  cursor: pointer;
+}
+.pane-placeholder-title {
+  font-size: var(--mx-font-body);
+  opacity: var(--mx-op-soft);
+}
+.pane-placeholder-hint {
+  font-size: var(--mx-font-meta);
+  opacity: var(--mx-op-dim);
+}
+.pane-placeholder:hover .pane-placeholder-hint {
+  opacity: var(--mx-op-soft);
+}
+.pane-placeholder[data-restoring="true"] {
+  cursor: default;
+}
+
+/* Non-focused panes sit on the same floating workspace sheet as the
+   interactive surface — bare band-colored cells read as dead black panes. */
+.pane-cell > .pane-placeholder {
+  border-radius: 0;
+  background: var(--mx-workspace-sheet);
+  box-shadow: none;
+}
+/* Integration with the app shell: the split workspace fills the main panel
+   and each cell stretches the standard .workspace sheet. */
+.main-panel > .pane-split,
+.main-panel > .pane-leaf {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+/* The conversation portal's .workspace keeps its own `1 1 0%` rule above. */
+.pane-cell > .workspace {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  /* Narrow pane cells must squeeze the sheet, not grow a horizontal
+     scrollbar out of composer/thread minimum widths. */
+  overflow-x: hidden;
+}
+
+/* Drag-to-split drop preview: the highlighted half of the hovered pane. */
+.pane-drop-overlay {
+  position: fixed;
+  z-index: 240;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--mx-accent) 8%, transparent);
+  outline: 1.5px solid var(--mx-accent);
+  outline-offset: -1.5px;
+  border-radius: var(--mx-radius-md);
+  opacity: 1;
+  /* Accent outline + faint accent fill on the targeted half/quadrant, 150ms
+     fade-in per fresh overlay and a 70ms glide between zones. The element
+     remounts per pane, so the highlight never slides across panes. */
+  transition:
+    left 70ms ease-out,
+    top 70ms ease-out,
+    width 70ms ease-out,
+    height 70ms ease-out,
+    opacity var(--mx-motion-chrome);
+}
+@starting-style {
+  .pane-drop-overlay {
+    opacity: 0;
+  }
+}
+/* Foreign-strip insertion caret (tabs-drop index feedback). */
+.pane-drop-overlay.pane-drop-insert {
+  background: var(--mx-accent);
+  outline: none;
+  border-radius: 1px;
+}
+.pane-drop-overlay.pane-drop-insert::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+
+/* Per-pane tab strips (editor groups): each pane cell stacks its own
+   strip above its chat or file-editor surface. Full-page sidebar destinations
+   hide pane strips entirely. The titlebar is a bare drag band again. */
+.main-panel > .pane-cell {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+/* The workspace column refuses to shrink below one pane floor — but ONLY
+   while the bottom panel is actually competing for height; past the floor the
+   panel overlays (BottomPanel syncOverlay) instead of squeezing the panes
+   into nothing. Scoping the floor to an open panel keeps
+   full-page takeover surfaces (settings/workflows) free to collapse the pane
+   region exactly as before. */
+.main-panel[data-bottom-panel] > .pane-split,
+.main-panel[data-bottom-panel] > .pane-leaf,
+.main-panel[data-bottom-panel] > .pane-cell {
+  min-height: 480px;
+}
+.pane-cell > .workspace-tabs-shell {
+  /* The shell's titlebar-era flex would grow it along the cell column. */
+  flex: 0 0 auto;
+  align-self: stretch;
+  /* Strip: tabs sit flush in a square band — no inset. */
+  padding: 0;
+  /* The strip wears the pane surface itself — no darker band: the empty run
+     beside the tabs read as a dark bar even at a 14% step. No hairline closes the row either — it
+     boxed the strip in; the cell seams and the selection plate
+     (04-workspace-tabs.css) carry the row. The 1px bottom edge keeps the strip on the side panel's title
+     band height. */
+  background: transparent;
+  border-bottom: 1px solid transparent;
+}
+/* Workspace scrollbars follow the shell-wide square grammar (desktop.css). */
+
+/* Narrow-shell single-pane mode: below the phone breakpoint
+   a split tree would crush every pane under its floor, so the workspace
+   shows ONE pane at a time and the strip-row pager steps through the panes
+   in visual order. Hidden panes stay mounted (display only) so terminals,
+   editors, and conversations keep their state across switches. */
+.pane-carousel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-carousel > .pane-carousel-item {
+  display: none;
+}
+.pane-carousel > .pane-carousel-item[data-carousel-active="true"] {
+  /* The template itself comes from the .pane-cell grid rule. */
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.main-panel > .pane-carousel {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Inline bottom panel (Problems…) is the workspace's last row above the
+   footer, divided by one hairline; flat like every other row of the joined
+   surface. Above 940px only; below it the panel is a fixed overlay sheet. */
+@media (min-width: 941px) {
+  :root:not([data-easyhub-mobile-tabs]) .pane-cell > .bottom-panel:not([data-state="closed"]) {
+    margin: 0;
+    border: 0;
+    border-top: 1px solid var(--mx-border);
+    border-radius: 0 0 calc(var(--mx-cell-corner) * var(--no-bottom) * var(--open-right))
+      calc(var(--mx-cell-corner) * var(--no-bottom) * var(--no-left) * var(--folded));
+    background: var(--mx-sheet-surface);
+  }
+  /* The open panel owns the cell's bottom corners, not the stack above it. */
+  :root:not([data-easyhub-mobile-tabs])
+    .pane-cell[data-bottom-panel-open][data-bottom-panel-open]
+    > .pane-surface-stack {
+    --no-bottom: 0;
+  }
+}

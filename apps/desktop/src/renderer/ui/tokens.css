@@ -1,0 +1,183 @@
+:root {
+  /* Component-scale registry (space, radius, control, icon) layered over the
+     desktop.css semantic tokens. */
+  --mx-space-1: 4px;
+  --mx-space-2: 8px;
+  --mx-space-3: 12px;
+  --mx-space-4: 16px;
+  --mx-space-5: 20px;
+  --mx-space-6: 24px;
+  --mx-radius-sm: 3px;
+  --mx-radius-md: 6px;
+  --mx-radius-lg: 10px;
+  --mx-radius-xl: 12px;
+  --mx-radius-sheet: 16px;
+  --mx-radius-pill: 999px;
+  --mx-radius-hair: 2px;
+  /* THE hairline. One device pixel on every display: 1px at 1x, 0.5px from
+     1.5x up. A literal 0.5px only draws a true hairline on a dense display —
+     at 1x a 0.5px ring shadow is a 1px line at HALF its alpha, so the 10-14%
+     border inks landed at 5-7% and frames, cards and field edges all but
+     vanished. Every seam and ring reads this. */
+  --mx-hairline: 1px;
+  /* THE spinner turn. Every rotating progress mark reads this, so two
+     spinners on one screen (a tab's status, a pane loading under it) turn
+     together. The response glyph's slow 2.9s orbit is a
+     different mark and keeps its own clock. */
+  --mx-motion-spin: spin 900ms linear infinite;
+  --mx-control-xs: 24px;
+  --mx-control-sm: 28px;
+  --mx-control-md: 32px;
+  /* THE icon ladder — six steps, no 1px neighbours (the same consolidation
+     the type scale got). Every CSS icon box below reads from here, and the
+     lucide `size={}` literals in TSX are snapped to these values: lucide
+     takes a JS prop, so the tokens cannot drive it and this block is the
+     spec the call sites follow. xs = inline counters/badge glyphs, sm = row
+     and menu glyphs, md = control/toolbar glyphs, lg = pane-header toggles,
+     xl = 20px row marks, 2xl = activity-rail destinations and empty-state marks.
+     Anything above 2xl (26/28/40/72/96) is a content illustration, not an
+     icon, and stays literal like the content font sizes. */
+  --mx-icon-xs: 12px;
+  --mx-icon-sm: 14px;
+  --mx-icon-md: 16px;
+  --mx-icon-lg: 18px;
+  --mx-icon-xl: 20px;
+  --mx-icon-2xl: 24px;
+}
+
+.mx-button,
+.mx-icon-button,
+.mx-input,
+.mx-select {
+  min-height: var(--mx-control-sm);
+  border: 1px solid var(--mx-border);
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text);
+  background: var(--mx-bg-base);
+  font: inherit;
+}
+.mx-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--mx-space-1);
+  padding: 0 var(--mx-space-2);
+  cursor: pointer;
+}
+.mx-button:hover:not(:disabled),
+.mx-icon-button:hover:not(:disabled) {
+  background: var(--mx-bg-layer-1);
+}
+.mx-button:disabled,
+.mx-icon-button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.mx-button.is-primary {
+  color: var(--mx-accent-fg, var(--mx-grey-50));
+  border-color: transparent;
+  background: var(--mx-accent-bg);
+}
+.mx-button.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mx-accent-bg) 86%, white);
+}
+.mx-button.is-ghost {
+  border-color: transparent;
+  background: transparent;
+}
+.mx-button.is-danger {
+  color: var(--mx-danger);
+  border-color: var(--mx-danger);
+  background: var(--mx-danger-bg);
+}
+.mx-button.is-xs {
+  min-height: var(--mx-control-xs);
+  padding-inline: 6px;
+  font-size: var(--mx-font-meta);
+}
+.mx-button.is-md {
+  min-height: var(--mx-control-md);
+  padding-inline: var(--mx-space-3);
+}
+.mx-icon-button {
+  width: var(--mx-control-sm);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+}
+.mx-input,
+.mx-select {
+  padding: 0 var(--mx-space-2);
+  outline: none;
+}
+.mx-input:focus,
+.mx-select:focus {
+  border-color: var(--mx-focus);
+}
+/* Controls are flat fills without a resting outline; inputs regain an edge
+   only while focused. */
+:root :is(.mx-button:not(.is-primary, .is-ghost, .is-danger), .mx-icon-button, .mx-input, .mx-select) {
+  border-color: transparent;
+  background: var(--mx-hover);
+}
+:root :is(.mx-button:not(.is-primary, .is-ghost, .is-danger), .mx-icon-button):hover:not(:disabled) {
+  background: var(--mx-pressed);
+}
+:root :is(.mx-input, .mx-select):focus {
+  border-color: var(--mx-focus);
+}
+.mx-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--mx-space-2);
+  min-width: 0;
+}
+.mx-tabs {
+  display: flex;
+  align-items: center;
+}
+.mx-tab {
+  color: inherit;
+}
+.mx-menu {
+  min-width: 0;
+}
+.mx-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(720px, calc(100dvh - 32px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: var(--mx-popup-border, 1px solid var(--mx-border));
+  border-radius: var(--mx-popup-radius-card, var(--mx-radius-lg));
+  background: var(--mx-popup-bg, var(--mx-bg-base));
+  box-shadow: var(--mx-popup-shadow, var(--mx-overlay));
+}
+.mx-dialog > header,
+.mx-dialog > footer {
+  display: flex;
+  align-items: center;
+  gap: var(--mx-space-2);
+  padding: var(--mx-space-3);
+}
+.mx-dialog > header {
+  border-bottom: 1px solid var(--mx-border-muted);
+}
+.mx-dialog > header > strong {
+  flex: 1;
+}
+.mx-dialog > footer {
+  justify-content: flex-end;
+  border-top: 1px solid var(--mx-border-muted);
+}
+.mx-dialog-body {
+  min-height: 0;
+  overflow: auto;
+  padding: var(--mx-space-3);
+}
+@media (min-resolution: 1.5dppx) {
+  :root {
+    --mx-hairline: 0.5px;
+  }
+}

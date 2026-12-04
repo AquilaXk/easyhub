@@ -1,0 +1,2156 @@
+/* Desktop layer 13 — Tool, diff and approval cards.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Tool / diff / approval surfaces use the same v2 layers. */
+/* Turn outputs. Every card is a fixed 160px plate, so the turn's height never
+   depends on decoding: one to three media sit on a row that never wraps and
+   only their widths follow the source ratio, four or more become same-size
+   squares, and documents follow as horizontal cards with their first page.
+   The cards take their content's width, never a full-width panel. */
+.transcript-artifacts {
+  display: grid;
+  gap: 10px;
+  padding: 8px 0;
+}
+.transcript-artifact-row {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+}
+.transcript-artifact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 160px);
+  gap: 10px;
+}
+.transcript-artifact-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.transcript-artifact-media {
+  position: relative;
+  height: 160px;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  isolation: isolate;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-bg-layer-1);
+}
+/* The ring sits above the picture so a bright image never erases the edge. */
+.transcript-artifact-media::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  pointer-events: none;
+  transition: box-shadow var(--mx-motion-ink);
+}
+.transcript-artifact-media:hover::after {
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-strong);
+}
+.transcript-artifact-media:has(.transcript-artifact-frame:focus-visible)::after {
+  box-shadow: inset 0 0 0 2px var(--mx-focus);
+}
+.transcript-artifact-media {
+  flex: 0 1 var(--artifact-width, 160px);
+  width: var(--artifact-width, 160px);
+}
+.transcript-artifact-frame {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 0 0 40px;
+  border: 0;
+  overflow: hidden;
+  color: var(--mx-icon-muted);
+  background: transparent;
+  cursor: zoom-in;
+}
+.transcript-artifact-media[data-preview="ready"] .transcript-artifact-frame {
+  padding: 0;
+}
+.transcript-artifact-frame:disabled {
+  cursor: default;
+}
+.transcript-artifact-frame:focus-visible {
+  outline: none;
+}
+/* At its own width a plate matches the source's ratio; a narrow column that
+   shrinks it crops the sides instead of letterboxing the picture. */
+.transcript-artifact-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.transcript-artifact-media[data-fit="top"] img {
+  object-fit: cover;
+  object-position: top;
+}
+/* A source smaller than the card is never upscaled into a blur. */
+.transcript-artifact-media[data-fit="native"] img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+}
+.transcript-artifact-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  color: #fff;
+  background: rgb(0 0 0 / 45%);
+  translate: -50% -50%;
+  pointer-events: none;
+}
+.transcript-artifact-media[data-preview="none"] .transcript-artifact-play {
+  top: calc(50% - 20px);
+  color: var(--mx-icon);
+  background: var(--mx-bg-layer-2);
+}
+/* Name and format live inside the card, over a shade that keeps white text
+   readable on any picture; without a picture they fall back to plain ink. */
+.transcript-artifact-media figcaption {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  display: grid;
+  padding: 26px 10px 8px;
+  color: rgb(255 255 255 / 78%);
+  background: linear-gradient(to bottom, transparent, rgb(0 0 0 / 40%) 42%, rgb(0 0 0 / 68%));
+  font-size: calc(12px * var(--mx-content-scale, 1));
+  line-height: calc(16px * var(--mx-content-scale, 1));
+  pointer-events: none;
+}
+.transcript-artifact-media figcaption > span {
+  overflow: hidden;
+  color: #fff;
+  font-size: var(--mx-font-meta);
+  font-weight: 500;
+  line-height: calc(18px * var(--mx-content-scale, 1));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-artifact-media figcaption > small {
+  overflow: hidden;
+  font-size: calc(12px * var(--mx-content-scale, 1));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-artifact-media[data-preview="none"] figcaption {
+  color: var(--mx-text-faint);
+  background: none;
+}
+.transcript-artifact-media[data-preview="none"] figcaption > span {
+  color: var(--mx-text);
+}
+/* A generated sound keeps the plate; its player fills it above the name. */
+.transcript-artifact-audio {
+  position: absolute;
+  inset: 0 0 44px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  color: var(--mx-icon-muted);
+}
+.transcript-artifact-audio audio {
+  width: 100%;
+  height: 36px;
+}
+.transcript-artifact-audio-load {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--mx-icon);
+  background: var(--mx-bg-layer-2);
+  cursor: pointer;
+}
+.transcript-artifact-audio-load:disabled {
+  opacity: var(--mx-op-dim);
+  cursor: default;
+}
+/* Open file / folder: the transparent icon-button grammar (03-titlebar),
+   on a small plate that appears with the pointer or keyboard focus. */
+.transcript-artifact-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-popup-bg);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  opacity: 0;
+  transition: opacity var(--mx-motion-ink);
+}
+.transcript-artifact-media:hover .transcript-artifact-actions,
+.transcript-artifact-media:focus-within .transcript-artifact-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .transcript-artifact-actions {
+    opacity: 1;
+  }
+}
+.transcript-artifact-actions .icon-button {
+  color: var(--mx-icon-muted);
+}
+.transcript-artifact-actions .icon-button:hover,
+.transcript-artifact-actions .icon-button:focus-visible {
+  color: var(--mx-icon);
+}
+/* A written document: a horizontal card with its first page, name,
+   "TYPE · pages · size" and an Open affordance; the whole card opens it. A
+   deleted file keeps the card, dimmed. It shares the browser page card's
+   width and thumbnail box (below), so every artifact card has one height. */
+.transcript-artifact-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  width: min(100%, 460px);
+  min-width: 0;
+  padding: 8px 10px 8px 8px;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  text-decoration: none;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+  transition:
+    background var(--mx-motion-ink),
+    box-shadow var(--mx-motion-ink);
+}
+.transcript-artifact-file:not([aria-disabled="true"]):hover {
+  background: var(--mx-hover);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-strong);
+}
+.transcript-artifact-file:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--mx-focus);
+}
+/* The link's own file glyph: the thumbnail already says what the file is. */
+.transcript-artifact-file > :not(.transcript-artifact-thumb, .transcript-artifact-body, .transcript-artifact-open) {
+  display: none;
+}
+/* One thumbnail box for every artifact card, whatever the file or page: a
+   real preview (first page, page screenshot, table) covers it from the top,
+   otherwise the type glyph sits centred in it. The box has its final size
+   from the first paint, so a preview arriving late never resizes the card. */
+.transcript-artifact-thumb,
+.transcript-browser-page-thumb {
+  position: relative;
+  box-sizing: border-box;
+  flex: 0 0 104px;
+  display: grid;
+  place-items: center;
+  width: 104px;
+  height: 66px;
+  overflow: hidden;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-2);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.transcript-artifact-body {
+  display: grid;
+  flex: 1;
+  gap: 1px;
+  min-width: 0;
+}
+.transcript-artifact-body > span {
+  overflow: hidden;
+  font-size: calc(14px * var(--mx-content-scale, 1));
+  font-weight: var(--mx-weight-medium);
+  line-height: calc(20px * var(--mx-content-scale, 1));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-artifact-body > small {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--mx-text-muted);
+  font-size: calc(12.5px * var(--mx-content-scale, 1));
+  line-height: calc(18px * var(--mx-content-scale, 1));
+  white-space: nowrap;
+}
+.transcript-artifact-body > small > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.transcript-artifact-open {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  font-size: var(--mx-font-meta);
+  transition: background var(--mx-motion-ink);
+}
+.transcript-artifact-file:hover .transcript-artifact-open {
+  background: var(--mx-pressed);
+}
+.transcript-artifact-file[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* File thumbnail art (file-thumbnail-art.tsx), shared by the document cards
+   above and the attachment cards (15-composer): the type tone, the drawn
+   document sheet, a rendered first page, code/prose minimaps and the CSV
+   table. Page, paper and table stand for printed paper, so they stay light
+   in both themes; everything else follows the theme tokens. */
+.file-tone-pdf {
+  --file-tone: var(--mx-danger);
+}
+.file-tone-docx {
+  --file-tone: var(--mx-text-accent);
+}
+.file-tone-xlsx {
+  --file-tone: var(--mx-success);
+}
+.file-tone-pptx {
+  --file-tone: var(--mx-amber-500);
+}
+:root[data-easyhub-theme="light"] .file-tone-pptx {
+  --file-tone: var(--mx-warning);
+}
+.file-tone-code {
+  --file-tone: var(--mx-syntax-control);
+}
+.file-tone-txt,
+.file-tone-file {
+  --file-tone: var(--mx-text-muted);
+}
+.file-type-word {
+  flex: none;
+  color: var(--file-tone);
+  font-size: 11px;
+  font-weight: var(--mx-weight-semibold);
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+.file-sheet {
+  display: block;
+  flex: none;
+  overflow: visible;
+}
+.file-sheet-paper,
+.file-sheet-fold {
+  stroke: var(--mx-border-strong);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+.file-sheet-paper {
+  fill: var(--mx-bg-layer-3);
+}
+.file-sheet-fold {
+  fill: color-mix(in srgb, var(--mx-text) 10%, var(--mx-bg-layer-3));
+}
+.file-sheet-line {
+  fill: color-mix(in srgb, var(--mx-text) 30%, var(--mx-bg-layer-3));
+}
+.file-sheet-line.lead {
+  fill: color-mix(in srgb, var(--mx-text) 45%, var(--mx-bg-layer-3));
+}
+.file-sheet-band {
+  fill: var(--file-tone);
+}
+.file-page {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+  background: #fff;
+}
+.file-minimap {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--file-mini-gap, 3px);
+  padding: 8px 9px;
+  overflow: hidden;
+  background: var(--mx-workspace-sheet);
+}
+.file-minimap-line {
+  display: flex;
+  flex: none;
+  gap: 1.5px;
+  height: var(--file-mini-row, 3px);
+}
+.file-minimap-line > b {
+  display: block;
+  flex: none;
+  height: 100%;
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-text) 75%, transparent);
+}
+.file-minimap-line > .space {
+  background: transparent;
+}
+.file-minimap-line > .keyword {
+  background: var(--mx-syntax-control);
+}
+.file-minimap-line > .string {
+  background: var(--mx-success);
+}
+.file-minimap-line > .number {
+  background: var(--mx-syntax-string);
+}
+.file-minimap-line > .comment {
+  background: color-mix(in srgb, var(--mx-text) 32%, transparent);
+}
+.file-minimap-line > .punct {
+  background: color-mix(in srgb, var(--mx-text) 45%, transparent);
+}
+.file-minimap.paper {
+  padding: 9px 10px;
+  background: #f4f1ea;
+}
+.file-minimap.paper .file-minimap-line > b {
+  background: #b9b4a8;
+}
+.file-minimap.paper .file-minimap-line.heading {
+  height: calc(var(--file-mini-row, 3px) + 1px);
+}
+.file-minimap.paper .file-minimap-line.heading > b {
+  background: #4a463e;
+}
+.file-minimap-gap {
+  flex: none;
+  height: var(--file-mini-row, 3px);
+}
+.file-table {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-auto-rows: 11%;
+  align-content: start;
+  background: #fff;
+}
+.file-table-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0 12%;
+  overflow: hidden;
+  border-right: 1px solid #e3e6ea;
+  border-bottom: 1px solid #e3e6ea;
+  background: #fff;
+}
+.file-table-cell.head {
+  background: #e8f3ec;
+}
+.file-table-cell.lead {
+  background: #f6f8fa;
+}
+.file-table-cell > i {
+  display: block;
+  height: 1px;
+  background: #b9bec5;
+}
+.transcript-artifact-preview {
+  max-width: 95vw;
+  max-height: 95vh;
+  padding: 40px 12px 12px;
+  border: 1px solid var(--mx-border-muted);
+  border-radius: var(--mx-radius-lg, 10px);
+  background: var(--mx-popup-bg);
+}
+.transcript-artifact-preview::backdrop {
+  background: rgb(0 0 0 / 75%);
+}
+.transcript-artifact-preview > .icon-button {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+.transcript-artifact-preview > img,
+.transcript-artifact-preview > video {
+  display: block;
+  max-width: 90vw;
+  max-height: 85vh;
+  object-fit: contain;
+}
+.image-lightbox {
+  width: 95vw;
+  height: 92vh;
+  padding: 8px;
+  overflow: hidden;
+}
+.image-lightbox[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.image-lightbox-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.image-lightbox-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.image-lightbox-count {
+  padding: 0 6px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.image-lightbox-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  /* A definite cell, so the image's max-height: 100% fits it; an auto row
+     let a tall image grow past the stage and its bottom was cut off. */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  overflow: hidden;
+  touch-action: none;
+}
+.image-lightbox-stage[data-zoomed="true"] {
+  cursor: grab;
+}
+.image-lightbox-stage > img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  user-select: none;
+}
+.image-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 1;
+  transform: translateY(-50%);
+}
+.image-lightbox-nav.previous {
+  left: 4px;
+}
+.image-lightbox-nav.next {
+  right: 4px;
+}
+/* Phone: previews stay inside the visible screen (notch, home bar, soft
+   keyboard) on the dialog gutter, with finger-sized controls. */
+html[data-easyhub-mobile-tabs] :is(.transcript-artifact-preview, .image-lightbox) {
+  max-width: calc(100vw - 2 * max(var(--mx-dialog-inset), env(safe-area-inset-left, 0px)));
+  max-height: calc(
+    var(--mx-visible-height, 100dvh) -
+    max(var(--mx-dialog-inset), env(safe-area-inset-top, 0px)) -
+    max(var(--mx-dialog-inset), env(safe-area-inset-bottom, 0px))
+  );
+}
+html[data-easyhub-mobile-tabs] .image-lightbox {
+  width: calc(100vw - 2 * max(var(--mx-dialog-inset), env(safe-area-inset-left, 0px)));
+  height: calc(
+    var(--mx-visible-height, 100dvh) -
+    max(var(--mx-dialog-inset), env(safe-area-inset-top, 0px)) -
+    max(var(--mx-dialog-inset), env(safe-area-inset-bottom, 0px))
+  );
+}
+html[data-easyhub-mobile-tabs] .transcript-artifact-preview {
+  padding-top: calc(var(--mx-touch) + 8px);
+}
+html[data-easyhub-mobile-tabs] .transcript-artifact-preview > :is(img, video) {
+  max-width: 100%;
+  max-height: calc(var(--mx-visible-height, 100dvh) - 120px);
+}
+html[data-easyhub-mobile-tabs]
+  :is(.transcript-artifact-preview > .icon-button, .image-lightbox-toolbar .icon-button, .image-lightbox-nav) {
+  min-width: var(--mx-touch);
+  min-height: var(--mx-touch);
+}
+/* The page a turn left open in the browser pane: site, path, and one button
+   that brings the pane back to it. It wears the file artifact's plate so a
+   produced page and a produced file read as the same class of object. */
+.transcript-browser-page {
+  box-sizing: border-box;
+  width: min(100%, 460px);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0 4px;
+  padding: 8px 10px 8px 8px;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.transcript-browser-page-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+.transcript-browser-page-copy > b,
+.transcript-browser-page-copy > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-browser-page-copy > b {
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-ui);
+}
+.transcript-browser-page-copy > small {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+/* The site icon the in-app browser recorded, in the glyph's slot. */
+.transcript-browser-page-favicon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+/* The page itself on the left (the artifact thumbnail box above: a quiet
+   placeholder until the picture is ready, or if it fails), site / title /
+   path on the right, like the page reads in a browser tab. */
+.transcript-browser-page-thumb-empty {
+  color: var(--mx-icon-muted);
+  opacity: 0.6;
+}
+.transcript-browser-page-thumb > img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+}
+.transcript-browser-page-site {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mx-text-muted);
+  font-size: calc(12px * var(--mx-content-scale, 1));
+  line-height: calc(16px * var(--mx-content-scale, 1));
+}
+.transcript-browser-page-site > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-browser-page-copy > small {
+  font-size: calc(12.5px * var(--mx-content-scale, 1));
+}
+.transcript-browser-page-open {
+  align-self: center;
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  box-shadow: none;
+  font-size: var(--mx-font-meta);
+  cursor: pointer;
+  transition: background var(--mx-motion-ink);
+}
+.transcript-browser-page-open:hover {
+  background: var(--mx-hover);
+}
+.transcript-browser-page-open:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+/* "브라우저 · 보기" (browser-peek-line.tsx): one quiet line under a turn's
+   browser work; the panel opens only when it is pressed. */
+.transcript-browser-peek {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  margin: 6px 0 2px;
+  padding: 0 10px;
+  border: 1px solid var(--mx-border);
+  border-radius: 999px;
+  color: var(--mx-text-muted);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--mx-font-meta);
+  cursor: pointer;
+  transition: background var(--mx-motion-ink);
+}
+.transcript-browser-peek b {
+  color: var(--mx-text);
+  font-weight: 500;
+}
+.transcript-browser-peek:hover {
+  background: var(--mx-hover);
+}
+.transcript-browser-peek:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+/* The page title truncates; another session's page leads with its owner. */
+.transcript-browser-peek {
+  max-width: 100%;
+}
+.transcript-browser-peek-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-browser-peek-owner {
+  color: var(--mx-warning);
+}
+/* Only the title or command gives way to a narrow column: the labels and
+   separators keep their size and never break mid-word ("터/미/널"). */
+.transcript-browser-peek > :not(.transcript-browser-peek-title):not(.transcript-terminal-peek-command) {
+  flex: none;
+  white-space: nowrap;
+}
+/* The tab it named is gone: the same line, inert, saying so. */
+.transcript-browser-peek.is-gone {
+  cursor: default;
+}
+.transcript-browser-peek.is-gone:hover {
+  background: transparent;
+}
+/* "터미널 · <커맨드> · 보기" (terminal-peek-line.tsx): the browser line's shape,
+   with the command truncated between the two separators. */
+.transcript-terminal-peek {
+  max-width: 100%;
+}
+.transcript-terminal-peek-command {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mx-font-mono, monospace);
+  color: var(--mx-text);
+}
+/* "<site>에 저장된 로그인으로 로그인했습니다": a faint record, no control. */
+.transcript-saved-sign-in {
+  margin: 4px 0 2px;
+  color: var(--mx-text-faint, var(--mx-text-muted));
+  font-size: var(--mx-font-meta);
+}
+/* A child session's surfaces in its owner conversation (child-surface-peeks.tsx):
+   one line each, stacked; a failed open is a record with its reason, no 보기. */
+.transcript-child-surface-peeks {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.transcript-surface-open-failed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  margin: 6px 0 2px;
+  padding: 0 10px;
+  color: var(--mx-danger);
+  font-size: var(--mx-font-meta);
+}
+/* Computer Use's one-time notice under a tool group: the Extensions dialog's
+   item card, so the setup prompt reads the same in chat and in Settings. */
+.transcript-computer-readiness {
+  margin: 8px 0 4px;
+}
+.tool-card {
+  width: 100%;
+  padding: 4px 0;
+  overflow: visible;
+  border-radius: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+}
+.tool-activity {
+  width: 100%;
+  padding: 4px 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+}
+.tool-activity-title b {
+  font-family: inherit;
+}
+.tool-activity[data-surface="desktop"] {
+  padding: 2px 0 4px;
+}
+/* Level 1 is one quiet line of words, no glyph in front: "파일 2개 수정,
+   커맨드 2회 실행", the lines it changed as a pill, then the chevron. */
+.tool-activity[data-surface="desktop"] > .tool-activity-header {
+  min-height: 24px;
+  gap: 6px;
+  color: var(--mx-text-muted);
+}
+.tool-activity[data-surface="desktop"] .tool-activity-title {
+  gap: 6px;
+}
+.tool-activity[data-surface="desktop"] .tool-activity-title b,
+.tool-activity[data-surface="desktop"] .tool-activity-title small {
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+/* Level 1 of three (summary → call rows → call detail): the roll-up line
+   carries the medium label weight so the call rows beneath it never read as
+   more summaries. Its ink is muted:
+   in full ink it read as transcript body text. */
+.tool-activity[data-surface="desktop"] .tool-activity-title b {
+  color: var(--mx-text-muted);
+  font-weight: var(--mx-weight-medium);
+}
+.tool-activity[data-surface="desktop"] .tool-activity-title small {
+  flex: 0 0 auto;
+  color: var(--mx-text-faint);
+  font-weight: var(--mx-weight-regular);
+}
+.tool-activity-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0 0 20px;
+}
+.tool-activity-content > .tool-card {
+  padding: 2px 0;
+}
+/* Level 2: the calls are one list card — a hairline frame with a divider
+   between rows — instead of rows hanging off a rail.
+   The frame lives on the animating outer reveal box so top/bottom borders and
+   corners travel smoothly with the 0fr↔1fr track instead of being clipped. */
+.tool-activity[data-surface="desktop"] > .tool-activity-reveal {
+  margin: 0;
+  overflow: hidden;
+  border-radius: var(--mx-radius-lg);
+  background: transparent;
+  border: var(--mx-hairline) solid transparent;
+  box-shadow: none;
+}
+.tool-activity[data-surface="desktop"] > .tool-activity-reveal[data-expanded="true"] {
+  margin: 8px 0 2px;
+  border-color: var(--mx-border-muted);
+}
+.tool-activity[data-surface="desktop"] .tool-activity-content {
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.tool-activity-details > .tool-activity-item + .tool-activity-item {
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.tool-activity-item {
+  min-width: 0;
+}
+.tool-header.tool-activity-item-header {
+  position: relative;
+  width: 100%;
+  min-height: 34px;
+  gap: 6px;
+  padding: 0 6px 0 10px;
+  border-radius: 0;
+  color: var(--mx-text-muted);
+  background: var(--mx-card-header-surface);
+  /* Elapsed readouts and counts change every frame while a tool runs;
+     proportional figures made the whole row twitch. */
+  font-variant-numeric: tabular-nums;
+}
+.tool-header.tool-activity-item-header[data-disclosure="false"] {
+  cursor: default;
+}
+.tool-activity-item-header > :not(.tool-activity-item-toggle) {
+  position: relative;
+}
+/* The title box can be `display: contents` (it makes no stacking box then):
+   its file link positions itself so a click reaches it, not the toggle. */
+.tool-activity-item-title .tool-path-link {
+  position: relative;
+  /* A button is its own box: the subject's ellipsis cannot cut inside it. */
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
+}
+.tool-activity-item-toggle {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-hair);
+  background: transparent;
+  cursor: pointer;
+}
+.tool-activity-item-toggle:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.tool-activity-item-header:has(> .tool-activity-item-toggle:focus-visible) .tool-activity-item-title b {
+  color: var(--mx-text);
+}
+/* No box of its own: verb, subject and meta compete directly in the header
+   flex row so the verb and chips keep their width and the subject gives way
+   first, then the meta line. */
+.tool-title.tool-activity-item-title {
+  display: contents;
+}
+.tool-activity-item-title b,
+.tool-activity-item-title small {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The verb is the quiet half of the row and the target the loud half: the
+   eye lands on WHAT was read or edited, not on the tool that did it. It never
+   gives way to the subject or the outcome; only a verb wider than the row
+   ellipsizes. A share below 100% would resolve against this fit-content
+   header, which is only as wide as its content, and cut a verb that stands
+   alone. */
+.tool-title.tool-activity-item-title b {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text-muted);
+  font-weight: var(--mx-weight-regular);
+  letter-spacing: var(--mx-tracking-tight);
+}
+/* The subject is set by what it IS. A command or a pattern is code: mono, one
+   step quieter, and capped so a long regex never runs the row to the edge. */
+.tool-title.tool-activity-item-title b [data-component="text-shimmer"],
+.tool-title.tool-activity-item-title b [data-slot="text-shimmer-char"] {
+  min-width: 0;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+}
+/* Shrink is shared in proportion to weight × width: a weight this far above
+   the outcome's leaves a short outcome ("HTTP 500") whole while the subject
+   still has room to give. */
+.tool-title.tool-activity-item-title small {
+  flex: 0 999999 auto;
+  min-width: 4ch;
+  max-width: 44ch;
+  color: var(--mx-text-soft);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+}
+/* A description, a query or an agent's task is plain words. */
+.tool-title.tool-activity-item-title small[data-kind="text"] {
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-ui);
+}
+/* A file (or a count of them) is a name: UI face, full ink, medium weight. */
+.tool-title.tool-activity-item-title small[data-kind="target"] {
+  max-width: none;
+  color: var(--mx-text);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-ui);
+  /* The app's row-title tier (14/500, as a Settings row or a resource name):
+     semibold is the group-heading tier and outweighed the summary above. */
+  font-weight: var(--mx-weight-medium);
+}
+/* On the row the link is just the name; the underline arrives with hover. */
+.tool-activity-item-title .tool-path-link,
+.tool-panel .tool-path-link {
+  text-decoration: none;
+}
+.tool-activity-item-title .tool-path-link:hover,
+.tool-panel .tool-path-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.tool-activity-item-title .tool-path-link .seti-icon,
+.tool-panel .tool-path-link .seti-icon {
+  display: none;
+}
+/* The target gives way first, so a short outcome ("9 files") stays whole; a
+   long one (an error's first line) ellipsizes before it pushes the chevron
+   off a narrow row. */
+.tool-activity-item-result {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text-faint);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  white-space: nowrap;
+}
+/* A failure's reason (an error's first line) is the one part that gives way:
+   the status, exit and id beside it stay whole. */
+.tool-activity-item-result[data-reason="true"] {
+  display: inline-flex;
+  max-width: 60%;
+}
+.tool-activity-item-result .tool-activity-item-chips {
+  flex: 0 0 auto;
+  white-space: pre;
+}
+.tool-activity-item-result .tool-activity-item-reason {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Line deltas wear a tinted chip, so "+16 -13" reads as one badge. */
+.tool-activity-item-result em {
+  padding: 1px 4px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+.tool-activity-item-result em[data-delta="+"] {
+  background: color-mix(in srgb, var(--mx-success) 14%, transparent);
+}
+.tool-activity-item-result em[data-delta="-"] {
+  background: color-mix(in srgb, var(--mx-danger) 14%, transparent);
+}
+.tool-activity-item-result em[data-delta="+"] {
+  color: var(--mx-success);
+}
+.tool-activity-item-result em[data-delta="-"] {
+  color: var(--mx-danger);
+}
+/* Lines added and removed as one split pill: two tinted halves sharing a
+   rounded edge, small figures in the UI face. */
+.tool-diff-counts {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-self: center;
+  overflow: hidden;
+  border-radius: 4px;
+  font-family: var(--mx-font-sans);
+  font-size: calc(11px * var(--mx-content-scale, 1));
+  font-weight: var(--mx-weight-medium);
+  font-variant-numeric: tabular-nums lining-nums;
+  line-height: calc(16px * var(--mx-content-scale, 1));
+  white-space: nowrap;
+}
+.tool-diff-counts > i,
+.tool-diff-counts > em {
+  padding: 0 4px;
+  font-style: normal;
+}
+.tool-diff-counts > i {
+  color: var(--mx-success);
+  background: color-mix(in srgb, var(--mx-success) 20%, transparent);
+}
+.tool-diff-counts > em {
+  color: var(--mx-danger);
+  background: color-mix(in srgb, var(--mx-danger) 20%, transparent);
+}
+/* A running call (or group) shows its elapsed time (from 5s) before the
+   chevron; it leaves with the result. */
+.tool-working {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+.tool-working-elapsed {
+  color: var(--mx-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* The header is a flex row, so every child lands on its own line when the
+   line is copied: a running group read "질문 3개 탐색" / "실행 중" (the
+   screen-reader status) / "27초". Only the summary text is the line. */
+.tool-header .tool-working,
+.tool-header > .sr-only {
+  user-select: none;
+}
+/* The disclosure arrow sits right after the text, so it stays visible: a
+   small 14px caret in the line's own quiet ink. */
+.tool-activity-item-header .tool-chevron,
+.tool-activity[data-surface="desktop"] > .tool-activity-header .tool-chevron {
+  width: 16px;
+  flex-basis: 16px;
+  opacity: 1;
+}
+.tool-activity-item-header .tool-chevron svg,
+.tool-activity[data-surface="desktop"] > .tool-activity-header .tool-chevron svg {
+  width: 14px;
+  height: 14px;
+}
+/* Disclosure animates on height instead of snapping: the card itself is the
+   two-row grid and its body row runs 0fr→1fr on the assistant-ui timing
+   (the shell's slow clock on the emphasized curve). No wrapper element is involved, so the
+   body's own box has to collapse with the row — its vertical spacing is
+   PADDING, never margin, because a grid item keeps margin through the
+   collapse and would leave a gap behind a closing card. */
+.tool-activity-item {
+  display: grid;
+  grid-template-rows: auto 0fr;
+  transition: grid-template-rows var(--mx-motion-slow) var(--mx-ease-emphasized);
+}
+.tool-activity-item[data-expanded="true"] {
+  grid-template-rows: auto 1fr;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-activity-item {
+    transition: none;
+  }
+}
+/* Level 3: a call's detail opens inside its own row of the list card, at the
+   row's text inset. Payloads sit on a panel; labels and arguments stay bare.
+   The collapsing box itself carries NO padding: a grid row cannot shrink a
+   box below its own padding, so the body would jump 14px in on open and
+   snap 14px shut at the end of the close. The inset lives one level down. */
+.tool-activity-item-body {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+}
+/* No side inset of its own: every payload (file rows, code rows, a command,
+   its output, a diff's file line) already insets 10px, which is where the
+   row's title starts — one column down the card, as in a table. The bare
+   blocks below take that 10px themselves. */
+.tool-activity-item-body-inner {
+  min-width: 0;
+  padding: 8px 0 10px;
+  border-top: var(--mx-hairline) solid var(--mx-border);
+}
+.tool-activity-item-body-inner .tool-activity-item-section:not(.tool-panel, .tool-activity-terminal),
+.tool-activity-item-body-inner .tool-panel[data-bare="true"] > .tool-panel-body {
+  padding-inline: 10px;
+}
+/* A call the expansion setting opened is a preview, cut on whole lines: the
+   command stays whole, its output shows five lines. Files and code, which have no
+   single line count, cut at about six lines of height INSIDE their plate, so
+   the plate keeps its corners (a diff keeps its own cap). The quiet
+   "… +N lines" note under the cut says what is left, as a terminal would. */
+.tool-activity-preview[data-clamped="lines"] .tool-activity-item-output {
+  max-height: calc(5 * var(--mx-line-ui));
+  overflow: hidden;
+}
+.tool-activity-preview[data-clamped="height"] .tool-panel {
+  --tool-panel-max: calc(6 * var(--mx-line-ui) + 16px);
+}
+.tool-activity-preview[data-clamped="height"] .tool-panel-body {
+  overflow: hidden;
+}
+/* Only a box the preview really cut fades at its foot, so a line split by the
+   cut trails off instead of being sliced. */
+.tool-activity-preview [data-preview-cut] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+}
+.tool-activity-preview-more {
+  display: block;
+  margin: 8px 0 0;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: var(--mx-text-faint);
+  font-family: inherit;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.tool-activity-preview-more:hover,
+.tool-activity-preview-more:focus-visible {
+  color: var(--mx-text-soft);
+}
+/* A quiet line under a call's output ("종료 코드 2", the background note): UI
+   words in the sans face at the meta size, not terminal text. */
+.tool-activity-item-note {
+  margin: 8px 0 0;
+  padding: 0 10px;
+  color: var(--mx-text-faint);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+/* The group's call list opens on the same height reveal as a call's detail,
+   instead of the whole card appearing in one frame. */
+.tool-activity-reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition:
+    grid-template-rows var(--mx-motion-slow) var(--mx-ease-emphasized),
+    margin-top var(--mx-motion-slow) var(--mx-ease-emphasized),
+    margin-bottom var(--mx-motion-slow) var(--mx-ease-emphasized),
+    border-color var(--mx-motion-slow) var(--mx-ease-emphasized);
+}
+.tool-activity-reveal[data-expanded="true"] {
+  grid-template-rows: 1fr;
+}
+.tool-activity-reveal-clip {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+/* The row's label answers the pointer: the verb comes up to full ink. The
+   hit target is the text, so the text is what responds. */
+.tool-title.tool-activity-item-title b {
+  transition: color var(--mx-motion-ink);
+}
+.tool-activity-item-header:hover:not(:disabled) .tool-activity-item-title b,
+.tool-activity-item-header:focus-visible .tool-activity-item-title b {
+  color: var(--mx-text);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-activity-reveal,
+  .tool-title.tool-activity-item-title b {
+    transition: none;
+  }
+}
+.tool-activity-targets {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--mx-text);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  overflow-wrap: anywhere;
+}
+/* One quiet line for protocol facts a card still owes the reader — background
+   task status and id — instead of the nine-line key/value header the model
+   receives. */
+.tool-activity-item-meta {
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 0 10px;
+  color: var(--mx-text-faint);
+  /* A status line in words ("실행 중 · job_…"), not code: the mono face
+     spread Korean labels apart. */
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-ui);
+  overflow-wrap: anywhere;
+}
+/* ONE surface for every expanded tool body:
+   a file read, a written file, a terminal run, a search result and a JSON
+   payload all sit on the same card — the fenced code card's plate with the
+   diff card's hairline — with one height cap and one copy control. */
+.tool-panel {
+  --tool-panel-max: 320px;
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  box-shadow: none;
+}
+/* Caption row: the full path of the file (the row above shows only its name)
+   or the section label, with the copy control parked at its right end. A
+   quiet line of the plate itself, not a second band on it. */
+.tool-panel-header {
+  min-width: 0;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 44px 0 10px;
+  color: var(--mx-text-faint);
+  background: transparent;
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.tool-panel-caption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-panel-body {
+  min-width: 0;
+  max-height: var(--tool-panel-max);
+  overflow: auto;
+  padding: 8px 10px;
+}
+/* Numbered code runs edge to edge: the gutter is the left padding. */
+.tool-panel[data-kind="code"] > .tool-panel-body,
+.tool-panel[data-kind="before"] > .tool-panel-body,
+.tool-panel[data-kind="after"] > .tool-panel-body {
+  padding: 8px 0;
+}
+/* A rendered answer is prose, not a payload: it stays on the transcript. */
+.tool-panel[data-bare="true"] {
+  overflow: visible;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.tool-panel[data-bare="true"] > .tool-panel-body {
+  padding: 0;
+}
+/* A command run: only the COMMAND is framed —
+   prompt glyph, then the command highlighted as shell with wrapped lines
+   hanging under their first — and its output runs below the box as plain
+   terminal text with its own scroll. One tinted block holding both made the
+   command and what it printed read as the same thing. */
+/* One 8px step separates every block of a run — the header band, the command,
+   its output, the exit note and the "… more" line — so no gap reads as a
+   break the others do not have. The command box therefore has no vertical
+   padding of its own: the body's top inset is the step above it. */
+/* The command (and an agent's prompt, the same "what was asked" line) is an
+   outlined box inside the row's inset — no fill — written out whole and
+   wrapped; the output follows bare under it. */
+.tool-panel[data-kind="command"],
+.tool-activity-item-body .tool-panel[data-kind="prose"] {
+  margin: 0 10px;
+  border-radius: var(--mx-radius-md);
+}
+/* Over the shared item-surface rule every card plate takes. */
+:root .tool-panel[data-kind="command"],
+:root .tool-activity-item-body .tool-panel[data-kind="prose"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--mx-border);
+}
+.tool-panel[data-kind="command"] > .tool-panel-body {
+  max-height: 180px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  padding: 6px 36px 6px 8px;
+}
+.tool-terminal-prompt {
+  color: var(--mx-text-faint);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  user-select: none;
+}
+.tool-panel[data-kind="command"] .tool-code,
+.tool-panel .markdown-code.tool-code {
+  color: var(--mx-text);
+}
+/* Code rows reuse .markdown-code for the syntax palette only; the code card's
+   hairline frame stays with real code cards. */
+:root .tool-panel .markdown-code.tool-code {
+  background: transparent;
+  box-shadow: none;
+}
+.tool-panel[data-kind="command"] .tool-code-row {
+  padding: 0;
+}
+/* Operators between command segments step back so the programs stand out. */
+.tool-shell-operator {
+  color: var(--mx-text-faint);
+}
+/* Output is the quiet half of a run: one step under the command's ink. */
+.tool-activity-item-output.tool-terminal-output {
+  color: var(--mx-text-muted);
+  /* The command box above stays put; only the output scrolls, in its own region. */
+  max-height: 400px;
+  margin-top: 8px;
+  overflow: auto;
+  padding: 0 10px;
+}
+/* The copy control of a command stays in view, centred on the command's
+   first line inside its box. */
+.tool-panel[data-kind="command"] > .tool-activity-copy {
+  top: calc(6px + (var(--mx-line-ui) - 24px) / 2);
+  right: 4px;
+  opacity: 1;
+}
+/* Per-file sections of one result. The header is the file: name in full ink,
+   folder after it, and where in the file on the right — one quiet line, with
+   a row rule between files as a table has. It sticks while its rows scroll,
+   so a long batch always says which file is on screen. */
+.tool-section + .tool-section {
+  border-top: var(--mx-hairline) solid var(--mx-border);
+}
+.tool-section-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  min-width: 0;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 44px 0 10px;
+  color: var(--mx-text-faint);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+/* The card's own tone made opaque (the solid canvas copy under Mica), so
+   scrolled rows never show through the sticky line. */
+:root .tool-section-header {
+  background: var(--mx-sheet-ink, var(--mx-workspace-sheet));
+}
+/* A diff inside a call follows the same grammar: content on the card under
+   the call's header band, its file line a quiet caption, no frame. */
+.tool-activity-item-body .code-diff {
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+/* The file line is a caption of the row above, not a second header band: no
+   plate, no rule, the caption tier's 24px. Its right inset is the panels'
+   copy inset, so every copy control in a call list sits on one column. */
+.tool-activity-item-body .diff-file > header,
+.tool-activity-item-body .diff-file + .diff-file > header {
+  min-height: 24px;
+  padding: 0 14px 0 10px;
+  border: 0;
+  background: transparent;
+}
+.tool-activity-item-body .diff-file + .diff-file {
+  margin-top: 8px;
+}
+/* A file change: the full path on one quiet line, fixed, with the copy at
+   the far right (the path opens the side diff pane where there is one); the
+   diff below sits in an outlined frame inset 10px that scrolls on its own. */
+.tool-diff-path {
+  min-width: 0;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px 0 10px;
+  color: var(--mx-text-faint);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.tool-diff-path > :first-child {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-diff-path-link {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tool-diff-path-link:hover,
+.tool-diff-path-link:focus-visible {
+  color: var(--mx-text-soft);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* The block takes its own insets (path 10px, frame 10px), not the section's. */
+.tool-activity-item-body-inner .tool-activity-item-section.tool-diff-block {
+  padding-inline: 0;
+}
+/* The diff runs edge to edge across the card under the path line, the same
+   rows as the changes pane (see .inline-diff); it scrolls on its own. */
+.tool-diff-frame {
+  max-height: 400px;
+  margin-top: 6px;
+  overflow: auto;
+}
+.tool-section-title {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-section-title b,
+.tool-file-row b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.tool-file-dir {
+  margin-left: 8px;
+  color: var(--mx-text-muted);
+}
+.tool-section-meta {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tool-section > .tool-code {
+  padding: 6px 0;
+}
+.tool-panel[data-kind="code"] > .tool-panel-body:has(> .tool-section) {
+  padding: 0;
+}
+/* A listing: one file per row, name then folder, in the UI face. */
+.tool-file-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tool-file-row {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-code);
+  line-height: calc(22px * var(--mx-content-scale, 1));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-file-row[data-kind="dir"] b {
+  color: var(--mx-text-muted);
+}
+.tool-file-notes {
+  margin-top: 6px;
+  color: var(--mx-text-faint);
+}
+.tool-activity-item-prompt {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Code rows. Each line is its own grid row so a wrapped line keeps its number
+   on the first visual row; the number column is not selectable, so dragging
+   across the panel copies code only. The wrapper carries .markdown-code for
+   the shared syntax palette and nothing else of that card. */
+.tool-panel .markdown-code.tool-code {
+  max-width: none;
+  margin: 0;
+  overflow: visible;
+  border-radius: 0;
+  color: var(--mx-text-muted);
+  background: transparent;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  tab-size: 2;
+}
+.tool-code-row {
+  min-height: var(--mx-line-ui);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 10px;
+}
+.tool-code[data-numbered="true"] .tool-code-row {
+  grid-template-columns: calc(var(--tool-code-digits, 1) * 1ch + 12px) minmax(0, 1fr);
+  column-gap: 12px;
+  padding-left: 0;
+}
+/* A window of rows away from the panel's viewport is one empty box
+   (tool-panel-window). Until it has been shown it stands at its rows at one
+   line each. */
+.tool-code-window[data-away] {
+  height: calc(var(--tool-away-rows) * var(--mx-line-ui));
+}
+.tool-code-no {
+  color: var(--mx-text-faint);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+.tool-code-text {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tool-code-row[data-note="true"] > .tool-code-text {
+  color: var(--mx-text-faint);
+}
+/* Copy: always present beside a caption, otherwise out of the way until the
+   panel is hovered or keyboard-focused. */
+/* Every copy control of a call list stands on one column, 14px in from the
+   card's edge: the command box's own copy sits 4px inside its 10px inset. */
+.tool-activity-copy {
+  position: absolute;
+  top: 2px;
+  right: 14px;
+  opacity: 0;
+  transition: opacity var(--mx-motion-chrome);
+}
+.tool-panel[data-caption="true"] > .tool-activity-copy,
+.tool-panel:hover > .tool-activity-copy,
+.tool-activity-copy:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .tool-activity-copy {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-activity-copy {
+    transition: none;
+  }
+}
+.tool-activity-item-section {
+  min-width: 0;
+  margin-top: 8px;
+}
+.tool-activity-item-section:first-child {
+  margin-top: 0;
+}
+.tool-activity-item-section > span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--mx-text-faint);
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.tool-activity-structured-list {
+  display: grid;
+  gap: 5px;
+}
+.tool-activity-structured-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: start;
+  gap: 5px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+}
+.tool-activity-structured-marker {
+  color: var(--mx-text-faint);
+  text-align: center;
+}
+.tool-activity-structured-row[data-status="completed"] .tool-activity-structured-marker {
+  color: var(--mx-success);
+}
+.tool-activity-structured-row[data-status="in_progress"] .tool-activity-structured-marker,
+.tool-activity-structured-row[data-status="running"] .tool-activity-structured-marker,
+.tool-activity-structured-row[data-status="active"] .tool-activity-structured-marker {
+  color: var(--mx-accent);
+}
+.tool-activity-structured-row[data-status="completed"] .tool-activity-structured-content {
+  color: var(--mx-text-faint);
+  text-decoration: line-through;
+}
+.tool-activity-structured-row[data-status="completed"]
+  .tool-activity-structured-question
+  .tool-activity-structured-content {
+  color: var(--mx-text-muted);
+  text-decoration: none;
+}
+.tool-activity-structured-question {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.tool-activity-structured-answer {
+  min-width: 0;
+  color: var(--mx-text-muted);
+  overflow-wrap: anywhere;
+}
+.tool-activity-structured-answer > span {
+  margin-right: 6px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+}
+.tool-activity-replacement {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.tool-activity-replacement-block {
+  min-width: 0;
+}
+/* The side a block shows is carried by one edge, not by a second frame. */
+.tool-activity-replacement-block[data-kind="before"] {
+  box-shadow:
+    inset 2px 0 0 color-mix(in srgb, var(--mx-danger) 55%, transparent),
+    inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.tool-activity-replacement-block[data-kind="after"] {
+  box-shadow:
+    inset 2px 0 0 color-mix(in srgb, var(--mx-success) 55%, transparent),
+    inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+/* By the conversation's own width, not the window's: a split pane or an open
+   side panel narrows it in a wide window too. */
+@container chat-pane (max-width: 560px) {
+  .tool-activity-replacement {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.tool-activity-item-fields {
+  display: grid;
+  grid-template-columns: minmax(72px, 8rem) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+}
+.tool-activity-item-fields dt,
+.tool-activity-item-fields dd {
+  min-width: 0;
+  margin: 0;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+}
+.tool-activity-item-fields dt {
+  overflow: hidden;
+  color: var(--mx-text-faint);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-activity-item-fields dd {
+  max-height: 96px;
+  overflow: auto;
+  color: var(--mx-text-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tool-activity-item-output {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Tool output is tab-separated far more often than it is tab-indented; the
+   default 8-column stop shredded list/glob rows. */
+.tool-activity-item-output {
+  tab-size: 2;
+}
+.tool-activity-item-body .code-diff {
+  margin-top: 0;
+}
+/* A patch the diff view cannot draw stays readable: output-grade text inside
+   the card's padding, wrapped instead of running off the edge. */
+.code-diff .diff-fallback {
+  padding: 6px 10px;
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Structured expanded tool bodies (fenced block, table, JSON payload) run through the
+   same markdown pipeline as the transcript, scoped down to card proportions. */
+.tool-activity-markdown {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-code);
+  text-rendering: auto;
+}
+.tool-activity-markdown > :first-child {
+  margin-top: 0;
+}
+.tool-activity-markdown > :last-child {
+  margin-bottom: 0;
+}
+.tool-activity-markdown p,
+.tool-activity-markdown ul,
+.tool-activity-markdown ol,
+.tool-activity-markdown blockquote {
+  margin: 4px 0;
+}
+.tool-activity-markdown h1,
+.tool-activity-markdown h2,
+.tool-activity-markdown h3,
+.tool-activity-markdown h4 {
+  margin: 6px 0 3px;
+  font-size: var(--mx-font-ui);
+}
+/* The transcript's code card carries its own chrome and padding; inside a card
+   body that nesting reads as a box in a box, so it flattens to bare code. */
+.tool-activity-markdown pre {
+  margin: 4px 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.tool-activity-markdown pre code {
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+}
+.tool-activity-markdown .markdown-table-frame {
+  margin: 4px 0;
+}
+.tool-activity:not([data-surface="desktop"]).failed > .tool-activity-header .tool-icon,
+.tool-activity:not([data-surface="desktop"]).failed > .tool-activity-header .tool-activity-title b {
+  color: var(--mx-danger);
+}
+.tool-activity:not([data-surface="desktop"]).warning > .tool-activity-header .tool-icon,
+.tool-activity:not([data-surface="desktop"]).warning > .tool-activity-header .tool-activity-title b {
+  color: var(--mx-warning);
+}
+.tool-activity-item.error > .tool-activity-item-header .tool-icon,
+.tool-activity-item.error > .tool-activity-item-header .tool-activity-item-title b {
+  color: var(--mx-danger);
+}
+.tool-activity-item.warning > .tool-activity-item-header .tool-icon,
+.tool-activity-item.warning > .tool-activity-item-header .tool-activity-item-title b {
+  color: var(--mx-warning);
+}
+.tool-header {
+  min-height: 20px;
+  gap: 6px;
+  padding: 0;
+  border-radius: var(--mx-radius-hair);
+  cursor: pointer;
+  /* Hit target hugs the actual text (icon + title + chevron) instead of the
+     full transcript row — clicking the empty right side of the line must not
+     toggle the card. Ellipsis truncation still applies via
+     the max-width cap. */
+  width: fit-content;
+  max-width: 100%;
+}
+.tool-header:not(.tool-activity-item-header):hover:not(:disabled),
+.tool-header:not(.tool-activity-item-header):focus-visible {
+  background: transparent;
+}
+.tool-header:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.tool-header:hover:not(:disabled) .tool-chevron,
+.tool-header:focus-visible .tool-icon,
+.tool-header:focus-visible .tool-chevron {
+  color: var(--mx-icon);
+}
+.tool-icon {
+  width: 14px;
+  height: 20px;
+  flex: 0 0 14px;
+  align-self: center;
+  display: grid;
+  place-items: center;
+  line-height: 0;
+  color: var(--mx-icon-muted);
+}
+.tool-icon > svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  margin: 0;
+}
+.tool-title {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+/* Operational rows sit one rung below 14px content. Mono keeps their terminal
+   voice while the 13/20 metrics stop them overpowering prose. */
+.tool-title b,
+.tool-title small {
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+/* Weight, not size, separates the primary tool label from its subtitle. */
+.tool-title b {
+  font-weight: var(--mx-weight-medium);
+}
+/* The transcript tool NAME stays in the sans face; this rule follows the mono
+   pair above so Korean labels do not spread out in the code face. */
+.tool-title.tool-activity-item-title b {
+  font-family: var(--mx-font-sans);
+  font-size: var(--mx-font-ui);
+}
+/* Narrow windows: the title must ellipsize instead of shoving the elapsed
+   readout/chevron sideways.
+   The subtitle gives way entirely; the label never shrinks while it fits.
+   A shrinkable label lost a sub-pixel sliver to every long subtitle and
+   ellipsized mid-word ("내용 검…"); capped at the row instead, it only
+   truncates once the label alone is wider than the row. */
+.tool-title b {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 0 auto;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-title b [data-component="text-shimmer"],
+.tool-title b [data-slot="text-shimmer-char"] {
+  min-width: 0;
+  max-width: 100%;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-title small {
+  min-width: 0;
+  flex-shrink: 999;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Tool-card subtitles read as muted, not faint. */
+.tool-title small {
+  color: var(--mx-text-muted);
+}
+.tool-state {
+  flex: 0 0 auto;
+  gap: 3px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.tool-chevron {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  display: grid;
+  place-items: center;
+  color: var(--mx-text-faint);
+  border-radius: var(--mx-radius-sm);
+}
+.tool-chevron svg {
+  transition: transform var(--mx-motion-slow) var(--mx-ease-emphasized);
+}
+/* A collapsed row keeps its chevron hidden until the row is hovered or focused:
+   a dozen stacked cards printed a permanent column of arrows down the right edge,
+   and none of them said anything. Opacity — never display or width — so the
+   20px slot stays reserved and no title reflows on hover. An open row keeps its
+   rotated chevron visible as the way back. */
+.tool-chevron {
+  opacity: 0;
+  transition: opacity var(--mx-motion-chrome);
+}
+.tool-header:hover:not(:disabled) .tool-chevron,
+.tool-header:focus-visible .tool-chevron,
+.tool-card[data-open="true"] > .tool-header .tool-chevron,
+.tool-activity[data-open="true"] > .tool-activity-header .tool-chevron,
+.tool-activity-item[data-open="true"] > .tool-activity-item-header .tool-chevron {
+  opacity: 1;
+}
+/* Touch surfaces have no hover to reveal it, so the affordance stays put. */
+@media (hover: none) {
+  .tool-chevron {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-chevron,
+  .tool-chevron svg {
+    transition: none;
+  }
+}
+.tool-card[data-open="true"] > .tool-header .tool-chevron svg,
+.tool-activity[data-open="true"] > .tool-activity-header .tool-chevron svg,
+.tool-activity-item[data-open="true"] > .tool-activity-item-header .tool-chevron svg {
+  transform: rotate(90deg);
+}
+/* Manual expansion adds exactly one summary row
+   (355 lines / Failed · cause / Running · 12s). */
+.tool-detail-line {
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+  align-items: baseline;
+  /* A quiet plain summary line indented to
+     the title column — no tree glyph. */
+  padding: 2px 8px 0 20px;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-code);
+  line-height: var(--mx-line-ui);
+  color: var(--mx-text-muted);
+  /* Toggle smoothness: a
+     short fade-in settles the text in place; position stability itself comes
+     from the click-anchor scroll correction in Conversation. */
+  animation: tool-detail-enter var(--mx-motion-chrome);
+}
+@keyframes tool-detail-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-detail-line {
+    animation: none;
+  }
+}
+.tool-detail-line .tool-detail-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-detail-line .tool-detail-text[data-placeholder] {
+  color: var(--mx-text-faint);
+}
+.tool-detail-line em {
+  font-style: normal;
+}
+.tool-detail-line em[data-delta="+"] {
+  color: var(--mx-success);
+}
+.tool-detail-line em[data-delta="-"] {
+  color: var(--mx-danger);
+}
+.tool-detail-copy {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-icon-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.tool-detail-copy:hover,
+.tool-detail-copy:focus-visible {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+/* The check lands with a short pop, so a press reads as taken even when the
+   pointer has already moved on. Every copy control shares it. */
+button[data-copied="true"] > svg {
+  animation: mx-copied-in var(--mx-motion-chrome);
+}
+@keyframes mx-copied-in {
+  from {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.tool-detail-copy[data-copied="true"] {
+  color: var(--mx-text);
+}
+.shell-output {
+  overflow: hidden;
+  border: 1px solid var(--mx-border-muted);
+  border-radius: var(--mx-radius-lg);
+  background: transparent;
+}
+.shell-output pre {
+  padding: 12px;
+}
+/* Transcript notices are a card, not bare text: without an inset the copy sat
+   flush against the hairline and read as a broken quote block. */
+.notice {
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-1);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border);
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A watchdog/abort notice arrives as 'warn'. Painting it neutral gray hid the
+   only signal the turn died, so warnings carry the amber status pair. */
+.notice.warn {
+  color: var(--mx-warning);
+  background: var(--mx-warning-bg);
+}
+.notice.error {
+  color: var(--mx-danger);
+  background: var(--mx-danger-bg);
+}
+/* Empty states center on BOTH axes inside the dock body. Every dock pane is
+   a flex column (see .utility-dock-pane), so this one rule centers the
+   message on every tab instead of leaving it stuck under the title. */
+.utility-dock-body {
+  display: flex;
+  flex-direction: column;
+}
+/* `.utility-dock-empty` (and the Agents pane's legacy `.schedules-empty`)
+   wear the side panels' empty-state type (10-rail-pages.css) on the shared
+   .mx-empty-state layout (18-surface-states.css). */
+.live-activity {
+  height: auto;
+  /* ONE band height (24px) shared by the slot below and the status row inside
+     it. At a flat 24px the band meets the footer's 40px contract (16px row
+     gap + 24px) and the two states are byte-identical, so settlement does
+     not nudge the thread. */
+  min-height: 24px;
+  /* Auto-scroll gap: the thread already contributes its 16px row gap
+     above this band — an extra margin pushed the spinner too far from the
+     last tool card. */
+  margin-top: 0;
+  align-items: flex-start;
+  flex-direction: column;
+  overflow: visible;
+  gap: 8px;
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  /* Matches the settled status row exactly — 13px phrase, 12px meta — so
+     the line does not change weight the moment the turn finishes. The moving phrase and settled twin share the 500
+     operational-label step; only color and motion distinguish their state. */
+  font-weight: var(--mx-weight-medium);
+}

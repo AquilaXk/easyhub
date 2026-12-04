@@ -1,0 +1,332 @@
+# Builds the four server bundles (Linux and macOS, x64 and arm64: easyhubd and its JS runtime, the file the SSH
+# install uploads) ONCE per run. The set (`servers.json` and one `easyhub-server-<os>-<arch>.tgz` per platform)
+# is the artifact `server-cores`: a release's desktop packages take only its manifest (the artifact
+# `server-cores-manifest`, `stage-core.mjs --server-manifest=<dir>`), and the release uploads the four bundles as
+# assets of its hidden draft (release.yml, server-bundle-assets) once `stage-core.mjs --server-cores=<dir>` there has
+# refused a set that does not match the run's easyhubd builds; a desktop fetches from the draft the one a server needs. No job here writes to the repository: the Linux
+# verification calls this workflow with read access only. The inputs are the same in every job: the easyhubd artifacts of
+# easyhubd-build.yml, package-lock.json, node-pin.json and src/. The artifact name is unique per run, so
+# call this once per run.
+# With sign_darwin (the release), every Mach-O file of the two macOS bundles is signed once, on our macOS
+# signing runner (`easyhub-m4-gate`), before any package or the release takes them: the programs run on the Macs
+# they are uploaded to.
+name: server-cores-build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit SHA to build (defaults to the caller's github.sha)"
+        required: false
+        type: string
+        default: ""
+      sign_darwin:
+        description: "Sign the macOS bundles with the Developer ID of MAC_CERTIFICATE_* (without the secrets they stay unsigned, as the app does)"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      MAC_CERTIFICATE_P12_BASE64:
+        required: false
+      MAC_CERTIFICATE_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  server-cores:
+    name: server-cores
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read # poll this run for the easyhubd artifacts
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/assert-sha
+        with:
+          expected: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      # The pinned Node tarballs are verified against node-pin.json on every use, so a stale cache cannot ship.
+      # Only the verified .tar.gz archives are cached: fetchPinnedNode removes and re-extracts the unpacked directories.
+      - name: Restore the pinned Node downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.runtime/node-cache/*.tar.gz
+          key: server-node-v2-${{ hashFiles('apps/desktop/scripts/node-pin.json') }}
+      # Server cores are Linux and macOS only, so the Windows build is not waited for. The job starts with the
+      # release and waits here for the four Unix builds (a failed one fails this at once).
+      - name: Wait for the Unix easyhubd builds
+        timeout-minutes: 100
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            bash .github/scripts/wait-for-artifact.sh "easyhubd-$target" "easyhubd-$target" 100
+          done
+      - uses: ./.github/actions/stage-easyhubd
+        with:
+          pattern: easyhubd-*-{linux-gnu,apple-darwin}
+      - name: Build the server bundles
+        run: node apps/desktop/scripts/stage-core.mjs --servers-only
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !inputs.sign_darwin }}
+        with:
+          name: server-cores
+          path: apps/desktop/.runtime/server-cores
+          if-no-files-found: error
+          # github.event is the dispatch of a calling Deploy: a release rehearsal's artifacts (unmerged code) live one day.
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+      # When signing macOS bundles, split the set so only the darwin bundles and manifest cross to our macOS signing runner;
+      # assemble-server-cores merges the untouched Linux bundles back with the signed darwin ones into one server-cores set.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ inputs.sign_darwin }}
+        with:
+          name: server-cores-linux
+          path: apps/desktop/.runtime/server-cores/easyhub-server-linux-*.tgz
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ inputs.sign_darwin }}
+        with:
+          name: server-cores-darwin-unsigned
+          path: |
+            apps/desktop/.runtime/server-cores/servers.json
+            apps/desktop/.runtime/server-cores/easyhub-server-darwin-*.tgz
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+
+  # The Developer ID signs on our own macOS signing runner (`easyhub-m4-gate`, the single runner shared by signing
+  # jobs so they never run side by side). The release takes a signed macOS core for the run's build of it only when
+  # the two are the same program apart from the signature (stage-core.mjs adoptServerCores, in server-bundle-assets).
+  # The certificate secrets are in the import step alone, no step that has the keychain runs a program of the
+  # bundles, and the signed core starts only once the temporary keychain is deleted.
+  sign-darwin:
+    name: sign-darwin-server-cores
+    needs: [server-cores]
+    if: inputs.sign_darwin
+    runs-on: easyhub-m4-gate
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/assert-sha
+        with:
+          expected: ${{ inputs.ref || github.sha }}
+      - name: Sweep stale keychain search-list entries
+        run: |
+          set -euo pipefail
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "$kc" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: server-cores-darwin-unsigned
+          path: server-cores-in
+      # GNU tar unpacks and packs the bundles, as on the Linux producer: macOS tar would also archive the files'
+      # extended attributes. Homebrew on Apple Silicon lives under /opt/homebrew/bin and needs no sudo.
+      - name: Take GNU tar for the bundles
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$PATH"
+          gnubin="$(brew --prefix gnu-tar 2>/dev/null || true)/libexec/gnubin"
+          if [[ "$(PATH="$gnubin:$PATH" tar --version 2>&1)" != "tar (GNU tar) "* ]]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install gnu-tar
+            gnubin="$(brew --prefix gnu-tar)/libexec/gnubin"
+          fi
+          if [[ "$(PATH="$gnubin:$PATH" tar --version 2>&1)" != "tar (GNU tar) "* ]]; then
+            echo "::error title=No GNU tar::$gnubin holds no GNU tar; the bundles are packed with GNU tar only."
+            exit 1
+          fi
+          echo "$gnubin" >> "$GITHUB_PATH"
+      - name: Import the Developer ID certificate
+        id: certificate
+        env:
+          MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          present=0
+          for name in MAC_CERTIFICATE_P12_BASE64 MAC_CERTIFICATE_PASSWORD; do
+            if [ -n "${!name}" ]; then present=$((present + 1)); fi
+          done
+          if [ "$present" -eq 0 ]; then
+            echo "::warning title=Unsigned macOS server bundles::Developer ID signing secrets are not configured; the bundles stay unsigned, as the app does."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$present" -ne 2 ]; then
+            echo "::error title=Incomplete macOS signing secrets::Configure both MAC_CERTIFICATE_* secrets or neither."
+            exit 1
+          fi
+          # The .p12 goes into a temporary keychain of this job (never the login keychain).
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          security delete-keychain "$keychain" 2>/dev/null || true
+          rm -f "$keychain"
+          keychain_password="$(openssl rand -base64 32)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          (umask 077; node -e 'process.stdout.write(Buffer.from(process.env.MAC_CERTIFICATE_P12_BASE64, "base64"))' \
+            > "$RUNNER_TEMP/developer-id.p12")
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$MAC_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          kc_real="$(cd "$(dirname "$keychain")" && pwd -P)/$(basename "$keychain")"
+          keep=("$kc_real")
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [ -n "$kc" ] || continue
+            [ "$kc" = "$keychain" ] && continue
+            [ "$kc" = "$kc_real" ] && continue
+            [ -e "$kc" ] || continue
+            keep+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keep[@]}"
+          identity="$(security find-identity -v -p codesigning "$kc_real" | awk '/"Developer ID Application: / { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            # Supply Apple's Developer ID G2 intermediate in the temporary keychain when the runner lacks it.
+            ca_cert="$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$ca_cert"
+            expected_sha256="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
+            actual_sha256="$(shasum -a 256 "$ca_cert" | awk '{ print $1 }')"
+            if [ "$actual_sha256" != "$expected_sha256" ]; then
+              rm -f "$ca_cert"
+              echo "::error title=Developer ID intermediate digest mismatch::Expected $expected_sha256, got $actual_sha256"
+              exit 1
+            fi
+            security import "$ca_cert" -k "$kc_real" -t cert -f x509
+            rm -f "$ca_cert"
+            identity="$(security find-identity -v -p codesigning "$kc_real" | awk '/"Developer ID Application: / { print $2; exit }')"
+          fi
+          if [ -z "$identity" ]; then
+            security find-identity -p codesigning "$kc_real" || true
+            echo "::error title=No valid Developer ID identity::No valid Developer ID Application identity found in $kc_real (missing Developer ID Certification Authority intermediate or expired certificate)."
+            exit 1
+          fi
+          {
+            echo "signed=true"
+            echo "keychain=$kc_real"
+            echo "identity=$identity"
+          } >> "$GITHUB_OUTPUT"
+      # codesign and tar only: nothing of the bundles runs while the keychain is there.
+      - name: Sign every Mach-O file of the macOS bundles
+        if: steps.certificate.outputs.signed == 'true'
+        env:
+          KEYCHAIN: ${{ steps.certificate.outputs.keychain }}
+          IDENTITY: ${{ steps.certificate.outputs.identity }}
+        run: |
+          node apps/desktop/scripts/sign-server-cores.mjs --server-cores=server-cores-in --out=server-cores-signed \
+            --identity="$IDENTITY" --keychain="$KEYCHAIN"
+      # Also when the import or the signing failed part-way: the keychain and the decoded certificate do not outlive the step
+      # that needed them.
+      - name: Delete the signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          security delete-keychain "$keychain" 2>/dev/null || true
+          rm -f "$keychain" "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "$kc" ] && [ "$kc" != "$keychain" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+      - name: Start the signed core of this runner's platform
+        if: steps.certificate.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/signed-core-home"
+          rm -rf "$home"
+          mkdir -p "$home"
+          trap 'rm -rf "$home"' EXIT
+          HOME="$home" EASYHUB_HOME="$home/.easyhub" \
+            node apps/desktop/scripts/sign-server-cores.mjs --start --server-cores=server-cores-signed
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-cores-darwin-signed
+          path: ${{ steps.certificate.outputs.signed == 'true' && 'server-cores-signed' || 'server-cores-in' }}
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+
+  assemble-server-cores:
+    name: assemble-server-cores
+    needs: [server-cores, sign-darwin]
+    if: inputs.sign_darwin
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: server-cores-linux
+          path: server-cores
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: server-cores-darwin-signed
+          path: server-cores
+      - name: Verify the assembled server set matches servers.json
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFile } from 'node:fs/promises';
+          import { join } from 'node:path';
+
+          const dir = 'server-cores';
+          const manifest = JSON.parse(await readFile(join(dir, 'servers.json'), 'utf8'));
+          const keys = Object.keys(manifest.binaries ?? {});
+          if (keys.length !== 4) throw new Error(`expected 4 server platforms in servers.json, got ${keys.join(', ')}`);
+          for (const [key, entry] of Object.entries(manifest.binaries)) {
+            const bytes = await readFile(join(dir, entry.bundle.asset));
+            if (bytes.length !== entry.bundle.size) {
+              throw new Error(`${key}: ${entry.bundle.asset} is ${bytes.length} bytes, manifest says ${entry.bundle.size}`);
+            }
+            const sha = createHash('sha256').update(bytes).digest('hex');
+            if (sha !== entry.bundle.sha256) {
+              throw new Error(`${key}: ${entry.bundle.asset} sha256 mismatch`);
+            }
+          }
+          console.log(`assembled ${keys.length} verified server bundles (${manifest.version} build ${manifest.build})`);
+          NODE
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-cores
+          path: server-cores
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+      # The manifest of that set by itself: a package carries nothing else of it, and the bundles are hundreds of megabytes
+      # a packaging runner would download only to read this file.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-cores-manifest
+          path: server-cores/servers.json
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}

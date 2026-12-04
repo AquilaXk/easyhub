@@ -1,0 +1,46 @@
+[package]
+name = "easyhub-office-author"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+# The DevTools client (`cdp`): one WebSocket to the shared render browser, plain `ws` on the loopback.
+futures = { workspace = true, features = ["std", "alloc"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "rt"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
+url = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-office-base = { workspace = true }
+easyhub-office-design = { workspace = true }
+easyhub-office-pdf = { workspace = true }
+easyhub-office-quality = { workspace = true }
+easyhub-raster = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+easyhub-ooxml = { workspace = true }
+easyhub-fonts = { workspace = true }
+tempfile = { workspace = true }
+easyhub-pdf = { workspace = true }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time", "net"] }
+# The live twin test starts the lane executors a route's file and image work runs on.
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-office-com = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }

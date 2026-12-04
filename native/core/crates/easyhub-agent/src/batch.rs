@@ -1,0 +1,1374 @@
+//! The tool batch of one assistant turn: the serial decision of what each call
+//! is (a guard's answer, a cached body, or a run), concurrent execution, the
+//! in-order recording that feeds the next decision, and the ordered commit.
+//!
+//! Decisions and recording are serial in call order, exactly as the model
+//! issued the calls: a guard sees every earlier call's recorded outcome. A
+//! decision waits for earlier outcomes only when they could change it, so
+//! independent calls still run together. Read-only calls may start while the
+//! provider is still streaming ([`Run::try_eager`]).
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use easyhub_core_api::domain::provider::Content;
+use easyhub_core_api::domain::provider::ToolCall;
+use easyhub_rt::TaskClass;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+
+use easyhub_core_api::domain::tool::ToolOutput;
+
+use crate::barriers::{invalidates_reuse, may_affect_read, uses_result_cache};
+use crate::env::GateCall;
+use crate::env::ReuseKind;
+use crate::env::ReuseWrite;
+use crate::env::RunEvent;
+use crate::env::or_cancelled;
+use crate::limits;
+use crate::message::AgentMessage;
+use crate::message::Source;
+use crate::message::ToolKind;
+use crate::native_search::{NativeDefinitions, parse_native_tool_search};
+use crate::run::AgentError;
+use crate::run::Run;
+use crate::tools::CallEnv;
+use crate::tools::CallFuture;
+use crate::tools::Earlier;
+use crate::tools::Executed;
+use crate::tools::Projection;
+use crate::tools::ToolSet;
+use crate::tools::arg_shape;
+use crate::tools::failure_signature;
+use crate::tools::intra_turn_duplicates;
+use easyhub_core_api::domain::common::AbsPath;
+
+/// A call started while the response streams.
+pub(crate) struct EagerStarted {
+    id: String,
+    read_only: bool,
+    /// The earlier calls that had not finished when this read started and may change what it reads.
+    behind: Vec<String>,
+}
+
+/// A successfully executed tool that represents real edit or progress.
+/// A result a tool marked partial (`meta.complete == false`: a federated
+/// section failed or a cap cut the scan) must never be reused; a tool that says
+/// nothing is whole.
+fn output_is_complete(output: &ToolOutput) -> bool {
+    output.meta.as_ref().and_then(|meta| meta.get("complete")).and_then(|complete| complete.as_bool()).unwrap_or(true)
+}
+
+/// The `meta` object a tool left for the call's trace row under `key`.
+fn output_meta(output: Option<&ToolOutput>, key: &str) -> Option<serde_json::Value> {
+    output?.meta.as_ref()?.get(key).cloned()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EditGroupState {
+    pub(crate) total: u32,
+    pub(crate) done: u32,
+    pub(crate) skip: u32,
+}
+
+pub(crate) type EditGroup = Arc<Mutex<EditGroupState>>;
+/// The result-reuse writes, the outputs and the reuse kinds of a batch's calls, each by call index.
+type CacheRefs<'a> = (&'a mut [Option<Box<dyn ReuseWrite>>], &'a [Option<ToolOutput>], &'a [Option<ReuseKind>]);
+
+/// A streamed edit's group retry and its place at the file lock. The retry reaches the lock once the
+/// batch is at the call (every call before it collected) and the streamed run has settled as ambiguous, whichever comes later:
+/// the same-file edit that settlement lets go reaches the lock first, unless the batch was already waiting
+/// for the call, whose resumption is queued ahead of that edit's barrier.
+pub(crate) struct Settle {
+    /// The call's file (`None`: not an edit, or one that names no file).
+    key: Option<String>,
+    locks: crate::barriers::EditLocks,
+    /// The batch is at the call and its group has occurrences left.
+    retry_due: bool,
+    /// The streamed run settled as an ambiguous edit.
+    ambiguous: bool,
+    /// The retry's place at the lock, once it reached it.
+    turn: Option<crate::barriers::EditTurn>,
+    /// Whether this run's result is the one to keep for the call ([`Standing`]).
+    standing: Standing,
+    /// The result this run told while its standing was undecided, held for the batch's decision.
+    held: Option<AgentMessage>,
+}
+
+/// Whether a streamed run's result is the one a host keeps for its call until the call's row commits (it recovers the
+/// call by it): a read from before a change that may affect it must not be recovered as the read after it. The batch
+/// decides it, where it decides whether it takes the run's result or runs the call again (`kept` in
+/// [`Run::process_tool_batch`]), from the calls before it that run, or answers the call without it ([`Run::pass`]). A
+/// call the stream handed over behind a call that may change what it reads is undecided until then: whether that call
+/// runs at all is the batch's to say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The call's result: told as its early result.
+    Kept,
+    /// Not known yet: told as settled, and held.
+    Undecided,
+    /// The batch runs the call again or answers it without a run: told as settled, and nothing more.
+    Superseded,
+}
+
+pub(crate) type SettleSlot = Arc<Mutex<Settle>>;
+
+impl Settle {
+    fn reach_lock(&mut self, st: &mut crate::barriers::LockState) {
+        if self.retry_due
+            && self.ambiguous
+            && self.turn.is_none()
+            && let Some(key) = &self.key
+        {
+            self.turn = Some(st.take(key));
+        }
+    }
+}
+
+/// Settles a streamed call when its task ends, by finishing or by being dropped (a cancel, a panic), before its barrier
+/// lets the calls behind it go.
+struct Settler {
+    id: String,
+    slot: SettleSlot,
+    /// The run settled as an ambiguous edit.
+    ambiguous: bool,
+    finished: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for Settler {
+    fn drop(&mut self) {
+        {
+            let mut s = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.ambiguous = self.ambiguous;
+            let locks = s.locks.clone();
+            // The retry's place (when the batch already waits for the call) and the places of the edits the barrier is about
+            // to let go are taken here, in one step, before `finished` wakes them (`EditLocks::settle`).
+            locks.settle(&self.id, |st| s.reach_lock(st));
+        }
+        self.finished.send_replace(true);
+    }
+}
+
+/// One assistant turn issuing N `edit` calls with the same file and
+/// `old_string` (not replace-all) and N distinct `new_string`s is
+/// unambiguous as a whole: the k-th call takes the k-th occurrence. Members
+/// run in order; an ambiguity-rejected member re-runs once with the remaining
+/// count.
+pub(crate) fn edit_groups(calls: &[ToolCall]) -> HashMap<String, EditGroup> {
+    let mut counts: HashMap<String, (u32, HashSet<String>)> = HashMap::new();
+    for call in calls.iter().filter(|c| c.name == "edit") {
+        let Some(a) = call.arguments.as_object() else {
+            continue;
+        };
+        let (Some(file), Some(old)) = (a.get("file_path").and_then(|v| v.as_str()), a.get("old_string").and_then(|v| v.as_str())) else {
+            continue;
+        };
+        let replace_all = match a.get("replace_all") {
+            Some(v) => v.as_bool() == Some(true) || v.to_string().trim_matches('"').eq_ignore_ascii_case("true"),
+            None => false,
+        };
+        if old.is_empty() || replace_all {
+            continue;
+        }
+        let entry = counts.entry(format!("{file}\u{0}{old}")).or_default();
+        entry.0 += 1;
+        entry.1.insert(a.get("new_string").and_then(|v| v.as_str()).unwrap_or("").to_owned());
+    }
+    counts
+        .into_iter()
+        .filter(|(_, (total, news))| *total >= 2 && news.len() as u32 == *total)
+        .map(|(key, (total, _))| (key, Arc::new(Mutex::new(EditGroupState { total, done: 0, skip: 0 }))))
+        .collect()
+}
+
+fn introduced_occurrences(call: &ToolCall) -> u32 {
+    let Some(a) = call.arguments.as_object() else {
+        return 0;
+    };
+    let (Some(old), Some(new)) =
+        (a.get("old_string").or_else(|| a.get("old_str")).and_then(|v| v.as_str()), a.get("new_string").or_else(|| a.get("new_str")).and_then(|v| v.as_str()))
+    else {
+        return 0;
+    };
+    if old.is_empty() { 0 } else { new.matches(old).count() as u32 }
+}
+
+/// What the repeat guards know a call by: its normalized failure signature and its argument shape.
+fn guard_keys(call: &ToolCall, cwd: &std::path::Path) -> (String, String) {
+    (failure_signature(&call.name, &call.arguments, cwd), format!("{}:{}", call.name, arg_shape(&call.arguments)))
+}
+
+fn edit_key(call: &ToolCall) -> Option<String> {
+    if call.name != "edit" {
+        return None;
+    }
+    let a = call.arguments.as_object()?;
+    Some(format!("{}\u{0}{}", a.get("file_path")?.as_str()?, a.get("old_string")?.as_str()?))
+}
+
+async fn run_one(call: ToolCall, env: Arc<CallEnv>, cwd: AbsPath, group: Option<EditGroup>, dispatch_started_at: Option<i64>) -> Executed {
+    let initial = group.as_ref().and_then(|g| {
+        let g = g.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = g.total.saturating_sub(g.done);
+        (remaining >= 1 && g.skip > 0).then_some(easyhub_core_api::domain::tool::EditOccurrence { expected: remaining, skip: g.skip })
+    });
+    let executed = crate::tools::execute_call_at(call.clone(), Arc::clone(&env), cwd, initial, dispatch_started_at, None).await;
+    if initial.is_some() {
+        if !executed.failed
+            && let Some(group) = group
+        {
+            let introduced = introduced_occurrences(&call);
+            let mut g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.done += 1;
+            g.skip = g.skip.saturating_add(introduced);
+        }
+        return executed;
+    }
+    retry_in_group(call, env, group, executed).await
+}
+
+/// The group retry of an ambiguous edit, run after a call's result is in, whether it ran in the batch or
+/// streamed ahead of it.
+pub(crate) async fn retry_in_group(call: ToolCall, env: Arc<CallEnv>, group: Option<EditGroup>, mut executed: Executed) -> Executed {
+    let Some(group) = group else {
+        return executed;
+    };
+    let (remaining, skip) = {
+        let g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (g.total.saturating_sub(g.done), g.skip)
+    };
+    let introduced = introduced_occurrences(&call);
+    if remaining >= 1 && executed.conflict {
+        let occurrence = (remaining >= 2 || skip > 0).then_some(easyhub_core_api::domain::tool::EditOccurrence { expected: remaining, skip });
+        let rerun = crate::tools::execute_call_occupying(call, env, occurrence).await;
+        let intervals: Vec<(i64, i64)> = executed.intervals().into_iter().chain(rerun.intervals()).collect();
+        let span = executed.tool_ms + rerun.tool_ms;
+        executed = rerun;
+        executed.tool_ms = span;
+        executed.execution_intervals = intervals;
+    }
+    if !executed.failed {
+        let mut g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.done += 1;
+        g.skip = g.skip.saturating_add(introduced);
+    }
+    executed
+}
+
+/// Explains a same-response `old_string not found` failure when an earlier succeeded edit to the
+/// same file in this batch had the target text before it ran.
+fn annotate_prior_edit_miss(call: &ToolCall, message: &mut AgentMessage, history: &[(usize, Arc<String>)]) -> bool {
+    let Content::Text(text) = &message.message.content else {
+        return false;
+    };
+    if !text.contains("old_string not found") {
+        return false;
+    }
+    let Some(old) = call.arguments.get("old_string").or_else(|| call.arguments.get("old_str")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let norm_old = old.replace("\r\n", "\n").replace('\r', "\n");
+    for (edit_num, before) in history.iter().rev() {
+        let norm_before = before.replace("\r\n", "\n").replace('\r', "\n");
+        let Some(at) = norm_before.find(&norm_old) else {
+            continue;
+        };
+        let start_line = norm_before[..at].matches('\n').count() + 1;
+        let span_breaks = norm_old.strip_suffix('\n').unwrap_or(&norm_old).matches('\n').count();
+        let end_line = start_line + span_breaks;
+        let range = if start_line == end_line { format!("line {start_line}") } else { format!("lines {start_line}\u{2013}{end_line}") };
+        let lines: Vec<&str> = norm_before.split('\n').collect();
+        let ex_start = (start_line - 1).saturating_sub(3);
+        let ex_end = lines.len().min(ex_start.saturating_add(10));
+        let mut rows: Vec<String> = Vec::new();
+        let mut chars = 0usize;
+        for raw in lines.get(ex_start..ex_end).unwrap_or_default() {
+            let shown = if easyhub_js::utf16_len(raw) > 240 { format!("{}…", easyhub_js::slice_utf16(raw, 240)) } else { (*raw).to_owned() };
+            chars += easyhub_js::utf16_len(&shown) + 1;
+            if chars > 3000 {
+                rows.push("…".to_owned());
+                break;
+            }
+            rows.push(shown);
+        }
+        let excerpt = if rows.is_empty() {
+            String::new()
+        } else {
+            format!("\ntext before edit #{edit_num} (lines {}-{}):\n{}", ex_start + 1, ex_start + rows.len(), rows.join("\n"))
+        };
+        let note = format!("matches the text before edit #{edit_num} of this response ({range})");
+        let updated = match text.split_once('\n') {
+            Some((head, tail)) => match head.strip_suffix(')') {
+                Some(prefix) => format!("{prefix} — {note}){excerpt}\n{tail}"),
+                None => format!("{head} ({note}){excerpt}\n{tail}"),
+            },
+            None => match text.strip_suffix(')') {
+                Some(prefix) => format!("{prefix} — {note}){excerpt}"),
+                None => format!("{text} ({note}){excerpt}"),
+            },
+        };
+        message.message.content = Content::Text(updated.into());
+        return true;
+    }
+    false
+}
+
+/// The trace kind of a tool: the skill tools, then `apply_patch` / `code_graph` (builtin), the `mcp__`
+/// prefix, a tool the session runs that is not a builtin (an internal tool, as `browser` reached through
+/// the registry), else builtin.
+fn trace_tool_kind(tools: &ToolSet, name: &str) -> &'static str {
+    if matches!(name, "Skill" | "skills_list" | "skill_view") {
+        "skill"
+    } else if matches!(name, "apply_patch" | "code_graph") {
+        "builtin"
+    } else if name.starts_with("mcp__") {
+        "mcp"
+    } else if tools.resolve(name).is_some() && !tools.builtin_names().contains(&name) {
+        "internal"
+    } else {
+        "builtin"
+    }
+}
+
+#[allow(clippy::large_enum_variant, reason = "a short-lived per-call decision; the skip message is moved out once")]
+enum Decision {
+    Skip(AgentMessage),
+    Run,
+}
+
+/// Of these tools only the first call of an assistant turn runs. A constant of the loop, not a setting.
+pub(crate) fn is_single_call_per_turn_tool(name: &str) -> bool {
+    name == "computer"
+}
+
+/// For each call of a one-per-turn tool after the first of its turn, that first call's id.
+fn single_call_firsts(calls: &[ToolCall]) -> Vec<Option<String>> {
+    let mut firsts: HashMap<String, String> = HashMap::new();
+    calls
+        .iter()
+        .map(|call| {
+            if call.id.is_empty() || !is_single_call_per_turn_tool(&call.name) {
+                return None;
+            }
+            match firsts.get(&call.name) {
+                None => {
+                    firsts.insert(call.name.clone(), call.id.clone());
+                    None
+                }
+                Some(first) => Some(first.clone()),
+            }
+        })
+        .collect()
+}
+
+/// A step's calls as the batch judges them, from its first call: the execution view ([`Run::execution_view`]) with each
+/// call's bridging and `call_tool` refusal, each call's identical twin before it, the first call of its one-per-turn tool, and
+/// whether it can fail validation, judged once when first asked.
+pub(crate) struct StepCalls {
+    calls: Vec<ToolCall>,
+    bridged: Vec<bool>,
+    unprojected: Vec<Option<String>>,
+    dups: HashMap<usize, String>,
+    single_of: Vec<Option<String>>,
+    malformed: Vec<std::sync::OnceLock<bool>>,
+}
+
+impl StepCalls {
+    pub(crate) fn projected_name(&self, i: usize) -> Option<&str> {
+        self.calls.get(i).map(|call| call.name.as_str())
+    }
+}
+
+/// What the batch has made of a step's calls: the repeat guards hold the outcomes of the calls before `recorded`, and `runs`
+/// says of each call the batch has decided whether it runs. A step still streaming has neither.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Decided<'a> {
+    recorded: usize,
+    runs: &'a [Option<bool>],
+    finished: &'a [bool],
+}
+
+impl Decided<'_> {
+    fn of(&self, i: usize) -> Option<bool> {
+        self.runs.get(i).copied().flatten()
+    }
+
+    fn is_finished(&self, i: usize) -> bool {
+        i < self.recorded || self.finished.get(i).copied().unwrap_or(false)
+    }
+}
+
+impl Run {
+    /// The step of `wire_calls`, from its first call, as the batch judges it.
+    pub(crate) fn step_calls(&self, wire_calls: &[ToolCall]) -> StepCalls {
+        let (calls, bridged, unprojected) = self.execution_view(wire_calls);
+        let dups = intra_turn_duplicates(&calls, &self.tools);
+        let single_of = single_call_firsts(&calls);
+        let malformed = std::iter::repeat_with(std::sync::OnceLock::new).take(calls.len()).collect();
+        StepCalls { calls, bridged, unprojected, dups, single_of, malformed }
+    }
+
+    /// Whether the call `i` of `step` can record a failed validation ([`crate::tools::ToolSet::may_fail_validation`]).
+    fn malformed(&self, step: &StepCalls, i: usize) -> bool {
+        *step.malformed[i].get_or_init(|| self.tools.may_fail_validation(&step.calls[i]))
+    }
+
+    /// Whether `call` only reads: a read-only call, or one the result cache serves.
+    fn read_like(&self, call: &ToolCall) -> bool {
+        self.tools.call_read_only(&call.name, &call.arguments) || uses_result_cache(&call.name)
+    }
+
+    /// Whether the earlier call `writer` may change what the read `reader` observes: a workspace write what its targets may
+    /// overlap ([`may_affect_read`]); any other write what a call of a tool with writing calls of its own reads, and nothing
+    /// a tool that declares every call read-only reads.
+    fn may_change_read(&self, writer: &ToolCall, reader: &ToolCall, cwd: &std::path::Path) -> bool {
+        if invalidates_reuse(&writer.name, &writer.arguments) {
+            return may_affect_read(&writer.name, &writer.arguments, &reader.name, &reader.arguments, cwd);
+        }
+        !self.tools.call_read_only(&writer.name, &writer.arguments) && !self.tools.declares_read_only(&reader.name) && !uses_result_cache(&reader.name)
+    }
+
+    /// The batch answered the call `id` with `answer`, without its run: no retry is due and a place the retry took is given
+    /// up. A run the stream started for it is not its result: what that run told is taken back for the answer, and what it
+    /// tells later is told superseded.
+    fn pass(&self, id: &str, answer: &AgentMessage) {
+        let Some(slot) = self.eager_settles.get(id) else { return };
+        let mut s = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.retry_due = false;
+        s.turn = None;
+        s.standing = Standing::Superseded;
+        s.held = None;
+        self.step.end_call(id);
+        self.env.observer.early_result_replaced(self.env.observer.send_generation(), id, Some(answer.clone()));
+    }
+
+    /// The batch is at `call`: its group retry is due if its group has occurrences left.
+    pub(crate) fn reach_call(&self, call: &ToolCall, groups: &HashMap<String, EditGroup>) {
+        if let Some(slot) = self.eager_settles.get(&call.id) {
+            let due = edit_key(call).and_then(|k| groups.get(&k)).is_some_and(|g| {
+                let g = g.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.total > g.done
+            });
+            let mut s = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.retry_due = due;
+            let locks = s.locks.clone();
+            locks.with(|st| s.reach_lock(st));
+        }
+    }
+
+    pub(crate) fn call_env(&self) -> Arc<CallEnv> {
+        let mut tool_env = self.tool_env.clone();
+        tool_env.progress = self.step.sink();
+        Arc::new(CallEnv {
+            reuse: self.env.reuse.clone(),
+            tools: self.tools.clone(),
+            gate: Arc::clone(&self.env.gate),
+            hooks: self.env.hooks.clone(),
+            observer: Arc::clone(&self.env.observer),
+            guards: Arc::clone(&self.env.guards),
+            tool_env,
+            live_cwd: self.config.live_cwd.clone(),
+            cancel: self.cancel.clone(),
+            signal: self.config.signal.clone().unwrap_or_else(|| crate::cancel::Cancel::from_token(&self.cancel)),
+            clock: Arc::clone(&self.env.clock),
+            mcp: self.env.mcp.clone(),
+            prepared: false,
+            bypass_reuse: false,
+            outside: self.outside,
+            answer_by: self.answer_by.clone(),
+            native_pdf: self.provider.native_pdf(),
+            sees_images: self.config.vision.as_ref().is_none_or(|vision| vision.sees_images(self.provider.id().as_str(), &self.model)),
+            computer_coordinate_space: self
+                .computer_coordinate_space
+                .unwrap_or_else(|| self.provider.computer_coordinate_space(self.served_model.as_deref().unwrap_or(&self.model))),
+        })
+    }
+
+    /// The session's folder now, else the turn's.
+    pub(crate) fn live_cwd(&self) -> AbsPath {
+        self.config.live_cwd.as_ref().and_then(|live| live()).unwrap_or_else(|| self.tool_env.cwd.clone())
+    }
+
+    fn cwd_now(&self) -> std::path::PathBuf {
+        self.live_cwd().as_path().to_path_buf()
+    }
+
+    /// Whether an earlier call of `step` that may run and invalidate result reuse has not yet finished.
+    fn has_unfinished_reuse_invalidator(&self, step: &StepCalls, decided: Decided<'_>, k: usize) -> bool {
+        (0..k).any(|i| {
+            !decided.is_finished(i)
+                && decided.of(i) != Some(false)
+                && !matches!(self.prejudge(step, i), Some(Decision::Skip(_)))
+                && invalidates_reuse(&step.calls[i].name, &step.calls[i].arguments)
+        })
+    }
+
+    /// Whether the call `i` of `step` has finished: its outcome is in, or its early run settled for good.
+    fn has_finished(&self, step: &StepCalls, decided: Decided<'_>, i: usize) -> bool {
+        decided.is_finished(i) || self.settled_early(&step.calls[i].id)
+    }
+
+    /// Whether the early run of the call `id` settled for good: it settled, and not as an ambiguous edit, which its edit
+    /// group may run again.
+    fn settled_early(&self, id: &str) -> bool {
+        self.barriers.finished(id) && !self.eager_settles.get(id).is_some_and(|slot| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ambiguous)
+    }
+
+    /// The earlier calls of `step` that may run, have not finished, and may change what the read-type call `k` reads: a
+    /// run of `k` started now reads from before them.
+    fn behind_affecting_change(&self, step: &StepCalls, decided: Decided<'_>, k: usize, cwd: &std::path::Path) -> Vec<String> {
+        let call = &step.calls[k];
+        if !self.read_like(call) {
+            return Vec::new();
+        }
+        (0..k)
+            .filter(|&i| decided.of(i) != Some(false) && !self.has_finished(step, decided, i) && self.may_change_read(&step.calls[i], call, cwd))
+            .map(|i| step.calls[i].id.clone())
+            .collect()
+    }
+
+    /// The call `k` of `step` as it will run (a `call_tool` as its target) when nothing in the batch could answer it
+    /// differently: no limit, no answer the batch gives it before the repeat guards ([`Self::prejudge`]), no twin, receipt
+    /// or cached body, and no repeat guard that could answer it. For a read that is a guard refusing it now: a read started
+    /// early leaves nothing behind but a result the batch takes back when it answers the call ([`Self::pass`]). For any
+    /// other call it is a guard answering it in any state the calls before it can leave, as the batch has `decided` them or
+    /// will decide them by its rules, and a changing call before it that may still start ([`Self::clears_the_way`]): changing
+    /// calls start in call order, each with every changing call before it in the barriers it waits on. `None` leaves it to the
+    /// serial batch.
+    async fn admit_eager(&self, step: &StepCalls, k: usize, decided: Decided<'_>, cwd: &AbsPath, bypass_reuse: bool) -> Option<ToolCall> {
+        let call = &step.calls[k];
+        if self.turn_limit_noticed
+            || self.config.limits.is_some_and(|l| l.max_tool_calls.is_some() || l.wrap_up_at_ms.is_some())
+            || call.id.is_empty()
+            || self.eager_started.iter().any(|e| e.id == call.id)
+            || decided.of(k) == Some(false)
+            || step.dups.contains_key(&k)
+            || step.unprojected[k].is_some()
+            || crate::tools::is_invalid_args_marker(&call.arguments)
+        {
+            return None;
+        }
+        let name = &call.name;
+        let changes = !self.read_like(call);
+        if (uses_result_cache(name) && self.barriers.has_reuse_invalidator_for(name, &call.arguments, cwd.as_path(), |id| self.settled_early(id)))
+            || (changes && !(0..k).all(|i| self.clears_the_way(step, decided, i)))
+        {
+            return None;
+        }
+        self.env.gate.refresh_policy(&GateCall::new(name.clone(), call.arguments.clone())).await;
+        if self.prejudge(step, k).is_some() {
+            return None;
+        }
+        let earlier = if changes { self.unrecorded(step, decided, k, cwd.as_path()) } else { Vec::new() };
+        let (sig, shape_sig) = guard_keys(call, cwd.as_path());
+        if self.with_repeat_ref(|repeat| repeat.could_answer(&earlier, &sig, &shape_sig)) {
+            return None;
+        }
+        let dedup = self.tools.dedup_eligible(name, &call.arguments) && (step.bridged[k] || self.tools.get(name).is_some());
+        if !bypass_reuse
+            && (dedup || uses_result_cache(name))
+            && let Some(reuse) = self.env.reuse.clone()
+            && let Some(invocation) = self.tools.reuse_invocation(call)
+            && reuse.has_candidate(&invocation, cwd.as_path()).await
+        {
+            return None;
+        }
+        Some(call.clone())
+    }
+
+    /// Whether the call `i` of `step` lets a changing call after it start: it is a read, its run is in the barriers (started
+    /// early), its outcome is recorded, or the batch decided not to run it.
+    fn clears_the_way(&self, step: &StepCalls, decided: Decided<'_>, i: usize) -> bool {
+        let call = &step.calls[i];
+        self.read_like(call) || i < decided.recorded || decided.of(i) == Some(false) || self.eager_started.iter().any(|e| e.id == call.id)
+    }
+
+    /// Starts the call `k` of `step` (`call` as the wire carries it) ahead of the batch's decision, as the provider streams
+    /// it or as the batch starts what it decided, when [`Self::admit_eager`] admits it. A call that did not start here is
+    /// decided by the serial batch. `cwd` is the session's folder the caller read for this start: the calls one start takes
+    /// together are prepared in order from one read, so a sibling's Project switch landing meanwhile moves none of them.
+    pub(crate) async fn try_eager(
+        &mut self,
+        call: &ToolCall,
+        cwd: &AbsPath,
+        step: &StepCalls,
+        k: usize,
+        decided: Decided<'_>,
+        dispatch_started_at: Option<i64>,
+    ) {
+        let queued_at = dispatch_started_at.unwrap_or_else(|| self.env.clock.now_ms());
+        let behind = self.behind_affecting_change(step, decided, k, cwd.as_path());
+        let bypass_reuse = self.has_unfinished_reuse_invalidator(step, decided, k);
+        let Some(exec) = self.admit_eager(step, k, decided, cwd, bypass_reuse).await else { return };
+        let name = exec.name.clone();
+        let read_only = self.read_like(&exec);
+        let mut env = self.call_env();
+        let id = call.id.clone();
+        let (observer, early_id) = (Arc::clone(&self.env.observer), id.clone());
+        let generation = observer.send_generation();
+        let start_cwd = cwd.clone();
+        let cwd = cwd.as_path().to_path_buf();
+        let preceding = self.barriers.preceding_for(&name, &exec.arguments, &cwd);
+        if preceding.none()
+            && let Some(mcp) = &self.env.mcp
+            && crate::env::or_cancelled(&self.cancel, mcp.refresh()).await.is_some()
+        {
+            Arc::get_mut(&mut env).expect("a call's own environment").prepared = true;
+        }
+        if bypass_reuse {
+            Arc::get_mut(&mut env).expect("a call's own environment").bypass_reuse = true;
+        }
+        let waits = !preceding.ids().is_empty();
+        let (finished, done) = tokio::sync::watch::channel(false);
+        let key = crate::barriers::is_edit(&name).then(|| crate::barriers::edit_path_key(&exec.arguments, &cwd)).flatten();
+        let locks = self.barriers.locks.clone();
+        // Begun here, not where its tool starts, so the batch can end it for a run it does not take.
+        let execution = crate::execution::Execution::start(&env.tool_env.progress, &id);
+        let slot: SettleSlot = Arc::new(Mutex::new(Settle {
+            key: key.clone(),
+            locks: locks.clone(),
+            retry_due: false,
+            ambiguous: false,
+            turn: None,
+            standing: if behind.is_empty() { Standing::Kept } else { Standing::Undecided },
+            held: None,
+        }));
+        self.eager_settles.insert(id.clone(), Arc::clone(&slot));
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.barriers.register(&id, &name, &exec.arguments, &cwd, done, failed.clone());
+        let place = key.as_deref().map(|key| locks.enqueue(key, preceding.ids()));
+        let mut settler = Settler { id: id.clone(), slot, ambiguous: false, finished };
+        let mut gate = self.settle_gate.subscribe();
+        let identity = self.trace_identity();
+        let handle = easyhub_rt::spawn("agent.eager", TaskClass::Work, async move {
+            let executed = match preceding.wait(&exec.name).await {
+                Some(text) => crate::tools::stamp_timing(Executed::skipped(&exec.id, text), queued_at, env.clock.as_ref()),
+                None => {
+                    #[cfg(feature = "test-support")]
+                    if let Some(key) = &key {
+                        crate::test_hooks::edit_start(key, &exec.id).await;
+                    }
+                    let mut turn = place.map(|place| {
+                        place.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().expect("the settlement that let the edit go handed it its place")
+                    });
+                    if let Some(turn) = &mut turn {
+                        turn.ready().await;
+                    }
+                    let cwd = if waits { env.cwd_now() } else { start_cwd };
+                    crate::tools::execute_call_at(exec, env, cwd, None, Some(queued_at), Some(execution)).await
+                }
+            };
+            if executed.conflict {
+                #[cfg(feature = "test-support")]
+                if let Some(key) = &key {
+                    crate::test_hooks::at_gate(key, &early_id, *gate.borrow());
+                }
+                // A closed gate: the run is gone, and nothing waits for the order.
+                let _ = gate.wait_for(|open| *open).await;
+            }
+            failed.store(executed.failed, std::sync::atomic::Ordering::Release);
+            // The instant this streamed call settles, whatever consumes it later (call order) or nothing does.
+            easyhub_rt::turn_trace!("[turn] {identity} phase=tool-finished call={early_id} failed={} tool_ms={}", executed.failed, executed.tool_ms);
+            if executed.cache_hit.is_none() {
+                // Held across the notice: the batch decides the run's standing, and acts on what this run told, in one
+                // step, so a notice is told under the standing it has.
+                let mut slot = settler.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let result = early_result(&early_id, &executed);
+                match slot.standing {
+                    Standing::Kept => observer.early_result_of(generation, result),
+                    Standing::Undecided => {
+                        slot.held = Some(result.clone());
+                        observer.early_result_superseded(generation, result);
+                    }
+                    Standing::Superseded => observer.early_result_superseded(generation, result),
+                }
+            }
+            settler.ambiguous = executed.conflict;
+            drop(settler);
+            executed
+        });
+        self.eager_started.push(EagerStarted { id: id.clone(), read_only, behind });
+        self.eager.insert(id, handle);
+    }
+
+    /// Eager results of a dead attempt are dropped before the next attempt. A read is wound down; a write that started
+    /// is not stopped (its cancel token ends it with the run).
+    pub(crate) fn drop_eager(&mut self) {
+        self.settle_gate.send_replace(true);
+        for (id, handle) in self.eager.drain() {
+            if self.eager_started.iter().any(|e| e.id == id && e.read_only) {
+                handle.abort();
+            }
+        }
+        self.next_step();
+        self.eager_settles.clear();
+        self.eager_started.clear();
+        self.barriers.clear();
+        self.streamed_ids.clear();
+    }
+
+    /// The batch is over, or its turn was cancelled. A started call no listed call consumed (the provider ran a
+    /// text-recovered call and then returned the native call that repeats it, or the cancel ended the batch first) is
+    /// left to finish and tell the host it settled; its result is never stored.
+    fn release_eager(&mut self) {
+        self.settle_gate.send_replace(true);
+        self.eager.clear();
+        self.next_step();
+        self.eager_settles.clear();
+        self.eager_started.clear();
+        self.barriers.clear();
+        self.streamed_ids.clear();
+    }
+
+    /// The step is over: what its calls' runs still going report is no call's, and the next step's calls report anew.
+    fn next_step(&mut self) {
+        self.step = crate::execution::Step::over(&self.tool_env.progress, &self.cancel);
+    }
+
+    /// The response's final call list is `listed`: a streamed call it leaves out is no call of the turn's (no listed call
+    /// consumes its run, which goes on), so what that run reports is no call's from now.
+    pub(crate) fn give_up_unlisted(&self, listed: &[ToolCall]) {
+        for id in self.eager_settles.keys().filter(|id| !listed.iter().any(|call| call.id == **id)) {
+            self.step.end_call(id);
+        }
+    }
+
+    /// Whether the stream of the request in flight handed this complete call over, admitted for an eager run or not.
+    pub(crate) fn stream_dispatched(&self, id: &str) -> bool {
+        self.streamed_ids.contains(id)
+    }
+
+    /// What the call `j` of `step` is: surface denial, one-per-turn tools, intra-turn twin and repeat-failure guards. The
+    /// guards answer it only when they hold every earlier outcome (`settled`); before that the batch decides it only once no
+    /// state the earlier calls can leave lets a guard answer it, so it runs.
+    async fn decide(&mut self, step: &StepCalls, j: usize, sig: &str, shape_sig: &str, settled: bool) -> Decision {
+        let call = &step.calls[j];
+        if step.unprojected[j].is_none() && !crate::tools::is_invalid_args_marker(&call.arguments) {
+            self.env.gate.refresh_policy(&GateCall::new(call.name.clone(), call.arguments.clone())).await;
+        }
+        if let Some(decision) = self.prejudge(step, j) {
+            return decision;
+        }
+        if !settled {
+            return Decision::Run;
+        }
+        match self.with_repeat(|repeat| repeat.skip(&call.name, sig, shape_sig)) {
+            Some(text) => Decision::Skip(AgentMessage::tool_text(&call.id, text, ToolKind::Error)),
+            None => Decision::Run,
+        }
+    }
+
+    /// What the batch makes of the call `i` of `step` before the repeat guards are asked, whatever the outcomes before it:
+    /// an answer without a run, a run no guard is asked about, or `None` when the guards judge it next. The gate reads the
+    /// policy as last refreshed.
+    fn prejudge(&self, step: &StepCalls, i: usize) -> Option<Decision> {
+        let call = &step.calls[i];
+        // A `call_tool` that names no tool answers its wire id with the bridge error; it never meets a guard.
+        if let Some(text) = &step.unprojected[i] {
+            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, text.clone(), ToolKind::Error)));
+        }
+        if crate::tools::is_invalid_args_marker(&call.arguments) {
+            return Some(Decision::Run);
+        }
+        if let Some(text) = self.env.gate.pre_dispatch_deny(&GateCall::new(call.name.clone(), call.arguments.clone())) {
+            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, text, ToolKind::Error)));
+        }
+        if let Some(first) = &step.single_of[i] {
+            return Some(Decision::Skip(AgentMessage::tool_text(
+                &call.id,
+                format!(
+                    "[computer-call-cardinality] Only the first Computer Use call in an assistant turn is executed (tool_use_id={first}). This call was not executed. Inspect the first call's fresh result, then issue at most one next computer call; use sequence only for a deterministic same-window focus chain."
+                ),
+                ToolKind::Error,
+            )));
+        }
+        if let Some(why) = self.dropped_tools.get(&call.name) {
+            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, format!("Error: {why}"), ToolKind::Error)));
+        }
+        if let Some(first) = step.dups.get(&i)
+            && !uses_result_cache(&call.name)
+        {
+            return Some(Decision::Skip(AgentMessage::tool_text(
+                &call.id,
+                format!(
+                    "[intra-turn-dedup] identical read-only `{}` call was already executed in this same assistant turn as tool_use_id={first}. The first call's tool_result is in context immediately above; skipping re-execution to save tokens. If you needed a different slice of the file, narrow the next call (different path / offset / limit / pattern) so it has a distinct signature.",
+                    call.name
+                ),
+                ToolKind::Skipped,
+            )));
+        }
+        None
+    }
+
+    /// How the repeat guards will meet the calls of `step` from `decided.recorded` up to `k`, whose outcomes they do not hold
+    /// yet: a call the batch decided as it decided it, any other as the batch's rules make it before the guards are asked.
+    fn unrecorded(&self, step: &StepCalls, decided: Decided<'_>, k: usize, cwd: &std::path::Path) -> Vec<Earlier> {
+        (decided.recorded..k)
+            .map(|i| {
+                let guarded = match decided.of(i).or_else(|| self.prejudge(step, i).map(|decision| matches!(decision, Decision::Run))) {
+                    Some(false) => return Earlier::Unrun,
+                    Some(true) => false,
+                    None => true,
+                };
+                let (sig, shape_sig) = guard_keys(&step.calls[i], cwd);
+                Earlier::Runs { sig, shape_sig, guarded, malformed: self.malformed(step, i) }
+            })
+            .collect()
+    }
+
+    /// A failed executed call keeps its FULL command text in the stored assistant turn, so the model
+    /// retries against its own draft and not the compaction marker.
+    fn restore_failed_call_body(&mut self, wire_calls: &[ToolCall], call_id: &str) {
+        if let Some(assistant) = self.messages.iter_mut().rev().find(|m| m.tool_calls().iter().any(|call| call.id == call_id)) {
+            crate::stored_args::restore_call_body(assistant, wire_calls, call_id);
+        }
+    }
+
+    /// Bookkeeping once a call has its result, in call order; only a `malformed` call records a failed validation.
+    /// Returns whether the body is a cache candidate (stored after the batch's
+    /// budgets, so cache and transcript receive the same body).
+    fn record_executed(&mut self, executed: &Executed, sigs: (String, String), malformed: bool, later_mutation: bool) -> bool {
+        self.with_repeat(|repeat| repeat.record(executed.failed, sigs.0, sigs.1, executed.arg_failure && malformed));
+        // A body that predates a later mutation of the batch is not cached.
+        executed.reuse_write.is_some()
+            && !executed.failed
+            && executed.cache_hit.is_none()
+            && !later_mutation
+            && executed.output.as_ref().is_none_or(output_is_complete)
+            && executed.message.tool_kind == Some(ToolKind::Normal)
+            && matches!(&executed.message.message.content, Content::Text(_))
+    }
+
+    /// The execution view: typo aliases and case variants canonicalized,
+    /// and a `call_tool` of a bridge session replaced by its target, so that every layer below sees the
+    /// target itself. The wire calls stay what the transcript holds. Also, per call, whether it was
+    /// bridged and the refusal of a `call_tool` that names no usable target.
+    pub(crate) fn execution_view(&self, wire_calls: &[ToolCall]) -> (Vec<ToolCall>, Vec<bool>, Vec<Option<String>>) {
+        let n = wire_calls.len();
+        let mut unprojected: Vec<Option<String>> = vec![None; n];
+        let mut bridged = vec![false; n];
+        let mut calls: Vec<ToolCall> = Vec::with_capacity(n);
+        for (index, wire) in wire_calls.iter().enumerate() {
+            let canonical = ToolCall { name: self.tools.canonical(&wire.name), ..wire.clone() };
+            calls.push(match self.tools.project(&self.tool_env.thread_id, &canonical) {
+                Projection::Plain => canonical,
+                Projection::Target(target) => {
+                    bridged[index] = true;
+                    target
+                }
+                Projection::Refused(text) => {
+                    unprojected[index] = Some(text);
+                    canonical
+                }
+            });
+        }
+        (calls, bridged, unprojected)
+    }
+
+    pub(crate) async fn process_tool_batch(&mut self, wire_calls: &[ToolCall], allowed: u64) -> Result<(), AgentError> {
+        let batch_started_at = self.env.clock.now_ms();
+        let n = wire_calls.len();
+        let step = self.step_calls(wire_calls);
+        let calls = &step.calls;
+        let groups = edit_groups(calls);
+        let wrap_up = self.turn_limits().and_then(|l| l.wrap_up_at_ms);
+        let cwd = self.cwd_now();
+
+        let mut staged: Vec<Option<AgentMessage>> = vec![None; n];
+        let mut executed: Vec<Option<Executed>> = (0..n).map(|_| None).collect();
+        let mut sigs: Vec<(String, String)> = vec![(String::new(), String::new()); n];
+        let mut evaluated = vec![false; n];
+        let mut finished = vec![false; n];
+        let mut started = vec![false; n];
+        let mut skipped = vec![false; n];
+        let mut ready: Vec<bool> = vec![false; n];
+        let mut recorded = 0usize;
+        let mut was_executed = vec![false; n];
+        let mut tool_ms = vec![0i64; n];
+        let mut intervals: Vec<Vec<(i64, i64)>> = vec![Vec::new(); n];
+        let mut writes: Vec<Option<Box<dyn ReuseWrite>>> = (0..n).map(|_| None).collect();
+        let mut hits = vec![None; n];
+        let mut outputs: Vec<Option<ToolOutput>> = (0..n).map(|_| None).collect();
+        let mut follow_ups: Vec<AgentMessage> = Vec::new();
+        let env = self.call_env();
+        let mut running: FuturesUnordered<CallFuture> = FuturesUnordered::new();
+        let mut streamed: HashSet<usize> = HashSet::new();
+        let mut prior_edits: HashMap<String, Vec<(usize, Arc<String>)>> = HashMap::new();
+        let mut edit_seq: usize = 0;
+        let mut aborted = false;
+        let (reach_tx, reach_rx) = tokio::sync::watch::channel(0usize);
+        let mut reached: Option<usize> = None;
+
+        loop {
+            // 1. Decide, in call order.
+            for j in 0..n {
+                if evaluated[j] {
+                    continue;
+                }
+                let call = &calls[j];
+                if (j as u64) >= allowed || wrap_up.is_some_and(|at| self.env.clock.now_ms() >= at) {
+                    let refusal = limits::refusal(&call.id);
+                    self.pass(&call.id, &refusal);
+                    staged[j] = Some(refusal);
+                    evaluated[j] = true;
+                    finished[j] = true;
+                    continue;
+                }
+                let (sig, shape_sig) = guard_keys(call, &cwd);
+                // Earlier outcomes not recorded yet change this decision only when a guard could answer it in a state they
+                // can leave.
+                let settled = recorded == j;
+                if !settled {
+                    let runs: Vec<Option<bool>> = (0..j).map(|i| evaluated[i].then_some(ready[i])).collect();
+                    let earlier = self.unrecorded(&step, Decided { recorded, runs: &runs, finished: &finished }, j, &cwd);
+                    if self.with_repeat_ref(|repeat| repeat.could_answer(&earlier, &sig, &shape_sig)) {
+                        break;
+                    }
+                }
+                evaluated[j] = true;
+                match self.decide(&step, j, &sig, &shape_sig, settled).await {
+                    Decision::Skip(message) => {
+                        self.pass(&call.id, &message);
+                        staged[j] = Some(message);
+                        finished[j] = true;
+                        skipped[j] = true;
+                    }
+                    Decision::Run => {
+                        sigs[j] = (sig, shape_sig);
+                        ready[j] = true;
+                    }
+                }
+            }
+            // 2. Record finished outcomes in call order.
+            while recorded < n && finished[recorded] {
+                if let Some(mut result) = executed[recorded].take() {
+                    let later_mutation = (recorded + 1..n).any(|k| invalidates_reuse(&calls[k].name, &calls[k].arguments));
+                    let sig_pair = std::mem::take(&mut sigs[recorded]);
+                    let malformed = self.malformed(&step, recorded);
+                    if self.record_executed(&result, sig_pair, malformed, later_mutation) {
+                        writes[recorded] = result.reuse_write.take();
+                    }
+                    hits[recorded] = result.cache_hit.as_ref().map(|(_, kind)| *kind);
+                    if result.failed {
+                        self.restore_failed_call_body(wire_calls, &wire_calls[recorded].id);
+                    }
+                    if crate::barriers::is_edit(&calls[recorded].name) {
+                        edit_seq += 1;
+                        let before = result.output.as_mut().and_then(|o| o.edit_before.take());
+                        let file_key = crate::barriers::edit_path_key(&calls[recorded].arguments, &cwd);
+                        if !result.failed {
+                            if let (Some(key), Some(before)) = (file_key, before) {
+                                prior_edits.entry(key).or_default().push((edit_seq, before));
+                            }
+                        } else if let Some(key) = file_key
+                            && let Some(history) = prior_edits.get(&key)
+                            && annotate_prior_edit_miss(&calls[recorded], &mut result.message, history)
+                            && streamed.contains(&recorded)
+                        {
+                            self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[recorded].id, Some(result.message.clone()));
+                        }
+                    }
+                    outputs[recorded] = result.output.take();
+                    was_executed[recorded] = true;
+                    tool_ms[recorded] = result.tool_ms;
+                    if hits[recorded].is_none() {
+                        intervals[recorded] = result.intervals();
+                    }
+                    follow_ups.extend(result.follow_ups.iter().cloned());
+                    staged[recorded] = Some(result.message);
+                }
+                recorded += 1;
+            }
+            if recorded == n {
+                break;
+            }
+            if evaluated[recorded] && !finished[recorded] && reached != Some(recorded) {
+                reached = Some(recorded);
+                self.reach_call(&calls[recorded], &groups);
+                reach_tx.send_replace(recorded);
+            }
+            // 3. Start what is ready.
+            let runs: Vec<Option<bool>> = (0..n).map(|i| evaluated[i].then_some(ready[i])).collect();
+            for j in 0..n {
+                if !ready[j] || started[j] {
+                    continue;
+                }
+                let started_in = self.live_cwd();
+                let decided = Decided { recorded, runs: &runs, finished: &finished };
+                for (k, wire_call) in wire_calls.iter().enumerate().skip(j) {
+                    self.try_eager(wire_call, &started_in, &step, k, decided, Some(batch_started_at)).await;
+                }
+                let call = calls[j].clone();
+                let read_like = self.read_like(&call);
+                let affects = |i: usize| !skipped[i] && self.may_change_read(&calls[i], &call, &cwd);
+                let behind = self.eager_started.iter().find(|e| e.id == call.id).map(|e| e.behind.clone()).unwrap_or_default();
+                let intervening = read_like && (0..j).any(|i| behind.contains(&calls[i].id) && affects(i));
+                let kept = self.eager.contains_key(&call.id) && (!read_like || !intervening);
+                // The one place a streamed run's standing is decided, from the same answer the rerun is: every call before
+                // this one has been decided by now, so `intervening` counts those that run of the ones its start was behind.
+                if self.eager.contains_key(&call.id)
+                    && let Some(slot) = self.eager_settles.get(&call.id)
+                {
+                    let mut first = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let standing = if kept { Standing::Kept } else { Standing::Superseded };
+                    if first.standing != standing {
+                        first.standing = standing;
+                        if !kept {
+                            self.step.end_call(&call.id);
+                        }
+                        let (generation, held) = (self.env.observer.send_generation(), first.held.take());
+                        // Taken: what the run told meanwhile is the call's result after all. Run again: the run that
+                        // starts is the call's last, and nothing the first one told is its result.
+                        if !kept || held.is_some() {
+                            self.env.observer.early_result_replaced(generation, &call.id, held.filter(|_| kept));
+                        }
+                    }
+                }
+                let held_by_earlier = if read_like { (0..j).any(|i| !finished[i] && affects(i)) } else { !(0..j).all(|i| finished[i]) };
+                if !kept && held_by_earlier {
+                    continue;
+                }
+                started[j] = true;
+                let execution_cwd = self.live_cwd();
+                let eager = self.eager.remove(&call.id);
+                let rerun = eager.is_some();
+                if rerun {
+                    streamed.insert(j);
+                }
+                let eager = eager.filter(|_| kept);
+                let group = edit_key(&call).and_then(|k| groups.get(&k).cloned());
+                if let Some(handle) = eager {
+                    streamed.insert(j);
+                    let id = call.id.clone();
+                    let env = Arc::clone(&env);
+                    let slot = self.eager_settles.get(&id).cloned();
+                    let mut reach = reach_rx.clone();
+                    running.push(Box::pin(async move {
+                        let result = handle.await.unwrap_or_else(|_| Executed::error(&id, "Error: tool task failed".to_owned()));
+                        let mut turn = None;
+                        if group.is_some() {
+                            let _ = reach.wait_for(|at| *at >= j).await;
+                            if let Some(slot) = slot {
+                                let mut s = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                turn = s.turn.take();
+                                #[cfg(feature = "test-support")]
+                                if let (Some(turn), Some(key)) = (&turn, &s.key) {
+                                    crate::test_hooks::retry_queued(key, &id, turn.waits());
+                                }
+                            }
+                        }
+                        if let Some(turn) = &mut turn {
+                            turn.ready().await;
+                        }
+                        (j, retry_in_group(call, env, group, result).await)
+                    }));
+                } else {
+                    let bypass_reuse = self.has_unfinished_reuse_invalidator(&step, decided, j);
+                    let call_env = if bypass_reuse {
+                        let mut custom = self.call_env();
+                        Arc::get_mut(&mut custom).expect("a call's own environment").bypass_reuse = true;
+                        custom
+                    } else {
+                        Arc::clone(&env)
+                    };
+                    let announce = !rerun && !crate::tools::is_invalid_args_marker(&call.arguments);
+                    if announce {
+                        streamed.insert(j);
+                    }
+                    let (observer, identity, id) = (Arc::clone(&self.env.observer), self.trace_identity(), call.id.clone());
+                    let generation = observer.send_generation();
+                    let task = easyhub_rt::spawn("agent.call", TaskClass::Work, async move {
+                        let executed = run_one(call, call_env, execution_cwd, group, Some(batch_started_at)).await;
+                        if announce && executed.cache_hit.is_none() {
+                            easyhub_rt::turn_trace!("[turn] {identity} phase=tool-finished call={id} failed={} tool_ms={}", executed.failed, executed.tool_ms);
+                            observer.early_result_of(generation, early_result(&id, &executed));
+                        } else if rerun && executed.cache_hit.is_none() {
+                            observer.early_result_replaced(generation, &id, Some(early_result(&id, &executed)));
+                        }
+                        executed
+                    });
+                    let id = calls[j].id.clone();
+                    running.push(Box::pin(async move { (j, task.await.unwrap_or_else(|_| Executed::error(&id, "Error: tool task failed".to_owned()))) }));
+                }
+            }
+            if running.is_empty() {
+                // Everything decided so far was answered without a run; the calls after it are decided next,
+                // once the outcomes before them are recorded.
+                if (0..n).all(|k| !evaluated[k] || finished[k]) {
+                    continue;
+                }
+                break;
+            }
+            match or_cancelled(&self.cancel, running.next()).await {
+                None => {
+                    aborted = true;
+                    break;
+                }
+                Some(None) => break,
+                Some(Some((idx, result))) => {
+                    if !streamed.contains(&idx) && !crate::tools::is_invalid_args_marker(&calls[idx].arguments) {
+                        self.trace(
+                            "tool-finished",
+                            format_args!("call={} tool={} failed={} tool_ms={}", calls[idx].id, calls[idx].name, result.failed, result.tool_ms),
+                        );
+                        self.emit(RunEvent::EarlyResult(early_result(&calls[idx].id, &result)));
+                    }
+                    executed[idx] = Some(result);
+                    finished[idx] = true;
+                }
+            }
+        }
+        self.release_eager();
+        if aborted {
+            if !running.is_empty() {
+                easyhub_rt::spawn("agent.batch.cancelled", TaskClass::Work, async move { while running.next().await.is_some() {} });
+            }
+            return Err(AgentError::Aborted);
+        }
+        drop(running);
+
+        self.finalize_results(calls, &mut staged, &was_executed, &tool_ms, &mut intervals, (&mut writes, &outputs, &hits)).await;
+        for message in staged.into_iter().flatten() {
+            if let (Some(id), Some(kind)) = (message.tool_call_id(), message.tool_kind) {
+                self.emit(RunEvent::ToolResult { call_id: id.to_owned(), kind });
+            }
+            self.push(message).await?;
+        }
+        for message in follow_ups {
+            if message.source == Some(Source::Skill) && self.messages.iter().any(|m| m.source == Some(Source::Skill) && m.text() == message.text()) {
+                continue;
+            }
+            self.push(message).await?;
+        }
+        if let Some(hooks) = self.env.hooks.clone()
+            && n > 0
+            && let Some(reason) = hooks.after_batch(n).await
+        {
+            let reason = easyhub_js::js_trim(&reason);
+            if !reason.is_empty() {
+                self.push(AgentMessage::sourced(Source::Hook, format!("<system-reminder>\n{reason}\n</system-reminder>"))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Budgets of the batch's executed results, then the cache writes: the error kind, native
+    /// tool-search payloads, offload, inline-image compaction, and the reusable text bodies
+    /// handed to the cache only if still complete after offloading.
+    async fn finalize_results(
+        &mut self,
+        calls: &[ToolCall],
+        staged: &mut [Option<AgentMessage>],
+        executed: &[bool],
+        tool_ms: &[i64],
+        intervals: &mut [Vec<(i64, i64)>],
+        cache: CacheRefs<'_>,
+    ) {
+        let (writes, outputs, hits) = cache;
+        let indices: Vec<usize> = (0..calls.len()).filter(|i| executed[*i] && staged[*i].is_some()).collect();
+        classify_error_results(calls, staged, outputs, &indices);
+        self.adopt_native_tool_search(calls, staged, &indices);
+        self.offload_results(calls, staged, hits, &indices).await;
+        self.trace_and_cache(calls, staged, tool_ms, intervals, (writes, outputs, hits), indices).await;
+    }
+
+    /// A loading tool's native tool-search payload becomes the message's, and its summary the result.
+    fn adopt_native_tool_search(&self, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], indices: &[usize]) {
+        let mut definitions = None;
+        for i in indices {
+            if let Some(m) = staged[*i].as_mut()
+                && let Content::Text(text) = &m.message.content
+                && let Some(native) = parse_native_tool_search(&calls[*i].name, text)
+                && let Some(summary) = native.get("summary").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+            {
+                let definitions = definitions.get_or_insert_with(|| {
+                    let mut seen = NativeDefinitions::default();
+                    for payload in self.messages.iter().filter_map(|row| row.message.native_tool_search.as_ref()) {
+                        seen.record(payload);
+                    }
+                    seen
+                });
+                m.message.native_tool_search = definitions.take_new(native);
+                m.message.content = Content::Text(summary.into());
+            }
+        }
+    }
+
+    /// The per-tool and per-message offload of the executed bodies, then inline-image compaction.
+    async fn offload_results(&self, calls: &[ToolCall], staged: &mut [Option<AgentMessage>], hits: &[Option<ReuseKind>], indices: &[usize]) {
+        if let Some(store) = self.env.artifacts.clone() {
+            let mut slots = Vec::new();
+            let mut entries = Vec::new();
+            for &i in indices {
+                if hits[i].is_none()
+                    && let Some(m) = staged[i].as_mut()
+                {
+                    slots.push(i);
+                    entries.push(crate::offload::BatchEntry {
+                        tool: calls[i].name.strip_prefix("mcp__plugin_easyhub_easyhub__").unwrap_or(&calls[i].name).to_owned(),
+                        content: std::mem::replace(&mut m.message.content, Content::Text(String::new().into())),
+                    });
+                }
+            }
+            crate::offload::offload_batch(store.as_ref(), &mut entries).await;
+            for (i, entry) in slots.into_iter().zip(entries) {
+                if let Some(m) = staged[i].as_mut() {
+                    m.message.content = entry.content;
+                }
+            }
+        }
+        if let Some(images) = self.env.images.clone() {
+            for i in indices {
+                if let Some(m) = staged[*i].as_mut() {
+                    let body = std::mem::replace(&mut m.message.content, Content::Text(String::new().into()));
+                    m.message.content = crate::offload::compact_owned_images(images.as_ref(), body).await;
+                }
+            }
+        }
+    }
+
+    /// Per call in call order: the call's trace rows (and, for an error call, its failure row) on the
+    /// result the transcript holds, then a normal call's reusable body to the cache.
+    async fn trace_and_cache(
+        &mut self,
+        calls: &[ToolCall],
+        staged: &[Option<AgentMessage>],
+        tool_ms: &[i64],
+        intervals: &mut [Vec<(i64, i64)>],
+        cache: CacheRefs<'_>,
+        indices: Vec<usize>,
+    ) {
+        let (writes, outputs, hits) = cache;
+        for i in indices {
+            let Some(m) = &staged[i] else {
+                continue;
+            };
+            let error = m.tool_kind == Some(ToolKind::Error);
+            let hit = hits[i];
+            if let Some(log) = &self.env.failures {
+                log.tool(crate::env::TracedCall {
+                    iteration: self.iterations,
+                    tool_call_id: calls[i].id.clone(),
+                    tool_name: calls[i].name.clone(),
+                    tool_kind: trace_tool_kind(&self.tools, &calls[i].name),
+                    tool_ms: tool_ms[i],
+                    tool_args: if hit.is_some() { serde_json::Value::Null } else { calls[i].arguments.clone() },
+                    model: self.model.clone(),
+                    result_kind: match (hit, m.tool_kind) {
+                        (_, Some(ToolKind::Error)) => "error",
+                        (Some(ReuseKind::Read), _) => "cache-hit",
+                        (Some(ReuseKind::Scoped), _) => "scoped-cache-hit",
+                        (_, Some(ToolKind::Skipped)) => "skipped",
+                        _ => "normal",
+                    },
+                    result: if hit.is_some() { serde_json::Value::Null } else { trace_result(&m.message.content) },
+                    result_text: if hit.is_some() { String::new() } else { trace_text(&m.message.content) },
+                    timing: m.tool_timing,
+                    execution_intervals: std::mem::take(&mut intervals[i]),
+                    result_telemetry: output_meta(outputs[i].as_ref(), "resultTelemetry"),
+                    local_search: output_meta(outputs[i].as_ref(), "localSearchTelemetry"),
+                });
+            }
+            if !error
+                && let Content::Text(text) = &m.message.content
+                && !crate::offload::is_offloaded(text)
+                && let (Some(write), Some(output)) = (writes[i].take(), &outputs[i])
+            {
+                write.store(text, output).await;
+            }
+        }
+    }
+}
+
+/// A call that returned text reading as an error (the delegated-agent, skill and MCP tools answer
+/// `Error: …` instead of failing) is an error call, unless the tool's own `explicit_success` says
+/// otherwise; only a text return is read, a structured one is normal. The kind is set on the message
+/// before anything rewrites it, so the request this turn sends and the one the next turn rebuilds from
+/// the transcript are the same message.
+fn classify_error_results(calls: &[ToolCall], staged: &mut [Option<AgentMessage>], outputs: &[Option<ToolOutput>], indices: &[usize]) {
+    for i in indices {
+        let explicit_success = outputs[*i].as_ref().is_some_and(|o| o.explicit_success);
+        if let Some(m) = staged[*i].as_mut()
+            && m.tool_kind == Some(ToolKind::Normal)
+            && let Content::Text(text) = &m.message.content
+            && !explicit_success
+            && crate::result_kind::classify_result_kind(text, &calls[*i].name) == crate::result_kind::ResultKind::Error
+        {
+            m.tool_kind = Some(ToolKind::Error);
+            m.message.is_error = true;
+        }
+    }
+}
+
+/// The text a failure row is cut from: a text as it is, a structured result's text parts joined by
+/// newlines, its images and other parts left out.
+fn trace_text(content: &Content) -> String {
+    match content {
+        Content::Text(text) => text.to_string(),
+        Content::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                easyhub_core_api::domain::provider::ContentPart::Text(text, _) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The result the trace is given: a text as a string, a structured result as its text parts (`{type, text}`).
+fn trace_result(content: &Content) -> serde_json::Value {
+    match content {
+        Content::Text(text) => serde_json::Value::String(text.to_string()),
+        Content::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                easyhub_core_api::domain::provider::ContentPart::Text(text, _) => Some(serde_json::json!({ "type": "text", "text": text })),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+/// What a call that settled before the stop tells the host: the model-visible text; `error` only when
+/// the call threw (the executor's `Err`). A thrown call's text is its `message_for_model`, which already
+/// reads `Error: <message>`, so nothing is prefixed here. A tool that returned an error outcome, or a
+/// gate denial the executor returns as text (`Executed.returned`), is not a thrown call.
+pub(crate) fn early_result(call_id: &str, result: &Executed) -> AgentMessage {
+    if result.failed && !result.returned {
+        let mut early = AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Error);
+        early.tool_timing = result.message.tool_timing;
+        return early;
+    }
+    let mut early = AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Normal);
+    early.tool_kind = None;
+    early.tool_timing = result.message.tool_timing;
+    early
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::*;
+    use easyhub_core_api::domain::provider::Content;
+
+    /// The notice an eager call that settled gives: the returned text as it is, and `Error: <message>` with the error kind
+    /// only for a call that threw.
+    #[test]
+    fn a_settled_call_is_noticed_with_its_text_and_only_a_thrown_one_as_an_error() {
+        let returned = {
+            let mut executed = Executed::error("c1", String::new());
+            executed.failed = false;
+            executed.message = AgentMessage::tool_result("c1", Content::Text("done".to_owned().into()), ToolKind::Normal);
+            early_result("c1", &executed)
+        };
+        assert_eq!(returned.text(), "done");
+        assert_ne!(returned.tool_kind, Some(ToolKind::Error));
+        assert_eq!(returned.tool_call_id(), Some("c1"));
+        let thrown = early_result("c1", &Executed::error("c1", "boom".to_owned()));
+        assert_eq!(thrown.text(), "boom");
+        assert_eq!(thrown.tool_kind, Some(ToolKind::Error));
+        assert!(!thrown.text().starts_with("Error: Error: "), "one prefix");
+    }
+}

@@ -1,0 +1,202 @@
+[package]
+name = "easyhub-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "easyhubd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+# Opt-in allocation diagnostics; absent from ordinary binaries.
+alloc-profile = ["windows-sys/Win32_System_Diagnostics_Debug", "windows-sys/Win32_System_ProcessStatus", "windows-sys/Win32_System_Threading"]
+# The controls a replay drives a spawned core with. Each is off until its environment variable switches it on, and is
+# for development builds only (build.rs fails a release-profile build with one; native/core/build-support/dev_only.rs).
+# The phone terminal replay (apps/desktop/src/renderer/remote-protocol-terminal.scenario.mjs): the terminal size leases
+# on a clock the replay steps (easyhub-spawn `lease-clock`, EASYHUB_TERMINAL_LEASE_CLOCK).
+terminal-lease-clock = ["easyhub-spawn/lease-clock"]
+# The download recording's controls (easyhub-workspace, replay_controls.rs) and the tool-failure recording's held flush
+# timer (easyhub-core-run, failure_log.rs `replay_held`); the terminal lane replay's scripted shell (easyhub-spawn
+# `scripted-shell`, EASYHUB_TERMINAL_SCRIPTED_SHELL).
+# `replay/storesSettled`, the lone-surrogate wire replay's barrier before it looks at the core's files
+# (easyhub-app-server-daemon replay_stores_settled.rs).
+replay-controls = ["easyhub-workspace/replay-controls", "easyhub-core-run/replay-controls", "easyhub-spawn/scripted-shell", "easyhub-app-server-daemon/replay-controls"]
+crash-gates = ["easyhub-core-session/crash-gates"]
+# The core's clock is a replay's (easyhub-rt virtual_clock.rs, EASYHUB_VIRTUAL_CLOCK): RT-C, RT-W, the timers and the wall
+# clock stand still until the replay advances them; the usage row's send times read it (easyhub-ai), and the memory store
+# runs on the port the replay assigned (easyhub-services pg/cluster.rs `assigned_port`).
+virtual-clock = ["easyhub-ai/virtual-clock", "easyhub-core-session/virtual-clock", "easyhub-services/assigned-pg-port"]
+# A replay's barrier on the model's bytes (easyhub-ai transport/replay_bytes.rs, EASYHUB_REPLAY_BYTES).
+replay-bytes = ["easyhub-ai/replay-bytes", "easyhub-core/replay-bytes"]
+# A replay's settled signal (easyhub-core-session session/replay_settled.rs, EASYHUB_REPLAY_SETTLED).
+replay-settled = ["easyhub-core-session/replay-settled"]
+# Every replay control, and for every library `easyhubd` links the features a test build gives it, so a test run and
+# this build compile each library once (<build-tools>\unify-test-features.py writes it; cargo-gate adds it).
+dev-controls = ["crash-gates", "replay-bytes", "replay-controls", "replay-settled", "terminal-lease-clock", "virtual-clock", "fancy-regex/probe", "easyhub-acp/test-support", "easyhub-agent/test-support", "easyhub-ai/count-work", "easyhub-ai/replay-bytes", "easyhub-ai/test-support", "easyhub-ai/virtual-clock", "easyhub-app-server/replay-controls", "easyhub-app-server-client/test-support", "easyhub-app-server-daemon/replay-controls", "easyhub-app-server-daemon/test-hooks", "easyhub-browser-engine/test-support", "easyhub-core/count-work", "easyhub-core/replay-bytes", "easyhub-core/test-support", "easyhub-core-api/mock", "easyhub-core-base/test-support", "easyhub-core-config/count-work", "easyhub-core-domains/count-work", "easyhub-core-review/test-support", "easyhub-core-rooms/test-support", "easyhub-core-run/replay-controls", "easyhub-core-run/test-support", "easyhub-core-session/crash-gates", "easyhub-core-session/replay-settled", "easyhub-core-session/test-support", "easyhub-core-session/virtual-clock", "easyhub-exthost/test-support", "easyhub-exthost-worker/test-support", "easyhub-fsio/elide-syncs", "easyhub-graph-host/test-support", "easyhub-image-egress/test-support", "easyhub-imaging/test-support", "easyhub-js/prefilter-probe", "easyhub-launch/fake-core", "easyhub-mcp/test-support", "easyhub-migrate/crash-hook", "easyhub-office-com/test-support", "easyhub-rt/test-support", "easyhub-rt/virtual-clock", "easyhub-scm/write-queue-hook", "easyhub-secrets/count-work", "easyhub-secrets/test-support", "easyhub-services/assigned-pg-port", "easyhub-services/test-support", "easyhub-skill-scripts/test-support", "easyhub-spawn/core", "easyhub-spawn/core-test", "easyhub-spawn/lease-clock", "easyhub-spawn/scripted-shell", "easyhub-store/crash-hook", "easyhub-store/test-support", "easyhub-tools/policy-observer", "easyhub-tools/test-support", "easyhub-trace/flush-probe", "easyhub-workspace/count-jobs", "easyhub-workspace/kill-points", "easyhub-workspace/replay-controls", "easyhub-workspace/test-support"]
+
+[dependencies]
+# Reached through easyhub-app-server-daemon; named here only so the features above reach them.
+fancy-regex = { workspace = true, optional = true }
+easyhub-agent = { workspace = true, optional = true }
+easyhub-browser-engine = { workspace = true, optional = true }
+easyhub-core-base = { workspace = true, optional = true }
+easyhub-core-domains = { workspace = true, optional = true }
+easyhub-core-review = { workspace = true, optional = true }
+easyhub-core-rooms = { workspace = true, optional = true }
+easyhub-core-run = { workspace = true, optional = true }
+easyhub-fsio = { workspace = true, optional = true }
+easyhub-mcp = { workspace = true, optional = true }
+easyhub-scm = { workspace = true, optional = true }
+easyhub-secrets = { workspace = true, optional = true }
+easyhub-trace = { workspace = true, optional = true }
+easyhub-workspace = { workspace = true, optional = true }
+easyhub-app-server-daemon = { workspace = true }
+easyhub-app-server-client = { workspace = true }
+easyhub-app-server = { workspace = true }
+# `easyhub exec` composes its own core in process (src/exec/launcher.rs).
+easyhub-ai = { workspace = true }
+easyhub-core = { workspace = true }
+easyhub-core-api = { workspace = true }
+# `easyhub exec` grants the core it composes its headless delegation (src/exec/launcher.rs).
+easyhub-core-session = { workspace = true }
+# `easyhub exec` runs a Lead route on an ACP agent behind the host's switch of the feature (src/exec/boundary.rs).
+easyhub-acp = { workspace = true }
+easyhub-core-config = { workspace = true }
+easyhub-services = { workspace = true }
+easyhub-exthost = { workspace = true }
+easyhub-exthost-worker = { workspace = true }
+# The command words `easyhubd exec` shares with the terminal program that hands its execs here (the usage, the tool modes).
+easyhub-launch = { workspace = true }
+# The code graph helper (`graph-worker`, src/helpers.rs) serves the code_graph engine.
+easyhub-tools = { workspace = true }
+# The search helper (`search-worker`, src/helpers.rs) serves the core's walks and text searches.
+easyhub-search-host = { workspace = true }
+easyhub-skill-scripts = { workspace = true }
+easyhub-migrate = { workspace = true }
+easyhub-rt = { workspace = true }
+# The warden of the core's children (`easyhubd warden`, src/main.rs).
+easyhub-spawn = { workspace = true, features = ["core"] }
+easyhub-store = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-protocol = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+clap = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+# `easyhub exec`'s signals end its run as the terminal's (`SignalCleanup`, src/exec/signals.rs).
+easyhub-term = { workspace = true }
+tracing = { workspace = true }
+# The `webrtc` driver logs through `log`: `log_filter.rs` reads the target of a bridged record.
+tracing-log = "0.2"
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+easyhub-office = { workspace = true }
+easyhub-office-com = { workspace = true }
+# Reached through another crate; named here only so `dev-controls` reaches its test features.
+easyhub-image-egress = { workspace = true, optional = true }
+easyhub-imaging = { workspace = true, optional = true }
+# Reached through another crate; named here only so `dev-controls` reaches its test features.
+easyhub-graph-host = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The stand-in provider of the process-level exec tests: the request head and the gzip body the provider sends.
+flate2 = { workspace = true }
+httparse = { workspace = true }
+# `log_filter.rs` tests the driver's own `log::error!` records.
+log = "0.4"
+easyhub-testkit = { workspace = true }
+
+easyhub-cli = { path = ".", features = ["crash-gates"] }
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-protocol = { workspace = true }
+easyhub-core = { workspace = true, features = ["count-work", "replay-bytes", "test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-core-domains = { workspace = true, features = ["count-work"] }
+easyhub-core-review = { workspace = true, features = ["test-support"] }
+easyhub-core-session = { workspace = true, features = ["crash-gates", "replay-settled", "test-support", "virtual-clock"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-migrate = { workspace = true, features = ["crash-hook"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-config = { workspace = true, features = ["count-work"] }
+easyhub-core-ports = { workspace = true }
+easyhub-protocol = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-run = { workspace = true, features = ["replay-controls", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-acp = { workspace = true, features = ["test-support"] }
+easyhub-agent = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+# The supervisor `tests/graph_worker.rs` starts the registered helper with.
+easyhub-graph-host = { workspace = true, features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["perf", "probe", "std", "unicode", "variable-lookbehinds"] }
+easyhub-core-rooms = { workspace = true, features = ["test-support"] }
+easyhub-app-server = { workspace = true, features = ["replay-controls"] }
+easyhub-app-server-daemon = { workspace = true, features = ["replay-controls", "test-hooks"] }
+easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-trace = { workspace = true, features = ["flush-probe"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-exthost-worker = { workspace = true, features = ["test-support"] }
+easyhub-office-com = { workspace = true, features = ["test-support"] }
+easyhub-app-server-client = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-skill-scripts = { workspace = true, features = ["test-support"] }
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-launch = { workspace = true, features = ["fake-core"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# The version resource and icon of easyhubd.exe (build.rs).
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+# `serve` leaves the console it was given and claims the desktop app's AppUserModelID (Task Manager's grouping).
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_UI_Shell"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The SIGTERM a test sends to the exec it runs in a process of its own (src/exec/tests.rs).
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The CLI replay's Ctrl+C (a console control event to the binary's own console) and the processes a killed run leaves.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-exthost = { workspace = true, features = ["test-support"] }

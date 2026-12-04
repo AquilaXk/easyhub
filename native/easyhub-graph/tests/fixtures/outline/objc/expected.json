@@ -1,0 +1,100 @@
+[
+  {
+    "name": "Foundation/Foundation.h",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "User.h",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "UIKit",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "Foundation.NSString",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "User",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "class"
+  },
+  {
+    "name": "initWithName",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "greet",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "User",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "class"
+  },
+  {
+    "name": "initWithName",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "greet",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "Renderable",
+    "symbolType": "interface",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "protocol"
+  },
+  {
+    "name": "render",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "method"
+  },
+  {
+    "name": "helper",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "add",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  }
+]

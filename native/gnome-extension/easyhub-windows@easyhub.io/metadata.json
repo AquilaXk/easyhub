@@ -1,0 +1,8 @@
+{
+  "uuid": "easyhub-windows@easyhub.io",
+  "name": "EasyHub Windows",
+  "description": "Exposes the window list and basic window control to EasyHub Computer Use over D-Bus (io.easyhub.Windows).",
+  "shell-version": ["45", "46", "47", "48"],
+  "version": 3,
+  "url": "https://github.com/easyhub-io/easyhub"
+}

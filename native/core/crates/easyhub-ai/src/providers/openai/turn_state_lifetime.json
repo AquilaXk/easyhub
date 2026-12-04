@@ -1,0 +1,128 @@
+{
+ "pool": "pool-a",
+ "steps": [
+  {
+   "do": "frame",
+   "socket": 1,
+   "turn": "turn-1",
+   "sent": null
+  },
+  {
+   "do": "event",
+   "socket": 1,
+   "token": "ts-1"
+  },
+  {
+   "do": "frame",
+   "socket": 1,
+   "turn": "turn-1",
+   "sent": "ts-1"
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-1",
+   "sent": null
+  },
+  {
+   "do": "event",
+   "socket": 2,
+   "token": "ts-2"
+  },
+  {
+   "do": "http",
+   "turn": "turn-1",
+   "sent": null
+  },
+  {
+   "do": "close",
+   "socket": 1
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-1",
+   "sent": null
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-2",
+   "sent": null
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-2",
+   "sent": null
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-1",
+   "sent": null
+  },
+  {
+   "do": "http",
+   "turn": "turn-2",
+   "sent": null
+  },
+  {
+   "do": "answer",
+   "turn": "turn-2",
+   "token": "ts-h"
+  },
+  {
+   "do": "http",
+   "turn": "turn-2",
+   "sent": "ts-h"
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-2",
+   "sent": null
+  },
+  {
+   "do": "frame",
+   "socket": 3,
+   "turn": "turn-3",
+   "sent": null
+  },
+  {
+   "do": "close",
+   "socket": 3
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-3",
+   "sent": null
+  },
+  {
+   "do": "event",
+   "socket": 2,
+   "token": "ts-3"
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-3",
+   "sent": "ts-3"
+  },
+  {
+   "do": "session-closed"
+  },
+  {
+   "do": "frame",
+   "socket": 2,
+   "turn": "turn-3",
+   "sent": null
+  },
+  {
+   "do": "http",
+   "turn": "turn-3",
+   "sent": null
+  }
+ ]
+}

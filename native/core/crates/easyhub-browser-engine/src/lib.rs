@@ -1,0 +1,32 @@
+//! The Browser Use engine in the core: it drives the desktop's guest pages through the typed `host/browser/*` lane
+//! ([`port::BrowserHost`]) and decides itself: the per-page ledgers, the command queue, refs and snapshots, settling,
+//! replies, approvals and the runner.
+//!
+//! Shared by every module: the ports (`port`), the wire-facing types the ports share (`types`), the limits (`limits`),
+//! the failure type mapped from JSON-RPC `data.code` (`error`) and a scripted host for tests (`fake`).
+
+pub mod actions;
+pub mod approval;
+pub mod error;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
+pub mod lane;
+pub mod ledger;
+pub mod limits;
+pub mod port;
+pub mod queue;
+pub mod refs;
+pub mod reply;
+pub mod runner;
+pub mod settle;
+pub mod types;
+
+pub use error::HostCallError;
+pub use port::ApprovalPort;
+pub use port::BlobPort;
+pub use port::BrowserHost;
+pub use port::EngineSink;
+pub use port::FilePort;
+pub use port::HostWire;
+pub use port::TakeoverPort;
+pub use port::TurnEvents;

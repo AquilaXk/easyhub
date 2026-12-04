@@ -1,0 +1,38 @@
+[package]
+name = "easyhub-core-files"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The data folder's files the core writes and the terminal interface's footer reads, with the rules both read them by (statusline status, limits and agent rows, gateway routes and usage, shipped presets, per-cwd prompt history)"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# The usage pricing of a gateway usage event, an account slot's sign-in stamp and the effort default of a shipped preset.
+easyhub-ai = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-statefile = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }

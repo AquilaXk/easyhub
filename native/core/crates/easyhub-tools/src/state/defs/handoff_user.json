@@ -1,0 +1,104 @@
+{
+  "name": "handoff_user",
+  "title": "Hand Off To User",
+  "description": "Human-only input (unsaved password, payment credentials, SMS/2FA/passkey, ID check, CAPTCHA) goes here, never plain chat. Never for authorization: with user go-ahead in chat, click submit/upgrade/accept/confirm yourself. Try existing session/saved login first; one card per step, never takeover then secret for same login; after skip/denial don't re-raise, explain in chat.",
+  "annotations": {
+    "title": "Hand Off To User",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false,
+    "agentHidden": true
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "handoff": {
+        "type": "object",
+        "description": "secret = the user types into the field without exposing the value (entered/user_skipped/no_field/page_changed/blocked/expired). An e-mailed code readable from a connected mailbox for a flow you started is yours to type. takeover requires instructions and reports Done or saved-login fill, not verification of success; user_skipped, expired and blocked are not completion.",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "secret",
+              "takeover"
+            ]
+          },
+          "surface": {
+            "type": "string",
+            "enum": [
+              "browser",
+              "computer"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Site/app and form."
+          },
+          "field": {
+            "type": "string",
+            "maxLength": 80,
+            "description": "secret: field label."
+          },
+          "instructions": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Required for takeover: what to do."
+          },
+          "need": {
+            "type": "string",
+            "enum": [
+              "sign_in",
+              "action",
+              "confirmation"
+            ],
+            "description": "takeover: sign_in (sign-in, 2FA), action (CAPTCHA, other human-only step), confirmation (identity verification or payment-credential entry, never a button click you may press). Default sign_in for login, otherwise action."
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "login"
+            ],
+            "description": "browser takeover: login = sign-in window on url."
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "Required for login: sign-in page (HTTPS; HTTP only on loopback)."
+          },
+          "tab": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "browser: tab name, v1/v2…, or page ID from list_tabs."
+          },
+          "window_id": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "computer: exact window id (secret: required)."
+          },
+          "ref": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "computer secret: field ref (required)."
+          },
+          "app": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "computer takeover: app name."
+          }
+        },
+        "required": [
+          "kind",
+          "surface"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "handoff"
+    ],
+    "additionalProperties": false
+  },
+  "trigger": "Hand the user a page or app step only they can supply (unsaved password, payment credentials, 2FA, identity, CAPTCHA); loads with the browser-use and computer-use skills."
+}

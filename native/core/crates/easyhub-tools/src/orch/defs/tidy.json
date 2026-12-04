@@ -1,0 +1,78 @@
+{
+  "name": "tidy",
+  "title": "Tidy",
+  "description": "Clean up project code here, not shell. fix writes only with apply:true. Managed engines auto-download unless tidy.downloads=ask (user approves). results pages last check/fix without re-running. Files from git ls-files (non-git dir, failed listing, or unhonourable .easyhub/tidy.json fails). emptyPaths lists empty requested paths + reason (all empty fails). unprocessed (missing/failed coverage or engine-unprocessed) = unchecked, not clean. skipped = intentionally excluded (engine config, engines/languages filters, .easyhub/tidy.json structural.exclude; per-engine as ignoredCount). Engines use project settings. Formatted files appear in filesChanged, not diagnostics; lineEndings lists EOL-only files. .easyhub/tidy.json structural:{disable,exclude}. byRule carries message when shared; rows omit matching severity/message. Over budget, file lists shrink before diagnostics. status:partial = engines ran, structural failed, no structural fix written.",
+  "annotations": {},
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "scan",
+          "check",
+          "fix",
+          "install",
+          "rules",
+          "results"
+        ],
+        "description": "scan: languages/engines/download policy; check: read-only engines+rules; fix: dry-run plan (apply writes); install: download managed engines; rules: list structural packs; results: filter cached rows by rules/paths and page (offset/limit, no re-run; rules filter drops file lists; summaries reflect selection, counts/filesChecked keep run totals)."
+      },
+      "paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "User-selected files/dirs (required for scan/check/fix; ask if missing; \".\" only if whole project requested; tracked + non-ignored untracked existing files, no nested repo/submodule, never from diff/commit). results: optional path-prefix filter."
+      },
+      "languages": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "From scan; omit=all detected."
+      },
+      "engines": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "From scan; required for install, filter for others."
+      },
+      "rules": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "results: exact rule ids from byRule (OR within rules/paths, AND between)."
+      },
+      "apply": {
+        "type": "boolean",
+        "description": "fix: write changes (default false)."
+      },
+      "approveDownloads": {
+        "type": "boolean",
+        "description": "User approved needsApproval engines when tidy.downloads=ask."
+      },
+      "structural": {
+        "type": "boolean",
+        "description": "Run structural packs (default true for check/fix)."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Entries to skip per list; default 0."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "description": "Page size for diagnostics/matches; default 20."
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  }
+}

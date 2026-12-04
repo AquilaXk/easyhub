@@ -1,0 +1,26 @@
+[package]
+name = "easyhub-tui-widgets"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The widgets of the terminal UI: each one a pure function from its props and the columns to painted rows and their exact row count (pickers, slash palette, question panel, confirm bar, sign-in URL, text entry panel, right hint)"
+
+[lints]
+workspace = true
+
+[dependencies]
+easyhub-js = { workspace = true }
+easyhub-markdown-ansi = { workspace = true }
+easyhub-term = { workspace = true }
+easyhub-termtext = { workspace = true }
+easyhub-tui-style = { workspace = true }
+easyhub-view-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }

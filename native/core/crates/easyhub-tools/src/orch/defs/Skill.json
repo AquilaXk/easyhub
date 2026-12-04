@@ -1,0 +1,26 @@
+{
+  "name": "Skill",
+  "title": "Skill",
+  "description": "Load an available skill's SKILL.md before task actions when its body is missing or needs an update. An unchanged load only acknowledges the active instructions. Dependencies are checked separately: unavailable tools stay unavailable, and no permissions are changed.",
+  "annotations": {
+    "title": "Skill",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "agentHidden": false
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "Exact name from available-skills."
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "additionalProperties": false
+  }
+}

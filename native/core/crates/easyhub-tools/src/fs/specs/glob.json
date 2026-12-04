@@ -1,0 +1,62 @@
+{
+  "name": "glob",
+  "title": "Glob",
+  "annotations": {
+    "title": "Glob",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "compressible": true
+  },
+  "description": "Wildcard file lookup under a known dir; dirs excluded. No prior list. Unknown base: find first.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10
+          }
+        ],
+        "description": "Union of patterns. Relative uses path; absolute uses own base. Name-only matches any depth; ./ stays in path. Separate calls for per-pattern results."
+      },
+      "path": {
+        "type": "string",
+        "description": "Known base dir; default Project."
+      },
+      "sort": {
+        "type": "string",
+        "enum": [
+          "natural",
+          "mtime"
+        ],
+        "description": "Default mtime (newest first); natural=path."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Default 100; 0=all up to built-in caps."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "include_noise": {
+        "type": "boolean",
+        "description": "Include gitignored."
+      }
+    },
+    "required": [
+      "pattern"
+    ],
+    "additionalProperties": false
+  }
+}

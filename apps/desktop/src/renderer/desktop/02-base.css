@@ -1,0 +1,251 @@
+/* Desktop layer 02 — Scrollbars, focus rings, caret, icon + type grammar.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Icon FONTS are geometry, not prose: the icon font opts back into the
+   platform default smoothing while prose keeps the shell-wide `antialiased`.
+   `-webkit-font-smoothing` is honored on macOS only — Chromium on Windows
+   ignores it — so this rule changes nothing in the Windows desktop window. */
+.codicon {
+  -webkit-font-smoothing: auto;
+}
+*:focus-visible {
+  outline-color: var(--mx-focus);
+}
+/* Chromium 150's own sheet gives `thead, tfoot` a `break-inside` whose value
+   is an `if(media(overflow-block: paged))`, and the engine keeps one media
+   query set for every header it styles, for the life of the document: a
+   transcript that mounts tables as it scrolls grew by about 100 MB a pass.
+   Measured in the dev app: with this rule the count stays flat. Print keeps
+   the engine's rule. */
+@media screen {
+  thead,
+  tfoot {
+    break-inside: auto;
+  }
+}
+/* ONE scrollbar grammar shell-wide: the session rail's inset pill. The 8px
+   track stays, but the thumb is inset 2px and fully rounded, so it reads as
+   a floating pill instead of a flush block. Only `scrollbar-width: none`
+   (deliberate hiding) is a per-surface override. */
+:root {
+  --mx-scrollbar-size: 8px;
+  /* What the ENGINE reserves for that bar, measured before the first paint by
+     scrollbar-metrics.ts. Overlay scrollbars reserve nothing, so any layout
+     that PAYS for a gutter reads this instead of the painted size — otherwise
+     the payment shifted scroller content while the chrome outside it stayed
+     put (the session list's + button and the dots under it came out
+     misaligned horizontally). */
+  --mx-scrollbar-gutter: 8px;
+}
+* {
+  /* Chromium ignores ::-webkit-scrollbar dimensions when this standard
+     pair is non-auto. Color comes from the pseudo-elements below so the
+     shared 8px track remains exact. */
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+*::-webkit-scrollbar {
+  width: var(--mx-scrollbar-size);
+  height: var(--mx-scrollbar-size);
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-scrollbar-thumb, var(--mx-border-strong));
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--mx-scrollbar-thumb-hover, var(--mx-text-faint));
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+/* Firefox has no ::-webkit-scrollbar: a thin, token-coloured bar instead. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--mx-scrollbar-thumb, var(--mx-border-strong)) transparent;
+  }
+}
+
+body,
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+}
+html,
+body {
+  background: var(--mx-window-band);
+}
+body {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+  letter-spacing: 0;
+}
+button,
+input,
+textarea,
+select {
+  color: inherit;
+}
+/* Keep the native caret (text-colored); only invalid fields recolor it. */
+input,
+textarea {
+  caret-color: var(--mx-text);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--mx-text-faint);
+  opacity: 1;
+}
+/* No custom ::selection; native color-scheme selection applies. */
+/* A bare <b>/<strong> takes the scale's semibold, never the browser's 700:
+   the variable faces draw 700 as a display weight, and the two or three
+   unstyled ones (a diff file name, a figure caption) stood out as the only
+   black-weight text on screen. Any class rule still wins. */
+b,
+strong {
+  font-weight: var(--mx-weight-semibold);
+}
+code,
+pre,
+kbd {
+  font-family: var(--mx-font-mono);
+}
+button {
+  font-weight: var(--mx-weight-regular);
+  letter-spacing: 0;
+}
+/* Icon strokes are PIXEL-SNAPPED; unsnapped strokes look blurry.
+   lucide draws on a 24-unit viewBox and `stroke-width` lives in that SAME
+   unit space, so every glyph thins its own line to size/24 of the declared
+   value. The old 1.75px global landed at 1.02 device px on the 14px glyphs
+   that carry half this shell, and the chrome toggles' 1.1-1.25px fell to
+   0.73-0.94: under one device pixel a stroke keeps no solid core, so it
+   paints as two half-lit greys instead of a line — that IS the blur.
+   `non-scaling-stroke` detaches the stroke from the viewBox scale, so
+   stroke-width means CSS pixels at every glyph size and 1px always inks a
+   full core. Every per-surface override below is therefore written in real
+   pixels now, not in 24-grid units. */
+svg.lucide *,
+svg.mx-icon * {
+  vector-effect: non-scaling-stroke;
+}
+svg.lucide {
+  stroke-width: 1px;
+}
+/* Optical ladder for the bigger glyphs: lucide echoes its `size` prop into
+   the width attribute, so an attribute selector reaches exactly the call
+   sites that need more ink — a 1px hairline reads wiry past ~20px, and the
+   40-96px marks are illustrations rather than icons. */
+svg.lucide[width="20"],
+svg.lucide[width="22"] {
+  stroke-width: 1.25px;
+}
+svg.lucide[width="24"],
+svg.lucide[width="26"],
+svg.lucide[width="28"] {
+  stroke-width: 1.5px;
+}
+svg.lucide[width="40"] {
+  stroke-width: 2px;
+}
+svg.lucide[width="72"] {
+  stroke-width: 2.5px;
+}
+svg.lucide[width="96"] {
+  stroke-width: 3px;
+}
+/* Facade glyphs never shrink in flex rows, and keep square caps/miter joins
+   instead of lucide's soft round caps; the stroke comes from the rule above. */
+svg.mx-icon {
+  flex: 0 0 auto;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  /* One quiet canonical ring, so hover and selection emphasis stays minimal:
+     a hairline hugging the control, not a thick detached halo. */
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 1px;
+}
+/* Buttons float the ring a hair further out. */
+button:focus-visible {
+  outline-offset: 1.5px;
+}
+/* …and pointer work leaves NO frame behind. Chromium re-applies
+   :focus-visible to whatever held focus when the window returns, so a control
+   pressed with the mouse — the composer "+" coming back from a native file
+   dialog, the model pill after a settings hop, any trigger a closing menu
+   re-focuses — kept the keyboard ring long after its action ended. focus-modality.ts marks the last
+   interaction on the root. Text fields are absent on purpose: a caret needs
+   its field outlined either way, and a keyboard user's very next Tab restores
+   every ring below. The frame is pure decoration, so it is forced off instead
+   of fought for through per-surface specificity. */
+html[data-mx-input="pointer"]
+  :is(
+    button,
+    a,
+    summary,
+    [role="button"],
+    [role="combobox"],
+    [role="option"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemradio"],
+    [role="menuitemcheckbox"],
+    [role="switch"]
+  ):focus-visible {
+  outline: 0 !important;
+}
+/* Keyboard navigation is where the accent earns its place: a control reached by Tab wears a blue ring. Text
+   fields keep the neutral one — a field clicked or typed in never turns blue. */
+html[data-mx-input="keyboard"]
+  :is(
+    button,
+    a,
+    summary,
+    [role="button"],
+    [role="combobox"],
+    [role="option"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemradio"],
+    [role="menuitemcheckbox"],
+    [role="switch"],
+    input[type="checkbox"],
+    input[type="radio"]
+  ) {
+  --mx-focus: var(--mx-accent);
+}
+/* A checked box is an "on" state, the same as a switch that is on. */
+input:is([type="checkbox"], [type="radio"]) {
+  accent-color: var(--mx-accent-bg);
+}
+/* The composer, route, and SCM controls draw that ring as a box-shadow. */
+html[data-mx-input="pointer"]
+  :is(.composer-tool, .model-trigger, .mx-select-trigger, .send-button, .dock-scm-unpushed):focus-visible {
+  box-shadow: none !important;
+}
+/* The attach/mic tools also share the hover wash with :focus-visible. A REAL
+   hover keeps it; a leftover focus does not. */
+html[data-mx-input="pointer"] .composer-tool:focus-visible:not(:hover) {
+  background: transparent !important;
+}
+/* Dialog titles tighten 15px headings to -0.13px. */
+.settings-confirm-dialog > header h3,
+.settings-group > header h3 {
+  letter-spacing: var(--mx-tracking-tight);
+}

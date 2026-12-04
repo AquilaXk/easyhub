@@ -1,0 +1,49 @@
+{
+  "name": "list",
+  "title": "List Directory",
+  "annotations": {
+    "title": "List Directory",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "compressible": true
+  },
+  "description": "Known dir's immediate entries (path+type); no wildcard. Only when entries/metadata needed, not before read/glob.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Known dir; default Project."
+      },
+      "hidden": {
+        "type": "boolean",
+        "description": "Include dotfiles."
+      },
+      "include_noise": {
+        "type": "boolean",
+        "description": "Include noise dirs (node_modules, .git, etc.)."
+      },
+      "meta": {
+        "type": "boolean",
+        "description": "Tab size, UTC mtime, Unix octal mode, text line count (<=2 MiB)."
+      },
+      "stat_only": {
+        "type": "boolean",
+        "description": "Tab size, UTC mtime, Unix octal mode (no read). Ignored if meta:true."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "description": "Default 100; 0=no page cap (byte cap applies)."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "additionalProperties": false
+  }
+}

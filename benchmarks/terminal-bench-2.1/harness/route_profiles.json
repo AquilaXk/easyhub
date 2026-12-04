@@ -1,0 +1,541 @@
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "deepseek-flash-go": {
+      "routes": {
+        "lead": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4.1-flash",
+          "effort": "high",
+          "fast": false
+        }
+      }
+    },
+    "opus55-high": {
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "fast": false
+        }
+      }
+    },
+    "sol61-high": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "high",
+          "fast": false
+        }
+      }
+    },
+    "sol61-xhigh": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": false
+        }
+      }
+    },
+    "opus55-xhigh": {
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5-5",
+          "effort": "xhigh",
+          "fast": false
+        }
+      }
+    },
+    "sol-high": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "high",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-luna",
+          "effort": "high",
+          "fast": false
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": false
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "high",
+          "fast": false
+        }
+      }
+    },
+    "sol-xhigh-nofast": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": false
+        }
+      }
+    },
+    "sol-xhigh-fast": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "gpt55-xhigh-fast": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.5",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "opus5-solo": {
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5",
+          "effort": "high",
+          "fast": false
+        }
+      },
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "high",
+        "fast": false
+      }
+    },
+    "sol-luna-terra-max": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-luna",
+          "effort": "max",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "max",
+          "fast": true
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "opus-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "sol-xhigh": {
+      "routes": {
+        "lead": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "grok46-xhigh": {
+      "routes": {
+        "lead": {
+          "provider": "grok-oauth",
+          "model": "grok-4.6",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "fable-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "fable-opus-heavy-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "fable-sol-heavy-opus-reviewer-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        },
+        "reviewer": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "xhigh",
+          "fast": false
+        }
+      }
+    },
+    "fable-opus-heavy-sol-reviewer-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "fable-high": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "high",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-5.6-terra",
+          "effort": "high",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "high",
+          "fast": true
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "fable-sol-workers-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        },
+        "heavy-worker": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "fable-opus-workers-xhigh": {
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "xhigh",
+        "fast": false
+      },
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-fable-5",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "heavy-worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "xhigh",
+          "fast": false
+        },
+        "reviewer": {
+          "provider": "openai-oauth",
+          "model": "gpt-6.1-sol",
+          "effort": "xhigh",
+          "fast": true
+        }
+      }
+    },
+    "opus48-solo": {
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "high",
+          "fast": false
+        },
+        "worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "high",
+          "fast": false
+        },
+        "heavy-worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "high",
+          "fast": false
+        },
+        "reviewer": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-4-8",
+          "effort": "high",
+          "fast": false
+        }
+      }
+    },
+    "opus5-solo-med": {
+      "routes": {
+        "lead": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5",
+          "effort": "medium",
+          "fast": false
+        },
+        "worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5",
+          "effort": "high",
+          "fast": false
+        },
+        "heavy-worker": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5",
+          "effort": "high",
+          "fast": false
+        },
+        "reviewer": {
+          "provider": "anthropic-oauth",
+          "model": "claude-opus-5",
+          "effort": "high",
+          "fast": false
+        }
+      },
+      "leadFallback": {
+        "provider": "anthropic-oauth",
+        "model": "claude-opus-4-8",
+        "effort": "high",
+        "fast": false
+      }
+    },
+    "grok46-high": {
+      "routes": {
+        "lead": {
+          "provider": "grok-oauth",
+          "model": "grok-4.6",
+          "effort": "high",
+          "fast": true
+        }
+      }
+    },
+    "grokbuild": {
+      "routes": {
+        "lead": {
+          "provider": "grok-oauth",
+          "model": "grok-build",
+          "effort": "high",
+          "fast": false
+        }
+      }
+    },
+    "opengo-free": {
+      "routes": {
+        "lead": {
+          "provider": "opencode-go",
+          "model": "ox-alpha-free",
+          "effort": "high",
+          "fast": true
+        }
+      }
+    }
+  }
+}

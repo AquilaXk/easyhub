@@ -1,0 +1,260 @@
+/* A turn's `visualize` opens in the chat, ONE card: the changed-files card's
+   frame (header surface, hairline, 44px header) with the icon, "Previews N",
+   the turn's Undo (when it stands in for the changed files) and "Show all",
+   over a grid of tiles: the picture of each tab's final version (16:10), its
+   title, version and where it is. Agent mode seats the same card in the bubble
+   column, ending on the bubbles' edge. */
+.transcript-visualize-turn {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  /* Coding mode: at the turn's end, the same 16px step the changed-files card
+     takes under the reply (27-search-review.css). */
+  margin: 16px 0 0;
+  border-radius: var(--mx-radius-lg);
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+/* The frame is drawn over the children, as on the changed-files card. */
+.transcript-visualize-turn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  pointer-events: none;
+}
+/* The bubble column's widest line (72%, 86% on a phone); a narrow column
+   gives the card up to its whole width. Agent chat: one 8px part step under
+   the reply (agent-chat.css). */
+.transcript-visualize-turn.is-compact {
+  width: clamp(min(100%, 300px), var(--mx-agent-bubble-max, 72%), 100%);
+}
+.mx-chat-row .transcript-visualize-turn {
+  margin: var(--mx-space-2) 0 0;
+}
+.transcript-visualize-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 8px 6px 12px;
+  background: var(--mx-card-header-surface);
+  border-radius: var(--mx-radius-lg) var(--mx-radius-lg) 0 0;
+}
+.transcript-visualize-icon {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-hover);
+  color: var(--mx-text-muted);
+}
+.transcript-visualize-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--mx-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-visualize-trail {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+/* Ghost button: hairline border, no fill (as the changed-files card's). */
+.transcript-visualize-all {
+  display: inline-flex;
+  align-items: center;
+  height: calc(26px * var(--mx-content-scale, 1));
+  padding: 0 10px;
+  border: var(--mx-hairline) solid var(--mx-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mx-text-soft);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.transcript-visualize-all:hover {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.transcript-visualize-all:focus-visible,
+.transcript-visualize-tile:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 1px;
+}
+.transcript-visualize-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+html[data-easyhub-mobile-tabs] .transcript-visualize-tiles {
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 6px;
+  padding: 8px 10px 10px;
+}
+/* 96px tiles: the mark and the version chip share the top edge, so the
+   chip keeps just the number ("Version 2" is in the tile's accessible name). */
+html[data-easyhub-mobile-tabs] .transcript-visualize-version-word {
+  display: none;
+}
+html[data-easyhub-mobile-tabs] .transcript-visualize-head {
+  padding-left: 10px;
+}
+/* An article card: ONE bordered frame per tile, the picture on top and the
+   title strip under it inside the same border. The frame is a ring on the
+   tile (so it never moves the layout) over the card header's own plate. */
+.transcript-visualize-tile {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  overflow: hidden;
+  background: var(--mx-card-header-surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.transcript-visualize-tile:hover {
+  box-shadow: 0 0 0 1px var(--mx-border-strong, var(--mx-border));
+}
+/* The tab on screen in the panel: a neutral, stronger ring. */
+.transcript-visualize-tile.is-shown {
+  box-shadow: 0 0 0 1.5px var(--mx-text-muted);
+}
+.transcript-visualize-tile.is-shown:hover {
+  box-shadow: 0 0 0 1.5px var(--mx-text);
+}
+.transcript-visualize-thumb {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: var(--mx-icon-muted);
+}
+/* A closed tile dims its picture only; the chips stay readable. */
+.transcript-visualize-tile.is-closed .transcript-visualize-thumb > img,
+.transcript-visualize-tile.is-closed .transcript-visualize-monogram {
+  opacity: 0.55;
+}
+.transcript-visualize-monogram {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: hsl(var(--monogram-hue, 220) 55% 50%);
+  background: hsl(var(--monogram-hue, 220) 60% 50% / 0.14);
+}
+.transcript-visualize-thumb > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+}
+/* The title strip, inside the tile's frame. */
+.transcript-visualize-name {
+  min-width: 0;
+  padding: 6px 8px 7px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-ui);
+}
+/* "Version N", top-right: opposite the New mark. */
+.transcript-visualize-badge.is-version {
+  color: var(--mx-text);
+}
+.transcript-visualize-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  max-width: calc(100% - 8px);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: var(--mx-font-meta);
+  line-height: calc(18px * var(--mx-content-scale, 1));
+  font-variant-numeric: tabular-nums;
+  background: var(--mx-card-header-surface, rgba(0, 0, 0, 0.6));
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+/* The page-problem count sits bottom-right: the corner no other chip uses. */
+.transcript-visualize-badge.is-problem {
+  top: auto;
+  bottom: 4px;
+  color: var(--mx-warning, #b7791f);
+}
+/* What the turn did to the file, on the picture's top-left: "New" (created). */
+.transcript-visualize-badge.is-mark {
+  left: 4px;
+  right: auto;
+  color: var(--mx-text-soft);
+}
+.transcript-visualize-badge.is-new {
+  color: var(--mx-text-accent);
+}
+/* More than one page of tiles: prev, "1 / 2", next at the bottom-right. */
+.transcript-visualize-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0 8px 8px;
+}
+.transcript-visualize-page-label {
+  min-width: 40px;
+  text-align: center;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.transcript-visualize-page {
+  display: grid;
+  place-items: center;
+  width: calc(28px * var(--mx-content-scale, 1));
+  height: calc(28px * var(--mx-content-scale, 1));
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mx-text-soft);
+  cursor: pointer;
+}
+.transcript-visualize-page:hover:not(:disabled) {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.transcript-visualize-page:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.transcript-visualize-page:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+}

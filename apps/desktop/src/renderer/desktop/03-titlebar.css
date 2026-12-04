@@ -1,0 +1,221 @@
+/* Desktop layer 03 — Window bar, brand mark, updater badge, chat-pane corner cluster.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Shell geometry */
+.app-shell {
+  background: var(--mx-window-band);
+}
+/* Windows 11 Mica (main/window-options.ts marks html[data-window-material])
+   shows through the titlebar and activity rail. Paper also lets a trace
+   reach the left sidebar; the workspace and right dock stay opaque. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) {
+  /* Solid copy for ink that must stay opaque (the send arrow) once the
+     workspace turns its surface tokens clear. */
+  --mx-sheet-ink: var(--mx-workspace-sheet);
+  /* Let native Mica supply the dark frame without an extra grey wash.
+     Snapshot the root colors before panel descendants clear their tokens. */
+  --mx-mica-frame: transparent;
+  --mx-mica-layer: var(--mx-sheet-ink);
+  --mx-mica-panel-solid: var(--mx-window-band);
+}
+/* Paper: a 50% neutral wash keeps the titlebar and rail visibly Mica. */
+html[data-window-material="mica"][data-easyhub-theme="light"] {
+  --mx-mica-frame: color-mix(in srgb, var(--mx-window-band) 50%, transparent);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) body {
+  background: var(--mx-mica-frame);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]),
+html:is([data-window-material="mica"], [data-easyhub-skin]) .desktop-boot-gate,
+html:is([data-window-material="mica"], [data-easyhub-skin]) .app-shell,
+html:is([data-window-material="mica"], [data-easyhub-skin]) .topbar,
+html:is([data-window-material="mica"], [data-easyhub-skin]) .desktop-body,
+html:is([data-window-material="mica"], [data-easyhub-skin]) .activity-rail {
+  background: transparent;
+}
+/* Titlebar and rail are one seamless frame; the panels below carry the
+   hairline and the rounded top-left corner. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .desktop-body {
+  border-top-color: transparent;
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .activity-rail {
+  border-right-color: transparent;
+}
+/* When the sidebar folds, the rail owns the exposed seam. An inset shadow
+   on the main panel alone can be covered by its full-size pane children. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .app-shell.sidebar-collapsed .activity-rail {
+  border-right-color: var(--mx-border-structure);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .workbench-side-panel,
+html:is([data-window-material="mica"], [data-easyhub-skin]) .main-panel {
+  --mx-window-band: transparent;
+  --mx-workspace-sheet: transparent;
+  background: var(--mx-mica-layer);
+  box-shadow: inset 0 1px 0 var(--mx-border-structure);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .workbench-side-panel {
+  background: var(--mx-mica-panel-solid);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .workbench-side-panel[data-side="left"] {
+  box-shadow: inset 1px 1px 0 var(--mx-border-structure);
+}
+/* Paper's navigation panel takes the reading-canvas tone as a veil over the
+   frame: 50% frame transmission × 6% = 3% native Mica, so it matches the
+   opaque workspace with only a trace of the material. */
+html[data-window-material="mica"][data-easyhub-theme="light"]:not([data-easyhub-skin])
+  .workbench-side-panel[data-side="left"] {
+  background: color-mix(in srgb, var(--mx-sheet-ink) 94%, transparent);
+}
+/* The parked conversation stays painted under a Studio/terminal/diff tab;
+   with the sheet token cleared the covering layer turned see-through and the
+   transcript showed behind Studio. The workspace layer is solid, so cover with the same tone. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .pane-surface-handoff-layer {
+  background: var(--mx-mica-layer);
+}
+/* Pane loading/unavailable covers read the cleared sheet token too; the
+   empty-state mark and the spinner showed through the error card. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .pane-surface-cover {
+  background: var(--mx-mica-layer);
+}
+/* Desktop widths use the joined sheet (pane-layout.css), whose radii belong to
+   the outer corners only. */
+@media (max-width: 760px) {
+  html:is([data-window-material="mica"], [data-easyhub-skin]) .workbench-side-panel[data-side="left"],
+  html:is([data-window-material="mica"], [data-easyhub-skin]) .app-shell.sidebar-collapsed .main-panel {
+    border-top-left-radius: 8px;
+  }
+}
+/* The per-pane right dock is ONE plate, header and body alike: its body used
+   to take the translucent side-panel layer while the header stayed clear, so
+   the step between them drew a seam across and down the panel. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .pane-side-dock {
+  background: var(--mx-mica-panel-solid);
+}
+/* The workspace's top hairline runs on across the docked panel: the opaque
+   plate covered it, so the line stopped where the dock began. A dock floating over a
+   narrow pane keeps its own overlay shadow. */
+html:is([data-window-material="mica"], [data-easyhub-skin]) .pane-side-dock:not([data-overlay="true"]) {
+  box-shadow: inset 0 1px 0 var(--mx-border-structure);
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .pane-side-dock .workbench-side-panel {
+  background: transparent;
+  box-shadow: none;
+}
+html:is([data-window-material="mica"], [data-easyhub-skin]) .send-button:not(.stop):not(:disabled) {
+  color: var(--mx-sheet-ink);
+}
+html[data-easyhub-remote],
+html[data-easyhub-remote] body {
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.topbar {
+  position: relative;
+  z-index: 20;
+  /* The band is the top row, so it also clears the iOS status bar (the
+     inset is 0 on desktop and on Android, whose WebView sits below it).
+     Everything positioned under the band already adds the same inset. */
+  flex: 0 0 calc(var(--titlebar-height) + env(safe-area-inset-top, 0px));
+  height: calc(var(--titlebar-height) + env(safe-area-inset-top, 0px));
+  min-height: calc(var(--titlebar-height) + env(safe-area-inset-top, 0px));
+  /* Center the 28px content row in the 35px bar so it shares the Windows
+     caption buttons' optical center (y=17.5). The old flex-start + 8px top
+     padding pushed content to y=24 — visibly low next to min/max/close.
+     Left 5px keeps the frameless brand aligned with the sidebar rail. */
+  align-items: center;
+  column-gap: 6px;
+  /* The draggable run expands first; the updater docks immediately before
+     the Windows caption reserve on the right. Native caption controls a
+     Linux desktop puts on the left (titlebar-area-x) are cleared here; it is
+     0 on Windows and falls back to 0 without an overlay (macOS, browsers). */
+  padding: env(safe-area-inset-top, 0px) 0 0 calc(5px + env(titlebar-area-x, 0px));
+  overflow: visible;
+  border: 0;
+  background: var(--mx-window-band);
+  -webkit-app-region: drag;
+}
+/* A plain browser tab renders no title band (titlebar.tsx marks the root):
+   every band-height consumer collapses to zero and the shell starts at y=0. */
+html[data-easyhub-titlebar="hidden"] {
+  --titlebar-height: 0px;
+}
+html[data-easyhub-titlebar="hidden"] .desktop-body {
+  border-top: 0;
+}
+/* The joined sheets keep the same gap from the window's top edge as from its
+   other edges; the rail still runs from y=0 to the bottom. */
+@media (min-width: 761px) {
+  html[data-easyhub-titlebar="hidden"]:not([data-easyhub-mobile-tabs]) .desktop-body {
+    padding-top: var(--mx-sheet-gap);
+  }
+  html[data-easyhub-titlebar="hidden"]:not([data-easyhub-mobile-tabs]) .activity-rail {
+    height: calc(100% + var(--mx-sheet-gap));
+    margin-top: calc(-1 * var(--mx-sheet-gap));
+  }
+}
+.topbar button,
+.topbar nav {
+  -webkit-app-region: no-drag;
+}
+.icon-button,
+.toolbar-sidebar {
+  width: 28px;
+  height: 28px;
+  padding: 6px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon);
+  background: transparent;
+  transition:
+    color var(--mx-motion-ink),
+    background var(--mx-motion-ink);
+}
+.icon-button:hover,
+.icon-button:focus-visible,
+.toolbar-sidebar:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* NO press-flash anywhere — a darker :active tint on click reads as visual
+   noise. Hover remains the only transient affordance;
+   var(--mx-pressed) is reserved for PERSISTENT selected/toggled states. */
+/* Layout toggles read one ink step QUIETER than content icons: codicon
+   glyphs carry more ink than thin strokes, so soft ink evens the optical
+   weight; interaction states re-ink to full text. */
+.toolbar-sidebar {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-soft);
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  z-index: 31;
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}
+.sidebar-toggle-icon {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  /* The rail toggle is a THIN outline panel; the pixel-snapped 1px global
+     already carries that weight. */
+}
+/* Codicon layout glyphs (B안): the font draws on its native 16px grid, so
+   16px EXACTLY keeps every line on device pixels — never resize these. The
+   selector doubles up to outrank codicon.css's own font shorthand. */
+.sidebar-toggle-icon.codicon {
+  font-size: 16px;
+}
+/* One rail icon voice: the toggle, dock glyphs and the utility-dock tab row
+   share the 18px frame (dock tabs at 16px beside 18px header toggles look
+   inconsistent). The stroke is the
+   pixel-snapped 1px global; this cluster no longer thins it by hand. */
+.toolbar-sidebar:hover,
+.toolbar-sidebar:focus-visible {
+  color: var(--mx-text);
+}

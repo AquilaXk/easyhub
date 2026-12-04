@@ -1,0 +1,385 @@
+# Builds every program of every platform ONCE per run, for the targets a desktop package or the npm package carries:
+#   easyhubd and easyhub-askpass  the core and its ssh helper: the easyhubd-<target> artifact. The desktop packages carry the
+#                               app's own core (Windows x64, macOS and Linux per arch) and the four server cores the SSH
+#                               install uploads (Linux x64/arm64, macOS x64/arm64): apps/desktop/scripts/stage-core.mjs
+#                               stages them all into every package from native/core/target/<target>/release (the
+#                               .github/actions/stage-easyhubd action lays the artifacts out that way). The npm package
+#                               takes both from the same artifact.
+#   easyhub                      the terminal program (crate easyhub-entry): the easyhub-entry-<target> artifact, for the npm
+#                               platform packages (scripts/stage-npm-native.mjs). Its name does not match easyhubd-*, so the
+#                               desktop jobs do not download it.
+#   easyhub-relay                the relay server (a program of its own that is not staged into any package), built on the
+#                               Linux x64 leg only, in the same container and target directory as the core so the crates they
+#                               share compile once, and uploaded as easyhub-relay-x86_64-unknown-linux-gnu after a smoke start.
+#                               The production box is x64: no arm64 relay is built, nothing downloads one.
+# Windows on Arm has no leg: the x64 programs run there (scripts/npm-platforms.mjs).
+# Linux is built inside manylinux_2_28 (glibc 2.28) like the other Linux native tools, so the package's glibc floor does not
+# follow the runner's. EasyHub's Google OAuth client is embedded by the crate's build script from the two secrets (both or
+# neither). The release profile (native/core/Cargo.toml) strips the symbols and does not LTO link. Compiled crates are not cached:
+# sccache on the GitHub cache wrote an entry per crate and target (3.4 GB in the first half hour of run 46008650381, 395
+# refused writes on one leg) into the 10 GB the repository shares, which evicted the gate's dependency entries and its own.
+# Each program starts once on its own OS before it is uploaded (the x86_64 macOS leg cannot run its own binary).
+# Called once per run: the artifact names are unique per run.
+name: easyhubd-build
+
+on:
+  # A run from any commit produces the programs and the relay binary without a release (artifacts only, nothing is deployed).
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA to build (defaults to the SHA the run was started on)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit SHA to build (defaults to the caller's github.sha)"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      EASYHUB_GOOGLE_OAUTH_CLIENT_ID:
+        required: false
+      EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET:
+        required: false
+      # Lists the project's own runners (job `runners`); without it every leg builds on its hosted runner.
+      RUNNER_STATUS_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The project's own runners that are online now, read with a token that may list them (the workflow's own may not): a leg
+  # that names one (`own`) builds there while it is on, and on its hosted runner otherwise or when the read fails.
+  runners:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      online: ${{ steps.read.outputs.online }}
+    steps:
+      - id: read
+        env:
+          RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: |
+          online=""
+          if [ -n "$RUNNER_STATUS_TOKEN" ]; then
+            online=$(curl -fsS --max-time 20 -H "Authorization: Bearer $RUNNER_STATUS_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" \
+              | jq -r '[.runners[] | select(.status == "online") | .name] | join(",")') || online=""
+          fi
+          echo "own machines online: ${online:-none}"
+          echo "online=,$online," >> "$GITHUB_OUTPUT"
+
+  build:
+    name: easyhubd-${{ matrix.target }}
+    needs: runners
+    runs-on: ${{ matrix.own && contains(needs.runners.outputs.online, format(',{0},', matrix.own)) && matrix.own || matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Windows and macOS legs build on the project's own machines while those are on (the PC's twenty cores, the M4's
+          # ten): the hosted Intel Mac compiled easyhubd in 71 minutes and every package waited for it, the hosted Windows runner
+          # in 39 (run 46008650381).
+          # The PC's second runner: on its first the gate's archive build waited 16 minutes for this one to end (run 46427890624).
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022, own: easyhub-pc2, exe: ".exe", run_version: true }
+          # A runner of its own on the M4, so the two macOS legs build side by side.
+          - { target: aarch64-apple-darwin, runner: macos-15, own: easyhub-m4-build2, exe: "", run_version: true }
+          # libvpx has no prebuilt for this target and is built from its source: on an Intel runner for its host, on the M4
+          # for the target ("Build the programs").
+          - { target: x86_64-apple-darwin, runner: macos-15-intel, own: easyhub-m4-build, exe: "", run_version: true, nasm: true }
+          # The Linux legs build on the PC's Linux while it is on, each on a runner of its own, and keep the container's build
+          # folder: a hosted runner compiled each from nothing in 28 minutes (run 46071779966). The arm64 leg cross-builds
+          # there (`cross`: the Dockerfile of an x86_64 image whose compiler targets arm64 with the same glibc 2.28): the
+          # project's arm64 server, four cores, took 27.3 minutes with its third-party crates already built (run 46079321231),
+          # the PC 10 from nothing. The arm64 programs then start in `image` under emulation.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, own: easyhub-pc-linux, exe: "", run_version: true, relay: true, image: "quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae" }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, own: easyhub-pc-linux2, exe: "", run_version: true, image: "quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6", cross: apps/desktop/scripts/linux-cross-arm64.Dockerfile }
+    env:
+      EASYHUB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_ID }}
+      EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET }}
+    steps:
+      # The project's own machine keeps its build folder (an ignored path, which a clean would remove) between runs.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - uses: ./.github/actions/assert-sha
+        with:
+          expected: ${{ inputs.ref || github.sha }}
+      - name: Install Rust
+        if: ${{ !matrix.image }}
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+      # Deploy rewrites the workspace crates' version in Cargo.lock on every release; the digest ignores it.
+      - name: Resolve the version-neutral Cargo.lock key
+        id: cargo-lock
+        run: echo "key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+      # The project's own machine keeps the build folder outside the checkout, one per target: another workflow's checkout of this
+      # repository in the same runner folder (clean: true) removes every ignored file there, and the build after it compiled every
+      # third-party package again. Both manifests build into it; the stamp and the removal below act on it.
+      - name: Keep the build folder outside the checkout (the project's own machine)
+        if: ${{ !matrix.image && runner.environment == 'self-hosted' }}
+        run: |
+          kept="$HOME/easyhub-release-build/target-${{ matrix.target }}"
+          # cargo and node on Windows read the C:/... form, not Git Bash's /c/... one.
+          if [ "$RUNNER_OS" = Windows ]; then kept=$(cygpath -m "$kept"); fi
+          echo "CARGO_TARGET_DIR=$kept" >> "$GITHUB_ENV"
+      # Empty the kept build folder only when the compiler changed: cargo already rebuilds whatever Cargo.lock changed.
+      - name: Empty the kept build folder when the compiler changed (the project's own machine)
+        if: ${{ !matrix.image && runner.environment == 'self-hosted' }}
+        run: |
+          stamp="$(rustc +1.99.1 --version)"
+          if [[ -d "$CARGO_TARGET_DIR" && "$(cat "$CARGO_TARGET_DIR/.build-stamp" 2>/dev/null)" != "$stamp" ]]; then rm -rf "$CARGO_TARGET_DIR"; fi
+          mkdir -p "$CARGO_TARGET_DIR"
+          printf '%s' "$stamp" > "$CARGO_TARGET_DIR/.build-stamp"
+      # Kept across versions, a folder holds one file per Windows program whatever build wrote it, and a build whose fingerprint
+      # survived would ship the other build's file as its own (scripts/ci/forget-kept-programs.mjs). Without those files every
+      # program of the leg is built by this build; easyhub-askpass reports no version a later step could check.
+      - name: Remove the workspace's programs an earlier build left in the kept build folders (the project's own machine)
+        if: ${{ !matrix.image && runner.environment == 'self-hosted' }}
+        # From every profile folder of the kept build folder (CARGO_TARGET_DIR) "Build the programs" copies the programs from.
+        run: >-
+          node scripts/ci/forget-kept-programs.mjs
+          --manifest-path native/core/Cargo.toml --manifest-path scripts/rust-core/tree-helper/Cargo.toml
+      # A hosted runner's: the project's own machine keeps its registry.
+      - name: Cache cargo registry
+        if: ${{ !matrix.image && runner.environment == 'github-hosted' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: easyhubd-cargo-${{ matrix.target }}-${{ steps.cargo-lock.outputs.key }}
+          restore-keys: easyhubd-cargo-${{ matrix.target }}-
+      # The container's CARGO_HOME registry and git directories live on the runner, so the container can be thrown away.
+      # A hosted runner's: the project's own machine keeps them, and the build folder, in its home.
+      - name: Cache cargo registry (container)
+        if: ${{ matrix.image && runner.environment == 'github-hosted' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            ${{ runner.temp }}/cargo-git
+          key: easyhubd-cargo-${{ matrix.target }}-${{ steps.cargo-lock.outputs.key }}
+          restore-keys: easyhubd-cargo-${{ matrix.target }}-
+      # libvpx's x86 assembly.
+      # libvpx built from its source: nasm assembles it, and the crate's build script reads the archive with llvm-nm.
+      - name: Install nasm and llvm-tools
+        if: ${{ matrix.nasm }}
+        run: |
+          brew install nasm
+          rustup component add llvm-tools
+      # One cargo invocation per program, one target directory: the crates they share compile once, and the features
+      # each binary is built with stay its own.
+      - name: Build the programs
+        if: ${{ !matrix.image }}
+        env:
+          MACOS: ${{ runner.os == 'macOS' }}
+          X86_64_ON_ARM: ${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}
+        run: |
+          if [ "$MACOS" = true ]; then
+            # No library of the machine: a crate that finds one through pkg-config (pcre2 in Homebrew) links the program to a
+            # file its user does not have, and one of another architecture fails the link. With none found each builds its own.
+            mkdir -p "$RUNNER_TEMP/no-pkg-config"
+            export PKG_CONFIG_LIBDIR="$RUNNER_TEMP/no-pkg-config"
+          fi
+          if [ "$X86_64_ON_ARM" = true ]; then
+            # libvpx's configure takes its architecture from `uname -m` for every Darwin from 20 on and x86_64 for those
+            # before (build/make/configure.sh, process_common_toolchain): named Darwin 19, it builds for the target.
+            export CHOST=x86_64-apple-darwin19
+            export MAKEFLAGS="-j$(sysctl -n hw.ncpu)"
+          fi
+          cargo build --locked --release --manifest-path native/core/Cargo.toml -p easyhub-cli --bin easyhubd -p easyhub-askpass --bin easyhub-askpass --target ${{ matrix.target }}
+          cargo build --locked --release --manifest-path native/core/Cargo.toml -p easyhub-entry --bin easyhub --target ${{ matrix.target }}
+          cargo build --locked --release --manifest-path scripts/rust-core/tree-helper/Cargo.toml --target ${{ matrix.target }}
+          mkdir -p out
+          release="${CARGO_TARGET_DIR:-native/core/target}/${{ matrix.target }}/release"
+          cp "$release/easyhubd${{ matrix.exe }}" "$release/easyhub-askpass${{ matrix.exe }}" "$release/easyhub${{ matrix.exe }}" out/
+          cp "${CARGO_TARGET_DIR:-scripts/rust-core/tree-helper/target}/${{ matrix.target }}/release/treerun${{ matrix.exe }}" out/
+      # A shipped program runs on a Mac that has only the system: it is of the leg's architecture and loads nothing from
+      # outside /usr/lib and /System (a Homebrew or /usr/local library is on the build machine alone).
+      - name: The macOS programs are of the target's architecture and load only system libraries
+        if: ${{ runner.os == 'macOS' }}
+        run: |
+          arch=${{ startsWith(matrix.target, 'x86_64') && 'x86_64' || 'arm64' }}
+          status=0
+          for program in out/easyhubd out/easyhub-askpass out/easyhub out/treerun; do
+            found=$(lipo -archs "$program")
+            if [ "$found" != "$arch" ]; then echo "::error::$program is $found, not $arch"; status=1; fi
+            foreign=$(otool -L "$program" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/)' || true)
+            if [ -n "$foreign" ]; then echo "::error::$program loads $foreign"; status=1; fi
+          done
+          exit "$status"
+      # The Linux legs build in one container (the core, the terminal program and the relay): the script
+      # runs the cargo invocations and leaves the programs in out/.
+      - name: Build the programs (glibc 2.28)
+        if: ${{ matrix.image }}
+        env:
+          OWN_MACHINE: ${{ runner.environment == 'self-hosted' }}
+          # The cross image's Dockerfile where the target is not the machine's architecture.
+          CROSS: ${{ matrix.cross && runner.arch == 'X64' && matrix.cross || '' }}
+        run: |
+          IMAGE="${{ matrix.image }}"
+          TOOLCHAIN=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
+          test -n "$TOOLCHAIN"
+          if [ -n "$CROSS" ]; then
+            # Built once per Dockerfile and Rust toolchain and kept by the machine; older images are removed.
+            IMAGE="easyhub-cross:$( (cat "$CROSS"; printf '\nRUST_TOOLCHAIN=%s\n' "$TOOLCHAIN") | sha256sum | cut -c1-16 )"
+            if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+              docker build --no-cache --build-arg "RUST_TOOLCHAIN=$TOOLCHAIN" -t "$IMAGE" - < "$CROSS"
+              docker images --format '{{.Repository}}:{{.Tag}}' easyhub-cross | grep -vxF "$IMAGE" | xargs -r docker rmi || true
+            fi
+          elif [ "$OWN_MACHINE" = true ]; then
+            # Built once per base image digest, Rust toolchain, and provisioning commands and kept by the machine.
+            DOCKERFILE=$(printf '%s\n' \
+              "FROM $IMAGE" \
+              'RUN dnf install -y cmake pkgconf-pkg-config && dnf clean all \' \
+              '  && curl -fsSL -o /tmp/rustup-init.sh https://sh.rustup.rs \' \
+              "  && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain $TOOLCHAIN \\" \
+              '  && rm -f /tmp/rustup-init.sh \' \
+              "  && test \"\$(/root/.cargo/bin/rustc --version | awk '{print \$2}')\" = \"$TOOLCHAIN\"" \
+              'ENV PATH="/root/.cargo/bin:${PATH}" \' \
+              "  EASYHUB_PREPARED_TOOLCHAIN=\"$TOOLCHAIN\""
+            )
+            IMAGE="easyhub-build-${{ matrix.target }}:$(printf '%s\n' "$DOCKERFILE" | sha256sum | cut -c1-16)"
+            if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+              printf '%s\n' "$DOCKERFILE" | docker build --no-cache -t "$IMAGE" -
+              docker images --format '{{.Repository}}:{{.Tag}}' "easyhub-build-${{ matrix.target }}" | grep -vxF "$IMAGE" | xargs -r docker rmi || true
+            fi
+          fi
+          keep="$RUNNER_TEMP"
+          target=()
+          if [ "$OWN_MACHINE" = true ]; then
+            # The build folder stays for the next run; the script empties it only when the container image or rustc changes.
+            keep="$HOME/easyhub-release-build"
+            mkdir -p "$keep/target-${{ matrix.target }}"
+            target=(-v "$keep/target-${{ matrix.target }}:/tmp/target" -e "EASYHUB_BUILD_STAMP=$IMAGE")
+          fi
+          mkdir -p out "$keep/cargo-registry" "$keep/cargo-git"
+          docker run --rm -e EASYHUB_GOOGLE_OAUTH_CLIENT_ID -e EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET \
+            -e EASYHUB_BUILD_RELAY=${{ matrix.relay && '1' || '' }} \
+            -v "$PWD:/w" -v "$keep/cargo-registry:/root/.cargo/registry" -v "$keep/cargo-git:/root/.cargo/git" "${target[@]}" \
+            "$IMAGE" bash /w/apps/desktop/scripts/linux-build-core-old-glibc.sh 2>&1 | tee out/build.log
+          test "${PIPESTATUS[0]}" -eq 0
+          rm out/build.log
+          test -x out/easyhubd && test -x out/easyhub-askpass && test -x out/easyhub && test -x out/treerun
+          if [ -n "${{ matrix.relay }}" ]; then test -x out/easyhub-relay; fi
+      # Both runners execute their own architecture. No renderer is configured; the port is the one the system picks.
+      - name: The relay starts and answers /healthz
+        if: ${{ matrix.relay }}
+        run: |
+          data="$RUNNER_TEMP/relay-data"
+          log="$RUNNER_TEMP/relay.log"
+          mkdir -p "$data"
+          env -u RENDERER_DIR -u RENDERER_RELEASES_DIR PORT=0 DATA_DIR="$data" out/easyhub-relay > "$log" 2>&1 &
+          pid=$!
+          port=""
+          for _ in $(seq 1 100); do
+            port=$(sed -n 's/^\[relay\] http listening on :\([0-9][0-9]*\) .*/\1/p' "$log" | head -n 1)
+            if [ -n "$port" ] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 0.1
+          done
+          status=0
+          if [ -z "$port" ]; then
+            echo "the relay printed no listening line"
+            status=1
+          else
+            body=$(curl -fsS --max-time 10 "http://127.0.0.1:$port/healthz") || status=$?
+            echo "healthz: $body"
+            test "$body" = '{"status":"ok"}' || status=1
+          fi
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          if [ "$status" -ne 0 ]; then cat "$log"; fi
+          exit "$status"
+      # The release workflow stages these into packages whose version is the
+      # package.json one; stage-core.mjs checks the same on the host binary. Every
+      # program starts here, on its own OS, before it is uploaded: the core reports
+      # the version, the terminal program prints its usage (it has no version flag),
+      # the ssh helper refuses a start with no endpoint (exit 2).
+      - name: Every program starts and the core reports the release version
+        if: ${{ matrix.run_version }}
+        env:
+          # A home of this run's own: on the project's own machine the default is the data of the EasyHub its user runs.
+          EASYHUB_HOME: ${{ runner.temp }}/easyhub-home
+          EASYHUB_DATA_DIR: ${{ runner.temp }}/easyhub-home/data
+          CROSS_BUILT: ${{ matrix.cross && runner.arch == 'X64' }}
+        run: |
+          run=()
+          if [ "$CROSS_BUILT" = true ]; then
+            # Programs of another architecture start in the target's own image (its glibc 2.28), emulated; the container
+            # has a home of its own.
+            docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64 >/dev/null
+            run=(docker run --rm --platform linux/arm64 -v "$PWD/out:$PWD/out:ro" -w "$PWD" ${{ matrix.image }})
+          fi
+          reported=$("${run[@]}" out/easyhubd${{ matrix.exe }} --version | awk '{print $NF}')
+          expected=$(node -p "require('./package.json').version")
+          echo "easyhubd reports $reported, release $expected"
+          test "$reported" = "$expected"
+          usage=$("${run[@]}" out/easyhub${{ matrix.exe }} --help)
+          usage=${usage%%$'\n'*}
+          echo "easyhub --help: $usage"
+          case "$usage" in easyhub*) ;; *) echo "easyhub --help does not begin with its name"; exit 1 ;; esac
+          # The pair: easyhub hands a helper's line to the easyhubd beside it only when that one reports easyhub's own version, so
+          # its answer to a helper's --help is that easyhubd's only then (scripts/ci/check-program-pair.mjs).
+          node scripts/ci/check-program-pair.mjs -- "${run[@]}" out/easyhub${{ matrix.exe }}
+          status=0
+          env -u EASYHUB_ASKPASS_ENDPOINT -u EASYHUB_ASKPASS_TOKEN "${run[@]}" out/easyhub-askpass${{ matrix.exe }} prompt >/dev/null 2>&1 || status=$?
+          echo "easyhub-askpass with no endpoint exits $status"
+          test "$status" -eq 2
+      # The client is compiled into the binary; a release build without it would
+      # ship with no built-in Google sign-in. Nothing is printed.
+      - name: The core embeds the Google OAuth client
+        if: ${{ env.EASYHUB_GOOGLE_OAUTH_CLIENT_ID != '' && env.EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET != '' }}
+        run: grep -qaF -- "$EASYHUB_GOOGLE_OAUTH_CLIENT_ID" out/easyhubd${{ matrix.exe }}
+      # Seven days, every artifact here: a re-run of a release's failed jobs downloads them again.
+      # The process-tree helper every smoke of a shipped easyhubd starts its children through (scripts/rust-core/tree-helper);
+      # the desktop packagers take it as EASYHUB_TREE_HELPER. It is uploaded before easyhubd-<target>: a Unix packager starts once
+      # server-cores has seen the four Unix easyhubd-<target> artifacts (release.yml), so its helper exists by then.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: treerun-${{ matrix.target }}
+          path: out/treerun${{ matrix.exe }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: easyhubd-${{ matrix.target }}
+          path: |
+            out/easyhubd${{ matrix.exe }}
+            out/easyhub-askpass${{ matrix.exe }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: easyhub-entry-${{ matrix.target }}
+          path: out/easyhub${{ matrix.exe }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+      - name: Record the relay binary's actual source and digest
+        if: ${{ matrix.relay }}
+        run: node scripts/relay-artifact.mjs record out '${{ matrix.target }}' "$(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ matrix.relay }}
+        with:
+          name: easyhub-relay-${{ matrix.target }}
+          path: |
+            out/easyhub-relay
+            out/relay-build.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}

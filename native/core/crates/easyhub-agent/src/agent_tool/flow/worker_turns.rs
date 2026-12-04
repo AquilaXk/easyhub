@@ -1,0 +1,532 @@
+//! The one owner of a worker session's turn status. Every
+//! turn the worker runs (a send's or spawn's own, a follow-up queued behind it, one the drain
+//! after a stopped turn starts) is reported by the route that runs it. At a turn's real start
+//! the owner stamps the row `running`; at its outcome it settles the row as a send's result
+//! reads it. Turns are keyed by their own id, so an earlier turn's late settle never touches the
+//! next one.
+//!
+//! The idle-progress watchdog is the run host's sweep (`run_host::watchdog`); a turn it stopped
+//! settles its row as a stall. The row's live progress is read from the session (`Workers::live`).
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
+
+use easyhub_tools::orch::agent::TaskResult;
+use serde_json::Map;
+use serde_json::Value;
+
+use crate::agent_tool::board::Completion;
+use crate::agent_tool::board::JobBoard;
+use crate::agent_tool::board::JobMeta;
+use crate::agent_tool::board::JobOwner;
+use crate::agent_tool::board::NewJob;
+use crate::agent_tool::scope::Scope;
+use crate::agent_tool::watchdog::WATCHDOG_STALL_FAILURE;
+use crate::agent_tool::watchdog::WATCHDOG_STOP_ERROR;
+
+use super::reconcile::FinalStatus;
+use super::reconcile::JobHandle;
+use super::result::abnormal_empty_finish_error;
+use super::result::completion_value;
+use super::seams::RowUpdate;
+use super::seams::SessionNames;
+use super::seams::TurnListener;
+use super::seams::TurnOutcome;
+use super::seams::TurnSource;
+use super::seams::TurnStart;
+use super::seams::Unobserve;
+use super::seams::WorkerRows;
+use crate::agent_tool::stamp::iso_from_ms;
+use crate::env::Clock;
+
+/// The row's `failureReason` for a turn the process exit cut off.
+pub const PROCESS_RESTART_FAILURE: &str = "process-restart";
+/// The row's `failureReason` for a turn whose compaction failed.
+pub const COMPACT_FAILED_FAILURE: &str = "compact-failed";
+
+/// Context for a follow-up queued behind a running worker turn: if the follow-up is not absorbed
+/// as steering and runs as its own later turn, [`WorkerTurns`] tracks it on the job board and
+/// delivers its completion or failure notification to the owner.
+#[derive(Clone)]
+pub struct QueuedFollowup {
+    pub board: JobBoard,
+    pub owner: JobOwner,
+    pub hop: u32,
+    pub meta: JobMeta,
+    pub identity: Map<String, Value>,
+    pub canonical: bool,
+    pub agent: String,
+}
+
+/// Disarms a pending [`QueuedFollowup`] watch unless [`Self::commit`] is called after enqueue succeeds.
+pub struct QueuedGuard {
+    disarm: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl QueuedGuard {
+    pub fn noop() -> Self {
+        Self { disarm: None }
+    }
+
+    pub fn commit(mut self) {
+        self.disarm = None;
+    }
+}
+
+impl Drop for QueuedGuard {
+    fn drop(&mut self) {
+        if let Some(disarm) = self.disarm.take() {
+            disarm();
+        }
+    }
+}
+
+struct Current {
+    turn_id: String,
+    job: Option<Arc<JobHandle>>,
+    queued: Option<(QueuedFollowup, String)>,
+}
+
+/// A turn whose row settled at its ending, with the follow-up job it carried, settled once the turn has.
+struct Ending {
+    turn_id: String,
+    queued: (QueuedFollowup, String),
+    agent: String,
+    stalled: bool,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct OwnerState {
+    current: Option<Current>,
+    ending: Option<Ending>,
+    /// Submission id → the job it submits.
+    claims: HashMap<String, Option<Arc<JobHandle>>>,
+    /// Follow-ups queued behind an in-flight turn, waiting in case they start as their own later turn.
+    queued: VecDeque<(u64, QueuedFollowup)>,
+    next_queued_id: u64,
+    started: u64,
+}
+
+struct Owner {
+    session_id: String,
+    state: Mutex<OwnerState>,
+    unobserve: Mutex<Option<Unobserve>>,
+}
+
+impl Owner {
+    fn state(&self) -> std::sync::MutexGuard<'_, OwnerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Inner {
+    source: Arc<dyn TurnSource>,
+    rows: Arc<dyn WorkerRows>,
+    names: Arc<dyn SessionNames>,
+    clock: Arc<dyn Clock>,
+    changed: Arc<dyn Fn() + Send + Sync>,
+    owners: Mutex<HashMap<String, Arc<Owner>>>,
+}
+
+#[derive(Clone)]
+pub struct WorkerTurns {
+    inner: Arc<Inner>,
+}
+
+/// The turn a dispatch submits: its submission id, and the release for the dispatch's end.
+pub struct Claim {
+    pub submission_id: String,
+    owner: Option<(Arc<Owner>, u64)>,
+    turns: Option<WorkerTurns>,
+    session_id: String,
+    job: Option<Arc<JobHandle>>,
+    /// A claim whose release is not the owner's (a host's own bookkeeping, or a test's).
+    custom: Option<Box<dyn Fn(FinalStatus) + Send + Sync>>,
+}
+
+/// What a dispatch asks of the one owner of a worker's turn status: the claim of the turn it
+/// submits and the observation of turns queued behind a running one.
+#[async_trait::async_trait]
+pub trait TurnOwner: Send + Sync {
+    fn claim(&self, session_id: &str, job: Option<Arc<JobHandle>>) -> Claim;
+    fn observe(&self, session_id: &str) -> bool;
+    /// Watches a follow-up queued behind a busy turn so an unclaimed later turn notifies its owner.
+    fn watch_queued(&self, _session_id: &str, _followup: QueuedFollowup) -> QueuedGuard {
+        QueuedGuard::noop()
+    }
+    /// Taken before [`Self::claim`] and held through its release ([`WorkerTurns::hold`]).
+    async fn hold(&self, _session_id: &str) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnOwner for WorkerTurns {
+    fn claim(&self, session_id: &str, job: Option<Arc<JobHandle>>) -> Claim {
+        WorkerTurns::claim(self, session_id, job)
+    }
+
+    async fn hold(&self, session_id: &str) -> Box<dyn Send> {
+        WorkerTurns::hold(self, session_id).await
+    }
+
+    fn observe(&self, session_id: &str) -> bool {
+        WorkerTurns::observe(self, session_id)
+    }
+
+    fn watch_queued(&self, session_id: &str, followup: QueuedFollowup) -> QueuedGuard {
+        WorkerTurns::watch_queued(self, session_id, followup)
+    }
+}
+
+/// A settled turn's row status, whether the watchdog stopped it (`settledTurnStatus`), and whether
+/// compaction failed: only a cancel of the turn's job reads cancelled; a watchdog stop of an
+/// unfinished turn is a stall; any other unfinished turn (a pane stop included) and an abnormal
+/// empty finish are errors.
+fn settled_turn_status(outcome: &TurnOutcome, agent: &str, job: Option<&JobHandle>) -> (FinalStatus, bool, bool) {
+    if job.is_some_and(JobHandle::is_cancelled) {
+        return (FinalStatus::Cancelled, false, false);
+    }
+    if !outcome.done {
+        return (FinalStatus::Error, outcome.stalled, outcome.compact_failed);
+    }
+    match &outcome.result {
+        Some(result) if abnormal_empty_finish_error(result, agent).is_some() => (FinalStatus::Error, false, false),
+        _ => (FinalStatus::Idle, false, false),
+    }
+}
+
+fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<String> {
+    let label = followup
+        .meta
+        .tag
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| followup.meta.session_id.clone().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "send".to_owned());
+    let id = followup
+        .board
+        .register(NewJob {
+            task_id: None,
+            operation: "send".to_owned(),
+            label: Some(label),
+            owner: followup.owner.clone(),
+            meta: followup.meta.clone(),
+            notify_on_cancel: true,
+            cancel: None,
+            started_at_ms: Some(started_at_ms),
+            cwd: None,
+            render: None,
+        })
+        .ok()?;
+    followup.board.set_hop(&id, followup.hop);
+    Some(id)
+}
+
+fn settle_queued_job(followup: &QueuedFollowup, task_id: &str, outcome: &TurnOutcome, agent: &str, stalled: bool, cancelled: bool) {
+    if cancelled {
+        let partial = outcome.result.as_ref().map(|r| r.report_text()).filter(|text| !text.is_empty()).map(|text| {
+            let mut value = followup.identity.clone();
+            value.insert("content".into(), Value::String(text.to_owned()));
+            TaskResult::Json(Value::Object(value))
+        });
+        followup.board.settle_cancelled(task_id, partial);
+        return;
+    }
+    if stalled {
+        let partial = outcome.result.as_ref().map(|r| r.report_text()).filter(|text| !text.is_empty()).map(|text| {
+            let mut value = followup.identity.clone();
+            value.insert("content".into(), Value::String(text.to_owned()));
+            TaskResult::Json(Value::Object(value))
+        });
+        followup.board.complete(
+            task_id,
+            Completion {
+                result: partial,
+                error: Some(WATCHDOG_STOP_ERROR.to_owned()),
+                terminal_reason: Some("agent-watchdog-partial".to_owned()),
+                ..Completion::new("failed")
+            },
+        );
+        return;
+    }
+    if outcome.done {
+        if let Some(result) = &outcome.result {
+            let agent_name = if agent.is_empty() { followup.agent.as_str() } else { agent };
+            let value = completion_value(&followup.identity, result, followup.canonical, agent_name);
+            let completion = match &value.error {
+                Some(error) => Completion {
+                    result: Some(value.task_result()),
+                    error: Some(error.clone()),
+                    terminal_reason: Some("agent-empty-final".to_owned()),
+                    ..Completion::new("failed")
+                },
+                None => {
+                    Completion { result: Some(value.task_result()), terminal_reason: Some("agent-queued-followup".to_owned()), ..Completion::new("completed") }
+                }
+            };
+            followup.board.complete(task_id, completion);
+        } else {
+            followup.board.complete(task_id, Completion { terminal_reason: Some("agent-queued-followup".to_owned()), ..Completion::new("completed") });
+        }
+        return;
+    }
+    followup.board.complete(
+        task_id,
+        Completion {
+            error: Some("queued follow-up turn did not complete".to_owned()),
+            terminal_reason: Some("agent-queued-followup-failed".to_owned()),
+            ..Completion::new("failed")
+        },
+    );
+}
+
+impl WorkerTurns {
+    pub fn new(
+        source: Arc<dyn TurnSource>,
+        rows: Arc<dyn WorkerRows>,
+        names: Arc<dyn SessionNames>,
+        clock: Arc<dyn Clock>,
+        changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self { inner: Arc::new(Inner { source, rows, names, clock, changed, owners: Mutex::new(HashMap::new()) }) }
+    }
+
+    /// `settledWorkerStatus` then the write: the row settles on the turn's real outcome.
+    fn settle_row(&self, session_id: &str, status: FinalStatus, stalled: bool, compact_failed: bool, job: Option<&JobHandle>) {
+        let restarted = job.is_some_and(|j| j.is_cancelled() && j.terminal_reason().as_deref() == Some(PROCESS_RESTART_FAILURE));
+        let mut update = if restarted {
+            RowUpdate {
+                status: Some("failed".into()),
+                stage: Some("failed".into()),
+                failure_reason: Some(PROCESS_RESTART_FAILURE.into()),
+                task_id: job.map(|j| Some(j.task_id().to_owned())),
+                ..RowUpdate::default()
+            }
+        } else if stalled {
+            // A watchdog stop is a failure whatever partial output it handed back.
+            RowUpdate {
+                status: Some("failed".into()),
+                stage: Some("failed".into()),
+                failure_reason: Some(WATCHDOG_STALL_FAILURE.into()),
+                ..RowUpdate::default()
+            }
+        } else {
+            RowUpdate {
+                status: Some(status.word().into()),
+                stage: Some(status.word().into()),
+                failure_reason: compact_failed.then(|| COMPACT_FAILED_FAILURE.into()),
+                ..RowUpdate::default()
+            }
+        };
+        update.finished_at = Some(iso_from_ms(self.inner.clock.now_ms()));
+        let tag = self.inner.names.tag_for_session(session_id);
+        self.inner.rows.upsert(session_id, tag.as_deref(), update);
+        (self.inner.changed)();
+    }
+
+    fn turn_started(&self, owner: &Owner, start: TurnStart) {
+        let (job, queued_followup, session_id) = {
+            let mut state = owner.state();
+            state.started += 1;
+            let claim = start.submission_ids.iter().find(|id| state.claims.contains_key(*id)).cloned();
+            let job = claim.and_then(|id| state.claims.remove(&id)).flatten();
+            let queued_followup = if job.is_some() {
+                // A claimed turn (new idle send or completion wake) started: any earlier queued follow-up was already absorbed.
+                state.queued.clear();
+                None
+            } else {
+                state.queued.pop_front().map(|(_, followup)| followup)
+            };
+            state.current = Some(Current { turn_id: start.turn_id.clone(), job: job.clone(), queued: None });
+            (job, queued_followup, owner.session_id.clone())
+        };
+        let queued_task_id = queued_followup.as_ref().and_then(|f| register_queued_job(f, start.started_at_ms));
+        if let (Some(followup), Some(task_id)) = (queued_followup, queued_task_id.clone()) {
+            let mut state = owner.state();
+            if let Some(current) = state.current.as_mut().filter(|c| c.turn_id == start.turn_id) {
+                current.queued = Some((followup, task_id));
+            }
+        }
+        let active_task_id = job.as_ref().map(|j| j.task_id().to_owned()).or(queued_task_id);
+        let tag = self.inner.names.tag_for_session(&session_id);
+        self.inner.rows.upsert(
+            &session_id,
+            tag.as_deref(),
+            RowUpdate {
+                status: Some("running".into()),
+                stage: Some("running".into()),
+                // The turn's own task: a restart that ends this turn reports it by id.
+                task_id: Some(active_task_id),
+                turn_started_at: Some(iso_from_ms(start.started_at_ms)),
+                ..RowUpdate::default()
+            },
+        );
+        (self.inner.changed)();
+    }
+
+    fn turn_ending(&self, owner: &Owner, outcome: &TurnOutcome) {
+        let (job, queued) = {
+            let mut state = owner.state();
+            match state.current.take() {
+                Some(current) if current.turn_id == outcome.turn_id => (current.job, current.queued),
+                other => {
+                    state.current = other;
+                    return;
+                }
+            }
+        };
+        let agent = self.inner.names.agent(&owner.session_id).unwrap_or_default();
+        let queued_cancelled =
+            queued.as_ref().is_some_and(|(followup, task_id)| followup.board.get(task_id, &Scope::default()).is_some_and(|s| s.status == "cancelled"));
+        let (status, stalled, compact_failed) =
+            if queued_cancelled { (FinalStatus::Cancelled, false, false) } else { settled_turn_status(outcome, &agent, job.as_deref()) };
+        self.settle_row(&owner.session_id, status, stalled, compact_failed, job.as_deref());
+        if let Some(queued) = queued {
+            owner.state().ending = Some(Ending { turn_id: outcome.turn_id.clone(), queued, agent, stalled, cancelled: queued_cancelled });
+        }
+    }
+
+    fn turn_settled(&self, owner: &Owner, outcome: TurnOutcome) {
+        let ending = owner.state().ending.take_if(|ending| ending.turn_id == outcome.turn_id);
+        if let Some(Ending { queued: (followup, task_id), agent, stalled, cancelled, .. }) = ending {
+            settle_queued_job(&followup, &task_id, &outcome, &agent, stalled, cancelled);
+        }
+    }
+
+    /// What the row writes of `session_id`'s turns read of the session stays at hand until the guard drops
+    /// ([`WorkerRows::hold`]).
+    pub async fn hold(&self, session_id: &str) -> Box<dyn Send> {
+        self.inner.rows.hold(session_id).await
+    }
+
+    /// Observes `session_id`'s turns through the route that runs them; `false` when that route
+    /// reports none.
+    pub fn observe(&self, session_id: &str) -> bool {
+        self.owner_of(session_id).is_some()
+    }
+
+    /// Arms delivery for a follow-up queued behind an in-flight turn on `session_id`.
+    pub fn watch_queued(&self, session_id: &str, followup: QueuedFollowup) -> QueuedGuard {
+        let Some(owner) = self.owner_of(session_id) else {
+            return QueuedGuard::noop();
+        };
+        let id = {
+            let mut state = owner.state();
+            state.next_queued_id += 1;
+            let id = state.next_queued_id;
+            state.queued.push_back((id, followup));
+            id
+        };
+        let owner = Arc::downgrade(&owner);
+        QueuedGuard {
+            disarm: Some(Box::new(move || {
+                if let Some(owner) = owner.upgrade() {
+                    owner.state().queued.retain(|(entry_id, _)| *entry_id != id);
+                }
+            })),
+        }
+    }
+
+    fn owner_of(&self, session_id: &str) -> Option<Arc<Owner>> {
+        if session_id.is_empty() {
+            return None;
+        }
+        let mut owners = self.inner.owners.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = owners.get(session_id) {
+            return Some(existing.clone());
+        }
+        let owner = Arc::new(Owner { session_id: session_id.to_owned(), state: Mutex::default(), unobserve: Mutex::new(None) });
+        let listener = Arc::new(OwnerListener { turns: Arc::downgrade(&self.inner), owner: owner.clone() });
+        let unobserve = self.inner.source.observe_session_turns(session_id, listener)?;
+        *owner.unobserve.lock().unwrap_or_else(|e| e.into_inner()) = Some(unobserve);
+        owners.insert(session_id.to_owned(), owner.clone());
+        Some(owner)
+    }
+
+    /// The turn `job` submits on `session_id`: its submission id, which the route reports on that
+    /// turn's start (the turn then carries the job), and `release` for the dispatch's end. A
+    /// dispatch that started no turn at all (it failed before one opened) settles the row itself.
+    pub fn claim(&self, session_id: &str, job: Option<Arc<JobHandle>>) -> Claim {
+        // Unique across processes: a resumed session answers a submission id it already holds with that earlier turn.
+        let submission_id = format!("agent-turn-{}", easyhub_ai::registry::accounting::random_uuid().replace('-', ""));
+        let owner = self.owner_of(session_id).map(|owner| {
+            let started_before = {
+                let mut state = owner.state();
+                state.claims.insert(submission_id.clone(), job.clone());
+                state.started
+            };
+            (owner, started_before)
+        });
+        Claim { submission_id, owner, turns: Some(self.clone()), session_id: session_id.to_owned(), job, custom: None }
+    }
+
+    /// A deleted session runs no further turn.
+    pub fn forget(&self, session_id: &str) {
+        let owner = self.inner.owners.lock().unwrap_or_else(|e| e.into_inner()).remove(session_id);
+        if let Some(unobserve) = owner.and_then(|o| o.unobserve.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+            unobserve();
+        }
+    }
+
+    pub fn dispose(&self) {
+        let ids: Vec<String> = self.inner.owners.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        for id in ids {
+            self.forget(&id);
+        }
+    }
+}
+
+impl Claim {
+    /// A claim that releases through release.
+    pub fn custom(submission_id: String, release: Box<dyn Fn(FinalStatus) + Send + Sync>) -> Self {
+        Self { submission_id, owner: None, turns: None, session_id: String::new(), job: None, custom: Some(release) }
+    }
+
+    pub fn release(&self, status: FinalStatus) {
+        if let Some(release) = &self.custom {
+            release(status);
+            return;
+        }
+        let (Some((owner, started_before)), Some(turns)) = (&self.owner, &self.turns) else { return };
+        let settle = {
+            let mut state = owner.state();
+            if state.claims.remove(&self.submission_id).is_none() {
+                return;
+            }
+            state.current.is_none() && state.started == *started_before
+        };
+        if settle {
+            turns.settle_row(&self.session_id, status, false, false, self.job.as_deref());
+        }
+    }
+}
+
+struct OwnerListener {
+    turns: Weak<Inner>,
+    owner: Arc<Owner>,
+}
+
+impl TurnListener for OwnerListener {
+    fn turn_started(&self, start: TurnStart) {
+        if let Some(inner) = self.turns.upgrade() {
+            WorkerTurns { inner }.turn_started(&self.owner, start);
+        }
+    }
+
+    fn turn_ending(&self, outcome: &TurnOutcome) {
+        if let Some(inner) = self.turns.upgrade() {
+            WorkerTurns { inner }.turn_ending(&self.owner, outcome);
+        }
+    }
+
+    fn turn_settled(&self, outcome: TurnOutcome) {
+        if let Some(inner) = self.turns.upgrade() {
+            WorkerTurns { inner }.turn_settled(&self.owner, outcome);
+        }
+    }
+}

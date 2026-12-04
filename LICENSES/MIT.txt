@@ -1,0 +1,69 @@
+MIT-licensed components used by Mixdog
+======================================
+
+The permission notice reproduced at the bottom of this file applies to every
+component listed here. Each component keeps its own copyright notice.
+
+  Visual Studio Code
+  https://github.com/microsoft/vscode
+  Copyright (c) 2015 - present Microsoft Corporation
+
+  Visual Studio Code Codicons (icon font; the icons are CC BY 4.0)
+  https://github.com/microsoft/vscode-codicons
+  Copyright (c) Microsoft Corporation
+
+  Octicons
+  https://github.com/primer/octicons
+  Copyright (c) GitHub, Inc.
+
+  GitHub Pull Requests and Issues (VS Code extension)
+  https://github.com/microsoft/vscode-pull-request-github
+  Copyright (c) Microsoft Corporation. All rights reserved.
+
+  ripgrep (grep/ignore crates plus the packaged rg executable; offered as
+  MIT OR Unlicense — the MIT terms are taken here)
+  https://github.com/BurntSushi/ripgrep
+  Copyright (c) 2015 Andrew Gallant
+
+  Ink (patched runtime dependency; its package retains the upstream license)
+  https://github.com/vadimdemedes/ink
+  Copyright (c) Vadym Demedes <vadimdemedes@hey.com>
+  Copyright (c) Sindre Sorhus <sindresorhus@gmail.com>
+
+  Seti UI (bundled glyph/colour data; see apps/desktop/THIRD-PARTY-NOTICES.txt)
+  https://github.com/jesseweed/seti-ui
+  Copyright (c) 2014 Jesse Weed
+
+  regress (vendored; offered as MIT OR Apache-2.0 — the MIT terms are taken here)
+  https://github.com/ridiculousfish/regress
+  Copyright (c) 2020 ridiculous_fish
+
+  webrtc and rtc (offered as MIT OR Apache-2.0 — the MIT terms are taken here)
+  https://github.com/webrtc-rs/webrtc
+  Copyright (c) 2021 WebRTC.rs
+
+  @git-diff-view/lowlight (packages/lowlight)
+  https://github.com/MrWangJustToDo/git-diff-view
+  Copyright (c) 2022 MrWangJustToDo
+
+  The remaining MIT-licensed Rust crates, with their copyright holders, are
+  listed in rust-crates-NOTICE.txt.
+
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

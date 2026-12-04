@@ -1,0 +1,51 @@
+---
+title: EasyHub
+description: An open-source coding agent for Windows, macOS, and Linux.
+template: splash
+hero:
+  image:
+    alt: EasyHub mark
+    light: ../../assets/easyhub-mark.svg
+    dark: ../../assets/easyhub-mark-dark.svg
+  tagline: An open-source coding agent. Bring the Claude, ChatGPT, or Grok subscription you already have, an API key, or a local model.
+  actions:
+    - text: Download
+      link: https://github.com/AquilaXk/easyhub/releases
+      icon: external
+      variant: primary
+    - text: Quick start
+      link: /easyhub/getting-started/
+      icon: right-arrow
+      variant: minimal
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+
+## What EasyHub is
+
+EasyHub is a desktop coding agent with a full workspace around it: editor, terminals, Git and GitHub, a code graph, and language servers. It runs on Windows, macOS, and Linux and needs no config files.
+
+<CardGrid>
+  <Card title="Auto reasoning effort" icon="rocket">
+    Each message and tool step gets the effort it needs, judged by a small local model on the CPU. On by default. [Read more](/guides/auto-reasoning-effort/).
+  </Card>
+  <Card title="Your models" icon="setting">
+    Use a Claude, ChatGPT, or Grok subscription, API keys, or local models. Mix models by role and set fallbacks for usage limits.
+  </Card>
+  <Card title="Solo to Swarm" icon="random">
+    A strong model leads while cheaper ones search, edit, and review in parallel. Switch workflow or mode mid-conversation.
+  </Card>
+  <Card title="Bots and rooms" icon="comment">
+    Your own bots with their own models, tools, and permissions, plus group rooms where they talk together.
+  </Card>
+  <Card title="Works on its own" icon="seti:clock">
+    Goals, schedules, and webhooks keep work moving. Continue from your phone over an end-to-end encrypted link. See [Remote](/remote/remote-transport/).
+  </Card>
+  <Card title="Beyond code" icon="laptop">
+    Browser and desktop control, Office and PDF documents, and image and video generation.
+  </Card>
+</CardGrid>
+
+## Install
+
+Download the desktop app from the [releases page](https://github.com/AquilaXk/easyhub/releases) and pick the build for your platform. See [Getting started](/getting-started/) for the full list.

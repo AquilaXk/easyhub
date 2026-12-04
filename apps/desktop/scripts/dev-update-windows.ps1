@@ -1,0 +1,1486 @@
+<#
+  Dev update loop for the INSTALLED desktop build.
+
+  Production updates are electron-updater over the GitHub feed and only run in a
+  packaged app, so a change in this working tree could never be pushed through
+  the real update path locally. This script closes that gap in two modes:
+
+    (default)     build -> stop app -> stop core -> silent reinstall
+                  -> relaunch. The core stop is the point: a dev rebuild keeps
+                  the same version, so a fresh install would otherwise attach
+                  to the still-running old core. The stop is
+                  `easyhubd ctl stop --when-idle --reason fastDeploy`, sent by
+                  the easyhubd this deploy installs: it waits
+                  for the core to be idle and never kills it; -AbortRunning
+                  lists the running work and aborts it after a typed ABORT.
+
+    -ViaUpdater   build a version-bumped artifact, serve dist over 127.0.0.1 and
+                  let the app's own updater (check -> download -> ready ->
+                  install -> relaunch) perform the swap. Same code the release
+                  build runs, pointed at this working tree. The installed app's
+                  updater has to name the build it installs; an older one is
+                  refused before anything is built.
+
+    -FastDirect   fingerprint build inputs, rebuild only changed targets, then
+                  atomically swap only affected installed artifacts: the
+                  app shell (app.asar), the core (resources\core\easyhubd.exe)
+                  and the package root the core reads
+                  (resources\runtime.asar.unpacked\node_modules\easyhub).
+                  Native, dependency or packaging changes, and any install
+                  this script did not deploy last, fall back to win-unpacked.
+
+  The core is built with cargo in the `release` profile, the published
+  build's, except -FastDirect (`update:dev:fast`), which uses `release-local`
+  (release without LTO; see $coreProfile) (`cargo build --release -p easyhub-cli --bin easyhubd -p easyhub-askpass --bin easyhub-askpass`, in the checkout
+  that holds native\core, through this PC's build gate when it is there, so
+  the build lands in the gate's folder and no second one is made beside it),
+  and staged by `stage-core.mjs --binary`; a local deploy ships no
+  server-cores (the SSH install needs the release build's other platforms).
+
+  -DryRun prints the resolved plan and current process/daemon state and changes
+  nothing — every other mode stops the running app and its session daemon.
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipBuild,
+    [switch]$ViaUpdater,
+    [switch]$FastDirect,
+    [switch]$FastDirectWorker,
+    # -ReuseBuild trusts a just-finished build:fast (out/ is fresh) and skips
+    # the second electron-vite pass. -BuildOnly stops after staging so a
+    # caller can overlap other work, then rerun with -SkipBuild.
+    [switch]$ReuseBuild,
+    [switch]$BuildOnly,
+    [switch]$NoLaunch,
+    [switch]$KeepDaemon,
+    # Abort the work a busy core is running, after listing it and a typed
+    # ABORT confirmation. Without it a deploy waits for the core to be idle.
+    [switch]$AbortRunning,
+    # How long the wait for an idle core may last before a core with nothing running is stopped by the confirmed abort.
+    [int]$DrainLimitSeconds = 120,
+    [switch]$DryRun,
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\easyhub-desktop'),
+    [string]$Version = '',
+    [string]$ReceiptPath = '',
+    [string]$FastPlanPath = '',
+    [string]$FastStatePath = '',
+    [string]$FastArtifactDir = '',
+    # The checkout the core is built in; the detached worker (started through WMI, which passes no environment)
+    # gets it here.
+    [string]$CoreBuildRoot = '',
+    # A easyhubd built ahead (see `dev-fast-direct.mjs --action=stamp-core-binary`): used instead of running cargo.
+    [string]$CoreBinary = '',
+    # Ends right before the detached worker would start and prints what it would do; changes nothing.
+    [switch]$StopBeforeSwap,
+    [int]$FeedPort = 9357
+)
+
+$ErrorActionPreference = 'Stop'
+trap {
+    # Windows PowerShell can return exit 0 for an uncaught terminating error in
+    # a -File script. FastDirect callers must never report a failed build/swap as
+    # success, especially when the detached worker was never launched.
+    if ($FastDirect -and -not [string]::IsNullOrWhiteSpace($ReceiptPath)) {
+        try { Write-FastDirectReceipt -Status 'failed' -Detail $_.Exception.Message } catch {}
+    }
+    [Console]::Error.WriteLine(($_ | Out-String))
+    exit 1
+}
+# A prebuilt core that is not there fails now, before a snapshot, a build or a swap has started.
+if ($CoreBinary -and -not (Test-Path -LiteralPath $CoreBinary -PathType Leaf)) {
+    throw "-CoreBinary $CoreBinary is not a file."
+}
+$desktopDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repoRoot = (Resolve-Path (Join-Path $desktopDir '..\..')).Path
+$distDir = Join-Path $desktopDir 'dist'
+$installer = Join-Path $distDir 'easyhub-desktop-win-x64.exe'
+$unpackedDir = Join-Path $distDir 'win-unpacked'
+$installedExe = Join-Path $InstallDir 'EasyHub.exe'
+$runtimeRoot = if ($env:EASYHUB_RUNTIME_ROOT) { $env:EASYHUB_RUNTIME_ROOT } else { Join-Path $env:TEMP 'easyhub' }
+$daemonDiscovery = Join-Path $runtimeRoot 'daemon.json'
+# The installed core (electron-builder.yml extraResources). The control requests go through the core this deploy
+# installs (Get-DeployedCore), not this one: an installed build can predate the flags a replacement stop needs.
+$coreExe = Join-Path $InstallDir 'resources\core\easyhubd.exe'
+$fastDirectHelper = Join-Path $PSScriptRoot 'dev-fast-direct.mjs'
+$fastRendererWatchHelper = Join-Path $PSScriptRoot 'dev-renderer-watch.mjs'
+$fastRendererWatchState = Join-Path $desktopDir '.cache\dev-renderer-watch.json'
+$fastRendererWatchLog = Join-Path $desktopDir '.cache\dev-renderer-watch.log'
+$fastRendererWatchErrorLog = Join-Path $desktopDir '.cache\dev-renderer-watch.error.log'
+if ([string]::IsNullOrWhiteSpace($FastPlanPath)) {
+    $FastPlanPath = Join-Path $desktopDir '.cache\dev-fast-direct-plan.json'
+}
+if ([string]::IsNullOrWhiteSpace($FastStatePath)) {
+    $FastStatePath = Join-Path $desktopDir '.cache\dev-fast-direct-state.json'
+}
+if ([string]::IsNullOrWhiteSpace($FastArtifactDir)) {
+    $FastArtifactDir = Join-Path $desktopDir '.cache\dev-fast-direct-artifact'
+}
+if ($FastDirect -and -not $FastDirectWorker -and [string]::IsNullOrWhiteSpace($ReceiptPath)) {
+    $ReceiptPath = Join-Path $env:USERPROFILE '.easyhub\data\dev-fast-deploy.json'
+}
+# One start for the whole deploy: the snapshot sets it; a direct run sets it here. The detached worker gets no
+# environment and continues its front process's receipt.
+if ($FastDirect -and -not $FastDirectWorker -and -not $env:EASYHUB_FASTDIRECT_STARTED_AT) {
+    $env:EASYHUB_FASTDIRECT_STARTED_AT = [DateTime]::UtcNow.ToString('o')
+}
+
+function Write-Step { param([string]$Text) Write-Host "==> $Text" -ForegroundColor Cyan }
+
+function Assert-DesktopCoreArtifact {
+    param([string]$ArtifactRoot)
+    # What the app starts (local-core.ts) and what the core reads (core-layout.mjs).
+    foreach ($relative in @(
+            'resources\core\easyhubd.exe',
+            'resources\core\easyhub-askpass.exe',
+            'resources\core\js-runtime.json',
+            'resources\runtime.asar.unpacked\node_modules\easyhub\package.json',
+            'resources\runtime.asar.unpacked\node_modules\easyhub\src\skill-script-entry.mjs'
+        )) {
+        $artifact = Join-Path $ArtifactRoot $relative
+        if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+            throw "Desktop artifact is missing $relative : $artifact"
+        }
+    }
+    & node $fastDirectHelper --action=assert-prod-deps "--install-dir=$ArtifactRoot"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Desktop artifact app.asar is missing production dependencies: $(Join-Path $ArtifactRoot 'resources\app.asar')"
+    }
+}
+
+function Write-FastDirectReceipt {
+    param(
+        [string]$Status,
+        [string]$Detail = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($ReceiptPath)) { return }
+    $parent = Split-Path -Parent $ReceiptPath
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    $temporary = "$ReceiptPath.$PID.tmp"
+    $previous = $null
+    if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+        try { $previous = Get-Content -LiteralPath $ReceiptPath -Raw | ConvertFrom-Json } catch {}
+    }
+    $now = [DateTime]::UtcNow
+    # The deploy's own start (the snapshot's, in the environment) wins; only the detached worker, which gets no
+    # environment, continues the receipt its front process wrote. Any other run's receipt is an earlier deploy's.
+    $startedAt = if ($env:EASYHUB_FASTDIRECT_STARTED_AT) {
+        [DateTime]::Parse([string]$env:EASYHUB_FASTDIRECT_STARTED_AT).ToUniversalTime()
+    }
+    elseif ($FastDirectWorker -and $previous -and $previous.startedAt) {
+        [DateTime]::Parse([string]$previous.startedAt).ToUniversalTime()
+    }
+    else {
+        $now
+    }
+    $timeline = @()
+    if ($previous -and $previous.timeline) { $timeline += @($previous.timeline) }
+    $timeline += [ordered]@{ status = $Status; at = $now.ToString('o'); pid = $PID }
+    $snapshotTimings = $null
+    if ($env:EASYHUB_FASTDIRECT_SNAPSHOT_TIMINGS) {
+        try { $snapshotTimings = $env:EASYHUB_FASTDIRECT_SNAPSHOT_TIMINGS | ConvertFrom-Json } catch {}
+    }
+    $json = [ordered]@{
+        status    = $Status
+        detail    = $Detail
+        pid       = $PID
+        at        = $now.ToString('o')
+        startedAt = $startedAt.ToString('o')
+        elapsedMs = [math]::Round(($now - $startedAt).TotalMilliseconds)
+        snapshot  = $snapshotTimings
+        timeline  = $timeline
+    } | ConvertTo-Json -Depth 6 -Compress
+    [IO.File]::WriteAllText($temporary, $json, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $temporary -Destination $ReceiptPath -Force
+}
+
+function ConvertTo-PowerShellLiteral {
+    param([string]$Value)
+    return "'" + $Value.Replace("'", "''") + "'"
+}
+
+# Both deploy modes hand the swap to the same kind of worker: a hidden pwsh
+# re-running THIS script with mode switches. Only the argument tail and the
+# wording differ, so the launch itself lives here once.
+function Start-DetachedDeployWorker {
+    param(
+        [string]$ModeName,
+        [string]$WorkerLabel,
+        [string]$WorkerArguments
+    )
+    if ([string]::IsNullOrWhiteSpace($ReceiptPath)) {
+        throw "$ModeName worker receipt path is required."
+    }
+    $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+    $workerCommand = "& $(ConvertTo-PowerShellLiteral $PSCommandPath)$WorkerArguments"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($workerCommand))
+    $commandLine = "`"$pwsh`" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    # WMI owns the deployment worker, not EasyHub's shell process tree. Stopping
+    # the app/daemon therefore cannot kill the worker before the swap it runs --
+    # the installed directory for FastDirect.
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = $commandLine
+    }
+    if ([int]$created.ReturnValue -ne 0 -or [int]$created.ProcessId -le 0) {
+        throw "Failed to start detached $WorkerLabel worker (WMI return $($created.ReturnValue))."
+    }
+    Write-FastDirectReceipt -Status 'launched' -Detail "workerPid=$($created.ProcessId)"
+    return [int]$created.ProcessId
+}
+
+function Start-FastDirectWorker {
+    $workerArguments = " -FastDirect -FastDirectWorker -SkipBuild" `
+        + " -InstallDir $(ConvertTo-PowerShellLiteral $InstallDir) -Version $(ConvertTo-PowerShellLiteral $targetVersion)" `
+        + " -ReceiptPath $(ConvertTo-PowerShellLiteral $ReceiptPath)" `
+        + " -FastPlanPath $(ConvertTo-PowerShellLiteral $FastPlanPath)" `
+        + " -FastStatePath $(ConvertTo-PowerShellLiteral $FastStatePath)" `
+        + " -FastArtifactDir $(ConvertTo-PowerShellLiteral $FastArtifactDir)" `
+        + " -CoreBuildRoot $(ConvertTo-PowerShellLiteral $coreBuildRoot)" `
+        + $(if ($CoreBinary) { " -CoreBinary $(ConvertTo-PowerShellLiteral $CoreBinary)" } else { '' }) `
+        + " -DrainLimitSeconds $DrainLimitSeconds" `
+        + $(if ($NoLaunch) { ' -NoLaunch' } else { '' })
+    return Start-DetachedDeployWorker -ModeName 'FastDirect' -WorkerLabel 'fast deploy' `
+        -WorkerArguments $workerArguments
+}
+
+# Windows stamps a shortcut's AppUserModelID onto the process it launches and
+# every descendant inherits it. That identity — not the parent PID — is what
+# Task Manager groups by, so a shortcut launch keeps the app, the daemon, the
+# session worker and whisper folded into one EasyHub row. Starting EasyHub.exe
+# directly drops it and scatters the node-mode children across the list.
+$script:easyhubShortcutResolved = $false
+$script:easyhubShortcutPath = ''
+function Get-EasyHubShortcutPath {
+    if ($script:easyhubShortcutResolved) { return $script:easyhubShortcutPath }
+    $script:easyhubShortcutResolved = $true
+    $candidates = @(
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\EasyHub.lnk'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\EasyHub.lnk'),
+        (Join-Path $env:PUBLIC 'Desktop\EasyHub.lnk'),
+        (Join-Path ([Environment]::GetFolderPath('Desktop')) 'EasyHub.lnk')
+    )
+    $shell = $null
+    try { $shell = New-Object -ComObject WScript.Shell } catch { return '' }
+    try {
+        $wanted = [System.IO.Path]::GetFullPath($installedExe)
+        foreach ($candidate in $candidates) {
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+            $target = ''
+            try { $target = $shell.CreateShortcut($candidate).TargetPath } catch { continue }
+            if ([string]::IsNullOrWhiteSpace($target)) { continue }
+            # Only a shortcut pointing at THIS install carries the right identity; a
+            # stale one from another install dir would launch the wrong build.
+            if ([string]::Equals([System.IO.Path]::GetFullPath($target), $wanted, [StringComparison]::OrdinalIgnoreCase)) {
+                $script:easyhubShortcutPath = $candidate
+                break
+            }
+        }
+    }
+    catch {
+        $script:easyhubShortcutPath = ''
+    }
+    finally {
+        if ($shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    }
+    return $script:easyhubShortcutPath
+}
+
+function Start-InstalledEasyHubApp {
+    param([string]$Exe = '')
+    if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = $installedExe }
+    $shortcut = Get-EasyHubShortcutPath
+    # No shortcut (fresh dev box, uninstalled Start Menu entry) still has to
+    # launch; it only loses the Task Manager grouping.
+    if ($shortcut) { Start-Process -FilePath $shortcut | Out-Null }
+    else { Start-Process -FilePath $Exe | Out-Null }
+}
+
+function Start-DetachedEasyHubApp {
+    if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
+        throw "Installed app is missing: $installedExe"
+    }
+    # Explorer performs the GUI launch outside the deployment worker's console
+    # and process tree. Closing that shell can no longer close the new app.
+    $launchTarget = Get-EasyHubShortcutPath
+    if (-not $launchTarget) { $launchTarget = $installedExe }
+    Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') `
+        -ArgumentList @($launchTarget) | Out-Null
+}
+
+function Get-AppProcess {
+    # The desktop MAIN process only: Chromium children carry --type=, and the
+    # Daemon/memory forks run the same exe with a script argument.
+    return @(Get-CimInstance Win32_Process -Filter "Name='EasyHub.exe'" | Where-Object {
+            $_.ExecutablePath -eq $installedExe `
+                -and $_.CommandLine -notmatch '--type=' `
+                -and $_.CommandLine -notmatch '--eval' `
+                -and $_.CommandLine -notmatch '\.mjs'
+        })
+}
+
+function Get-InstalledEasyHubProcess {
+    return @(Get-CimInstance Win32_Process -Filter "Name='EasyHub.exe'" | Where-Object {
+            $_.ExecutablePath -eq $installedExe
+        })
+}
+
+function Stop-InstalledEasyHubProcess {
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (@(Get-InstalledEasyHubProcess).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    foreach ($process in @(Get-InstalledEasyHubProcess)) {
+        Write-Host "    force stopping installed EasyHub child pid=$($process.ProcessId)"
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (@(Get-InstalledEasyHubProcess).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    $remaining = @(Get-InstalledEasyHubProcess)
+    if ($remaining.Count) {
+        throw "Installed EasyHub processes still hold the deployment directory: $($remaining.ProcessId -join ', ')"
+    }
+}
+
+function Get-DaemonRecord {
+    # The core's discovery file (LR section 4): the pid and the RPC port of a
+    # serving core. Its owner is the only writer; this script only reads it.
+    if (-not (Test-Path -LiteralPath $daemonDiscovery)) { return $null }
+    try {
+        $record = Get-Content -LiteralPath $daemonDiscovery -Raw | ConvertFrom-Json
+        return [pscustomobject]@{
+            pid  = $record.pid
+            port = $record.core.rpc.port
+        }
+    }
+    catch { return $null }
+}
+
+function Get-DaemonProcess {
+    $record = Get-DaemonRecord
+    if (-not $record -or -not $record.pid) { return @() }
+    return @(Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$record.pid)")
+}
+
+function Get-InstalledVersion {
+    if (-not (Test-Path -LiteralPath $installedExe)) { return '' }
+    return [string](Get-Item -LiteralPath $installedExe).VersionInfo.ProductVersion
+}
+
+function Get-NextDevVersion {
+    $manifest = Get-Content -LiteralPath (Join-Path $desktopDir 'package.json') -Raw | ConvertFrom-Json
+    $baseVersion = [Version]([string]$manifest.version)
+    $installedVersionText = Get-InstalledVersion
+    if (-not [string]::IsNullOrWhiteSpace($installedVersionText)) {
+        $installedVersion = [Version]$installedVersionText
+        if ($installedVersion -gt $baseVersion) { $baseVersion = $installedVersion }
+    }
+    return "$($baseVersion.Major).$($baseVersion.Minor).$($baseVersion.Build + 1)"
+}
+
+function Get-InstalledSemVer {
+    $text = Get-InstalledVersion
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    $value = [Version]$text
+    return "$($value.Major).$($value.Minor).$($value.Build)"
+}
+
+function Stop-EasyHubApp {
+    # @() at every call site: PowerShell unrolls a single-element return value,
+    # and a lone CimInstance has no usable .Count.
+    $apps = @(Get-AppProcess)
+    if (-not $apps.Count) { Write-Host '    app is not running'; return }
+    foreach ($app in $apps) {
+        Write-Host "    closing EasyHub.exe pid=$($app.ProcessId)"
+        $process = Get-Process -Id $app.ProcessId -ErrorAction SilentlyContinue
+        if (-not $process) { continue }
+        [void]$process.CloseMainWindow()
+        if (-not $process.WaitForExit(15000)) {
+            Write-Host "    forcing pid=$($app.ProcessId)"
+            Stop-Process -Id $app.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-CoreRunningWork {
+    $status = & $controlCore ctl status --json | ConvertFrom-Json
+    return $status
+}
+
+# The user's own typed confirmation is the only authorization to abort work
+# (LR section 5.4): the listing they see is the one the token is bound to.
+function Confirm-AbortRunningWork {
+    $status = Get-CoreRunningWork
+    if (-not $status.drain -or @($status.running).Count -eq 0) { return }
+    Write-Host '    running work that would be aborted:'
+    foreach ($work in @($status.running)) { Write-Host "      $($work.kind): $($work.title)" }
+    if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
+        throw '-AbortRunning needs an interactive terminal for its confirmation; the core keeps draining and exits when idle.'
+    }
+    $typed = Read-Host '    type ABORT to stop the work listed above'
+    if ($typed -ne 'ABORT') {
+        throw 'Abort was not confirmed; the core keeps draining and exits when idle.'
+    }
+    $replacement = Get-ReplacementArguments
+    & $controlCore ctl stop --abort --reason fastDeploy @replacement --confirm-token $status.drain.confirmToken --json | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "easyhubd ctl stop --abort exited with $LASTEXITCODE" }
+}
+
+# A replacement stop names the build that replaces the core (the core refuses one that does not). A deploy has no
+# build id of its own: its version, the one the receipt and the target line carry, stands for the revision too.
+function Get-ReplacementArguments {
+    $version = if ($targetVersion) { $targetVersion } else { [string](Get-Content -Raw -LiteralPath (Join-Path $desktopDir 'package.json') | ConvertFrom-Json).version }
+    return @('--revision', $version, '--version', $version)
+}
+
+function Stop-Daemon {
+    # The one wind-down procedure (LR section 5): ask the core to stop once it
+    # is idle, then wait for its OS process to exit. Nothing here kills the
+    # core or times the wait; running work is listed, and only a typed
+    # confirmation (-AbortRunning) aborts it.
+    $record = Get-DaemonRecord
+    if (-not $record -or -not $record.pid) { Write-Host '    no core running'; return }
+    if (-not (Test-Path -LiteralPath $coreExe -PathType Leaf)) {
+        # An install without easyhubd (1.4.5 and earlier) runs a daemon no `ctl` reaches, and is not one this script
+        # deploys over: its daemon is ended with the installed processes.
+        Write-Host '    the install has no core binary; nothing to ask'
+        return
+    }
+    # The process handle is the core's identity: the wait ends with that
+    # process, never with a later one that reused the pid.
+    $process = Get-Process -Id ([int]$record.pid) -ErrorAction SilentlyContinue
+    if (-not $process) { Write-Host '    core process already gone'; return }
+    $replacement = Get-ReplacementArguments
+    & $controlCore ctl stop --when-idle --reason fastDeploy @replacement --json | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $stopExit = $LASTEXITCODE
+        # The core refuses a replacement stop that does not name the build, so a refusal is no longer expected. What
+        # reaches here is a core that ended by itself (noClients: the app just closed was its last client) between the
+        # look above and the ask, and is still leaving: give its process the time to finish.
+        if ($process.WaitForExit(15000)) { Write-Host '    core ended by itself before the stop was asked'; return }
+        throw "easyhubd ctl stop exited with $stopExit"
+    }
+    Write-Host "    asked core pid=$($record.pid) to stop when idle"
+    if ($AbortRunning) { Confirm-AbortRunningWork }
+    # The idle wait has a limit: a drain was seen staying `draining` for 15+ minutes with no client and no work.
+    # At the limit a core with nothing running is stopped by the confirmed abort (`stop --abort` with the drain's
+    # token from `ctl status`), which loses nothing; a core that is running work keeps draining (listed) unless
+    # -AbortRunning, which asks for the typed ABORT above.
+    $waited = 0
+    $aborted = $false
+    while (-not $process.WaitForExit(10000)) {
+        $waited += 10
+        if (-not (Get-DaemonRecord) -and $waited -ge 30) {
+            # Seen on a profile copy: the drain ended and the core took its discovery file away, but its process
+            # stayed. Everything is stored by then; the process ends with the install's other processes.
+            Write-Host "    the core (pid $($record.pid)) is drained and unpublished but still alive after $waited s; it is ended with the installed processes"
+            return
+        }
+        $status = Get-CoreRunningWork
+        $titles = (@($status.running) | ForEach-Object { $_.title }) -join '; '
+        Write-Host "    waiting for the core to become idle ($waited s): $titles"
+        Write-FastDirectReceipt -Status 'waiting-for-idle-core' -Detail $titles
+        if (-not $aborted -and $waited -ge $DrainLimitSeconds -and $status.drain -and @($status.running).Count -eq 0) {
+            Write-Host "    the drain did not end within $DrainLimitSeconds s with nothing running; stopping the core by the confirmed abort"
+            $replacement = Get-ReplacementArguments
+            & $controlCore ctl stop --abort --reason fastDeploy @replacement --confirm-token $status.drain.confirmToken --json | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "easyhubd ctl stop --abort exited with $LASTEXITCODE" }
+            $aborted = $true
+        }
+        if ($aborted -and $waited -ge $DrainLimitSeconds + 120) {
+            throw "The core (pid $($record.pid)) is still running 120 s after the confirmed abort. Nothing was killed: end it with `"$controlCore ctl terminate`" (see ctl terminate --help) or by its pid, then rerun."
+        }
+    }
+}
+
+function Wait-ForApp {
+    param([int]$TimeoutSeconds = 30)
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (@(Get-AppProcess).Count -gt 0) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Wait-ForVisibleAppWindow {
+    param([int]$TimeoutSeconds = 30)
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        foreach ($app in @(Get-AppProcess)) {
+            $process = Get-Process -Id $app.ProcessId -ErrorAction SilentlyContinue
+            if ($process -and $process.MainWindowHandle -ne [IntPtr]::Zero) { return $true }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Wait-ForFreshDaemon {
+    param(
+        $Previous,
+        [int]$TimeoutSeconds = 120,
+        [string]$RelaunchExe = '',
+        [switch]$DetachedRelaunch
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $relaunchAttempts = 0
+    $nextRelaunchAt = [DateTime]::UtcNow.AddSeconds(2)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $record = Get-DaemonRecord
+        if ($record -and $record.pid -and (-not $Previous -or [int]$record.pid -ne [int]$Previous.pid)) { return $record }
+        # A one-click NSIS install can briefly launch the app while its own
+        # single-instance mutex is still being released, then that launch exits
+        # before the daemon publishes discovery. Recover in the same command
+        # instead of waiting out the full daemon timeout with no desktop process.
+        if (
+            $RelaunchExe `
+                -and $relaunchAttempts -lt 2 `
+                -and [DateTime]::UtcNow -ge $nextRelaunchAt `
+                -and @(Get-AppProcess).Count -eq 0
+        ) {
+            $relaunchAttempts += 1
+            Write-Step "desktop exited before daemon readiness; relaunching (attempt $relaunchAttempts)"
+            if ($DetachedRelaunch) {
+                Start-DetachedEasyHubApp
+            }
+            else {
+                Start-InstalledEasyHubApp -Exe $RelaunchExe
+            }
+            $nextRelaunchAt = [DateTime]::UtcNow.AddSeconds(15)
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+# The core is built where cargo's incremental state lives: the checkout, not the frozen snapshot (a fresh
+# checkout of the same files has newer mtimes, so cargo would rebuild all 41 crates every deploy).
+$coreBuildRoot = if ($CoreBuildRoot) { $CoreBuildRoot } elseif ($env:EASYHUB_FASTDIRECT_SOURCE_ROOT) { $env:EASYHUB_FASTDIRECT_SOURCE_ROOT } else { $repoRoot }
+
+# This PC's build gate (machine-wide build slots; it places each checkout's build folder). Where it is not there,
+# cargo runs as it is and builds in the checkout.
+$cargoGate = if ($env:EASYHUB_CARGO_GATE) { $env:EASYHUB_CARGO_GATE } else { 'C:\easyhub-build\tools\cargo-gate.ps1' }
+
+# `release-local` (native\core\Cargo.toml) is release with more codegen units, for a shorter build: the fast deploy's
+# installed app is this PC's own. Every other mode, and every published build, builds `release`. PROFILE in a build script is `release` for both, so dev_only.rs refuses dev-only features in each.
+$coreProfile = if ($FastDirect) { 'release-local' } else { 'release' }
+
+# Where the build of $coreBuildRoot lands: the gate's folder for that checkout (cargo-gate.ps1 names it by the
+# checkout's folder), else cargo's own. Worked out from the checkout alone, so the front process and the detached
+# worker (which gets no environment) name the same file.
+function Get-CoreTargetDir {
+    if (Test-Path -LiteralPath $cargoGate -PathType Leaf) {
+        $top = (& git -C $coreBuildRoot rev-parse --show-toplevel 2>$null)
+        $leaf = if ($top) { Split-Path -Leaf $top } else { 'misc' }
+        return "C:\easyhub-build\pool\$leaf-target"
+    }
+    return Join-Path $coreBuildRoot 'native\core\target'
+}
+
+function Get-BuiltCorePath {
+    if ($CoreBinary) { return $CoreBinary }
+    return Join-Path (Get-CoreTargetDir) "$coreProfile\easyhubd.exe"
+}
+
+# The easyhubd that sends this deploy's control requests: the core it installs, built from this tree, so it knows the
+# replacement stop the running core requires. Cargo's copy, which a swap never moves, so the restore paths have it
+# too. An incremental deploy that keeps the installed core builds none, and needs none: its plan exists only over an
+# install this script deployed last, and an unchanged core group means that core was built from these sources.
+function Get-DeployedCore {
+    if ($FastDirect -and -not [bool]$fastPlan.full -and -not [bool]$fastPlan.core) { return $coreExe }
+    return Get-BuiltCorePath
+}
+
+# The app's own updater stops its core for the update, and that core refuses a replacement stop that does not name
+# the build replacing it. The updater began naming it in the change that gave easyhubd `ctl stop --revision`, so the
+# installed easyhubd's usage tells an older app apart; an install without easyhubd runs 1.4.5's daemon, which asks none.
+function Assert-InstalledUpdaterNamesBuild {
+    if (-not (Test-Path -LiteralPath $coreExe -PathType Leaf)) { return }
+    $usage = & $coreExe ctl stop --help | Out-String
+    if ($usage -notmatch '--revision') {
+        throw "-ViaUpdater cannot update the installed build at $InstallDir ($installedBefore): its updater does not name the build it installs, which its core requires, so the update would be refused. Deploy this tree once without -ViaUpdater (the default mode or -FastDirect), then rerun -ViaUpdater."
+    }
+}
+
+function Build-LocalCore {
+    return Wait-LocalCoreBuild (Start-LocalCoreBuild)
+}
+
+# Starts the core's cargo build and returns at once (a cargo process, so the caller can run other work meanwhile);
+# Wait-LocalCoreBuild joins it. A prebuilt core has no process.
+function Start-LocalCoreBuild {
+    if ($CoreBinary) {
+        # Built ahead (any cargo target dir); only valid while the sources are the ones it was stamped with.
+        Write-Step "using the prebuilt core $CoreBinary"
+        # Out-Host: this function's output is its return value.
+        & node $fastDirectHelper --action=assert-core-binary "--binary=$CoreBinary" "--source-root=$coreBuildRoot" | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "The prebuilt core does not match the sources." }
+        return [pscustomobject]@{ Process = $null; Binary = $CoreBinary }
+    }
+    # `release` for every mode but the fast deploy (see $coreProfile); a change is checked before this, by its tests
+    # and in an isolated instance on a `dev` build.
+    $profileArguments = if ($coreProfile -eq 'release') { @('--release') } else { @('--profile', $coreProfile) }
+    Write-Step "building easyhubd and easyhub-askpass (cargo build $($profileArguments -join ' ') -p easyhub-cli --bin easyhubd -p easyhub-askpass --bin easyhub-askpass)"
+    # The core builds from the checkout as it is when cargo reads it. Edits made there while the deploy runs (other
+    # sessions at work) used to fail the deploy here and after the build ("core sources changed after planning"); with
+    # agents editing the checkout around the clock no deploy got through. They are reported and the build goes on: the
+    # installed core is whatever compiled, and the next deploy sees the newer sources as changed and builds again.
+    if ($FastDirect -and $fastPlan) {
+        & node $fastDirectHelper --action=assert-core-source "--plan=$FastPlanPath" "--source-root=$coreBuildRoot" | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Core sources in the checkout changed after planning; building them as they are now.' }
+    }
+    $cargoArguments = @('build') + $profileArguments + @('--locked', '-p', 'easyhub-cli', '--bin', 'easyhubd', '-p', 'easyhub-askpass', '--bin', 'easyhub-askpass')
+    $workingDirectory = Join-Path $coreBuildRoot 'native\core'
+    if (Test-Path -LiteralPath $cargoGate -PathType Leaf) {
+        # The gate reads the checkout from the working directory; a target folder named by the caller's
+        # environment would move the build away from the one Get-CoreTargetDir names.
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+        $gateShell = (Get-Command pwsh.exe -ErrorAction Stop).Source
+        $process = Start-Process -FilePath $gateShell -WorkingDirectory $workingDirectory -NoNewWindow -PassThru `
+            -ArgumentList (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cargoGate) + $cargoArguments)
+    }
+    else {
+        $process = Start-Process -FilePath (Get-Command cargo -ErrorAction Stop).Source -WorkingDirectory $workingDirectory `
+            -NoNewWindow -PassThru -ArgumentList $cargoArguments
+    }
+    $null = $process.Handle
+    return [pscustomobject]@{ Process = $process; Binary = $null }
+}
+
+function Stop-LocalCoreBuild {
+    param([object]$Build)
+    if ($Build -and $Build.Process -and -not $Build.Process.HasExited) {
+        # Under 'Stop' a taskkill stderr line (a child exited meanwhile) would throw before the root is killed and
+        # replace the build's own error; cleanup never throws.
+        $ErrorActionPreference = 'Continue'
+        try { & taskkill.exe /T /F /PID $Build.Process.Id 2>&1 | Out-Null } catch {}
+        if (-not $Build.Process.HasExited) {
+            try { $Build.Process.Kill() } catch {}
+        }
+    }
+}
+
+function Wait-LocalCoreBuild {
+    param([object]$Build)
+    if (-not $Build.Process) { return $Build.Binary }
+    $Build.Process.WaitForExit()
+    if ($Build.Process.ExitCode -ne 0) { throw "cargo build exited with $($Build.Process.ExitCode)" }
+    if ($FastDirect -and $fastPlan) {
+        & node $fastDirectHelper --action=assert-core-source "--plan=$FastPlanPath" "--source-root=$coreBuildRoot" | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Core sources in the checkout changed while building; installing the core cargo built.' }
+    }
+    $built = Get-BuiltCorePath
+    if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "cargo did not produce $built" }
+    $builtAskpass = Join-Path (Split-Path -Parent $built) 'easyhub-askpass.exe'
+    if (-not (Test-Path -LiteralPath $builtAskpass -PathType Leaf)) { throw "cargo did not produce $builtAskpass" }
+    return $built
+}
+
+# prepare:runtime recreates .runtime from nothing, so the core is staged after it, never before.
+function Install-LocalCoreIntoRuntime {
+    param([string]$Binary)
+    & node (Join-Path $PSScriptRoot 'stage-core.mjs') "--binary=$Binary" --platform=win32 --arch=x64
+    if ($LASTEXITCODE -ne 0) { throw "stage-core exited with $LASTEXITCODE" }
+}
+
+function Invoke-Build {
+    param(
+        [string]$OverrideVersion,
+        [switch]$DirectoryOnly,
+        [object]$Plan = $null
+    )
+    Push-Location $desktopDir
+    try {
+        if ($DirectoryOnly) {
+            # Fast local deployment still includes every current Desktop/runtime
+            # source file, but intentionally omits the release-only typecheck and
+            # NSIS compression stages.
+            Invoke-FastDirectChangedOutputs $Plan
+            & npm.cmd run brand:win
+            if ($LASTEXITCODE -ne 0) { throw "brand:win exited with $LASTEXITCODE" }
+            $npx = (Get-Command npx.cmd -ErrorAction Stop).Source
+            $builder = Start-Process -FilePath $npx `
+                -ArgumentList @('electron-builder', '--dir', '--win', '--x64', '--publish', 'never', "-c.extraMetadata.version=$OverrideVersion") `
+                -WorkingDirectory $desktopDir -NoNewWindow -Wait -PassThru
+            if ($builder.ExitCode -ne 0) { throw "electron-builder --dir exited with $($builder.ExitCode)" }
+            # The same integrity check the release package passes, for this machine's package only (no server bundles).
+            & node (Join-Path $PSScriptRoot 'verify-staged-package.mjs') "--resources=$(Join-Path $unpackedDir 'resources')" --platform=win32 --arch=x64 --host-only | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "verify-staged-package exited with $LASTEXITCODE" }
+            Assert-DesktopCoreArtifact $unpackedDir
+            Write-Step 'complete win-unpacked fallback ready'
+            return
+        }
+        # The steps of build:win, except that the core is the one cargo builds here: build:win stages release
+        # builds of every platform, which only CI has.
+        & npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw "build exited with $LASTEXITCODE" }
+        & npm.cmd run prepare:runtime -- --platform=win32 --arch=x64
+        if ($LASTEXITCODE -ne 0) { throw "prepare:runtime exited with $LASTEXITCODE" }
+        Install-LocalCoreIntoRuntime (Build-LocalCore)
+        & npm.cmd run brand:win
+        if ($LASTEXITCODE -ne 0) { throw "brand:win exited with $LASTEXITCODE" }
+        $builderArguments = @('electron-builder', '--win', '--x64', '--publish', 'never')
+        if (-not [string]::IsNullOrWhiteSpace($OverrideVersion)) { $builderArguments += "-c.extraMetadata.version=$OverrideVersion" }
+        & npx.cmd @builderArguments
+        if ($LASTEXITCODE -ne 0) { throw "electron-builder exited with $LASTEXITCODE" }
+        & npm.cmd run verify:update-metadata
+        if ($LASTEXITCODE -ne 0) { throw "verify:update-metadata exited with $LASTEXITCODE" }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+function Get-FastDirectPlan {
+    param([switch]$ForceFull)
+    $output = & node $fastDirectHelper --action=plan "--install-dir=$InstallDir" `
+        "--state=$FastStatePath" "--plan=$FastPlanPath" "--force-full=$([bool]$ForceFull)"
+    if ($LASTEXITCODE -ne 0) { throw "FastDirect planning exited with $LASTEXITCODE" }
+    return ($output | Out-String | ConvertFrom-Json)
+}
+
+function Assert-FastDirectPlanCurrent {
+    & node $fastDirectHelper --action=assert-current "--install-dir=$InstallDir" `
+        "--plan=$FastPlanPath"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'FastDirect inputs changed after planning/build; rerun the deploy before installing artifacts.'
+    }
+}
+
+function Test-FastDirectNoOp {
+    param([object]$Plan)
+    return (
+        -not [bool]$Plan.full -and
+        @($Plan.targets).Count -eq 0 -and
+        -not [bool]$Plan.core -and
+        -not [bool]$Plan.runtime
+    )
+}
+
+function Complete-FastDirectNoOp {
+    # `exit` inside a function ends the whole script, not just this function.
+    Write-Host 'FastDirect inputs are unchanged; nothing to build, stop, or restart.' -ForegroundColor Green
+    Write-FastDirectReceipt -Status 'completed' -Detail 'no changes'
+    exit 0
+}
+
+function Get-FastRendererWatchState {
+    if (-not (Test-Path -LiteralPath $fastRendererWatchState -PathType Leaf)) { return $null }
+    try {
+        return Get-Content -LiteralPath $fastRendererWatchState -Raw | ConvertFrom-Json
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-FastRendererWatchProcess {
+    $state = Get-FastRendererWatchState
+    if ($null -eq $state -or -not $state.pid) { return $null }
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$state.pid)" `
+        -ErrorAction SilentlyContinue
+    if ($null -eq $process -or $process.CommandLine -notlike '*dev-renderer-watch.mjs*') {
+        return $null
+    }
+    return $process
+}
+
+function Stop-FastRendererWatch {
+    $process = Get-FastRendererWatchProcess
+    if ($process) {
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+        try { Wait-Process -Id $process.ProcessId -Timeout 5 -ErrorAction SilentlyContinue } catch {}
+    }
+    Remove-Item -LiteralPath $fastRendererWatchState -Force -ErrorAction SilentlyContinue
+}
+
+function Start-FastRendererWatch {
+    $cacheDir = Split-Path -Parent $fastRendererWatchState
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    Remove-Item -LiteralPath $fastRendererWatchState, $fastRendererWatchLog, `
+        $fastRendererWatchErrorLog -Force -ErrorAction SilentlyContinue
+    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $process = Start-Process -FilePath $node `
+        -ArgumentList @($fastRendererWatchHelper, "--state=$fastRendererWatchState") `
+        -WorkingDirectory $desktopDir -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $fastRendererWatchLog `
+        -RedirectStandardError $fastRendererWatchErrorLog
+    Start-Sleep -Milliseconds 250
+    if ($process.HasExited) {
+        $detail = if (Test-Path -LiteralPath $fastRendererWatchErrorLog) {
+            Get-Content -LiteralPath $fastRendererWatchErrorLog -Raw
+        }
+        else { 'no watcher error output' }
+        throw "renderer watcher exited during startup: $detail"
+    }
+}
+
+function Test-FastRendererOutputFresh {
+    param([object]$Plan)
+    $output = Join-Path $desktopDir 'out\renderer\index.html'
+    if (-not (Test-Path -LiteralPath $output -PathType Leaf)) { return $false }
+    $outputMtimeMs = ([DateTimeOffset](Get-Item -LiteralPath $output).LastWriteTimeUtc).ToUnixTimeMilliseconds()
+    $requiredMtimeMs = [Math]::Max(
+        [double]$Plan.groups.renderer.newestMtimeMs,
+        [double]$Plan.groups.package.newestMtimeMs
+    )
+    return $outputMtimeMs -ge $requiredMtimeMs
+}
+
+function Complete-FastRendererWatchBuild {
+    param([object]$Plan)
+    # A snapshot deploy builds in a throwaway worktree that is removed afterwards: a watcher started there would
+    # watch a folder about to vanish, so the renderer is built once, as the plan says.
+    if ($env:EASYHUB_FASTDIRECT_SOURCE_ROOT -and
+        ([IO.Path]::GetFullPath($env:EASYHUB_FASTDIRECT_SOURCE_ROOT).TrimEnd('\') -ine $repoRoot.TrimEnd('\'))) {
+        return $Plan
+    }
+    try {
+        $state = Get-FastRendererWatchState
+        $process = Get-FastRendererWatchProcess
+        $configMtimeMs = ([DateTimeOffset](Get-Item -LiteralPath `
+                (Join-Path $desktopDir 'electron.vite.config.ts')).LastWriteTimeUtc).ToUnixTimeMilliseconds()
+        if ($process -and ([double]$state.configMtimeMs + 1) -lt $configMtimeMs) {
+            Write-Step 'restarting renderer watch cache for changed build config'
+            Stop-FastRendererWatch
+            $process = $null
+        }
+        if (-not $process) {
+            Write-Step 'starting persistent production renderer build cache'
+            Start-FastRendererWatch
+        }
+        else {
+            Write-Step 'waiting for persistent renderer rebuild'
+        }
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if (Test-FastRendererOutputFresh $Plan) {
+                Write-Step 'reusing warm renderer build'
+                return Get-FastDirectPlan
+            }
+            $state = Get-FastRendererWatchState
+            if ($state -and $state.status -eq 'error') {
+                throw "renderer watcher failed: $($state.detail)"
+            }
+            if (-not (Get-FastRendererWatchProcess)) {
+                throw 'renderer watcher stopped before producing a fresh build'
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        throw 'renderer watcher did not produce a fresh build within 90 seconds'
+    }
+    catch {
+        Write-Warning "$($_.Exception.Message); falling back to a one-shot renderer build"
+        Stop-FastRendererWatch
+        return $Plan
+    }
+}
+
+function Invoke-SelectedElectronBuild {
+    param([string[]]$Targets)
+    if (@($Targets).Count -eq 0) { return }
+    Push-Location $desktopDir
+    try {
+        $previousTargets = $env:EASYHUB_ELECTRON_BUILD_TARGETS
+        $env:EASYHUB_ELECTRON_BUILD_TARGETS = $Targets -join ','
+        & npx.cmd electron-vite build
+        if ($LASTEXITCODE -ne 0) { throw "electron-vite incremental build exited with $LASTEXITCODE" }
+    }
+    finally {
+        if ($null -eq $previousTargets) {
+            Remove-Item Env:EASYHUB_ELECTRON_BUILD_TARGETS -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:EASYHUB_ELECTRON_BUILD_TARGETS = $previousTargets
+        }
+        Pop-Location
+    }
+}
+
+function Invoke-FastDirectChangedOutputs {
+    param([object]$Plan)
+    if ($null -eq $Plan) { throw 'FastDirect build plan is required.' }
+    $targets = if ($Plan.full) {
+        @('main', 'preload', 'renderer')
+    }
+    else {
+        @($Plan.targets)
+    }
+    # Freshness is a claim about SOURCES, and a target whose output is not on
+    # disk cannot be fresh no matter what the plan says. A snapshot deploy
+    # builds in a throwaway worktree that starts with no `out/`, so a
+    # renderer-only plan staged an asar without out/main/index.js and the install
+    # failed on the missing entry point.
+    $targetArtifacts = [ordered]@{
+        main     = 'out\main\index.js'
+        preload  = 'out\preload\index.js'
+        renderer = 'out\renderer\index.html'
+    }
+    # Only a deploy that stages a shell reads `out/` (the complete one, or one with a changed target): a plan that
+    # swaps the core or the runtime package alone builds no Electron target.
+    $stagesShell = [bool]$Plan.full -or $targets.Count -gt 0
+    $missingTargets = @($targetArtifacts.Keys | Where-Object {
+            $stagesShell -and -not (Test-Path -LiteralPath (Join-Path $desktopDir $targetArtifacts[$_]) -PathType Leaf)
+        })
+    if ($missingTargets.Count -gt 0) {
+        Write-Step "missing build output for: $($missingTargets -join ', ')"
+        $targets = @($targetArtifacts.Keys | Where-Object { $_ -in $targets -or $_ -in $missingTargets })
+    }
+    $reusedTargets = @($targets | Where-Object {
+            ($ReuseBuild -or [bool]$Plan.prebuilt.$_) -and $_ -notin $missingTargets
+        })
+    $buildTargets = @($targets | Where-Object { $_ -notin $reusedTargets })
+    if ($reusedTargets.Count -gt 0) {
+        Write-Step "reusing fresh Electron target(s): $($reusedTargets -join ', ')"
+    }
+    # The core's cargo build shares nothing with the Electron build or the runtime preparation, so it runs beside
+    # them and is joined before the core is staged (prepare:runtime recreates .runtime, so the core goes in after it).
+    $coreBuild = $null
+    try {
+        if ($Plan.full -or [bool]$Plan.core) {
+            $coreBuild = Start-LocalCoreBuild
+        }
+        if ($buildTargets.Count -gt 0) {
+            Write-Step "building changed Electron target(s): $($buildTargets -join ', ')"
+            Invoke-SelectedElectronBuild $buildTargets
+        }
+        if ($Plan.full) {
+            Push-Location $desktopDir
+            try {
+                Write-Step 'preparing the production runtime for the complete fallback'
+                & npm.cmd run prepare:runtime -- --platform=win32 --arch=x64
+                if ($LASTEXITCODE -ne 0) { throw "prepare:runtime exited with $LASTEXITCODE" }
+            }
+            finally {
+                Pop-Location
+            }
+            Install-LocalCoreIntoRuntime (Wait-LocalCoreBuild $coreBuild)
+            $coreBuild = $null
+            return
+        }
+        if ([bool]$Plan.runtime) {
+            Push-Location $desktopDir
+            try {
+                Write-Step 'preparing the changed runtime package'
+                # Through npm like prepare:runtime: the script packs via npm_execpath.
+                & npm.cmd run prepare:fast-runtime-code -- `
+                    "--dependency-hash=$($Plan.groups.runtimeDependencies.hash)" `
+                    "--runtime-hash=$($Plan.groups.runtime.hash)"
+                if ($LASTEXITCODE -ne 0) { throw "prepare-fast-runtime-code exited with $LASTEXITCODE" }
+            }
+            finally {
+                Pop-Location
+            }
+        }
+        if ($coreBuild) {
+            Wait-LocalCoreBuild $coreBuild | Out-Null
+            $coreBuild = $null
+        }
+    }
+    finally {
+        Stop-LocalCoreBuild $coreBuild
+    }
+}
+
+function Invoke-FastDirectIncrementalBuild {
+    param([object]$Plan)
+    Invoke-FastDirectChangedOutputs $Plan
+    Assert-FastDirectPlanCurrent
+    $targets = @($Plan.targets)
+    if ($targets.Count -gt 0) {
+        Write-Step 'staging incremental app.asar'
+        & node $fastDirectHelper --action=stage-shell "--install-dir=$InstallDir" `
+            "--plan=$FastPlanPath" "--artifact=$FastArtifactDir"
+        if ($LASTEXITCODE -ne 0) { throw "FastDirect shell staging exited with $LASTEXITCODE" }
+    }
+}
+
+function Install-UnpackedBuild {
+    if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'EasyHub.exe') -PathType Leaf)) {
+        throw "Unpacked desktop artifact missing: $unpackedDir"
+    }
+    Assert-DesktopCoreArtifact $unpackedDir
+    $installParent = Split-Path -Parent $InstallDir
+    $installLeaf = Split-Path -Leaf $InstallDir
+    $backupDir = Join-Path $installParent ".$installLeaf.fast-backup-$PID"
+    if (Test-Path -LiteralPath $backupDir) {
+        throw "Fast deploy backup path already exists: $backupDir"
+    }
+    $sourceResources = Join-Path $unpackedDir 'resources'
+    $installedResources = Join-Path $InstallDir 'resources'
+    $sourceUpdateMetadata = Join-Path $sourceResources 'app-update.yml'
+    $installedUpdateMetadata = Join-Path $installedResources 'app-update.yml'
+    if (-not (Test-Path -LiteralPath $sourceUpdateMetadata -PathType Leaf) -and
+        (Test-Path -LiteralPath $installedUpdateMetadata -PathType Leaf)) {
+        Copy-Item -LiteralPath $installedUpdateMetadata -Destination $sourceUpdateMetadata -Force
+    }
+    & node (Join-Path $PSScriptRoot 'verify-update-metadata.mjs') "--dist=$distDir"
+    if ($LASTEXITCODE -ne 0) { throw "verify-update-metadata exited with $LASTEXITCODE" }
+    $replaced = [System.Collections.Generic.List[object]]::new()
+    function Move-WithRetry {
+        param(
+            [string]$Source,
+            [string]$Destination,
+            [string]$Stage
+        )
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            try {
+                Move-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+                return
+            }
+            catch {
+                if ([DateTime]::UtcNow -ge $deadline) {
+                    throw "$Stage failed: $($_.Exception.Message)"
+                }
+                Start-Sleep -Milliseconds 250
+            }
+        } while ($true)
+    }
+    try {
+        New-Item -ItemType Directory -Path $backupDir -ErrorAction Stop | Out-Null
+        # Every entry the build produced is app-owned: an Electron upgrade also
+        # changes the Chromium files beside EasyHub.exe, and a new executable
+        # beside the previous version's V8 snapshot dies at startup. Leaving the
+        # installation directory itself in place avoids locks on debug.log and
+        # preserves the registered uninstaller and shortcuts.
+        foreach ($entry in @(Get-ChildItem -LiteralPath $unpackedDir -Force)) {
+            $installed = Join-Path $InstallDir $entry.Name
+            $backup = Join-Path $backupDir $entry.Name
+            $hadInstalled = Test-Path -LiteralPath $installed
+            if ($hadInstalled) { Move-WithRetry $installed $backup "backup $($entry.Name)" }
+            $replaced.Add([pscustomobject]@{ Installed = $installed; Backup = $backup; HadInstalled = $hadInstalled })
+            Move-WithRetry $entry.FullName $installed "install $($entry.Name)"
+        }
+        if (-not $NoLaunch) {
+            Write-Step 'starting the fast-deployed app'
+            Start-DetachedEasyHubApp
+            $fresh = Wait-ForFreshDaemon -Previous $daemonBefore -RelaunchExe $installedExe -DetachedRelaunch
+            if (-not $fresh) { throw 'Fast-deployed EasyHub did not publish a fresh daemon.' }
+            # A first start reads the whole converted profile before the window is composed.
+            if (-not (Wait-ForVisibleAppWindow -TimeoutSeconds 180)) {
+                throw 'Fast-deployed EasyHub did not open a visible application window.'
+            }
+            $script:daemonAfter = $fresh
+        }
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction Stop
+    }
+    catch {
+        $failure = $_
+        if ($replaced.Count) {
+            Write-Step 'fast deploy failed; restoring the previous installation'
+            Stop-EasyHubApp
+            Stop-Daemon
+            Stop-InstalledEasyHubProcess
+            foreach ($item in $replaced) {
+                Remove-Item -LiteralPath $item.Installed -Recurse -Force -ErrorAction SilentlyContinue
+                if ($item.HadInstalled -and (Test-Path -LiteralPath $item.Backup)) {
+                    Move-WithRetry $item.Backup $item.Installed "restore $(Split-Path -Leaf $item.Installed)"
+                }
+            }
+        }
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $NoLaunch -and (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
+            Start-DetachedEasyHubApp
+        }
+        throw $failure
+    }
+}
+
+function Install-IncrementalBuild {
+    param([object]$Plan)
+    $shellChanged = @($Plan.targets).Count -gt 0
+    $runtimeChanged = [bool]$Plan.runtime
+    $coreChanged = [bool]$Plan.core
+    # The core reads the package root at start and holds easyhubd.exe open, so either change restarts it.
+    $coreRestartRequired = $runtimeChanged -or $coreChanged
+    $appRestartRequired = $shellChanged -or $coreRestartRequired
+    $installedResources = Join-Path $InstallDir 'resources'
+    $backupDir = Join-Path $env:TEMP ("easyhub-fast-incremental-backup-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $backedUp = [Collections.Generic.List[object]]::new()
+    function Backup-InstalledArtifact {
+        param([string]$Path, [string]$Name)
+        $backup = $null
+        if (Test-Path -LiteralPath $Path) {
+            $backup = Join-Path $backupDir $Name
+            Move-Item -LiteralPath $Path -Destination $backup -Force
+        }
+        [void]$backedUp.Add([pscustomobject]@{ Path = $Path; Backup = $backup })
+    }
+    function Restore-IncrementalArtifacts {
+        foreach ($entry in @($backedUp)) {
+            Remove-Item -LiteralPath $entry.Path -Recurse -Force -ErrorAction SilentlyContinue
+            if ($entry.Backup -and (Test-Path -LiteralPath $entry.Backup)) {
+                Move-Item -LiteralPath $entry.Backup -Destination $entry.Path -Force
+            }
+        }
+    }
+    function Install-PreparedArtifact {
+        param([string]$Source, [string]$Destination)
+        if (Test-Path -LiteralPath $Destination) {
+            throw "Prepared artifact destination already exists: $Destination"
+        }
+        $sourceRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Source))
+        $destinationRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Destination))
+        if ([string]::Equals($sourceRoot, $destinationRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            Move-Item -LiteralPath $Source -Destination $Destination
+        }
+        else {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+        }
+    }
+
+    try {
+        if ($appRestartRequired) {
+            Write-Step 'stopping the installed app'
+            Stop-EasyHubApp
+        }
+        if ($coreRestartRequired) {
+            Write-Step 'stopping the core'
+            Stop-Daemon
+        }
+        if ($appRestartRequired) {
+            Write-Step 'waiting for every installed EasyHub process to release files'
+            Stop-InstalledEasyHubProcess
+        }
+        if ($shellChanged) {
+            Backup-InstalledArtifact (Join-Path $InstallDir 'EasyHub.exe') 'EasyHub.exe'
+            Backup-InstalledArtifact (Join-Path $installedResources 'app.asar') 'app.asar'
+            Backup-InstalledArtifact (Join-Path $installedResources 'app.asar.unpacked') 'app.asar.unpacked'
+            Copy-Item -LiteralPath (Join-Path $FastArtifactDir 'EasyHub.exe') `
+                -Destination (Join-Path $InstallDir 'EasyHub.exe') -Force
+            Copy-Item -LiteralPath (Join-Path $FastArtifactDir 'resources\app.asar') `
+                -Destination (Join-Path $installedResources 'app.asar') -Force
+            Copy-Item -LiteralPath (Join-Path $FastArtifactDir 'resources\app.asar.unpacked') `
+                -Destination (Join-Path $installedResources 'app.asar.unpacked') -Recurse -Force
+        }
+        if ($runtimeChanged) {
+            # The package root js-runtime.json names: real files beside the core's other modules.
+            $runtimeCode = Join-Path $desktopDir '.runtime\fast-runtime-code\node_modules\easyhub'
+            $installedPackage = Join-Path $installedResources 'runtime.asar.unpacked\node_modules\easyhub'
+            if (-not (Test-Path -LiteralPath (Join-Path $runtimeCode 'src\skill-script-entry.mjs') -PathType Leaf)) {
+                throw "Prepared runtime package is missing: $runtimeCode"
+            }
+            if (-not (Test-Path -LiteralPath $installedPackage -PathType Container)) {
+                throw "Installed runtime package is missing: $installedPackage"
+            }
+            Backup-InstalledArtifact $installedPackage 'runtime-package-easyhub'
+            Install-PreparedArtifact $runtimeCode $installedPackage
+        }
+        if ($coreChanged) {
+            $builtCore = Get-BuiltCorePath
+            if (-not (Test-Path -LiteralPath $builtCore -PathType Leaf)) { throw "Built core is missing: $builtCore" }
+            $installedCore = Join-Path $installedResources 'core\easyhubd.exe'
+            # The ssh askpass helper is built with the core and sits beside it.
+            $builtAskpass = Join-Path (Split-Path -Parent $builtCore) 'easyhub-askpass.exe'
+            if (-not (Test-Path -LiteralPath $builtAskpass -PathType Leaf)) { throw "Built askpass helper is missing: $builtAskpass" }
+            $installedAskpass = Join-Path $installedResources 'core\easyhub-askpass.exe'
+            Backup-InstalledArtifact $installedCore 'easyhubd.exe'
+            Copy-Item -LiteralPath $builtCore -Destination $installedCore
+            if (Test-Path -LiteralPath $installedAskpass -PathType Leaf) { Backup-InstalledArtifact $installedAskpass 'easyhub-askpass.exe' }
+            Copy-Item -LiteralPath $builtAskpass -Destination $installedAskpass -Force
+            # The Office engine reads its templates from assets\templates beside easyhubd: the crate's assets, as stage-core stages them.
+            $builtTemplates = Join-Path $repoRoot 'native\core\crates\easyhub-office-design\assets\templates'
+            foreach ($template in @('easyhub-executive.pptx', 'easyhub-executive.pptx.easyhub.json', 'easyhub-executive.easyhub-edit.pptx')) {
+                if (-not (Test-Path -LiteralPath (Join-Path $builtTemplates $template) -PathType Leaf)) { throw "Office template is missing: $builtTemplates\$template" }
+            }
+            $installedTemplates = Join-Path $installedResources 'core\assets\templates'
+            Backup-InstalledArtifact $installedTemplates 'office-templates'
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $installedTemplates) | Out-Null
+            Copy-Item -LiteralPath $builtTemplates -Destination $installedTemplates -Recurse -Force
+        }
+
+        if (-not $NoLaunch) {
+            if ($appRestartRequired -or $appBefore.Count -eq 0) {
+                Write-Step 'starting the incrementally deployed app'
+                Start-DetachedEasyHubApp
+            }
+            if ($coreRestartRequired) {
+                $fresh = Wait-ForFreshDaemon -Previous $daemonBefore -RelaunchExe $installedExe -DetachedRelaunch
+                if (-not $fresh) { throw 'Incrementally deployed EasyHub did not publish a fresh core.' }
+                $script:daemonAfter = $fresh
+            }
+            else {
+                if (-not (Wait-ForVisibleAppWindow -TimeoutSeconds 30)) {
+                    throw 'Incrementally deployed EasyHub did not open a visible application window.'
+                }
+                $script:daemonAfter = Get-DaemonRecord
+            }
+        }
+        & node $fastDirectHelper --action=commit "--install-dir=$InstallDir" `
+            "--state=$FastStatePath" "--plan=$FastPlanPath"
+        if ($LASTEXITCODE -ne 0) { throw "FastDirect state commit exited with $LASTEXITCODE" }
+        Remove-Item -LiteralPath $backupDir -Recurse -Force
+    }
+    catch {
+        $failure = $_
+        Write-Step 'incremental deploy failed; restoring the previous installation'
+        if ($appRestartRequired) {
+            Stop-EasyHubApp
+            Stop-InstalledEasyHubProcess
+        }
+        if ($coreRestartRequired) { Stop-Daemon }
+        Restore-IncrementalArtifacts
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $NoLaunch -and (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
+            Start-DetachedEasyHubApp
+        }
+        throw $failure
+    }
+}
+
+$appBefore = @(Get-AppProcess)
+$daemonBefore = Get-DaemonRecord
+$daemonProcessesBefore = @(Get-DaemonProcess)
+$installedBefore = Get-InstalledVersion
+$targetVersion = if ($ViaUpdater) {
+    if ([string]::IsNullOrWhiteSpace($Version)) { Get-NextDevVersion } else { $Version }
+}
+elseif ($FastDirect) {
+    # The shell carries the source's version, the one the core is built with: the core refuses a client of another
+    # version (versionRefused), so a shell stamped with the installed version cannot talk to a core built after a bump.
+    if ([string]::IsNullOrWhiteSpace($Version)) { [string](Get-Content -Raw -LiteralPath (Join-Path $desktopDir 'package.json') | ConvertFrom-Json).version } else { $Version }
+}
+else { $Version }
+
+if ($ViaUpdater -and $FastDirect) {
+    throw 'ViaUpdater and FastDirect are mutually exclusive.'
+}
+if ($FastDirect -and $AbortRunning) {
+    # The FastDirect worker that stops the core runs hidden and non-interactive: it could never read the typed ABORT.
+    throw '-AbortRunning asks for a typed ABORT, which the hidden FastDirect worker cannot read; use it without -FastDirect.'
+}
+
+Write-Host ''
+Write-Host "mode            : $(if ($ViaUpdater) { 'via updater (local feed)' } elseif ($FastDirect) { 'fast direct' } else { 'reinstall' })"
+Write-Host "repo root       : $repoRoot"
+Write-Host "install dir     : $InstallDir"
+Write-Host "installer       : $installer$(if (Test-Path -LiteralPath $installer) { '' } else { '  (missing - will be built)' })"
+Write-Host "runtime root    : $runtimeRoot"
+Write-Host "installed now   : $(if ($installedBefore) { $installedBefore } else { '(not installed)' })"
+if ($targetVersion) { Write-Host "target version  : $targetVersion" }
+Write-Host "app pid(s)      : $(if ($appBefore.Count) { ($appBefore.ProcessId -join ', ') } else { '(none)' })"
+Write-Host "daemon pid(s)   : $(if ($daemonProcessesBefore.Count) { ($daemonProcessesBefore.ProcessId -join ', ') } else { '(none)' })"
+Write-Host "daemon record   : $(if ($daemonBefore) { "pid=$($daemonBefore.pid) port=$($daemonBefore.port)" } else { '(none)' })"
+Write-Host ''
+
+if ($DryRun) {
+    Write-Host 'dry run - nothing was stopped, built, or installed.' -ForegroundColor Yellow
+    exit 0
+}
+
+if (-not (Test-Path -LiteralPath $InstallDir)) {
+    throw "No installed build at $InstallDir. Install one first (npm run build:win, then run the installer)."
+}
+if ($ViaUpdater) { Assert-InstalledUpdaterNamesBuild }
+
+# Release CI commits to the default branch (version bump, synchronized runtime
+# and native manifests). A tree without those commits installs stale manifests
+# under the installed version number, so a behind branch is never deployed.
+# The detached worker runs after the front process already checked. A
+# FastDirect snapshot is a detached copy; its source checkout holds the branch.
+if (-not $FastDirectWorker) {
+    $upstreamCheckRoot = if ($env:EASYHUB_FASTDIRECT_SOURCE_ROOT) { $env:EASYHUB_FASTDIRECT_SOURCE_ROOT } else { $repoRoot }
+    # Work branches are never pushed, so one has no upstream and no release commits to be behind.
+    # --quiet: no stderr text, which a native command under ErrorActionPreference=Stop would raise as an error.
+    & git -C $upstreamCheckRoot rev-parse --verify --quiet '@{upstream}' | Out-Null
+    $hasUpstream = $LASTEXITCODE -eq 0
+    if (-not $hasUpstream) {
+        Write-Host 'the current branch has no upstream; skipping the check for newer release commits'
+    }
+    else {
+        Write-Step 'checking the working tree includes the latest upstream commits'
+        & git -C $upstreamCheckRoot fetch --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'git fetch failed; cannot confirm the working tree includes the latest release commits.' }
+        $behind = & git -C $upstreamCheckRoot rev-list --count 'HEAD..@{upstream}'
+    }
+    if ($hasUpstream -and [int]$behind -gt 0) {
+        throw "The working tree is $behind commit(s) behind its upstream. Pull them first: release commits carry the version and runtime manifest updates."
+    }
+}
+
+if ($FastDirect -and $SkipBuild) {
+    $fastPlan = Get-Content -LiteralPath $FastPlanPath -Raw | ConvertFrom-Json
+    Assert-FastDirectPlanCurrent
+}
+if ($FastDirect -and -not $FastDirectWorker -and -not $SkipBuild) {
+    Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+    Write-FastDirectReceipt -Status 'building'
+}
+if (-not $SkipBuild) {
+    if ($FastDirect) {
+        Write-Step 'fingerprinting FastDirect inputs'
+        $forceFull = [bool]$targetVersion -and ((Get-InstalledSemVer) -ne $targetVersion)
+        $fastPlan = Get-FastDirectPlan -ForceFull:$forceFull
+        if (Test-FastDirectNoOp $fastPlan) { Complete-FastDirectNoOp }
+        if ($fastPlan.full) {
+            Stop-FastRendererWatch
+            Write-Step 'native/package inputs changed; building complete win-unpacked fallback'
+            Invoke-Build $targetVersion -DirectoryOnly -Plan $fastPlan
+            Assert-FastDirectPlanCurrent
+        }
+        else {
+            if (-not $ReuseBuild -and [bool]$fastPlan.changed.renderer -and
+                -not [bool]$fastPlan.prebuilt.renderer) {
+                $fastPlan = Complete-FastRendererWatchBuild $fastPlan
+            }
+            Invoke-FastDirectIncrementalBuild $fastPlan
+        }
+    }
+    else {
+        Write-Step 'building the installer from the dev root'
+        Invoke-Build $targetVersion
+    }
+    if ($FastDirect -and -not $FastDirectWorker) {
+        Write-FastDirectReceipt -Status 'build-completed'
+    }
+}
+if ($FastDirect -and $fastPlan.full) {
+    if (-not (Test-Path -LiteralPath $unpackedDir)) { throw "Unpacked artifact missing: $unpackedDir" }
+}
+elseif (-not (Test-Path -LiteralPath $installer)) {
+    if (-not $FastDirect) { throw "Installer artifact missing: $installer" }
+}
+if ($FastDirect -and (Test-FastDirectNoOp $fastPlan)) { Complete-FastDirectNoOp }
+
+if ($FastDirect -and $BuildOnly) {
+    Write-Step 'FastDirect build stage complete; rerun with -SkipBuild to swap'
+    exit 0
+}
+
+# Resolved before anything is stopped: a deploy that cannot send its stop fails with the app and the core untouched.
+$controlCore = Get-DeployedCore
+if (($FastDirect -or -not $KeepDaemon) -and -not (Test-Path -LiteralPath $controlCore -PathType Leaf)) {
+    throw "The core this deploy installs, which sends its stop, is missing: $controlCore. Build without -SkipBuild, or name one with -CoreBinary. Nothing was stopped."
+}
+
+if ($FastDirect -and -not $FastDirectWorker) {
+    if ([string]::IsNullOrWhiteSpace($ReceiptPath)) {
+        $ReceiptPath = Join-Path $env:USERPROFILE '.easyhub\data\dev-fast-deploy.json'
+    }
+    if ($StopBeforeSwap) {
+        Write-Step 'stopping before the swap (-StopBeforeSwap); the detached worker would:'
+        $drain = if (Test-Path -LiteralPath $coreExe -PathType Leaf) { "ask the running core to stop when idle for $((Get-ReplacementArguments)[-1]) ($controlCore ctl stop --when-idle)" } else { 'nothing to ask: the install has no core binary' }
+        Write-Host "  1. close the app: $(if ($appBefore.Count) { 'pid ' + ($appBefore.ProcessId -join ', ') } else { '(not running)' })"
+        Write-Host "  2. $drain"
+        Write-Host '  3. force-stop what still holds files under the install dir (after 10 s)'
+        Write-Host "  4. $(if ($fastPlan.full) { "replace every entry of $InstallDir with $unpackedDir (the old ones are kept aside until the new app has published a core)" } else { "swap the changed artifacts (shell: $(@($fastPlan.targets).Count -gt 0), core: $([bool]$fastPlan.core), runtime package: $([bool]$fastPlan.runtime))" })"
+        Write-Host '  5. start the app and wait for a fresh daemon.json and a visible window; on failure restore step 4'
+        Write-Host "plan current: yes (inputs match the plan); installed now: $installedBefore; target: $targetVersion; core: $(Get-BuiltCorePath)"
+        exit 0
+    }
+    Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+    $workerPid = Start-FastDirectWorker
+    Write-Step "fast deploy handed to detached worker pid=$workerPid"
+    Write-Host "receipt         : $ReceiptPath"
+    exit 0
+}
+
+if ($ViaUpdater) {
+    Write-Step "serving $distDir on http://127.0.0.1:$FeedPort"
+    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $feed = Start-Process -FilePath $node -ArgumentList @(
+        (Join-Path $PSScriptRoot 'dev-update-feed.mjs'), "--dir=$distDir", "--port=$FeedPort"
+    ) -PassThru -WindowStyle Hidden
+    try {
+        Write-Step 'restarting the installed app against the dev feed'
+        Stop-EasyHubApp
+        if (-not $KeepDaemon) { Stop-Daemon }
+        $env:EASYHUB_UPDATER_DEV_FEED = "http://127.0.0.1:$FeedPort"
+        $env:EASYHUB_UPDATER_DEV_AUTO_INSTALL = '1'
+        Start-InstalledEasyHubApp
+        Write-Step "waiting for the app's own updater to install $targetVersion"
+        $deadline = [DateTime]::UtcNow.AddMinutes(6)
+        while ((Get-InstalledVersion) -ne $targetVersion -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Seconds 2
+        }
+        if ((Get-InstalledVersion) -ne $targetVersion) {
+            throw "The updater did not install $targetVersion (installed: $(Get-InstalledVersion))."
+        }
+    }
+    finally {
+        if ($feed -and -not $feed.HasExited) { Stop-Process -Id $feed.Id -Force -ErrorAction SilentlyContinue }
+        Remove-Item Env:EASYHUB_UPDATER_DEV_FEED -ErrorAction SilentlyContinue
+        Remove-Item Env:EASYHUB_UPDATER_DEV_AUTO_INSTALL -ErrorAction SilentlyContinue
+    }
+}
+elseif ($FastDirect) {
+    try {
+        Write-FastDirectReceipt -Status 'worker-started'
+        # Let the launching EasyHub shell return before this independent worker
+        # terminates the app and daemon that owned it.
+        Start-Sleep -Seconds 2
+        Write-Step 'stopping the installed app'
+        Stop-EasyHubApp
+        Write-Step 'stopping the session daemon'
+        Stop-Daemon
+        Write-Step 'waiting for every installed EasyHub process to release files'
+        Stop-InstalledEasyHubProcess
+        if ($fastPlan.full) {
+            Write-Step 'atomically replacing the installed directory'
+            Install-UnpackedBuild
+            & node $fastDirectHelper --action=commit "--install-dir=$InstallDir" `
+                "--state=$FastStatePath" "--plan=$FastPlanPath"
+            if ($LASTEXITCODE -ne 0) { throw "FastDirect state commit exited with $LASTEXITCODE" }
+        }
+        else {
+            Write-Step 'atomically replacing changed installed artifacts'
+            Install-IncrementalBuild $fastPlan
+        }
+        Write-FastDirectReceipt -Status 'completed'
+    }
+    catch {
+        Write-FastDirectReceipt -Status 'failed' -Detail $_.Exception.Message
+        throw
+    }
+}
+else {
+    Write-Step 'stopping the installed app'
+    Stop-EasyHubApp
+    if (-not $KeepDaemon) {
+        Write-Step 'stopping the session daemon (a same-version rebuild never drains it on its own)'
+        Stop-Daemon
+    }
+    Write-Step 'reinstalling'
+    $install = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$InstallDir") -Wait -PassThru
+    if ($install.ExitCode -ne 0) { throw "Installer exited with $($install.ExitCode)" }
+    # A one-click NSIS install relaunches the app itself; only start it when it
+    # did not, so a single-instance lock never turns into a second window.
+    if (-not (Wait-ForApp -TimeoutSeconds 20) -and -not $NoLaunch) {
+        Write-Step 'starting the installed app'
+        Start-InstalledEasyHubApp
+    }
+}
+
+if ($NoLaunch) {
+    Write-Step 'stopping the app again (-NoLaunch)'
+    Stop-EasyHubApp
+    if (-not $KeepDaemon) { Stop-Daemon }
+}
+elseif (-not $FastDirect) {
+    Write-Step 'waiting for a fresh session daemon'
+    $daemonAfter = Wait-ForFreshDaemon -Previous $daemonBefore -RelaunchExe $installedExe
+    if (-not (Wait-ForVisibleAppWindow -TimeoutSeconds 15)) {
+        # A live background process is not a successful relaunch. Starting the exe
+        # again either creates the missing app or activates the primary instance
+        # through Electron's second-instance handler.
+        Write-Step 'activating the installed app window'
+        Start-InstalledEasyHubApp
+        if (-not (Wait-ForVisibleAppWindow -TimeoutSeconds 30)) {
+            throw 'EasyHub restarted without a visible application window.'
+        }
+    }
+}
+
+$appAfter = @(Get-AppProcess)
+Write-Host ''
+Write-Host 'result' -ForegroundColor Green
+Write-Host "  installed version : $installedBefore -> $(Get-InstalledVersion)"
+Write-Host "  app pid(s)        : $(if ($appAfter.Count) { ($appAfter.ProcessId -join ', ') } else { '(none)' })"
+Write-Host "  session daemon    : $(if ($daemonBefore) { "pid=$($daemonBefore.pid)" } else { '(none)' }) -> $(if ($daemonAfter) { "pid=$($daemonAfter.pid) port=$($daemonAfter.port)" } elseif ($NoLaunch) { '(stopped)' } else { '(did not appear)' })"
+if (-not $NoLaunch -and -not $daemonAfter -and -not $KeepDaemon) {
+    throw 'The session daemon did not come back up — check the daemon log.'
+}

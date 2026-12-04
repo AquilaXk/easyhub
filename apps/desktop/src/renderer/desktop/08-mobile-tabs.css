@@ -1,0 +1,265 @@
+/* Desktop layer 08 — workbench side panels.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Panels keep one hairline between them — the plate step alone read weaker
+   than the ChatGPT desktop's divided panes. */
+.workbench-side-panel[data-side="left"] {
+  border-right: 1px solid var(--mx-border-structure);
+}
+.workbench-side-panel[data-side="right"] {
+  border-left: 1px solid var(--mx-border-structure);
+}
+.workbench-side-panel-resize {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+}
+/* Keyboard focus shows the edge's line, as a grab does (pane-layout.css). */
+.workbench-side-panel-resize:focus-visible {
+  outline: none;
+}
+.workbench-side-panel[data-side="left"] > .workbench-side-panel-resize {
+  right: -4px;
+}
+.workbench-side-panel[data-side="right"] > .workbench-side-panel-resize {
+  left: -4px;
+}
+.workbench-side-panel-tabs {
+  min-width: 0;
+  height: 36px;
+  flex: 0 0 36px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--mx-border-muted);
+}
+.workbench-side-icon-bar.is-horizontal {
+  min-width: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+}
+.workbench-side-icon-bar.is-horizontal > button {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  color: var(--mx-text);
+  background: transparent;
+}
+.workbench-side-icon-bar.is-horizontal > button.active::after {
+  content: "";
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: 0;
+  height: 2px;
+  background: var(--mx-text);
+}
+.workbench-side-icon-bar.is-horizontal > button[data-drop-position="before"] {
+  background-image:
+    radial-gradient(circle 4px at 4px 4px, var(--mx-accent) 98%, transparent),
+    linear-gradient(var(--mx-accent), var(--mx-accent));
+  background-position:
+    0 0,
+    3px 0;
+  background-size:
+    8px 8px,
+    2px 100%;
+  background-repeat: no-repeat;
+}
+.workbench-side-icon-bar.is-horizontal > button[data-drop-position="after"] {
+  background-image:
+    radial-gradient(circle 4px at 4px 4px, var(--mx-accent) 98%, transparent),
+    linear-gradient(var(--mx-accent), var(--mx-accent));
+  background-position:
+    100% 0,
+    calc(100% - 3px) 0;
+  background-size:
+    8px 8px,
+    2px 100%;
+  background-repeat: no-repeat;
+}
+.workbench-side-icon-bar.is-horizontal > button[data-drop-position="inside"] {
+  outline: 1.5px solid var(--mx-accent);
+  outline-offset: -1.5px;
+  border-radius: var(--mx-radius-md);
+}
+.workbench-side-icon-drag-image {
+  position: fixed;
+  z-index: -1;
+  top: -10000px;
+  left: -10000px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  color: var(--mx-text);
+  background: transparent;
+  pointer-events: none;
+}
+.workbench-side-panel-body {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workbench-side-panel-content > .workbench-side-panel-body[hidden] {
+  display: none;
+}
+.workbench-side-section {
+  position: relative;
+  min-width: 0;
+  min-height: 68px;
+  flex: 1 1 var(--workbench-side-section-basis, 100%);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.workbench-side-section[data-sectioned="true"] {
+  border-bottom: 0;
+}
+.workbench-side-section[data-sectioned="true"]:last-child {
+  border-bottom: 0;
+}
+.workbench-side-section[data-sectioned="false"] {
+  flex: 1 1 100%;
+}
+.workbench-side-pane-drop-overlay {
+  position: absolute;
+  z-index: 20;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--mx-focus) 12%, transparent);
+}
+.workbench-side-pane-drop-overlay > span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--mx-focus);
+}
+.workbench-side-section-body {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  isolation: isolate;
+}
+.workbench-side-sash {
+  position: relative;
+  z-index: 6;
+  height: 5px;
+  flex: 0 0 5px;
+  margin-block: -2px;
+  cursor: row-resize;
+  touch-action: none;
+}
+.workbench-side-sash::after {
+  content: "";
+  position: absolute;
+  inset: 2px 0;
+  background: var(--mx-border-structure);
+  transition: background-color var(--mx-motion-ink);
+}
+.workbench-side-sash:hover::after,
+.workbench-side-sash:active::after {
+  background: var(--mx-focus);
+}
+.workbench-side-section-body > .sidebar.session-sidebar,
+.workbench-side-section-body > .utility-dock {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  height: 100%;
+  flex: 1 1 auto !important;
+  border: 0 !important;
+}
+.workbench-side-section-body > .sidebar.session-sidebar {
+  visibility: visible !important;
+  pointer-events: auto !important;
+}
+@media (min-width: 761px) {
+  /* The outer panel owns resizing and its open-width clipping animation.
+     SessionSidebar's private stored width can be older than that panel, so
+     using it as the inner floor clips titles/actions after a resize. */
+  .workbench-side-section-body
+    > .sidebar.session-sidebar
+    > :is(.session-panel-header, .session-sidebar-sessions, .session-sidebar-scroll) {
+    min-width: calc(var(--workbench-side-panel-width, var(--session-sidebar-width)) - 16px);
+  }
+}
+.workbench-side-section-body .session-sidebar-resize {
+  display: none;
+}
+.workbench-side-section-body > .utility-dock .utility-dock-header {
+  position: relative;
+  box-sizing: border-box;
+  /* Roomy title band, flowing
+     into the list with no hairline. */
+  flex: 0 0 var(--mx-rail-panel-band);
+  height: var(--mx-rail-panel-band);
+  margin: 0;
+  gap: 6px;
+  /* Title opens on the panel's 12px box line, the same edge the toolbar,
+     filter field and row checkboxes below it use. */
+  padding: 0 4px 0 12px;
+  font-size: var(--mx-rail-panel-title);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-emphasis);
+  letter-spacing: 0;
+  /* A panel title reads like the app destinations beside it (Sessions,
+     Projects), not like the dock's caps label. */
+  text-transform: none;
+  cursor: grab;
+  user-select: none;
+}
+.workbench-side-section-body > .utility-dock .utility-dock-header > b {
+  font-size: var(--mx-rail-panel-title);
+  /* The rail panel title weight (09-sidebar-chrome.css .session-panel-header). */
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-emphasis);
+  letter-spacing: 0;
+}
+.workbench-side-section-body > .utility-dock .utility-dock-header:active {
+  cursor: grabbing;
+}
+.workbench-side-section-body .utility-dock-body {
+  width: 100%;
+  min-width: 0;
+  align-self: stretch;
+}
+.workbench-side-section-body > .utility-dock .utility-dock-pane {
+  box-sizing: border-box;
+  padding-top: 0;
+}
+.workbench-side-section-body > .utility-dock .utility-dock-pane[data-tab="agents"] {
+  padding-top: var(--mx-rail-panel-content-top);
+}
+.workbench-side-section-body > .utility-dock .dock-scm-toolbar {
+  box-sizing: border-box;
+  height: 36px;
+  flex-basis: 36px;
+  padding: 4px 12px;
+}
+.workbench-side-section-body .agent-activity-page {
+  box-sizing: border-box;
+}
+.workbench-side-section-body .agent-activity-page > .workflows-models:first-child > .workflows-section-head {
+  margin-top: 0;
+}
+/* The ≤940px right-sheet rules retired with the pane-embedded dock
+   (pane-side-dock): a narrow PANE overlays its own panel via the container
+   query in pane-layout.css, and the phone keeps its fixed sheet in
+   07-mobile-chrome.css. */

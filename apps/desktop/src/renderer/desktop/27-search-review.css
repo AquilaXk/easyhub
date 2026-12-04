@@ -1,0 +1,1635 @@
+/* Desktop layer 27 — Workbench search and turn review.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+@import "./rail-controls.css";
+/* Plain query field, then equal-width mode buttons. Source Control uses this
+   exact top control stack as Search. */
+.workbench-explorer-search,
+.dock-scm-view-controls {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 3px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--mx-border-muted);
+}
+/* The mode tabs share their row with the file tree's own actions (New File,
+   New Folder, Refresh, Collapse All), present only while the tree shows. */
+/* The project recovery disclosure under the query stack (an inline style
+   before, which no rail rule could re-inset). */
+.project-recovery {
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.workbench-search-mode-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.workbench-search-mode-row > .workbench-search-mode {
+  flex: 1 1 0;
+}
+.workbench-explorer-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-bottom: 2px;
+}
+.workbench-explorer-actions:empty {
+  display: none;
+}
+/* In the panel title row the tree actions close on its trailing edge, like
+   the "+" other panels carry there. */
+.utility-dock-header-actions {
+  margin-left: auto;
+  gap: 4px;
+  padding-bottom: 0;
+}
+/* Title-row actions are the panel header's 28px buttons (.session-panel-action). */
+.utility-dock-header-actions.workbench-explorer-actions > button {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-icon-muted);
+}
+.workbench-explorer-actions > button {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.workbench-explorer-actions > button:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.workbench-explorer-actions > button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.dock-scm-tab-content {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dock-scm-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Empty state: no override — Search and Files wear the shared .mx-empty-state
+   (18-surface-states.css). */
+.workbench-search-name-row {
+  min-height: 24px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 0;
+  color: var(--mx-text);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.workbench-search-name-row:hover {
+  background: var(--mx-hover);
+}
+.workbench-search-name-row b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.workbench-search-name-row small {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+}
+.workbench-search-results {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+/* The previous query's rows while the next is read: dimmed in place (no new
+   space, no shift) and inert, so they cannot be opened. */
+.workbench-search-results[data-pending="true"] {
+  opacity: 0.55;
+}
+/* "Result limit reached." closes a file's matches: a row note, not an empty
+   state, so it keeps the row-name line. */
+.workbench-search-file > .utility-dock-empty {
+  margin: 0;
+  padding: 4px 8px 4px 30px;
+}
+.workbench-search-summary {
+  margin: 0;
+  padding: 5px 10px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.workbench-search-file {
+  border-top: 1px solid var(--mx-border-muted);
+}
+.workbench-search-file > summary {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  cursor: pointer;
+}
+.workbench-search-file > summary b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+}
+.workbench-search-file > summary small {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+}
+.workbench-search-file > summary i {
+  font-style: normal;
+  color: var(--mx-text-muted);
+}
+.workbench-search-file > button {
+  width: 100%;
+  min-height: 24px;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 5px;
+  align-items: start;
+  border: 0;
+  padding: 3px 8px;
+  text-align: left;
+  color: var(--mx-text);
+  background: transparent;
+}
+.workbench-search-file > button:hover {
+  background: var(--mx-hover);
+}
+.workbench-search-file > button > span {
+  color: var(--mx-text-muted);
+  text-align: right;
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-minor);
+}
+.workbench-search-file > button > code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-micro);
+  line-height: var(--mx-line-minor);
+}
+/* Cut from the prompt card's own material — its fill, corner and raised
+   edge, without the card's drop — so the stack above the input reads as one
+   family. The outlined 6px
+   bar and the faint 4% plate after it both read as
+   a different material from the card. */
+.turn-review-bar {
+  container-type: inline-size;
+  width: 100%;
+  margin: 0 auto;
+  /* 12px, not the card's 16: at 32px tall 16 turned the bar into a full
+     pill, rounder than the card below it. */
+  border-radius: var(--mx-radius-xl);
+  background: var(--mx-composer-surface);
+  box-shadow: var(--mx-raised);
+}
+/* Without a side dock (remote/phone) the island's files segment expands into
+   this list in place; the island supplies the surface. */
+.composer-island[data-expanded="files"] .composer-island-pill:not([hidden]) {
+  height: auto;
+  display: block;
+  padding: 0;
+}
+.composer-island[data-expanded="files"] .composer-island-pill > :not(.turn-review-bar) {
+  display: none;
+}
+/* The files segment's menu is an island tab like the Goal's: the island
+   expands upward in place into its panel (TurnReviewFilesMenu). */
+.composer-island[data-expanded="files-menu"] .composer-island-pill:not([hidden]) {
+  height: auto;
+  display: block;
+  padding: 0;
+}
+.composer-island[data-expanded="files-menu"] .composer-island-pill > :not(.turn-review-files-panel) {
+  display: none;
+}
+.turn-review-files-panel {
+  white-space: normal;
+}
+.turn-review-files-panel .composer-island-tab .diff-stats {
+  display: inline;
+}
+.turn-review-files-panel .composer-island-tab .diff-stats i {
+  color: var(--mx-success);
+  font-style: normal;
+}
+.turn-review-files-panel .composer-island-tab .diff-stats em {
+  color: var(--mx-danger);
+  font-style: normal;
+}
+.turn-review-files-menu {
+  display: flex;
+  flex-direction: column;
+}
+.turn-review-files-menu > .mx-menu-item.danger {
+  color: var(--mx-danger);
+}
+/* The header's Changes source picker (design/mockups/changes-source-menu):
+   the source name beside the tab, then ⋯ just before the close button, sized
+   and toned like it. */
+.turn-review-files-panel .composer-island-phead > .row-overflow + .composer-island-close {
+  margin-inline-start: 0;
+}
+.turn-review-files-panel .composer-island-phead .row-overflow-trigger {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-muted);
+}
+html[data-easyhub-mobile-tabs] .turn-review-files-panel .composer-island-phead .row-overflow-trigger {
+  width: 44px;
+  height: 44px;
+}
+.turn-review-files-panel .composer-island-phead .row-overflow-trigger svg {
+  width: 16px;
+  height: 16px;
+}
+.turn-review-files-panel .composer-island-phead .row-overflow-trigger:is(:hover, :focus-visible) {
+  color: var(--mx-text);
+  background: var(--composer-island-wash);
+  outline: none;
+}
+.turn-review-files-source {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+  text-overflow: ellipsis;
+}
+.turn-review-files-empty {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
+.turn-review-files-foot[hidden] {
+  display: none;
+}
+.composer-island .turn-review-bar {
+  background: transparent;
+  box-shadow: none;
+}
+.turn-review-summary {
+  width: 100%;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: transparent;
+  /* Same operational row as the running band, the settled turn status and the
+     tool cards: 14/20 sans with tabular figures, so the row that lands directly
+     under a tool run keeps the transcript's rhythm. */
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.turn-review-summary:hover {
+  color: var(--mx-text);
+}
+.turn-review-summary svg {
+  color: var(--mx-icon-muted);
+}
+.turn-review-summary strong {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+/* File count and deltas are one left-aligned summary. Attribution is a quiet
+   inline suffix; only controls occupy the right edge. */
+.turn-review-attribution {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-review-summary .diff-stats {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  margin-left: 0;
+}
+/* One header grammar: disclosure on the left, a single ordered controls group
+   on the right (view mode first, destructive action last). */
+.turn-review-head {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  border-radius: var(--mx-radius-md);
+}
+.turn-review-bar[data-expanded="true"] .turn-review-head {
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  border-radius: var(--mx-radius-md) var(--mx-radius-md) 0 0;
+}
+.turn-review-head .turn-review-summary {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+}
+.turn-review-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 6px;
+}
+.turn-review-style {
+  flex: 0 0 auto;
+  gap: 0;
+  padding: 2px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-chip-bg);
+}
+.turn-review-style button {
+  min-height: 20px;
+  padding: 0 7px;
+  border-radius: var(--mx-radius-sm);
+}
+/* Numeric delta columns share one tabular grid so the header total and every
+   file row line up vertically (+N / -M read as two aligned columns). */
+.turn-review-bar .diff-stats {
+  font-variant-numeric: tabular-nums;
+}
+.turn-review-bar .diff-stats i,
+.turn-review-bar .diff-stats em {
+  min-width: 30px;
+  text-align: right;
+}
+/* Disclosure geometry commits once. Animating this
+   grid row forced the transcript viewport through ~12 separate heights and
+   made followed content visibly travel even though every frame was re-pinned. */
+.turn-review-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+}
+.turn-review-bar[data-expanded="true"] .turn-review-collapse {
+  grid-template-rows: 1fr;
+}
+.turn-review-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.turn-review-files {
+  /* Tall upward expansion: the open panel claims up to ~60%
+     of the viewport instead of a 132px sliver, and stays the ONLY scroller
+     (the inline diff below has no height cap of its own). The pane-height
+     term (85cqh minus head/composer chrome) keeps ~10%+ of the pane visible
+     above the open panel in split layouts, where 60vh of the WINDOW would
+     fill the whole pane. */
+  max-height: min(60vh, 720px, max(160px, 85cqh - 160px));
+  margin: 0;
+  padding: 0 6px 4px;
+  overflow-y: auto;
+  list-style: none;
+}
+.turn-review-files li {
+  min-height: 24px;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) minmax(30px, max-content) minmax(30px, max-content) auto;
+  align-items: center;
+  column-gap: 8px;
+  padding: 0 4px;
+  border-radius: var(--mx-radius-md);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+.turn-review-files li:not(.turn-review-source):hover {
+  background: var(--mx-hover);
+}
+.turn-review-files li.turn-review-source {
+  min-height: 24px;
+  color: var(--mx-text-muted);
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  border-radius: 0;
+}
+.turn-review-files li.turn-review-source:not(:first-child) {
+  margin-top: 4px;
+}
+.turn-review-source strong {
+  grid-column: 1 / 3;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-review-source .diff-stats {
+  display: contents;
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.turn-review-source .diff-stats i,
+.turn-review-source .diff-stats em {
+  min-width: 0;
+  text-align: right;
+}
+/* The source header has no row actions; this spacer holds the action column
+   so its totals line up with the file rows below. */
+.turn-review-files li.turn-review-source::after {
+  content: "";
+  grid-column: 5;
+  min-width: 40px;
+}
+.turn-review-source .diff-stats i {
+  grid-column: 3;
+}
+.turn-review-source .diff-stats em {
+  grid-column: 4;
+}
+/* Row → inline diff + guarded revert: the filename is a
+   disclosure button; revert restores the file to this turn's baseline. */
+.turn-review-file {
+  grid-column: 1 / 5;
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: subgrid;
+  min-width: 0;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.turn-review-file .turn-review-status {
+  grid-column: 1;
+  width: 14px;
+  justify-self: center;
+  text-align: center;
+}
+.turn-review-file code {
+  grid-column: 2;
+}
+.turn-review-bar .turn-review-status,
+.turn-review-bar .turn-review-status[data-status] {
+  padding: 0;
+  border-radius: 0;
+  color: var(--mx-text-faint);
+  background: transparent;
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.turn-review-bar .turn-review-status[data-status="A"],
+.turn-review-bar .turn-review-status[data-status="C"] {
+  color: var(--mx-success);
+}
+.turn-review-bar .turn-review-status[data-status="D"] {
+  color: var(--mx-danger);
+}
+.turn-review-bar .turn-review-status[data-status="M"],
+.turn-review-bar .turn-review-status[data-status="T"] {
+  color: var(--mx-warning);
+}
+.turn-review-bar .turn-review-status[data-status="R"] {
+  color: var(--mx-accent);
+}
+.turn-review-file .diff-stats {
+  display: contents;
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  margin-left: 0;
+}
+.turn-review-file .diff-stats i,
+.turn-review-file .diff-stats em {
+  min-width: 0;
+  text-align: right;
+}
+.turn-review-file .diff-stats i {
+  grid-column: 3;
+}
+.turn-review-file .diff-stats em {
+  grid-column: 4;
+}
+.turn-review-files li:hover code {
+  color: var(--mx-text);
+}
+.turn-review-action-slot {
+  grid-column: 5;
+  min-width: 40px;
+  gap: 2px;
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.turn-review-open,
+.turn-review-revert {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  background: transparent;
+  color: var(--mx-text-muted);
+  cursor: pointer;
+}
+.turn-review-open:hover,
+.turn-review-revert:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.turn-review-open:disabled,
+.turn-review-revert:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.turn-review-diff {
+  grid-column: 1 / -1;
+  width: 100%;
+  overflow: auto;
+  margin: 4px 0 6px;
+  padding: 4px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-1);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border);
+}
+@container (max-width: 540px) {
+  .turn-review-attribution {
+    display: none;
+  }
+}
+@container (max-width: 440px) {
+  .turn-review-style button {
+    padding: 0 5px;
+  }
+}
+/* Inline X/✓ confirm replaces the native window.confirm. Same grammar as session-row delete. */
+.turn-review-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+/* The destructive commit stays neutral at rest (SCM row-action grammar) and
+   reads danger on hover (session-row delete grammar). */
+.turn-review-revert.danger:hover {
+  color: var(--mx-danger);
+}
+.turn-review-files li[data-reverted="true"] code {
+  text-decoration: line-through;
+  color: var(--mx-text-faint);
+}
+.turn-review-files code {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+/* Session Diff is the pane-scoped, cumulative counterpart to the turn review
+   bar. It reads in Source Control's Changes grammar — the same 29px header
+   band and file rows (.dock-scm-file, 25-scm-dock.css), the same gutter and
+   scrollbar reserve — so the two panels line up when opened side by side. The row set is already
+   attributed by the runtime, so there is no checkbox column and no commit
+   form; the inline diff opens beneath its row instead. */
+.session-diff-pane {
+  --dock-scm-gutter: 8px;
+  --dock-scm-scrollbar: var(--mx-scrollbar-gutter);
+  --dock-scm-row-inset: 6px;
+  --dock-scm-file-row: 29px;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* The Changes header is the shared one-line DockHeaderRow: title, count and
+   scope on the left (clipped, never wrapped), search/refresh/⋯/close right. */
+.session-diff-header {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+/* Row 2 when extra file/diff tabs are open; otherwise merged into DockHeaderRow. */
+.session-diff-toolbar {
+  container-type: inline-size;
+}
+.session-diff-toolbar:not(.session-diff-header) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: none;
+  /* Browser navigation-row geometry. */
+  height: 34px;
+  padding: 0 6px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.session-diff-header.session-diff-toolbar > .dock-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-diff-header.session-diff-toolbar .session-diff-refresh {
+  margin-left: 0;
+}
+.session-diff-summary.session-diff-scope {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-card-header-surface);
+}
+.session-diff-refresh {
+  margin-left: auto;
+}
+/* Beside the source picker a narrow pane keeps the totals and drops the
+   file count (the composer chip still shows it) instead of clipping it. */
+@container (max-width: 340px) {
+  .session-diff-source-select ~ .session-diff-scope .session-diff-count {
+    display: none;
+  }
+}
+/* The Changes source picker leads the toolbar row, in the PR list's
+   compact scope-select grammar. The source name never shrinks; the scope
+   pill beside it gives up its width first in a narrow pane. */
+.session-diff-source-select {
+  flex: none;
+}
+.session-diff-source-select .mx-select-trigger {
+  min-width: 0;
+  /* The side panels' 28px / 3px select. */
+  height: 28px;
+  gap: 5px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+}
+.session-diff-source-select .mx-select-trigger:hover:not(:disabled),
+.session-diff-source-select .mx-select-trigger[aria-expanded="true"] {
+  background: var(--mx-hover);
+}
+.session-diff-source-select .mx-select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* One turn's changes take the picker's place: Back, then the scope's name. */
+.session-diff-turn-scope {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+  white-space: nowrap;
+}
+/* A file's tab: the file pill at the left, its open/undo grouped with the
+   refresh at the right. */
+.session-diff-file-scope {
+  gap: 5px;
+}
+/* The folder runs straight into the file name ("design/x/" + "index.html"). */
+.session-diff-file-scope .session-diff-row-dir {
+  margin-right: -5px;
+}
+.session-diff-file-scope + .browser-pane-nav-button {
+  margin-left: auto;
+}
+.session-diff-file-scope ~ .session-diff-refresh {
+  margin-left: 0;
+}
+.session-diff-summary {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 7px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.session-diff-summary > * {
+  flex: 0 0 auto;
+}
+/* Title and totals read as one unit at the left of the row. */
+.session-diff-summary .session-diff-count {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+/* The phone's header has the room: the file count is never cut. */
+html[data-easyhub-mobile-tabs] .session-diff-summary .session-diff-count {
+  flex-shrink: 0;
+}
+.session-diff-summary .diff-stats {
+  margin-left: 0;
+  display: inline-flex;
+  gap: 6px;
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.session-diff-notice {
+  margin: 0;
+  padding: 5px calc(var(--dock-scm-gutter) + var(--dock-scm-row-inset) + 2px);
+  color: var(--mx-warning);
+  font-size: var(--mx-font-meta);
+}
+/* Scroller = .dock-scm-scroll: same padding, same reserved scrollbar. */
+.session-diff-stack {
+  min-height: 0;
+  flex: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* The stack keeps the file at the viewport's top in place itself when a
+     section above it is measured; native scroll anchoring would correct it
+     twice. */
+  overflow-anchor: none;
+  /* No reserved gutter: the file rows span the same width as the toolbar
+     above, so their right-hand actions line up with its buttons. */
+}
+/* The dock's own opaque fill, for the sticky file headers (the workspace sheet
+   is transparent over a translucent window material). */
+.pane-side-dock {
+  --session-diff-sheet: var(--mx-sheet-surface, var(--mx-workspace-sheet));
+}
+/* A file list: one row per file (chevron, icon, name, muted folder, counts),
+   its diff unfolding right under it. */
+.session-diff-section {
+  min-width: 0;
+}
+.session-diff-section-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  /* Same 6px edges as the toolbar row above: the chevron lines up with the
+     scope pill, the last action with the refresh button. */
+  padding: 0 6px;
+  /* A grey file band over an opaque sheet (sticky: scrolled code never shows
+     through), as in Claude's review list. */
+  background: linear-gradient(var(--mx-card-header-surface), var(--mx-card-header-surface)), var(--session-diff-sheet);
+  font-size: 13px;
+}
+/* The row's toggle: one button spanning icon to counts, so a click anywhere
+   on the file's row opens or closes its diff. */
+.session-diff-section-title {
+  appearance: none;
+  flex: 1 1 0;
+  min-width: 0;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  text-align: left;
+  cursor: pointer;
+}
+.session-diff-section-title:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+  border-radius: var(--mx-radius-sm);
+}
+/* The folder keeps the base rule's flex (it gives up its width long before
+   the name), so a narrow pane clips the folder, never the file name. */
+.session-diff-section-title .session-diff-row-dir {
+  margin-right: -6px;
+  font-size: 12px;
+}
+/* A narrow pane drops the folder outright instead of leaving a one-letter
+   stub; the row's tooltip still carries the full path. */
+.session-diff-section-head {
+  container-type: inline-size;
+}
+@container (max-width: 360px) {
+  .session-diff-section-title .session-diff-row-dir {
+    display: none;
+  }
+}
+.session-diff-section-title .session-diff-row-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.session-diff-section[data-status="D"] .session-diff-row-name {
+  color: var(--mx-text-faint);
+  text-decoration: line-through;
+}
+.session-diff-collapse-chevron {
+  flex: none;
+  color: var(--mx-text-faint);
+  transition: transform var(--mx-motion-fast, 120ms) ease;
+}
+.session-diff-section-title:hover .session-diff-collapse-chevron {
+  color: var(--mx-text-soft);
+}
+.session-diff-section[data-collapsed="true"] .session-diff-collapse-chevron {
+  transform: rotate(-90deg);
+}
+/* The counts end the toggle at its right edge, next to open and undo. */
+.session-diff-section-title .diff-stats {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+/* Fixed width for open + undo, so every file's counts line up in one column
+   even when a row has no open button. */
+.session-diff-section-actions {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 58px;
+}
+/* An open file's diff runs edge to edge right under its row; the chat's tool
+   cards draw the same rows (CodeDiff renders InlineDiff), so both share these.
+   Claude's review grammar: a right-aligned number gutter, the sign column,
+   then code at a readable 13px. Long lines wrap inside the code column (the
+   base .inline-diff-code rule): nothing scrolls sideways. */
+:is(.session-diff-section, .tool-diff-frame) .inline-diff {
+  color: var(--mx-text);
+  /* Scales with the chat text size inside the transcript only (1 elsewhere). */
+  font-size: calc(13px * var(--mx-content-scale, 1));
+  line-height: calc(19px * var(--mx-content-scale, 1));
+}
+/* The phone reads code on the 20px rung of the line ladder. */
+html[data-easyhub-mobile-tabs] :is(.session-diff-section, .tool-diff-frame) .inline-diff {
+  line-height: calc(20px * var(--mx-content-scale, 1));
+}
+:is(.session-diff-section, .tool-diff-frame) .inline-diff-ln {
+  width: auto;
+  min-width: 4ch;
+  padding: 0 6px 0 8px;
+}
+:is(.session-diff-section, .tool-diff-frame) .inline-diff-mk {
+  width: 14px;
+}
+.session-diff-files {
+  min-height: 0;
+  flex: 1;
+  margin: 0;
+  padding: 0 0 12px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  list-style: none;
+}
+.session-diff-row-icon {
+  flex: none;
+  width: 16px;
+  text-align: center;
+}
+.session-diff-row-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.session-diff-row-dir {
+  /* Gives up its width long before the name does. */
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+}
+/* A phone keeps the name and counts; the directory stays in the row title. */
+html[data-easyhub-mobile-tabs] .session-diff-row-dir {
+  display: none;
+}
+.session-diff-files::-webkit-scrollbar {
+  width: var(--mx-scrollbar-size);
+}
+.session-diff-files::-webkit-scrollbar-track {
+  background: transparent;
+}
+.session-diff-files::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-scrollbar-thumb);
+  background-clip: padding-box;
+}
+.session-context-indicator[data-open="true"] .session-context-popover {
+  pointer-events: auto;
+}
+.context-action {
+  /* The card is ONE two-column grid, so the action has to span both tracks or
+     it lands in the label column beside a value. */
+  grid-column: 1 / -1;
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  margin-top: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  /* Full text weight: these are the only
+     pressable things in the card, so they may not read fainter than the
+     readout rows they sit under. */
+  color: var(--mx-text);
+  background: var(--mx-popup-action-bg);
+  box-shadow: var(--mx-popup-action-ring);
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-regular);
+  cursor: pointer;
+}
+.session-context-popover > div + .context-action {
+  margin-top: 4px;
+}
+.context-action + .context-action {
+  margin-top: 0;
+}
+.context-action svg {
+  flex: 0 0 auto;
+  color: var(--mx-icon-muted);
+}
+.context-action:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  box-shadow: var(--mx-popup-action-ring-hover);
+}
+/* Busy is not invisible: a dim colour on top of the shared disabled opacity
+   compounded into unreadable grey. ONE step down the text ladder says "not
+   now" and still lets the label be read. */
+.context-action:disabled {
+  color: var(--mx-text-faint);
+  cursor: default;
+}
+.context-action:disabled svg {
+  color: currentColor;
+}
+/* ── Main-area Review pane ─────────── */
+/* Diff surface theming: @git-diff-view ships a GitHub palette (blue hunk
+   bands, saturated pastel add/del). Override its custom properties with our
+   warm tokens — var()-based, so light AND dark themes both resolve. The
+   div-prefixed selector outranks the library's lazily loaded sheet. */
+div.diff-tailwindcss-wrapper[data-theme="light"],
+div.diff-tailwindcss-wrapper[data-theme="dark"],
+/* The library re-declares its whole palette on .diff-style-root INSIDE the
+   wrapper, so tokens set on the wrapper alone never reached a single cell:
+   every diff still wore the GitHub blues, in both themes. */
+div.diff-tailwindcss-wrapper[data-theme="light"] div.diff-style-root,
+div.diff-tailwindcss-wrapper[data-theme="dark"] div.diff-style-root {
+  font-family: var(--mx-font-mono);
+  --diff-border--: var(--mx-border-muted);
+  --diff-plain-content--: var(--mx-bg-base);
+  --diff-plain-lineNumber--: var(--mx-bg-base);
+  /* The library inks every gutter cell, added/deleted ones included, with
+     this one colour; the faint ink fell to 3.55:1 on the added gutter. */
+  --diff-plain-lineNumber-color--: color-mix(in srgb, var(--mx-text) 70%, var(--mx-text-faint));
+  --diff-expand-content--: var(--mx-bg-layer-1);
+  --diff-expand-lineNumber--: var(--mx-bg-layer-1);
+  --diff-expand-lineNumber-color--: var(--mx-text-faint);
+  --diff-empty-content--: var(--mx-bg-layer-1);
+  --diff-add-content--: color-mix(in srgb, var(--mx-success) 16%, var(--mx-bg-base));
+  --diff-add-lineNumber--: color-mix(in srgb, var(--mx-success) 28%, var(--mx-bg-base));
+  --diff-add-content-highlight--: color-mix(in srgb, var(--mx-success) 38%, var(--mx-bg-base));
+  --diff-del-content--: color-mix(in srgb, var(--mx-danger) 15%, var(--mx-bg-base));
+  --diff-del-lineNumber--: color-mix(in srgb, var(--mx-danger) 26%, var(--mx-bg-base));
+  --diff-del-content-highlight--: color-mix(in srgb, var(--mx-danger) 36%, var(--mx-bg-base));
+  --diff-hunk-content--: color-mix(in srgb, var(--mx-text) 5%, var(--mx-bg-base));
+  --diff-hunk-lineNumber--: color-mix(in srgb, var(--mx-text) 9%, var(--mx-bg-base));
+  --diff-hunk-lineNumber-hover--: var(--mx-text-muted);
+  --diff-hunk-content-color--: var(--mx-text-muted);
+  --diff-add-widget--: var(--mx-bg-contrast);
+  --diff-add-widget-color--: var(--mx-grey-100);
+}
+/* The table wrapper names Menlo/Consolas itself; the diff is code and wears
+   the app's code face like every other code surface. */
+div.diff-tailwindcss-wrapper .diff-table-scroll-container {
+  /* The library sets its face inline. */
+  font-family: var(--mx-font-mono) !important;
+}
+/* Line numbers are already the faint ink; the library halves them again and
+   they dropped to ~2:1 in both themes. */
+div.diff-tailwindcss-wrapper .diff-line-num > div {
+  opacity: 1;
+}
+/* Diff code wears the app's text ink, not the library's pure white/black. */
+div.diff-tailwindcss-wrapper .diff-line {
+  color: var(--mx-text);
+}
+.review-pane {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.review-header {
+  flex: 0 0 auto;
+  width: min(100%, 800px);
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 52px;
+  padding: 0 32px;
+  background: var(--mx-workspace-sheet);
+}
+/* The scrollbar belongs to the CONTENT band under the header, so the
+   header sits outside the scroller and file headers stick at top 0. */
+.review-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding-bottom: 24px;
+}
+.review-git-error {
+  width: min(calc(100% - 24px), 736px);
+  flex: 0 0 auto;
+  margin: 8px auto 0;
+}
+.review-title {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.review-title h2 {
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-semibold);
+  line-height: 1;
+}
+.review-branch {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  white-space: nowrap;
+}
+.review-branch b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-semibold);
+}
+.review-total {
+  flex: 0 0 auto;
+  font-size: var(--mx-font-minor);
+}
+.review-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.review-style-toggle {
+  display: flex;
+  gap: 2px;
+}
+.review-style-toggle button {
+  min-height: 22px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: transparent;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  cursor: pointer;
+}
+.review-style-toggle button:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.review-style-toggle button[aria-pressed="true"] {
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+}
+.review-empty {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+}
+.review-list {
+  width: min(100%, 800px);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 32px;
+}
+.review-file {
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.review-file-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  border-radius: var(--mx-radius-md);
+  /* Header-band tint over the opaque sheet: sticky, so rows must not show
+     through it. */
+  background: linear-gradient(var(--mx-surface-plate), var(--mx-surface-plate)), var(--mx-workspace-sheet);
+}
+.review-file[data-open] .review-file-header {
+  border-radius: var(--mx-radius-md) var(--mx-radius-md) 0 0;
+  box-shadow: 0 var(--mx-hairline) 0 var(--mx-border-muted);
+}
+/* Phone-only ⋯ (ReviewPane): the header's context menu without a long-press. */
+.review-file-more {
+  flex: none;
+  width: var(--mx-touch-row, 36px);
+  height: var(--mx-touch-row, 36px);
+  margin-right: 4px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-icon-muted);
+  background: transparent;
+}
+.review-file-more[aria-expanded="true"] {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.review-file-trigger {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--mx-icon-muted);
+  text-align: left;
+  cursor: pointer;
+}
+.review-file-name {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.review-file-name small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+}
+.review-file-name b {
+  flex: 0 0 auto;
+  color: var(--mx-text);
+  font-size: var(--mx-font-code);
+  font-weight: var(--mx-weight-semibold);
+}
+.review-file-meta {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.review-file-meta .diff-stats {
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.review-file-meta .diff-stats i,
+.review-file-meta .diff-stats em {
+  min-width: 36px;
+  text-align: right;
+}
+.review-change-label {
+  font-size: var(--mx-font-meta);
+  font-style: normal;
+  font-weight: var(--mx-weight-regular);
+}
+.review-change-label[data-type="added"] {
+  color: var(--mx-success);
+}
+.review-change-label[data-type="removed"] {
+  color: var(--mx-danger);
+}
+.review-chevron {
+  flex: 0 0 auto;
+  color: var(--mx-icon-muted);
+  transition: transform var(--mx-motion-ink);
+}
+.review-file[data-open] .review-chevron {
+  transform: rotate(180deg);
+}
+/* Contain the diff library's internal z-indexes (up to 10 !important) so
+   rows can never paint over the sticky header. */
+.review-file-body {
+  position: relative;
+  z-index: 0;
+  padding: 4px 12px 10px;
+}
+.review-large-diff {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  padding: 14px 4px;
+}
+.review-large-diff b {
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+.review-large-diff span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+.review-large-diff button {
+  min-height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-regular);
+  cursor: pointer;
+}
+/* Review file context menu: open / reveal / copy / discard. */
+.review-context-menu {
+  position: fixed;
+  z-index: var(--mx-menu-z-index);
+  min-width: 192px;
+  display: grid;
+  padding: 4px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.review-context-menu button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  font-size: var(--mx-font-code);
+  font-weight: var(--mx-weight-regular);
+  text-align: left;
+  cursor: pointer;
+}
+.review-context-menu button:hover,
+.review-context-menu button:focus-visible {
+  background: var(--mx-hover);
+  outline: 0;
+}
+.review-context-menu button[data-danger] {
+  color: var(--mx-danger);
+}
+
+/* Per-turn changed-files card in the transcript (Codex-style): one card per
+   checkpoint after its last completion. Header = one line (title + stats) and
+   the turn action; up to three file rows show (icon, name, outside-project
+   hint, stats, faint per-file undo). */
+.turn-changes-card {
+  position: relative;
+  margin-top: 16px;
+  border-radius: var(--mx-radius-lg);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+/* The frame is drawn over the card's children: an inset shadow on the card
+   itself sits under them, so the header's and last row's hover fills hid
+   the top and bottom edges. */
+.turn-changes-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  pointer-events: none;
+}
+.turn-changes-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 8px 6px 0;
+  /* The shared header surface; the rows below sit on the card background. */
+  background: var(--mx-card-header-surface);
+  border-radius: var(--mx-radius-lg) var(--mx-radius-lg) 0 0;
+}
+.turn-changes-head:hover {
+  background: var(--mx-hover);
+}
+.turn-changes-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  align-self: stretch;
+  padding: 0 0 0 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.turn-changes-icon {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-hover);
+  color: var(--mx-text-muted);
+}
+/* Title and totals on one line ("파일 2개 변경됨 +4"). */
+.turn-changes-title {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: var(--mx-line-minor);
+}
+.turn-changes-title strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-changes-title .diff-stats {
+  flex: none;
+  margin-left: 0;
+}
+.turn-changes-card .diff-stats {
+  display: inline-flex;
+  gap: 6px;
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.turn-changes-card .diff-stats i {
+  color: var(--mx-success);
+  font-style: normal;
+}
+.turn-changes-card .diff-stats em {
+  color: var(--mx-danger);
+  font-style: normal;
+}
+.turn-changes-trail {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.turn-changes-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  color: var(--mx-text-soft);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.turn-changes-action:hover:not(:disabled) {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+/* Ghost button next to the undo action: hairline border, no fill. */
+.turn-changes-view {
+  display: inline-flex;
+  align-items: center;
+  height: calc(26px * var(--mx-content-scale, 1));
+  padding: 0 10px;
+  border: var(--mx-hairline) solid var(--mx-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mx-text-soft);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  white-space: nowrap;
+  cursor: pointer;
+}
+/* The arrow stands in for the label on phones only (07-mobile-chrome). */
+.turn-changes-view svg {
+  display: none;
+}
+.turn-changes-view:hover {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.turn-changes-view:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 1px;
+}
+.turn-changes-action:disabled,
+.turn-changes-action[aria-disabled="true"] {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.turn-changes-error {
+  margin: 0 8px 8px;
+}
+.turn-changes-files {
+  margin: 0;
+  padding: 0;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+  list-style: none;
+}
+.turn-changes-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: calc(36px * var(--mx-content-scale, 1));
+  /* The per-file icon's centre lines up with the header action's icon. */
+  padding-right: 12px;
+}
+.turn-changes-file:hover {
+  background: var(--mx-hover);
+}
+.turn-changes-files > li:last-child {
+  border-radius: 0 0 var(--mx-radius-lg) var(--mx-radius-lg);
+}
+.turn-changes-file-main {
+  flex: 1;
+  min-width: 0;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 0 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.turn-changes-file-icon {
+  flex: none;
+  width: 16px;
+  text-align: center;
+}
+/* The folder runs straight into the name ("src/app/" + "main.ts"), muted,
+   giving way before the name does. */
+.turn-changes-prefix {
+  flex: 0 100 auto;
+  min-width: 0;
+  margin-right: -8px;
+  overflow: hidden;
+  color: var(--mx-text-faint);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-changes-base {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.turn-changes-file-main .diff-stats {
+  flex: none;
+  margin-left: auto;
+}
+.turn-changes-file[data-reverted="true"] .turn-changes-base {
+  color: var(--mx-text-faint);
+  text-decoration: line-through;
+}
+.turn-changes-file-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+/* The per-file undo is always there, faint until the row is pointed at. */
+.turn-changes-file-actions .turn-review-revert {
+  opacity: 0.45;
+}
+.turn-changes-file:hover .turn-changes-file-actions .turn-review-revert,
+.turn-changes-file-actions .turn-review-revert:hover:not(:disabled),
+.turn-changes-file-actions .turn-review-revert:focus-visible {
+  opacity: 1;
+}
+.turn-changes-file-actions .turn-review-revert:disabled,
+.turn-changes-file-actions .turn-review-revert[aria-disabled="true"] {
+  opacity: 0.25;
+}
+.turn-changes-more {
+  width: 100%;
+  height: calc(36px * var(--mx-content-scale, 1));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0 0 var(--mx-radius-lg) var(--mx-radius-lg);
+  background: transparent;
+  color: var(--mx-text-soft);
+  font: inherit;
+  cursor: pointer;
+}
+.turn-changes-more:hover {
+  background: var(--mx-hover);
+}
+.turn-changes-more svg[data-open="true"] {
+  transform: rotate(180deg);
+}
+/* Compact desktop: when both navigation rails are present, keep the Task and
+   Studio content usable instead of spending the remaining pane width on
+   gutters and the Task header's secondary project label. */
+@media (min-width: 761px) and (max-width: 1024px) {
+  .session-header-content {
+    gap: 6px;
+  }
+  .session-header-content h1 {
+    max-width: min(36ch, 100%);
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .session-project-badge {
+    display: none;
+  }
+}

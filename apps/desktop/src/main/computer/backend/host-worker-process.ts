@@ -1,0 +1,82 @@
+import type { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
+
+import { FOREGROUND_LOCK_LINE_PREFIX } from './foreground-lock-host';
+import { RESPONSE_MARKER } from '../shared/common';
+import { computerNativeBinary, computerNativeEnvironment } from './native-host';
+import type { WorkerLedgers } from './worker-ledgers';
+import { createComputerLineDecoder } from '../../../shared/core-src/runtime/computer-bridge/limits.mjs';
+
+const POINTER_LINE_PREFIX = '@@EASYHUB_POINTER@@';
+
+export function launchHostProcess(options: {
+  ledgers: WorkerLedgers;
+  inputMarker: string;
+  nativeEnvironment: () => Record<string, string> | undefined;
+  spawnProcess: typeof spawn;
+  /** The bridge host leases the foreground lock to a worker that asks. */
+  hostForegroundLock: boolean;
+}): ChildProcessWithoutNullStreams {
+  const { ledgers, inputMarker, spawnProcess } = options;
+  const windows = process.platform === 'win32';
+  const ledgerPath = windows ? ledgers.newPath() : null;
+  const child = spawnProcess(computerNativeBinary(), [], {
+    windowsHide: true,
+    env: computerNativeEnvironment(inputMarker, {
+      ...options.nativeEnvironment(),
+      ...(ledgerPath ? { EASYHUB_COMPUTER_INACTIVE_LEDGER: ledgerPath } : {}),
+      ...(windows && options.hostForegroundLock ? { EASYHUB_COMPUTER_HOST_FOREGROUND_LOCK: '1' } : {}),
+    }),
+  });
+  if (ledgerPath) ledgers.assign(child, ledgerPath);
+  return child;
+}
+
+/** Routes a worker's output lines and lifecycle events. Every failure ends in
+ *  `retire` with the error that names it; `unstarted` and `exited` run first. */
+export function watchHostWorker(
+  child: ChildProcessWithoutNullStreams,
+  events: {
+    pointerProgress(payload: string): void;
+    /** A request for the bridge host's foreground lock (foreground-lock-host.ts). */
+    foregroundLock(payload: string): void;
+    reply(json: string): void;
+    retire(error: Error): void;
+    unstarted(): void;
+    exited(): void;
+  }
+): void {
+  const receive = createComputerLineDecoder((line) => {
+    if (line.startsWith(POINTER_LINE_PREFIX)) {
+      events.pointerProgress(line.slice(POINTER_LINE_PREFIX.length));
+      return;
+    }
+    if (line.startsWith(FOREGROUND_LOCK_LINE_PREFIX)) {
+      events.foregroundLock(line.slice(FOREGROUND_LOCK_LINE_PREFIX.length));
+      return;
+    }
+    const marker = line.indexOf(RESPONSE_MARKER);
+    if (marker >= 0) events.reply(line.slice(marker + RESPONSE_MARKER.length));
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => {
+    try {
+      receive(chunk);
+    } catch (error) {
+      events.retire(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+  child.stderr.on('data', () => {
+    /* diagnostics ignored; errors ride responses */
+  });
+  child.stdin.once('error', (error) => {
+    events.retire(new Error(`computer host input channel failed: ${error.message}`));
+  });
+  child.once('error', (error) => {
+    if (!child.pid) events.unstarted();
+    events.retire(new Error(`computer host failed to start: ${error.message}`));
+  });
+  child.once('exit', () => {
+    events.exited();
+    events.retire(new Error('computer host exited'));
+  });
+}

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="dark light" />
+    <!-- Matches --mx-window-band and the Electron shell's DESKTOP_BACKGROUND_COLOR:
+         pure #000000 made Android paint the system navigation-bar zone a DIFFERENT
+         black under the app's grey band (user: 프레임 아래 검은 띠). -->
+    <meta name="theme-color" content="#181818" />
+    <meta name="application-name" content="EasyHub" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./easyhub.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./easyhub-192.png" />
+    <!-- Desktop-only hint: the build moves it into the first-screen template and
+         boot.js applies it only inside Electron, so the phone never spends 37 KB
+         of uncompressible font ahead of its relay transport. -->
+    <link rel="preload" href="./seti.woff" as="font" type="font/woff" crossorigin data-easyhub-surface="desktop" />
+    <title>EasyHub</title>
+    <!-- Build-injected first-screen asset hints. Must stay ABOVE the boot
+         script, which is what moves them into the head on the installed app. -->
+    <!--easyhub-first-screen-->
+    <script src="./boot.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/main.tsx"></script>
+  </body>
+</html>

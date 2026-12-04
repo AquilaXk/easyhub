@@ -1,0 +1,23 @@
+{
+  "name": "@easyhub/easyhubd",
+  "version": "0.0.0",
+  "description": "The EasyHub core (easyhubd). The binary comes from the platform package npm selects for this machine.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AquilaXk/easyhub.git",
+    "directory": "apps/easyhubd-npm"
+  },
+  "type": "module",
+  "bin": {
+    "easyhubd": "bin/easyhubd.mjs"
+  },
+  "files": [
+    "bin/",
+    "platform.mjs"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "optionalDependencies": {}
+}

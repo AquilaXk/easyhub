@@ -1,0 +1,56 @@
+[package]
+name = "easyhub-skill-scripts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The test build of `skill-run` (src/bin/skill_run_probe.rs), which tests/launch.rs starts through real launchers.
+test-support = []
+
+[[bin]]
+name = "skill-run-probe"
+path = "src/bin/skill_run_probe.rs"
+required-features = ["test-support"]
+
+[dependencies]
+easyhub-fsio = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-mcp = { workspace = true }
+base64 = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[target.'cfg(unix)'.dependencies]
+# `skill-run` forwards SIGINT and SIGTERM to the interpreter it waits on.
+libc = { workspace = true }
+signal-hook = { workspace = true }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+tempfile = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["probe"] }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-skill-scripts = { path = ".", features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

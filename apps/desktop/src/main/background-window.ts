@@ -1,0 +1,21 @@
+export interface BackgroundWindowOptions {
+  /** The runInBackground setting: true hides to the tray, false quits. */
+  enabled(): boolean;
+  /** An approved quit, installer restart or relaunch: closes go through. */
+  quitting(): boolean;
+}
+
+export interface BackgroundWindow {
+  /** The window's `close` listener: prevents the close and hides instead. */
+  onClose(event: { preventDefault(): void }, hide: () => void): void;
+}
+
+export function createBackgroundWindow(options: BackgroundWindowOptions): BackgroundWindow {
+  return {
+    onClose(event, hide) {
+      if (options.quitting() || !options.enabled()) return;
+      event.preventDefault();
+      hide();
+    },
+  };
+}

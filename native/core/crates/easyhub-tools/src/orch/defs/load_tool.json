@@ -1,0 +1,37 @@
+{
+  "name": "load_tool",
+  "title": "load_tool",
+  "description": "Load schemas for deferred tool names/aliases or mcp__<server>; batch in one call.",
+  "annotations": {
+    "title": "load_tool",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "agentHidden": true
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "names": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          }
+        ],
+        "description": "Name(s), aliases, or mcp__<server> (bridge matches keywords)."
+      }
+    },
+    "required": [
+      "names"
+    ],
+    "additionalProperties": false
+  }
+}

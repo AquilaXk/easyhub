@@ -1,0 +1,48 @@
+{
+  "name": "task",
+  "title": "Task",
+  "annotations": {
+    "title": "Task",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+  },
+  "description": "Manage background shell and agent tasks by task_id (from list, shell backgrounding, or agent spawn/send; sess_* session IDs are rejected). Completion is delivered automatically: never poll, and do other work while a task runs. When nothing but its result is left, wait for it: wait returns when the task finishes, or early when new user input or a deliverable task notification arrives (the task keeps running; the message or notification reaches you as its own input). For shell tasks, read/wait return new output, prioritizing the tail on completion; use read on the log path for omitted content.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "task_id": {
+        "type": "string",
+        "description": "Background task_id (shell or agent task_id, not a sess_* session id); required for read/wait/cancel."
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "list",
+          "read",
+          "wait",
+          "cancel"
+        ],
+        "description": "list all; read next output; wait for completion and next output; cancel task."
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Wait ceiling in ms; else current output at the ceiling. Default 240000; clamped to 10000-3600000."
+      },
+      "output": {
+        "type": "string",
+        "enum": [
+          "new",
+          "tail"
+        ],
+        "description": "read/wait only. Default new; tail re-reads recent output without advancing cursor. Up to 6,000 chars shared across stdout/stderr (64 KiB whole or 16 KiB head/tail per stream); full logs preserved."
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  }
+}

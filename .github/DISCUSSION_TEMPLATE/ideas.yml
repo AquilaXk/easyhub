@@ -1,0 +1,13 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share an early idea and see what others think.
+        Ready to ask for a specific change? Open a [feature request](https://github.com/AquilaXk/easyhub/issues/new?template=feature_request.yml) instead. Feature requests are tracked as issues.
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea
+      description: The problem it solves and how you picture it working.
+    validations:
+      required: true

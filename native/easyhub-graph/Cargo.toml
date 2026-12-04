@@ -1,0 +1,84 @@
+[package]
+name = "easyhub-graph"
+version = "0.1.37"
+edition = "2021"
+
+# The resident search engine is a library so the standalone executable and
+# protocol tests share one implementation.
+[lib]
+name = "easyhub_graph"
+path = "src/lib.rs"
+
+[[bin]]
+name = "easyhub-graph"
+path = "src/main.rs"
+
+[dependencies]
+ignore = "0.4"
+notify = "8.2"
+grep = { version = "0.3.2", features = ["pcre2"] }
+# Stage 3-D removed every extraction regex (tokens, package/namespace, the
+# comment strippers). What is left is `TypePatterns` in
+# src/resolve/top_level_types.rs — the
+# `topLevelTypes` word scan, whose reported value set includes matches no AST
+# rule can express (`enum class Mode` → `class`, type words in prose) and
+# which the java/kotlin FQCN import index keys on verbatim. `--serve-search`
+# uses grep's own regex engines, not this crate.
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+rayon = "1"
+nucleo-matcher = "0.3.1"
+# 0.27 is the tree-sitter ABI ast-grep 0.45.x builds against; the grammar
+# crates below already match ast-grep's pins, so one tree-sitter is linked.
+tree-sitter = "0.27"
+# Structural scan/rewrite (`--scan`). ast-grep-language's default feature
+# `builtin-parser` pulls in all 28 builtin grammars; objc/zig/r are added on
+# top by src/scan_lang.rs using the grammar crates already listed here.
+ast-grep-core = "=0.45.3"
+ast-grep-config = "=0.45.3"
+ast-grep-language = { version = "=0.45.3", features = ["builtin-parser"] }
+# Rule-driven symbol/import outline (`extract_source_symbols` /
+# `extract_raw_imports`). Ships `DEFAULT_OUTLINE_RULES` for 14 languages; the
+# rest come from `rules/outline/*.yml`, bundled at build time by build.rs.
+ast-grep-outline = "=0.45.3"
+# Grammars ast-grep does not ship. Every other grammar (including Kotlin,
+# which extraction now parses with ast-grep's tree-sitter-kotlin-sg) comes
+# from ast-grep-language's `builtin-parser`, so each grammar is linked once.
+tree-sitter-objc = "3.0"
+tree-sitter-zig = "1.1"
+tree-sitter-r = "1.2"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# This crate ships a RESIDENT server (`--serve-search`), not a one-shot CLI
+# like the other native tools. It isolates a panicking request with
+# `catch_unwind` (`contain_search_panic`, src/serve_search/search.rs) so one
+# bad request costs that request an error, not the warm process the editor,
+# search and code-graph all hold open — with its file-list caches, its watch
+# registrations and every other in-flight search. `panic = "abort"` makes that
+# isolation dead code in exactly the build that ships it, so this profile
+# unwinds. Measured cost of the switch on this release build: +1.55 MB
+# (53.3 -> 54.8 MB, +2.9%) and no latency change — 200 hot content searches
+# ran p50 1.16/1.08 ms (abort) vs 1.09/1.07 ms (unwind) across two runs each,
+# and cold walk+scan over a large corpus was no slower. The other native
+# crates are one-shot CLIs with nothing to isolate and keep `abort`.
+panic = "unwind"

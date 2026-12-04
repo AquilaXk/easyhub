@@ -1,0 +1,90 @@
+/* Server window connection banner and notices (ConnectionStatusBanner.tsx):
+   toast skin, centered under the title bar over the workspace. */
+.conn-link-stack {
+  position: fixed;
+  z-index: var(--mx-toast-z-index, 300);
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px));
+  display: grid;
+  gap: 8px;
+  pointer-events: none;
+}
+/* Retry must be reachable even while the startup cover is waiting for the server port. */
+.conn-link-stack--server {
+  z-index: calc(var(--mx-toast-z-index) + 1);
+}
+/* Phone: below the notch and the tab strip, on the banner's gutters. */
+html[data-easyhub-mobile-tabs] .conn-link-stack {
+  top: calc(max(8px, env(safe-area-inset-top, 0px)) + 60px);
+  left: max(16px, env(safe-area-inset-left, 0px));
+  right: max(16px, env(safe-area-inset-right, 0px));
+  width: auto;
+  transform: none;
+}
+.conn-link-stack > .mx-toast {
+  width: auto;
+  max-width: none;
+  /* A narrow window or a long translation moves the buttons under the
+     message instead of squeezing the message to a word per line. */
+  flex-wrap: wrap;
+  align-items: center;
+  pointer-events: auto;
+}
+.conn-link-copy {
+  min-width: 0;
+  flex: 1 1 14em;
+  display: grid;
+  gap: 4px;
+}
+.conn-link-copy > b {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+}
+.conn-link-sub {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.conn-link-actions {
+  flex: 0 1 auto;
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+/* The composer takes no input while the server window's link is down. */
+html[data-connection-down] .composer {
+  opacity: 0.55;
+}
+/* Terminal panes: a server that cannot run terminals, or a link that is down. */
+.dock-terminal-surface:has(> .terminal-connection-note) {
+  position: relative;
+}
+.terminal-connection-note {
+  z-index: 2;
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-1);
+  font-size: var(--mx-font-meta);
+  pointer-events: none;
+}
+/* The reconnecting pill in the corner; a server without terminals covers
+   the pane with the shared .mx-empty-state instead. */
+.terminal-connection-note:not(.mx-empty-state) {
+  position: absolute;
+  inset: auto 12px 12px auto;
+  padding: 4px 10px;
+  border-radius: var(--mx-radius-pill);
+  box-shadow: var(--mx-card-outline);
+}

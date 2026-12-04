@@ -1,0 +1,109 @@
+use std::sync::Arc;
+use std::sync::OnceLock;
+
+use async_trait::async_trait;
+use easyhub_core::run_host::late::Bound;
+use easyhub_core::run_host::unattended::UnattendedRunRegistry;
+use easyhub_core_ports::ports::gate::GateRun;
+use easyhub_protocol::{HeldRequest, HeldRunKind, ThreadId};
+use easyhub_services::bots::delivery::home::AgentHomeDelivery;
+use easyhub_tools::policy::GrantStore;
+use easyhub_tools::policy::RunKind;
+
+use crate::held_requests::{HeldHome, HeldPush, RunInfo};
+// flip-home-1: the one trait, in easyhub-core-api (Node: the run has a `toolApprovalHook`).
+use easyhub_core_api::ApprovalSurfaces;
+
+/// The sanitized phone push (`notifyHeldRequest`: ids and the agent's name only).
+pub type HeldNotifier = Arc<dyn Fn(&HeldPush) + Send + Sync>;
+
+pub struct ProcessHeldHome {
+    runs: Arc<UnattendedRunRegistry>,
+    delivery: OnceLock<Arc<AgentHomeDelivery>>,
+    surfaces: Arc<dyn ApprovalSurfaces>,
+    /// `mixyDisplayName()` is read on this lane under a proof (`defaultAgentName`, run-host-32).
+    interactive: easyhub_rt::InteractiveIo,
+    data_dir: std::path::PathBuf,
+    notifier: HeldNotifier,
+    /// The grant store the policy gate holds (`humanGateStore()`): an answered request is audited in it.
+    grants: Arc<dyn GrantStore>,
+}
+
+impl ProcessHeldHome {
+    pub fn new(
+        runs: Arc<UnattendedRunRegistry>,
+        surfaces: Arc<dyn ApprovalSurfaces>,
+        interactive: easyhub_rt::InteractiveIo,
+        data_dir: std::path::PathBuf,
+        notifier: HeldNotifier,
+        grants: Arc<dyn GrantStore>,
+    ) -> Arc<Self> {
+        Arc::new(Self { runs, delivery: OnceLock::new(), surfaces, interactive, data_dir, notifier, grants })
+    }
+
+    /// Binds the home delivery once the directory exists; a second bind is refused.
+    pub fn bind_delivery(&self, delivery: Arc<AgentHomeDelivery>) -> Result<(), Arc<AgentHomeDelivery>> {
+        self.delivery.set(delivery)
+    }
+}
+
+impl Bound for ProcessHeldHome {
+    fn cell(&self) -> &'static str {
+        "held request home delivery"
+    }
+
+    fn is_bound(&self) -> bool {
+        self.delivery.get().is_some()
+    }
+}
+
+fn kind_of(run: &GateRun) -> HeldRunKind {
+    match run.kind {
+        RunKind::Schedule => HeldRunKind::Schedule,
+        RunKind::Webhook => HeldRunKind::Webhook,
+        RunKind::Room => HeldRunKind::Room,
+    }
+}
+
+#[async_trait]
+impl HeldHome for ProcessHeldHome {
+    async fn run_of(&self, thread: &ThreadId) -> Option<RunInfo> {
+        let (run, name) = self.runs.named_run_of(thread).await?;
+        Some(RunInfo { kind: kind_of(&run), agent_id: run.agent_id, name })
+    }
+
+    fn ui_attached(&self, thread: &ThreadId) -> bool {
+        self.surfaces.attached(thread)
+    }
+
+    /// `deliverHeldRequest(agentId, held)` -> `enqueueHeld`. Unbound (before the directory), the hold logs the failure and goes on, as a failed delivery does.
+    async fn deliver(&self, agent_id: &str, held: &HeldRequest) -> Result<(), String> {
+        let Some(delivery) = self.delivery.get() else { return Err("the held request home is not bound yet".to_owned()) };
+        let row = serde_json::to_value(held).map_err(|error| error.to_string())?;
+        delivery.enqueue_held(agent_id, row).await.map(|_| ())
+    }
+
+    fn push(&self, event: &HeldPush) {
+        (self.notifier)(event);
+    }
+
+    async fn agent_name(&self, agent_id: &str) -> Result<String, String> {
+        if agent_id != easyhub_core_base::rooms::ids::MIXY_AGENT_ID {
+            return Ok(agent_id.to_owned());
+        }
+        let dir = self.data_dir.clone();
+        easyhub_core_base::support::on_lane(self.interactive, &easyhub_rt::CancellationToken::new(), move |lane| {
+            easyhub_core_config::config::mixy_display_name(lane, &dir)
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+    /// `randomUUID()`; the id is `held_` + this.
+    fn new_id(&self) -> String {
+        easyhub_ai::registry::accounting::random_uuid()
+    }
+
+    fn grants(&self) -> Arc<dyn GrantStore> {
+        self.grants.clone()
+    }
+}

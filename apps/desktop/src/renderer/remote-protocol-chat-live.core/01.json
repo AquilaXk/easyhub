@@ -1,0 +1,2621 @@
+{
+  "manifest": {
+    "binary": "easyhubd.exe",
+    "binarySha256": "33576c616f4dcd40ff0368a0de6aa24d7dad2c0061f041603c12358462f60775",
+    "binaryBuilt": "2026-11-30T06:30:28.200Z",
+    "builtFrom": {
+      "sources": 4085,
+      "sourceSha256": "60ced772f4a110dbf84456841d2f0b2b7159d6cd68d7606cad6feafb949bb665"
+    },
+    "recorder": {
+      "remote-protocol-chat-live.record.mjs": "bdd23abd0ef8be89b0a28aeefe21b86d0d7b1b67793617f98381aa338a87bc8f",
+      "../../../../packages/protocol-client/src/client.ts": "4f18f7e27237e9fa940efdd10759eb220cffcf52f3eb5d8ca627c65464645419",
+      "remote-protocol-chat-abort-live.mjs": "5d10e6876730d0039543bb940897ad5afd37ca62cb0ae313b7aeb3bf3f002c07",
+      "remote-protocol-chat-record-core.mjs": "7e0a168df80f41c6bfcc9187833801a1e0d43575264564337d41d1e9ee717174",
+      "remote-protocol-chat-fixtures.mjs": "ae57c73cc70d9fc8fd4aad854bed0acc4bbb98d1276aabcca24d5327b2f03465",
+      "remote-protocol-chat-abort-procs.mjs": "eb6e2eda5ea17fe03fe9028a7f98bad0333046ac56b31cd290d0c4a300dedf69"
+    },
+    "harness": {
+      "lib/deadline.mjs": "d89fb8c88b96bcb122df03c55964d2fa40d7cd0bbe36325d6ab8aa7878073539",
+      "lib/env.mjs": "82db6eb9fc98ebada1c7c16390f49cd76db69c2e93dd1cc3e08700354acad333",
+      "lib/fake-provider.mjs": "36ee1b6ae07ae493cc4157499549e4d9b6d49fcff04b40b86b10f96e43760497",
+      "lib/pg-version.json": "5e8cca4e89784fde84e58ee38173ac8202f9975ef9295a80dc1570fce8b977fc",
+      "lib/proc.mjs": "55b1e92d2fac78d4e46780f544a2e7d0929f9661bb76e71aac83ae8f238d8979",
+      "lib/scenarios.mjs": "75d46bacf4228ead41af47ef5cbd27b21e06db6ef17de7ef7e85d7f20b42e527",
+      "lib/stage.mjs": "d735f8c50206694c217588f05b8a3c606ce2ba3ad4a248009d8a5d99aa528e3c"
+    },
+    "clientVersion": "1.5.0",
+    "server": null,
+    "taskWorkspace": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+    "source": "running easyhubd serve, isolated env (the public harness remote-protocol-chat-harness/lib, pinned above), driven over the WebSocket JSON-RPC protocol"
+  },
+  "made": {
+    "sess_0": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+    "sess_1": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+    "sess_3": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+    "sess_4": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+    "sess_2": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+    "sess_5": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+    "botOne": "bot-one",
+    "botTwo": "bot-two",
+    "botOneHome": "sess_home_bot-one",
+    "room": "mx2w3i1k2f5ce665",
+    "roomLog": "sess_room_mx2w3i1k2f5ce665"
+  },
+  "projects": {
+    "a": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+    "b": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b"
+  },
+  "steps": [
+    {
+      "name": "created",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020266522,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020266522,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020264794,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020264794,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "",
+              "updatedAt": 1796020263182,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020261642,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_0",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "hello sess_0",
+              "updatedAt": 1796020263182,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020261642,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_0",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "ok",
+              "updatedAt": 1796020263182,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020261642,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_0",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "ok",
+              "updatedAt": 1796020263182,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020261642,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "ok",
+              "updatedAt": 1796020264367,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020261642,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "ok",
+              "updatedAt": 1796020264367,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020261642,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "ok",
+              "updatedAt": 1796020264794,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020264794,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "",
+              "updatedAt": 1796020265217,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020264945,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_1",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "hello sess_1",
+              "updatedAt": 1796020265217,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020264945,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_1",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "ok",
+              "updatedAt": 1796020265217,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020264945,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_1",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "ok",
+              "updatedAt": 1796020265217,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020264945,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "ok",
+              "updatedAt": 1796020266143,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020264945,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "ok",
+              "updatedAt": 1796020266143,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020264945,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "ok",
+              "updatedAt": 1796020266522,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020266522,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "",
+              "updatedAt": 1796020266951,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266665,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_3",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "hello sess_3",
+              "updatedAt": 1796020266951,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266665,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_3",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "ok",
+              "updatedAt": 1796020266951,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266665,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_3",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "ok",
+              "updatedAt": 1796020266951,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266665,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "ok",
+              "updatedAt": 1796020267663,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266665,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "ok",
+              "updatedAt": 1796020267742,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020267742,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "Title 3",
+              "updatedAt": 1796020267742,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020267742,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        },
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "",
+              "updatedAt": 1796020267911,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020267796,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_4",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "hello sess_4",
+              "updatedAt": 1796020267911,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020267796,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_4",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "ok",
+              "updatedAt": 1796020267911,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020267796,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_4",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "ok",
+              "updatedAt": 1796020267911,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020267796,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "ok",
+              "updatedAt": 1796020267911,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020267796,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "ok",
+              "updatedAt": 1796020268279,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020267796,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "ok",
+              "updatedAt": 1796020268359,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020268359,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+              "preview": "hello sess_4",
+              "title": "Title 4",
+              "updatedAt": 1796020268359,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020268359,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020267796
+            }
+          }
+        },
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020269006,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "activityAt": 1796020268405,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020268405
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+              "preview": "hello sess_0",
+              "title": "Title 2",
+              "updatedAt": 1796020269006,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "activityAt": 1796020268405,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020268405
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+              "preview": "hello sess_0",
+              "title": "Title 2",
+              "updatedAt": 1796020269006,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "activityAt": 1796020268405,
+              "compactCount": 0,
+              "favorite": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020268405
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020266522,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "turns",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020266522,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020266522,
+              "messageCount": 3,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "again sess_1",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020266522,
+              "messageCount": 3,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020266522,
+              "messageCount": 4,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020269221,
+              "messageCount": 4,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020266522,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1796020269284,
+              "messageCount": 4,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269284,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020264945
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020264794,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020264794,
+              "messageCount": 3,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "again sess_0",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020264794,
+              "messageCount": 3,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020264794,
+              "messageCount": 4,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020269434,
+              "messageCount": 4,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020264794,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+              "preview": "hello sess_0",
+              "title": "Title 0",
+              "updatedAt": 1796020269512,
+              "messageCount": 4,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+              "activityAt": 1796020269512,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020261642
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "archive",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "archived": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/archived",
+          "params": {
+            "threadId": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unarchive",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/unarchived",
+          "params": {
+            "threadId": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6"
+          }
+        }
+      ]
+    },
+    {
+      "name": "archive-again",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "archived": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/archived",
+          "params": {
+            "threadId": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6"
+          }
+        }
+      ]
+    },
+    {
+      "name": "delete",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "archived": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "",
+              "updatedAt": 1796020269688,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269599,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_5",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "hello sess_5",
+              "updatedAt": 1796020269688,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269599,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_5",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "ok",
+              "updatedAt": 1796020269688,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269599,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "hello sess_5",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "ok",
+              "updatedAt": 1796020269688,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269599,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "ok",
+              "updatedAt": 1796020269688,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269599,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "ok",
+              "updatedAt": 1796020269877,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269599,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "ok",
+              "updatedAt": 1796020269928,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269928,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "Title 5",
+              "updatedAt": 1796020269928,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269928,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d",
+              "preview": "hello sess_5",
+              "title": "Title 5",
+              "updatedAt": 1796020269977,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020269928,
+              "compactCount": 0,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020269599
+            }
+          }
+        },
+        {
+          "method": "thread/deleted",
+          "params": {
+            "threadId": "sess_40460_1796020261647_1796020269599_6fdeb439f64f483dbf59132d940f8c7d"
+          }
+        }
+      ]
+    },
+    {
+      "name": "agent-home",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_home_bot-one",
+            "preview": "hello Bot One",
+            "title": "ok",
+            "updatedAt": 1796020270570,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "classification": "task",
+            "projectPath": null,
+            "activityAt": 1796020270570,
+            "incomingTail": [
+              2
+            ],
+            "compactCount": 0,
+            "agentHome": "bot-one",
+            "sessionMode": "agent",
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020270202
+          },
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "archived": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "",
+              "updatedAt": 1796020270338,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270254,
+              "incomingTail": [],
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "hello Bot One",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "hello Bot One",
+              "updatedAt": 1796020270338,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270254,
+              "incomingTail": [],
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "hello Bot One",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "ok",
+              "updatedAt": 1796020270338,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270254,
+              "incomingTail": [],
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "hello Bot One",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "ok",
+              "updatedAt": 1796020270338,
+              "messageCount": 1,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270254,
+              "incomingTail": [
+                2
+              ],
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "ok",
+              "updatedAt": 1796020270338,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270254,
+              "incomingTail": [
+                2
+              ],
+              "compactCount": 0,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "ok",
+              "updatedAt": 1796020270506,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270254,
+              "incomingTail": [
+                2
+              ],
+              "compactCount": 0,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "ok",
+              "updatedAt": 1796020270570,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270570,
+              "incomingTail": [
+                2
+              ],
+              "compactCount": 0,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "room",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_room_mx2w3i1k2f5ce665",
+            "preview": "",
+            "title": "Room One",
+            "updatedAt": 1796020270745,
+            "messageCount": 0,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "classification": "task",
+            "projectPath": null,
+            "activityAt": 1796020270745,
+            "incomingTail": [],
+            "compactCount": 0,
+            "agentRoom": {
+              "id": "mx2w3i1k2f5ce665",
+              "name": "Room One",
+              "members": [
+                "bot-one",
+                "bot-two"
+              ],
+              "maxRounds": 3,
+              "maxMessages": 8,
+              "shareTools": false,
+              "memberNames": {
+                "bot-one": "Bot One",
+                "bot-two": "Bot Two"
+              }
+            },
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020270617
+          },
+          {
+            "id": "sess_home_bot-one",
+            "preview": "hello Bot One",
+            "title": "ok",
+            "updatedAt": 1796020270570,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "classification": "task",
+            "projectPath": null,
+            "activityAt": 1796020270570,
+            "incomingTail": [
+              2
+            ],
+            "compactCount": 0,
+            "agentHome": "bot-one",
+            "sessionMode": "agent",
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020270202
+          },
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "archived": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "sess_room_mx2w3i1k2f5ce665",
+              "preview": "",
+              "title": "Room One",
+              "updatedAt": 1796020270745,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270745,
+              "incomingTail": [],
+              "compactCount": 0,
+              "agentRoom": {
+                "id": "mx2w3i1k2f5ce665",
+                "name": "Room One",
+                "members": [
+                  "bot-one",
+                  "bot-two"
+                ],
+                "maxRounds": 3,
+                "maxMessages": 8,
+                "shareTools": false,
+                "memberNames": {
+                  "bot-one": "Bot One",
+                  "bot-two": "Bot Two"
+                }
+              },
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270617
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+              "preview": "hello sess_3",
+              "title": "Title 3",
+              "updatedAt": 1796020267742,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "classification": "project",
+              "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+              "activityAt": 1796020267742,
+              "compactCount": 0,
+              "archived": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020266665
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "agent-delete",
+      "listed": {
+        "data": [
+          {
+            "id": "sess_room_mx2w3i1k2f5ce665",
+            "preview": "",
+            "title": "Room One",
+            "updatedAt": 1796020270745,
+            "messageCount": 0,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "classification": "task",
+            "projectPath": null,
+            "activityAt": 1796020270745,
+            "incomingTail": [],
+            "compactCount": 0,
+            "agentRoom": {
+              "id": "mx2w3i1k2f5ce665",
+              "name": "Room One",
+              "members": [
+                "bot-two"
+              ],
+              "maxRounds": 3,
+              "maxMessages": 8,
+              "shareTools": false,
+              "memberNames": {
+                "bot-two": "Bot Two"
+              }
+            },
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020270617
+          },
+          {
+            "id": "sess_home_bot-one",
+            "preview": "hello Bot One",
+            "title": "Bot One",
+            "updatedAt": 1796020270570,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "classification": "task",
+            "projectPath": null,
+            "activityAt": 1796020270570,
+            "incomingTail": [
+              2
+            ],
+            "compactCount": 0,
+            "archived": true,
+            "agentHome": "bot-one",
+            "agentDeleted": true,
+            "sessionMode": "agent",
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020270202
+          },
+          {
+            "id": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "preview": "hello sess_0",
+            "title": "Title 0",
+            "updatedAt": 1796020269512,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020269512,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020261642
+          },
+          {
+            "id": "sess_40460_1796020261643_1796020264945_123d5fb51b72464f95a3d62c321427a1",
+            "preview": "hello sess_1",
+            "title": "Title 1",
+            "updatedAt": 1796020269284,
+            "messageCount": 4,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020269284,
+            "compactCount": 0,
+            "readMessageCount": 0,
+            "readRevision": 1,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020264945
+          },
+          {
+            "id": "sess_40460_1796020261646_1796020268405_4a234694f78847e3afa5b04bf8b33f29",
+            "preview": "hello sess_0",
+            "title": "Title 2",
+            "updatedAt": 1796020269006,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "forkedFromId": "sess_40460_1796020261642_1796020261642_0a991b2dcb864f4284d00215b4931480",
+            "activityAt": 1796020268405,
+            "compactCount": 0,
+            "favorite": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020268405
+          },
+          {
+            "id": "sess_40460_1796020261645_1796020267796_42cdb7362d5d4620bf89b975633e4946",
+            "preview": "hello sess_4",
+            "title": "Title 4",
+            "updatedAt": 1796020268359,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\b",
+            "activityAt": 1796020268359,
+            "compactCount": 0,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020267796
+          },
+          {
+            "id": "sess_40460_1796020261644_1796020266665_eaf9e628e19543c981c1497e5eb92da6",
+            "preview": "hello sess_3",
+            "title": "Title 3",
+            "updatedAt": 1796020267742,
+            "messageCount": 2,
+            "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "classification": "project",
+            "projectPath": "C:\\easyhub-chat-record\\live-ymbMo6\\ws\\a",
+            "activityAt": 1796020267742,
+            "compactCount": 0,
+            "archived": true,
+            "lastMessagePreview": "ok",
+            "provider": "custom-harness",
+            "model": "harness-model",
+            "createdAt": 1796020266665
+          }
+        ]
+      },
+      "edges": [
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "Bot One",
+              "updatedAt": 1796020270570,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270570,
+              "incomingTail": [
+                2
+              ],
+              "compactCount": 0,
+              "agentHome": "bot-one",
+              "sessionMode": "agent",
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_home_bot-one",
+              "preview": "hello Bot One",
+              "title": "Bot One",
+              "updatedAt": 1796020270570,
+              "messageCount": 2,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270570,
+              "incomingTail": [
+                2
+              ],
+              "compactCount": 0,
+              "archived": true,
+              "agentHome": "bot-one",
+              "agentDeleted": true,
+              "sessionMode": "agent",
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270202
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_room_mx2w3i1k2f5ce665",
+              "preview": "",
+              "title": "Room One",
+              "updatedAt": 1796020270745,
+              "messageCount": 0,
+              "cwd": "C:\\easyhub-chat-record\\live-ymbMo6\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "classification": "task",
+              "projectPath": null,
+              "activityAt": 1796020270745,
+              "incomingTail": [],
+              "compactCount": 0,
+              "agentRoom": {
+                "id": "mx2w3i1k2f5ce665",
+                "name": "Room One",
+                "members": [
+                  "bot-two"
+                ],
+                "maxRounds": 3,
+                "maxMessages": 8,
+                "shareTools": false,
+                "memberNames": {
+                  "bot-two": "Bot Two"
+                }
+              },
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1796020270617
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

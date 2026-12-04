@@ -1,0 +1,9 @@
+id: no-debug-statement
+language: JavaScript
+severity: info
+message: console.debug/trace call.
+note: Often debug output left behind after an investigation; delete leftovers. console.log is not reported, since it is how a script or CLI prints its output. This rule has no autofix.
+rule:
+  any:
+    - pattern: console.debug($$$)
+    - pattern: console.trace($$$)

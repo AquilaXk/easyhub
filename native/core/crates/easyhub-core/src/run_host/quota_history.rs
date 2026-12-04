@@ -1,0 +1,106 @@
+//! The production `QuotaHistory` of the plan-usage measurement: `recordQuotaQueued(samples)` on the
+//! usage ledger (`providers/lib/quota-readings.mjs`). The ledger is opened at the write, through
+//! the one [`LedgerSource`] every usage read shares, as Node's `getUsageLedger()` is called then.
+//! A failed open or write is the caller's log line; the measurement never fails on it.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use easyhub_ai::service::oauth_usage::QuotaHistory;
+use easyhub_ai::service::oauth_usage::QuotaSample as Sample;
+use easyhub_ledger::quota::QuotaReading;
+use easyhub_ledger::quota::QuotaSample;
+
+use super::ledger_source::LedgerSource;
+
+pub struct LedgerQuotaHistory {
+    source: Arc<LedgerSource>,
+}
+
+impl LedgerQuotaHistory {
+    pub fn new(source: Arc<LedgerSource>) -> Self {
+        Self { source }
+    }
+}
+
+fn reading(sample: Sample) -> QuotaReading {
+    QuotaReading {
+        provider: sample.provider,
+        account: sample.account,
+        label: sample.label,
+        rolling: sample.rolling,
+        sample: QuotaSample { ts: sample.ts, used_pct: sample.used_pct, reset_at: sample.reset_at },
+    }
+}
+
+#[async_trait]
+impl QuotaHistory for LedgerQuotaHistory {
+    async fn record(&self, samples: Vec<Sample>) -> Result<(), String> {
+        let ledger = self.source.get().await.map_err(|e| e.to_string())?;
+        ledger.writer.record_quota_queued(samples.into_iter().map(reading).collect()).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use easyhub_ai::registry::keys::Environment;
+    use easyhub_ledger::refresh::Pricer;
+    use easyhub_ledger::repair::PriceRequest;
+    use easyhub_ledger::repair::Priced;
+
+    use super::*;
+
+    // Test files go through the durability lane and `easyhub_statefile`, as the tree's other tests do.
+    fn on_lane<R: Send + 'static>(job: impl FnOnce(&easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> R + Send + 'static) -> R {
+        use easyhub_rt::LaneToken as _;
+        use futures::FutureExt as _;
+        tokio::task::unconstrained(easyhub_rt::testing::tokens().durability_io.submit(&easyhub_rt::CancellationToken::new(), job).unwrap())
+            .now_or_never()
+            .expect("the test backend runs the job inline")
+            .unwrap()
+    }
+
+    fn write_file(path: &std::path::Path, body: &[u8]) {
+        let (path, body) = (path.to_owned(), body.to_vec());
+        on_lane(move |lane| easyhub_statefile::write_file(lane, &path, &body, &easyhub_statefile::Opts::default())).unwrap();
+    }
+
+    struct NoPrices;
+
+    impl Pricer for NoPrices {
+        fn revision(&self) -> String {
+            String::new()
+        }
+
+        fn price(&self, _: &PriceRequest) -> easyhub_ledger::error::Result<Priced> {
+            Err(easyhub_ledger::error::LedgerError::Invalid("a price"))
+        }
+    }
+
+    struct Vars(HashMap<String, String>);
+
+    impl Environment for Vars {
+        fn var(&self, name: &str) -> Option<String> {
+            self.0.get(name).cloned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ledger_that_cannot_open_fails_the_record_with_the_open_error() {
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("file");
+        write_file(&blocker, b"x");
+        let vars = Vars(HashMap::from([("EASYHUB_USAGE_LEDGER_PATH".to_owned(), blocker.join("sub").join("ledger.sqlite").to_string_lossy().into_owned())]));
+        let source = LedgerSource::new(
+            Arc::new(vars),
+            root.path().to_path_buf(),
+            easyhub_rt::testing::tokens(),
+            Arc::new(NoPrices),
+            crate::run_host::usage_stats_feed::recording_push(),
+        );
+        let sample = Sample { provider: "p".into(), account: "a".into(), label: "5H".into(), ts: 1, used_pct: 1.0, reset_at: None, rolling: false };
+        assert!(LedgerQuotaHistory::new(source).record(vec![sample]).await.is_err());
+    }
+}

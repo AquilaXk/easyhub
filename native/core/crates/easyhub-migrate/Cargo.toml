@@ -1,0 +1,104 @@
+[package]
+name = "easyhub-migrate"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The step hook of durable (and the store's publish hook under it): for this crate's own dev-dependencies, never a
+# production build.
+crash-hook = ["easyhub-store/crash-hook"]
+
+[dependencies]
+base64 = { workspace = true }
+icu_collator = { workspace = true }
+icu_locale_core = { workspace = true }
+indexmap = { workspace = true, features = ["serde"] }
+easyhub-agent = { workspace = true }
+easyhub-core-prompt = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-mcp = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-store = { workspace = true }
+easyhub-statefile = { workspace = true }
+easyhub-ledger = { workspace = true }
+easyhub-protocol = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+easyhub-migrate = { workspace = true, features = ["crash-hook"] }
+async-trait = { workspace = true }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-app-protocol = { workspace = true }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+# The measurement driver judges with the product's retention rule itself (examples/migration_steps.rs).
+easyhub-core-session = { workspace = true, features = ["crash-gates", "replay-settled", "test-support", "virtual-clock"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-config = { workspace = true, features = ["count-work"] }
+easyhub-protocol = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-agent = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["perf", "probe", "std", "unicode", "variable-lookbehinds"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-trace = { workspace = true, features = ["flush-probe"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-app-server = { workspace = true, features = ["replay-controls"] }
+easyhub-core-domains = { workspace = true, features = ["count-work"] }
+easyhub-core-review = { workspace = true, features = ["test-support"] }
+easyhub-core-rooms = { workspace = true, features = ["test-support"] }
+easyhub-core-run = { workspace = true, features = ["replay-controls", "test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

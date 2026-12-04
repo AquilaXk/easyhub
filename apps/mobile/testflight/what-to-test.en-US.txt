@@ -1,0 +1,9 @@
+EasyHub Mobile (beta) lets you continue your EasyHub desktop sessions from your phone.
+
+How to test
+1. On your PC, open EasyHub → Settings → Connection → Phone.
+2. In the app, tap "Connect with a code" and enter the 6-digit code shown on your PC.
+3. Approve the request on your PC.
+
+Please check: the session list, reading and sending messages, and task-completion notifications.
+Feedback: support@aquilaxk.site

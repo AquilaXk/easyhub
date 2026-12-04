@@ -1,0 +1,11 @@
+Chrome password import sidecar
+
+The Windows password importer packaged beside Mixdog is a separate
+GPL-3.0-only process derived from:
+
+https://github.com/bitwarden/clients
+commit a54cd1ceef6cf467c84ba94ce92ae8c63889656d
+
+Mixdog's wrapper and reproducible build instructions are available under
+native/mixdog-browser-import/. The packaged native-tools directory also carries
+the complete LICENSE_GPL.txt copied from that pinned source.

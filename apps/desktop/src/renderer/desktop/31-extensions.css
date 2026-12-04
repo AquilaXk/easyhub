@@ -1,0 +1,6 @@
+/* Extensions pane entry — loaded with the lazy Extensions pane after the
+   desktop visual layers. Rail controls and dialog chrome stay shared; the
+   pane's own rules are split by role. */
+@import "./extension-list.css";
+@import "./extension-dialog.css";
+@import "./extension-editors.css";

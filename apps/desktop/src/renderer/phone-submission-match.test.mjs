@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { pendingPromptTranscriptItems } from './conversation-prompt-items.ts';
+import { rowOf } from '../../../../packages/protocol-client/src/rows.ts';
+
+// A submitted prompt as the core stores it: the submission's id, text, time and message id.
+const nodeRow = { id: 'sub-7f3a', text: 'ship it', at: 1_700_000_000_000, messageId: 'm-1' };
+
+test("a stored user row with the core's clientSubmissionId releases the pending bubble by id", () => {
+  const stored = rowOf({
+    type: 'userMessage',
+    id: '01a1c0ed-6dc2-723f-b70f-0ff4ee62f1ce',
+    clientSubmissionId: nodeRow.id,
+    content: [{ type: 'text', text: nodeRow.text }],
+    meta: { at: nodeRow.at, messageId: nodeRow.messageId },
+  });
+  assert.equal(stored.id, nodeRow.id);
+  // No baseline: only the id can release it (the ordinal fallback needs one).
+  const pending = { id: nodeRow.id, kind: 'user', text: nodeRow.text, pending: true, accepted: true, submittedAt: 1 };
+  assert.deepEqual(pendingPromptTranscriptItems([pending], [stored]), []);
+});
+
+test('a row without the submission id keeps the item id, and its pending bubble stays', () => {
+  const stored = rowOf({ type: 'userMessage', id: 'item-1', content: [{ type: 'text', text: 'hi' }], meta: { at: 1 } });
+  assert.equal(stored.id, 'item-1');
+  const pending = { id: 'sub1', kind: 'user', text: 'hi', pending: true, accepted: true, submittedAt: 1 };
+  assert.equal(pendingPromptTranscriptItems([pending], [stored]).length, 1);
+});

@@ -1,0 +1,103 @@
+// /btw side question: one transient card per session surface. The state flow
+// lives here, free of React, so the Composer only subscribes and paints.
+// Nothing is written to the transcript.
+/** An exchange the card already holds an answer to. */
+export type BtwTurn = { question: string; quote?: string; text: string };
+
+export type BtwCardState = {
+  question: string;
+  status: 'pending' | 'answered' | 'failed';
+  text: string;
+  error: string;
+  /** The passage of the conversation the question is about. */
+  quote?: string;
+  /** The exchanges before this one, oldest first. */
+  earlier?: BtwTurn[];
+};
+
+const asQuote = (passage: string): string =>
+  passage
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n');
+
+/** The question as the runtime is asked it. Each ask is a fresh fork of the conversation, so the passage it is about
+ *  and the side chat so far go with it. */
+export function sideQuestionText(question: string, quote = '', earlier: readonly BtwTurn[] = []): string {
+  const passage = quote ? `About this passage of the conversation:\n${asQuote(quote)}` : '';
+  if (!earlier.length) return [passage, question].filter(Boolean).join('\n\n');
+  const said = earlier.map((turn) =>
+    [turn.quote ? asQuote(turn.quote) : '', `Q: ${turn.question}`, `A: ${turn.text}`].filter(Boolean).join('\n')
+  );
+  return [`This side chat so far:\n${said.join('\n\n')}`, passage, `Follow-up question: ${question}`]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export type BtwInvoke = (request: {
+  capability: 'askSide' | 'cancelSide';
+  sessionId: string;
+  args?: unknown[];
+}) => Promise<unknown>;
+
+// The runtime replies like every capability ({ value }); a bare { text } is
+// read the same way.
+export function answerText(result: unknown): string {
+  const record = (result ?? {}) as { text?: unknown; value?: { text?: unknown } };
+  const text = record.value?.text ?? record.text;
+  return typeof text === 'string' ? text : '';
+}
+
+export function createBtwController(invoke: BtwInvoke, onChange: (state: BtwCardState | null) => void) {
+  let state: BtwCardState | null = null;
+  let ticket = 0;
+  let pendingSession = '';
+  const publish = (next: BtwCardState | null) => {
+    state = next;
+    onChange(next);
+  };
+  const cancelPending = () => {
+    ticket += 1;
+    if (state?.status !== 'pending') return;
+    // The late result is dropped by the ticket; a failed cancel changes nothing here.
+    void Promise.resolve(invoke({ capability: 'cancelSide', sessionId: pendingSession })).catch(() => undefined);
+  };
+  const send = (sessionId: string, question: string, quote: string, earlier: BtwTurn[]) => {
+    cancelPending();
+    const mine = ticket;
+    pendingSession = sessionId;
+    const turn = { question, ...(quote ? { quote } : {}), ...(earlier.length ? { earlier } : {}) };
+    publish({ ...turn, status: 'pending', text: '', error: '' });
+    const args = [sideQuestionText(question, quote, earlier)];
+    return Promise.resolve(invoke({ capability: 'askSide', sessionId, args })).then(
+      (result) => {
+        if (mine === ticket) publish({ ...turn, status: 'answered', text: answerText(result), error: '' });
+      },
+      (error: unknown) => {
+        if (mine !== ticket) return;
+        const message = error instanceof Error ? error.message : String(error);
+        publish({ ...turn, status: 'failed', text: '', error: message });
+      }
+    );
+  };
+  /** Starts a side chat; an open one is replaced. */
+  const ask = (sessionId: string, question: string, quote = '') => send(sessionId, question, quote, []);
+  return {
+    ask,
+    /** Asks on in the open side chat, once its last question is answered. */
+    followUp: (sessionId: string, question: string) => {
+      if (state?.status !== 'answered') return Promise.resolve();
+      const { question: asked, quote, text, earlier = [] } = state;
+      return send(sessionId, question, '', [...earlier, { question: asked, ...(quote ? { quote } : {}), text }]);
+    },
+    /** Re-sends the open card's question. */
+    retry: (sessionId: string) =>
+      state ? send(sessionId, state.question, state.quote ?? '', state.earlier ?? []) : Promise.resolve(),
+    /** Close or cancel: cancels a pending ask, drops any late result. */
+    close: () => {
+      cancelPending();
+      if (state) publish(null);
+    },
+    current: () => state,
+  };
+}

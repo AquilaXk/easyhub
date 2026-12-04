@@ -1,0 +1,26 @@
+# Shared Trivy config for .github/workflows/security-scan.yml and local runs:
+#   trivy fs --config trivy.yaml --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 .
+# Gate: HIGH and CRITICAL findings that survive .trivyignore fail the scan.
+scan:
+  scanners:
+    - vuln
+    - secret
+    - misconfig
+  skip-dirs:
+    - "**/node_modules"
+    - "**/target"
+    - "**/dist"
+    - .git
+    # Recorded terminal-bench transcripts (~10k files). Agents wrote fake AWS and GitHub keys into
+    # the logs on purpose; nothing there ships.
+    - benchmarks
+    # Test fixtures are sample input for parsers (for example Terraform files with open security
+    # groups). They are never deployed.
+    - "**/fixtures"
+  skip-files:
+    # Throwaway build and test containers run on a developer machine or in CI. They build or test
+    # as root on purpose and are not shipped images (DS-0002, no USER).
+    - apps/desktop/scripts/linux-cross-arm64.Dockerfile
+    - native/core/crates/easyhub-store/powercut/Dockerfile
+    - scripts/rust-core/linux-test.Dockerfile
+ignorefile: .trivyignore

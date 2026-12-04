@@ -1,0 +1,737 @@
+/* Renderer structure only. Visual primitives live in desktop.css. */
+* {
+  box-sizing: border-box;
+}
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+*:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+}
+body {
+  margin: 0;
+  min-width: 320px;
+  overflow: hidden;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+/* Text fields share ONE type size.
+   `font: inherit` alone let each field take its container's size — a 13px
+   note label here, a 15px title there — so the same control read differently
+   from one surface to the next. Every text input and textarea now starts at
+   the 14px control size on the UI line-height. Deliberate overrides stay
+   class-based: the chat/Studio composers (transcript body size), in-place
+   rename fields (`font: inherit` on their own class) and mono editors (code
+   size). :where() keeps this at element specificity so those still win. */
+input:where(
+  :not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not(
+    [type="hidden"]
+  )
+),
+textarea {
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+}
+button {
+  color: inherit;
+}
+
+.app-shell {
+  height: var(--vvh, 100dvh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  isolation: isolate;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  user-select: none;
+}
+.workspace-tabs,
+.workspace-tab,
+.workspace-tab-main {
+  display: flex;
+  align-items: center;
+}
+.titlebar-spacer {
+  flex: 1;
+}
+.workspace-tabs {
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.workspace-tabs::-webkit-scrollbar {
+  display: none;
+}
+.workspace-tab {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.workspace-tab-main {
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+.workspace-tab-main span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-tab-close,
+.icon-button,
+.toolbar-sidebar {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.workspace-tab-close {
+  flex: 0 0 auto;
+  opacity: 1;
+}
+
+.desktop-body {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.sidebar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* Collapse/expand commits final geometry in one frame: width easing
+   rewrapped workspace text on every frame. */
+.sidebar-collapsed .sidebar {
+  width: 0;
+  flex-basis: 0;
+  padding-inline: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.sidebar-backdrop {
+  display: none;
+}
+.task-link,
+.session-row {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.task-link {
+  -webkit-app-region: no-drag;
+}
+.session-sidebar-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.sidebar-primary-nav,
+.sidebar-recent,
+.recent-session-list,
+.session-list {
+  display: grid;
+}
+.session-row-main {
+  min-width: 0;
+  height: 100%;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.session-row-copy {
+  min-width: 0;
+  flex: 1;
+}
+.session-row-copy b {
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.session-row-actions {
+  display: flex;
+  align-items: center;
+}
+.session-row-action {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.main-panel {
+  position: relative;
+  flex: 1;
+  min-width: var(--desktop-workspace-min-width, 360px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* Pane minimums win over the viewport: past the aggregate floor the
+     workspace scrolls (refusing would be worse; scroll keeps every pane
+     usable). */
+  overflow: auto;
+}
+.workspace {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.session-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  flex: 0 0 auto;
+}
+.session-header-content {
+  width: 100%;
+  display: flex;
+  align-items: center;
+}
+.session-header h1 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conversation {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* The transcript takes the room the composer dock below it leaves. */
+.transcript-shell {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* Virtual-core owns row geometry, reading-position compensation, and bottom
+   anchoring. Native anchoring stays off so Chrome cannot double-correct it. */
+.transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+}
+.thread {
+  min-height: 100%;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.thread-welcome {
+  margin: auto;
+  text-align: center;
+}
+.message {
+  width: 100%;
+}
+.message.user {
+  width: fit-content;
+  min-width: 0;
+  align-self: flex-end;
+}
+.message.assistant {
+  align-self: stretch;
+}
+.message-body {
+  min-width: 0;
+}
+.message-body p {
+  white-space: pre-wrap;
+}
+/* The island's git request: the user's own bubble, one line (icon, action,
+   muted scope). */
+.message.user .message-body.island-git-request {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.island-git-request svg {
+  flex: none;
+  color: var(--mx-accent, var(--mx-text-muted));
+}
+.island-git-request b {
+  font-weight: 600;
+}
+.island-git-request-meta {
+  color: var(--mx-text-muted);
+  font-size: 13px;
+}
+.message-body .message-tweaks-line svg {
+  display: inline-block;
+  vertical-align: -1px;
+  color: var(--mx-text-muted);
+}
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.markdown pre {
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+.spin {
+  animation: var(--mx-motion-spin);
+}
+/* ProgressSpinner's rotating box: an HTML element, so the compositor runs the
+   spin. It takes exactly the glyph's box; the glyph itself must not rotate a
+   second time, whatever rotation its own class rule (workspace tab, recovery
+   screen, …) still declares. */
+.progress-spinner-turn {
+  display: inline-flex;
+  flex: none;
+  line-height: 0;
+}
+.progress-spinner-turn > .progress-spinner {
+  animation: none !important;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.window-loading-mark-arc {
+  opacity: 0.42;
+  animation: window-loading-mark-wave 1.35s ease-in-out infinite;
+}
+@keyframes window-loading-mark-wave {
+  0%,
+  66%,
+  100% {
+    opacity: 0.42;
+  }
+  22%,
+  44% {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .window-loading-mark-arc {
+    animation: none;
+    opacity: 0.82;
+  }
+}
+:root[data-easyhub-motion="paused"] .window-loading-mark-arc {
+  animation-play-state: paused !important;
+}
+
+.tool-card {
+  overflow: hidden;
+}
+.tool-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.tool-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+.tool-title {
+  min-width: 0;
+  flex: 1;
+}
+.tool-state {
+  display: flex;
+  align-items: center;
+}
+.turn-status,
+.live-activity {
+  display: flex;
+  align-items: center;
+}
+
+.composer-region {
+  margin: 0 auto;
+}
+.composer-context-bar,
+.composer-project-context,
+.composer-workflow-context {
+  display: flex;
+  align-items: center;
+}
+.composer {
+  position: relative;
+}
+.composer textarea {
+  width: 100%;
+  resize: none;
+  overflow-y: hidden;
+  border: 0;
+  outline: 0;
+  background: transparent;
+}
+.composer-footer,
+.composer-attachments,
+.route-controls,
+.effort-control {
+  display: flex;
+  align-items: center;
+}
+.composer-tool,
+.send-button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+}
+.composer-attachments {
+  overflow-x: auto;
+}
+.slash-palette {
+  position: fixed;
+  z-index: var(--mx-menu-z-index);
+  visibility: hidden;
+  overflow-y: auto;
+}
+.slash-palette header {
+  display: flex;
+  align-items: center;
+}
+.slash-palette button {
+  display: grid;
+  align-items: center;
+  border: 0;
+  background: transparent;
+}
+.slash-palette p {
+  margin: 0;
+  text-align: center;
+}
+.mention-path {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+.route-controls {
+  min-width: 0;
+}
+.model-trigger {
+  min-width: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.model-trigger > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-search {
+  height: 32px;
+  display: flex;
+  align-items: center;
+}
+.model-search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: transparent;
+}
+.model-catalog-body,
+.model-catalog-list {
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+}
+.model-list {
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.model-group button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.effort-control select {
+  height: 28px;
+}
+.inline-error {
+  display: flex;
+  align-items: flex-start;
+}
+
+.code-diff {
+  overflow: hidden;
+}
+.diff-file > header {
+  display: flex;
+  align-items: center;
+}
+.diff-stats {
+  margin-left: auto;
+}
+.diff-fallback {
+  margin: 0;
+  overflow: auto;
+}
+
+@media (max-width: 760px) {
+  .main-panel {
+    min-width: 0;
+  }
+  .sidebar,
+  .sidebar-collapsed .sidebar {
+    position: absolute;
+    z-index: 5;
+    inset: 0 auto 0 0;
+    height: auto;
+    opacity: 1;
+    visibility: visible;
+    transform: translateX(calc(-100% - 8px));
+    transition: transform var(--mx-side-panel-motion);
+  }
+  .sidebar.open {
+    transform: translateX(0);
+    pointer-events: auto;
+    visibility: visible;
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: absolute;
+    z-index: 3;
+    inset: 0;
+    border: 0;
+    background: var(--mx-scrim);
+  }
+}
+
+/* Remote UI: the PC being driven, a Remote badge and the saved-PC menu. */
+.remote-pc-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 70%;
+  margin-right: 8px;
+  font-size: var(--mx-font-meta);
+}
+/* Title-bar button at the leading edge: "● PC name ▾". */
+.remote-pc-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  font: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Host names are mostly capitals and digits: centering the line box left
+   the ink a pixel high. Trim to cap height so the letters center on the dot
+   and chevron; equal block padding keeps descenders unclipped. */
+.remote-pc-label {
+  min-width: 0;
+  padding-block: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-box: trim-both cap alphabetic;
+}
+.remote-pc-button {
+  cursor: pointer;
+}
+.remote-pc-button:hover,
+.remote-pc-button[aria-expanded="true"] {
+  background: var(--mx-hover);
+}
+.remote-pc-button > svg {
+  flex: none;
+  color: var(--mx-text-muted);
+}
+.remote-pc-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mx-success);
+}
+.remote-pc-dot.off {
+  background: var(--mx-text-muted);
+}
+/* Slim header row in the side-panel title style (.session-panel-header). */
+.remote-pc-card {
+  flex: 0 0 auto;
+}
+.remote-pc-card-head {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 48px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  color: var(--mx-text);
+  background: transparent;
+  font: inherit;
+  font-size: var(--mx-rail-panel-title);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-emphasis);
+  text-align: left;
+}
+button.remote-pc-card-head {
+  cursor: pointer;
+}
+.remote-pc-card-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.remote-pc-card-name > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.remote-pc-card-name > svg {
+  margin-left: auto;
+  flex: none;
+  color: var(--mx-text-muted);
+}
+.remote-pc-card-menu {
+  margin-top: 6px;
+}
+.remote-pc-label-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The popup surface every other menu uses (.mx-menu); the action rows are
+   shared .mx-menu-item rows (desktop/menu-items.css). */
+.remote-pc-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 280px;
+  padding: var(--mx-menu-inset);
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  animation: mx-menu-in var(--mx-motion-chrome);
+}
+/* Two-line PC rows: the shared row grammar with room for the state line. */
+.remote-pc-item {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  font: inherit;
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.remote-pc-item:hover:not(:disabled),
+.remote-pc-item.on {
+  background: var(--mx-hover);
+}
+.remote-pc-item:disabled {
+  cursor: default;
+}
+.remote-pc-action > svg {
+  color: var(--mx-text-muted);
+}
+.remote-pc-item small {
+  display: block;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.remote-pc-item span {
+  flex: 1;
+  min-width: 0;
+}
+.remote-pc-sep {
+  height: 1px;
+  margin: 6px 4px;
+  background: var(--mx-border-muted);
+}

@@ -1,0 +1,92 @@
+{
+  "name": "read",
+  "title": "Read",
+  "annotations": {
+    "title": "Read",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "compressible": false
+  },
+  "description": "Read file windows/images; tail:N for end. One call per stage: {file_path,offset,limit} per site, never whole large files. ~50 KB budget shared across batch entries. Never re-read in-context content. Missing paths reported, never substituted (NFC/NFD matched). Dirs: list. Binaries: bounded hex (offset=bytes). No line numbers; `[lines a-b]` marks ranges. Never count rows: copy line numbers from grep/code_graph/git diff or cite path+symbol.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "file_path": {
+                      "type": "string"
+                    },
+                    "offset": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100000
+                    },
+                    "tail": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100000
+                    },
+                    "pages": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "file_path"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          }
+        ],
+        "description": "Overlapping windows merge. Glob fans out to <=10 newest files; literal path wins."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "1-based start line; default 1; batch default."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100000,
+        "description": "Max lines; default 500 (<=25/file on glob); batch default. PDFs use pages."
+      },
+      "tail": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100000,
+        "description": "Last N lines, not with offset; overrides limit (large files may return fewer)."
+      },
+      "pages": {
+        "type": "string",
+        "description": "PDF \"N\"/\"N-M\", 1-based, <=20 pages; batch/glob default (overridable per entry). Scanned explicit range returns images/OCR. Omitted on >10-page PDF: first 5 pages + count; batch may be text-only."
+      }
+    },
+    "required": [
+      "file_path"
+    ],
+    "additionalProperties": false
+  }
+}

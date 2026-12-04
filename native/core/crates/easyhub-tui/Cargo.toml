@@ -1,0 +1,82 @@
+[package]
+name = "easyhub-tui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+autotests = false
+description = "The terminal UI of the native easyhub binary: the prompt editor and the application state machines (panel surface, slash dispatch, pickers, transcript window, mouse selection, handlers, view, run loop)"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+easyhub-term = { workspace = true }
+easyhub-termtext = { workspace = true }
+easyhub-tui-style = { workspace = true }
+easyhub-tui-widgets = { workspace = true }
+easyhub-markdown-ansi = { workspace = true }
+easyhub-view-model = { workspace = true }
+easyhub-session-view = { workspace = true }
+easyhub-launch = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-fsio = { workspace = true }
+# The footer's rules and the prompt history's files, without the core that also reads them.
+easyhub-core-files = { workspace = true }
+easyhub-statefile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+unicode-segmentation = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+portable-pty = { workspace = true }
+vte = { workspace = true }
+tempfile = { workspace = true }
+easyhub-testkit = { workspace = true }
+easyhub-cli = { workspace = true, features = ["crash-gates"] }
+easyhub-core = { workspace = true, features = ["count-work", "replay-bytes", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["probe"] }
+easyhub-acp = { workspace = true, features = ["test-support"] }
+easyhub-agent = { workspace = true, features = ["test-support"] }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-server = { workspace = true, features = ["replay-controls"] }
+easyhub-app-server-daemon = { workspace = true, features = ["replay-controls", "test-hooks"] }
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-core-config = { workspace = true, features = ["count-work"] }
+easyhub-core-domains = { workspace = true, features = ["count-work"] }
+easyhub-core-review = { workspace = true, features = ["test-support"] }
+easyhub-core-rooms = { workspace = true, features = ["test-support"] }
+easyhub-core-run = { workspace = true, features = ["replay-controls", "test-support"] }
+easyhub-core-session = { workspace = true, features = ["crash-gates", "replay-settled", "test-support", "virtual-clock"] }
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+easyhub-exthost-worker = { workspace = true, features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-launch = { workspace = true, features = ["fake-core"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-migrate = { workspace = true, features = ["crash-hook"] }
+easyhub-office-com = { workspace = true, features = ["test-support"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
+easyhub-skill-scripts = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-trace = { workspace = true, features = ["flush-probe"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+easyhub-app-server-client = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

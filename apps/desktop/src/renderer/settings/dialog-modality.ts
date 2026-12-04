@@ -1,0 +1,197 @@
+import { useSyncExternalStore } from 'react';
+// Modal-dialog plumbing shared by the settings dialog and the onboarding wizard.
+
+export const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+/** True while a portaled combobox menu inside `dialog` is open and owns Escape. */
+export function portaledMenuOpen(dialog: HTMLElement | null): boolean {
+  return Array.from(
+    dialog?.querySelectorAll<HTMLElement>('[role="combobox"][aria-expanded="true"][aria-controls]') || []
+  ).some((trigger) => {
+    const menu = document.getElementById(trigger.getAttribute('aria-controls') || '');
+    return menu?.matches('.mx-menu[role="listbox"]');
+  });
+}
+
+// Markers on body-level nodes: `data-modal-above` (the toast region, the guided tour pointing into a dialog) is never
+// made inert; `data-modal-background` (update or connection banner, pairing request) added while a modal is open is
+// covered by every open modal and unlocked only when all are closed.
+const BACKGROUND_MARK = '[data-modal-background]';
+let observer: MutationObserver | null = null;
+const listeners = new Set<() => void>();
+
+/** True while any modal is open. */
+export function hasOpenModal(): boolean {
+  return openModals.length > 0;
+}
+
+/** Calls `listener` whenever a modal opens or closes; returns the unsubscribe. */
+export function subscribeModals(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** React view of hasOpenModal. */
+export function useAnyModalOpen(): boolean {
+  return useSyncExternalStore(subscribeModals, hasOpenModal, () => false);
+}
+
+function coverBackground(node: Node): void {
+  if (!(node as Element).matches?.(BACKGROUND_MARK)) return;
+  for (const modal of openModals) {
+    if (!modal.covered.includes(node as HTMLElement)) modal.covered.push(node as HTMLElement);
+  }
+  applyModality();
+}
+
+function watchBackground(): void {
+  if (openModals.length && !observer && typeof window.MutationObserver !== 'undefined') {
+    observer = new window.MutationObserver((records) => {
+      for (const record of records) for (const node of Array.from(record.addedNodes)) coverBackground(node);
+    });
+    observer.observe(document.body, { childList: true });
+  } else if (!openModals.length && observer) {
+    observer.disconnect();
+    observer = null;
+  }
+  for (const listener of listeners) listener();
+}
+
+interface OpenModal {
+  host: HTMLElement;
+  covered: HTMLElement[];
+}
+const openModals: OpenModal[] = [];
+// Only what this owner made inert: an element already inert belongs to someone
+// else (a closed surface) and is never written, so nothing stale is restored.
+const captured = new Map<HTMLElement, string | null>();
+
+function coveredBy(host: HTMLElement): HTMLElement[] {
+  const covered: HTMLElement[] = [];
+  for (let node: HTMLElement | null = host; node && node !== document.body; node = node.parentElement) {
+    for (const sibling of Array.from(node.parentElement?.children ?? [])) {
+      if (sibling !== node && !sibling.matches('.mx-toast-region, [data-modal-above]')) {
+        covered.push(sibling as HTMLElement);
+      }
+    }
+  }
+  return covered;
+}
+
+function applyModality(): void {
+  const wanted = new Set(openModals[openModals.length - 1]?.covered ?? []);
+  for (const [element, ariaHidden] of captured) {
+    if (wanted.has(element)) continue;
+    element.inert = false;
+    if (ariaHidden === null) element.removeAttribute('aria-hidden');
+    else element.setAttribute('aria-hidden', ariaHidden);
+    captured.delete(element);
+  }
+  for (const element of wanted) {
+    if (!captured.has(element) && !element.inert && element.isConnected) {
+      captured.set(element, element.getAttribute('aria-hidden'));
+      element.inert = true;
+      element.setAttribute('aria-hidden', 'true');
+    }
+  }
+}
+
+/** Registers an open modal whose DOM is `host`; returns its (idempotent)
+ *  release. */
+export function openModal(host: HTMLElement): () => void {
+  const modal = { host, covered: coveredBy(host) };
+  openModals.push(modal);
+  applyModality();
+  watchBackground();
+  return () => {
+    const index = openModals.indexOf(modal);
+    if (index < 0) return;
+    openModals.splice(index, 1);
+    applyModality();
+    watchBackground();
+  };
+}
+
+const DOCUMENT_POSITION_FOLLOWING = 4;
+
+function isTabbableControl(control: HTMLElement, root: HTMLElement): boolean {
+  if (!control.isConnected || control.inert || control.hidden || control.closest('[inert], [hidden]')) {
+    return false;
+  }
+  const view = control.ownerDocument?.defaultView;
+  if (view?.getComputedStyle) {
+    const controlStyle = view.getComputedStyle(control);
+    if (
+      controlStyle.display === 'none' ||
+      controlStyle.visibility === 'hidden' ||
+      controlStyle.visibility === 'collapse'
+    ) {
+      return false;
+    }
+    for (let node = control.parentElement; node && node !== root.parentElement; node = node.parentElement) {
+      if (node.inert || node.hidden || view.getComputedStyle(node).display === 'none') {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Wraps Tab / Shift+Tab inside `root`; `controls` is its tab order. */
+export function trapTab(event: KeyboardEvent, root: HTMLElement, controls: HTMLElement[]): void {
+  const activeControls = controls.filter((control) => isTabbableControl(control, root));
+  if (!activeControls.length) {
+    event.preventDefault();
+    root.focus();
+    return;
+  }
+  const first = activeControls[0];
+  const last = activeControls[activeControls.length - 1];
+  const ownerDoc = root.ownerDocument || document;
+  const active =
+    ownerDoc.activeElement && ownerDoc.activeElement.nodeType === 1 ? (ownerDoc.activeElement as HTMLElement) : null;
+  if (!active || !root.contains(active) || active === root || !isTabbableControl(active, root)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+    return;
+  }
+  if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+    return;
+  }
+  const index = activeControls.indexOf(active);
+  // When `controls` differs from DOM order (e.g. a hoisted header button),
+  // wrap at DOM boundaries too so native Tab/Shift+Tab cannot escape `root`.
+  if (event.shiftKey) {
+    const hasPrecedingInDom = activeControls.some(
+      (other) => other !== active && Boolean(other.compareDocumentPosition(active) & DOCUMENT_POSITION_FOLLOWING)
+    );
+    if (!hasPrecedingInDom) {
+      event.preventDefault();
+      (index > 0 ? activeControls[index - 1] : last).focus();
+    }
+  } else {
+    const hasFollowingInDom = activeControls.some(
+      (other) => other !== active && Boolean(active.compareDocumentPosition(other) & DOCUMENT_POSITION_FOLLOWING)
+    );
+    if (!hasFollowingInDom) {
+      event.preventDefault();
+      (index >= 0 && index + 1 < activeControls.length ? activeControls[index + 1] : first).focus();
+    }
+  }
+}

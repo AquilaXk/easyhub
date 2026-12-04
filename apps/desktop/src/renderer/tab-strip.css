@@ -1,0 +1,620 @@
+/* Tab strip shared by the browser pane and the session terminal. Its tabs
+   follow the workspace pane strip (04-workspace-tabs.css): flat cells with a
+   rounded plate, short seams between neighbours, and the + docked right
+   after the last tab; trailing controls sit at the far right. */
+
+.browser-tab-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  flex: none;
+  height: 38px;
+  padding: 0 6px 0 0;
+  border-bottom: 1px solid var(--mx-border-muted);
+}
+
+.browser-tab-list {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 100%;
+  gap: 0;
+  /* Like .workspace-tabs.drag-scroll: scrolls when tabs hit their floor, with
+     the scrollbar fully hidden (a visible one eats row height and pushes tabs up). */
+  overflow-x: scroll;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.browser-tab-list::-webkit-scrollbar {
+  display: none;
+}
+
+.browser-tab {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 160px;
+  /* Pane tab floors (.workspace-tab): inactive 30px, active 56px. */
+  min-width: 30px;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 9px 0 12px;
+  color: var(--mx-tab-idle-ink);
+  background: linear-gradient(var(--mx-border-structure), var(--mx-border-structure)) right center / 1px 16px no-repeat;
+}
+.browser-tab:last-child {
+  background-image: none;
+}
+/* 30px plate in the 38px row; idle tabs rest on a faint plate. */
+.browser-tab::before {
+  content: "";
+  position: absolute;
+  inset: 4px 3px;
+  z-index: -1;
+  border-radius: var(--mx-radius-md);
+  background: color-mix(in srgb, var(--mx-text) 3%, transparent);
+  pointer-events: none;
+}
+.browser-tab:first-child {
+  padding-left: 13px;
+}
+.browser-tab:first-child::before {
+  left: 4px;
+}
+.browser-tab:not(.is-active):is(:hover, :focus-within)::before {
+  background: var(--mx-hover);
+}
+
+.browser-tab.is-active {
+  min-width: 56px;
+  color: var(--mx-text);
+}
+.browser-tab.is-active::before {
+  background: color-mix(in srgb, var(--mx-text) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mx-text) 18%, transparent);
+}
+:root[data-easyhub-theme="light"] .browser-tab.is-active::before {
+  background: color-mix(in srgb, var(--mx-text) 10%, transparent);
+  box-shadow: none;
+}
+
+.browser-tab-trailing {
+  margin-left: auto;
+}
+
+.browser-tab-select,
+.browser-tab-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.browser-tab-select {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  gap: 4px;
+  padding: 0;
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.browser-tab.is-active .browser-tab-select {
+  font-weight: var(--mx-weight-medium);
+}
+
+/* Icon tier of .workspace-tab-main > svg. */
+.browser-tab-select svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  color: currentColor;
+}
+.browser-tab-select svg.lucide {
+  stroke-width: 1.5px;
+}
+/* The site icon takes the glyph's slot at 14px, rounded like inline links. */
+.browser-tab-favicon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  margin: 0 0.5px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+.browser-tab-select > span:not(.progress-spinner-turn) {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+/* Terminal command activity: running (accent) or finished while unfocused
+   (success) — the dot trails the shell name. */
+.terminal-tab-activity {
+  display: block;
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+.terminal-tab-activity.is-finished {
+  background: var(--mx-success);
+}
+.browser-tab-select small {
+  flex: none;
+  color: var(--mx-text-faint);
+}
+/* Another session's page in this panel: its owner leads the title. */
+.browser-tab-owner {
+  color: var(--mx-warning);
+}
+/* X and + follow the workspace pane strip (04-workspace-tabs.css) in size and
+   ink, but every tab — the selected one included — shows its X only under
+   the pointer or keyboard, keeping its slot; both marks share a 1.5px line. */
+.browser-tab-close {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  padding: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text);
+  transition: opacity var(--mx-motion-ink);
+}
+.browser-tab:not(:hover):not(:has(:focus-visible)) .browser-tab-close {
+  opacity: 0;
+}
+.browser-tab-close svg {
+  width: 16px;
+  height: 16px;
+}
+.browser-tab-close svg.lucide {
+  stroke-width: 1.5px;
+}
+/* ＋ follows the pane strip's +: 15px on a 1.5px line in a 24px plate. */
+.browser-tab-new svg.lucide {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5px;
+}
+.browser-tab-close:hover {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+/* The + hit box fills the strip row; the hover pill is drawn on the glyph. */
+.browser-tab-new {
+  width: 30px;
+  flex: 0 0 30px;
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mx-text);
+  cursor: pointer;
+}
+.browser-tab-new svg {
+  box-sizing: content-box;
+  padding: 4.5px;
+  border-radius: var(--mx-radius-md);
+}
+.browser-tab-new:hover:not(:disabled) svg,
+.browser-tab-new:focus-visible svg {
+  background: var(--mx-hover);
+}
+.browser-tab-new:focus-visible {
+  outline: 0;
+}
+.browser-tab-new:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.browser-tab-select:focus-visible,
+.browser-tab-close:focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+}
+
+.browser-pane-nav-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  color: var(--mx-text-muted);
+  cursor: pointer;
+  flex: none;
+}
+
+.browser-pane-nav-button:hover:not(:disabled) {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+
+/* Side-dock strip (file, diff): one chip, so it shrinks before the actions do
+   and never grows the thin overflow scroller the multi-tab strips use. */
+.browser-tab-toolbar[data-side-dock-strip] .browser-tab-list {
+  overflow-x: hidden;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.browser-tab-toolbar[data-side-dock-strip] .browser-tab,
+.browser-tab-toolbar[data-side-dock-strip] .browser-tab.is-active {
+  min-width: 0;
+}
+.browser-tab-toolbar[data-side-dock-strip] .browser-tab-trailing {
+  flex: none;
+}
+/* Side-dock file strip: its actions share the strip's trailing slot. */
+.side-file-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.browser-pane-nav-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ── Dock header row (pane-dock-chrome.tsx) ──
+   ONE row per side surface. Its height is --mx-dock-header-height (44px: level
+   with the pane tab strip row). */
+.dock-header-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+  height: var(--mx-dock-header-height, 44px);
+  /* The left rail's panel header: title on the 16px content line, the last
+     28px action centred on the trailing line 26px in (12 + 14). */
+  padding: 0 12px 0 16px;
+  /* No rule under the header: content starts directly beneath it. A divider
+     belongs to a second top row (the browser nav row), not to this one. */
+  border-bottom: 0;
+}
+.dock-header-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.dock-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+/* Header buttons mirror .pane-dock-toggle (22-markdown.css): a 28px slot,
+   --mx-radius-md plate, 15px lucide mark on a 1.5px stroke, muted idle ink,
+   full ink + --mx-hover plate on hover/focus, --mx-pressed when pressed. */
+.dock-header-controls .browser-pane-nav-button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  padding: 0;
+}
+.dock-header-controls .browser-pane-nav-button svg.lucide,
+.browser-pane-toolbar:not(.browser-remote-pane .browser-pane-toolbar) .browser-pane-nav-button svg.lucide {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5px;
+}
+.dock-header-controls .browser-pane-nav-button:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  outline: none;
+}
+.dock-header-controls .browser-pane-nav-button[aria-pressed="true"] {
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+}
+.dock-header-title {
+  padding: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-rail-panel-title, 13px);
+  /* The rail panel title weight (09-sidebar-chrome.css .session-panel-header). */
+  font-weight: var(--mx-weight-medium);
+  white-space: nowrap;
+}
+/* A tab strip in the title slot puts its first chip's icon on the title's
+   16px line: the row pads 3px and the chip leads by 13px. */
+.dock-header-row:has(> .dock-header-left > :first-child:is(.browser-tab-toolbar, .browser-tab-list)) {
+  padding-left: 3px;
+}
+/* The file chip IS a `.browser-tab.is-active` (same plate, font, weight, ink and
+   icon size as the pane workspace tabs); only its width floor is released. */
+.dock-header-chip {
+  min-width: 0;
+  height: 100%;
+  flex: 0 1 160px;
+}
+.dock-header-chip .browser-tab-select {
+  cursor: default;
+}
+/* The Visualize strip, several chips in one side strip (Changes + opened
+   files) and the Changes pane's own tabs: tabs shrink together from 160px,
+   each ellipsizing its own label, down to a floor that still reads a few
+   characters; the selected tab keeps a wider floor with its close button.
+   Past the floors the strip scrolls with faded edges. Off the phone only for
+   the side strips: the phone sheet keeps the pane strip's grammar
+   (`.browser-tab`: floors 30px / 56px active). */
+:is(
+  .visualize-tabs .dock-header-chip,
+  :root:not([data-easyhub-mobile-tabs]) .browser-tab-list > .dock-header-chip:not(:only-child),
+  :root:not([data-easyhub-mobile-tabs]) .session-diff-tabs > .browser-tab
+) {
+  container-type: inline-size;
+  /* The container drops the label from the tab's own size: without this a
+     content-sized strip collapses every tab to its floor. */
+  contain-intrinsic-inline-size: 160px;
+  flex: 0 1 160px;
+  min-width: 88px;
+}
+:is(
+  .visualize-tabs .dock-header-chip,
+  :root:not([data-easyhub-mobile-tabs]) .browser-tab-list > .dock-header-chip:not(:only-child),
+  :root:not([data-easyhub-mobile-tabs]) .session-diff-tabs > .browser-tab
+).is-active {
+  min-width: 136px;
+}
+/* A shrunk unselected tab gives its close slot to the label (the pane strip's
+   first rung); selecting the tab brings the X back. */
+@container (max-width: 104px) {
+  :is(
+      .visualize-tabs .dock-header-chip,
+      :root:not([data-easyhub-mobile-tabs]) .browser-tab-list > .dock-header-chip:not(:only-child),
+      :root:not([data-easyhub-mobile-tabs]) .session-diff-tabs > .browser-tab
+    ):not(.is-active)
+    .browser-tab-close {
+    display: none;
+  }
+}
+/* A scrolling strip's edge with tabs past it dissolves over 20px
+   (data-fade-start/-end, set from its scroll position: tab-strip-fades.ts). A
+   scroll timeline was tried: once the run fit again Chromium held its last
+   fade, so the first tab stayed half-masked. */
+:is(.browser-tab-list, .visualize-tabs) {
+  --tab-strip-fade-start: 0px;
+  --tab-strip-fade-end: 0px;
+}
+:is(.browser-tab-list, .visualize-tabs)[data-fade-start] {
+  --tab-strip-fade-start: 20px;
+}
+:is(.browser-tab-list, .visualize-tabs)[data-fade-end] {
+  --tab-strip-fade-end: 20px;
+}
+:is(.browser-tab-list, .visualize-tabs):is([data-fade-start], [data-fade-end]) {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--tab-strip-fade-start),
+    #000 calc(100% - var(--tab-strip-fade-end)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--tab-strip-fade-start),
+    #000 calc(100% - var(--tab-strip-fade-end)),
+    transparent 100%
+  );
+}
+/* `.dock-header-chip` released the floor for a lone chip; with several the
+   inactive ones get the pane strip's 30px floor back (active keeps 56px). */
+html[data-easyhub-mobile-tabs] .browser-tab-list > .dock-header-chip:not(:only-child):not(.is-active) {
+  min-width: 30px;
+}
+/* Phone sheet strips (file, terminal, visualize): a tab is as wide as its name,
+   up to the strip, and a run of tabs past the strip scrolls sideways. */
+html[data-easyhub-mobile-tabs] .dock-header-row .browser-tab-list > .browser-tab,
+html[data-easyhub-mobile-tabs] .visualize-pane .visualize-tabs > .dock-header-chip.browser-tab {
+  container-type: normal;
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+html[data-easyhub-mobile-tabs] .dock-header-row .browser-tab-new {
+  min-width: var(--mx-touch);
+}
+/* A phone never hovers: the selected tab shows its X with a touch-sized hit
+   frame, and the others carry none, so a tap at a tab's end selects that tab
+   instead of closing it unseen. */
+html[data-easyhub-mobile-tabs] .browser-tab.is-active .browser-tab-close {
+  position: relative;
+  opacity: 1;
+}
+html[data-easyhub-mobile-tabs] .browser-tab.is-active .browser-tab-close::after {
+  content: "";
+  position: absolute;
+  inset: min(0px, calc((100% - var(--mx-touch-min)) / 2));
+}
+html[data-easyhub-mobile-tabs] .browser-tab:not(.is-active) .browser-tab-close {
+  display: none;
+}
+/* Side-dock file tabs: a preview tab (the next link replaces it) is italic,
+   like a preview tab in the pane workspace strip. */
+.browser-tab.is-preview .browser-tab-select > span:not(.progress-spinner-turn) {
+  font-style: italic;
+}
+/* Tab strips (browser, terminal) sit in the left slot: the row owns the height
+   and the rule, and the tab plates shrink to chip height. */
+.dock-header-row .browser-tab-toolbar {
+  flex: 0 1 auto;
+  height: 100%;
+  padding: 0;
+  border-bottom: 0;
+}
+/* Same 30px plate as .pane-cell .workspace-tab::before, centred in the row. */
+.dock-header-row .browser-tab::before {
+  inset: 7px 3px;
+}
+.dock-header-menu-host {
+  position: relative;
+}
+/* Portalled to <body>; top / bottom / right / max-height come from the ⋯
+   button's rect (dockMenuPlacement), so no clipping ancestor reaches it. */
+.dock-header-menu {
+  position: fixed;
+  z-index: var(--mx-menu-z-index, 60);
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.dock-header-menu > button {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  background: transparent;
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dock-header-menu > button:hover:not(:disabled) {
+  background: var(--mx-hover);
+}
+.dock-header-menu > button.danger {
+  color: var(--mx-danger);
+}
+.dock-header-menu > button:disabled {
+  color: var(--mx-text-muted);
+  cursor: default;
+}
+.dock-header-menu > button.has-separator {
+  margin-top: 5px;
+  position: relative;
+}
+.dock-header-menu > button.has-separator::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 4px;
+  right: 4px;
+  height: 1px;
+  background: var(--mx-border-muted);
+}
+.dock-header-menu-detail {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.dock-header-menu-glyph {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
+  color: var(--mx-text-muted);
+}
+/* A ⋯ item that wants attention (blocked network, findings): warning glyph,
+   and a dot on the ⋯ button while the menu is closed. */
+.dock-header-menu > button[data-attention="true"] .dock-header-menu-glyph,
+.dock-header-menu > button[data-attention="true"] .dock-header-menu-detail {
+  color: var(--mx-warning, #e0a030);
+}
+.dock-header-more {
+  position: relative;
+}
+.dock-header-more-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mx-warning, #e0a030);
+  pointer-events: none;
+}
+/* ── Side file footer / status bar (side-file-status-row.tsx) ──
+   Last row of the side file card, inside the rounded sheet (the card clips its
+   bottom corners): fixed 24px, top hairline, no background of its own, small
+   muted tabular text and compact hover-only hit targets. */
+.side-file-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 24px;
+  min-width: 0;
+  padding: 0 6px;
+  border-top: 1px solid var(--mx-border);
+  background: transparent;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-micro);
+  font-variant-numeric: tabular-nums;
+}
+.side-file-status-items {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.side-file-status-items button {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--mx-radius-sm, 4px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.side-file-status-items button:hover,
+.side-file-status-items button:focus-visible {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+  outline: none;
+}
+.side-file-status-problems {
+  gap: 6px;
+  min-width: 52px;
+}
+.side-file-status-cursor {
+  min-width: 36px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+.side-file-status-language,
+.side-file-status-size {
+  white-space: nowrap;
+}
+.side-file-status-size {
+  padding: 0 4px;
+}

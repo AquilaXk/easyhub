@@ -1,0 +1,567 @@
+/* Desktop layer 04 — Workspace tab strip, drag-and-drop, tab counter.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+.workspace-tabs {
+  /* 43px row + the strip's 1px edge = the 44px rail title band. */
+  height: 43px;
+  align-self: center;
+  gap: 0;
+  padding: 0;
+  /* Chrome desktop grammar: the run NEVER scrolls —
+     tabs shrink together toward the compact floor with every tab visible,
+     and below that floor the strip collapses to the count switcher. */
+  overflow: hidden;
+}
+.workspace-tabs.drag-scroll {
+  overflow-x: scroll !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none;
+}
+.workspace-tabs.drag-scroll::-webkit-scrollbar {
+  display: none;
+}
+.workspace-tabs-shell {
+  margin-top: 0;
+}
+.workspace-tabs-shell {
+  position: relative;
+  align-self: center;
+}
+/* Phone strip: [brand mark][title pill][+][dock toggles]
+   — the pill names the active tab in place of the tab run, and the + and
+   toggles are the desktop's own. The old count switcher is retired. */
+.workspace-tabs-shell[data-mobile="true"] {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.workspace-tab-compact-current {
+  min-width: 0;
+  /* The label FILLS the row so the + and the
+     toggles dock at the right edge. */
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-medium);
+  cursor: pointer;
+}
+.workspace-tab-compact-current > svg {
+  flex: 0 0 auto;
+}
+.workspace-tab-compact-current > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-tab-home {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  color: var(--mx-text-soft);
+  background: transparent;
+  cursor: pointer;
+}
+.workspace-tab-home-mark {
+  display: block;
+}
+.titlebar-caption-space {
+  /* WCO shells resolve env() to the real caption edge; plain browsers fall
+     back to 100vw → a 0px reserve, so no phantom 138px strip off-Electron.
+     Only the area right of the title bar area is reserved here: controls on
+     the left (Linux) are cleared by the band's leading padding instead. */
+  width: max(0px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)));
+  flex: 0 0 max(0px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)));
+}
+.workspace-tab {
+  --workspace-tab-surface: var(--mx-window-band);
+  position: relative;
+  height: 43px;
+  /* Browser-style tab-strip layout: tabs shrink TOGETHER from the 200px
+     preferred width; below the
+     crossover the ACTIVE tab pins at its close-button floor while inactive
+     tabs keep shrinking to a favicon sliver — no mode switch, no scroll.
+     Width changes (close/reorder/resize) glide through the shared chrome
+     motion instead of jumping. */
+  container-type: inline-size;
+  /* The computed cell is BOTH floor and ceiling. Relaxing this floor was
+     tried and measured: `.workspace-tabs` is an auto-width flex item, so a
+     shrinkable floor collapses the whole run to its min-content width (four
+     standard tabs rendered as 20px slivers). The run therefore fits by
+     CALCULATION — calculateChromeTabWidths clamps to the strip — never by
+     flex shrink. */
+  min-width: var(--workspace-tab-current-width, 30px);
+  max-width: var(--workspace-tab-current-width, 200px);
+  flex: 1 1 var(--workspace-tab-current-width, 200px);
+  transition:
+    min-width var(--mx-motion-chrome),
+    max-width var(--mx-motion-chrome),
+    flex-basis var(--mx-motion-chrome),
+    padding-left var(--mx-motion-chrome),
+    padding-right var(--mx-motion-chrome),
+    opacity var(--mx-motion-chrome);
+  gap: 2px;
+  padding: 0 12px;
+  border: 0;
+  /* Tab grammar: square, gapless cells. */
+  border-radius: 0;
+  /* Inactive tabs read clearly dimmer than the active one. */
+  color: var(--mx-text-faint);
+  /* Three surface steps: empty run < inactive tab < active tab —
+     the cells read as tabs against the deep band, and the leftover run
+     clearly reads as the drag zone. */
+  background: var(--mx-window-band);
+  box-shadow: none;
+  cursor: grab;
+  -webkit-app-region: no-drag;
+}
+/* Crossover floor: the ACTIVE tab stops at the width that still
+   fits favicon+close (the close button stays on the active tab at
+   EVERY size); inactive cells keep giving width down to the sliver. */
+.workspace-tab.active {
+  min-width: var(--workspace-tab-current-width, 56px);
+}
+/* A tab the strip has just gained lands whole in the commit that opens it:
+   for that beat the run takes its new cells at once, the gained tab included,
+   so the total never exceeds the strip and nothing slides afterwards. Growing
+   the tab in from nothing showed an opened session's tab only once the
+   incoming pane's first long tasks let the width motion run. */
+.workspace-tabs:has(> .workspace-tab.entering) > .workspace-tab:not(.closing) {
+  transition: none;
+}
+/* A closing tab keeps its node for one beat and collapses to nothing while
+   its neighbours grow into the space, instead of vanishing and leaving the
+   right-hand tabs to jump left before they glide. The collapsing cell clips
+   its glyph, title and X and fades them with the width, so nothing spills
+   over its neighbours. */
+.workspace-tab.closing,
+.workspace-tab.closing.active {
+  overflow: clip;
+  min-width: 0;
+  max-width: 0;
+  flex-basis: 0;
+  padding-left: 0;
+  padding-right: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-tab,
+  .workspace-tab-main {
+    transition: none;
+  }
+}
+/* The shell itself resized (WorkspaceTabStrip observeWidths): the run snaps to
+   its new cells in that frame; only adds, closes and reorders glide. */
+.workspace-tabs-shell[data-geometry-snap="true"] :is(.workspace-tab, .workspace-tab-main) {
+  transition: none;
+}
+/* Visibility ladder:
+   1) inactive tabs drop the close button once contents fall under
+      the minimum contents width for close buttons (68 + 16px insets = 84);
+   2) labels go icon-only below the favicon+title floor;
+   3) a sliver that fits NOTHING keeps its lone glyph and centers it across
+      the whole cell;
+   4) the ACTIVE tab keeps its close to its floor, but under the same 84px line its X stops
+      reserving a slot: it floats over the cell's right end and the label
+      steps aside for it only while the pointer or keyboard is on the tab.
+      A reserved slot cost the active label ~20px, so it vanished well
+      before its idle neighbours' at the same width; labels now drop at one shared floor. */
+@container (max-width: 84px) {
+  .workspace-tab:not(.active) .workspace-tab-close {
+    display: none;
+  }
+  .workspace-tab.active .workspace-tab-close {
+    position: absolute;
+    top: 50%;
+    right: 6px;
+    transform: translateY(-50%);
+  }
+  .workspace-tab.active:is(:hover, :focus-within) .workspace-tab-main {
+    padding-right: 18px;
+  }
+  /* The floating X would cover the label, so it stays hover-only here. */
+  .workspace-tab.active:not(:hover):not(:focus-within):not(.dirty) .workspace-tab-close {
+    opacity: 0;
+  }
+}
+@container (max-width: 48px) {
+  /* Only the TITLE drops. The icon can be a span (spinner, attention mark,
+     bot face), so the title is selected by its own class, never by tag. */
+  .workspace-tab-main > .workspace-tab-title,
+  /* Doubled class beats the later base `display: block`: the dot would ride
+     the sliver edge half-clipped. */
+  .workspace-tab .workspace-tab-unread-dot {
+    display: none;
+  }
+  /* Every icon-only cell, the active one included, centres its lone glyph;
+     the active tab's hover padding still steps it aside for the floating X. */
+  /* The button covers the whole cell, so the glyph centres in it at any
+     width — the cell's 12px insets would otherwise squeeze a 20px sliver's
+     content box to nothing and push the glyph off-centre. */
+  .workspace-tab .workspace-tab-main {
+    position: absolute;
+    inset: 0;
+    justify-content: center;
+    padding: 0;
+  }
+}
+/* Tab DnD: the source tab stays in
+   place; a text-only ghost label rides the cursor and a 2px accent border
+   marks the insertion index between tabs (drop-target-left/right). */
+.workspace-tab.dragging {
+  cursor: grabbing;
+}
+.workspace-tab.drop-target-left::after,
+.workspace-tab.drop-target-right::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  height: 100%;
+  width: 8px;
+  /* 2px accent line centred in the box with an 8px dot at its top end. */
+  background:
+    radial-gradient(circle 4px at 4px 4px, var(--mx-accent) 98%, transparent) top / 8px 8px no-repeat,
+    linear-gradient(var(--mx-accent), var(--mx-accent)) center / 2px 100% no-repeat;
+  pointer-events: none;
+  z-index: 11;
+}
+.workspace-tab.drop-target-right::before {
+  left: -3px;
+}
+/* Centres the line on the neighbor's drop-target-right line. */
+.workspace-tab.drop-target-left::after {
+  right: -5px;
+}
+.workspace-tab:last-child.drop-target-left::after {
+  right: -3px;
+}
+.workspace-tab-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 1000;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  background: var(--mx-bg-layer-1);
+  box-shadow: var(--mx-floating);
+  opacity: var(--mx-op-soft);
+  white-space: nowrap;
+  will-change: transform;
+}
+.pane-native-drag-image {
+  transform: translate(-10000px, -10000px);
+}
+/* A frame drag image is a clone of the dragged row itself. It must leave the
+   list's flow, or the one frame the browser needs to snapshot it would shift
+   the live rows beside it. */
+.pane-drag-frame-image {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 1000;
+  margin: 0;
+  pointer-events: none;
+}
+.workspace-tab:active {
+  cursor: grabbing;
+}
+/* Hover lifts only the plate; the label keeps its idle ink rather than
+   jumping to the selection's full ink. */
+.workspace-tab.active {
+  color: var(--mx-text);
+}
+/* PANE tabs are flat cells on the strip, which wears the pane surface
+   (pane-layout.css) with no closing hairline. The selection is a borderless
+   rounded plate, Fleet/Arc style. It replaced an inset plate
+   with a ring and a focus band laid on its top edge, then square VS Code cells capped by a 2px top
+   line. Background panes wear a neutral plate; the focused pane of a split
+   tints it accent. Hover draws a fainter plate of the same shape. Labels and
+   icons keep their ink on every pane. A drop-target-right cell hands its ::before back to the
+   insertion line. */
+/* Seams are SHORT, centered 16px strokes, Chrome style: full-height seams
+   hung loose once the strip lost its closing hairline. Painted as a background image so both pseudos stay free for
+   the plate and the drop markers. Every pair of neighbours keeps its seam,
+   the active and hovered cells included — hiding it beside them lost the
+   boundary between adjacent tabs; only the last cell drops it before the +. */
+.pane-cell .workspace-tab {
+  isolation: isolate;
+  background: linear-gradient(var(--mx-border-structure), var(--mx-border-structure)) right center / 1px 16px no-repeat;
+  box-shadow: none;
+}
+.pane-cell .workspace-tab:last-child {
+  background-image: none;
+}
+/* The plate every cell can wear. An idle tab wears none: its seam and label say it is a tab, and a plate under
+   every cell made the selection need a louder one to stand out. */
+.pane-cell .workspace-tab:not(.drop-target-right)::before {
+  content: "";
+  position: absolute;
+  /* 30px plate in the 43px row. */
+  inset: 7px 3px 6px;
+  z-index: -1;
+  border-radius: var(--mx-radius-md);
+  pointer-events: none;
+}
+/* The leading plate matches its 7px top inset at the strip's left edge;
+   the 3px side inset is half of the gap between neighbours. The label
+   follows the plate by the same 4px. */
+.pane-cell .workspace-tab:first-child:not(.closing) {
+  padding-left: 16px;
+}
+.pane-cell .workspace-tab:first-child:not(.drop-target-right)::before {
+  left: 7px;
+}
+.pane-cell .workspace-tab:not(.active):is(:hover, :focus-within):not(.drop-target-right)::before {
+  background: color-mix(in srgb, var(--mx-text) 5%, transparent);
+}
+/* Focus reads by BRIGHTNESS, not color: the selection plate is a neutral wash with no ring, the same family as
+   the side panel's selected row and a step quieter, since the strip sits over the conversation. Three steps:
+   the focused pane's selection — 8% plate, full ink; a background pane's selection — 5% plate, 83% ink; idle
+   tabs — no plate, the strip's idle ink (--mx-tab-idle-ink, 67%) on every pane. The inks sit an even ~16% apart
+   so the three steps read in the labels too, not only in the plates. */
+.pane-cell .workspace-tab.active:not(.drop-target-right)::before {
+  background: color-mix(in srgb, var(--mx-text) 8%, transparent);
+}
+.pane-split .workspace-tabs-shell[data-focused="false"] .workspace-tab.active:not(.drop-target-right)::before {
+  background: color-mix(in srgb, var(--mx-text) 5%, transparent);
+}
+.pane-split .workspace-tabs-shell[data-focused="false"] .workspace-tab.active {
+  color: color-mix(in srgb, var(--mx-text) 83%, transparent);
+}
+/* On paper the same wash needs a little more ink to read. */
+:root[data-easyhub-theme="light"] .pane-cell .workspace-tab.active:not(.drop-target-right)::before {
+  background: color-mix(in srgb, var(--mx-text) 10%, transparent);
+}
+:root[data-easyhub-theme="light"]
+  .pane-split
+  .workspace-tabs-shell[data-focused="false"]
+  .workspace-tab.active:not(.drop-target-right)::before {
+  background: color-mix(in srgb, var(--mx-text) 6%, transparent);
+}
+/* Every tab, the selected one included, shows its X only under the pointer
+   or keyboard, keeping its slot so the
+   label never shifts; unsaved work keeps its dot visible. */
+.workspace-tab:hover .workspace-tab-close,
+.workspace-tab:focus-within .workspace-tab-close {
+  opacity: 1;
+}
+.workspace-tab-close {
+  transition: opacity var(--mx-motion-ink);
+}
+.workspace-tab:not(:hover):not(:has(:focus-visible)):not(.dirty) .workspace-tab-close {
+  opacity: 0;
+}
+.workspace-tab:focus-within {
+  outline: 0;
+}
+.workspace-tab:has(> .workspace-tab-main:focus-visible),
+.workspace-tab:has(> .workspace-tab-close:focus-visible) {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: 2px;
+}
+.workspace-tab-main:focus-visible,
+.workspace-tab-close:focus-visible {
+  outline: 0;
+}
+/* Square cells share one inset. */
+.workspace-tab-main {
+  gap: 4px;
+  padding: 0;
+}
+/* Glyph, spinner, X and + all sit on the cell centre line — no optical lift. */
+.workspace-tab-main > svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  color: currentColor;
+}
+.workspace-tab-main > svg.lucide {
+  stroke-width: 1.5px;
+}
+/* Tab labels share the 14px item tier with the sidebar's session rows — at
+   13px the label read cramped in its plate.
+   Selection adds the 500 label weight; inactive tabs rest at 400 and remain
+   readable through solid ink. */
+.workspace-tab-main span {
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+/* In-place session rename: the field covers the label cell (same inline-input
+   look as the sidebar row editor); the label and X hide while it is open. */
+.workspace-tab-title-input {
+  position: absolute;
+  top: 50%;
+  left: 6px;
+  z-index: 1;
+  transform: translateY(-50%);
+  /* The field stays inside its own tab; a long name scrolls within it. */
+  width: calc(100% - 12px);
+  height: 24px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 0;
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-1);
+  font-size: var(--mx-font-item);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.workspace-tab.editing .workspace-tab-main,
+.workspace-tab.editing .workspace-tab-close {
+  visibility: hidden;
+}
+.workspace-tab.active .workspace-tab-main span {
+  font-weight: var(--mx-weight-medium);
+}
+.workspace-tab-new {
+  /* The HIT BOX fills the strip row and a 30px column; the visible mark is
+     the inner .workspace-tab-new-mark, which shares the dock toggles' plate,
+     glyph and ink (22-markdown.css), while every pixel of the slot clicks. */
+  width: 30px;
+  align-self: stretch;
+  height: auto;
+  flex: 0 0 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -webkit-app-region: no-drag;
+}
+.workspace-tab-new:hover,
+.workspace-tab-new:focus-visible {
+  background: transparent;
+}
+.workspace-tab-new-menu {
+  position: fixed;
+  z-index: calc(var(--mx-menu-z-index) + 10);
+  /* As wide as its longest label in one line, within the window (the menu
+     is kept on screen by its measured box, clampOverlayIntoView). */
+  width: max-content;
+  min-width: 184px;
+  max-width: calc(100vw - 16px);
+  padding: 5px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.workspace-tab-new-menu > button {
+  width: 100%;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+}
+.workspace-tab-new-menu > button:hover,
+.workspace-tab-new-menu > button:focus-visible {
+  background: var(--mx-hover);
+  outline: 0;
+}
+.workspace-tab-new-menu > button > svg {
+  flex: 0 0 15px;
+  color: var(--mx-icon-muted);
+}
+.workspace-tab-new-menu > button > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* Working tab: the tab glyph itself becomes a progress spinner. */
+.workspace-tab-main .workspace-tab-status {
+  flex: 0 0 auto;
+  color: var(--mx-text-muted);
+  animation: var(--mx-motion-spin);
+}
+.workspace-tab-unread-dot {
+  display: block;
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+.session-row-status {
+  position: absolute;
+  z-index: 2;
+  /* 12px glyph centered on the rail's trailing line. */
+  right: calc(var(--mx-rail-trailing-center, 20px) - 6px);
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  pointer-events: none;
+  /* Optical centering against the TITLE GLYPHS, not the line box: the 21px
+     line carries descender space at the bottom, so a box-centered icon reads
+     ~1px low next to the text. */
+  transform: translateY(calc(-50% - 1px));
+}
+.session-row-spinner {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  display: block;
+  margin: 0;
+  color: var(--mx-text-muted);
+  /* ProgressSpinner supplies the shared smooth rotation contract. */
+}
+.workspace-tab-close {
+  position: static;
+  z-index: 2;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: var(--mx-radius-sm);
+  background: transparent;
+}
+/* Same lucide mark as the strip's +: 18px @ stroke 2 draws a 10.5px cross on
+   a 1.5px line in ONE ink, and it sits on the cell centre with no optical
+   lift. */
+.workspace-tab-close svg {
+  width: 16px;
+  height: 16px;
+}
+.workspace-tab-close > :is(.codicon, .workspace-tab-dirty-glyph) {
+  position: relative;
+  top: -1px;
+}
+/* Codicon close at its native 16px (tab grammar) — pixel-aligned. */
+.workspace-tab-close .codicon {
+  font-size: 16px;
+}
+.workspace-tab-close:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}

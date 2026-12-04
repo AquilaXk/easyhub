@@ -1,0 +1,729 @@
+/* The side dock's visualize view: the agent's artifacts beside the chat. One
+   tab body holds 1-3 panes side by side, each under a small caption. */
+.visualize-pane {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.visualize-pane[hidden] {
+  display: none;
+}
+/* The pane strip's grammar (04-workspace-tabs.css): tabs share the strip from
+   the 160px preferred width and ellipsize (full label in the tooltip); past
+   their readable floors the strip scrolls sideways. */
+.visualize-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+/* The strip never yields below one readable chip (the active tab's label);
+   the header folds its secondary buttons into ⋯ to leave this room. */
+.visualize-pane .dock-header-left {
+  min-width: 120px;
+}
+.visualize-tabs::-webkit-scrollbar {
+  display: none;
+}
+/* Tab widths, floors and the narrow tab's X: the shared rule in tab-strip.css. */
+.visualize-tabs .dock-header-chip .browser-tab-select {
+  cursor: pointer;
+}
+/* Opened or updated behind the tab the user is viewing (the open policy). */
+.visualize-tabs .browser-tab-select > .visualize-tab-updated {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: var(--mx-text-accent);
+}
+.visualize-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 1px;
+  background: var(--mx-border);
+}
+/* The shown tab's body and, under it, the recently viewed tabs kept mounted
+   (VisualizePane keptTabs). A kept body stays laid out at the same size but
+   transparent: hidden with display:none, a page frame (its own renderer)
+   dropped its picture and came back as one blank frame when shown again. */
+.visualize-bodies {
+  position: relative;
+  isolation: isolate;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.visualize-bodies > .visualize-body[data-kept] {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  opacity: 0;
+  pointer-events: none;
+}
+/* Too narrow for side by side: panes stack and split the height. */
+.visualize-body.is-stacked {
+  flex-direction: column;
+}
+.visualize-pane-cell {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--mx-bg-base);
+}
+/* A split pane: a click shows it alone (visualize-solo-pane.ts). */
+.visualize-pane-cell.is-zoomable {
+  cursor: zoom-in;
+}
+/* Its file name fades in at the top-left on hover only: no strip, and none on
+   touch. A press on it shows the pane alone too (any pane kind). */
+.visualize-pane-chip {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  left: 8px;
+  max-width: calc(100% - 16px);
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font: inherit;
+  font-size: var(--mx-font-minor);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  pointer-events: none;
+  cursor: zoom-in;
+  transition: opacity var(--mx-motion-chrome);
+}
+.visualize-pane-cell:hover > .visualize-pane-chip,
+.visualize-pane-chip:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .visualize-pane-chip {
+    display: none;
+  }
+}
+html[data-easyhub-mobile-tabs] .visualize-pane-chip {
+  display: none;
+}
+/* Phone: taps go into the page or video, so each split cell gets an
+   always-visible silver enlarge button (44px target) at the top-right, clear
+   of the bottom video controls. Hidden everywhere else. */
+.visualize-pane-enlarge {
+  display: none;
+}
+html[data-easyhub-mobile-tabs] .visualize-pane-enlarge {
+  position: absolute;
+  z-index: 4;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+html[data-easyhub-mobile-tabs] .visualize-pane-enlarge > svg {
+  box-sizing: content-box;
+  padding: 7px;
+  border: 1px solid var(--mx-border-strong);
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-text) 6%, var(--mx-bg-base));
+  color: var(--mx-text-muted);
+  box-shadow: var(--mx-floating);
+}
+/* One pane shown alone: the others stay mounted, out of view. */
+.visualize-body.is-solo > .visualize-pane-cell:not(.is-solo) {
+  display: none;
+}
+/* The zoom pill's view switch (VisualizeZoomPill): ⫼ and one number per
+   pane; the shown view reads pressed. */
+.visualize-view-pick {
+  width: auto;
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.visualize-view-pick[aria-pressed="true"] {
+  color: var(--mx-text);
+  background: var(--mx-pressed);
+}
+/* A number under the pointer outlines its pane in the split (at most 6
+   panes: 3 files, doubled while a kept version is compared). The outline
+   paints above the pane's frame. */
+.visualize-pane:has(.visualize-view-pick[data-pane="0"]:hover)
+  .visualize-body:not([data-kept], .is-solo)
+  > [data-visualize-pane="0"],
+.visualize-pane:has(.visualize-view-pick[data-pane="1"]:hover)
+  .visualize-body:not([data-kept], .is-solo)
+  > [data-visualize-pane="1"],
+.visualize-pane:has(.visualize-view-pick[data-pane="2"]:hover)
+  .visualize-body:not([data-kept], .is-solo)
+  > [data-visualize-pane="2"],
+.visualize-pane:has(.visualize-view-pick[data-pane="3"]:hover)
+  .visualize-body:not([data-kept], .is-solo)
+  > [data-visualize-pane="3"],
+.visualize-pane:has(.visualize-view-pick[data-pane="4"]:hover)
+  .visualize-body:not([data-kept], .is-solo)
+  > [data-visualize-pane="4"],
+.visualize-pane:has(.visualize-view-pick[data-pane="5"]:hover)
+  .visualize-body:not([data-kept], .is-solo)
+  > [data-visualize-pane="5"] {
+  outline: 2px solid var(--mx-text-accent);
+  outline-offset: -2px;
+}
+.visualize-pane-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  overflow: auto;
+  /* One finger pans the (possibly zoomed) content both ways; a two-finger
+     pinch is the panel's zoom (visualize-zoom.ts, touch-zoom.ts), never the page's. */
+  touch-action: pan-x pan-y;
+}
+/* An image pane takes every touch itself (VisualizePane, touch-zoom.ts): one
+   finger pans, two pinch and pan, a double tap zooms. A browser scroll
+   started by the first finger kept running under a pinch and could no
+   longer be cancelled, so the picture slid away from the fingers. */
+.visualize-pane-content[data-touch-zoom] {
+  touch-action: none;
+}
+/* Phone: the zoom pill floats over the bottom of the panel (zoom-pill.css:
+   36px tall, 12px above the edge). The panes end above it, so a fitted
+   picture's bottom and the end of a zoomed one's scroll are never under it. */
+html[data-easyhub-mobile-tabs] .visualize-pane:has(> .browser-zoom-pill) > .visualize-bodies {
+  margin-bottom: calc(36px + 2 * 12px);
+}
+/* Holds a pane's content; the zoom bar scales it (transform + 1/scale size),
+   so it always fills the pane. It takes the pane's height by stretching, not
+   by `height: 100%`, so it is full height from the first frame. */
+.visualize-zoom-layer {
+  flex: none;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: 0 0;
+}
+/* A pane frame and, while a reload loads, the hidden frame over it that
+   replaces it once loaded (BufferedFrame): same box, so the page lays out as
+   it will be shown. */
+.visualize-frame-stack {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+/* Block, not inline: an inline frame's line box grew the stack past the pane. */
+.visualize-frame-stack > iframe {
+  display: block;
+}
+.visualize-frame-stack > iframe.visualize-frame-pending {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.visualize-pane-content iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  /* Transparent, not white: until the page paints, the frame shows the pane's
+     own sheet instead of flashing white.
+     A page without a background still renders light: under the shell's dark
+     color-scheme Chromium backs a light-scheme frame with an opaque canvas. */
+  background: transparent;
+}
+/* Chromium's PDF viewer zooms by itself on Ctrl+wheel / Ctrl +/-/0, stacking
+   a second zoom on the pill's. While Ctrl/Cmd is held the document frame lets
+   the wheel through to the panel, whose zoom is the only one (visualize-zoom.ts;
+   main swallows the keys, host-zoom-input.ts). */
+.visualize-pane[data-zoom-modifier] .visualize-document-frame {
+  pointer-events: none;
+}
+.visualize-pane-content img,
+.visualize-pane-content video {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+/* A zoomed image (its layer grows by the scale) is drawn at the scale times
+   its fitted size: `zoom` multiplies its natural size, and the max-size caps
+   resolve against the grown layer, so a small image zooms too. */
+.visualize-zoom-layer img {
+  zoom: var(--visualize-zoom, 1);
+}
+.visualize-pane-content audio {
+  width: calc(100% - 24px);
+}
+.visualize-empty {
+  color: var(--mx-text-muted);
+  font-size: 12px;
+}
+/* Page problems: a count badge on the tab chip, expanding to the list. */
+.visualize-problem-badge {
+  flex: 0 0 auto;
+  margin: 0 2px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+  color: var(--mx-text-strong, inherit);
+  background: color-mix(in srgb, var(--mx-danger, #d9534f) 22%, transparent);
+}
+.visualize-problem-badge[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--mx-danger, #d9534f) 40%, transparent);
+}
+.visualize-problems {
+  flex: 0 0 auto;
+  max-height: 35%;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 16px;
+  border-bottom: 1px solid var(--mx-border);
+  background: var(--mx-bg-base);
+}
+.visualize-problems li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  padding: 2px 10px;
+}
+.visualize-problem-kind {
+  color: var(--mx-danger, #d9534f);
+}
+.visualize-problem-message {
+  flex: 1 1 12em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.visualize-problem-source,
+.visualize-problem-count {
+  color: var(--mx-text-muted);
+}
+/* Comparing a 2-3 pane tab: version | live pairs in two columns. */
+.visualize-body.is-compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-auto-rows: minmax(0, 1fr);
+}
+
+.visualize-problem-origin {
+  color: var(--mx-text-muted);
+}
+
+/* Toolbar button highlighted for attention (e.g. Versions while a kept version shows). */
+.visualize-pane .browser-pane-nav-button[data-attention="true"] {
+  color: var(--mx-warning, #e0a030);
+  background: color-mix(in srgb, var(--mx-warning, #e0a030) 16%, transparent);
+}
+/* A remote page that runs scripts: static until the user taps Run. */
+.visualize-script-pane {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+.visualize-script-gate {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--mx-border);
+}
+.visualize-script-pane iframe {
+  flex: 1;
+  min-height: 0;
+}
+/* A remote PDF / Office pane: its pages as images, scrolled top to bottom. */
+.visualize-document-pages {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  box-sizing: border-box;
+}
+.visualize-pane-content .visualize-document-pages img {
+  display: block;
+  width: calc(100% - 16px);
+  height: auto;
+  max-height: none;
+  background: #fff;
+}
+.visualize-document-more {
+  padding: 8px;
+  font-size: 12px;
+  color: var(--mx-text-muted, inherit);
+}
+
+/* Inline (direct-renderer) panes: a failed render shows its error and source. */
+.visualize-inline-error {
+  align-self: stretch;
+  flex: 1;
+  min-width: 0;
+  padding: 12px;
+  overflow: auto;
+  text-align: left;
+  font-size: 12px;
+  color: var(--mx-text);
+}
+.visualize-inline-error strong {
+  color: var(--mx-danger, #d9534f);
+}
+.visualize-inline-error pre {
+  margin: 6px 0 12px;
+  padding: 8px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, Consolas, monospace;
+  border: 1px solid var(--mx-border);
+  border-radius: 4px;
+  background: var(--mx-bg-base);
+}
+.visualize-inline-error-label {
+  display: block;
+  color: var(--mx-text-muted);
+}
+
+/* "All visuals": every target the session opened, newest first. */
+.visualize-history {
+  flex: 0 0 auto;
+  max-height: 45%;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 18px;
+  border-bottom: 1px solid var(--mx-border);
+  background: var(--mx-bg-base);
+}
+.visualize-history-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 10px;
+  border: 0;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.visualize-history-item:hover {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.visualize-history-item:not(.is-open) .visualize-history-label {
+  color: var(--mx-text-muted);
+}
+.visualize-history-kind {
+  /* Wide enough for the longest kind (MARKDOWN), so every label starts in one column. */
+  flex: 0 0 auto;
+  min-width: 6.5em;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--mx-text-muted);
+}
+.visualize-history-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.visualize-history-versions,
+.visualize-history-time,
+.visualize-history-state {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--mx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.visualize-history-item.is-open .visualize-history-state {
+  color: var(--mx-text-strong, inherit);
+}
+
+/* Source view: read-only, line-numbered, highlighted. */
+.visualize-source {
+  flex: 1;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--mx-bg-base);
+}
+.visualize-source-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
+  font-size: 11px;
+  border-bottom: 1px solid var(--mx-border);
+}
+.visualize-source-note {
+  flex: 1 1 auto;
+  color: var(--mx-text-muted);
+}
+.visualize-source-copy {
+  flex: 0 0 auto;
+  display: inline-flex;
+  padding: 3px;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.visualize-source-copy:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.visualize-source-code {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 0;
+  overflow: auto;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  tab-size: 2;
+  user-select: text;
+}
+.visualize-source-line {
+  display: flex;
+  min-width: max-content;
+}
+.visualize-source-no {
+  flex: 0 0 auto;
+  min-width: 4ch;
+  padding: 0 10px 0 8px;
+  text-align: right;
+  color: var(--mx-text-muted);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.visualize-source-line code {
+  white-space: pre;
+  font: inherit;
+}
+.visualize-source-code .hljs-comment,
+.visualize-source-code .hljs-quote {
+  color: var(--mx-syntax-comment);
+}
+.visualize-source-code .hljs-keyword,
+.visualize-source-code .hljs-selector-tag,
+.visualize-source-code .hljs-built_in,
+.visualize-source-code .hljs-literal,
+.visualize-source-code .hljs-tag {
+  color: var(--mx-syntax-keyword);
+}
+.visualize-source-code .hljs-doctag,
+.visualize-source-code .hljs-formula {
+  color: var(--mx-syntax-control);
+}
+.visualize-source-code .hljs-string,
+.visualize-source-code .hljs-regexp,
+.visualize-source-code .hljs-addition {
+  color: var(--mx-syntax-string);
+}
+.visualize-source-code .hljs-number,
+.visualize-source-code .hljs-symbol,
+.visualize-source-code .hljs-bullet {
+  color: var(--mx-syntax-number);
+}
+.visualize-source-code .hljs-title,
+.visualize-source-code .hljs-section {
+  color: var(--mx-syntax-function);
+}
+.visualize-source-code .hljs-type,
+.visualize-source-code .hljs-selector-class,
+.visualize-source-code .hljs-selector-id {
+  color: var(--mx-syntax-type);
+}
+.visualize-source-code .hljs-attr,
+.visualize-source-code .hljs-attribute,
+.visualize-source-code .hljs-variable,
+.visualize-source-code .hljs-template-variable,
+.visualize-source-code .hljs-name,
+.visualize-source-code .hljs-params {
+  color: var(--mx-syntax-variable);
+}
+.visualize-source-code .hljs-meta,
+.visualize-source-code .hljs-deletion {
+  color: var(--mx-syntax-meta);
+}
+.visualize-source-code .hljs-emphasis {
+  font-style: italic;
+}
+.visualize-source-code .hljs-strong {
+  font-weight: var(--mx-weight-strong);
+}
+
+/* Toolbar count badge (Elements findings). */
+.visualize-pane .browser-pane-nav-button {
+  position: relative;
+}
+.visualize-pane .dock-action-badge {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  box-sizing: border-box;
+  border-radius: 7px;
+  font-size: 9px;
+  line-height: 13px;
+  text-align: center;
+  color: var(--mx-bg-base);
+  background: var(--mx-warning, #e0a030);
+  pointer-events: none;
+}
+
+/* The Elements list: outline, interactive elements and layout findings. */
+.visualize-elements {
+  flex: 0 1 auto;
+  max-height: 42%;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 8px 8px;
+  border-bottom: 1px solid var(--mx-border);
+  font-size: 12px;
+  background: var(--mx-bg-base);
+}
+.visualize-elements-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  background: var(--mx-bg-base);
+}
+.visualize-elements-title {
+  flex: 1;
+  font-weight: var(--mx-weight-strong);
+}
+.visualize-elements-head button {
+  display: inline-flex;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--mx-text-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.visualize-elements-head button:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.visualize-elements h4 {
+  margin: 8px 0 2px;
+  font-size: 11px;
+  font-weight: var(--mx-weight-strong);
+  color: var(--mx-text-muted);
+}
+.visualize-elements ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.visualize-elements-pane-label,
+.visualize-elements-meta {
+  color: var(--mx-text-muted);
+  font-size: 11px;
+}
+.visualize-elements-empty {
+  color: var(--mx-text-muted);
+}
+.visualize-elements-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.visualize-elements-row:hover,
+.visualize-elements-row:focus-visible {
+  background: var(--mx-hover);
+  outline: none;
+}
+.visualize-elements-row svg {
+  flex: 0 0 auto;
+  align-self: center;
+}
+.visualize-elements-row.is-error svg {
+  color: var(--mx-danger, #d9534f);
+}
+.visualize-elements-row.is-warning svg {
+  color: var(--mx-warning, #e0a030);
+}
+.visualize-elements-role {
+  flex: 0 0 auto;
+  color: var(--mx-text-muted);
+}
+.visualize-elements-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.visualize-elements-row code {
+  flex: 0 1 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: 11px;
+}

@@ -1,0 +1,68 @@
+//! The server assembly. [`start`] builds every service of the relay from its configuration, binds, starts the heartbeat and the
+//! diagnostics, and returns the [`RunningRelay`]; [`router`] routes requests, [`upgrade`] handles the `/desktop` and `/hookleg`
+//! upgrades, and [`run_cli`] is the command line entry. [`spawn`] starts a relay inside a process that already runs the executors.
+//!
+//! The process installs no SIGTERM or SIGINT handler: a stop from systemd ends it, and the debounce window of the device store can
+//! be lost.
+
+mod router;
+mod start;
+mod upgrade;
+
+use std::process::ExitCode;
+
+use easyhub_rt::exec::RtConfig;
+use easyhub_rt::{Backend, LaneTokens, TaskClass};
+
+pub use self::start::{Options, RunningRelay, Seams, start};
+use crate::config::Config;
+use crate::logline;
+
+/// Starts a relay from `config` with the defaults of the relay: its environment is the one the feedback, native push and TURN
+/// settings are read from. The executors of easyhub-rt must be installed by the caller, who passes its tokens.
+pub async fn spawn(config: &Config, tokens: LaneTokens) -> Result<RunningRelay, String> {
+    start(config, Options::for_environment(&config.env), Seams::default(), tokens).await
+}
+
+/// What the process does with the outcome of [`start`]: the listening line and the wait for ever, or the failure line and 1.
+fn report(config: &Config, started: Result<RunningRelay, String>) -> Result<RunningRelay, ExitCode> {
+    match started {
+        Ok(relay) => {
+            logline::emit(&logline::listening(config.scheme(), relay.port, &config.renderer_dir));
+            Ok(relay)
+        }
+        Err(message) => {
+            logline::emit(&logline::failed_to_start(&message));
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_start_is_the_failure_line_and_exit_one() {
+        let config = Config::from_env(Default::default(), Default::default());
+        assert!(report(&config, Err("listen EADDRINUSE: address already in use 0.0.0.0:9800".to_owned())).is_err());
+    }
+}
+
+/// Runs the relay from the process environment until the process ends.
+pub fn run_cli() -> ExitCode {
+    let config = Config::from_process();
+    let (executors, tokens) = match easyhub_rt::exec::boot(RtConfig::detect()) {
+        Ok(booted) => booted,
+        Err(error) => {
+            logline::emit(&logline::failed_to_start(&error.to_string()));
+            return ExitCode::from(1);
+        }
+    };
+    executors.handle(TaskClass::Work).block_on(async move {
+        match report(&config, spawn(&config, tokens).await) {
+            Ok(_relay) => std::future::pending::<ExitCode>().await,
+            Err(code) => code,
+        }
+    })
+}

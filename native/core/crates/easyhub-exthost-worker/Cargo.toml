@@ -1,0 +1,94 @@
+[package]
+name = "easyhub-exthost-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[features]
+# The scripted worker the pool tests drive (`ext_worker_dev`).
+test-support = ["easyhub-rt/test-support"]
+
+[[bin]]
+name = "ext_worker_dev"
+path = "src/bin/ext_worker_dev.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+dunce = { workspace = true }
+easyhub-fonts = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-imaging = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-office-base = { workspace = true }
+easyhub-office-com = { workspace = true }
+easyhub-office-pdf = { workspace = true }
+easyhub-ooxml = { workspace = true }
+easyhub-ooxml-text = { workspace = true }
+easyhub-pdf = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-skill-scripts = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "io-std", "fs", "macros", "process"] }
+tokio-util = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+async-trait = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-office = { workspace = true }
+easyhub-office-author = { workspace = true }
+easyhub-office-design = { workspace = true }
+easyhub-office-quality = { workspace = true }
+easyhub-raster = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-testkit = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util", "sync", "time"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+fancy-regex = { workspace = true, features = ["probe"] }
+easyhub-agent = { workspace = true, features = ["test-support"] }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-exthost-worker = { path = ".", features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-office-com = { workspace = true, features = ["test-support"] }
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-skill-scripts = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

@@ -1,0 +1,128 @@
+[
+  {
+    "name": "Demo.Accounts",
+    "symbolType": "module",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "module"
+  },
+  {
+    "name": "Data.Text",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "Data.Map",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "Control.Monad",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "User",
+    "symbolType": "struct",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "data"
+  },
+  {
+    "name": "UserId",
+    "symbolType": "struct",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "newtype"
+  },
+  {
+    "name": "Name",
+    "symbolType": "struct",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "type"
+  },
+  {
+    "name": "Render",
+    "symbolType": "interface",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "class"
+  },
+  {
+    "name": "render",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "renderPrec",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "renderPrec",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "Render",
+    "symbolType": "object",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "instance"
+  },
+  {
+    "name": "render",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "greet",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "greet",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "fromMap",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "fromMap",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "answer",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  }
+]

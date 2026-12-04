@@ -1,0 +1,1675 @@
+# Reusable application release worker. Deploy computes and commits the version
+# (to no branch and no tag), then calls this workflow with the tag, the commit's
+# SHA and the default branch commit it descends from. The full gate verifies
+# that SHA (coverage-gate) before push-release-refs moves the branch and creates
+# the tag, and every publishing job needs both. The npm package (the launcher and
+# the manifest of the native runtime archives, one per platform, built from the
+# programs easyhubd-build.yml builds once) and those archives remain staged as an
+# Actions artifact, while verified desktop packages upload directly to one hidden
+# GitHub draft. At publish the archives join the draft, the draft becomes public
+# only after the exact asset set succeeds, and npm publishes the package only
+# once the archives it names download publicly. Deploy is the only release entry
+# point; there is no direct tag-push trigger. Deploy's rehearsal runs this
+# workflow with `rehearsal` and publishes nothing (docs/testing.md, "Release
+# rehearsal"; scripts/ci/coverage/rehearsal.mjs proves it).
+# Requires the NPM_TOKEN repo secret (npm automation token) and the
+# EASYHUB_GOOGLE_OAUTH_CLIENT_ID / EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET repo
+# secrets: EasyHub's Google OAuth desktop client, which every shipped easyhubd
+# embeds at build time (easyhubd-build.yml). The release fails up front without
+# them. The optional MAC_CERTIFICATE_* and APPLE_API_* secrets sign and
+# notarize the macOS app; the optional AZURE_* secrets sign the Windows
+# installer.
+
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Strict vMAJOR.MINOR.PATCH release tag"
+        required: true
+        type: string
+      ref:
+        description: "Immutable commit SHA to build and publish"
+        required: true
+        type: string
+      base:
+        description: "The default branch's commit the release commit descends from; the branch is moved only from exactly it"
+        required: true
+        type: string
+      mobile_version:
+        description: "Mobile app version X.Y.Z to publish as mobile-vX.Y.Z (Android) and TestFlight (iOS); empty for none"
+        required: false
+        type: string
+        default: ""
+      rehearsal:
+        description: "Deploy's rehearsal: every job up to publication runs against a draft of the run's own, and nothing is pushed, published or deployed"
+        required: false
+        type: boolean
+        default: false
+      skipped_graph_release:
+        description: "A rehearsal whose deploy planned a graph release, which a rehearsal does not publish: the bundled graph pin is knowingly behind its source"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      NPM_TOKEN:
+        required: true
+      RELAY_SSH_KEY:
+        required: true
+      RELAY_KNOWN_HOSTS:
+        required: true
+      # EasyHub's Google OAuth desktop client; embedded into every shipped build.
+      EASYHUB_GOOGLE_OAUTH_CLIENT_ID:
+        required: true
+      EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET:
+        required: true
+      # Lists the project's own runners, so a build goes to one that is on (easyhubd-build.yml, release-gate.yml); without it
+      # every build runs on a hosted runner.
+      RUNNER_STATUS_TOKEN:
+        required: false
+      # Developer ID signing and notarization for the macOS package; without
+      # them the app is packaged unsigned.
+      MAC_CERTIFICATE_P12_BASE64:
+        required: false
+      MAC_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_API_KEY_P8:
+        required: false
+      APPLE_API_KEY_ID:
+        required: false
+      APPLE_API_ISSUER:
+        required: false
+      # Azure Artifact Signing for the Windows installer; without them it is
+      # packaged unsigned.
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_CLIENT_SECRET:
+        required: false
+      # Android APK signing and Firebase config; only read with mobile_version.
+      ANDROID_KEYSTORE_B64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+      FIREBASE_GOOGLE_SERVICES_JSON_B64:
+        required: false
+      # iOS TestFlight signing and external beta group; only read with mobile_version.
+      IOS_DIST_P12_BASE64:
+        required: false
+      IOS_DIST_P12_PASSWORD:
+        required: false
+      TESTFLIGHT_EXTERNAL_GROUP_ID:
+        required: false
+
+# Read-only by default; jobs that create/publish releases or use npm
+# provenance raise their own permissions.
+permissions:
+  contents: read
+
+# A queued run cancels the run queued before it in its group, so a rehearsal never queues in a release's group.
+concurrency:
+  group: ${{ inputs.rehearsal && format('release-rehearsal-{0}', github.run_id) || 'release' }}
+  cancel-in-progress: false
+
+env:
+  # The tag the hidden draft is made and read under. A rehearsal's is its run's own (scripts/ci/release-state.mjs
+  # REHEARSAL_TAG_PREFIX): no release has it, so its draft is never resumed by a release, never stops one, and is never published.
+  # Jobs and steps take the expression itself (*draft-tag), not env.DRAFT_TAG, whose value a step may replace through $GITHUB_ENV
+  # for the steps after it.
+  DRAFT_TAG: &draft-tag ${{ inputs.rehearsal && format('rehearsal-{0}-{1}', github.run_id, inputs.tag) || inputs.tag }}
+
+jobs:
+  # Only immutable identity gates expensive package work. Bundled-asset,
+  # npm, and smoke validation still block publication, but no longer make every
+  # platform sit idle for more than a minute before it can start.
+  identity:
+    name: validate-release-identity
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.release-identity.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+
+      # Fail before any package work (and before the hidden draft exists) when
+      # the Google OAuth client secrets are missing: the easyhubd build compiles
+      # in whatever it is given, and would otherwise ship without the client.
+      - name: Require the Google OAuth client secrets
+        env:
+          EASYHUB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_ID }}
+          EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          if [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_ID" ] || [ -z "$EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET" ]; then
+            echo "::error::EASYHUB_GOOGLE_OAUTH_CLIENT_ID and EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET must both be set"
+            exit 1
+          fi
+
+      - name: Verify release tag matches package version
+        id: release-identity
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFile, readFile } from 'node:fs/promises';
+
+          const tag = process.env.RELEASE_TAG || '';
+          const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+          const coreVersion = '(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)';
+          if (!new RegExp(`^${coreVersion}$`).test(version)) {
+            throw new Error(`package.json version is not strict MAJOR.MINOR.PATCH: ${version}`);
+          }
+          if (!new RegExp(`^v${coreVersion}$`).test(tag)) {
+            throw new Error(`Release tag is not strict vMAJOR.MINOR.PATCH: ${tag}`);
+          }
+          if (tag !== `v${version}`) {
+            throw new Error(`Release tag ${tag} does not match package.json version ${version}`);
+          }
+          await appendFile(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+          console.log(`Verified release identity ${tag}.`);
+          NODE
+
+      # The desktop package and the Rust workspace (what every easyhubd reports)
+      # carry the release version too.
+      - name: Verify the desktop and core versions match the release
+        run: node scripts/check-release-version.mjs
+
+  validate:
+    name: validate-release-source
+    needs: identity
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    # onnxruntime-node's postinstall fetches the CUDA execution-provider
+    # libraries from NuGet on linux/x64, and a connect timeout there failed
+    # `npm ci`. This job tests the Node lane, which needs no native binding,
+    # so it skips them exactly as release-gate.yml does.
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # Package jobs may populate only a hidden draft in parallel. Publication
+      # still waits for every bundled native manifest to pass here.
+      - name: Verify bundled release assets
+        run: node scripts/verify-release-assets.mjs
+
+      # Last line of defence for native tools: whatever path led here, the
+      # release must not bundle a manifest that pins an older native build than
+      # the native source being released (Deploy builds and pins it first).
+      # A rehearsal publishes no graph release, so where its deploy planned one
+      # the pin is behind by construction and the check has nothing to say.
+      - name: Verify native sources match the pinned native releases
+        if: ${{ !inputs.rehearsal || !inputs.skipped_graph_release }}
+        run: node scripts/native-release-status.mjs --check
+
+  # The full-release gate for the exact release commit (release-gate.yml, called with the immutable SHA this run was started for):
+  # every lane of the gate on that commit, then the reconciliation of what the tracked source defines with what the lanes executed.
+  # A release commit that is its base with the release stamp alone, where that base passed the full gate, is the one case that
+  # runs less: the gate proves both itself (`base` below) and then runs the shipped programs' checks only. No input says a commit
+  # was already verified: the gate reads the commits and the base's run. `publish` and every other release sink of this run lists it in `needs` with the default success semantics
+  # (scripts/ci/coverage/wiring.mjs checks that, and the sink list, on every change to a workflow).
+  coverage-gate:
+    name: full-release-coverage
+    needs: identity
+    uses: ./.github/workflows/release-gate.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      ref: ${{ inputs.ref }}
+      # The deploy's commit, which a push's full gate tested: when it passed and the release commit is it with the release
+      # stamp alone, the gate runs the release's own checks and not every lane again (scripts/ci/gate-proof.mjs).
+      base: ${{ inputs.base }}
+      gate: release
+      joins: true
+    secrets:
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  # The first write of the release to the repository, and only once the gate has verified this exact commit: the default branch
+  # moves from the deploy's commit (`base`, a lease: if anything else moved it, nothing is pushed) to the release commit, and the app
+  # tag is created at it, in one atomic push. A tag that already exists is never moved: the push is refused unless it already names
+  # this commit. Every sink of this run that publishes under the tag needs this job. A rehearsal runs it without the push, and its
+  # checkout keeps no credential a push could use.
+  push-release-refs:
+    name: push-verified-release-refs
+    needs: [identity, coverage-gate, prepared-runtime-join]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the default branch and the app tag
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: ${{ !inputs.rehearsal }}
+      - uses: ./.github/actions/assert-sha
+        with:
+          expected: ${{ inputs.ref }}
+      - name: Require the release commit to descend from the deploy's commit
+        env:
+          SHA: ${{ inputs.ref }}
+          BASE: ${{ inputs.base }}
+        run: git merge-base --is-ancestor "$BASE" "$SHA"
+      - name: Move the default branch and create the tag at the verified commit
+        if: ${{ !inputs.rehearsal }}
+        env:
+          SHA: ${{ inputs.ref }}
+          BASE: ${{ inputs.base }}
+          TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git push --atomic --force-with-lease="refs/heads/${DEFAULT_BRANCH}:${BASE}" origin \
+            "${SHA}:refs/heads/${DEFAULT_BRANCH}" "${SHA}:refs/tags/${TAG}"
+          test "$(git ls-remote origin "refs/heads/${DEFAULT_BRANCH}" | awk '{ print $1 }')" = "$SHA"
+          test "$(git ls-remote origin "refs/tags/${TAG}" | awk '{ print $1 }')" = "$SHA"
+
+  # The join of the prepared environments only this workflow builds (scripts/ci/coverage/plan.json `joinLegs`): the Windows package
+  # job runs the suite that reads its prepared runtime, which the gate's lanes skip; its receipt, from this run and this commit, must
+  # hold a pass of each case an exception sends there, against the gate's manifest of the same commit (cli.mjs join).
+  prepared-runtime-join:
+    name: prepared-runtime-evidence
+    needs: [coverage-gate, desktop-windows]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-ci
+        with:
+          cache-dependency-path: package-lock.json
+      - name: Install
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+      - name: Download the gate's manifest of this commit
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: coverage-manifest-release-${{ inputs.ref }}
+          path: coverage
+      - name: Download the evidence of the join legs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: join-evidence-release-${{ inputs.ref }}-windows-desktop-package-1of1
+          path: join-evidence
+      - name: Require the prepared-environment replacements
+        env:
+          EXPECTED_SHA: ${{ inputs.ref }}
+          ALLOW_REUSED_EVIDENCE: "true"
+        run: |
+          node scripts/ci/coverage/cli.mjs join --manifest coverage/manifest.json --evidence join-evidence \
+            --sha "$EXPECTED_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --repository "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW_REF"
+
+  # main/preload/renderer output is platform-neutral. Build it once, cache it
+  # by the exact desktop/shared source inputs, then feed the same verified
+  # artifact to every native packager instead of running Vite four times.
+  # The packagers `need` this job (alongside their prepare job and server-cores,
+  # plus easyhubd on Windows); publish and stage-relay need this job directly too.
+  desktop-build:
+    name: build-desktop-once
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      # The platform-neutral output bundles no native addon; each packager's
+      # prepare-runtime installs the runtime dependencies (and, on linux-x64,
+      # the CUDA provider libraries) itself. Skipping the NuGet fetch here
+      # removes the failure mode that took down `npm ci`.
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # The lock file cannot enter this key through hashFiles: Deploy rewrites
+      # its version field one job earlier, which missed the cache on every
+      # single release. The manifest digest below ignores that field, so the
+      # key follows the dependency tree instead of the release number and the
+      # gate's build of the same source can serve this job.
+      - name: Resolve version-neutral desktop cache key
+        id: desktop-key
+        shell: bash
+        run: |
+          manifest=$(node scripts/manifest-cache-key.mjs package-lock.json apps/desktop/package-lock.json)
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+      # Key mirrored in release-gate.yml, which warms it on every main push. It hashes every tree the bundle imports
+      # from outside apps/desktop/src, including the hosted phone client in apps/mobile/src. A hit
+      # restores the old bundle and skips the typecheck.
+      # The renderer bundles CHANGELOG.md and the desktop package version
+      # (Settings > About > changelog), so both belong in the key: the
+      # release commit Deploy stamps must rebuild instead of reusing the
+      # gate's pre-release output.
+      - name: Restore unchanged desktop output
+        id: desktop-out
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/out
+          key: >-
+            desktop-out-v8-${{ steps.desktop-key.outputs.manifest }}-${{ hashFiles(
+              'CHANGELOG.md',
+              'changelog/*.md',
+              'apps/desktop/package.json',
+              'apps/desktop/src/**',
+              'apps/desktop/scripts/**',
+              'apps/desktop/electron.vite.config.ts',
+              'apps/desktop/tsconfig*.json',
+              'apps/mobile/src/**',
+              'apps/relay/lib/feedback-attachments.mjs',
+              'apps/relay/lib/media-http.mjs',
+              'apps/relay/lib/relay-close-codes.mjs',
+              'packages/**',
+              'src/**',
+              '!**/*.test.mjs',
+              '!**/*.test.ts',
+              '!**/*.test.tsx',
+              '!**/*.test.jsx'
+            ) }}
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.desktop-out.outputs.cache-hit != 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/desktop/package-lock.json
+
+      - name: Install build dependencies
+        if: steps.desktop-out.outputs.cache-hit != 'true'
+        # The two trees are independent, so they install side by side; each
+        # PID is waited on so either failure fails the step.
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund &
+          root_pid=$!
+          npm ci --prefix apps/desktop --prefer-offline --no-audit --no-fund &
+          desktop_pid=$!
+          status=0
+          wait "$root_pid" || status=1
+          wait "$desktop_pid" || status=1
+          exit "$status"
+
+      # `npm run build` is typecheck && build:fast in sequence. The typecheck
+      # emits nothing the build reads, so it runs beside build:fast; the step
+      # still fails if either does, and the output is cached only on success.
+      - name: Build platform-neutral desktop output
+        if: steps.desktop-out.outputs.cache-hit != 'true'
+        run: |
+          npm run typecheck --prefix apps/desktop &
+          typecheck_pid=$!
+          status=0
+          npm run build:fast --prefix apps/desktop || status=1
+          wait "$typecheck_pid" || status=1
+          exit "$status"
+
+      - name: Stage common desktop output
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-out
+          path: apps/desktop/out
+          if-no-files-found: error
+          retention-days: ${{ inputs.rehearsal && 1 || 7 }}
+
+  # Keep partially uploaded platform assets invisible. Every platform writes to
+  # this one draft, and the final job publishes it only after the remote asset
+  # set and npm package have both been verified.
+  prepare-github-release:
+    name: prepare-hidden-release
+    needs: [identity]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.id }}
+      tag: *draft-tag
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      # One release of the tag is resumed only if it names this commit, a public one too: a re-run after publication, which goes on only
+      # where the release holds exactly this run's assets (release-assets.mjs changes nothing on it). It is then used by its id.
+      # The listing is the evidence: a failed lookup stops the run, and only a complete listing that lacks the tag creates a draft. The
+      # body comes from CHANGELOG.md at publish time (GitHub's generated notes list merged PRs only, and Deploy commits straight to
+      # main, so they would leave just a compare link).
+      - name: Create or resume one hidden draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: *draft-tag
+          RELEASE_REF: ${{ inputs.ref }}
+        run: node scripts/ci/release-state.mjs
+
+  # easyhubd, the Rust core, for every target a desktop package carries (the
+  # app's own core and the four server cores): the single producer of the
+  # easyhubd-<target> artifacts in this run. The desktop packagers stage them
+  # (stage-core.mjs) and linux-verify-full consumes them (easyhubd_prebuilt).
+  easyhubd:
+    needs: [identity]
+    uses: ./.github/workflows/easyhubd-build.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ inputs.ref }}
+    secrets:
+      EASYHUB_GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_ID }}
+      EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET }}
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  # The four server bundles (Linux and macOS only: server cores are Unix-only). The job waits for the four Unix easyhubd
+  # artifacts in its own step, so it neither idles behind the Windows build nor holds a runner while it waits. The
+  # macOS bundles are signed with the app's Developer ID before anything takes them. The packagers carry only their
+  # manifest; the bundles themselves become assets of the hidden draft (server-bundle-assets), and the desktop fetches
+  # the one a server needs.
+  server-cores:
+    needs: [identity]
+    uses: ./.github/workflows/server-cores-build.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      ref: ${{ inputs.ref }}
+      sign_darwin: true
+    secrets:
+      MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+      MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+
+  # The bundles are assets of the release, not of any package: a desktop carries their manifest and fetches the one a
+  # server needs when it installs there. They go to the hidden draft from the set every package takes (the signed one),
+  # checked first as the ssh install unpacks them; publish refuses a draft whose bundles are not the bytes this manifest
+  # lists (release-assets.mjs verify-desktop). The job is here and not in server-cores-build.yml: a called workflow may
+  # ask for no more access than its caller has, and the Linux verification calls that one with read access.
+  server-bundle-assets:
+    name: server-core-release-assets
+    needs: [server-cores, prepare-github-release]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # upload the bundles to the hidden draft release
+      actions: read # the run's easyhubd artifacts
+    outputs:
+      manifest: ${{ steps.manifest.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/assert-sha
+        with:
+          expected: ${{ inputs.ref }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: server-cores
+          path: server-cores-in
+      - name: Check every bundle against the manifest, unpacked as the ssh install unpacks it
+        run: node apps/desktop/scripts/verify-staged-package.mjs --server-set=server-cores-in
+      # Once for the release, where the bundles are: the packages carry the manifest alone (desktop-package.yml).
+      - uses: ./.github/actions/stage-easyhubd
+        with:
+          pattern: easyhubd-*-{linux-gnu,apple-darwin}
+      - name: Check that each bundle holds the easyhubd this run built for its platform
+        run: node apps/desktop/scripts/stage-core.mjs --servers-only --server-cores=server-cores-in
+      - name: Upload the bundles to the hidden draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: *draft-tag
+          RELEASE_ID: ${{ needs.prepare-github-release.outputs.release_id }}
+          RELEASE_REF: ${{ inputs.ref }}
+        run: bash .github/scripts/upload-release-assets.sh server-cores-in/easyhub-server-*.tgz
+      - name: Hand the manifest to the publish check
+        id: manifest
+        run: echo "manifest=$(jq -c . server-cores-in/servers.json)" >> "$GITHUB_OUTPUT"
+
+  # The npm package and the native runtime archives it points at (scripts/npm-platforms.mjs): one archive per platform from
+  # the programs easyhubd-build.yml built once (easyhubd-<target> and easyhub-entry-<target>), and the package with the manifest
+  # of those archives as written (length, SHA-256, version, the gated commit as the build). It waits for the builds only,
+  # not for the tests of validate, and no packager waits for it.
+  pack-npm:
+    name: pack-npm-packages
+    needs: [identity, easyhubd]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.tarballs.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      # Each artifact lands in a folder of its own name: native-artifacts/easyhubd-<target>/ and .../easyhub-entry-<target>/.
+      - name: Download the core and its helper of every platform
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: easyhubd-*
+          path: native-artifacts
+      - name: Download the terminal program of every platform
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: easyhub-entry-*
+          path: native-artifacts
+      # The tree carries neither the manifest nor src/cli.mjs (the command an install made by 1.4.5 links to): both are
+      # written into this checkout for the pack.
+      - name: Write the runtime archives and the files of the package that point at them
+        env:
+          BUILD_ID: ${{ inputs.ref }}
+          RELEASE_TAG: *draft-tag
+        run: >-
+          node scripts/npm-runtime-assets.mjs --artifacts native-artifacts --out npm-runtime --package .
+          --build-id "$BUILD_ID" --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+      - name: Pack the package
+        run: |
+          set -euo pipefail
+          mkdir npm-tarballs
+          npm pack --ignore-scripts --pack-destination npm-tarballs >/dev/null
+          ls -l npm-tarballs npm-runtime
+      - name: Check the package and the archives, and start the launcher from an install of them
+        env:
+          BUILD_ID: ${{ inputs.ref }}
+          RELEASE_TAG: *draft-tag
+        run: >-
+          node scripts/check-npm-packages.mjs --dir npm-tarballs --runtime npm-runtime --build-id "$BUILD_ID"
+          --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --run
+      - name: Stage the npm package and the runtime archives
+        id: tarballs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-package-${{ github.run_attempt }}
+          path: |
+            npm-tarballs/*.tgz
+            npm-runtime/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.rehearsal && 1 || 7 }}
+
+  # The same install, started on the other operating systems: the package installed, the archive of the platform imported
+  # with its own command, the launcher, the manifest it writes and each program. pack-npm did Linux x64 beside the check.
+  verify-npm-install:
+    name: verify-npm-install-${{ matrix.key }}
+    needs: [identity, pack-npm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: linux-arm64, runner: ubuntu-22.04-arm }
+          - { key: darwin-arm64, runner: easyhub-m4-gate }
+          - { key: win32-x64, runner: windows-2022 }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Give the check a home of its own (the project's own machine)
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/verify-npm-home"
+          rm -rf "$home"
+          mkdir -p "$home"
+          printf 'HOME=%s\nEASYHUB_HOME=%s\n' "$home" "$home/.easyhub" >> "$GITHUB_ENV"
+      - name: Require the verified npm artifact ID
+        env:
+          NPM_ARTIFACT: ${{ needs.pack-npm.outputs.artifact_id }}
+        shell: bash
+        run: '[[ "$NPM_ARTIFACT" =~ ^[0-9]+$ ]]'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.pack-npm.outputs.artifact_id }}
+          digest-mismatch: error
+          path: npm-package
+      - name: Start the launcher from the packed package and the archive of this platform
+        run: node scripts/check-npm-packages.mjs --dir npm-package/npm-tarballs --runtime npm-package/npm-runtime --run ${{ matrix.key }}
+      - name: Remove the scratch home
+        if: always() && runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/verify-npm-home"
+
+  # Desktop update feed. electron-updater reads latest.yml from the LATEST
+  # GitHub release, so a tag without these assets leaves every installed app
+  # stranded on its current version ("no update available" forever).
+  # Each lane splits into a prepare job (needs only what it uses, so runtime
+  # preparation and the Windows join suite run beside easyhubd and server-cores)
+  # and a package job (needs its prepare job, prepare-github-release,
+  # desktop-build, server-cores, and on Windows easyhubd). Prepare hands its
+  # prepared runtime (and Windows join receipt) to package by artifact ID with
+  # digest verification. Calling desktop-package.yml asks statically for
+  # contents: write because its `package` job declares it, while `prepare`
+  # narrows its own token to contents: read and receives no signing secrets.
+  desktop-windows-prepare:
+    needs: [identity]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: windows-2022
+      platform: win32
+      arch: x64
+
+  desktop-windows:
+    needs: [prepare-github-release, desktop-build, easyhubd, server-cores, desktop-windows-prepare]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      phase: package
+      ref: ${{ inputs.ref }}
+      tag: ${{ needs.prepare-github-release.outputs.tag }}
+      release_id: ${{ needs.prepare-github-release.outputs.release_id }}
+      runner: windows-2022
+      platform: win32
+      arch: x64
+      artifact_arch: x64
+      target: win
+      prepared_runtime_id: ${{ needs.desktop-windows-prepare.outputs.prepared_runtime_id }}
+      windows_runtime_receipt_id: ${{ needs.desktop-windows-prepare.outputs.windows_runtime_receipt_id }}
+    secrets:
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+  desktop-darwin-arm64-prepare:
+    needs: [identity]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: easyhub-m4-gate
+      platform: darwin
+      arch: arm64
+
+  desktop-darwin-arm64:
+    needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-arm64-prepare]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      phase: package
+      ref: ${{ inputs.ref }}
+      tag: ${{ needs.prepare-github-release.outputs.tag }}
+      release_id: ${{ needs.prepare-github-release.outputs.release_id }}
+      runner: easyhub-m4-gate
+      platform: darwin
+      arch: arm64
+      artifact_arch: arm64
+      target: mac
+      prepared_runtime_id: ${{ needs.desktop-darwin-arm64-prepare.outputs.prepared_runtime_id }}
+    secrets:
+      MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+      MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+  desktop-darwin-x64-prepare:
+    needs: [identity]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: easyhub-m4-gate
+      platform: darwin
+      arch: x64
+
+  desktop-darwin-x64:
+    needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-x64-prepare]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      phase: package
+      ref: ${{ inputs.ref }}
+      tag: ${{ needs.prepare-github-release.outputs.tag }}
+      release_id: ${{ needs.prepare-github-release.outputs.release_id }}
+      runner: easyhub-m4-gate
+      platform: darwin
+      arch: x64
+      artifact_arch: x64
+      target: mac
+      prepared_runtime_id: ${{ needs.desktop-darwin-x64-prepare.outputs.prepared_runtime_id }}
+    secrets:
+      MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+      MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+  # easyhub-computer/-graph/-patch built in manylinux_2_28 (glibc 2.28), so the
+  # native tools do not follow the package runner's glibc. The shipped Linux
+  # package floor is glibc 2.31 (runtime built on ubuntu:20.04), enforced by
+  # the payload checks. This is the single producer of the
+  # native-tools-glibc228-<arch> artifacts in this run: linux-verify-full
+  # consumes them (native_tools_prebuilt) instead of building again.
+  linux-native-tools:
+    needs: [identity]
+    uses: ./.github/workflows/linux-native-tools.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ inputs.ref }}
+
+  desktop-linux-x64-prepare:
+    needs: [identity, linux-native-tools]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: ubuntu-22.04
+      platform: linux
+      arch: x64
+
+  desktop-linux-x64:
+    needs: [prepare-github-release, linux-native-tools, desktop-build, server-cores, desktop-linux-x64-prepare]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      phase: package
+      ref: ${{ inputs.ref }}
+      tag: ${{ needs.prepare-github-release.outputs.tag }}
+      release_id: ${{ needs.prepare-github-release.outputs.release_id }}
+      runner: ubuntu-22.04
+      platform: linux
+      arch: x64
+      artifact_arch: x86_64
+      target: linux
+      prepared_runtime_id: ${{ needs.desktop-linux-x64-prepare.outputs.prepared_runtime_id }}
+
+  desktop-linux-arm64-prepare:
+    needs: [identity, linux-native-tools]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+    with:
+      phase: prepare
+      ref: ${{ inputs.ref }}
+      runner: ubuntu-22.04-arm
+      platform: linux
+      arch: arm64
+
+  desktop-linux-arm64:
+    needs: [prepare-github-release, linux-native-tools, desktop-build, server-cores, desktop-linux-arm64-prepare]
+    uses: ./.github/workflows/desktop-package.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      phase: package
+      ref: ${{ inputs.ref }}
+      tag: ${{ needs.prepare-github-release.outputs.tag }}
+      release_id: ${{ needs.prepare-github-release.outputs.release_id }}
+      runner: ubuntu-22.04-arm
+      platform: linux
+      arch: arm64
+      artifact_arch: arm64
+      target: linux
+      prepared_runtime_id: ${{ needs.desktop-linux-arm64-prepare.outputs.prepared_runtime_id }}
+
+  # All full Linux checks use the immutable artifacts of the two packagers.
+  # Their byte records, not merely the shared source SHA, also gate publication.
+  # The x64 root and desktop suites are not repeated here (arm64_tests_only): the
+  # gate ran them on this source, and only arm64 is exercised nowhere else.
+  # server-cores already waited for the four Unix easyhubd builds, so this never
+  # waits for the Windows easyhubd leg.
+  linux-verify-full:
+    needs: [identity, linux-native-tools, server-cores, desktop-linux-x64, desktop-linux-arm64]
+    uses: ./.github/workflows/linux-desktop-verify.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      full: true
+      native_tools_prebuilt: true
+      easyhubd_prebuilt: true
+      server_cores_prebuilt: true
+      packages_prebuilt: true
+      package_x64_id: ${{ needs.desktop-linux-x64.outputs.linux_package_id }}
+      package_arm64_id: ${{ needs.desktop-linux-arm64.outputs.linux_package_id }}
+      arm64_tests_only: true
+      # Every checkout inside the called workflow uses this exact commit
+      # (and asserts HEAD == ref), not the caller's default-branch sha.
+      ref: ${{ inputs.ref }}
+
+  # The commit the Linux verification actually checked out must be the release commit.
+  linux-verify-sha-gate:
+    needs: [linux-verify-full]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          VERIFIED: ${{ needs.linux-verify-full.outputs.verified_sha }}
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: |
+          echo "verified: $VERIFIED"
+          echo "release:  $RELEASE_SHA"
+          test -n "$VERIFIED"
+          test "$VERIFIED" = "$RELEASE_SHA"
+
+  # A rehearsal runs this job up to publication: the feed and the runtime archives join its draft, the complete draft is verified and
+  # the release notes are written; the draft is never made public, nothing is fetched publicly, and npm only checks the package
+  # (`dry-run`, without the npm token).
+  publish:
+    name: publish-staged-release
+    needs: [identity, coverage-gate, push-release-refs, prepared-runtime-join, validate, desktop-build, server-cores, server-bundle-assets, pack-npm, verify-npm-install, prepare-github-release, desktop-windows, desktop-darwin-arm64, desktop-darwin-x64, desktop-linux-x64, desktop-linux-arm64, linux-verify-full, linux-verify-sha-gate]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Require artifact IDs from the verified jobs
+        env:
+          NPM_ARTIFACT: ${{ needs.pack-npm.outputs.artifact_id }}
+          MAC_ARM64_FEED: ${{ needs.desktop-darwin-arm64.outputs.mac_feed_id }}
+          MAC_X64_FEED: ${{ needs.desktop-darwin-x64.outputs.mac_feed_id }}
+        shell: bash
+        run: '[[ "$NPM_ARTIFACT" =~ ^[0-9]+$ && "$MAC_ARM64_FEED" =~ ^[0-9]+$ && "$MAC_X64_FEED" =~ ^[0-9]+$ && "$MAC_ARM64_FEED" != "$MAC_X64_FEED" ]]'
+
+      - name: Download staged npm package
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.pack-npm.outputs.artifact_id }}
+          digest-mismatch: error
+          path: staged-npm
+
+      # electron-updater on macOS reads one latest-mac.yml, but each macOS job
+      # builds a single architecture and so emits a feed for its own zip only.
+      # Merge both into the one feed and add it to the hidden draft.
+      - name: Download arm64 macOS update feed
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.desktop-darwin-arm64.outputs.mac_feed_id }}
+          digest-mismatch: error
+          path: mac-feeds/arm64
+
+      - name: Download x64 macOS update feed
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.desktop-darwin-x64.outputs.mac_feed_id }}
+          digest-mismatch: error
+          path: mac-feeds/x64
+
+      - name: Merge and upload macOS update feed
+        id: merged-feed
+        env:
+          RELEASE_TAG: *draft-tag
+          RELEASE_VERSION: ${{ needs.identity.outputs.version }}
+          RELEASE_REF: ${{ inputs.ref }}
+          RELEASE_ID: ${{ needs.prepare-github-release.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/merge-mac-update-feed.mjs --version="$RELEASE_VERSION" --out=latest-mac.yml \
+            mac-feeds/arm64/latest-mac.yml mac-feeds/x64/latest-mac.yml
+          bash .github/scripts/upload-release-assets.sh latest-mac.yml
+
+      # The package and the archives are what pack-npm checked; nothing else may be in the folders.
+      - name: Verify the staged npm package and the runtime archives
+        env:
+          RELEASE_TAG: *draft-tag
+          RELEASE_REF: ${{ inputs.ref }}
+        run: >-
+          node scripts/check-npm-packages.mjs --dir staged-npm/npm-tarballs --runtime staged-npm/npm-runtime
+          --build-id "$RELEASE_REF" --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+
+      # The archives the package names join the hidden draft; their records (NPM_RUNTIME_ASSETS, exported to the rest of
+      # this job) are part of the asset set the draft is verified and published with.
+      - name: Upload the runtime archives to the hidden draft
+        env:
+          RELEASE_TAG: *draft-tag
+          RELEASE_REF: ${{ inputs.ref }}
+          RELEASE_ID: ${{ needs.prepare-github-release.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/publish-npm.mjs upload-runtime staged-npm
+
+      # push-release-refs created the tag at the commit the gate verified; a rehearsal creates none.
+      - name: Require the release tag to name the verified commit
+        if: ${{ !inputs.rehearsal }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_REF: ${{ inputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          test "$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")" = "$RELEASE_REF"
+
+      - name: Verify complete hidden release
+        env: &desktop-release
+          RELEASE_TAG: *draft-tag
+          RELEASE_VERSION: ${{ needs.identity.outputs.version }}
+          RELEASE_REF: ${{ inputs.ref }}
+          RELEASE_ID: ${{ needs.prepare-github-release.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_ASSETS: ${{ needs.desktop-windows.outputs.assets }}
+          MAC_ARM64_ASSETS: ${{ needs.desktop-darwin-arm64.outputs.assets }}
+          MAC_X64_ASSETS: ${{ needs.desktop-darwin-x64.outputs.assets }}
+          LINUX_ARM64_ASSETS: ${{ needs.desktop-linux-arm64.outputs.assets }}
+          LINUX_X64_ASSETS: ${{ needs.desktop-linux-x64.outputs.assets }}
+          MERGED_FEED: ${{ steps.merged-feed.outputs.assets }}
+          # The manifest every installer carries: the draft must hold each server bundle with the bytes it lists.
+          SERVER_BUNDLES_MANIFEST: ${{ needs.server-bundle-assets.outputs.manifest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_ID"
+          node scripts/ci/release-assets.mjs verify-desktop
+
+      # Release notes are the CHANGELOG.md section Deploy stamped with this
+      # version, followed by the compare link to the previous version.
+      - name: Write the release notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const tag = process.env.RELEASE_TAG;
+          const sections = readFileSync('CHANGELOG.md', 'utf8').split(/^## /m);
+          const headingOf = section => section.split('\n')[0].trim();
+          const isVersion = section => /^v\d/.test(section);
+          const index = sections.findIndex(section => {
+            const heading = headingOf(section);
+            return heading === tag || heading.startsWith(`${tag} `);
+          });
+          if (index === -1) throw new Error(`CHANGELOG.md has no "## ${tag}" section`);
+          const body = sections[index].replace(/^[^\n]*\n?/, '').trim();
+          if (!body) throw new Error(`CHANGELOG.md: the ${tag} section is empty`);
+          const previous = sections.slice(index + 1).find(isVersion);
+          const compare = previous
+            ? `\n\n**Full Changelog**: https://github.com/${process.env.GITHUB_REPOSITORY}/compare/${headingOf(previous).split(' ')[0]}...${tag}`
+            : '';
+          writeFileSync('/tmp/release-notes.md', `${body}${compare}\n`);
+          NODE
+
+      - name: Publish one complete GitHub release
+        if: ${{ !inputs.rehearsal }}
+        env: *desktop-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The tag still names the commit the gate verified (push-release-refs created it there); a moved tag publishes nothing.
+          git fetch --force origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          test "$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")" = "$RELEASE_REF"
+          node scripts/ci/release-assets.mjs publish-desktop /tmp/release-notes.md
+
+      # The package fetches its runtime from the release: each archive must download publicly, with the launcher's own client
+      # and no credential, as the package names it before npm has the package.
+      - name: Verify the runtime archives download publicly
+        if: ${{ !inputs.rehearsal }}
+        run: node scripts/ci/publish-npm.mjs verify-public staged-npm
+
+      # Only exact bytes count as already published.
+      - name: Publish the npm package
+        if: ${{ !inputs.rehearsal }}
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          CI: "true"
+          EASYHUB_MODE: "ship"
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/publish-npm.mjs publish staged-npm "${RELEASE_TAG#v}"
+
+      # The same publish up to the registry's write: the version is free (or holds these bytes) and npm accepts the package.
+      - name: Check the npm publish without publishing
+        if: ${{ inputs.rehearsal }}
+        shell: bash
+        env:
+          CI: "true"
+          EASYHUB_MODE: "ship"
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/ci/publish-npm.mjs dry-run staged-npm "${RELEASE_TAG#v}"
+
+  # Renderer staging is deterministic and does not touch production. Do it
+  # while native packages build, then leave only the seven-second atomic remote
+  # activation behind the public release boundary.
+  stage-relay:
+    name: stage-production-web-relay
+    needs: [identity, desktop-build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read # poll this run for the relay binary
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # The relay binary comes from the Linux x64 easyhubd leg alone, so this waits for that leg (a failed one fails this at
+      # once) and not for the slowest one.
+      - name: Wait for the relay binary
+        timeout-minutes: 100
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/wait-for-artifact.sh easyhub-relay-x86_64-unknown-linux-gnu easyhubd-x86_64-unknown-linux-gnu 100
+      - name: Download verified renderer
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-out
+          path: apps/desktop/out
+      # The relay is the easyhub-relay binary the easyhubd job built for the VPS
+      # (Linux x64); the box runs no other runtime.
+      - name: Download the relay binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: easyhub-relay-x86_64-unknown-linux-gnu
+          path: apps/relay
+      # download-artifact does not keep the mode; deploy-release.sh installs the
+      # binary 0755 on the VPS, and this check fails here if it cannot run.
+      - name: Restore the relay binary mode
+        run: |
+          chmod 0755 apps/relay/easyhub-relay
+          test -x apps/relay/easyhub-relay
+      - name: Restore renderer precompression cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/relay/.web-precompress
+          key: relay-web-precompress-v1-${{ hashFiles('apps/desktop/out/renderer/**') }}
+          restore-keys: relay-web-precompress-v1-
+      - name: Stage release web app
+        run: npm run stage:web --prefix apps/relay
+      - name: Stage production relay artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          # The name is keyed to the run alone. A partial re-run preserves this
+          # successful job and still re-runs deploy-relay as a dependent of the
+          # failed one, so an attempt-scoped name would point at an artifact
+          # that was never uploaded for that attempt. `overwrite` keeps a full
+          # re-run, where this job does execute again, from colliding with the
+          # earlier attempt's artifact.
+          name: production-relay-${{ github.run_id }}
+          overwrite: true
+          path: |
+            apps/relay/easyhub-relay
+            apps/relay/deploy
+            apps/relay/renderer
+          if-no-files-found: error
+          retention-days: ${{ inputs.rehearsal && 1 || 7 }}
+
+  # The Android APK release ships with the app release when Deploy planned one
+  # (scripts/mobile-release.mjs). The APK is built, signed and verified here,
+  # beside the desktop packages, and attached to nothing: publish-mobile-android
+  # attaches it once the desktop release is public. A rehearsal builds and
+  # signs the APK too.
+  mobile-android:
+    name: build-mobile-android
+    needs: [identity]
+    if: ${{ inputs.mobile_version != '' }}
+    uses: ./.github/workflows/mobile-android.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ inputs.mobile_version }}
+      ref: ${{ inputs.ref }}
+      rehearsal: ${{ inputs.rehearsal }}
+    secrets:
+      ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      FIREBASE_GOOGLE_SERVICES_JSON_B64: ${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON_B64 }}
+
+  # The first public write of the Android release, and only once the desktop release is public (`publish`): a failed desktop
+  # publish never leaves Android ahead of it. The APK mobile-android verified joins the GitHub Release mobile-vX.Y.Z, which the app's
+  # own update check reads; creating the release creates its tag at the release commit. A tag of that name that names another
+  # commit stops the job, and no tag moves. A re-run finds the release it made (a draft left by hand is published here) and
+  # uploads the same APK again. A rehearsal attaches nothing.
+  publish-mobile-android:
+    name: publish-mobile-android
+    needs: [coverage-gate, push-release-refs, publish, mobile-android]
+    if: ${{ !inputs.rehearsal && inputs.mobile_version != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the mobile-v* release and its tag
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          # The tag is read with an anonymous git ls-remote of this public repository and every write goes through the API.
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Download the verified APK
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: EasyHub-${{ inputs.mobile_version }}-apk
+          path: apk
+      - name: Attach the APK to its mobile release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: mobile-v${{ inputs.mobile_version }}
+          TARGET_SHA: ${{ inputs.ref }}
+          APK: apk/EasyHub-${{ inputs.mobile_version }}.apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          # publish-asset-release.mjs passes --latest=false and fails if Latest moved: the desktop updater follows the repo's
+          # "latest" release, which must stay a desktop release.
+          REMOTE=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk 'NR == 1 { print $1 }')
+          if [[ -n "$REMOTE" && "$REMOTE" != "$TARGET_SHA" ]]; then
+            echo "::error::${TAG} names ${REMOTE}, not the release commit ${TARGET_SHA}"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+              # A draft has no tag yet; publishing creates it at the release commit.
+              gh release edit "$TAG" --target "$TARGET_SHA"
+              node scripts/publish-asset-release.mjs publish "$TAG"
+            fi
+          else
+            node scripts/publish-asset-release.mjs create "$TAG" "$APK" --target "$TARGET_SHA" --title "EasyHub mobile ${TAG#mobile-v}" \
+              --notes "EasyHub Android app ${TAG#mobile-v}. Install the APK; the iOS build ships through TestFlight."
+          fi
+      # The relay's /app page links the release this job published: it must be public with an APK that actually downloads.
+      - name: Verify the published APK downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: mobile-v${{ inputs.mobile_version }}
+        run: node scripts/mobile-release.mjs link --require="$TAG"
+
+  # The iOS app ships to TestFlight with the app release when Deploy planned a
+  # mobile release (scripts/mobile-release.mjs). The signed archive is built
+  # here beside the desktop packages and left as a run artifact; nothing is
+  # uploaded until publish-mobile-ios runs after the gate, the ref push and the
+  # desktop release. A rehearsal skips it: signing reconciles App Store
+  # profiles under the mobile-ios-signing lock a release holds.
+  mobile-ios:
+    name: build-mobile-ios
+    needs: [identity]
+    if: ${{ !inputs.rehearsal && inputs.mobile_version != '' }}
+    uses: ./.github/workflows/mobile-ios.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ inputs.mobile_version }}
+      ref: ${{ inputs.ref }}
+      rehearsal: ${{ inputs.rehearsal }}
+    secrets:
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      IOS_DIST_P12_BASE64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+      IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+
+  # Uploads the archive mobile-ios built to TestFlight, only after the gate,
+  # the ref push and the desktop release have succeeded. A failed upload fails
+  # the run loudly without holding back desktop, Android or the relay.
+  # A rehearsal runs none of it.
+  publish-mobile-ios:
+    name: publish-mobile-ios
+    needs: [coverage-gate, push-release-refs, publish, mobile-ios]
+    if: ${{ !inputs.rehearsal && inputs.mobile_version != '' }}
+    runs-on: easyhub-m4-gate
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ inputs.rehearsal && format('mobile-ios-rehearsal-{0}', github.run_id) || 'mobile-ios-signing' }}
+      cancel-in-progress: false
+    outputs:
+      build: ${{ steps.unpack.outputs.build }}
+    env:
+      DEVELOPMENT_TEAM: Q6C35DQU78
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: apps/mobile/scripts
+          persist-credentials: false
+
+      - name: Prepare runner PATH and keychain search list
+        run: |
+          set -euo pipefail
+          if [ -d /opt/homebrew/bin ]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          fi
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "$kc" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+
+      - name: Select Xcode 26 (App Store Connect requires the iOS 26 SDK)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          xcode=""
+          for candidate in /Applications/Xcode.app /Applications/Xcode_26*.app; do
+            [ -d "$candidate/Contents/Developer" ] || continue
+            ver="$(DEVELOPER_DIR="$candidate/Contents/Developer" xcodebuild -version | awk 'NR==1 { print $2 }')"
+            case "$ver" in
+              26.*) xcode="$candidate" ;;
+            esac
+          done
+          if [ -z "$xcode" ]; then
+            echo "::error title=Xcode 26 not found::No Xcode 26.x installation found under /Applications."
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
+
+      - name: Download the iOS archive
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: EasyHub-${{ inputs.mobile_version }}-ios-archive
+          path: ${{ runner.temp }}/ios-archive
+
+      - name: Unpack archive and read build number
+        id: unpack
+        run: |
+          set -euo pipefail
+          tar -xzf "$RUNNER_TEMP/ios-archive/EasyHub.xcarchive.tar.gz" -C "$RUNNER_TEMP"
+          build="$(tr -d '\r\n ' < "$RUNNER_TEMP/ios-archive/build.txt")"
+          if ! printf '%s' "$build" | grep -Eq '^[0-9]+$'; then
+            echo "Invalid iOS build number '$build'" >&2
+            exit 1
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: App Store Connect API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          for name in APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!name}" ]; then echo "Missing secret $name" >&2; exit 1; fi
+          done
+          key_dir="$RUNNER_TEMP/appstoreconnect"
+          mkdir -p "$key_dir"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          chmod 600 "$key_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "ASC_KEY_PATH=$key_dir/AuthKey_${APPLE_API_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Distribution certificate
+        env:
+          IOS_DIST_P12_BASE64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+          IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in IOS_DIST_P12_BASE64 IOS_DIST_P12_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "Missing secret $name" >&2; exit 1; fi
+          done
+          (umask 077; printf '%s' "$IOS_DIST_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12")
+          venv="$RUNNER_TEMP/ios-signing-venv"
+          rm -rf "$venv"
+          python3 -m venv --system-site-packages "$venv"
+          if ! "$venv/bin/python" -c 'import jwt, cryptography, sys; sys.exit(0 if int(cryptography.__version__.split(".")[0]) >= 42 else 1)' 2>/dev/null; then
+            rm -rf "$venv"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --quiet pyjwt "cryptography>=42"
+          fi
+          echo "IOS_SIGNING_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: App Store profiles for the distribution certificate
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for dir in \
+            "$HOME/Library/MobileDevice/Provisioning Profiles" \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            [ -d "$dir" ] || continue
+            for profile in "$dir"/*.mobileprovision; do
+              [ -f "$profile" ] || continue
+              name="$(security cms -D -i "$profile" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+              case "$name" in
+                "EasyHub CI App Store"|"EasyHub CI NotificationService App Store")
+                  rm -f "$profile"
+                  ;;
+              esac
+            done
+          done
+          "$IOS_SIGNING_PYTHON" apps/mobile/scripts/ios-ci-signing.py setup
+
+      - name: Signing keychain
+        env:
+          IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          security delete-keychain "$keychain" 2>/dev/null || true
+          rm -f "$keychain"
+          keychain_password="$(uuidgen)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_P12_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$keychain"
+          rm -f "$RUNNER_TEMP/dist.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          kc_real="$(cd "$(dirname "$keychain")" && pwd -P)/$(basename "$keychain")"
+          keep=("$kc_real")
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [ -n "$kc" ] || continue
+            [ "$kc" = "$keychain" ] && continue
+            [ "$kc" = "$kc_real" ] && continue
+            [ -e "$kc" ] || continue
+            keep+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keep[@]}"
+          security find-identity -v -p codesigning "$kc_real"
+          identity="$(security find-identity -v -p codesigning "$kc_real" | awk '/"Apple Distribution:/ { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error title=Missing Apple Distribution identity::No valid Apple Distribution signing identity found in $kc_real"
+            exit 1
+          fi
+          {
+            echo "SIGNING_KEYCHAIN=$kc_real"
+            echo "SIGNING_IDENTITY=$identity"
+          } >> "$GITHUB_ENV"
+
+      - name: Export and upload to TestFlight
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${DEVELOPMENT_TEAM}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>${SIGNING_IDENTITY}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>io.easyhub.app</key><string>EasyHub CI App Store</string>
+              <key>io.easyhub.app.NotificationService</key><string>EasyHub CI NotificationService App Store</string>
+            </dict>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/EasyHub.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APPLE_API_KEY_ID" \
+            -authenticationKeyIssuerID "$APPLE_API_ISSUER"
+
+      - name: Report a failed TestFlight release
+        if: failure()
+        env:
+          VERSION: ${{ inputs.mobile_version }}
+        run: |
+          echo "::error title=iOS TestFlight release failed::EasyHub iOS ${VERSION:-?} was not uploaded or not submitted for beta review. Desktop and Android releases are unaffected; re-run this job once the cause is fixed."
+          printf '### iOS TestFlight release failed\n\nEasyHub iOS %s was not uploaded or not submitted for beta review. Desktop and Android releases are unaffected; re-run this job once the cause is fixed.\n' "${VERSION:-?}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove signing keychain and .p12
+        if: always()
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          security delete-keychain "$keychain" 2>/dev/null || true
+          rm -f "$keychain" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/ExportOptions.plist"
+          rm -rf "$RUNNER_TEMP/ios-signing-venv" "$RUNNER_TEMP/export" "$RUNNER_TEMP/EasyHub.xcarchive"
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "$kc" ] && [ "$kc" != "$keychain" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+          for dir in \
+            "$HOME/Library/MobileDevice/Provisioning Profiles" \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            [ -d "$dir" ] || continue
+            for profile in "$dir"/*.mobileprovision; do
+              [ -f "$profile" ] || continue
+              name="$(security cms -D -i "$profile" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+              case "$name" in
+                "EasyHub CI App Store"|"EasyHub CI NotificationService App Store")
+                  rm -f "$profile"
+                  ;;
+              esac
+            done
+          done
+
+      - name: Remove API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/appstoreconnect"
+
+  # The beta-review submission only polls App Store Connect over HTTPS until the
+  # uploaded build has finished processing (3 min typically, up to 45): a Linux
+  # minute instead of a macOS one. A failed upload never reaches it.
+  submit-mobile-ios-review:
+    name: submit-testflight-review
+    needs: [coverage-gate, push-release-refs, publish-mobile-ios]
+    if: ${{ !inputs.rehearsal && inputs.mobile_version != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: |
+            apps/mobile/scripts
+            apps/mobile/testflight
+          persist-credentials: false
+
+      - name: Submit to external TestFlight (beta app review)
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TESTFLIGHT_EXTERNAL_GROUP_ID: ${{ vars.TESTFLIGHT_EXTERNAL_GROUP_ID || secrets.TESTFLIGHT_EXTERNAL_GROUP_ID }}
+          VERSION: ${{ inputs.mobile_version }}
+          BUILD: ${{ needs.publish-mobile-ios.outputs.build }}
+        run: |
+          set -euo pipefail
+          for name in APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!name}" ]; then echo "Missing secret $name" >&2; exit 1; fi
+          done
+          key_dir="$RUNNER_TEMP/appstoreconnect"
+          mkdir -p "$key_dir"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          chmod 600 "$key_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          export ASC_KEY_PATH="$key_dir/AuthKey_${APPLE_API_KEY_ID}.p8"
+          python3 -m pip install --quiet pyjwt "cryptography>=42"
+          python3 apps/mobile/scripts/testflight-submit.py "$VERSION" "$BUILD"
+
+      - name: Report a failed TestFlight submission
+        if: failure()
+        env:
+          VERSION: ${{ inputs.mobile_version }}
+        run: |
+          echo "::error title=iOS TestFlight submission failed::EasyHub iOS ${VERSION:-?} was uploaded but not submitted for beta review. Desktop and Android releases are unaffected; re-run this job once the cause is fixed."
+          printf '### iOS TestFlight submission failed\n\nEasyHub iOS %s was uploaded but not submitted for beta review. Desktop and Android releases are unaffected; re-run this job once the cause is fixed.\n' "${VERSION:-?}" >> "$GITHUB_STEP_SUMMARY"
+
+  # The Android release /app links: the newest published mobile-v* release
+  # whose APK downloads, re-checked here. It runs once the Android release is
+  # done; when that was skipped or failed, the newest earlier release stays
+  # linked, never one that is missing.
+  android-link:
+    name: resolve-android-install-link
+    needs: [publish-mobile-android]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      url: ${{ steps.link.outputs.url }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Resolve the newest downloadable Android release
+        id: link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A rehearsal publishes no Android release, so it expects none linked.
+          MOBILE_VERSION: ${{ !inputs.rehearsal && inputs.mobile_version || '' }}
+          ANDROID_RESULT: ${{ needs.publish-mobile-android.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/mobile-release.mjs link
+          linked="$(sed -n 's/^tag=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          if [[ -n "$MOBILE_VERSION" && "$linked" != "mobile-v${MOBILE_VERSION}" ]]; then
+            echo "::error title=Android release not linked::mobile-v${MOBILE_VERSION} (${ANDROID_RESULT}) is not downloadable; /app keeps linking ${linked:-the releases list}."
+          fi
+
+  deploy-relay:
+    name: deploy-production-web-relay
+    needs: [publish, stage-relay, android-link]
+    # android-link follows a possibly skipped Android release; that transitive
+    # skip would fail the implicit success(). A rehearsal's publish succeeds
+    # without publishing, and it deploys nothing.
+    if: ${{ !inputs.rehearsal && !cancelled() && needs.publish.result == 'success' && needs.stage-relay.result == 'success' && needs.android-link.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    environment: production
+    permissions: {}
+    steps:
+      - name: Download staged production relay
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: production-relay-${{ github.run_id }}
+          path: apps/relay
+      - name: Configure pinned production SSH identity
+        env:
+          RELAY_SSH_KEY: ${{ secrets.RELAY_SSH_KEY }}
+          RELAY_KNOWN_HOSTS: ${{ secrets.RELAY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$RELAY_SSH_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$RELAY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+      - name: Atomically deploy and verify production
+        env:
+          RELAY_HOST: ${{ vars.RELAY_HOST }}
+          RELAY_PORT: ${{ vars.RELAY_PORT }}
+          RELAY_USER: ${{ vars.RELAY_USER }}
+          RELAY_DOMAIN: ${{ vars.RELAY_DOMAIN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          ANDROID_URL: ${{ needs.android-link.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELAY_PORT" =~ ^[0-9]+$ ]]
+          [[ "$ANDROID_URL" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases$ || "$ANDROID_URL" =~ ^https://github\.com/AquilaXk/easyhub/releases/download/mobile-v[0-9]+\.[0-9]+\.[0-9]+/[A-Za-z0-9_.-]+\.apk$ ]]
+          DESKTOP_VERSION="${RELEASE_TAG#v}"
+          ARCHIVE="/tmp/easyhub-relay-${RELEASE_TAG}.tar.gz"
+          REMOTE_DIR="/tmp/easyhub-relay-${RELEASE_TAG}"
+          tar -czf "$ARCHIVE" -C apps/relay .
+          scp -P "$RELAY_PORT" "$ARCHIVE" "$RELAY_USER@$RELAY_HOST:$ARCHIVE"
+          ssh -p "$RELAY_PORT" "$RELAY_USER@$RELAY_HOST" \
+            "set -euo pipefail; rm -rf '$REMOTE_DIR'; mkdir -p '$REMOTE_DIR'; tar -xzf '$ARCHIVE' -C '$REMOTE_DIR'; bash '$REMOTE_DIR/deploy/deploy-release.sh' '$RELAY_DOMAIN' '$RELEASE_TAG' '$DESKTOP_VERSION' '$ANDROID_URL'; rm -rf '$REMOTE_DIR' '$ARCHIVE'"
+          EXPECTED=$(sha256sum apps/relay/renderer/index.html | awk '{print $1}')
+          ACTUAL=$(ssh -p "$RELAY_PORT" "$RELAY_USER@$RELAY_HOST" \
+            "sha256sum /opt/easyhub-relay/renderer/index.html | awk '{print \$1}'")
+          test "$EXPECTED" = "$ACTUAL"
+          curl --fail --silent --show-error "https://$RELAY_DOMAIN/healthz" | grep -q '"status":"ok"'
+          app_page="$(curl --fail --silent --show-error "https://$RELAY_DOMAIN/app")"
+          grep -qF "href=\"$ANDROID_URL\"" <<<"$app_page"
+
+  # A rehearsal leaves no release behind, however it ended: every draft under its DRAFT_TAG is deleted with its assets (found by
+  # the tag, so a draft whose job did not report its id goes too), and the run fails if a tag of that name exists. A rehearsal
+  # this job could not finish (force-cancelled, its checkout failed) is cleaned by the next one: the drafts and candidate refs of
+  # every finished rehearsal run go too (release-state.mjs rehearsalLeftovers).
+  remove-rehearsal-draft:
+    name: remove-rehearsal-draft
+    needs: [prepare-github-release, server-bundle-assets, desktop-windows, desktop-darwin-arm64, desktop-darwin-x64, desktop-linux-x64, desktop-linux-arm64, publish]
+    if: ${{ always() && inputs.rehearsal }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # deletes the rehearsal's own draft, and the drafts and candidate refs of finished rehearsals
+      actions: read # whether the run a leftover names is a finished rehearsal
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Delete the rehearsal's draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: *draft-tag
+        run: node scripts/ci/release-state.mjs remove-rehearsal

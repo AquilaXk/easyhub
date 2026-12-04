@@ -1,0 +1,26 @@
+[package]
+name = "easyhub-trace"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Test hooks of the spool's flush (`flush_probe`): hold a flush at its write, see another flush wait for it.
+flush-probe = []
+
+[dependencies]
+easyhub-js = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+tempfile = { workspace = true }
+easyhub-trace = { path = ".", features = ["flush-probe"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }

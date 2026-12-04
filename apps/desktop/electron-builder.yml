@@ -1,0 +1,196 @@
+appId: io.easyhub.desktop
+productName: EasyHub
+artifactName: easyhub-desktop-${os}-${arch}.${ext}
+asar: true
+asarUnpack:
+  # Remote UI assets stay readable without Electron's ASAR fs patch.
+  - out/renderer/**
+  # Keep the Win32 FFI loader and its platform-native binding on disk.
+  - node_modules/koffi/**
+  - node_modules/@koromix/koffi-*/**
+# Native modules ship as prebuilt binaries under runtime.asar.unpacked/node_modules
+# (prepare-runtime.mjs); never rebuild them against Electron headers here.
+npmRebuild: false
+nodeGypRebuild: false
+# Notarizes and staples a signed macOS app before its dmg and zip are made.
+afterSign: scripts/notarize-mac.cjs
+# Flipped in the executable before signing; scripts/electron-fuses.slow.test.mjs reads them back.
+electronFuses:
+  # The core starts this executable as Node: skill launchers, office authoring, doctor.
+  runAsNode: true
+  # Plaintext cookies of existing profiles stay readable and are encrypted when next written.
+  enableCookieEncryption: true
+  # Off, Electron removes NODE_EXTRA_CA_CERTS from the main process environment, which the core
+  # passes on to MCP servers and shells; with runAsNode on it would close no code path.
+  enableNodeOptionsEnvironmentVariable: true
+  enableNodeCliInspectArguments: false
+  # The executable carries the app.asar header hash: electron-builder embeds it, and FastDirect
+  # (scripts/dev-fast-direct.mjs) rewrites it in the EasyHub.exe it installs with each archive.
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  loadBrowserProcessSpecificV8Snapshot: false
+  # The packaged renderer is a file:// page whose module scripts need file:// fetch.
+  grantFileProtocolExtraPrivileges: true
+  # An unsigned arm64 macOS build keeps a valid ad-hoc signature after the flip.
+  resetAdHocDarwinSignature: true
+extraMetadata:
+  name: easyhub-desktop
+  homepage: https://github.com/AquilaXk/easyhub#readme
+protocols:
+  name: EasyHub
+  schemes:
+    - easyhub
+directories:
+  buildResources: build
+files:
+  - out/**
+  - package.json
+  - '!out/main/capture-window.js'
+  - '!**/*.map'
+extraResources:
+  # BrowserWindow uses the same explicit icon as the executable/shortcut so
+  # Windows taskbar rendering never depends on Explorer's embedded-icon cache.
+  - from: build/easyhub.ico
+    to: easyhub.ico
+  # Linux tray icon: Electron reads ICO only on Windows.
+  - from: build/easyhub.png
+    to: easyhub.png
+  # The Rust core's resource root (scripts/core-layout.mjs): the easyhub package
+  # (src/rules, output-styles, agents, defaults, ...) the core reads with plain
+  # fs, the dependency closure of the pptxgenjs authoring script and the skill
+  # launchers, and the ONNX Runtime library with its siblings, as real files.
+  # No archive of it ships: nothing in the app opens one and the core refuses an
+  # archive package root. electron-builder filters a source path containing
+  # node_modules, so the preparation step stages the tree under this neutral
+  # root and it is mapped back to the path js-runtime.json and EASYHUB_ROOT name.
+  # scripts/verify-staged-package.mjs checks the built resources for all of it.
+  - from: .runtime/native-modules
+    to: runtime.asar.unpacked/node_modules
+  # The core this app starts (`easyhubd`, built for the app's own platform) and
+  # the manifest of the servers the SSH install uploads (servers.json: per
+  # Linux/macOS x64/arm64 the release asset, its length and sha256). The
+  # bundles themselves are assets of the GitHub release, fetched and checked
+  # against this manifest when an install needs one; the bundles a local
+  # staging leaves beside it are not packed. scripts/stage-core.mjs stages
+  # both from the release builds.
+  - from: .runtime/core
+    to: core
+  - from: .runtime/server-cores
+    to: server-cores
+    filter:
+      - servers.json
+  # Product-native executables stay canonical GitHub release assets. Desktop
+  # preparation downloads, verifies, and embeds only this platform's set,
+  # plus the in-repo helpers built from source: the Computer Use helper
+  # (easyhub-computer, .exe on Windows) and the main-process Node-API module
+  # (easyhub_main_native.node) on every platform, and on Windows the browser
+  # importer, the secure-desktop helper and the window library.
+  - from: .runtime/native-tools
+    to: native-tools
+  # License obligations travel with the installed app: MIT requires its
+  # permission notice alongside the derived files, Apache-2.0 the license
+  # text plus the upstream NOTICE.
+  - from: ../../LICENSE
+    to: LICENSE.txt
+  - from: ../../NOTICE.md
+    to: NOTICE.md
+  - from: ../../LICENSES
+    to: LICENSES
+  - from: THIRD-PARTY-NOTICES.txt
+    to: THIRD-PARTY-NOTICES.txt
+win:
+  icon: build/easyhub.ico
+  verifyUpdateCodeSignature: false
+  # Only .exe files are signed by default, which covers every native-tools
+  # executable (easyhub-computer.exe included); the main process also loads
+  # these in-repo libraries (native-tools). Matched by file-name suffix.
+  signExts:
+    - easyhub_window.node
+    - easyhub_main_native.node
+  target:
+    - nsis
+nsis:
+  installerIcon: build/easyhub.ico
+  installerHeaderIcon: build/easyhub.ico
+  # One-click, per-user installation avoids elevation and machine-wide state.
+  oneClick: true
+  perMachine: false
+  # Keep a desktop entry for direct discoverability after a silent one-click install.
+  createDesktopShortcut: always
+mac:
+  # Generated by scripts/generate-brand-icons.mjs with the macOS grid inset.
+  icon: build/icon.icns
+  category: public.app-category.developer-tools
+  target:
+    - dmg
+    - zip
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  # Developer ID builds run under the hardened runtime. The entitlements keep
+  # V8's JIT, bundled native modules, composer dictation, and the osascript
+  # helpers (folder picker, clipboard attachments) working; helpers inherit them.
+  # Signing and notarization only happen when CI provides the credentials.
+  # scripts/notarize-mac.cjs notarizes and staples (with a long staple retry)
+  # in place of electron-builder's built-in step.
+  notarize: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: EasyHub uses the microphone for voice dictation.
+    NSAppleEventsUsageDescription: EasyHub uses AppleScript to show native folder pickers and read clipboard attachments.
+# The updater reads the zip and its blockmap; the dmg is only downloaded by hand, and its blockmap is never uploaded.
+dmg:
+  writeUpdateInfo: false
+linux:
+  category: Development
+  # hicolor sizes (16-256) generated from build/easyhub.png; the icon name is the
+  # executable name, which matches the desktop entry's Icon= key.
+  icon: build/icons
+  # GNOME Shell extension, copied for per-user install by the app (the .deb also
+  # installs it system-wide, see deb.fpm).
+  extraResources:
+    - from: ../../native/gnome-extension/easyhub-windows@easyhub.io
+      to: gnome-extension/easyhub-windows@easyhub.io
+  synopsis: EasyHub desktop host
+  maintainer: EasyHub <support@aquilaxk.site>
+  desktop:
+    entry:
+      # Electron reports the package name (easyhub-desktop) as WM_CLASS and the
+      # Wayland app_id; the entry must name the same class or docks and
+      # alt-tab fall back to a generic icon.
+      StartupWMClass: easyhub-desktop
+  target:
+    - target: AppImage
+    - target: deb
+deb:
+  # AppArmor profile + alternatives (electron-builder defaults) plus EasyHub's
+  # uinput udev/modprobe setup for Computer Use; see build/linux/*.tpl.
+  afterInstall: build/linux/after-install.tpl
+  afterRemove: build/linux/after-remove.tpl
+  fpm:
+    - build/linux/70-easyhub-uinput.rules=/usr/lib/udev/rules.d/70-easyhub-uinput.rules
+    - build/linux/easyhub-uinput.conf=/usr/lib/modules-load.d/easyhub-uinput.conf
+    - ../../native/gnome-extension/easyhub-windows@easyhub.io/=/usr/share/gnome-shell/extensions/easyhub-windows@easyhub.io
+  recommends:
+    - wl-clipboard
+    - tesseract-ocr
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
+    - libsecret-tools
+    - libasound2t64 | libasound2
+# Static AppImage runtime: starts without libfuse2 (absent on stock Ubuntu 24.04).
+toolsets:
+  appimage: 1.0.3
+publish:
+  provider: github
+  owner: AquilaXk
+  repo: easyhub
+  channel: latest

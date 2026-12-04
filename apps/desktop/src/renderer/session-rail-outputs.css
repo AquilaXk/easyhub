@@ -1,0 +1,121 @@
+/* The Outputs rows (session-rail-outputs.tsx) on the panel's row, with the
+   left sidebar's session-row grounds: the wash under the pointer, the selected
+   ground for the output open in the side panel, the neutral inner line for
+   keyboard focus. The open button's press area is the whole row; the X takes
+   the time's place while the row is hovered or holds keyboard focus. */
+.session-rail-row.session-outputs-row {
+  color: var(--mx-row-title-ink);
+  transition: background-color var(--mx-motion-ink);
+}
+.session-rail-row.session-outputs-row:hover {
+  color: var(--mx-row-title-ink-active);
+  background: var(--mx-hover);
+}
+.session-rail-row.session-outputs-row[data-selected] {
+  color: var(--mx-row-title-ink-active);
+  background: var(--mx-pressed);
+}
+.session-rail-row.session-outputs-row:has(:focus-visible) {
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* The name, its version and its age stand on one baseline (their sizes
+   differ, so centred boxes would not); the kind's mark and the update's dot
+   are centred on the line. */
+.session-outputs-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  /* The panel rows' 6px after the mark column (a left sidebar session row's), so the name starts 22px in. */
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.session-outputs-open::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.session-outputs-open:focus-visible,
+.session-outputs-close:focus-visible {
+  outline: none;
+}
+/* The kind's mark as every row's: a 14px glyph in the 16px mark column, its ink on the heads' left line. */
+.session-outputs-open > .session-rail-ic {
+  width: 16px;
+  height: 14px;
+  align-self: center;
+  transform: translateX(-2px);
+}
+.session-outputs-name {
+  flex: 0 1 auto;
+}
+.session-outputs-state {
+  flex: 1 0 auto;
+  min-width: 20px;
+  display: inline-flex;
+  justify-content: flex-end;
+  align-items: baseline;
+  gap: 6px;
+}
+.session-outputs-dot {
+  flex: none;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+}
+/* Overlaid in the same fixed right-hand slot as .session-outputs-state so
+   revealing it on hover/focus causes zero horizontal layout shift. */
+.session-outputs-close {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: none;
+  color: var(--mx-text);
+  cursor: pointer;
+  transform: translateY(-50%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.session-outputs-close:is(:hover, :focus-visible) {
+  background: var(--mx-hover);
+}
+.session-outputs-row:is(:hover, :has(:focus-visible)) > .session-outputs-close {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+.session-outputs-row:is(:hover, :has(:focus-visible)) .session-outputs-state {
+  opacity: 0;
+  visibility: hidden;
+}
+/* A phone has no hover: the X stands on the output open in the side panel,
+   as a phone tab's does on the active tab (tab-strip.css); its hit frame
+   reaches the touch minimum (shell-overrides.css). */
+html[data-easyhub-mobile-tabs] .session-outputs-row[data-selected] > .session-outputs-close {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+html[data-easyhub-mobile-tabs] .session-outputs-row[data-selected] .session-outputs-state {
+  opacity: 0;
+  visibility: hidden;
+}

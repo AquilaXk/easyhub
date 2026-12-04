@@ -1,0 +1,242 @@
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use easyhub_rt::TaskClass;
+use futures::future::{BoxFuture, FutureExt, Shared};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+/// The result of a flight, shared by every caller.
+pub type Join<T> = Shared<BoxFuture<'static, T>>;
+
+struct Slot<K, T> {
+    id: u64,
+    key: K,
+    join: Join<T>,
+}
+
+/// The state under the lock: the owner's `state`, and the flight in flight.
+pub struct Core<S, K, T> {
+    pub state: S,
+    slot: Option<Slot<K, T>>,
+    issued: u64,
+}
+
+impl<S, K, T: Clone + Send + Sync + 'static> Core<S, K, T> {
+    /// The flight in flight: the key it was started with, and its result.
+    pub fn joinable(&self) -> Option<(&K, Join<T>)> {
+        self.slot.as_ref().map(|slot| (&slot.key, slot.join.clone()))
+    }
+
+    /// Whether `id` is still the flight in the slot (Node `inflight === entry`).
+    pub fn holds(&self, id: u64) -> bool {
+        self.slot.as_ref().is_some_and(|slot| slot.id == id)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.slot.is_none()
+    }
+}
+
+/// Empties the slot that still holds this flight (Node `clear`).
+struct ClearSlot<S, K, T> {
+    core: Arc<Mutex<Core<S, K, T>>>,
+    id: u64,
+}
+
+impl<S, K, T> Drop for ClearSlot<S, K, T> {
+    fn drop(&mut self) {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if core.slot.as_ref().is_some_and(|slot| slot.id == self.id) {
+            core.slot = None;
+        }
+    }
+}
+
+pub struct SingleFlight<S, K, T>(Arc<Mutex<Core<S, K, T>>>);
+
+impl<S, K, T> Clone for SingleFlight<S, K, T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S: Default, K, T> Default for SingleFlight<S, K, T> {
+    fn default() -> Self {
+        Self::new(S::default())
+    }
+}
+
+impl<S, K, T> SingleFlight<S, K, T> {
+    pub fn new(state: S) -> Self {
+        Self(Arc::new(Mutex::new(Core { state, slot: None, issued: 0 })))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Core<S, K, T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<S, K, T> SingleFlight<S, K, T>
+where
+    S: Send + 'static,
+    K: Send + 'static,
+    T: Clone + Send + Sync + 'static,
+{
+    /// Starts a flight in the slot. `work` is given the flight's id; `abnormal` turns the message of
+    /// an abnormal end into the result the callers see. `core` is released before `work` is called
+    /// and the task spawns.
+    pub fn start<W>(&self, name: &'static str, core: MutexGuard<'_, Core<S, K, T>>, key: K, work: impl FnOnce(u64) -> W, abnormal: fn(String) -> T) -> Join<T>
+    where
+        W: Future<Output = T> + Send + 'static,
+    {
+        self.start_on(|task| easyhub_rt::spawn(name, TaskClass::Work, task), core, key, work, abnormal)
+    }
+
+    pub(crate) fn start_on<W>(
+        &self,
+        spawn: impl FnOnce(BoxFuture<'static, T>) -> JoinHandle<T>,
+        mut core: MutexGuard<'_, Core<S, K, T>>,
+        key: K,
+        work: impl FnOnce(u64) -> W,
+        abnormal: fn(String) -> T,
+    ) -> Join<T>
+    where
+        W: Future<Output = T> + Send + 'static,
+    {
+        core.issued += 1;
+        let id = core.issued;
+        let (send, handle) = oneshot::channel::<JoinHandle<T>>();
+        let join = async move {
+            match handle.await {
+                Ok(handle) => handle.await.unwrap_or_else(|error| abnormal(error.to_string())),
+                Err(_) => abnormal("the flight was never started".to_owned()),
+            }
+        }
+        .boxed()
+        .shared();
+        core.slot = Some(Slot { id, key, join: join.clone() });
+        drop(core);
+        // Created after the lock is released (dropping it locks) and before the spawn, so a task dropped before its first poll still clears the slot.
+        let clear = ClearSlot { core: self.0.clone(), id };
+        let work = work(id);
+        let handle = spawn(
+            async move {
+                let _clear = clear;
+                work.await
+            }
+            .boxed(),
+        );
+        // `join` holds the receiver and is returned below, so the handle is always taken.
+        drop(send.send(handle));
+        join
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    type Outcome = Result<u32, String>;
+    type Flights = SingleFlight<(), u8, Outcome>;
+
+    fn abnormal(message: String) -> Outcome {
+        Err(message)
+    }
+
+    /// The runtime's abort hook: the task is dropped before it is ever polled.
+    fn aborted(task: BoxFuture<'static, Outcome>) -> JoinHandle<Outcome> {
+        let handle = tokio::task::spawn(task);
+        handle.abort();
+        handle
+    }
+
+    fn plain(task: BoxFuture<'static, Outcome>) -> JoinHandle<Outcome> {
+        tokio::task::spawn(task)
+    }
+
+    #[tokio::test]
+    async fn a_task_dropped_before_its_first_poll_clears_its_slot_and_rejects_its_callers() {
+        let flights = Flights::default();
+        let ran = Arc::new(AtomicBool::new(false));
+        let join = flights.start_on(
+            aborted,
+            flights.lock(),
+            1,
+            |_| {
+                let ran = ran.clone();
+                async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(1)
+                }
+            },
+            abnormal,
+        );
+        let failure = join.await.unwrap_err();
+        assert!(failure.contains("cancel"), "{failure}");
+        assert!(!ran.load(Ordering::SeqCst), "the work never ran");
+        assert!(flights.lock().is_idle(), "the slot is empty, so the next call starts again");
+        let again = flights.start_on(plain, flights.lock(), 2, |_| async { Ok(7) }, abnormal);
+        assert_eq!(again.await, Ok(7), "no caller joins the retained failure");
+    }
+
+    #[tokio::test]
+    async fn a_failure_reaches_every_waiter_and_empties_the_slot() {
+        let flights = Flights::default();
+        let gate = Arc::new(Notify::new());
+        let first = flights.start_on(
+            plain,
+            flights.lock(),
+            1,
+            |_| {
+                let gate = gate.clone();
+                async move {
+                    gate.notified().await;
+                    Err("boom".to_owned())
+                }
+            },
+            abnormal,
+        );
+        let second = {
+            let core = flights.lock();
+            let (key, join) = core.joinable().expect("the flight is in the slot");
+            assert_eq!(*key, 1);
+            join
+        };
+        gate.notify_one();
+        assert_eq!(first.await, Err("boom".to_owned()));
+        assert_eq!(second.await, Err("boom".to_owned()));
+        assert!(flights.lock().is_idle());
+    }
+
+    #[tokio::test]
+    async fn a_waiter_that_drops_does_not_stop_the_work() {
+        let flights = Flights::default();
+        let gate = Arc::new(Notify::new());
+        let done = Arc::new(Notify::new());
+        let join = flights.start_on(
+            plain,
+            flights.lock(),
+            1,
+            |_| {
+                let (gate, done) = (gate.clone(), done.clone());
+                async move {
+                    gate.notified().await;
+                    done.notify_one();
+                    Ok(3)
+                }
+            },
+            abnormal,
+        );
+        let kept = join.clone();
+        drop(join);
+        gate.notify_one();
+        done.notified().await;
+        assert_eq!(kept.await, Ok(3));
+        assert!(flights.lock().is_idle());
+    }
+}

@@ -1,0 +1,280 @@
+/* Desktop layer 18 — Pane surface gates, loading, recovery screens.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+.pane-surface-gate-content {
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  display: flex;
+}
+.pane-surface-gate[data-ready="false"] > .pane-surface-gate-content {
+  visibility: hidden;
+}
+.pane-surface-gate > .desktop-loading-surface,
+.pane-surface-gate > .pane-surface-placeholder {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.pane-surface-placeholder {
+  background: var(--mx-workspace-sheet);
+}
+.pane-surface-cover {
+  position: absolute;
+  z-index: 12;
+  inset: 0;
+  display: flex;
+  background: var(--mx-workspace-sheet);
+}
+.pane-surface-cover > .desktop-loading-surface {
+  border-radius: 0;
+  box-shadow: none;
+}
+/* A pane entering a session carries the same mark at the New Task
+   watermark's scale and ink, so the hand-off from New Task never shrinks the
+   logo to a dot. The arcs keep
+   their sweep; the box opacity sets the watermark's quiet weight. */
+.pane-surface-cover .window-loading-mark {
+  width: 200px;
+  height: 200px;
+  /* The mark inks itself with --mx-text-soft inline; the watermark's ink is
+     the full text tone. */
+  --mx-text-soft: var(--mx-text);
+  opacity: 0.14;
+}
+/* A conversation cover (phone and wide pane alike) spans the transcript viewport only; the
+   composer dock below it stays painted, so it carries no sheet corner. */
+:root .conversation > .transcript-shell > .pane-surface-cover {
+  border-radius: 0;
+}
+/* A conversation entry that is still loading shows its spinner early; only a
+   switch that settles within a few frames stays silent. */
+.pane-surface-cover > .desktop-loading-surface--delayed {
+  animation-delay: 150ms;
+}
+.session-unavailable {
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.session-unavailable-card {
+  display: flex;
+  max-width: 360px;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--mx-text);
+  text-align: center;
+}
+.session-unavailable-card > span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+.session-unavailable-card > button {
+  min-height: 28px;
+  padding: 0 12px;
+}
+/* A deleted bot's chat: this line stands where the composer was. */
+.conversation-deleted-notice {
+  margin: 0;
+  padding: 14px 16px 18px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  text-align: center;
+}
+/* Navigation progress is delayed globally: warm/short switches stay visually
+   silent, while a genuinely slow cold load still gains a bounded indicator.
+   Only the cold-boot window cover opts out: it owns the window from the first
+   frame, so it has nothing to flash against. */
+.desktop-loading-surface--delayed {
+  opacity: 0;
+  animation: cover-spinner-reveal var(--mx-motion-chrome) 600ms forwards;
+}
+@keyframes cover-spinner-reveal {
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .desktop-loading-surface--delayed {
+    animation: cover-spinner-reveal 1ms linear 600ms forwards;
+  }
+}
+/* Shared stable-surface grammar. Inactive content remains mounted, measured,
+   and font-resolved; inert/aria-hidden own interaction and accessibility. */
+.stable-surface-switch {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.stable-surface-layer {
+  position: absolute !important;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.stable-surface-layer[data-surface-active="true"] {
+  visibility: visible;
+  z-index: 1;
+  pointer-events: auto;
+}
+.stable-surface-preserved[data-surface-active="false"] {
+  visibility: hidden;
+  pointer-events: none;
+}
+.stable-surface-preserved[data-surface-active="true"] {
+  visibility: visible;
+}
+/* CSS visibility is CHILD-OVERRIDABLE: an active nested surface layer inside
+   a HIDDEN preserved ancestor can repaint itself. While any preserved ancestor
+   is inactive, force every descendant visibility-winner back to hidden — the
+   double-attribute selectors outrank the single-attribute enables above. */
+.stable-surface-preserved[data-surface-active="false"] .stable-surface-layer[data-surface-active="true"],
+.stable-surface-preserved[data-surface-active="false"] .stable-surface-preserved[data-surface-active="true"],
+.stable-surface-preserved[data-surface-active="false"] .session-sidebar-surface[data-surface-active="true"] {
+  visibility: hidden;
+  pointer-events: none;
+}
+.main-panel > .stable-takeover-surface[data-surface-active="false"] {
+  position: absolute;
+  inset: 0;
+}
+.editor-pane > .stable-editor-surface[data-surface-active="false"] {
+  position: absolute;
+  inset: 0;
+}
+.persistent-pane-surface {
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  display: flex;
+}
+.desktop-loading-spinner {
+  width: 24px;
+  height: 24px;
+  display: block;
+  color: var(--mx-text-accent);
+  animation: var(--mx-motion-spin);
+}
+.desktop-recovery-screen {
+  box-sizing: border-box;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  color: var(--mx-text);
+  background: var(--mx-window-band);
+}
+.desktop-recovery-card {
+  box-sizing: border-box;
+  width: min(100%, 480px);
+  padding: 28px;
+  border-radius: var(--mx-radius-xl);
+  background: var(--mx-workspace-sheet);
+  box-shadow: var(--mx-overlay);
+}
+.desktop-recovery-mark {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 18px;
+  border-radius: 50%;
+  color: var(--mx-danger);
+  background: var(--mx-danger-bg);
+  font-size: 17px;
+  font-weight: var(--mx-weight-semibold);
+}
+.desktop-recovery-card h1 {
+  margin: 0 0 8px;
+  font-size: var(--mx-font-page-title);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-page-title);
+}
+.desktop-recovery-card p {
+  margin: 0;
+  color: var(--mx-text-muted);
+  line-height: var(--mx-line-ui);
+}
+.desktop-recovery-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 24px;
+}
+.desktop-recovery-actions button {
+  min-height: 32px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  cursor: pointer;
+}
+.desktop-recovery-actions button.primary {
+  border-color: transparent;
+  color: var(--mx-grey-50);
+  background: var(--mx-accent-bg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .desktop-loading-spinner {
+    animation: none;
+  }
+}
+/* The ONE empty state: what a pane, panel, dock, list or dialog body shows
+   when it has nothing to show (also its loading / unavailable line). It takes
+   the whole area it stands in for and centres its message, and any action
+   under it, on both axes at every size. Surfaces keep their own type and ink
+   on their own class; only this rule lays the state out. */
+.mx-empty-state {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0;
+  padding: 16px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+/* Hangul wraps between words, as Markdown prose does (22-markdown.css); Han
+   and Kana keep their own line breaking. */
+.mx-empty-state:lang(ko) {
+  word-break: keep-all;
+}
+/* A loading state keeps its spinner beside its line, on one row, so the line
+   itself sits on the centre instead of under a stacked spinner. */
+.mx-empty-state:has(> .progress-spinner-turn) {
+  flex-direction: row;
+}
+/* A cover state lies over the content it stands in for (a browser or screen
+   stage), filling its nearest positioned box. */
+.mx-empty-state-cover {
+  position: absolute;
+  inset: 0;
+}
+/* An in-flow state's container (a block scroller, a grid list, a flex row)
+   lays it out as one column, so the state fills what the container's other
+   children leave free instead of hugging the top. A table cell stays a cell.
+   The state marks its container itself (empty-state-host.ts): a :has() over
+   every element's children restyled all of them on each insertion. */
+[data-empty-state-host]:not([hidden], td, th) {
+  display: flex;
+  flex-direction: column;
+}
+/* Its siblings keep their block size (headers, windowed-list spacers): only
+   the state gives way when the container is short. */
+[data-empty-state-host]:not([hidden], td, th) > :not(.mx-empty-state) {
+  flex-shrink: 0;
+}

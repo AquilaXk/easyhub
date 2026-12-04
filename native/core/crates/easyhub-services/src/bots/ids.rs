@@ -1,0 +1,33 @@
+//! The agent ids a routine can name: the session core's fixed ids (`easyhub_core_base::rooms::ids`), so a routine and the
+//! home thread it runs in always agree on what a valid owner is.
+
+/// The primary bot (Mixy): the Lead configuration itself, and the owner of ownerless rows.
+pub use easyhub_core_base::rooms::ids::MIXY_AGENT_ID;
+/// The home thread id of `agent_id`, or None when it is not a normalized id.
+pub use easyhub_core_base::rooms::ids::agent_home_session_id;
+
+/// Mixy's bot id once it has its own folder.
+pub const MIXY_BOT_ID: &str = "mixy";
+
+/// The agent a routine belongs to; an ownerless or invalid owner means Mixy.
+pub fn schedule_owner_agent_id(owner: Option<&str>) -> String {
+    match owner.map(str::trim) {
+        Some(owner) if !owner.is_empty() && agent_home_session_id(owner).is_some() => owner.to_string(),
+        _ => MIXY_AGENT_ID.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owners_fall_back_to_mixy_unless_a_valid_id() {
+        assert_eq!(schedule_owner_agent_id(None), "lead");
+        assert_eq!(schedule_owner_agent_id(Some("  ")), "lead");
+        assert_eq!(schedule_owner_agent_id(Some("Bad Id")), "lead");
+        assert_eq!(schedule_owner_agent_id(Some(" gh-bot ")), "gh-bot");
+        assert_eq!(agent_home_session_id("a.b").as_deref(), Some("sess_home_a_b"));
+        assert_eq!(agent_home_session_id("-a"), None);
+    }
+}

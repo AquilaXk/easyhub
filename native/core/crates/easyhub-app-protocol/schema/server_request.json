@@ -1,0 +1,5328 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BrowserApprovalRequestParams": {
+      "description": "Fields every approval request carries.",
+      "properties": {
+        "action": {
+          "description": "Form submit / Enter, send/post click, upload, … (policy is the core's).",
+          "type": "string"
+        },
+        "chain": {
+          "description": "Delegation chain from the surface thread to the asking thread.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "Per-surface presentation order; the lowest is the active card (P §8.5).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "request": true,
+        "requestedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "surfaceThreadId": {
+          "description": "Top-level chat that shows a sub-agent's request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "order",
+        "request",
+        "requestedAt",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "BrowserClipRect": {
+      "properties": {
+        "height": {
+          "format": "double",
+          "type": "number"
+        },
+        "width": {
+          "format": "double",
+          "type": "number"
+        },
+        "x": {
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "height",
+        "width",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "BrowserClipRef": {
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "snapshotId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "snapshotId"
+      ],
+      "type": "object"
+    },
+    "BrowserCookiesOp": {
+      "enum": [
+        "get",
+        "set",
+        "delete",
+        "clear"
+      ],
+      "type": "string"
+    },
+    "BrowserDownloadsOp": {
+      "enum": [
+        "list",
+        "take"
+      ],
+      "type": "string"
+    },
+    "BrowserEvalWorld": {
+      "enum": [
+        "main",
+        "utility"
+      ],
+      "type": "string"
+    },
+    "BrowserHitGuard": {
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "snapshotId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "snapshotId"
+      ],
+      "type": "object"
+    },
+    "BrowserImageFormat": {
+      "enum": [
+        "png",
+        "jpeg"
+      ],
+      "type": "string"
+    },
+    "BrowserInterceptOp": {
+      "enum": [
+        "add",
+        "remove",
+        "list",
+        "clear"
+      ],
+      "type": "string"
+    },
+    "BrowserLeaseSpec": {
+      "properties": {
+        "commandId": {
+          "type": "string"
+        },
+        "ttlMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "commandId",
+        "ttlMs"
+      ],
+      "type": "object"
+    },
+    "BrowserListOp": {
+      "oneOf": [
+        {
+          "enum": [
+            "add",
+            "remove",
+            "list"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Removes every init script of the page (the old init_script `clear`).",
+          "enum": [
+            "clear"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BrowserMailLink": {
+      "properties": {
+        "expiresAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expiresAt",
+        "url"
+      ],
+      "type": "object"
+    },
+    "BrowserNavigateKind": {
+      "enum": [
+        "url",
+        "reload",
+        "back",
+        "forward"
+      ],
+      "type": "string"
+    },
+    "BrowserOpenSpec": {
+      "properties": {
+        "reveal": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reveal"
+      ],
+      "type": "object"
+    },
+    "BrowserPageCloseReason": {
+      "oneOf": [
+        {
+          "enum": [
+            "agent",
+            "turnEnd",
+            "idle"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The page a failed command made, closed when it still holds no document (the host answers `closed: false` for any other page).",
+          "enum": [
+            "discard"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BrowserPageReadKind": {
+      "enum": [
+        "text",
+        "documents",
+        "frames"
+      ],
+      "type": "string"
+    },
+    "BrowserPageReadOptions": {
+      "properties": {
+        "attributes": {
+          "description": "With a `selector`: the attributes of each match to bring back (at most 12; the host's own six when none is named).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "frame": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FrameRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "includeHidden": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "With a `selector`: how many matches to take rows of (the count of all of them is still answered).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxChars": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "description": "Where a text read starts, in UTF-16 units: a text longer than one read returns is read in parts.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "selector": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "BrowserPerformanceOp": {
+      "enum": [
+        "start",
+        "stop",
+        "metrics"
+      ],
+      "type": "string"
+    },
+    "BrowserPointerButton": {
+      "enum": [
+        "left",
+        "right",
+        "middle"
+      ],
+      "type": "string"
+    },
+    "BrowserPointerKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "move",
+            "click",
+            "dblclick",
+            "hover",
+            "down",
+            "up",
+            "wheel",
+            "tap",
+            "dragTo"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A touch drag: a contact at (x, y) moved to (toX, toY) and lifted (`swipeAt` of the touch input driver). Takes `toX` and `toY` like `dragTo`.",
+          "enum": [
+            "swipe"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BrowserScreenshotClip": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/BrowserClipRef"
+        },
+        {
+          "$ref": "#/definitions/BrowserClipRect"
+        }
+      ],
+      "description": "The region a screenshot is cut to: an element a snapshot ref names, or a rectangle in CSS pixels."
+    },
+    "BrowserSignInOp": {
+      "oneOf": [
+        {
+          "description": "Before a click, fill or type is sent.",
+          "enum": [
+            "beforeAction"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "After a command ran: the automatic sign-in, then the linked-identity line.",
+          "enum": [
+            "afterCommand"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BrowserSnapshotMode": {
+      "enum": [
+        "full",
+        "interactive",
+        "query",
+        "viewport"
+      ],
+      "type": "string"
+    },
+    "BrowserStorageArea": {
+      "enum": [
+        "local",
+        "session"
+      ],
+      "type": "string"
+    },
+    "BrowserStorageOp": {
+      "enum": [
+        "get",
+        "set",
+        "remove",
+        "clear"
+      ],
+      "type": "string"
+    },
+    "BrowserSurfaceOp": {
+      "enum": [
+        "reveal",
+        "hide",
+        "handoff"
+      ],
+      "type": "string"
+    },
+    "BrowserTabSelector": {
+      "properties": {
+        "index": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "BrowserTurnOp": {
+      "oneOf": [
+        {
+          "description": "A turn of the session started: the host keeps the session's pages out of reclaim while it is live.",
+          "enum": [
+            "begin"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The session's running turn ended.",
+          "enum": [
+            "end"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The session was released.",
+          "enum": [
+            "forget"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BrowserUploadRoute": {
+      "enum": [
+        "fileInput",
+        "chooser",
+        "drop",
+        "pickerClick"
+      ],
+      "type": "string"
+    },
+    "ComputerApprovalRequestParams": {
+      "description": "Fields every approval request carries.",
+      "properties": {
+        "chain": {
+          "description": "Delegation chain from the surface thread to the asking thread.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "Per-surface presentation order; the lowest is the active card (P §8.5).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "request": true,
+        "requestedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "surfaceThreadId": {
+          "description": "Top-level chat that shows a sub-agent's request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "order",
+        "request",
+        "requestedAt",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "EmulationSpec": {
+      "description": "The overrides of the `emulate` command (`browser/emulation-validation.ts`); the host merges them with the pane viewport.",
+      "properties": {
+        "accuracy": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "colorScheme": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cpuThrottlingRate": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deviceScaleFactor": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "height": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "latitude": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "locale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "longitude": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mobile": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "networkProfile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "orientation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reducedMotion": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "touch": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "userAgent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "width": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FrameRef": {
+      "description": "A frame of a page: a child session and/or a frame id; absent means the main frame.",
+      "properties": {
+        "frameId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HostBrowserCdpSendParams": {
+      "description": "`host/browser/cdp/send`: refused with -32015 for the methods in `BROWSER_ENGINE_CDP_REFUSED`.",
+      "properties": {
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Precondition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "method": {
+          "type": "string"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "params": true,
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeoutMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserCookiesParams": {
+      "description": "`host/browser/cookies`.",
+      "properties": {
+        "cookie": true,
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserCookiesOp"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "urls": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserCredentialsFillParams": {
+      "description": "`host/browser/credentials/fill`: the page is held to `expect` while the password is written.",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Precondition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "account",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserDownloadsParams": {
+      "description": "`host/browser/downloads`.",
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserDownloadsOp"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "since": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserEmulationParams": {
+      "description": "`host/browser/emulation`: `overrides: null` clears them.",
+      "properties": {
+        "overrides": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EmulationSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pageId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserInitScriptsParams": {
+      "description": "`host/browser/initScripts`.",
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserListOp"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserInputBatchParams": {
+      "description": "`host/browser/input/batch`: the steps run in order; the batch stops at a dialog.",
+      "properties": {
+        "edits": {
+          "description": "The steps change what an element holds (a checkbox they click): a batch that completes counts as the agent's edit of the document.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expect": {
+          "$ref": "#/definitions/Precondition"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/definitions/InputStep"
+          },
+          "type": "array"
+        },
+        "stopOnDialog": {
+          "type": "boolean"
+        },
+        "timeoutMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "expect",
+        "pageId",
+        "steps",
+        "stopOnDialog",
+        "timeoutMs"
+      ],
+      "type": "object"
+    },
+    "HostBrowserInterceptParams": {
+      "description": "`host/browser/intercept`.",
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserInterceptOp"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "rule": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InterceptRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserLiveControlParams": {
+      "description": "Params of `host/browser/liveControl` (core → host): a live-view control that is not page input. The page input itself goes as `host/browser/command{action:\"input\"}`. The result is null; a failure is a JSON-RPC error.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/LiveControlKind"
+        },
+        "request": true,
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "request",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageDialogAnswerParams": {
+      "description": "`host/browser/page/dialog/answer`.",
+      "properties": {
+        "accept": {
+          "type": "boolean"
+        },
+        "expect": {
+          "$ref": "#/definitions/Precondition"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "promptText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accept",
+        "expect",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageDomQuietParams": {
+      "description": "`host/browser/page/domQuiet`.",
+      "properties": {
+        "pageId": {
+          "type": "string"
+        },
+        "quietMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "timeoutMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pageId",
+        "quietMs",
+        "timeoutMs"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageEvalParams": {
+      "description": "`host/browser/page/eval`.",
+      "properties": {
+        "awaitPromise": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checkUnchanged": {
+          "description": "The caller holds refs it would keep if the script left the page alone: the host reads the page's observation revision (after a render checkpoint) before and after the script and answers `unchanged`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Precondition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expression": {
+          "type": "string"
+        },
+        "frame": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FrameRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "returnByValue": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeoutMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "world": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserEvalWorld"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "expression",
+        "pageId",
+        "timeoutMs"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageNavigateParams": {
+      "description": "`host/browser/page/navigate`.",
+      "properties": {
+        "expect": {
+          "$ref": "#/definitions/Precondition"
+        },
+        "kind": {
+          "$ref": "#/definitions/BrowserNavigateKind"
+        },
+        "mailLink": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserMailLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "expect",
+        "kind",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageReadParams": {
+      "description": "`host/browser/page/read`.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/BrowserPageReadKind"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserPageReadOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageRenderCheckpointParams": {
+      "description": "`host/browser/page/renderCheckpoint`.",
+      "properties": {
+        "pageId": {
+          "type": "string"
+        },
+        "timeoutMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pageId",
+        "timeoutMs"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageStopParams": {
+      "description": "`host/browser/page/stop`.",
+      "properties": {
+        "pageId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPageSyncParams": {
+      "description": "`host/browser/page/sync`: resync after a seq gap.",
+      "properties": {
+        "pageId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPagesCloseParams": {
+      "description": "`host/browser/pages/close`.",
+      "properties": {
+        "pageId": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/definitions/BrowserPageCloseReason"
+        }
+      },
+      "required": [
+        "pageId",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPagesListParams": {
+      "description": "`host/browser/pages/list`.",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPagesResolveParams": {
+      "description": "`host/browser/pages/resolve` (core to host): the page a session's command works on, opened or adopted when needed.",
+      "properties": {
+        "adopt": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "background": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "lease": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserLeaseSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserOpenSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "tab": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserTabSelector"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPagesSurfaceParams": {
+      "description": "`host/browser/pages/surface`: show, hide or hand off the pane (the host also sends `host/browser/surface`).",
+      "properties": {
+        "op": {
+          "$ref": "#/definitions/BrowserSurfaceOp"
+        },
+        "pageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserPerformanceParams": {
+      "description": "`host/browser/performance`.",
+      "properties": {
+        "categories": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "exportPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserPerformanceOp"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "saveTrace": {
+          "description": "Save the redacted trace in the host's own trace folder (the old `saveTrace`); `export_path` names another absolute folder instead.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserRefCallParams": {
+      "description": "`host/browser/ref/call`: a function called on the element a snapshot ref names.",
+      "properties": {
+        "args": {
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "edits": {
+          "description": "The function writes to the element: unless it throws, refuses (`error`) or answers `unchanged: true`, the host counts the call as the agent's edit of the document.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Precondition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "functionDeclaration": {
+          "type": "string"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "returnByValue": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "snapshotId": {
+          "type": "string"
+        },
+        "timeoutMs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "functionDeclaration",
+        "pageId",
+        "ref",
+        "snapshotId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserRefMintParams": {
+      "description": "`host/browser/ref/mint` (core to host): the refs of the top-document nodes a CSS selector names, on a page whose refs come from the accessibility tree. A node the snapshot lists keeps its ref; any other gets one minted in the host's ref table, bound like a listed one, so `ref/call` and the pointer resolve it the same way.",
+      "properties": {
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Precondition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "description": "More matches than this answer only their count.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "snapshotId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "limit",
+        "pageId",
+        "selector",
+        "snapshotId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserRevisionParams": {
+      "description": "`host/browser/revision`.",
+      "properties": {
+        "pageId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserScreenshotParams": {
+      "description": "`host/browser/screenshot`.",
+      "properties": {
+        "background": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "clip": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserScreenshotClip"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "format": {
+          "$ref": "#/definitions/BrowserImageFormat"
+        },
+        "fullPage": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "quality": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "format",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserSignInParams": {
+      "description": "`host/browser/signIn`. `turn` is the session's running turn (what a sign-in remembers is per turn); `action` and `command` (its `ref`, `target`, `text` and `fields`) go with `beforeAction`; `explicitFill` marks a command that filled a saved account, which no automatic sign-in follows.",
+      "properties": {
+        "action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": true,
+        "explicitFill": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserSignInOp"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "turn": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "pageId",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserSnapshotParams": {
+      "description": "`host/browser/snapshot`.",
+      "properties": {
+        "frame": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FrameRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maxElements": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/definitions/BrowserSnapshotMode"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "textChars": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserStorageParams": {
+      "description": "`host/browser/storage`.",
+      "properties": {
+        "area": {
+          "$ref": "#/definitions/BrowserStorageArea"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserStorageOp"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "area",
+        "op",
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserTurnParams": {
+      "description": "`host/browser/turn`.",
+      "properties": {
+        "aborted": {
+          "description": "The turn ended badly (its pages were released by the engine).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/BrowserTurnOp"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "turn": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostBrowserUploadParams": {
+      "description": "`host/browser/upload`.",
+      "properties": {
+        "expect": {
+          "$ref": "#/definitions/Precondition"
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "receiverKey": {
+          "type": "string"
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/definitions/BrowserUploadRoute"
+        },
+        "snapshotId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "expect",
+        "files",
+        "pageId",
+        "receiverKey",
+        "route"
+      ],
+      "type": "object"
+    },
+    "HostBrowserUploadReceiverParams": {
+      "description": "`host/browser/upload/receiver`: the frame document that would receive an upload now. With a `ref`, the document the element lives in, read from the element itself (the same frame of the same origin and a cross-origin one are told apart; a reload to the same URL is a new document); without one, the document of the picker the page already opened. `key` is what an approval binds and `host/browser/upload` compares again before it dispatches; `url` is what the approval card shows. A document that cannot be identified is a -32000 failure.",
+      "properties": {
+        "expect": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Precondition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageId": {
+          "type": "string"
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshotId": {
+          "description": "The snapshot the ref belongs to; read only with a ref.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pageId"
+      ],
+      "type": "object"
+    },
+    "HostCommandParams": {
+      "description": "Params of `host/browser/command` (core → host): a browser action on the pages of `threadId`, with its input. The host answers with the action's result, which may carry the desktop's `BrowserCommandTiming` as `timing`, or fails it with the JSON-RPC error -32000, whose message is already redacted and whose `data.timing` is the failed command's `BrowserCommandTiming`. Both timings are diagnostics: the core writes them to its agent trace (`browser_timing` rows) and never shows them to the model.",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "input": true,
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "HostComputerAppInputOp": {
+      "description": "What `host/computer/appInput` does.",
+      "enum": [
+        "key",
+        "type",
+        "click",
+        "move",
+        "wheel"
+      ],
+      "type": "string"
+    },
+    "HostComputerAppInputParams": {
+      "description": "Params of `host/computer/appInput` (core -> host): input into one of the desktop's own windows, delivered through its renderer without OS focus or the pointer. The desktop answers -32602 when `windowId` is not app-owned. A member an `op` does not use is absent.",
+      "properties": {
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HostComputerButton"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clicks": {
+          "description": "`click`: 1..=3.",
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dx": {
+          "description": "`wheel`: signed notches.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "dy": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "keys": {
+          "description": "`key`: the normalized chord, e.g. `ctrl+a`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modifiers": {
+          "description": "`wheel`: the modifiers held while it turns, e.g. `ctrl+shift`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/definitions/HostComputerAppInputOp"
+        },
+        "sessionThreadId": {
+          "type": "string"
+        },
+        "text": {
+          "description": "`type`: the text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "windowId": {
+          "type": "string"
+        },
+        "x": {
+          "description": "`click`, `move`, `wheel`: physical pixels relative to the window's bounds.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "y": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "sessionThreadId",
+        "windowId"
+      ],
+      "type": "object"
+    },
+    "HostComputerAppWindowsParams": {
+      "additionalProperties": false,
+      "description": "Params of `host/computer/appWindows` (core -> host): none.",
+      "type": "object"
+    },
+    "HostComputerButton": {
+      "description": "A pointer button.",
+      "enum": [
+        "left",
+        "right",
+        "middle"
+      ],
+      "type": "string"
+    },
+    "HostComputerCaptureParams": {
+      "description": "Params of `host/computer/capture` (core → host): the `capture` command exactly as the loopback bridge was posted it (`computer-bridge/client.mjs`: the host command plus `session_id`).",
+      "properties": {
+        "command": true
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "HostComputerCommandParams": {
+      "description": "Params of `host/computer/command` (core -> host, dual path only): a whole bridge command, as `computer-bridge/client.mjs` posts it. Answered only while the desktop runs the legacy Windows PowerShell host.",
+      "properties": {
+        "command": true,
+        "sessionThreadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "sessionThreadId"
+      ],
+      "type": "object"
+    },
+    "HostComputerCursorPrepareParams": {
+      "description": "Params of `host/computer/cursorPrepare` (core -> host): ready the agent's arrow before the first pointer input of a session. The desktop answers within 750 ms (`overlay/cursor-readiness.ts`); the core waits at most 900 ms and goes on without it.",
+      "properties": {
+        "sessionThreadId": {
+          "type": "string"
+        },
+        "windowId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "x": {
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "sessionThreadId",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "HostComputerDisplaysParams": {
+      "additionalProperties": false,
+      "description": "Params of `host/computer/displays` (core → host): none.",
+      "type": "object"
+    },
+    "HostComputerForegroundLeaseParams": {
+      "description": "Params of `host/computer/foregroundLease` (core → host): one foreground-lock request of a Computer Use helper. Windows lets only a process that may set the foreground take the lock, which while the user works in a EasyHub window is the desktop, so the core relays the request there (`foreground-lock-host.ts` `handle`). A number the op does not use is 0.",
+      "properties": {
+        "action": {
+          "description": "The helper's request in flight that asks, 1..2^31-1.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "answerBy": {
+          "description": "`acquire`: when the helper stops waiting for the answer, in ms on QueryPerformanceCounter.",
+          "format": "double",
+          "type": "number"
+        },
+        "holdMs": {
+          "description": "`acquire`: the longest the lock may be held, 1..1000 ms.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "instance": {
+          "description": "The helper that asks: the core's id for it, never reused (`LeaseWorker.instance`).",
+          "type": "string"
+        },
+        "lease": {
+          "description": "`release`: the lease it ends; 0 when the helper was told none.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "op": {
+          "$ref": "#/definitions/HostComputerLeaseOp"
+        },
+        "seq": {
+          "description": "The ask's number within that request, 1..2^31-1.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action",
+        "answerBy",
+        "holdMs",
+        "instance",
+        "lease",
+        "op",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "HostComputerInternalWindowsParams": {
+      "additionalProperties": false,
+      "description": "Params of `host/computer/internalWindows` (core → host): none.",
+      "type": "object"
+    },
+    "HostComputerLeaseOp": {
+      "description": "What a `host/computer/foregroundLease` request does (`foreground-lock-host.ts` `LeaseThreadRequest`): `acquire` and `release` relay a helper's `@@EASYHUB_FGLOCK@@` line; `gone` says the helper exited, so a lease it holds ends now (`workerGone`).",
+      "enum": [
+        "acquire",
+        "release",
+        "gone"
+      ],
+      "type": "string"
+    },
+    "HostComputerPermissionsParams": {
+      "description": "Params of `host/computer/permissions` (core -> host): `request` asks macOS to show its own prompts (`requestComputerPermissions`) before the grants are read; absent or false only reads.",
+      "properties": {
+        "request": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HostComputerPixelsBackend": {
+      "description": "How the pixels of `host/computer/pixels` are taken.",
+      "enum": [
+        "screen",
+        "app_owned",
+        "composited"
+      ],
+      "type": "string"
+    },
+    "HostComputerPixelsFormat": {
+      "description": "The encoding of `host/computer/pixels`.",
+      "enum": [
+        "jpeg",
+        "png"
+      ],
+      "type": "string"
+    },
+    "HostComputerPixelsParams": {
+      "description": "Params of `host/computer/pixels` (core -> host): one capture, encoded by the desktop, which uploads the bytes with `blob/put` before it answers. Replaces `host/computer/capture` for display and app-owned pixels. Errors are -32000 with `data.code` `computer_capture_unavailable`, `computer_capture_permission` or `computer_window_gone`.",
+      "properties": {
+        "backend": {
+          "$ref": "#/definitions/HostComputerPixelsBackend"
+        },
+        "format": {
+          "$ref": "#/definitions/HostComputerPixelsFormat"
+        },
+        "maxHeight": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxWidth": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "quality": {
+          "description": "1..=100.",
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HostComputerPixelsRegion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The part of the display to capture, in physical pixels of the screen (the display's origin included): the core's display zoom asks for the region at full resolution and answers `source` with the rectangle delivered, which must equal the region. Absent = the whole display (g25-fu-cu-b, s3-10)."
+        },
+        "sessionThreadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/definitions/HostComputerPixelsTarget"
+        }
+      },
+      "required": [
+        "backend",
+        "format",
+        "maxWidth",
+        "quality",
+        "target"
+      ],
+      "type": "object"
+    },
+    "HostComputerPixelsRegion": {
+      "description": "A rectangle of a display in physical pixels of the screen.",
+      "properties": {
+        "height": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "x": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "y": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "height",
+        "width",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "HostComputerPixelsTarget": {
+      "description": "What `host/computer/pixels` captures, by `kind`.",
+      "oneOf": [
+        {
+          "description": "A display to capture: by id, by index, or (both absent) the primary one.",
+          "properties": {
+            "displayId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "index": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "display"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A window to capture, named as the helper names windows (`hwnd:0x..`, `cg:<n>`, `x11:0x..`).",
+          "properties": {
+            "kind": {
+              "enum": [
+                "window"
+              ],
+              "type": "string"
+            },
+            "windowId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "windowId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HostComputerPointerFeedbackParams": {
+      "description": "Params of `host/computer/pointerFeedback` (core → host): a helper's pointer progress, which the overlay draws as the agent's arrow. Each event is a `@@EASYHUB_POINTER@@` line the core checked against the request it belongs to (`worker-pool.ts` `reportPointerProgress`). The host answers `null`.",
+      "properties": {
+        "events": {
+          "description": "In the helper's order, each with what `publishPointerProgress` takes: `x`, `y`, `held`, `phase`, `mode` and `windowId`.",
+          "items": true,
+          "type": "array"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "events",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostComputerProcessFateParams": {
+      "description": "Params of `host/computer/processFate` (core -> host): the OS's answer about one process on the desktop's machine, read by the desktop's own computer host, so the core can bind a saved-login owner to its process when the desktop runs the commands. `created` is the process's creation time (a FILETIME as decimal text; empty: whichever process has `pid` now).",
+      "properties": {
+        "created": {
+          "type": "string"
+        },
+        "pid": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "created",
+        "pid"
+      ],
+      "type": "object"
+    },
+    "HostComputerRevokeScopesParams": {
+      "description": "Params of `host/computer/revokeScopes` (core -> host): automation scopes Computer Use switched off has revoked. Every other `host/computer/*` request of a session names its scope as `automationScope` (a whole number); the desktop keeps a revocable context per scope and connection, commits its effects under it, and answers this once its contexts of `scopes` refuse every effect. A revoked scope never holds again; one first named here is born revoked.",
+      "properties": {
+        "scopes": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "scopes"
+      ],
+      "type": "object"
+    },
+    "HostFileSnapshotParams": {
+      "description": "Params of `host/capture/fileSnapshot` (core → host). The core has already confined the path.",
+      "properties": {
+        "grant": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "rel": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rel",
+        "root"
+      ],
+      "type": "object"
+    },
+    "HostFilesTrashItemParams": {
+      "description": "Params of `host/files/trashItem` (core → host): the absolute path the core has already confined.",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "HostNotificationStatusParams": {
+      "additionalProperties": false,
+      "description": "Params of `host/notification/status` (core → host): none.",
+      "type": "object"
+    },
+    "HostSystemProxyResolveParams": {
+      "properties": {
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "HostUpdateCommandParams": {
+      "description": "Params of `host/update/command` (core → host).",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/UpdaterAction"
+        },
+        "confirmed": {
+          "description": "Node's `updaterInstall` argument `args[0]`: the user confirmed the install.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "HostVisualizeCommandParams": {
+      "description": "Params of `host/visualize/command` (core → host): the loopback bridge's request body. The result is the service's object (`{text, tabs?, path?, …}`), `null` when it returns nothing (`visualizeCommand`: `(await visualize.command(…)) ?? null`).",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/VisualizeAction"
+        },
+        "callId": {
+          "description": "An `open`'s tool call id; the desktop keeps it with the tab it reveals so the turn's end names opens whose tab is gone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "input": true,
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "cwd",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "HostWindowCloseParams": {
+      "description": "`host/window/close`.",
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "connectionId"
+      ],
+      "type": "object"
+    },
+    "HostWindowFocusParams": {
+      "description": "`host/window/focus`; `connectionId` `local` is the main window.",
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "connectionId"
+      ],
+      "type": "object"
+    },
+    "HostWindowKind": {
+      "enum": [
+        "ssh"
+      ],
+      "type": "string"
+    },
+    "HostWindowOpenParams": {
+      "description": "`host/window/open`: opens (or focuses) the window of a server.",
+      "properties": {
+        "connectionId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/HostWindowKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "windowToken": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "connectionId",
+        "kind",
+        "name"
+      ],
+      "type": "object"
+    },
+    "InputStep": {
+      "description": "One step of `host/browser/input/batch`, by `op`.",
+      "oneOf": [
+        {
+          "properties": {
+            "delayMs": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "op": {
+              "enum": [
+                "type"
+              ],
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "enum": [
+                "insertText"
+              ],
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "op": {
+              "enum": [
+                "press"
+              ],
+              "type": "string"
+            },
+            "repeat": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "key",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "button": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrowserPointerButton"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "deltaX": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "deltaY": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "hitGuard": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrowserHitGuard"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "$ref": "#/definitions/BrowserPointerKind"
+            },
+            "modifiers": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "op": {
+              "enum": [
+                "pointer"
+              ],
+              "type": "string"
+            },
+            "toX": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "toY": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "x": {
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "op",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InterceptRule": {
+      "description": "One intercept rule (`browser/intercept.ts` `BrowserInterceptRule`); `id` and `hits` are the host's, absent on an `add`.",
+      "properties": {
+        "abort": {
+          "default": false,
+          "type": "boolean"
+        },
+        "body": {
+          "default": "",
+          "type": "string"
+        },
+        "hits": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "resourceTypes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    },
+    "LiveControlKind": {
+      "description": "What `host/browser/liveControl` carries to the viewed page.",
+      "oneOf": [
+        {
+          "description": "A phone's `resize-request`: `request` is its `resize` object (`{mode: \"page\"}` or `{mode: \"fit-client\", cssWidth, cssHeight, deviceScaleFactor}`); the host resizes the page (Node's `remote.resize(sessionId, request)`).",
+          "enum": [
+            "resize"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A phone's `ready.videoLimit`: `request` is `{maxWidth, maxHeight}`; the host may capture larger than its frame bound, up to it, and lock a new geometry (Node's `remote.widenVideo(sessionId, limit)`).",
+          "enum": [
+            "videoLimit"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ModelProxyExecuteParams": {
+      "description": "Server core → a connection with `capabilities.modelProxy`: run one model call with this machine's accounts. Completion is the response; losing the connection resolves the call `cancelled`.",
+      "properties": {
+        "call": {
+          "$ref": "#/definitions/ProxyCall"
+        }
+      },
+      "required": [
+        "call"
+      ],
+      "type": "object"
+    },
+    "PermissionsRequestParams": {
+      "description": "Fields every approval request carries.",
+      "properties": {
+        "chain": {
+          "description": "Delegation chain from the surface thread to the asking thread.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "Per-surface presentation order; the lowest is the active card (P §8.5).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "request": true,
+        "requestedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "scopes": {
+          "description": "Offered permission scopes.",
+          "items": true,
+          "type": "array"
+        },
+        "surfaceThreadId": {
+          "description": "Top-level chat that shows a sub-agent's request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "order",
+        "request",
+        "requestedAt",
+        "scopes",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "Precondition": {
+      "description": "The page state a mutating call was decided against; the host checks it synchronously right before the CDP send and refuses with -32010 when it no longer holds.",
+      "properties": {
+        "childSessions": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "documentId": {
+          "type": "string"
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receiverKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshotId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "documentId"
+      ],
+      "type": "object"
+    },
+    "ProxyAccountRouting": {
+      "properties": {
+        "accountId": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "sessionAccountId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accountId",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "ProxyBinary": {
+      "description": "A file part's bytes. The sender's attachment-store reference means nothing on the PC, so it is never carried: the sender inlines the bytes (under its byte budget), and a reference that stays travels as `unavailable`.",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "base64"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "unavailable"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyCacheTier": {
+      "enum": [
+        "tier3",
+        "env"
+      ],
+      "type": "string"
+    },
+    "ProxyCall": {
+      "description": "What the remote runtime asks of the PC's providers (`ModelProxyProvider`, `quota-reading.mjs:93`, `loadModelProxyProviderConfig`).",
+      "oneOf": [
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "send"
+              ],
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/definitions/ProxyRequest"
+            }
+          },
+          "required": [
+            "method",
+            "provider",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A send whose transcript a session of the server owns: the PC posts each attempt only as that owner judges it, asking with [`ProxyEvent::TailAsk`] immediately before the POST and returning its usage with [`ProxyEvent::TailSettle`]; the owner answers each ask with `model/proxy/tail`. A PC that does not know this call never claims it.",
+          "properties": {
+            "method": {
+              "enum": [
+                "sessionSend"
+              ],
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/definitions/ProxyRequest"
+            }
+          },
+          "required": [
+            "method",
+            "provider",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`listModels`; `refresh` re-reads the provider first (`_refreshModelCache`).",
+          "properties": {
+            "method": {
+              "enum": [
+                "listModels"
+              ],
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "refresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "method",
+            "provider",
+            "refresh"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "quotaUsable"
+              ],
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "method",
+            "model",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "context": {
+              "$ref": "#/definitions/ProxyRouteContext"
+            },
+            "method": {
+              "enum": [
+                "resolveWireRoute"
+              ],
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "context",
+            "method",
+            "model",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "providerConfig"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyContent": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/definitions/ProxyPart"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "ProxyDocument": {
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "base64"
+              ],
+              "type": "string"
+            },
+            "mediaType": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "kind",
+            "mediaType"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "text"
+              ],
+              "type": "string"
+            },
+            "mediaType": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "data",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": true,
+            "kind": {
+              "enum": [
+                "content"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "content",
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyEffortProjection": {
+      "properties": {
+        "initialEffort": {
+          "type": "string"
+        },
+        "updates": {
+          "description": "`(message index, effort)` pairs; a JSON object would key them by text.",
+          "items": {
+            "items": [
+              {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "initialEffort",
+        "updates"
+      ],
+      "type": "object"
+    },
+    "ProxyHostedTool": {
+      "oneOf": [
+        {
+          "properties": {
+            "allowedDomains": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "contextSize": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "includeSources": {
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "webSearch"
+              ],
+              "type": "string"
+            },
+            "maxUses": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "toolType": {
+              "type": "string"
+            },
+            "userLocation": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ProxyLocation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "allowedDomains",
+            "includeSources",
+            "kind",
+            "toolType"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyImage": {
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "base64"
+              ],
+              "type": "string"
+            },
+            "mimeType": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "kind",
+            "mimeType"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "url"
+              ],
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "fileId"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyLocation": {
+      "properties": {
+        "city": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "country": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProxyMessage": {
+      "properties": {
+        "accountRouting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyAccountRouting"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The account that served this answer, as the server kept it from the run's `accountRouting` event (Node `providerMetadata.accountRouting`): the PC's pool reads it back from the history to keep the conversation on that account."
+        },
+        "assistantBlocks": true,
+        "cacheTier": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyCacheTier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "$ref": "#/definitions/ProxyContent"
+        },
+        "isError": {
+          "type": "boolean"
+        },
+        "nativeToolSearch": true,
+        "phase": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyPhase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt": {
+          "default": false,
+          "description": "The user's words that open a turn. `source` then says `steering`, all a peer that predates this field reads: steering keeps the words out of a tool result as well.",
+          "type": "boolean"
+        },
+        "providerReplay": {
+          "items": {
+            "$ref": "#/definitions/ProxyReplay"
+          },
+          "type": "array"
+        },
+        "role": {
+          "$ref": "#/definitions/ProxyRole"
+        },
+        "sentRequestTail": {
+          "default": false,
+          "description": "The message a cut request ended with (`meta.sentRequestTail`): an Anthropic wire keeps what follows it out of it. A peer that predates this field reads none.",
+          "type": "boolean"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyMessageSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thinkingBlocks": true,
+        "toolCallId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolCalls": {
+          "items": {
+            "$ref": "#/definitions/ProxyToolCall"
+          },
+          "type": "array"
+        },
+        "turnReminder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "typed": {
+          "default": false,
+          "description": "A person typed this message, as its submission recorded (`meta.transcript.typed`). A peer that predates this field reads none.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content",
+        "isError",
+        "providerReplay",
+        "role",
+        "toolCalls"
+      ],
+      "type": "object"
+    },
+    "ProxyMessageSource": {
+      "enum": [
+        "steering",
+        "streamCutRecovery",
+        "tailReminder"
+      ],
+      "type": "string"
+    },
+    "ProxyOptions": {
+      "description": "`RequestOptions` field for field. The connection scope and the model's output ceiling are the PC's to derive, so they are not carried.",
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effortProjection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyEffortProjection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fast": {
+          "type": "boolean"
+        },
+        "forkedTransportScope": {
+          "default": false,
+          "description": "The server forked this request from a session (a side question) and gave it a transport scope of its own (`options.transportScope`). Its string means nothing on this PC, which allocates a scope for the request and releases it when the request ends.",
+          "type": "boolean"
+        },
+        "hostedTools": {
+          "items": {
+            "$ref": "#/definitions/ProxyHostedTool"
+          },
+          "type": "array"
+        },
+        "iteration": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "maxOutputTokensOverride": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "modelParameters": true,
+        "parallelToolCalls": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "parentSessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "promptCacheKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "promptCacheScope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "providerState": true,
+        "requestKind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sharedCachePrefixCount": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "temperature": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "thread": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProxyThread"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "toolChoice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verbosity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xaiApiMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xaiResponsesCacheScope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "xaiResponsesTransport": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "fast",
+        "hostedTools",
+        "iteration"
+      ],
+      "type": "object"
+    },
+    "ProxyPart": {
+      "oneOf": [
+        {
+          "properties": {
+            "cacheControl": true,
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "text"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "source": {
+              "$ref": "#/definitions/ProxyImage"
+            },
+            "type": {
+              "enum": [
+                "image"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "filename": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/definitions/ProxyBinary"
+            },
+            "type": {
+              "enum": [
+                "file"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "mimeType",
+            "source",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "source": {
+              "$ref": "#/definitions/ProxyDocument"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "document"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProxyPhase": {
+      "enum": [
+        "commentary",
+        "finalAnswer"
+      ],
+      "type": "string"
+    },
+    "ProxyReplay": {
+      "properties": {
+        "items": true,
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "items",
+        "owner"
+      ],
+      "type": "object"
+    },
+    "ProxyRequest": {
+      "properties": {
+        "messages": {
+          "items": {
+            "$ref": "#/definitions/ProxyMessage"
+          },
+          "type": "array"
+        },
+        "model": {
+          "type": "string"
+        },
+        "options": {
+          "$ref": "#/definitions/ProxyOptions"
+        },
+        "tools": {
+          "items": {
+            "$ref": "#/definitions/ProxyTool"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "messages",
+        "model",
+        "options",
+        "tools"
+      ],
+      "type": "object"
+    },
+    "ProxyRole": {
+      "enum": [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "developer"
+      ],
+      "type": "string"
+    },
+    "ProxyRouteContext": {
+      "properties": {
+        "agent": {
+          "description": "An agent/tool session, or a send carrying tools.",
+          "type": "boolean"
+        },
+        "legacy": {
+          "default": false,
+          "description": "A session that predates the wire table (`model-proxy-provider.mjs:193`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    },
+    "ProxyThread": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "turn": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "window"
+      ],
+      "type": "object"
+    },
+    "ProxyTool": {
+      "properties": {
+        "deferLoading": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "inputSchema": true,
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "deferLoading",
+        "description",
+        "inputSchema",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProxyToolCall": {
+      "properties": {
+        "arguments": true,
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nativeType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "arguments",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "format": "int64",
+          "type": "integer"
+        }
+      ]
+    },
+    "ScreenIndicatorParams": {
+      "additionalProperties": false,
+      "description": "Params of `host/screen/indicator` (core to desktop): one session's place on the pill. `screen_id` names the session (one per display) and is the key of its later `update` and `hide`; `client_label` and `controlling` are absent on `hide`.",
+      "properties": {
+        "clientLabel": {
+          "description": "The phone's name, shown as the pill's tooltip.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "controlling": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "screenId": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/ScreenIndicatorState"
+        }
+      },
+      "required": [
+        "screenId",
+        "state"
+      ],
+      "type": "object"
+    },
+    "ScreenIndicatorState": {
+      "description": "What the pill does for one session.",
+      "oneOf": [
+        {
+          "description": "The session started: the phone joins the pill (the pill appears when it is the first).",
+          "enum": [
+            "show"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The phone's label changed, or it now views rather than controls (the pill tells neither apart).",
+          "enum": [
+            "update"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The session ended: the phone leaves the pill (the pill goes when it is the last).",
+          "enum": [
+            "hide"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ToolApprovalKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "shell",
+            "patch",
+            "mcp",
+            "builtin",
+            "outbound"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Human-in-the-loop gate (R41): response values of `ToolApprovalDecision.response`.",
+          "enum": [
+            "humanGate"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ToolApprovalRequestParams": {
+      "description": "Fields every approval request carries.",
+      "properties": {
+        "chain": {
+          "description": "Delegation chain from the surface thread to the asking thread.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/ToolApprovalKind"
+        },
+        "order": {
+          "description": "Per-surface presentation order; the lowest is the active card (P §8.5).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "request": {
+          "description": "The card content (tool input, editable fields, reason)."
+        },
+        "requestedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "surfaceThreadId": {
+          "description": "Top-level chat that shows a sub-agent's request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "order",
+        "request",
+        "requestedAt",
+        "threadId",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "UpdaterAction": {
+      "enum": [
+        "check",
+        "install"
+      ],
+      "type": "string"
+    },
+    "UserInputRequestParams": {
+      "description": "Fields every approval request carries.",
+      "properties": {
+        "chain": {
+          "description": "Delegation chain from the surface thread to the asking thread.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "Per-surface presentation order; the lowest is the active card (P §8.5).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "questions": {
+          "description": "`ask_user` questions (including room hand-off questions).",
+          "items": true,
+          "type": "array"
+        },
+        "requestedAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "surfaceThreadId": {
+          "description": "Top-level chat that shows a sub-agent's request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "order",
+        "questions",
+        "requestedAt",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "VisualizeAction": {
+      "description": "The visualize service's actions (`host/visualize/command`).",
+      "enum": [
+        "open",
+        "close",
+        "annotate",
+        "capture",
+        "export",
+        "check",
+        "inspect",
+        "act"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Request from the core to a client.",
+  "oneOf": [
+    {
+      "description": "Every tool approval, including human gates (`kind: humanGate`).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "item/tool/requestApproval"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ToolApprovalRequestParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "`ask_user` questions, including room hand-off questions.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "item/tool/requestUserInput"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/UserInputRequestParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "item/permissions/requestApproval"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/PermissionsRequestParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Raised by the core's browser policy; any eligible client presents it.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "item/browser/requestApproval"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/BrowserApprovalRequestParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "PC access for computer use.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "item/computer/requestApproval"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ComputerApprovalRequestParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "`browser` / `browser_devtools` tool actions and UI browser commands.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/command"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostCommandParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A phone's live-view resize or video limit for a viewed browser page.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/liveControl"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserLiveControlParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The page a session's command works on, opened or adopted when needed.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/pages/resolve"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPagesResolveParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The pages of a session.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/pages/list"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPagesListParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Close a page.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/pages/close"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPagesCloseParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Show, hide or hand off the pane of a session.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/pages/surface"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPagesSurfaceParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Navigate a page (url, reload, back, forward).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/navigate"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageNavigateParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Stop a page's loading.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/stop"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageStopParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Evaluate an expression in a page or frame.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/eval"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageEvalParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Read a page's text, documents or frames.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/read"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageReadParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Wait for a page's next render.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/renderCheckpoint"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageRenderCheckpointParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Wait until a page's DOM stopped changing.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/domQuiet"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageDomQuietParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Answer the dialog a page is blocked on.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/dialog/answer"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageDialogAnswerParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Resync a page's facts and console floor after a seq gap.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/page/sync"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPageSyncParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The accessibility snapshot of a page.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/snapshot"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserSnapshotParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The observation revision of a page now (the DOM-change counter summed over its frames), read without a snapshot.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/revision"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserRevisionParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Call a function on the element a snapshot ref names.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/ref/call"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserRefCallParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Mint refs for the nodes a CSS selector names in the top document.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/ref/mint"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserRefMintParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Dispatch a batch of keyboard and pointer steps.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/input/batch"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserInputBatchParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Capture a page.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/screenshot"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserScreenshotParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Send an allowlisted CDP command through the host's fenced executor.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/cdp/send"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserCdpSendParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Read or change a page's cookies.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/cookies"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserCookiesParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Read or change a page's local or session storage.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/storage"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserStorageParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Add, remove or list scripts run on every new document.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/initScripts"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserInitScriptsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Add, remove or list request intercept rules.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/intercept"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserInterceptParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Start or stop a performance trace, or read metrics.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/performance"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserPerformanceParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Set or clear a page's emulation overrides (the host owns the Emulation domain).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/emulation"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserEmulationParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "List or take a session's downloads.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/downloads"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserDownloadsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Put files into a file input, chooser, drop target or picker.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/upload"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserUploadParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The frame document an upload would land in now: the one the ref's element lives in, or the picker the page already opened (no ref).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/upload/receiver"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserUploadReceiverParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The sign-in state the desktop keeps for the page: before a click, fill or type it notes the field the agent names (provider sign-in), and after a command it signs in with a saved login when the page asks for one and answers the note, and the identity line a provider flow last used.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/signIn"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserSignInParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "`fill` with a saved account: the desktop writes the stored login's password into the page and answers whether the form took it.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/credentials/fill"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserCredentialsFillParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A session's turn ended, or the session was released: the desktop drops what it remembered of them.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/browser/turn"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostBrowserTurnParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "One phone's screen session on the on-PC pill: shown, relabelled or hidden. The desktop keeps one pill for every active phone (screenId keys the session).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/screen/indicator"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ScreenIndicatorParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Computer Use screen capture, taken and encoded by the desktop's computer host.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/capture"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerCaptureParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The displays of this PC as the computer host reports them.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/displays"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerDisplaysParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Computer Use helper's foreground-lock request, relayed to the desktop that owns the lease.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/foregroundLease"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerForegroundLeaseParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The desktop's own Computer Use windows, which the core leaves out of every window list.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/internalWindows"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerInternalWindowsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Computer Use helper's pointer progress, for the overlay's arrow.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/pointerFeedback"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerPointerFeedbackParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A Computer Use capture, encoded by the desktop and uploaded with blob/put.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/pixels"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerPixelsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The desktop's own windows a session may read and drive.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/appWindows"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerAppWindowsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Input into one of the desktop's own windows through its renderer.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/appInput"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerAppInputParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Ready the agent's arrow (answered within 750 ms).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/cursorPrepare"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerCursorPrepareParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The OS grants the desktop reads.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/permissions"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerPermissionsParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The OS's answer about one process, read by the desktop's own computer host (a saved-login owner's pid proof).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/processFate"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerProcessFateParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Revokes automation scopes Computer Use switched off revoked; answered once the desktop refuses their effects.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/revokeScopes"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerRevokeScopesParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A whole bridge command for the legacy Windows PowerShell host (dual path only).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/computer/command"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostComputerCommandParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/visualize/command"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostVisualizeCommandParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/systemProxy/resolve"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostSystemProxyResolveParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "This PC's notification support and system idle time, which decides whether paired devices hold their pushes (Node's host method `notificationStatus`).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/notification/status"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostNotificationStatusParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/update/command"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostUpdateCommandParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/capture/fileSnapshot"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostFileSnapshotParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The OS trash is the desktop window's (Node's `trashItem` host request).",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/files/trashItem"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostFilesTrashItemParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Opens (or focuses) the window of a server (`showConnectionWindow`); `opened` is false when the window could not be made.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/window/open"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostWindowOpenParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Closes the window of a server.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/window/close"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostWindowCloseParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Shows and focuses a window, and with `sessionId` the session in it; `local` is the main window.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "host/window/focus"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/HostWindowFocusParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A server core's model call executed with this machine's accounts.",
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "model/proxy/execute"
+          ],
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ModelProxyExecuteParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ServerRequest"
+}

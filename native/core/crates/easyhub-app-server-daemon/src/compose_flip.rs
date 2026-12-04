@@ -1,0 +1,6472 @@
+//! The real core `compose()` builds in place of `MockCore` (the "flip").
+//!
+//! Order matters: the session directory is built last (`TurnPath::new`) but many earlier parts
+//! need it, so they read it through [`LateDirectory`] and it is bound once at the end.
+
+use easyhub_rt::LaneToken;
+use std::sync::Arc;
+
+use easyhub_core::run_host::compose_parts::{
+    self, ConfigHostsIn, EarlyIn, LateDirectory, LateHeaders, LateThreads, Owed, ReadyIn, early_rows, pending_rows, ready_rows, secret_input, turn_path_parts,
+};
+use easyhub_core::run_host::process::{ProcessInputs, ProcessServices};
+use easyhub_core::run_host::turn_path::TurnPath;
+use easyhub_core_base::state::StateRuntime;
+use easyhub_core_config::config::{Config, ConfigLanes};
+
+use crate::compose::{ComposeError, Models, stop_part};
+use crate::compose_core::{McpParts, PolicyParts, build_mcp, build_policy};
+use crate::compose_domains::{
+    DomainInputs, DomainPaths, DomainSeams, OpScopeSource, PluginSeams, PostSeams, build_local_provider, compose_domains_post, compose_domains_pre,
+};
+use crate::compose_legacy::{
+    LEGACY_ROUTINES_DB_WAIT, carry_over_legacy_deliveries, carry_over_legacy_routines, legacy_deliveries_marker, legacy_routines_marker, old_cluster_present,
+};
+use crate::compose_mcp::{AgentSeams, McpInputs, SetupSeams, build_agents, mcp_services};
+
+/// A named stop step.
+pub type StopStep = (&'static str, std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>);
+
+/// The agent index's writer stops (daemon.mjs: `canonicalAgentControl.dispose`, then `drainProcessWrites` ->
+/// `flushAllIndexWrites`, before the statusline routes drain): its producers have ended with the session directory, so admission
+/// is sealed, every write accepted before that is put and every session's task joined, while the core state it writes is still open.
+/// The rows the sessions' closes released were put before the threads stopped (`SessionDirectory::set_row_writes`). A write that was
+/// refused is logged as Node logs it and the stop goes on. The step ends with the stop's own budget (the release supervises every stop
+/// step), as Node's shutdown budget bounds its drain.
+pub(crate) fn workers_step(workers: Arc<easyhub_core_session::session::agent_registry::StoreWorkers>, log: crate::daemon_log::DaemonLog) -> StopStep {
+    (
+        "agent index",
+        Box::pin(async move {
+            if let Err(error) = workers.shutdown().await {
+                log.log(&format!("agent index drain failed: {error}"));
+            }
+        }),
+    )
+}
+
+/// Where the boot retirement reads the shipped files (`defaults/shipped-history.json`, skills, agents, ...): the one root every reader of
+/// the shipped files uses, `EASYHUB_ROOT` or else `<package>/src`. A packaged desktop sets `EASYHUB_ROOT` to the unpacked tree, as the
+/// archive itself cannot be read as files.
+pub(crate) fn retirement_paths(
+    package_root: &std::path::Path,
+    data_dir: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> easyhub_core_config::workflow::WorkflowPaths {
+    easyhub_core_config::workflow::WorkflowPaths { root: easyhub_store::paths::Paths::plugin_root_of(package_root, env), data: data_dir.to_path_buf() }
+}
+
+/// The configuration file of the data directory the core is composed over (`configPath()` of `shared/config.mjs`, which reads
+/// `EASYHUB_DATA_DIR` when it is called: the core's data directory is the one it was started with).
+pub(crate) fn config_file(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(easyhub_core_config::user_data::CONFIG_FILE)
+}
+
+/// The recorded task folder, when it is an absolute path. A blank or relative value is not a folder
+/// this process can own, so the default applies.
+fn recorded_task_workspace(recorded: Option<serde_json::Value>) -> Option<std::path::PathBuf> {
+    let recorded = recorded?;
+    let path = std::path::Path::new(recorded.as_str()?.trim());
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
+/// `promptConfigSlice(config)` (`prompt-settings.mjs:36`) over the whole in-memory config: `??` falls through on `null`/absent only.
+fn prompt_config_slice(root: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let agent = root.get("agent").and_then(serde_json::Value::as_object);
+    let pick = |key: &str, with_agent: bool| {
+        let own = root.get(key).filter(|v| !v.is_null());
+        let from_agent = || agent.and_then(|a| a.get(key)).filter(|v| !v.is_null());
+        own.or_else(|| if with_agent { from_agent() } else { None }).cloned().unwrap_or(serde_json::Value::Null)
+    };
+    serde_json::json!({ "outputStyle": pick("outputStyle", false), "profile": pick("profile", true), "instructionFiles": pick("instructionFiles", true) })
+}
+
+/// The tracked secret store whose keychain failures raise the `secret-storage-failed` desktop notice (`keychain-cjs.cjs` `_noticeSecretStoreFailure` →
+/// `raiseDesktopNotice('secret-storage', 'secret-storage-failed')`), through the `notice` section.
+fn tracked_secret_store(
+    io: easyhub_rt::DurabilityIo,
+    data_dir: &std::path::Path,
+    notices: &Arc<easyhub_core_domains::notify::desktop_notice::DesktopNotices>,
+) -> (Arc<dyn easyhub_secrets::SecretStore>, Arc<easyhub_secrets::StatusTracker>) {
+    easyhub_secrets::default_store_with_status(io, data_dir, notices.secret_storage_failed())
+}
+
+/// `builtinSkillNamesFor` (`turn-tool-cards.mjs:39-55`): the built-in skills' names, trimmed and lower-cased, from the skill catalog's current list. The read is sync (a live
+/// turn asks while it commits a batch), so it takes the catalog's cached list; a cold or stale list is `None` ("the status could not be read"), as the trait says.
+pub struct CatalogBuiltinSkills(pub Arc<easyhub_mcp::skill_catalog::SkillCatalog>);
+
+impl easyhub_core_session::session::BuiltinSkills for CatalogBuiltinSkills {
+    fn names(&self) -> Option<std::collections::HashSet<String>> {
+        self.0.cached().map(|skills| {
+            skills.iter().filter(|skill| skill.source == easyhub_mcp::skills::SkillSource::Builtin).map(|skill| skill.name.trim().to_lowercase()).collect()
+        })
+    }
+}
+
+/// The connection table as the terminal reveal's audience on the app feed.
+struct OutgoingAudience(Arc<easyhub_app_server::Outgoing>);
+
+impl easyhub_core_session::session::terminal_host::AppFeedAudience for OutgoingAudience {
+    fn audience(&self) -> Vec<easyhub_core_session::session::terminal_host::Audience> {
+        self.0.app_feed_audience().into_iter().map(|(id, relay, window)| easyhub_core_session::session::terminal_host::Audience { id, relay, window }).collect()
+    }
+}
+
+/// The connection table as the setup requests' view of the Desktop windows.
+struct OutgoingWindows(Arc<easyhub_app_server::Outgoing>);
+
+fn setup_host_request(request_id: &str) -> serde_json::Value {
+    let params = easyhub_app_protocol::v2::thread::SetupHostRequestParams { id: request_id.to_owned() };
+    serde_json::to_value(params).expect("setup request params serialize")
+}
+
+const SETUP_HOST_REQUEST: easyhub_core_api::ids::Method = easyhub_core_api::ids::Method("setup/hostRequest");
+
+impl easyhub_core_session::session::setup_ui::DesktopWindows for OutgoingWindows {
+    fn tell(&self, request_id: &str) -> Vec<easyhub_core_api::ids::ConnectionId> {
+        self.0.notify_desktop_windows(SETUP_HOST_REQUEST, &setup_host_request(request_id))
+    }
+    fn tell_one(&self, window: easyhub_core_api::ids::ConnectionId, request_id: &str) -> bool {
+        easyhub_core_api::ConnectionNotifier::notify(&*self.0, window, SETUP_HOST_REQUEST, setup_host_request(request_id)).is_ok()
+    }
+    fn holders(&self, thread: &easyhub_protocol::ThreadId) -> Vec<easyhub_core_api::ids::ConnectionId> {
+        self.0.desktop_windows_on(thread)
+    }
+}
+
+/// The setup requests told of each desktop window that joins the app feed's audience.
+struct SetupWindowHook(Arc<easyhub_core_agents::setup::SetupRequests>);
+
+impl easyhub_app_server::WindowHook for SetupWindowHook {
+    fn window_live(&self, connection: easyhub_core_api::ids::ConnectionId) {
+        self.0.window_opened(connection);
+    }
+}
+
+/// The host's catalog for the grants and downloads a paired phone holds: whether a session is still in it (`SqliteStore::summary`: a
+/// deleted session, or one whose log has no readable frame, has no row), the row of one, and the file the media store has for an asset.
+struct CatalogSessions {
+    sessions: Arc<easyhub_store::sqlite::SqliteStore>,
+    media: Arc<easyhub_services::media::MediaStore>,
+}
+
+/// The first-start downloads of the memory runtime as desktop notices (key `memory-runtime:<stage>`, code `memory-runtime-preparing`, param `stage`):
+/// raised by the first bytes of a download and removed when it ends, so the desktop shows "setting up" once per download and the first start does not look hung.
+struct MemoryStartNotices {
+    notices: Arc<easyhub_core_domains::notify::desktop_notice::DesktopNotices>,
+}
+
+impl MemoryStartNotices {
+    const DATABASE: &'static str = "database";
+    const EMBEDDING: &'static str = "embedding";
+
+    fn new(notices: Arc<easyhub_core_domains::notify::desktop_notice::DesktopNotices>) -> Arc<Self> {
+        Arc::new(Self { notices })
+    }
+
+    fn key(stage: &str) -> String {
+        format!("memory-runtime:{stage}")
+    }
+
+    fn raise(&self, stage: &'static str) {
+        self.notices.raise(&Self::key(stage), "memory-runtime-preparing", &[("stage", stage)]);
+    }
+
+    fn clear(&self, stage: &'static str) {
+        self.notices.clear(&Self::key(stage));
+    }
+
+    /// The sink of a download of `stage`: its bytes raise the notice.
+    fn sink(self: &Arc<Self>, stage: &'static str) -> easyhub_services::model_install::ProgressSink {
+        let notices = self.clone();
+        Arc::new(move |_progress| notices.raise(stage))
+    }
+
+    /// The embedding model's install ends (done, failed or cancelled) when its provider ticks with no install running: the notice goes then.
+    fn follow_embedding_install(
+        self: &Arc<Self>,
+        provider: Arc<easyhub_services::memory::embed::provider::EmbeddingProvider>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let notices = self.clone();
+        let mut ticks = provider.tick().subscribe();
+        drop(easyhub_rt::spawn("memory-embedding-install-notice", easyhub_rt::TaskClass::Work, async move {
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    changed = ticks.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if !provider.is_installing() {
+                            notices.clear(Self::EMBEDDING);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+}
+
+/// Tells the session notification producer a desktop host that shows notifications claimed the daemon (the toasts that waited for one are shown),
+/// after the claim's resources are recorded.
+struct HostClaimNotify {
+    resources: crate::compose_connections::ResourceClaimHook,
+    input: Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>>,
+}
+
+impl easyhub_app_server::ClaimHook for HostClaimNotify {
+    fn claimed(
+        &self,
+        serves: &[easyhub_core_api::host::HostCapability],
+        resources: Option<&easyhub_app_protocol::v2::connections::HostClaimResources>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let guard = self.resources.claimed(serves, resources);
+        if serves.contains(&easyhub_core_api::host::HostCapability::Notifications)
+            && let Some(input) = self.input.get()
+        {
+            input.host_attached();
+        }
+        guard
+    }
+}
+
+/// The `agentPool` section's publisher with the producer listening: every publication of the pool's rows reaches it too (a stub, which carries no
+/// rows, is read from the pool).
+struct PoolTap {
+    inner: Arc<dyn easyhub_core_api::state::StatePublisher>,
+    pool: Arc<easyhub_core_agents::agents::AgentPool>,
+    input: Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>>,
+}
+
+impl easyhub_core_api::state::StatePublisher for PoolTap {
+    fn publish(&self, section: easyhub_protocol::SectionName, key: Option<String>, change: easyhub_core_api::state::SectionChange) {
+        if section == easyhub_protocol::SectionName::AgentPool
+            && let Some(input) = self.input.get().cloned()
+        {
+            match &change {
+                easyhub_core_api::state::SectionChange::Set(bytes) => {
+                    if let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) {
+                        input.agent_pool(rows);
+                    }
+                }
+                easyhub_core_api::state::SectionChange::Stub { .. } => {
+                    let pool = self.pool.clone();
+                    drop(easyhub_rt::spawn("notify-agent-pool", easyhub_rt::TaskClass::Work, async move {
+                        if let Ok(rows) = pool.list().await {
+                            input.agent_pool(rows);
+                        }
+                    }));
+                }
+                easyhub_core_api::state::SectionChange::Removed => {}
+            }
+        }
+        self.inner.publish(section, key, change);
+    }
+}
+
+fn pc_provider_switched_off(agent: &serde_json::Map<String, serde_json::Value>, name: &str) -> bool {
+    match agent.get("providers").and_then(serde_json::Value::as_object) {
+        Some(decisions) => easyhub_ai::registry::providers::stored_off(decisions, name),
+        None => easyhub_ai::registry::providers::stored_off(&serde_json::Map::new(), name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use easyhub_core_api::mock::MockStatePublisher;
+    use easyhub_core_api::state::SectionChange;
+    use easyhub_protocol::SectionName;
+
+    #[test]
+    fn the_recorded_task_folder_is_used_only_when_absolute() {
+        let absolute = std::env::temp_dir().join("old-tasks");
+        let recorded = |v: serde_json::Value| recorded_task_workspace(Some(v));
+        assert_eq!(recorded(serde_json::json!(absolute.to_str().unwrap())), Some(absolute.clone()));
+        assert_eq!(recorded(serde_json::json!(format!("  {}  ", absolute.display()))), Some(absolute));
+        assert_eq!(recorded(serde_json::json!("")), None);
+        assert_eq!(recorded(serde_json::json!("   ")), None);
+        assert_eq!(recorded(serde_json::json!("workspace/unclassified")), None);
+        assert_eq!(recorded(serde_json::json!(7)), None);
+        assert_eq!(recorded_task_workspace(None), None);
+    }
+
+    /// The first start's downloads are a notice while they run and no notice after: a progress report raises it once, the end removes it.
+    #[test]
+    fn a_first_start_download_is_a_notice_until_it_ends() {
+        let publisher = Arc::new(MockStatePublisher::default());
+        let notices = MemoryStartNotices::new(easyhub_core_domains::notify::desktop_notice::DesktopNotices::new(publisher.clone()));
+        let sink = notices.sink(MemoryStartNotices::DATABASE);
+        for downloaded in [1, 2, 3] {
+            sink(easyhub_services::model_install::Progress { label: "postgres".to_owned(), downloaded, total: 3 });
+        }
+        notices.clear(MemoryStartNotices::DATABASE);
+        notices.clear(MemoryStartNotices::DATABASE);
+        let published = publisher.published();
+        assert_eq!(published.len(), 2, "one raise for three reports, one removal for two clears");
+        let (section, key, change) = &published[0];
+        assert!(matches!(section, SectionName::Notice));
+        assert_eq!(key.as_deref(), Some("memory-runtime:database"));
+        let SectionChange::Set(bytes) = change else { panic!("a raise sets the entry") };
+        let notice: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(notice, serde_json::json!({ "key": "memory-runtime:database", "code": "memory-runtime-preparing", "params": { "stage": "database" } }));
+        assert!(matches!(published[1].2, SectionChange::Removed));
+    }
+
+    struct EmptyEnv;
+    impl easyhub_ai::registry::keys::Environment for EmptyEnv {
+        fn var(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    struct SignedInOAuthBuilder {
+        provider: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl easyhub_ai::registry::providers::ProviderBuilder for SignedInOAuthBuilder {
+        async fn build(&self, name: &str, _: &serde_json::Value) -> Result<Arc<dyn easyhub_core_api::domain::provider::ProviderAdapter>, String> {
+            let mut provider = easyhub_core_api::domain::mock::MockProvider::new([easyhub_core_api::domain::mock::MockAttempt::Body(
+                b"t:compact summary ok\ndone\n".to_vec(),
+            )]);
+            provider.id = easyhub_protocol::ProviderId::from(name.to_owned());
+            Ok(Arc::new(provider))
+        }
+        async fn custom_key_ids(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        async fn oauth_credentials_usable(&self, name: &str) -> Result<bool, String> {
+            Ok(name == self.provider)
+        }
+        async fn oauth_credential_state(&self, name: &str) -> Result<easyhub_ai::accounts::CredentialState, String> {
+            Ok(if name == self.provider { easyhub_ai::accounts::CredentialState::Present } else { easyhub_ai::accounts::CredentialState::Absent })
+        }
+    }
+
+    struct FixedClock;
+    impl easyhub_agent::env::Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            1_800_000_000_000
+        }
+    }
+
+    struct OfflineHttp;
+    #[async_trait::async_trait]
+    impl easyhub_ai::transport::HttpSend for OfflineHttp {
+        async fn send(
+            &self,
+            _: easyhub_core_api::domain::provider::WireRequest,
+            _: easyhub_ai::transport::Exchange,
+        ) -> Result<easyhub_ai::transport::HttpResponse, easyhub_core_api::domain::provider::ProviderError> {
+            Err(easyhub_core_api::domain::provider::ProviderError::new(
+                easyhub_core_api::domain::provider::ErrorKind::Transient,
+                easyhub_core_api::domain::provider::DeliveryState::NotSent,
+            ))
+        }
+    }
+
+    async fn open_loaded(
+        dir: &std::path::Path,
+        agent: serde_json::Value,
+        builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder>,
+    ) -> (
+        easyhub_core_config::config::Config,
+        easyhub_ai::registry::keys::ApiKeyStore,
+        Arc<dyn easyhub_ai::registry::keys::Environment>,
+        Arc<easyhub_core_domains::domains::ai_admin::provider_sync::LoadedConfig>,
+    ) {
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = easyhub_core_config::config::ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+        let path = dir.join("easyhub-config.json");
+        easyhub_testkit::write(&path, serde_json::to_vec(&serde_json::json!({ "agent": agent })).unwrap());
+        let (config, _) = easyhub_core_config::config::Config::open(path, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
+        let env: Arc<dyn easyhub_ai::registry::keys::Environment> = Arc::new(EmptyEnv);
+        let keys = easyhub_ai::registry::keys::ApiKeyStore::new(Arc::new(easyhub_ai::registry::keys::MemoryVault::default()), env.clone(), false);
+        let effective = easyhub_ai::registry::effective::EffectiveProviders::new(builder, keys.clone(), env.clone());
+        let loaded = Arc::new(easyhub_core_domains::domains::ai_admin::provider_sync::LoadedConfig::new(
+            easyhub_core_domains::domains::ai_admin::provider_sync::load_config(&config, &effective).await.unwrap(),
+        ));
+        (config, keys, env, loaded)
+    }
+
+    async fn cold_catalog_in(dir: &std::path::Path) -> Arc<easyhub_ai::catalog::CatalogService> {
+        let tokens = easyhub_rt::testing::tokens();
+        let metadata = easyhub_ai::catalog::ModelsDevSource::new(
+            Arc::new(OfflineHttp),
+            dir.to_path_buf(),
+            easyhub_ai::oauth::CredentialIo { read: tokens.interactive_io, write: tokens.durability_io },
+        );
+        Arc::new(easyhub_ai::catalog::CatalogService::cold_start(Default::default(), Vec::new(), metadata).await)
+    }
+
+    /// Issues #429 & #431: an OAuth Maintainer route whose provider is absent from stored `agent.providers`
+    /// must still resolve and send compaction summaries through `ProviderReadiness` while decisions keep reading stored `config.agent()`.
+    #[tokio::test]
+    async fn summary_maintainer_route_succeeds_when_stored_providers_empty() {
+        use easyhub_agent::compact::summary_run::{RouteResolver, RouteStep, SummaryCall};
+        use easyhub_agent::one_shot::CallShape;
+        use easyhub_core::run_host::summary_host::{SummaryDeps, SummaryServices};
+        use easyhub_core::run_host::summary_routes::SummaryRoutes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder> = Arc::new(SignedInOAuthBuilder { provider: "opencode-go-oauth" });
+        let (config, _, _, loaded) = open_loaded(
+            dir.path(),
+            serde_json::json!({
+                "enabledAgents": ["maintainer"],
+                "agents": { "maintainer": { "provider": "opencode-go-oauth", "model": "deepseek-v4.1-flash" } },
+                "compaction": { "auto": true, "onModelChange": true, "summaryMode": "smart" },
+            }),
+            builder.clone(),
+        )
+        .await;
+        let tokens = easyhub_rt::testing::tokens();
+        let catalog = cold_catalog_in(dir.path()).await;
+        let registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder));
+        let readiness = easyhub_ai::catalog::ProviderReadiness::new(registry.clone(), catalog.clone());
+        readiness.set_providers(loaded.providers());
+        let facts: Arc<dyn easyhub_core_ports::ports::route_facts::RouteFacts> =
+            Arc::new(easyhub_core_ports::ports::route_facts::CatalogFacts { catalog: catalog.clone(), readiness, registry, config: config.clone() });
+        let summaries = SummaryServices::new(SummaryDeps {
+            facts,
+            catalog,
+            config: Arc::new({
+                let config = config.clone();
+                move || config.agent()
+            }),
+            env: Arc::new(|_| None),
+            clock: Arc::new(FixedClock),
+            data_dir: easyhub_core_api::domain::common::AbsPath::new(dir.path()).unwrap(),
+            files: Arc::new(easyhub_core_api::domain::mock::MockFileService::default()),
+            processes: Arc::new(easyhub_core_api::domain::mock::MockProcessManager::default()),
+            progress: Arc::new(easyhub_core_api::domain::mock::MockProgress::default()),
+            io: easyhub_core_api::domain::tool::ToolIo {
+                interactive: tokens.interactive_io,
+                durability: tokens.durability_io,
+                maintenance: tokens.maintenance_io,
+            },
+        });
+        let serde_json::Value::Object(header) = serde_json::json!({ "provider": "acp-antigravity", "model": "gemini-4-neon" }) else { unreachable!() };
+        let routes = SummaryRoutes::new(summaries.host(&easyhub_core_api::ids::ThreadId::from("sess_acp".to_owned()), &header));
+        let route = routes.resolve(RouteStep::Maintainer).await.expect("maintainer route initializes from loaded providers").expect("maintainer configured");
+        assert_eq!((route.provider_name.as_str(), route.model.as_str()), ("opencode-go-oauth", "deepseek-v4.1-flash"));
+        let call = SummaryCall { model: route.model.clone(), max_output_tokens: None, fast: false, shape: CallShape::compaction() };
+        let reply = route.sender.send("sys", "user", &call).await.expect("summary request succeeds");
+        assert_eq!(reply.text, "compact summary ok");
+    }
+
+    /// Issue #429: memory `cycle1` (`AgentHost::prepare_providers`), channel runtime (`RegistryAgentRuntime::init_providers`),
+    /// and `PcProviderConfig` must initialize from loaded providers when stored `agent.providers` is empty.
+    #[tokio::test]
+    async fn cycle1_agent_host_and_channel_runtime_succeed_when_stored_providers_empty() {
+        use easyhub_core::run_host::agent_dispatch::HostWorld;
+        use easyhub_core_domains::domains::ai_admin::model_proxy::{ProviderConfigSource, ProviderLookup};
+        use easyhub_services::channels::AgentRuntime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder> = Arc::new(SignedInOAuthBuilder { provider: "opencode-go-oauth" });
+        let (config, keys, env, loaded) = open_loaded(
+            dir.path(),
+            serde_json::json!({
+                "agents": { "maintainer": { "provider": "opencode-go-oauth", "model": "deepseek-v4.1-flash" } },
+            }),
+            builder.clone(),
+        )
+        .await;
+        let catalog = cold_catalog_in(dir.path()).await;
+
+        let cycle1_registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder.clone()));
+        let cycle1_readiness = easyhub_ai::catalog::ProviderReadiness::new(cycle1_registry.clone(), catalog.clone());
+        cycle1_readiness.set_providers(loaded.providers());
+        let agent_host = easyhub_core::run_host::agent_world::AgentHost::new(cycle1_readiness);
+        agent_host.prepare_providers(&easyhub_agent::cancel::Cancel::new()).await.expect("cycle1 prepare_providers succeeds");
+        assert!(cycle1_registry.registered("opencode-go-oauth").is_some(), "cycle1 registered signed-in OAuth provider");
+
+        let channel_registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder.clone()));
+        let channel_readiness = easyhub_ai::catalog::ProviderReadiness::new(channel_registry.clone(), catalog);
+        channel_readiness.set_providers(loaded.providers());
+        let channel_runtime = crate::domain_seams::channel_stack::RegistryAgentRuntime::new(channel_readiness);
+        channel_runtime.init_providers().await.expect("channel init_providers succeeds");
+        assert!(channel_registry.registered("opencode-go-oauth").is_some(), "channel runtime registered signed-in OAuth provider");
+
+        let proxy_registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder.clone()));
+        let pc = easyhub_core::run_host::model_proxy_pc::PcProviderConfig::new(
+            Arc::new({
+                let loaded = loaded.clone();
+                move || loaded.providers()
+            }),
+            proxy_registry,
+            Arc::new(easyhub_core::run_host::model_proxy_pc::RegistryCredentials { builder, keys, env }),
+        )
+        .with_switched_off(Arc::new({
+            let config = config.clone();
+            move |name| pc_provider_switched_off(&config.agent(), name)
+        }));
+        let (advertised, _) = pc.public().await.expect("pc public config succeeds");
+        assert!(advertised.iter().any(|(name, info)| name == "opencode-go-oauth" && info.enabled));
+        assert!(pc.adapter("opencode-go-oauth").await.is_some());
+    }
+
+    /// Partial stored `agent.providers` keeps loaded OAuth providers available in `PcProviderConfig`, and a saved
+    /// `enabled: false` vetoes `adapter()` and `public()` immediately right after `config.update` without waiting for `provider_sync`.
+    #[tokio::test]
+    async fn config_snapshot_preserves_loaded_providers_with_partial_stored_overrides_and_live_disable() {
+        use easyhub_core_domains::domains::ai_admin::model_proxy::{ProviderConfigSource, ProviderLookup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder> = Arc::new(SignedInOAuthBuilder { provider: "opencode-go-oauth" });
+        let (config, keys, env, loaded) = open_loaded(
+            dir.path(),
+            serde_json::json!({
+                "providers": { "openai": { "enabled": false } },
+                "agents": { "maintainer": { "provider": "opencode-go-oauth", "model": "deepseek-v4.1-flash" } },
+            }),
+            builder.clone(),
+        )
+        .await;
+        let registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder.clone()));
+        let pc = easyhub_core::run_host::model_proxy_pc::PcProviderConfig::new(
+            Arc::new({
+                let loaded = loaded.clone();
+                move || loaded.providers()
+            }),
+            registry,
+            Arc::new(easyhub_core::run_host::model_proxy_pc::RegistryCredentials { builder, keys, env }),
+        )
+        .with_switched_off(Arc::new({
+            let config = config.clone();
+            move |name| pc_provider_switched_off(&config.agent(), name)
+        }));
+
+        let (before_public, _) = pc.public().await.expect("public before disable");
+        assert!(before_public.iter().any(|(name, info)| name == "opencode-go-oauth" && info.enabled));
+        assert!(pc.adapter("opencode-go-oauth").await.is_some());
+        assert!(pc.adapter("openai").await.is_none());
+
+        config
+            .update(|doc| {
+                doc.entry("agent")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("providers")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("opencode-go-oauth".into(), serde_json::json!({ "enabled": false }));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // No provider_sync spawned or awaited: stored `enabled: false` must veto immediately.
+        assert_eq!(loaded.providers()["opencode-go-oauth"]["enabled"], serde_json::json!(true), "loaded config has not rebuilt yet");
+        assert!(pc.adapter("opencode-go-oauth").await.is_none(), "stored disable vetoes adapter immediately");
+        let (after_public, _) = pc.public().await.expect("public after disable");
+        assert!(!after_public.iter().any(|(name, info)| name == "opencode-go-oauth" && info.enabled), "stored disable vetoes public immediately");
+    }
+
+    /// Removing a keyless (`auth: "none"`) custom provider deletes its stored entry rather than writing `enabled: false`;
+    /// before `provider_sync` rebuilds `LoadedConfig`, `PcProviderConfig` must veto both lookup and advertisement immediately
+    /// without vetoing absent built-in providers.
+    #[tokio::test]
+    async fn removed_keyless_custom_provider_is_vetoed_immediately_before_provider_sync() {
+        use easyhub_core_domains::domains::ai_admin::model_proxy::{ProviderConfigSource, ProviderLookup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder> = Arc::new(SignedInOAuthBuilder { provider: "opencode-go-oauth" });
+        let (config, keys, env, loaded) = open_loaded(
+            dir.path(),
+            serde_json::json!({
+                "providers": {
+                    "custom-local": {
+                        "type": "custom",
+                        "name": "Local",
+                        "auth": "none",
+                        "baseURL": "http://127.0.0.1:8080/v1",
+                        "enabled": true,
+                    },
+                },
+            }),
+            builder.clone(),
+        )
+        .await;
+        let registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder.clone()));
+        let credentials = Arc::new(easyhub_core::run_host::model_proxy_pc::RegistryCredentials { builder: builder.clone(), keys, env });
+        let pc = easyhub_core::run_host::model_proxy_pc::PcProviderConfig::new(
+            Arc::new({
+                let loaded = loaded.clone();
+                move || loaded.providers()
+            }),
+            registry,
+            credentials.clone(),
+        )
+        .with_switched_off(Arc::new({
+            let config = config.clone();
+            move |name| pc_provider_switched_off(&config.agent(), name)
+        }));
+
+        let (before_public, _) = pc.public().await.expect("public before removal");
+        assert!(before_public.iter().any(|(name, info)| name == "custom-local" && info.enabled));
+        assert!(before_public.iter().any(|(name, info)| name == "opencode-go-oauth" && info.enabled));
+        assert!(pc.adapter("custom-local").await.is_some());
+        assert!(pc.adapter("opencode-go-oauth").await.is_some());
+
+        config
+            .update(|doc| {
+                doc.get_mut("agent")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|agent| agent.get_mut("providers"))
+                    .and_then(serde_json::Value::as_object_mut)
+                    .unwrap()
+                    .shift_remove("custom-local");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // No provider_sync spawned or awaited: missing stored `custom-*` entry must veto immediately.
+        assert_eq!(loaded.providers()["custom-local"]["enabled"], serde_json::json!(true), "loaded config has not rebuilt yet");
+        assert!(pc.adapter("custom-local").await.is_none(), "removed custom provider vetoes adapter immediately");
+        let (after_public, _) = pc.public().await.expect("public after removal");
+        assert!(!after_public.iter().any(|(name, info)| name == "custom-local" && info.enabled), "removed custom provider is not advertised enabled");
+        assert!(pc.adapter("opencode-go-oauth").await.is_some(), "absent built-in OAuth provider stays reachable");
+        assert!(after_public.iter().any(|(name, info)| name == "opencode-go-oauth" && info.enabled), "absent built-in OAuth provider stays advertised");
+
+        // Even on a cold registry before provider_sync runs, neither lookup nor public may re-register the removed custom provider.
+        let cold_registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder));
+        let cold_pc = easyhub_core::run_host::model_proxy_pc::PcProviderConfig::new(
+            Arc::new({
+                let loaded = loaded.clone();
+                move || loaded.providers()
+            }),
+            cold_registry.clone(),
+            credentials,
+        )
+        .with_switched_off(Arc::new({
+            let config = config.clone();
+            move |name| pc_provider_switched_off(&config.agent(), name)
+        }));
+        assert!(cold_pc.adapter("custom-local").await.is_none());
+        let (cold_public, _) = cold_pc.public().await.expect("cold public after removal");
+        assert!(!cold_public.iter().any(|(name, info)| name == "custom-local" && info.enabled));
+        assert!(cold_registry.registered("custom-local").is_none(), "removed custom provider is not re-registered");
+    }
+
+    /// Regression (1): a provider with a stored `apiKey` and no `enabled` field is marked `enabled: false` in `LoadedConfig`,
+    /// so `SessionDispatch` must keep reading stored `config.agent()` to admit its route.
+    #[tokio::test]
+    async fn stored_api_key_provider_without_enabled_flag_is_admitted_by_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder> = Arc::new(SignedInOAuthBuilder { provider: "opencode-go-oauth" });
+        let (config, _, _, loaded) = open_loaded(
+            dir.path(),
+            serde_json::json!({
+                "providers": { "openai": { "apiKey": "sk-file-only" } },
+            }),
+            builder.clone(),
+        )
+        .await;
+
+        assert_eq!(loaded.get()["providers"]["openai"]["enabled"], serde_json::json!(false));
+        let loaded_registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder.clone()));
+        assert!(
+            easyhub_core::run_host::dispatch_sessions::admit_route_async(&loaded_registry, None, &loaded.get(), "openai").await.is_err(),
+            "whole-loaded snapshot rejects stored key without enabled flag"
+        );
+
+        let stored_registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder));
+        let admitted = easyhub_core::run_host::dispatch_sessions::admit_route_async(&stored_registry, None, &config.agent(), "openai")
+            .await
+            .expect("stored agent config admits key-only provider without enabled flag");
+        assert!(admitted.is_some());
+    }
+
+    /// Regression (2): in model-proxy client mode the server's local `LoadedConfig` marks `openai.enabled: false`,
+    /// but `SummaryServices` reads stored `config.agent()` for `maintainer_of` and readies the remote registry through `ProviderReadiness`.
+    #[tokio::test]
+    async fn client_mode_summary_maintainer_route_succeeds_without_local_credentials() {
+        use easyhub_agent::compact::summary_run::{RouteResolver, RouteStep, SummaryCall};
+        use easyhub_agent::one_shot::CallShape;
+        use easyhub_core::run_host::summary_host::{SummaryDeps, SummaryServices};
+        use easyhub_core::run_host::summary_routes::SummaryRoutes;
+
+        struct RemotePc;
+        #[async_trait::async_trait]
+        impl easyhub_ai::registry::providers::RemoteProviders for RemotePc {
+            async fn providers(&self, _force: bool) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+                Ok(serde_json::json!({ "openai": { "enabled": true } }).as_object().cloned().unwrap())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let builder: Arc<dyn easyhub_ai::registry::providers::ProviderBuilder> = Arc::new(SignedInOAuthBuilder { provider: "opencode-go-oauth" });
+        let (config, _, _, loaded) = open_loaded(
+            dir.path(),
+            serde_json::json!({
+                "enabledAgents": ["maintainer"],
+                "agents": { "maintainer": { "provider": "openai", "model": "gpt-5" } },
+            }),
+            builder.clone(),
+        )
+        .await;
+        assert_eq!(loaded.get()["providers"]["openai"]["enabled"], serde_json::json!(false), "local server has no openai credential");
+
+        let tokens = easyhub_rt::testing::tokens();
+        let catalog = cold_catalog_in(dir.path()).await;
+        let registry = Arc::new(easyhub_ai::registry::providers::ProviderRegistry::new(builder).with_remote(Arc::new(RemotePc)));
+        let readiness = easyhub_ai::catalog::ProviderReadiness::new(registry.clone(), catalog.clone());
+        readiness.set_providers(loaded.providers());
+        let facts: Arc<dyn easyhub_core_ports::ports::route_facts::RouteFacts> =
+            Arc::new(easyhub_core_ports::ports::route_facts::CatalogFacts { catalog: catalog.clone(), readiness, registry, config: config.clone() });
+        let summaries = SummaryServices::new(SummaryDeps {
+            facts,
+            catalog,
+            config: Arc::new({
+                let config = config.clone();
+                move || config.agent()
+            }),
+            env: Arc::new(|_| None),
+            clock: Arc::new(FixedClock),
+            data_dir: easyhub_core_api::domain::common::AbsPath::new(dir.path()).unwrap(),
+            files: Arc::new(easyhub_core_api::domain::mock::MockFileService::default()),
+            processes: Arc::new(easyhub_core_api::domain::mock::MockProcessManager::default()),
+            progress: Arc::new(easyhub_core_api::domain::mock::MockProgress::default()),
+            io: easyhub_core_api::domain::tool::ToolIo {
+                interactive: tokens.interactive_io,
+                durability: tokens.durability_io,
+                maintenance: tokens.maintenance_io,
+            },
+        });
+        let serde_json::Value::Object(header) = serde_json::json!({ "provider": "acp-antigravity", "model": "gemini-4-neon" }) else { unreachable!() };
+        let routes = SummaryRoutes::new(summaries.host(&easyhub_core_api::ids::ThreadId::from("sess_remote".to_owned()), &header));
+        let route = routes.resolve(RouteStep::Maintainer).await.expect("client-mode maintainer initializes remote registry").expect("maintainer route kept");
+        assert_eq!((route.provider_name.as_str(), route.model.as_str()), ("openai", "gpt-5"));
+        let call = SummaryCall { model: route.model.clone(), max_output_tokens: None, fast: false, shape: CallShape::compaction() };
+        let reply = route.sender.send("sys", "user", &call).await.expect("client-mode summary succeeds");
+        assert_eq!(reply.text, "compact summary ok");
+    }
+}
+
+/// How long the start-up's catalog republish after the rooms' first load may take: every room mutation that awaited that load waits
+/// for it (`ready::recover`), so it is bounded (Node's `republishCatalog` only starts its listing, `session-host.ts:353-356`).
+const ROOM_RECOVERY_REPUBLISH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Table methods whose protocol rows landed before the service that answers them (the migration's protocol wiring
+/// runs ahead of the domain services). Until then a call is answered as any unclaimed method is (`CapabilityUnavailable`),
+/// and none of them is used by a client today. Each wiring task that registers the service removes its names here.
+const SERVICE_PENDING: &[&str] = &[
+    // The browser engine composed into easyhubd; the test hook only with EASYHUBD_TEST_HOOKS=1 (a `test-hooks` build), so an ordinary
+    // start leaves it unclaimed.
+    "test/browserEngine/run",
+    // s3-13 (registered by G2.5-WIRE): DevComputerRun, served only by a `test-hooks` build started with EASYHUBD_TEST_HOOKS=1,
+    // so an ordinary start leaves the name unclaimed.
+    "dev/computer/run",
+    // s3-bridge-core: the desktop bridge's commands (easyhub-tools ComputerBridgeRun), served only where a computer pool exists, so a start
+    // without a helper leaves them unclaimed.
+    "computer/bridge/run",
+    "computer/bridge/abort",
+];
+
+#[async_trait::async_trait]
+impl easyhub_workspace::grants::SessionCatalog for CatalogSessions {
+    async fn has(&self, session_id: &str) -> easyhub_workspace::error::WsResult<bool> {
+        self.sessions
+            .summary(session_id)
+            .await
+            .map(|row| row.is_some())
+            .map_err(|error| easyhub_workspace::error::WsError::new(easyhub_workspace::error::Reason::Io, error.to_string()))
+    }
+
+    /// Node's `listSessions()` entry of the conversation: its classification, project and folder as its list row states them.
+    async fn row(&self, session_id: &str) -> easyhub_workspace::error::WsResult<Option<easyhub_workspace::grants::SessionRow>> {
+        let io = |error: String| easyhub_workspace::error::WsError::new(easyhub_workspace::error::Reason::Io, error);
+        let Some(summary) = self.sessions.summary(session_id).await.map_err(|error| io(error.to_string()))? else { return Ok(None) };
+        // Only the three fields a download needs: the stored row is a JSON object, whose other fields are not this seam's to interpret.
+        let row: serde_json::Value = serde_json::from_str(&summary).map_err(|error| io(error.to_string()))?;
+        let text = |key: &str| row.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+        // Node's list row (`_desktopSessionSummary`) states the classification and the project under `desktopSession`.
+        let desktop = row.get("desktopSession");
+        let in_desktop = |key: &str| desktop.and_then(|d| d.get(key)).and_then(serde_json::Value::as_str).map(str::to_owned);
+        Ok(Some(easyhub_workspace::grants::SessionRow {
+            project: in_desktop("classification").as_deref() == Some("project"),
+            project_path: in_desktop("projectPath"),
+            cwd: text("cwd").unwrap_or_default(),
+        }))
+    }
+
+    /// The media store's file for an asset (`resolveMediaFile`, original rendition): none for an asset it does not know or whose bytes are
+    /// gone. A file that is not a regular one is handed over all the same: the download refuses it without opening it.
+    async fn media(&self, asset_id: &str) -> easyhub_workspace::error::WsResult<Option<easyhub_workspace::grants::MediaEntry>> {
+        let id = asset_id.to_owned();
+        let located = self
+            .media
+            .run(move |store| store.locate_file(&id))
+            .await
+            .and_then(|found| found)
+            .map_err(|error| easyhub_workspace::error::WsError::new(easyhub_workspace::error::Reason::Io, error.to_string()))?;
+        Ok(located.and_then(|found| {
+            let (easyhub_services::media::store::Located::Readable(entry) | easyhub_services::media::store::Located::Special(entry)) = found;
+            let path = entry.get("path")?.as_str()?.to_owned();
+            Some(easyhub_workspace::grants::MediaEntry { path, mime: entry.get("mime").and_then(serde_json::Value::as_str).map(str::to_owned) })
+        }))
+    }
+}
+
+/// The sessions' server-request sink with the producer listening: an approval or a question a session publishes is a wait it tells (its card is in the
+/// request frame's `params.card`), and the wait ends when its request is resolved.
+struct WaitTap {
+    inner: Arc<dyn easyhub_core_api::ServerRequestSink>,
+    input: Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>>,
+    /// The cards each session shows, oldest first, by request: the one shown is the newest still open.
+    open: std::sync::Mutex<std::collections::HashMap<String, Vec<(easyhub_core_api::ids::ServerRequestId, serde_json::Value)>>>,
+    browser_marks: BrowserApprovalMarks,
+}
+
+struct BrowserApprovalMarks {
+    state: Arc<dyn easyhub_core_api::state::StatePublisher>,
+    open: std::sync::Mutex<std::collections::HashMap<easyhub_core_api::ids::ServerRequestId, [easyhub_core_api::ids::ThreadId; 2]>>,
+}
+
+impl BrowserApprovalMarks {
+    fn change(&self, id: &easyhub_core_api::ids::ServerRequestId, threads: Option<[easyhub_core_api::ids::ThreadId; 2]>) {
+        let mut open = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(threads) = threads {
+            open.insert(id.clone(), threads);
+        } else if open.remove(id).is_none() {
+            return;
+        }
+        let sessions: std::collections::BTreeSet<&str> = open.values().flatten().map(|thread| thread.as_str()).collect();
+        // Publish under the same lock so an older set cannot overtake a clear from another thread.
+        self.state.publish(
+            easyhub_protocol::SectionName::HostState,
+            Some("browserApprovalSessions".to_owned()),
+            easyhub_core_base::state::change_of(&serde_json::json!(sessions)),
+        );
+    }
+}
+
+impl WaitTap {
+    fn new(
+        inner: Arc<dyn easyhub_core_api::ServerRequestSink>,
+        input: Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>>,
+        state: Arc<dyn easyhub_core_api::state::StatePublisher>,
+    ) -> Self {
+        Self { inner, input, open: std::sync::Mutex::default(), browser_marks: BrowserApprovalMarks { state, open: std::sync::Mutex::default() } }
+    }
+
+    fn tell(&self, session: &str, approval: Option<serde_json::Value>) {
+        if let Some(input) = self.input.get() {
+            input.approval_state(session, approval, false);
+        }
+    }
+}
+
+impl easyhub_core_api::ServerRequestSink for WaitTap {
+    fn publish(&self, req: easyhub_core_api::server_request::PendingServerRequest) {
+        if req.method == easyhub_core_api::domain::approval::ApprovalKind::Browser.method() {
+            self.browser_marks.change(&req.id, Some([req.thread.clone(), req.surface.clone()]));
+        }
+        let card = crate::domain_seams::notify_producer::notification_card(&req);
+        if let Some(card) = card {
+            self.open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(req.thread.as_str().to_owned())
+                .or_default()
+                .push((req.id.clone(), card.clone()));
+            self.tell(req.thread.as_str(), Some(card));
+        }
+        self.inner.publish(req);
+    }
+
+    fn resolved(&self, id: &easyhub_core_api::ids::ServerRequestId, frame: bytes::Bytes) {
+        self.browser_marks.change(id, None);
+        let ended = {
+            let mut open = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = open.iter().find(|(_, cards)| cards.iter().any(|(open_id, _)| open_id == id)).map(|(session, _)| session.clone());
+            session.map(|session| {
+                let cards = open.get_mut(&session).expect("found above");
+                cards.retain(|(open_id, _)| open_id != id);
+                let shown = cards.last().map(|(_, card)| card.clone());
+                if cards.is_empty() {
+                    open.remove(&session);
+                }
+                (session, shown)
+            })
+        };
+        if let Some((session, shown)) = ended {
+            self.tell(&session, shown);
+        }
+        self.inner.resolved(id, frame);
+    }
+
+    fn response_rejected(&self, to: easyhub_core_api::ids::ConnectionId, error: easyhub_core_api::CoreError) {
+        self.inner.response_rejected(to, error);
+    }
+}
+
+/// What `compose()` has built before the real core starts.
+pub struct Built {
+    /// `ComposeConfig::rebuild`: reported into by the catalog index open.
+    pub rebuild: Arc<easyhub_store::sqlite::RebuildProgress>,
+    pub(crate) cutover: Option<crate::compose::Cutover>,
+    /// What `real_core` registers a release for as it acquires it; `compose` runs them if `real_core` fails.
+    pub acquired: Arc<crate::acquired::Acquired>,
+    pub tokens: easyhub_rt::LaneTokens,
+    pub data_dir: std::path::PathBuf,
+    pub user_data_dir: std::path::PathBuf,
+    /// `ComposeConfig::runtime_root`.
+    pub runtime_root: std::path::PathBuf,
+    pub package_root: std::path::PathBuf,
+    pub js_runtime: crate::compose::JsRuntime,
+    /// `ComposeConfig::agent_presets`.
+    pub agent_presets: Vec<easyhub_acp::preset::AgentPreset>,
+    /// `ComposeConfig::acp_data_dir`.
+    pub acp_data_dir: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub pg_install: Option<easyhub_services::memory::boot::PgInstall>,
+    pub env: easyhub_core::run_host::run_seams::EnvReader,
+    pub app_feed: Arc<easyhub_core_base::feed::CoreFeed>,
+    pub scoped_feeds: Arc<dyn easyhub_core_api::feed::ScopedFeeds>,
+    pub host: Arc<dyn easyhub_core_api::HostChannel>,
+    /// The connection table itself (`Outgoing`): which connection the browser engine lane is served by.
+    pub outgoing: Arc<easyhub_app_server::Outgoing>,
+    /// The same desktop channel with the claim query the secret fill asks (Outgoing is both): the fill's channel.
+    pub claimed_host: Arc<dyn easyhub_core_api::ClaimedHostChannel>,
+    /// The connection table's desktop presence (`Outgoing` again): the terminal tool's `ui/openRequested` feed.
+    pub presence: Arc<dyn easyhub_core_api::DesktopPresence>,
+    /// The same connection table as the approval presence (Outgoing again): LateApprovalSurfaces asks it who is attached to a thread.
+    pub approval_presence: Arc<dyn easyhub_core_api::ApprovalPresence>,
+    /// The connection table once more (`Outgoing`): the model-proxy client generation `HostProxyProviders` waits on.
+    pub client_epoch: Arc<dyn easyhub_core_api::ClientEpoch>,
+    /// The connection table again (`Outgoing`): `ModelProxyService` sends `modelProxy/run/event` to the asking connection through it.
+    pub notifier: Arc<dyn easyhub_core_api::ConnectionNotifier>,
+    /// The core's wire limits, constructed once by the composition: the blob service's page and chunk bounds and the upload chunk
+    /// the workspace states are read from it.
+    pub limits: easyhub_app_protocol::limits::Limits,
+    /// The host media router: the live view binds its streams' targets here.
+    pub host_media: Arc<easyhub_app_server::HostMedia>,
+    pub server_requests: Arc<dyn easyhub_core_api::ServerRequestSink>,
+    pub ext_host: Arc<easyhub_exthost::ExtHostPool>,
+    pub process_manager: Arc<dyn easyhub_core_api::domain::process::ProcessManager>,
+    /// The concrete manager `process_manager` wraps (`LocalProcessManager` is `Clone`): `ProcessFeeds`, `ProcessService` and `TerminalService` take it by value.
+    pub local_processes: easyhub_spawn::LocalProcessManager,
+    pub tidy_processes: easyhub_services::tidy::process::Processes,
+    pub models: Models,
+    pub catalog: Arc<easyhub_ai::catalog::CatalogService>,
+    /// The catalog warm-up loop: the busy probe is bound here and the sessions' busy-state changes wake it.
+    pub catalog_warmup: Arc<crate::catalog::CatalogWarmup>,
+    pub exec: Arc<easyhub_tools::exec::ExecRuntime>,
+    pub shell_control: Arc<easyhub_tools::exec::ShellControl>,
+    pub files: Arc<dyn easyhub_core_api::domain::fs::FileService>,
+    pub gates: Vec<(&'static str, easyhub_core_base::ops::OpGate)>,
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// The one daemon log `serve()` built at startup (run-host-24): the resume timer and every other writer share it.
+    pub log: crate::daemon_log::DaemonLog,
+    /// The exec runtime's own wake hub and shell setting (`Exec.wakes`, `Exec.configured_shell`, built once in `build_exec`).
+    pub wakes: Arc<easyhub_tools::exec::WakeHub>,
+    pub configured_shell: Arc<crate::domain_seams::settings_effects::ConfiguredShell>,
+    /// `state/core.sqlite` as `compose()` opened it: the approval-id counter reserves its blocks in it.
+    pub core_state: easyhub_store::state::CoreState,
+    /// The data-dir lock (`Started.ownership`): every log writer revalidates it before it writes.
+    pub ownership: Arc<dyn easyhub_core_api::domain::ownership::Ownership>,
+    /// The late `ThreadOpGates` cell (wp-session-28): `compose()` builds it first and gives it to `CoreOpIndex::new(gates, thread_gates)`; the
+    /// op-scope source takes the same one; bound once to `directory.thread_ops()` below.
+    pub thread_gates: Arc<crate::late_seams::LateThreadGates>,
+    /// `ComposedCore::sections()`: the app feed's one section state (run-host-27); `serving::start` takes the same.
+    pub sections: Arc<easyhub_core_base::state::SectionFeedState>,
+}
+
+/// The memory stack's session-search copy of a rewritten session: confirmed gone (no cluster, or its rows deleted), then the
+/// session indexed again from its rewritten log, as the once-a-run backfill may have passed it already.
+struct MemorySearchCopy {
+    memory: Arc<easyhub_services::memory::boot::MemoryStack>,
+    stored: Arc<dyn easyhub_services::memory::session_search::ingest::StoredSessions>,
+}
+
+impl easyhub_core_session::session::store::SearchCopy for MemorySearchCopy {
+    fn invalidate(&self, session: &str) -> futures::future::BoxFuture<'static, Result<bool, String>> {
+        let (memory, session) = (self.memory.clone(), session.to_owned());
+        Box::pin(async move { memory.invalidate_search_copy(&session).await })
+    }
+
+    fn reindex(&self, session: &str) -> futures::future::BoxFuture<'static, Result<bool, String>> {
+        let (memory, stored, session) = (self.memory.clone(), self.stored.clone(), session.to_owned());
+        Box::pin(async move { memory.search().reindex_session_owned(stored, &session).await.map_err(|error| error.to_string()) })
+    }
+}
+
+/// The owed sensitive rewrites (`MarkRewrites::run`) and the discharge of the search-copy debts they leave, as tasks of the
+/// core: started before the core serves, never awaited by the start; ended by the stop (or by a failed composition's release),
+/// the rewrites after the session in hand.
+#[derive(Clone)]
+pub struct MarkRewritesRun {
+    stop: tokio_util::sync::CancellationToken,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl MarkRewritesRun {
+    fn start(owed: easyhub_core_session::session::store::MarkRewrites, stop: tokio_util::sync::CancellationToken) -> Self {
+        let task = easyhub_rt::spawn("sensitive-mark-rewrites", easyhub_rt::TaskClass::Work, {
+            let stop = stop.clone();
+            async move {
+                let count = owed.owed();
+                if let Err(error) = owed.run(&stop).await {
+                    tracing::error!("[easyhub-session] the owed sensitive rewrites of {count} session(s) did not all finish: {error:?}");
+                }
+            }
+        });
+        Self { stop, tasks: Arc::new(std::sync::Mutex::new(vec![task])) }
+    }
+
+    /// Discharges the search-copy debts through `copy` until the stop.
+    fn discharge(&self, threads: Arc<easyhub_core_session::session::StoreThreads>, copy: Arc<dyn easyhub_core_session::session::store::SearchCopy>) {
+        let task = easyhub_rt::spawn("sensitive-search-debts", easyhub_rt::TaskClass::Work, threads.discharge_search_debt(copy, self.stop.clone()));
+        self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(task);
+    }
+
+    /// Ends them; resolves once the rewrite in hand is done (at once when they have ended or another stop took them).
+    fn stop(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (stop, tasks) = (self.stop.clone(), self.tasks.clone());
+        async move {
+            stop.cancel();
+            let tasks = std::mem::take(&mut *tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            for task in tasks {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+/// The pieces `ComposedCore` keeps from the real core.
+///
+/// `compose()` registers `core.on_stop("session directory shutdown", real.session_shutdown_step(core.stop_reason()))` first among the stop steps: Node's
+/// `sessionService.stop` (daemon.mjs, right after the heartbeat) closes every runtime, and each close begins with `setCloseRequested(true)`.
+pub struct Real {
+    /// The producer of this PC's own session notifications; dropping it stops it.
+    pub session_notifier: crate::domain_seams::notify_producer::SessionNotifier,
+    /// How this start's desktop defaults separation ended; the server's `initialize` reply carries it to the desktop.
+    pub defaults_separation: easyhub_app_protocol::v1::DefaultsSeparation,
+    /// The control route's follow of the config (`RouteService::follow_config`), kept for the core's life: dropping it ends the follow.
+    pub control_route_sync: easyhub_core_config::config::AdoptionGuard,
+    /// The cell `compose()` puts into `ComposedCore` as its `lifecycle` (flip-caller-1): `serving::start` binds the built `Lifecycle` into it.
+    pub late_lifecycle: Arc<crate::late_lifecycle::LateLifecycle>,
+    /// The five owners of per-connection state, bound by `real_core` and read by `CoreHandle::connection_closed` through `ComposedCore::connection_owners()`.
+    pub connection_owners: crate::connection_close::ConnectionOwnersCell,
+    /// The dialer for a phone served by this core: `serving::start` binds it once the connection hub exists (it is verified there, before the listener accepts).
+    pub local_dialer: Arc<crate::domain_seams::remote::LateDialer>,
+    /// The remote access runtime and the one device registry: `serving::attach` opens the relay with them, and `CoreHandle::connection_opened` records local clients in the registry.
+    pub remote: crate::domain_seams::remote::BuiltRemote,
+    /// Ends the idle-time maintenance schedule (cancelled by the first stop step; awaiting `maintenance_loop` is the end of the schedule).
+    pub maintenance_stop: tokio_util::sync::CancellationToken,
+    /// Taken once by the stop step: awaiting it is the end of the schedule (it admits no further task after the cancel and ends the in-flight tick within its grace).
+    pub maintenance_loop: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The sensitive rewrites an earlier process left owed, running behind the serving core: the first stop step ends them.
+    pub mark_rewrites: MarkRewritesRun,
+    /// The `worktree-cleanup` registration, kept for the schedule's life.
+    pub worktree_task: easyhub_core_base::maintenance::TaskRegistration,
+    /// Cancelled by the first stop step, BEFORE the directory shuts down: the worktree maintenance (startup reconcile, hourly cleanup) reads the directory.
+    pub worktree_stop: tokio_util::sync::CancellationToken,
+    /// The quota resume timer: `start()` at the boot step, `stop()` on the session-service stop path.
+    pub resume_timer: Arc<easyhub_core_session::session::quota_resume_scheduler::QuotaResumeScheduler>,
+    /// Goal recovery's source, for the boot coordinator (`recoverActiveGoals`, `daemon.mjs:1131`).
+    pub goal_recovery: Arc<easyhub_core_session::session::goal_recovery_host::SessionGoalRecovery>,
+    /// Node's `closeRequested`: cancelled when the directory's shutdown step starts (see `session_shutdown_step`).
+    pub close_requested: tokio_util::sync::CancellationToken,
+    pub directory: Arc<easyhub_core_session::session::SessionDirectory>,
+    /// The `cycle1-agent` / hidden-role dispatch and its provider host: aborted, then closed, by the first stop step.
+    pub agent_dispatch: Arc<easyhub_core::run_host::agent_dispatch::InlineAgentDispatch>,
+    pub agent_host: Arc<easyhub_core::run_host::agent_world::AgentHost>,
+    /// The code graph helper's host: the first stop step closes it after the directory shut down (the helper drains and exits,
+    /// or is killed at the release budget).
+    pub code_graph_host: Arc<easyhub_graph_host::GraphHost>,
+    /// The shell registry; the first stop step removes its shell snapshots after the directory shut down.
+    pub exec: Arc<easyhub_tools::exec::ExecRuntime>,
+    pub maintenance_io: easyhub_rt::MaintenanceIo,
+    pub domains: Arc<easyhub_core_domains::domains::Domains>,
+    pub config: Config,
+    /// The runtimes `runtime_stop_steps` stops, in the order of Node's shutdown (daemon.mjs:272).
+    pub ledgers: Arc<easyhub_core::run_host::ledger_source::LedgerSource>,
+    pub computer: Option<Arc<easyhub_core::run_host::native_tools::ComputerSessionPool>>,
+    pub terminal: Arc<easyhub_spawn::service::TerminalService>,
+    /// The core's entry in the room host registry; ending it detaches the room host (`unregisterAgentRoomHost`).
+    pub room_host: easyhub_core_rooms::rooms::room_hosts::Registration,
+    pub channels: Arc<easyhub_services::channels::runtime::ChannelRuntime>,
+    /// The channel admin: the upgrade's `legacyRoutines` step asks it to start the automation the carried rows enable.
+    pub channel_admin: Arc<easyhub_services::channels::ChannelAdmin>,
+    /// The `channel/call` dispatch: it holds the remote-control binding the boot restores.
+    pub channel_calls: Arc<easyhub_services::channels::CallDispatch>,
+    /// The channels' config hot reload, for the core's life.
+    pub channel_config_follow: easyhub_core_config::config::ChannelConfigFollow,
+    /// The config file's external-edit watch (Node's `ensureConfigWatcher`), for the core's life: dropping it ends the watch, and
+    /// an edit another process makes to `easyhub-config.json` would then never reach the document.
+    pub config_watch: easyhub_core_config::config::ConfigWatcher,
+    pub memory: Arc<easyhub_services::memory::boot::MemoryStack>,
+    pub log: crate::daemon_log::DaemonLog,
+    /// What the exec event consumers publish into (`exec_events::consume`).
+    pub publisher: Arc<dyn easyhub_core_api::state::StatePublisher>,
+    /// `gatewaySessionRoutesSettled`'s store, drained by `runtime_stop_steps`.
+    pub gateway_routes: easyhub_core_session::session::gateway_routes::GatewaySessionRoutes,
+    /// The model proxy's PC end: `close_step` aborts its relayed calls first of all.
+    pub model_proxy: Arc<easyhub_core_domains::domains::ai_admin::model_proxy_service::ModelProxyService>,
+    /// The connections service (`connections/*`, `remoteHosts/*`): its stop step closes the links to the servers.
+    pub connections: crate::compose_connections::Connections,
+    /// The webhook event pipeline: `serve` runs it once startup has finished (`EventPipeline::run` takes the proof).
+    pub event_pipeline: Arc<crate::event_pipeline::EventPipeline>,
+    /// The session index the idle sweep lists (CatalogSweepRows) and the heartbeat's catalog reads.
+    pub catalog_index: Arc<easyhub_store::sqlite::SqliteStore>,
+    /// `state/core.sqlite`, closed with the index by [`Real::close_data_files`].
+    pub core_state: easyhub_store::state::CoreState,
+    /// `EASYHUB_DAEMON_SKIP_MEMORY=1` (daemon.mjs `registerMemoryRuntimeLazy`): no memory runtime in this process, so nothing starts PostgreSQL.
+    pub skip_memory: bool,
+    /// Mixy's heartbeat, built here; start_heartbeat puts it on its timers once startup has finished.
+    pub heartbeat: Arc<easyhub_services::bots::beat::Heartbeat>,
+    /// The running timers, set by start_heartbeat; the stop steps read it (Node's stopHeartbeat?.() is null-safe: a stop before the start stops nothing).
+    pub heartbeat_run: Arc<std::sync::OnceLock<easyhub_services::bots::beat::RunningHeartbeat>>,
+    /// The sub-agent retention cycle, set by `start_sub_agent_retention`; the stop step takes and ends it.
+    pub sub_agent_retention: Arc<std::sync::Mutex<Option<crate::session_retention::Running>>>,
+    /// The core's one archive stamp counter (`ThreadSettingsParts::archive_stamps`): the retention cycle's automatic archive takes its stamps too.
+    pub archive_stamps: Arc<easyhub_core_session::session::thread_settings::ArchiveStamps>,
+    /// The archive of a session with its sub-agent sessions, shared by `thread/archive` and the session auto-retention.
+    pub archive_trees: Arc<easyhub_core_session::session::archive_trees::ArchiveTrees>,
+    /// This PC's idle time as the desktop host reports it: the session auto-retention runs its passes only while it is idle.
+    pub system_idle: Arc<dyn easyhub_core_session::session::auto_retention::SystemIdle>,
+    /// The writer of `<data>/gateway-usage.local.jsonl`, the sessions' too.
+    pub gateway_usage: easyhub_core_session::session::gateway_usage::GatewayUsage,
+    /// The agent index's writer: `workers_step` drains it at the stop.
+    pub workers: Arc<easyhub_core_session::session::agent_registry::StoreWorkers>,
+    /// The phone's whole-PC screen control: its sessions release their input at the stop.
+    pub screens: crate::compose_screen::Screens,
+    /// Replay-only: the write-behind writers `replay/storesSettled` drains besides the session store.
+    #[cfg(feature = "replay-controls")]
+    pub(crate) replay_writers: crate::replay_stores_settled::WriteBehind,
+    /// The core's turn review and the tool pool its sessions run, as composed (the review is what the tools in the pool are wired to). Kept for
+    /// the tests that read them off the composition; a release core does not carry them.
+    #[cfg(test)]
+    pub turn_review: Arc<easyhub_core_review::turn_review::TurnReview>,
+    #[cfg(test)]
+    pub tool_pool: Vec<Arc<dyn easyhub_core_api::domain::tool::Tool>>,
+    /// The session tools the ACP agents are handed, as composed. Kept for the tests that read a session's handed surface off
+    /// the composition; a release core does not carry them.
+    #[cfg(test)]
+    pub handed_tools: Arc<crate::acp_tools::AgentSessionTools>,
+    /// The ACP agents: `runtime_stop_steps` closes their shared servers.
+    pub acp_agents: Arc<easyhub_acp::agents::Agents>,
+    /// The agent registry, as composed: a test reads the worker rows through it, as the pool and the status do.
+    #[cfg(test)]
+    pub agent_registry: Arc<easyhub_core_session::session::agent_registry::AgentRegistry>,
+}
+
+/// How long the code graph helper may take to drain before it is killed, when it retires idle and at the stop: the budget the
+/// stop steps run under.
+fn code_graph_drain_limit() -> std::time::Duration {
+    crate::lifecycle::ReleaseBudgets::default().close_data_handles
+}
+
+impl Real {
+    /// The first stop step: closing is requested (the warm-up timers and the other `isCloseRequested` readers stop at once), then every
+    /// loaded thread stops (`SessionDirectory::shutdown`, Node `teardown.mjs:192`).
+    pub fn session_shutdown_step(&self, reason: Arc<crate::compose::StopReasonCell>) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (closing, worktrees, maintenance, directory) =
+            (self.close_requested.clone(), self.worktree_stop.clone(), self.maintenance_stop.clone(), self.directory.clone());
+        let (dispatch, host) = (self.agent_dispatch.clone(), self.agent_host.clone());
+        let code_graph = self.code_graph_host.clone();
+        let exec = self.exec.clone();
+        let schedule_end = self.maintenance_loop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mark_rewrites_end = self.mark_rewrites.stop();
+        async move {
+            closing.cancel();
+            worktrees.cancel(); // the maintenance stops before the directory it reads is shut down
+            maintenance.cancel();
+            // The owed rewrites end after the session in hand, before the index and the logs they write are closed.
+            stop_part("the owed mark rewrites", mark_rewrites_end).await;
+            // The schedule ends before the directory shuts down: a running cleanup tick reads the directory.
+            if let Some(schedule_end) = schedule_end {
+                let _ = stop_part("the maintenance schedule", schedule_end).await;
+            }
+            // The hidden-role runs end while the sessions they run on still exist, then their provider connections close.
+            // Node aborts each run with the daemon's stop reason: `agent-dispatch.mjs:60` `abortAll(reason)` is `controller.abort(new Error(reason))`, and `reason` is
+            // `daemon.mjs:272` `shutdown(reason)` (via `:316` `sessionRuntimeHost.close(reason)`). The release states it before its first step (run-host-42:
+            // `CorePort::release_started` -> `ComposedCore::set_stop_reason`): a signal's name, or `ReleaseCause::node_text()`.
+            let reason = reason.get().expect("the release states the stop reason before its first step (ComposedCore::set_stop_reason)");
+            dispatch.abort_all(reason);
+            host.close();
+            // `shutdown_for(reason)` (flip-agent-worlds-11): only a process-exit reason closes every session's agents first (`teardown.mjs:226-237`).
+            stop_part("the directory's shutdown", directory.shutdown_for(reason)).await;
+            if stop_part("the code graph helper's close", code_graph.close(code_graph_drain_limit())).await == easyhub_graph_host::CloseOutcome::Killed {
+                tracing::warn!("[code_graph] the helper did not drain at stop and was killed");
+            }
+            // Node's `process.once('exit', drainShellSnapshots)` (shell-snapshot.mjs): the sessions' shells are gone, so the snapshots they sourced go too.
+            stop_part("the shell snapshots' drain", exec.drain_snapshots(&tokio_util::sync::CancellationToken::new())).await;
+        }
+    }
+}
+
+impl Real {
+    /// After ready: a data directory that already holds a PostgreSQL cluster starts it off the request path (Node's `startPostgresInBackground`).
+    pub fn open_memory_in_background(&self) {
+        if self.skip_memory {
+            self.log.log("memory runtime skipped (EASYHUB_DAEMON_SKIP_MEMORY=1)");
+            return;
+        }
+        self.memory.open_in_background();
+        self.carry_over_legacy_routines_in_background();
+    }
+
+    /// The upgrade's `legacyRoutines` step (`easyhub_migrate::post_upgrade`): the schedules and webhook endpoints 1.4.5 kept in its
+    /// database come into the core state, and the scheduler arms them in this run. Off the boot path, after the memory database is
+    /// ready (it is read from there). A done step costs one marker read; a step that failed is logged and runs again at the next start.
+    fn carry_over_legacy_routines_in_background(&self) {
+        let (state, memory, channels, admin, log, lane, closing) = (
+            self.core_state.clone(),
+            self.memory.clone(),
+            self.channels.clone(),
+            self.channel_admin.clone(),
+            self.log.clone(),
+            self.maintenance_io,
+            self.close_requested.clone(),
+        );
+        easyhub_rt::spawn("legacy-routines-step", easyhub_rt::TaskClass::Work, async move {
+            let marker = legacy_routines_marker();
+            let deliveries_marker = legacy_deliveries_marker();
+            let source = easyhub_services::scheduler::legacy::PgLegacyRoutines::new(memory.memory_access());
+            let (for_cluster, for_ready, for_arm) = (memory.clone(), memory.clone(), (channels, admin));
+            let (deliveries_cluster, deliveries_ready) = (memory.clone(), memory.clone());
+            let routines = carry_over_legacy_routines(
+                &state,
+                &marker,
+                move || Box::pin(old_cluster_present(lane, for_cluster.data_dir().join("pgdata").join("PG_VERSION"))),
+                move || Box::pin(async move { for_ready.memory_access().ready_within(LEGACY_ROUTINES_DB_WAIT).await.map_err(|error| error.message()) }),
+                &source,
+                move || {
+                    Box::pin(async move {
+                        let (channels, admin) = for_arm;
+                        channels.reload_runtime().await?;
+                        admin.schedule_automation_autostart();
+                        Ok(())
+                    })
+                },
+            );
+            // The dedup log follows the routines: it is written only for endpoints the store holds. It is a step of its own so an
+            // installation whose routines step is already recorded still gets it.
+            let step = async {
+                let done = routines.await?;
+                for row in &done.skipped {
+                    log.log(&format!("legacy routines: left out, it could not be read: {row}"));
+                }
+                if done.ran {
+                    log.log(&format!(
+                        "legacy routines: carried over {} schedules and {} webhook endpoints from the 1.4.5 database ({} kept as the new store had them, {} could not be read)",
+                        done.schedules,
+                        done.endpoints,
+                        done.kept,
+                        done.skipped.len()
+                    ));
+                }
+                let delivered = carry_over_legacy_deliveries(
+                    &state,
+                    &deliveries_marker,
+                    move || Box::pin(old_cluster_present(lane, deliveries_cluster.data_dir().join("pgdata").join("PG_VERSION"))),
+                    move || {
+                        Box::pin(async move { deliveries_ready.memory_access().ready_within(LEGACY_ROUTINES_DB_WAIT).await.map_err(|error| error.message()) })
+                    },
+                    &source,
+                )
+                .await?;
+                for row in &delivered.skipped {
+                    log.log(&format!("legacy deliveries: left out, it could not be read: {row}"));
+                }
+                if delivered.ran {
+                    log.log(&format!(
+                        "legacy deliveries: carried over {} webhook delivery claims from the 1.4.5 database ({} could not be read)",
+                        delivered.deliveries,
+                        delivered.skipped.len()
+                    ));
+                }
+                Ok::<(), String>(())
+            };
+            tokio::select! {
+                () = closing.cancelled() => {}
+                outcome = step => if let Err(error) = outcome {
+                    log.log(&format!("legacy routines: the upgrade step did not complete, the next start runs it again: {error}"));
+                },
+            }
+        });
+    }
+
+    /// After ready (daemon.mjs:1284-1293): the session a manual Remote ON pinned before the last stop is bound again, off the boot path.
+    pub fn restore_remote_intent(&self) {
+        let (calls, log) = (self.channel_calls.clone(), self.log.clone());
+        if calls.pinned_session().is_none() {
+            return;
+        }
+        easyhub_rt::spawn("remote-intent-restore", easyhub_rt::TaskClass::Work, async move {
+            if !calls.restore_intent().await {
+                log.log("remote intent restore declined (session unavailable)");
+            }
+        });
+    }
+
+    /// Closes `state/core.sqlite` and `index/store.sqlite` after the stop steps, so a core composed on a folder the process
+    /// removes while it lives on (the exec's private root) leaves no file open in it. Blocks until both writers are done.
+    pub fn close_data_files(&self) {
+        self.catalog_index.close();
+        self.core_state.close();
+    }
+
+    /// Mixy's heartbeat on its timers (daemon.mjs:1212, `startMixyHeartbeat`: first check after `FIRST_TICK`, then every `TICK`). Idempotent: a second call starts nothing.
+    pub fn start_heartbeat(&self) {
+        self.heartbeat_run.get_or_init(|| {
+            easyhub_services::bots::beat::start_mixy_heartbeat(
+                self.heartbeat.clone(),
+                easyhub_services::bots::beat::FIRST_TICK,
+                easyhub_services::bots::beat::TICK,
+            )
+        });
+    }
+
+    /// The sub-agent retention cycle (`_retainSubAgents` of the idle cleanup): first pass an interval after the start. Idempotent.
+    pub fn start_sub_agent_retention(&self) {
+        let mut running = self.sub_agent_retention.lock().unwrap_or_else(|e| e.into_inner());
+        if running.is_none() {
+            let host = Arc::new(
+                easyhub_core_session::session::sub_agent_retention::DirectoryRetention::new(
+                    self.directory.clone(),
+                    self.catalog_index.clone(),
+                    self.archive_stamps.clone(),
+                )
+                .persisted(self.core_state.clone()),
+            );
+            let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(easyhub_core_session::session::sub_agent_retention::now_ms);
+            // Settings → General → Sessions (`startSessionRetentionSchedule`, desktop-service.ts:1128): its own record over the same config; a pass every interval while this PC is idle.
+            let record = Arc::new(easyhub_core_session::session::thread_settings::ConfigArchiveRetention::new(
+                self.config.clone(),
+                Arc::new(|| easyhub_rt::utc_now!().timestamp_millis()),
+            ));
+            let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line| easyhub_rt::node_stderr!("{line}"));
+            let auto = easyhub_core_session::session::auto_retention::DirectoryAutoRetention::new(
+                self.directory.clone(),
+                self.catalog_index.clone(),
+                self.config.clone(),
+                record,
+                self.domains.clone(),
+                self.archive_trees.clone(),
+                log,
+            );
+            *running = Some(crate::session_retention::start(host, now.clone()).with_auto(auto, self.system_idle.clone(), now));
+        }
+    }
+
+    /// Cancels the retention cycle and awaits it, before the directory it works through shuts down. A stop before the start ends nothing.
+    pub fn sub_agent_retention_step(&self) -> StopStep {
+        let running = self.sub_agent_retention.clone();
+        (
+            "sub-agent retention",
+            Box::pin(async move {
+                let taken = running.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(cycle) = taken {
+                    cycle.end().await;
+                }
+            }),
+        )
+    }
+
+    /// The idle sweep's store (session/manager/idle-cleanup.mjs): rows from the session index, closes through the directory; `stop` is its shutdown.
+    pub fn sweep_store(&self, data_dir: &std::path::Path, stop: tokio_util::sync::CancellationToken) -> Arc<crate::sweep_store::DirectorySweepStore> {
+        let rows = Arc::new(crate::sweep_store::CatalogSweepRows::new(self.catalog_index.clone(), data_dir.join("sessions")));
+        let scratch = crate::sweep_store::ScratchReaper::new(data_dir, self.maintenance_io);
+        Arc::new(crate::sweep_store::DirectorySweepStore::new(rows, self.directory.clone(), stop).with_scratch(scratch))
+    }
+
+    /// The very first stop step (daemon.mjs:285, `stopHeartbeat?.()`): the timers are cleared at once and no check begins after it.
+    pub fn heartbeat_halt_step(&self) -> StopStep {
+        let run = self.heartbeat_run.clone();
+        (
+            "heartbeat timers",
+            Box::pin(async move {
+                if let Some(running) = run.get() {
+                    running.halt();
+                }
+            }),
+        )
+    }
+
+    /// wait heartbeatEnded (daemon.mjs:312): the check that was running ends after the model proxy closed, before the session service stops. `flushHeartbeatState` needs no step: `HeartbeatStore::update` awaits its write in its caller.
+    pub fn heartbeat_ended_step(&self) -> StopStep {
+        let run = self.heartbeat_run.clone();
+        (
+            "heartbeat check",
+            Box::pin(async move {
+                if let Some(running) = run.get() {
+                    running.ended().await;
+                }
+            }),
+        )
+    }
+
+    /// The first stop step (`daemon.mjs:302`): `modelProxyBridge.close`, before the session service stops, so the relayed calls settle while what they depend on exists.
+    /// Node ends the heartbeat's timers just before it (heartbeat_halt_step).
+    pub fn close_step(&self) -> StopStep {
+        let proxy = self.model_proxy.clone();
+        ("model proxy", Box::pin(async move { proxy.close().await }))
+    }
+
+    /// The stop steps after the directory's, in the order of Node's `shutdown(reason)` (`daemon.mjs:272`); each failure is logged as Node logs it and the next step runs.
+    /// - the durable-write drain (`:339`, `drainProcessWrites`): the usage ledger's queued rows land, then its writers are released (`closeUsageLedgers`);
+    /// - `gatewaySessionRoutesSettled` (`:345`), the statusline route changes queued by the closed sessions;
+    /// - the ACP agents' shared servers, each closed as the end of its input closes it, so none leaves what it unpacked in its
+    ///   temporary folder (before the process manager ends what is left by force);
+    /// - `releaseAllComputerSessions` (`:356`);
+    /// - the room host: Node's desktop service unregisters its room host when it ends (`desktop-service.ts:792`); here the core's registration ends, so a relay refuses with Node's text;
+    /// - the terminals: Node's desktop host disposes its terminal manager when it ends (`desktop-operations.ts:681` `terminals.disposeAll`); here the core owns the tabs;
+    /// - `channels.stop` (`:370`), which stops the scheduler and the channel services;
+    /// - `memoryRuntime.stop` (`:377`), whose PostgreSQL stop follows its last user (`pgStop.finish()`, `:383`);
+    /// - the voice installer's held locks, the last step of the stop.
+    ///
+    /// The hook bus has no stop in Node or here: it owns no task, timer or connection between calls. The MCP servers are not closed by Node's shutdown either
+    /// (`disconnectAll` has no caller on that path); they end with the process.
+    pub fn runtime_stop_steps(&self, reason: Arc<crate::compose::StopReasonCell>) -> Vec<StopStep> {
+        let agent_index = workers_step(self.workers.clone(), self.log.clone());
+        let (ledgers, log) = (self.ledgers.clone(), self.log.clone());
+        let drain: StopStep = (
+            "usage ledger",
+            Box::pin(async move {
+                if let Some(open) = ledgers.if_open()
+                    && let Err(error) = open.writer.settle_writes().await
+                {
+                    log.log(&format!("durable write drain failed: {error}"));
+                }
+                ledgers.close_all();
+            }),
+        );
+        let routes = self.gateway_routes.clone();
+        let gateway: StopStep = ("gateway routes", Box::pin(async move { routes.settled().await }));
+        let agents = self.acp_agents.clone();
+        let acp: StopStep = ("acp-agents", Box::pin(async move { agents.shutdown().await }));
+        let computer = self.computer.clone();
+        let computers: StopStep = (
+            "computer sessions",
+            Box::pin(async move {
+                if let Some(pool) = computer {
+                    pool.release_all().await;
+                }
+            }),
+        );
+        let room_host = self.room_host.clone();
+        let detach: StopStep = ("room host", Box::pin(async move { room_host.unregister() }));
+        let terminal = self.terminal.clone();
+        let terminals: StopStep = ("terminals", Box::pin(async move { terminal.tabs().dispose_all() }));
+        let (channels, log) = (self.channels.clone(), self.log.clone());
+        let channel_step: StopStep = (
+            "channels",
+            Box::pin(async move {
+                let reason = reason.get().expect("the release states the stop reason before its first step (ComposedCore::set_stop_reason)");
+                // A deferred automation start (save or boot) ends and is joined first, so it cannot start services after the teardown.
+                channels.shutdown_scheduled_start().await;
+                if let Err(error) = easyhub_services::channels::tools::ChannelLifecycle::stop_owned_runtime(&*channels, reason).await {
+                    log.log(&format!("channels.stop failed: {error}"));
+                }
+            }),
+        );
+        let memory = self.memory.clone();
+        let memory_step: StopStep = ("memory", Box::pin(async move { memory.stop_for_quit().await }));
+        let (lane, log) = (self.maintenance_io, self.log.clone());
+        let voice: StopStep = (
+            "voice installer locks",
+            Box::pin(async move {
+                // The release removes lock files: a blocking call, so a lane job.
+                let job = lane.submit(&tokio_util::sync::CancellationToken::new(), |_| easyhub_services::voice::release_held_locks());
+                match job {
+                    Ok(job) => {
+                        if let Err(error) = job.await {
+                            log.log(&format!("voice installer lock release failed: {error}"));
+                        }
+                    }
+                    Err(_) => log.log("voice installer lock release failed: the maintenance lane is full"),
+                }
+            }),
+        );
+        // `settleGatewayUsageWrites` (the teardown's `settlePersistence`): the buffered gateway usage events land and their
+        // compaction runs. The process's `exit` hook (`flushGatewayUsageEventsSync`) is not a stop step: a stuck step skips the
+        // steps, so `compose::flush_at_exit` writes what was recorded since on every release path.
+        let usage = self.gateway_usage.clone();
+        let settle: StopStep = ("gateway usage", Box::pin(async move { usage.settle().await }));
+        vec![
+            self.connections.stop_step(),
+            self.screens.stop_step(),
+            settle,
+            agent_index,
+            drain,
+            gateway,
+            acp,
+            computers,
+            detach,
+            terminals,
+            channel_step,
+            memory_step,
+            voice,
+        ]
+    }
+}
+
+/// The session delete's `purgeAgentDefinition` over the agent definitions: a deleted bot's archived home chat deleted again takes the bot for good.
+struct RetiredAgentPurge(Arc<easyhub_core_agents::agents::AgentDefinitions>);
+
+#[async_trait::async_trait]
+impl easyhub_core_session::session::purge::RetiredAgents for RetiredAgentPurge {
+    async fn purge(&self, agent_id: &str) -> Result<(), String> {
+        self.0.purge(agent_id).await.map(drop).map_err(|error| error.to_string())
+    }
+}
+
+/// The sessions' runtime hooks with the saved-login turn count started first and stopped last: a runtime's fills are admitted from
+/// its start, which the actor reports before it takes any work.
+struct SavedLoginRuntimeHooks {
+    inner: Arc<dyn easyhub_core_session::session::runtime_hooks::RuntimeHooks>,
+    clock: Arc<easyhub_core_session::session::secret_input::SavedLoginTurnClock>,
+}
+
+impl easyhub_core_session::session::runtime_hooks::RuntimeHooks for SavedLoginRuntimeHooks {
+    fn started(&self, thread: &easyhub_core_api::ids::ThreadId, runtime: u64) {
+        self.clock.runtime_started(thread, runtime);
+        self.inner.started(thread, runtime);
+    }
+
+    fn stopped(&self, thread: &easyhub_core_api::ids::ThreadId, runtime: u64) {
+        self.inner.stopped(thread, runtime);
+        self.clock.runtime_stopped(thread, runtime);
+    }
+}
+
+/// Section 1 of `real_core`: the one section state, the first-start retirement of shipped copies, the config and its separations.
+async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime>, Config, easyhub_app_protocol::v1::DefaultsSeparation), ComposeError> {
+    // The app feed has ONE section state: the composed one (`ComposedCore::sections()`, which `serving::start` takes too); a second would split the sections.
+    let routes = Arc::new(easyhub_core_base::state::ScopedRouteTable::default());
+    let state = Arc::new(StateRuntime {
+        publisher: Arc::new(easyhub_core_base::state::StateHub::new(b.sections.clone(), routes.clone())),
+        routes,
+        app: b.sections.clone(),
+    });
+    // Node's `prepareStandaloneEnvironment` (once per process and data dir, at the first runtime start, before any config load) retires the user's untouched copies of
+    // shipped skills, workflows, agents, output styles and orchestration modes into `backups/`, so the shipped versions apply again.
+    {
+        let paths = retirement_paths(&b.package_root, &b.data_dir, &|name| (b.env)(name).map(std::ffi::OsString::from));
+        easyhub_core_base::support::on_lane(b.tokens.maintenance_io, &easyhub_rt::CancellationToken::new(), move |lane| {
+            easyhub_core_config::workflow::retire::retire_seeded_copies(lane, &paths, &|| {
+                easyhub_rt::utc_now!().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            })
+        })
+        .await
+        .map_err(|e| ComposeError::Config(format!("{e:?}")))?
+        .map_err(ComposeError::Config)?;
+    }
+    let (config, _config_changes) =
+        Config::open(config_file(&b.data_dir), state.publisher.clone(), ConfigLanes { read: b.tokens.interactive_io, write: b.tokens.durability_io })
+            .await
+            .map_err(|e| ComposeError::Config(format!("{e:?}")))?;
+    // Node's boot runs `ensureDefaultsSeparated` before any session reads the config: a file from before the separation is backed up and
+    // rewritten with only what differs from the defaults (the agent roster as a delta: advisor starts off) and takes the marker.
+    let boot_ms = easyhub_core_session::session::Clock::now_ms(&easyhub_core_session::session::SystemClock);
+    b.log.boot_mark("before-config-separate-defaults");
+    config.separate_defaults(boot_ms).await.map_err(|e| ComposeError::Config(format!("{e:?}")))?;
+    // From K1 the daemon is the only config writer, so the desktop's one-time `desktop` section separation
+    // (`DesktopSettingsStore.separateDefaults`, which Node's app ran at app-ready, after the daemon had separated the file) runs here, as
+    // a pass of its own with its own backup. Once this returns the `desktop` section is separated, or (as in Node, where the app's catch wrote
+    // `defaults-separation-failed` to its diagnostics log and went on) the failure is on record, the marker unset for the next start's retry.
+    let desktop_ms = easyhub_core_session::session::Clock::now_ms(&easyhub_core_session::session::SystemClock);
+    let defaults_separation = crate::desktop_defaults::separate(&config, desktop_ms, boot_ms).await;
+    config.adopt_legacy_markdown_view(b.user_data_dir.clone()).await.map_err(|e| ComposeError::Config(format!("{e:?}")))?;
+    // Node's notification store stamps `migratedAt: now` when it first loads with no document; so does the boot (notify owner: `audience.rs`
+    // reads `migrated_at()` and no longer sees 0 for a store nobody wrote). The desktop pass above carried it when it wrote.
+    config.stamp_notifications(boot_ms).await.map_err(|e| ComposeError::Config(format!("{e:?}")))?;
+    Ok((state, config, defaults_separation))
+}
+
+pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
+    let boot = b.log.clone();
+    boot.boot_mark("real-core-start");
+    // ---- 1. state, config ---------------------------------------------------------------------
+    let (state, config, defaults_separation) = open_state_and_config(&b).await?;
+    // Node's `surfaceGeneration`: the extension and feature seams move it, the Lead's surface host checks an empty thread against it.
+    let surface_generation = easyhub_core::run_host::surface_host::SurfaceGeneration::default();
+
+    // ---- 2. policy, hub, hook bus; the late views and the one secret input ---------------------
+    let PolicyParts { policy: _, connectors, grants, connector_policy } = build_policy(&b.tokens, &b.data_dir);
+    // The connector policies on disk at start; a call and a turn read them again as saved (`ConnectorPolicy::refresh`).
+    connector_policy.reload().await;
+    // The hook event log (`createHookEventLog`, the hook bus's observer) and the one `HookStatus` over it that the doctor and the `hooks` status read; the first
+    // config lookup starts at the process's directory. The bus emits into this log (run-host-34).
+    let startup_cwd = std::env::current_dir().map_err(ComposeError::StateDir)?; // the folder the daemon started in: a session with no folder of its own runs hooks here
+    let hook_log = crate::domain_seams::hook_status::HookEventLog::new(startup_cwd.clone());
+    let hook_status = crate::domain_seams::hook_status::HookStatus::new(b.data_dir.clone(), b.tokens.maintenance_io, hook_log.clone(), hook_log.clone());
+    let McpParts { hub, hook_bus } = build_mcp(&b.tokens, &b.data_dir, b.process_manager.clone(), hook_log.clone());
+    // The one `DesktopNotices` (the `notice` section): the sessions report turn ends and failed saves, the connector hub its sign-in problems (flip-gaps-ai-3).
+    let desktop_notices = easyhub_core_domains::notify::desktop_notice::DesktopNotices::new(state.publisher.clone());
+    hub.set_sign_in_notices(Arc::new(easyhub_core::run_host::desktop_notices::ConnectorDesktopNotices(desktop_notices.clone())));
+    // `serverConnector` and the tool-name resolver of the connector policy read the hub as it is when a call is judged: a catalog
+    // connector's high-risk tools ask, and a name cut with a hash suffix is told back to its server and tool.
+    connector_policy.set_server_connectors({
+        let hub = hub.clone();
+        Arc::new(move |server: &str| hub.connector_of(server))
+    });
+    connector_policy.set_resolver({
+        let hub = hub.clone();
+        Arc::new(move |name: &str| hub.resolve_any(name))
+    });
+    let late = Arc::new(LateDirectory::default());
+    hook_bus.bind_scopes(compose_parts::hook_scope(late.clone())).map_err(|_| ComposeError::AlreadyBound("hook scopes"))?;
+    // `sessionProjectPaths`: a project's connector switches apply where a loaded thread runs, read off its live header.
+    connector_policy.set_thread_paths({
+        let late = late.clone();
+        Arc::new(move |thread: &easyhub_core_api::ids::ThreadId| {
+            late.live_header(thread.as_str()).map_or_else(Vec::new, |header| easyhub_mcp::permissions::session_project_paths(&header))
+        })
+    });
+    // The PreToolUse bridge (`attachSessionHooks` `beforeToolHook`): the tool gate asks the hook bus before every call, so a hook's deny or ask reaches the model and the failure log.
+    let policy = {
+        let common = compose_parts::hook_common(late.clone());
+        let source: easyhub_mcp::pre_tool::CommonSource = Arc::new(move |thread: &easyhub_protocol::ThreadId| common(thread.as_str()));
+        // `describeEmails` (human-gate/gate.mjs): a mail or trash card of the Gmail connector names the account and the messages, asked of the connector's server.
+        let enricher = Arc::new(easyhub_mcp::policy::GmailCardEnricher::new(hub.clone()));
+        Arc::new(
+            easyhub_tools::policy::ToolPolicy::new(grants.clone(), connectors.clone())
+                .with_hook(Arc::new(easyhub_mcp::pre_tool::BusPreToolHook::new(hook_bus.clone(), source)))
+                .with_enricher(enricher),
+        )
+    };
+    // The heartbeat state file: the user-activity probe and the `session` tool's suggestions share the one store.
+    let heartbeat_store = easyhub_services::bots::beat::HeartbeatStore::new(easyhub_services::bots::state_json::StateJson::new(
+        b.data_dir.join("heartbeat.json"),
+        b.tokens.durability_io,
+    ));
+    // The one UserActivity: the setup/user-activity domain and Mixy's heartbeat both read it (heartbeat-1).
+    let user_activity = easyhub_services::bots::beat::UserActivity::new(heartbeat_store.clone(), Arc::new(easyhub_services::scheduler::SystemClock));
+    // The lifecycle serving::start builds after compose() (flip-caller-1): the fencing ownership below, the service-call count, the memory-agent run watch, the sessions' hold on turn
+    // starts and their busy turns, and the running background shells (exec_events) read it. The flip hands this Arc to ComposedCore (its lifecycle field) so serving::start binds the
+    // same cell; it is not in verify_bound (bound after compose(), before the listener accepts). Running work begun before the bind is said in the daemon log.
+    let late_lifecycle = Arc::new(crate::late_lifecycle::LateLifecycle::logging(b.log.line_log()));
+    // flip-caller-3: the ONE ownership every consumer takes: the data-dir lock whose failed revalidation at a durability barrier moves the core to Fenced (Node's owner-lock watcher, replaced per LR §2.3-2.4).
+    let ownership: Arc<dyn easyhub_core_api::domain::ownership::Ownership> = Arc::new(crate::fencing_ownership::FencingOwnership::new(
+        b.ownership.clone(),
+        late_lifecycle.clone(),
+        b.data_dir.join(crate::ownership::LOCK_FILE),
+        b.log.line_log(),
+    ));
+    let late_setup_ui = Arc::new(crate::late_session::LateSetupUi::default());
+    let live_route = Arc::new(crate::late_live_route::LateLiveRoute::default()); // flip-ce-2
+    // The schedule table and the webhook endpoint table: rows are meta keys in the core state store; ONE instance each, shared by every consumer
+    // (`StoreRoutineRecords`, the channel runtime/admin, the home schedule runner, the webhook service). Production, no new code (flip-ce-misc).
+    let schedule_store =
+        Arc::new(easyhub_services::scheduler::StateScheduleStore::new(b.core_state.clone(), Arc::new(easyhub_services::scheduler::SystemClock)));
+    let schedules: Arc<dyn easyhub_services::scheduler::ScheduleRecords> = schedule_store.clone();
+    let webhook_store =
+        Arc::new(easyhub_services::webhooks::records::StateWebhookStore::new(b.core_state.clone(), Arc::new(easyhub_services::scheduler::SystemClock)));
+    let webhooks: Arc<dyn easyhub_services::webhooks::EndpointRecords> = webhook_store.clone();
+    let tool_surface = Arc::new(crate::late_tool_surface::LateToolSurface::default()); // flip-ce-2
+    // The unattended-run registry the setup tool's held requests read AND the turn path takes (run-host-29), over the late run stamps; and the tool exclusions
+    // the pool's catalog, the sessions' surfaces and the path share.
+    let unattended =
+        easyhub_core::run_host::unattended::UnattendedRunRegistry::new(Arc::new(easyhub_core::run_host::compose_parts::LateRunStamps(late.clone())));
+    let exclusions = Arc::new(easyhub_core_session::session::SessionToolExclusions::new());
+    // The three seams whose impls need the directory, in parts built before it (wp-session-28, `late_seams.rs`): bound right after `TurnPath::new`.
+    let agent_evidence = Arc::new(crate::late_seams::LateAgentEvidence::default());
+    let session_facts = Arc::new(crate::late_seams::LateSessionFacts::default());
+    // Node's `rt.closeRequested`: set by `quiesce()` first thing in the runtime close (teardown.mjs:99-100), which the session service's stop
+    // reaches (`entries.destroy` -> close, session-service.mjs:263-271). Here: cancelled at the start of the session directory's shutdown step
+    // (`Real::session_shutdown_step`), not at the end of the stop (`b.cancel`).
+    let close_requested = tokio_util::sync::CancellationToken::new();
+    let maintenance_stop = b.cancel.child_token();
+    let worktree_stop = b.cancel.child_token(); // `WorktreeMaintenance::start(.., cancel)` takes this; the boot step starts it with the maintenance schedule
+    // One instance each of what several seams share.
+    let heartbeats = easyhub_services::bots::HeartbeatSessions::new();
+    let extension_host = crate::compose_mcp::LateExtensionHost::new();
+    let late_dialer = Arc::new(crate::domain_seams::remote::LateDialer::default());
+    let build_version = crate::compose_domains::package_version(&b.package_root, b.tokens.interactive_io).await;
+    let plugins_announce = crate::domain_seams::plugin_announce::plugins_announce(b.data_dir.clone(), b.tokens.durability_io);
+    let late_threads = Arc::new(LateThreads(late.clone()));
+    let late_headers = Arc::new(LateHeaders(late.clone()));
+    let secret = secret_input();
+    let clock: Arc<dyn easyhub_core_session::session::Clock> = Arc::new(easyhub_core_session::session::SystemClock);
+    // The agent crate's `Clock` trait is a second trait with the same one method; this is the one clock under it.
+    let clock_agent: Arc<dyn easyhub_agent::env::Clock> = Arc::new(crate::compose_mcp::AgentClock(clock.clone()));
+
+    // `os.homedir()` and the folder unclassified tasks run in (`<userData>/workspace/unclassified`, `session-host.ts`).
+    let documents = Arc::new(easyhub_exthost::ExtDocumentText::new(b.ext_host.clone()));
+    let home = std::env::home_dir().ok_or(ComposeError::NoHome)?;
+    // `easyhubHome()`: `EASYHUB_HOME`, else `~/.easyhub` (the layout `server_ensure` hands the daemon); the conversation transcripts live under its `projects`.
+    let easyhub_home = (b.env)("EASYHUB_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| home.join(".easyhub"));
+    // A profile migrated from Node keeps the folder its tasks already ran in (the migration records it as
+    // `desktop.unclassifiedWorkspaceRoot`); without it a new install starts in `<userData>/workspace/unclassified`.
+    let task_workspace = recorded_task_workspace(config.get(easyhub_protocol::config::keys::DESKTOP_UNCLASSIFIED_WORKSPACE_ROOT))
+        .unwrap_or_else(|| b.user_data_dir.join("workspace").join("unclassified"));
+    let workspace_task_folder = task_workspace.clone();
+    crate::compose::create_dir(&b.tokens, task_workspace.clone()).await.map_err(ComposeError::StateDir)?;
+    // The local provider needs only the data folder, the process manager, the config and the stop token.
+    let local_provider = build_local_provider(&b.data_dir, &b.tidy_processes, &config, &b.cancel).map_err(ComposeError::ComposeDomains)?;
+    // The one network stack (wp-ai-svc-13): after Config is open, before `ProcessServices` and `compose_domains`.
+    let net = easyhub_ai::netproxy::stack::NetworkStack::new(easyhub_ai::transport::KeepaliveSchedule::SPEC);
+    boot.boot_mark("before-network-proxy");
+    net.start(&easyhub_ai::service::network_proxy::NetworkProxyStore::network_proxy(&config)).await;
+    let _network_follow = net.follow(Arc::new(config.clone()), config.changes()); // kept for the daemon's life
+    let (network_proxy, routed_clients) = (net.policy.clone(), net.clients.clone());
+    // The one usage ledger source (wp-ai-admin-1 `LedgerSource::get()`): `ProcessInputs.ledger` (the registry's accounting) and
+    // `LocalSeams.media_ledger` (wp-svc-misc-24 `QueuedLedger`) both write through it, and it is asked per row, as Node asks `getUsageLedger()`.
+    // The `usage` section (DS §15 P7): every ledger the source opens publishes its statistics and, once `usage_push.dashboard` is bound below, the dashboard,
+    // through the one publisher; the statistics are read with the clock `getUsageStats` uses.
+    let usage_push =
+        easyhub_core::run_host::usage_stats_feed::UsagePush::new(state.publisher.clone(), Arc::new(easyhub_core_domains::domains::ai_account::usage::now_ms));
+    let ledger_source = easyhub_core::run_host::ledger_source::LedgerSource::new(
+        Arc::new(easyhub_ai::registry::keys::ProcessEnv),
+        b.data_dir.clone(),
+        b.tokens,
+        Arc::new(easyhub_core_base::pricing::ledger_pricer::CatalogPricer::ungated(&b.catalog)),
+        usage_push.clone(),
+    );
+    let usage_sink: Arc<dyn easyhub_ai::registry::accounting::UsageSink> = Arc::new(crate::compose_mcp::SourcedSink(ledger_source.sink()));
+    let now_ms_epoch: Arc<dyn Fn() -> u64 + Send + Sync> = easyhub_ai::client_versions::system_clock(); // Date.now() for the OAuth wiring
+    let now_ms: Arc<dyn Fn() -> i64 + Send + Sync> = {
+        let clock = clock.clone();
+        Arc::new(move || clock.now_ms())
+    };
+    // ---- 3. the local provider, process services, registry and readiness (plain build order) --
+    // The three stores several parts share, each built once: the blob store (one instance), the process's sensitive-value
+    // store (memory's search copy and the session turns share it), and the route exclusions the tool pool's catalog and the sessions' tool surfaces read.
+    let blobs = easyhub_store::blobs::BlobStore::new(&b.data_dir);
+    // The attachment ports (flip-attach-1..4), all over the ONE `blobs`: the reader is the one `ProcessInputs.attachments` takes.
+    let attachments: Arc<dyn easyhub_ai::service::model_proxy_inline::AttachmentReader> =
+        Arc::new(easyhub_core_domains::domains::ai_admin::model_proxy::StoreAttachments { store: blobs.clone(), interactive: b.tokens.interactive_io });
+    let store_blobs: Arc<dyn easyhub_agent::compact::blob_reads::BlobReads> =
+        Arc::new(easyhub_core::run_host::attachment_store::StoreBlobs::new(blobs.clone(), &b.tokens));
+    let attachment_files = Arc::new(easyhub_core::run_host::attachment_store::StoreFiles::new(blobs.clone(), &b.data_dir, &b.tokens));
+    let attachment_facts: Arc<dyn easyhub_core::run_host::media::AttachmentFacts> =
+        Arc::new(easyhub_core::run_host::attachment_store::StoreFacts::new(blobs.clone(), &b.tokens).with_documents(documents.clone()));
+    // The one observed-file / read-cache state of the read, edit and apply_patch tools (and the purge hooks, the workspace host): persisted under
+    // `<data>/read-snapshots`. NOT here: `FileSnapshotPersist::sweep_stale` (30-day sweep, blocking `std::fs`): it must run once at boot as a lane job.
+    let snapshot_persist = Arc::new(easyhub_core::run_host::read_snapshots::FileSnapshotPersist::new(&b.data_dir));
+    let read_state =
+        Arc::new(easyhub_tools::fs::ReadState::new(Some(easyhub_tools::fs::read_state::Persistence::new(snapshot_persist.clone(), b.tokens.durability_io))));
+    // The sessions' result caches (Node's `read-cache.mjs` maps): they live as long as the session, so one value serves every run, the manual
+    // compaction and the workspace change; a session the read state releases or forgets loses them.
+    let reuses: Arc<easyhub_core::run_host::result_reuse::LiveReuses> = Arc::default();
+    reuses.bind(&read_state);
+    let sensitive = Arc::new(easyhub_services::memory::sensitive::SensitiveStore::default());
+    let process = ProcessServices::production(ProcessInputs {
+        attachment_facts: attachment_facts.clone(),
+        config: config.clone(),
+        catalog: b.catalog.clone(),
+        network: network_proxy.clone(),
+        lanes: b.tokens,
+        plugin_data: b.data_dir.clone(),
+        home_dir: home.clone(),
+        build_version: build_version.clone(),
+        ledger: ledger_source.sink(),
+        sessions: Arc::new(compose_parts::DirectoryHeaders(late.clone())),
+        local_provider: local_provider.clone(),
+        documents: documents.clone(),
+        attachments: attachments.clone(),
+    })
+    .await
+    .map_err(ComposeError::Process)?;
+    // One `ConfiguredShell` and one `Warmer` per process: the settings effects, the purge hooks and
+    // (for the shell) the exec shell resolver share them.
+    let configured_shell = b.configured_shell.clone(); // the exec runtime's own, not a second one
+    // The registry's builder inputs, keeping the link, the client versions and the identity they were built with (the media layer reuses them).
+    let (builder_env, builder_shared) = easyhub_core::run_host::builder_env::builder_env_shared(&process);
+    // Read from the builder inputs before the registry takes them: the media lanes' key store and the provider gate switch.
+    let (media_keys, gated_off) = (builder_env.keys.clone(), builder_env.gated_off.clone());
+    // `EASYHUB_MODEL_PROXY=client`: this server holds no model credentials, and every provider is the connected PC's.
+    let model_proxy_client_mode = easyhub_core::run_host::process::remote_client(&*process.env);
+    let model_proxy_client = model_proxy_client_mode.then(|| compose_parts::ModelProxyClient {
+        transport: Arc::new(easyhub_core_domains::domains::ai_admin::model_proxy_service::HostProxyTransport { host: b.host.clone() }),
+        attachments: attachments.clone(),
+        providers: Arc::new(easyhub_core::run_host::proxy_providers::HostProxyProviders::for_registry(b.host.clone(), b.client_epoch.clone(), now_ms.clone())),
+    });
+    let (registry, default_builder) =
+        compose_parts::provider_registry(&process, builder_env, Arc::new(easyhub_exthost::ExtImageCodec::new(b.ext_host.clone())), model_proxy_client); // run-host-26
+    // The registry's own routed link, `ClientVersions` and client identity (`builder_env.http`, per wp-ai-svc), not a second set.
+    let (http_send, client_versions, client_ids) = (builder_shared.http.clone(), builder_shared.versions.clone(), builder_shared.identity.clone());
+    let readiness = easyhub_ai::catalog::ProviderReadiness::new(registry.clone(), b.catalog.clone());
+    // The providers of the loaded config (`loadConfig().providers`): the runtime's own provider config that
+    // `ensure_providers_ready(None)` initializes, and the view the dashboards and the model lists read.
+    let effective = Arc::new(easyhub_ai::registry::effective::EffectiveProviders::new(default_builder.clone(), media_keys.clone(), process.env.clone()));
+    // `getConfig()` of the runtime: the loaded config, which the Main route resolves over and the sync task rebuilds.
+    let loaded_config = Arc::new(easyhub_core_domains::domains::ai_admin::provider_sync::LoadedConfig::new(
+        easyhub_core_domains::domains::ai_admin::provider_sync::load_config(&config, &effective).await.map_err(ComposeError::Providers)?,
+    ));
+    let loaded_providers = loaded_config.providers();
+    readiness.set_providers(loaded_providers.clone());
+    // The runtime's own provider config follows the loaded config.
+    let _provider_sync = easyhub_core_domains::domains::ai_admin::provider_sync::spawn_provider_sync(
+        config.clone(),
+        effective.clone(),
+        readiness.clone(),
+        loaded_config.clone(),
+        b.cancel.child_token(),
+    );
+    // In the client mode the provider set is the PC's: a PC that connects (another one, or the same one again) is read
+    // afresh, as Node's registry init reads the PC's config once per client generation. A PC leaving changes nothing here:
+    // the providers stay, and a send with no PC fails as such.
+    if model_proxy_client_mode {
+        let (readiness, host, mut epoch, stop) = (readiness.clone(), b.host.clone(), b.client_epoch.client_epoch(), b.cancel.child_token());
+        drop(easyhub_rt::spawn("model-proxy.providers", easyhub_rt::TaskClass::Work, async move {
+            while stop.run_until_cancelled(epoch.changed()).await.is_some_and(|changed| changed.is_ok()) {
+                if host.serves(easyhub_core_api::HostCapability::ModelProxy) {
+                    // A PC that left again before it answered is read when the next one comes.
+                    let _ = readiness.reinit_providers(|| None).await;
+                }
+            }
+        }));
+    }
+
+    // The stores the warm gate, the resume timer, the media layer and the provider admin share (built here, ahead of step 5: the warmer\n    // needs the gate, and the gate needs the registry above).
+    // The one `quota-resume.json` store: the setup tool's switch (`DomainSeams.quota_resume`, wp-config-setup-1), the goal
+    // suspension notes and the resume timer all hold this `Arc`.
+    let quota_store = Arc::new(
+        easyhub_core_base::quota_resume::QuotaResumeStore::open(&b.data_dir, b.tokens.durability_io, b.cancel.child_token())
+            .await
+            .map_err(ComposeError::QuotaResume)?,
+    );
+    // The `quotaAutoResume` switch going off, by whichever writer, drops every pending resume (Node's `setQuotaAutoResumeEnabled`); held for
+    // the daemon's life and stopped with the daemon's token.
+    let _quota_follow = easyhub_core_agents::setup::QuotaAutoResume::new(config.clone(), quota_store.clone()).follow(b.cancel.child_token());
+    // The one `AccountStore` over the data dir: `ProviderAdmin`, the provider layer's default credential files and the selected-account fact share it.
+    let credential_io = easyhub_ai::oauth::CredentialIo { read: b.tokens.interactive_io, write: b.tokens.durability_io };
+    // Over the process environment, as the provider layer's store is: a send and a usage reading use the same credential.
+    let account_store = easyhub_ai::accounts::AccountStore::new(b.data_dir.clone(), credential_io).with_env(process.env.clone());
+    // wp-ai-svc-21 (`ai_account/production.rs`): every input is the host's one instance. Order: builder -> registry -> effects -> admin.
+    let oauth_wiring = Arc::new(easyhub_core_domains::domains::ai_account::production::OAuthWiring {
+        accounts: account_store.clone(),
+        http: http_send.clone(), // BuilderEnv.http (`builder_shared.http`)
+        pace: Arc::new(easyhub_ai::oauth::SystemPace),
+        file: easyhub_core_domains::domains::ai_account::production::OAuthWiring::files_of(account_store.clone()),
+        io: credential_io,
+        plugin_data: b.data_dir.clone(),
+        versions: client_versions.clone(),
+        now_ms: {
+            let epoch = now_ms_epoch.clone();
+            Arc::new(move || epoch() as i64)
+        },
+        env: process.env.clone(),
+        cli_auth: easyhub_core_domains::domains::ai_account::production::OAuthWiring::default_cli_auth(),
+    });
+    // The one `OAuthUsage` (`easyhub_ai::service::oauth_usage`, `OAuthUsage::new(UsageDeps)`): the warm gate's snapshots, the account rotation,
+    // `ProviderAdmin`, the account services and the quota usage reading all hold this Arc. The constructor exists; its four ports have test fakes only.
+    let oauth_usage = easyhub_ai::service::oauth_usage::OAuthUsage::new(easyhub_ai::service::oauth_usage::UsageDeps {
+        http: Arc::new(easyhub_ai::service::usage_ports::RoutedUsageHttp::new(http_send.clone())), // wp-ai-admin-7: `redirect: 'error'` over the routed link
+        source: Arc::new(
+            easyhub_ai::service::usage_ports::ProviderUsageSource::new(account_store.clone(), http_send.clone())
+                .with_versions(client_versions.clone())
+                .with_cursor_api(media_keys.clone(), {
+                    let loaded_config = loaded_config.clone();
+                    Arc::new(move || {
+                        let providers = loaded_config.providers();
+                        let cursor = providers.get("cursor-api");
+                        let field = |name| cursor.and_then(|cfg| cfg.get(name)).and_then(serde_json::Value::as_str).map(str::to_owned);
+                        easyhub_ai::registry::keys::KeyConfig { api_key: field("apiKey"), api_key_env: field("apiKeyEnv") }
+                    })
+                }),
+        ),
+        grok: Arc::new(easyhub_ai::service::usage_ports::GrokVersionHeaders::new(client_versions.clone())), // the minimum learned from a 426 reaches the next usage request
+        history: Arc::new(easyhub_core::run_host::quota_history::LedgerQuotaHistory::new(ledger_source.clone())),
+        store: account_store.clone(),
+        io: credential_io,
+        log: b.log.line_log(),
+        data_dir: b.data_dir.clone(),
+    });
+    // The one model broker, and with it the one `Admission` (wp-ai-svc-24): `AccountGate`, `ProviderEffects` and every send take
+    // `broker.admission()`; nothing else calls `Admission::new()`.
+    let broker =
+        Arc::new(easyhub_ai::broker::ModelBroker::new(Arc::new(easyhub_ai::admission::Admission::new()), Arc::new(easyhub_ai::retry::StandardRetryDecider)));
+    let admission = broker.admission().clone();
+    // The provider setup chain (wp-ai-svc-23/-25): oauth providers -> gatherer -> cached setup -> dashboards -> effects -> refresh.
+    let oauth_providers = easyhub_core_domains::domains::ai_account::production::oauth_providers(&oauth_wiring); // the same Vec `ProviderAdmin` holds
+    // wp-ai-svc-27: ONE tracked secret store. The vault goes over it (`AnnouncingStore`, below, at the config-setup seam) and the status holder reads it, so the retry
+    // probe notes its outcome. The desktop notice raise is the daemon's `notice` section (`DesktopNotices`, the one built at the top of this function).
+    boot.boot_mark("before-secret-changes");
+    let secret_changes = easyhub_core_config::config::secret_changes::SecretChanges::open(config.clone()).await;
+    let (keychain_store, keychain_tracker) = tracked_secret_store(b.tokens.durability_io, &b.data_dir, &desktop_notices);
+    // One Gmail app-password check and mail access for the connector's verify step and for its MCP server, which answers the
+    // connector's reserved address in this process and reads the password from the keychain on each request.
+    let gmail_mail = Arc::new(easyhub_mcp::gmail_verify::GmailAppPassword::default());
+    hub.set_gmail_server(Arc::new(easyhub_mcp::gmail_app_password::GmailMcp::new(gmail_mail.clone(), keychain_store.clone())));
+    let keychain_live: Arc<dyn easyhub_core_domains::domains::ai_account::setup_cache::KeychainLive> =
+        Arc::new(easyhub_core_domains::domains::ai_account::keychain_live::HolderLive::new(
+            keychain_tracker,
+            keychain_store.clone(),
+            b.tokens.durability_io,
+            b.data_dir.clone(),
+        ));
+    // The catalog itself: each provider's reason is the one its latest listing left in the snapshot, beside its rows.
+    let catalog_failures: Arc<dyn easyhub_core_domains::domains::ai_account::setup_overlays::CatalogFailures> = b.catalog.catalog();
+    let overlays =
+        Arc::new(easyhub_core_domains::domains::ai_account::setup_overlays::LiveOverlays { failures: catalog_failures, keychain: keychain_live.clone() });
+    let gatherer = Arc::new(easyhub_core_domains::domains::ai_account::setup_world::SetupGatherer {
+        // `displayConfig: () => getConfig()` (config-lifecycle.mjs:399): the live config the daemon holds, never a re-read from disk.
+        config: {
+            let config = config.clone();
+            Arc::new(move || serde_json::Value::Object(config.agent()))
+        },
+        developer: {
+            let config = config.clone();
+            Arc::new(move || config.agent().get("developer").cloned().unwrap_or(serde_json::Value::Null))
+        },
+        env: process.env.clone(),
+        keys: media_keys.clone(), // the registry's `ApiKeyStore`
+        vault: process.vault.clone(),
+        accounts: account_store.clone(),
+        providers: oauth_providers,
+        builder: default_builder.clone(),
+        keychain: keychain_live.clone(),
+        local: Arc::new(crate::compose_mcp::LocalStatusOf(local_provider.clone())),
+        proxy: Arc::new(easyhub_core::run_host::proxy_providers::HostProxyProviders::new(b.host.clone(), b.client_epoch.clone(), now_ms.clone())),
+    });
+    // The warm-up slot and the host around the setup (`setup_host.rs`). The slot warms the setup that holds the host: a true cycle, bound below.
+    let setup_warmup = crate::setup_host::SetupWarmup::new(
+        crate::setup_host::warmup_delay_ms(&*b.env),
+        {
+            let closing = close_requested.clone();
+            Arc::new(move || closing.is_cancelled())
+        },
+        Arc::new(crate::setup_host::TracedMarks),
+    );
+    let setup_host = Arc::new(crate::setup_host::DaemonSetupHost { env: b.env.clone(), config: config.clone(), warmup: setup_warmup.clone() });
+    let provider_setup =
+        Arc::new(easyhub_core_domains::domains::ai_account::setup_cache::CachedProviderSetup::new(gatherer, keychain_live.clone(), overlays, setup_host));
+    setup_warmup.bind(provider_setup.clone()).map_err(|_| ComposeError::AlreadyBound("provider setup warm-up"))?;
+    let dashboards = easyhub_core_domains::domains::ai_account::dashboards::Dashboards::new(Arc::new(crate::setup_host::SetupSourceOf {
+        setup: provider_setup.clone(),
+        config: config.clone(),
+        effective: effective.clone(),
+    }));
+    // The provider model cache's warm (`scheduleProviderModelWarmup` and the account flows' `warmProviderModelCache`): built here for the effects, bound to the list and the gates below.
+    let model_warmup = easyhub_core_domains::domains::ai_admin::model_warmup::ModelWarmup::new(
+        easyhub_core_domains::domains::ai_admin::model_warmup::WarmupConfig::from_env(&*b.env),
+    );
+    // The statusline usage warm-up (`scheduleStatuslineUsageWarmup`): built here for the prewarm signals, bound to the route and the usage service once those exist.
+    let statusline_warmup = easyhub_core_domains::domains::ai_admin::statusline_warmup::StatuslineWarmup::new(&*b.env);
+    // The provider initialization warm (`scheduleProviderWarmup`, opt-in): built here for the prewarm signals, bound with the gates below.
+    let provider_warmup = easyhub_core_domains::domains::ai_admin::provider_warmup::ProviderWarmup::new(
+        easyhub_core_domains::domains::ai_admin::provider_warmup::ProviderWarmupConfig::from_env(&*b.env),
+    );
+    let provider_init = Arc::new(crate::prewarm_world::DaemonProviderInit {
+        keychain: keychain_live.clone(),
+        config: config.clone(),
+        loaded: loaded_config.clone(),
+        readiness: readiness.clone(),
+    });
+    let provider_effects = easyhub_core_domains::domains::ai_account::auth_refresh::ProviderEffects::new(
+        config.clone(),
+        readiness.clone(),
+        admission.clone(),
+        dashboards.clone(),
+        model_warmup.clone(),
+    );
+    // Node's one `invalidateProviderCaches()` also drops the setup cache: the effects the flow runs are `ProviderEffects` plus that drop.
+    let refresh: Arc<dyn easyhub_core_domains::domains::ai_account::collaborators::AuthRefresh> =
+        easyhub_core_domains::domains::ai_account::auth_refresh::AuthRefreshFlow::new(Arc::new(crate::setup_host::CachesWithSetup {
+            inner: provider_effects,
+            setup: provider_setup.clone(),
+        }));
+    // `change.providers` of the config-change effects (`config-change-effects.mjs:157-163`): a change of the stored providers,
+    // the developer options or a provider secret releases the admission cooldowns and syncs the registry to the reloaded record.
+    // It follows the config for the daemon's life.
+    let _provider_changes = easyhub_core_domains::domains::ai_account::provider_changes::spawn_provider_changes(
+        config.clone(),
+        secret_changes.clone(),
+        Arc::new(easyhub_core_domains::domains::ai_account::provider_changes::LiveProviderEffects {
+            admission: admission.clone(),
+            readiness: readiness.clone(),
+            warn: b.log.console_warn_sink(),
+            config: config.clone(),
+            effective: effective.clone(),
+            loaded: loaded_config.clone(),
+        }),
+        easyhub_core_domains::domains::ai_account::provider_changes::RETRY_DELAYS.to_vec(),
+    );
+    // The one side-question store and what a capture reads; `SideWiring` hands out the request source, the next-request source (the warmer's and `TurnPathParts.next`) and the questions service.
+    let side_store = Arc::new(easyhub_core::run_host::side_question_store::SideQuestionStore::new());
+    let side_wiring = easyhub_core::run_host::side_wiring::SideWiring::new(easyhub_core::run_host::side_requests::SideRequests {
+        store: side_store.clone(),
+        caching: Arc::new({
+            let catalog = b.catalog.clone();
+            move |provider: &str, model: &str| catalog.prompt_caching(provider, model) // `getCachedModelInfo(model) ?? getModelMetadataSync(model, provider)` (catalog/service.rs)
+        }),
+        docs: documents.clone(),
+        reader: attachments.clone(),
+        facts: attachment_facts.clone(),
+        clock: clock_agent.clone(),
+    });
+    // wp-ai-svc-warm-1..-7: the gate a warm passes before it spends a model call.
+    let rotation = Arc::new(easyhub_ai::accounts::rotation::AccountRotation::new(
+        account_store.clone(),
+        Arc::new(oauth_usage.clone()),
+        Arc::new(easyhub_ai::oauth::SystemPace),
+    ));
+    // The sends of every account provider walk their roster with this one rotation (`createAccountPoolProvider`): a quota refusal blocks the account and the next one serves the same request.
+    default_builder.bind_account_rotation((*rotation).clone());
+    // A provider with no roster is refused before the wire on its stored plan reading once that proves the window spent.
+    default_builder.bind_usage_snapshots(oauth_usage.clone());
+    let account_gate = Arc::new(easyhub_ai::warmer::gate::AccountGate::new(
+        admission.clone(),
+        easyhub_ai::admission::provider_lane_settings((b.env)("EASYHUB_PROVIDER_ADMISSION_MAX_QUEUE").as_deref()),
+        account_store.clone(),
+        rotation.clone(),
+        easyhub_ai::warmer::gate::HostSeams {
+            switch: Arc::new(easyhub_ai::warmer::gate::GatedOff(gated_off)), // the registry's builder's own live reader (wp-ai-svc-warm-6)
+            resumes: quota_store.clone(),
+            snapshots: oauth_usage.clone(),
+            // The same rule a send follows: a provider the configuration redirects borrows no plan meter.
+            scope: Arc::new(easyhub_ai::warmer::gate::ScopeBy({
+                let (config, effective) = (config.clone(), effective.clone());
+                Arc::new(move |provider: &str| {
+                    let (config, effective, provider) = (config.clone(), effective.clone(), provider.to_owned());
+                    Box::pin(async move {
+                        // Judged on the merged settings a send builds from; an unreadable config proves no scope.
+                        let Ok(agent) = config.loaded_agent().await else { return false };
+                        let Ok(providers) = effective.load(&agent, false).await else { return false };
+                        providers.get(&provider).is_none_or(|cfg| easyhub_ai::registry::builder::plan_meters_describe(&provider, cfg))
+                    })
+                })
+            })),
+        },
+    ));
+    // The warmer: `ProcessWarmDeps` over the ports of `run_host/warm_ports.rs`; `WarmProviders::send` goes through `account_gate`.
+    let now_wall: easyhub_ai::warmer::stores::Now = {
+        let epoch = now_ms_epoch.clone();
+        Arc::new(move || epoch() as f64)
+    }; // Date.now()
+    let warm_log: easyhub_ai::warmer::stores::Log = b.log.line_log();
+    boot.boot_mark("before-warm-touches");
+    let warm_touches = Arc::new(
+        easyhub_ai::warmer::stores::TouchStore::open(b.data_dir.join("prompt-cache-touches.json"), b.tokens.durability_io, warm_log.clone(), now_wall.clone())
+            .await
+            .map_err(ComposeError::WarmStore)?,
+    );
+    let warm_gaps = Arc::new(
+        easyhub_ai::warmer::stores::GapStore::open(
+            b.data_dir.join("prompt-cache-idle-gaps.json"),
+            b.tokens.durability_io,
+            easyhub_ai::warmer::stores::GapRules {
+                lookback_ms: easyhub_ai::warmer::plan::IDLE_RETURN_LOOKBACK_MS,
+                window_ms: easyhub_ai::warmer::plan::IDLE_RETURN_WINDOW_MS,
+                min_ms: easyhub_ai::warmer::plan::warm_delay_ms(5.0 * 60_000.0),
+            },
+            warm_log.clone(),
+            now_wall.clone(),
+        )
+        .await
+        .map_err(ComposeError::WarmStore)?,
+    );
+    let warm_sessions = Arc::new(easyhub_core::run_host::warm_ports::SessionsWarm::new(
+        side_wiring.next(), // the ONE `Arc<NextRequestSource>` that is `TurnPathParts.next`, bound by `build_directory`; read at call time
+        registry.clone(),
+        easyhub_core::run_host::builder_env::CatalogCaps::new(b.catalog.clone(), &*process.env),
+        side_wiring.next(), // as `Arc<dyn WarmStore>`: the session's stored request and its language and role per warm (`cache-warm.mjs:207`)
+    ));
+    let warmer: Arc<easyhub_ai::warmer::Warmer> = easyhub_ai::warmer::Warmer::new(
+        Arc::new(easyhub_ai::warmer::process::ProcessWarmDeps {
+            now: now_wall,
+            timers: easyhub_ai::warmer::process::TokioTimers,
+            config: Arc::new(easyhub_core::run_host::warm_ports::ConfigWarm::new(config.clone())),
+            sessions: warm_sessions.clone(),
+            providers: Arc::new(easyhub_core::run_host::warm_ports::ProvidersWarm::new(
+                registry.clone(),
+                b.catalog.clone(),
+                account_gate.clone(),
+                easyhub_ai::warmer::send::deadlines_from_env(|name| (b.env)(name)),
+                warm_log.clone(),
+            )),
+            pricing: Arc::new(easyhub_ai::catalog::pricing::CatalogPricing(b.catalog.clone())),
+            ledger: {
+                let ledger_source = ledger_source.clone();
+                Arc::new(move || (ledger_source.sink())())
+            },
+            log: warm_log,
+        }),
+        warm_touches.clone(),
+        warm_gaps,
+    );
+    // The store tells the warmer of every main-loop send (`side-question-store.mjs`): built before it, bound here.
+    side_store.bind_warm(Arc::new(easyhub_core::run_host::warm_ports::SessionWarmth::new(warmer.clone(), warm_sessions)));
+    let warm_rearm = warmer.clone();
+    // ---- 4. the live gauge and the one auth refresh -------------------------------------------
+    let gauge = easyhub_core::run_host::live_gauge::LiveGauge::new(); // wu-context-status-13 (FILED)
+
+    // ---- 5. the agents, the hosts and the domain seams ------------------------------------------------------------------
+    // The ACP agents (the `acpAgents` built-in feature): the one object behind the feature's switch that the run backend, the route services, `model/list`,
+    // the settings value and a closing session share. Its processes run under the one process manager, so the daemon's stop ends them.
+    let acp_agents = easyhub_acp::agents::Agents::new(easyhub_acp::agents::AgentsParts {
+        // An agent's refusal of the signed-in account stands across a restart: it is kept in the data folder.
+        refusals: Arc::new(crate::acp_tools::KeptRefusals::in_data_dir(&b.data_dir, b.tokens.durability_io)),
+        presets: b.agent_presets.clone(),
+        processes: b.process_manager.clone(),
+        files: Arc::new(easyhub_acp::files::ServiceFiles { files: b.files.clone(), lane: b.tokens.interactive_io }),
+        fit: Arc::new(easyhub_exthost::ExtImageCodec::new(b.ext_host.clone())),
+        enabled: {
+            let (config, env) = (config.clone(), b.env.clone());
+            Arc::new(move || easyhub_core_config::tool_modules::builtin_feature_active(&config.agent(), easyhub_acp::FEATURE, &|name| env(name), false))
+        },
+        changed: {
+            let tick = b.models.tick.clone();
+            Arc::new(move || tick.bump())
+        },
+        // A CLI's version, check, install, update and sign-in runs start in the system's temp folder, none of EasyHub's own.
+        probe_cwd: std::env::temp_dir(),
+        definitions: b.data_dir.join("acp-agents"),
+        // The host's own where the core is a run's (`easyhub exec`): the build the app installed and the sign-in it holds.
+        data_dir: b.acp_data_dir.clone().unwrap_or_else(|| crate::acp_tools::acp_data_dir(&b.data_dir)),
+        env: b.env.clone(),
+        registry: match crate::acp_tools::RegistryDownloads::new(b.tokens.durability_io) {
+            Ok(downloads) => Some(Arc::new(downloads)),
+            Err(error) => {
+                tracing::warn!("[acp] the ACP registry cannot be reached from this process: {error}");
+                None
+            }
+        },
+        // An agent that takes no HTTP MCP server starts this program, in its bridge mode, as its session's tool server.
+        mcp_bridge: std::env::current_exe().ok().map(|program| easyhub_acp::preset::Command {
+            program: program.to_string_lossy().into_owned(),
+            args: vec![crate::acp_tools::BRIDGE_SUBCOMMAND.to_owned()],
+        }),
+    });
+    // The window each agent reported before this start is the one its routes are sized by until it reports again.
+    acp_agents.restore_windows().await;
+    // A profile from when the agents ran unless switched off keeps them on only where it used them.
+    let acp_providers: Vec<String> = acp_agents.presets().iter().map(|preset| preset.provider.clone()).collect();
+    match easyhub_core_config::tool_modules::carry_acp_agents(&config, &acp_providers, acp_agents.used_before()).await {
+        Ok(true) => easyhub_rt::node_stderr!("[acp] ACP agents kept on: this profile used them while they ran unless switched off"),
+        Ok(false) => {}
+        Err(error) => easyhub_rt::node_stderr!("[acp] whether this profile used the ACP agents was not kept: {error}"),
+    }
+    // What earlier runs left: the servers' temporary folders of daemons gone since, builds that are not the installed one,
+    // and the staging homes of sign-ins that did not end.
+    acp_agents.sweep_leftovers().await;
+    // The turn path's own request source, for the tools an agent is handed (bound to the agents once the dispatcher is).
+    let acp_next = side_wiring.next();
+    // A reply an agent begins with no prompt open gets a turn of its own, queued as a notification of the thread.
+    acp_agents.bind_wake({
+        let late = late.clone();
+        Arc::new(move |thread: &easyhub_core_api::ids::ThreadId| {
+            let (late, thread) = (late.clone(), thread.clone());
+            drop(easyhub_rt::spawn("acp.wake", easyhub_rt::TaskClass::Work, async move {
+                if let Some(directory) = late.directory() {
+                    directory.queue_channel_notification(&thread, easyhub_acp::runs::WAKE_TEXT.to_owned()).await;
+                }
+            }));
+        })
+    });
+    let facts = Arc::new(easyhub_core_domains::domains::ai_admin::chain::CatalogFacts {
+        catalog: b.catalog.clone(),
+        readiness: readiness.clone(),
+        registry: registry.clone(),
+        config: config.clone(),
+    });
+    // What every reader of a route asks of its provider, a route on an ACP agent answered as a provider's: no reader takes
+    // a route's provider to the catalog or the registry past these.
+    let provider_facts: Arc<dyn easyhub_core_domains::domains::ai_admin::chain::RouteFacts> =
+        Arc::new(easyhub_acp::routes::AgentRouteFacts { inner: facts.clone(), agents: acp_agents.clone() });
+    let routes = compose_parts::live_routes(config.clone(), provider_facts.clone());
+    // wp-ai-admin-19/-22: the Main route of thread-less reads (`MainRoute`: the live config route at every call), the model list both `model/list` and the web-search rows call, and the
+    // web-search route (`webSearchRouteOrDefault` over the stored config route). `cells` is the route cell of every conversation (the one `routes`).
+    let unsupported = process.unsupported.clone(); // the SAME Arc<UnsupportedEfforts> as the route wirer and the effort judge
+    let main_route = Arc::new(easyhub_core::run_host::main_route::MainRoute::new(loaded_config.clone(), {
+        let facts = provider_facts.clone();
+        Arc::new(move |provider: &str, config: &serde_json::Map<String, serde_json::Value>| {
+            easyhub_core_domains::domains::ai_admin::chain::RouteFacts::is_known(&*facts, provider, config)
+        })
+    }));
+    let model_list = Arc::new(easyhub_core_domains::domains::ai_admin::model_list::ModelListService {
+        catalog: b.catalog.clone(),
+        config: config.clone(),
+        primary_provider: {
+            let main = main_route.clone();
+            Arc::new(move || main.provider())
+        },
+        unsupported: unsupported.clone(),
+        host: Some(easyhub_core_domains::domains::ai_admin::model_list::ListHost::new(
+            readiness.clone(),
+            effective.clone(),
+            config.clone(),
+            {
+                let main = main_route.clone();
+                Arc::new(move || main.route())
+            },
+            loaded_providers.clone(),
+        )),
+    });
+    // The `modelCatalog` section (`model/catalog/updated`): the `model/list` rows, pushed when they change.
+    let model_catalog = easyhub_core_domains::domains::ai_admin::model_catalog_feed::ModelCatalogFeed::start(
+        model_list.clone(),
+        state.publisher.clone(),
+        _provider_sync.applied.clone(),
+    );
+    let web_search_models = Arc::new(easyhub_core_domains::domains::ai_admin::web_search_models::WebSearchModelsService::new(
+        b.catalog.clone(),
+        config.clone(),
+        model_list.clone(),
+        easyhub_core_domains::domains::ai_admin::web_search_models::WebSearchRoutes {
+            cells: routes.clone() as Arc<dyn easyhub_core_ports::ports::route::LiveRoute>,
+            main_route: {
+                let main = main_route.clone();
+                Arc::new(move || serde_json::Value::Object(main.route()))
+            },
+            web_search_route: {
+                let config = config.clone();
+                Arc::new(move || {
+                    easyhub_ai::service::routes::web_search_route_or_default(&[&config
+                        .agent()
+                        .get("webSearchRoute")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null)])
+                    .unwrap_or(serde_json::Value::Null)
+                })
+            },
+            facts: provider_facts.clone(),
+        },
+    ));
+    // The ONE readiness invalidation (Node `invalidateProviderCaches()`, wp-ai-svc-24): every cache Node drops there, in one closure.
+    // The feed is told last, of every invalidation but a settled startup catalog refresh's (Node sends no hint then).
+    readiness
+        .bind_invalidation(Arc::new(easyhub_core_domains::domains::ai_admin::model_catalog_feed::FeedToldDrop {
+            drop: Arc::new({
+                let (setup, dashboards, web_search_models, model_list) =
+                    (provider_setup.clone(), dashboards.clone(), web_search_models.clone(), model_list.clone());
+                move || {
+                    model_list.invalidate();
+                    setup.invalidate();
+                    dashboards.invalidate();
+                    web_search_models.invalidate(None);
+                }
+            }),
+            feed: model_catalog.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("readiness invalidation"))?;
+    // The re-warm a settled startup catalog refresh starts (`warmProviderModelCache({ loadSecrets: true })`,
+    // provider-readiness.mjs:166).
+    readiness
+        .bind_rewarm(Arc::new({
+            let model_list = Arc::downgrade(&model_list);
+            move || {
+                if let Some(model_list) = model_list.upgrade() {
+                    model_list.warm_cache(true);
+                }
+            }
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("readiness re-warm"))?;
+    // `model/list` and `account/listWebSearchModels` are registered with the domains at the flip (`model_list` / `web_search_models` are the services).
+    // `resolveRoute(config, {})` for the agent definitions: the same Main route the chain resolves (`CatalogRouteContext`).
+    // An agent's (worker's, reviewer's) route may name an ACP agent's model as a session's does: the catalog is asked through the same facts.
+    let route_context = Arc::new(easyhub_core_domains::domains::ai_admin::chain::CatalogRouteContext { config: config.clone(), facts: provider_facts.clone() });
+    // flip-gaps-agent: `AgentEffects`. Two cycles are cut by late cells: effects -> `ServiceChannels` -> `DefinitionAgents(definitions)` (the channel stack is bound once it exists)
+    // and effects -> `ChatRoutes(route_service)` -> `SessionRouteAdapter(directory)` (bound once `route_service` exists). Both are in `verify_bound`.
+    let agent_profile = Arc::new(crate::domain_seams::profile_changes::AgentProfileChanges::default()); // also `InstructionsAnnounce` and the session layer's `ProfileListener`
+    let agent_channels = Arc::new(crate::late_agent_cells::LateRoutineChannels::default());
+    let chat_routes = Arc::new(crate::late_agent_cells::LateChatRoutes::default());
+    let route_setter = Arc::new(easyhub_core_domains::domains::ai_admin::agent_route_service::AgentRouteSetter {
+        routes: easyhub_core_config::config::agent_routes::AgentRoutes::new(config.clone(), b.data_dir.clone()),
+        config: config.clone(),
+        context: route_context.clone(),
+        publisher: easyhub_core_session::session::agent_route::SessionRoutePublisher::new(Arc::new(easyhub_core_ports::ports::route::AgentRouteFollow::new(
+            Arc::new(easyhub_core::run_host::late_chats::LateAgentChats(late.clone())),
+            chat_routes.clone(),
+        ))),
+        hidden: easyhub_core_config::config::hidden_agents::hidden_agents(),
+    });
+    // A saved, archived or restored definition also wakes the `agents` section (the pushed `listAgents`).
+    let agent_list_changed = Arc::new(tokio::sync::Notify::new());
+    let agent_effects: Arc<dyn easyhub_core_agents::agents::AgentEffects> = Arc::new(easyhub_core_agents::agents::section::AnnouncingEffects {
+        inner: Arc::new(crate::domain_seams::agent_effects::DaemonAgentEffects::new(agent_profile.clone(), agent_channels.clone(), route_setter.clone())),
+        changed: agent_list_changed.clone(),
+    });
+    // The agent definitions are built once, before `ConfigHosts` and `mcp_services` (both take this `Arc`).
+    let agents = build_agents(
+        &b.tokens,
+        &config,
+        &b.package_root,
+        &b.data_dir,
+        &task_workspace,
+        AgentSeams {
+            evidence: agent_evidence.clone(),
+            effects: agent_effects.clone(),
+            main_route: {
+                let route_context = route_context.clone();
+                Arc::new(move || {
+                    easyhub_core_domains::domains::ai_admin::chain::RouteContext::resolve_main(&*route_context)
+                        .map(serde_json::Value::Object)
+                        .unwrap_or(serde_json::Value::Null)
+                })
+            },
+            now: {
+                let clock = clock.clone();
+                Arc::new(move || easyhub_agent::agent_tool::stamp::iso_from_ms(clock.now_ms()))
+            },
+        },
+    );
+    let agent_listed: Arc<std::sync::OnceLock<easyhub_core_agents::agents::section::ListedHook>> = Arc::new(std::sync::OnceLock::new());
+    // Every `thread/deleted` (the explicit delete and a row that stopped being listed) leaves through this one publisher, which tells the paired
+    // phones' downloads the conversation is gone in the same step, before the notification (bound once the workspace exists).
+    let thread_deletions = easyhub_core_session::session::thread_edges::ThreadDeletions::new(b.sections.clone());
+    easyhub_core_agents::agents::section::spawn_agents_section(
+        agents.clone(),
+        config.changes(),
+        agent_list_changed.clone(),
+        easyhub_core_config::section_watch::Watched { roots: vec![b.package_root.join("src").join("agents"), b.data_dir.join("agents")], files: Vec::new() },
+        agent_listed.clone(),
+        state.publisher.clone(),
+        b.cancel.clone(),
+    )
+    .map_err(|error| {
+        ComposeError::ComposeDomains(crate::compose_domains::ComposeDomainsError::Watch(easyhub_core_config::config::ConfigError::Io(std::io::Error::other(
+            error,
+        ))))
+    })?;
+    let config_hosts = compose_parts::config_hosts(ConfigHostsIn {
+        config: config.clone(),
+        routes: routes.clone(),
+        gauge: gauge.clone(),
+        agents: agents.clone(), // flip-home: the shared Arc<AgentDefinitions> is also the home directory's
+        facts: provider_facts.clone(),
+        ready: facts.clone(),
+        refresh: refresh.clone(),
+        env: b.env.clone(),
+        agent_providers: {
+            let agents = acp_agents.clone();
+            Arc::new(move |provider: &str| agents.preset_of_route(provider).is_some())
+        },
+        surface: surface_generation.clone(),
+    });
+
+    // The remote runtime (relay off until the user has chosen to use it). `state` exists since step 1, so the
+    // publisher is bound at once; the dialer is bound by `serving::start` once the connection hub exists.
+    let remote_publisher = Arc::new(crate::domain_seams::remote::LatePublisher::default());
+    remote_publisher.bind(state.publisher.clone());
+    let built_remote = crate::domain_seams::remote::build_remote(crate::domain_seams::remote::RemoteInputs {
+        dir: b.data_dir.join("remote"),
+        migrated_activation: config.get(easyhub_protocol::config::keys::REMOTE_ACTIVATED_AT).and_then(|stamp| stamp.as_f64()).is_some_and(|at| at > 0.0),
+        relay_env: (b.env)("EASYHUB_RELAY_URL"),
+        app_version: (build_version.clone(), None),
+        durability: b.tokens.durability_io,
+        dialer: late_dialer.clone(),
+        publisher: remote_publisher,
+    })
+    .map_err(ComposeError::Remote)?;
+
+    // The notify domain (WP-NOTIFY-ROOMS), built right after the remote runtime it reads: the phone audience (`RuntimePresence` over the roster and the
+    // UI screen sessions), the engine, and the sink every push goes through. The held-request push and `notify/*` share them (flip-home-2).
+    let screen = Arc::new(easyhub_core_domains::notify::screen::ScreenSessions::new(built_remote.registry.clone()));
+    // The one reader of this PC's toast sound and volume: the notify engine and the servers' toasts.
+    let toast_style: easyhub_core_domains::notify::engine::ToastStyleReader = {
+        let config = config.clone();
+        Arc::new(move || easyhub_core_domains::notify::engine::ToastStyle::for_volume(config.desktop_settings().notification_volume))
+    };
+    // What the claiming desktop says it holds for ssh (server cores, the askpass helper): set by each host/claim, cleared when it goes.
+    let resource_claims: Arc<crate::compose_connections::ResourceClaims> = Arc::default();
+    // The session notification producer's input, filled once the producer starts (after the session directory): the catalog's rows, the agent pool and a
+    // desktop host's claim reach it through this cell.
+    let notifier_input: Arc<std::sync::OnceLock<crate::domain_seams::notify_producer::NotifierInput>> = Arc::default();
+    b.outgoing
+        .set_claim_hook(Arc::new(HostClaimNotify {
+            resources: crate::compose_connections::ResourceClaimHook(resource_claims.clone()),
+            input: notifier_input.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("host claim hook"))?;
+    let notify_engine = Arc::new(easyhub_core_domains::notify::engine::NotificationEngine::new(
+        // flip-rooms-1: the volume is read at toast time (`ToastStyleReader`); `sound` follows it (`none` at 0).
+        toast_style.clone(),
+    ));
+    let audience = Arc::new(easyhub_core_domains::notify::audience::LiveAudience::new(
+        Arc::new(config.clone()),
+        Arc::new(easyhub_core_domains::notify::presence::RuntimePresence::new(built_remote.runtime.clone(), screen.clone())),
+        b.host.clone(),
+    ));
+    let push_sink = Arc::new(easyhub_core_domains::domains::remote_push::RemotePushSink::new(built_remote.runtime.clone()));
+    // The held-request phone push (flip-home-2): ids and the agent's name only; fired only while the daemon is not closing.
+    let held_notifier: crate::held_home_draft::HeldNotifier = {
+        let held_push = easyhub_core_domains::notify::held::HeldPushNotifier::new(
+            notify_engine.clone(),
+            audience.clone(),
+            push_sink.clone(),
+            Arc::new({
+                let closing = close_requested.clone();
+                move || !closing.is_cancelled()
+            }),
+            now_ms.clone(),
+            b.log.line_log(),
+        );
+        Arc::new(move |p: &crate::held_requests::HeldPush| {
+            held_push.notify(easyhub_core_domains::notify::held::HeldRequestEvent {
+                session_id: p.session_id.clone(),
+                agent_id: p.agent_id.clone(),
+                agent_name: p.agent_name.clone(),
+                request_id: p.request_id.clone(),
+            })
+        })
+    };
+    // The surface check is a late form (the held home exists before the directory): flip-home-1.
+    let held_home = crate::held_home_draft::ProcessHeldHome::new(
+        unattended.clone(),
+        Arc::new(easyhub_core::run_host::compose_parts::LateApprovalSurfaces { directory: late.clone(), presence: b.approval_presence.clone() }),
+        b.tokens.interactive_io,
+        b.data_dir.clone(),
+        held_notifier,
+        grants.clone(), // the store the tool gate audits in: an answered held request is audited in it too
+    );
+    // The held-request registry: Mixy's heartbeat counts it (pendingHeldRequests) and every run's approval asks pass its gate (`TurnPathParts.approvals`).
+    let held_requests = crate::held_requests::HeldRequests::new(held_home.clone(), now_ms.clone());
+
+    // The computer helper pool's cell, bound once the pool is built (below): the secret fill types on it, and the bridge fact asks it whether the `computer` tool exists.
+    let late_computer_hosts = Arc::new(crate::late_session::LateComputerHosts::default());
+    // The one bridge fact: the skill gate (`McpInputs.bridges`), `DomainSeams.feature_activity` and the feature probes all read this value.
+    // wp-mcp-4: nothing is up until `bridge_files.start(watcher)` runs below, once the core's one FolderWatcher exists.
+    let bridge_files = crate::mcp_surface::BridgeFiles::new(crate::mcp_surface::discovery_dir(&b.env, &home), b.tokens.maintenance_io);
+    // FEATURE-FACTS: the facts come from the host claims, `desktop.*` and the helper pool, not the bridge files (`bridge_files` is still
+    // built and watched for the golden bridge.json loading). s3-19: `computer` is the gate (`desktop.computerControl` and a claimed
+    // `host.computer`, or a resolvable helper), told by `compose_computer` below whether the helper resolved.
+    let computer_host = Arc::new(crate::compose_computer::ComputerHostPresence::new(b.host.clone()));
+    let bridges: Arc<dyn crate::compose_mcp::BridgeFeatures> = Arc::new(crate::compose_mcp::ComputerGatedBridges::new(
+        Arc::new(crate::mcp_surface::ToolBridges {
+            host: b.host.clone(),
+            desktop: {
+                let config = config.clone();
+                Arc::new(move || config.desktop_settings())
+            },
+            computer: late_computer_hosts.clone(),
+        }),
+        config.clone(),
+        computer_host.clone(),
+    ));
+
+    // The media generator and its ledger (wp-svc-misc-12..-29, wp-ai-svc-18, wp-ws-2). One routed JSON post, one `FileAccountProbe`.
+    let selected_accounts: Arc<dyn easyhub_services::media::SelectedAccounts> = Arc::new(crate::compose_mcp::AccountPoolSelected(account_store.clone())); // async trait (wp-svc-misc-13): read per call, no snapshot
+    let json_post = Arc::new(easyhub_services::media::adapter_http::RoutedJsonPost::new(routed_clients.clone()));
+    let provider_layer = Arc::new(easyhub_services::media::provider_layer::ProviderLayer::new(
+        http_send.clone(),
+        json_post.clone(),
+        credential_io,
+        easyhub_services::media::provider_layer::ProviderLayer::default_file_of(account_store.clone()),
+        client_versions.clone(),
+        registry.clone(),
+        easyhub_ai::client_versions::system_clock(),
+        easyhub_services::media::provider_layer::CodexClient {
+            user_agent: client_ids.codex.user_agent.clone(),
+            version: client_ids.codex.version.clone(),
+            originator: easyhub_services::media::provider_layer::CodexProviderSession::originator_of(b.env.clone()),
+            random_hex: Arc::new(|| rand::random::<[u8; 16]>().iter().map(|byte| format!("{byte:02x}")).collect()),
+        },
+    ));
+    let acp_image: Arc<dyn easyhub_services::media::AcpImageBackend> =
+        Arc::new(crate::acp_tools::AcpImageAdapter(easyhub_acp::image::AgentImageGen::new(acp_agents.clone())));
+    // The Dreamina connector: the lane's sign-in check and catalog, its generations, and the connector settings.
+    let dreamina = easyhub_services::media::Dreamina::new(
+        Arc::new(easyhub_services::media::ProcessCli::new(
+            b.tidy_processes.clone(),
+            (b.env)("USERPROFILE").or_else(|| (b.env)("HOME")).filter(|home| !home.is_empty()).map(std::path::PathBuf::from),
+            b.data_dir.clone(),
+        )),
+        &b.data_dir,
+        b.tokens.durability_io,
+    );
+    let file_probe = Arc::new(easyhub_services::media::FileAccountProbe::new(easyhub_services::media::ProbeParts {
+        data_dir: b.data_dir.clone(),
+        lane: b.tokens.durability_io,
+        now: now_ms.clone(),
+        env: b.env.clone(),
+        keys: Arc::new(easyhub_services::media::provider_layer::StoreKeys(media_keys.clone())), // the registry's own `ApiKeyStore`
+        settings: Arc::new(easyhub_services::media::provider_layer::ConfigSettings {
+            agent: {
+                let config = config.clone();
+                Arc::new(move || serde_json::Value::Object(config.agent()))
+            },
+        }),
+        provider_auth: provider_layer.clone(),
+        http: Arc::new(easyhub_services::media::RoutedCatalogHttp::new(routed_clients.clone())),
+        revision: easyhub_services::media::provider_layer::catalog_revision(registry.clone()),
+        acp_image: Some(acp_image.clone()),
+        dreamina: Some(dreamina.clone()),
+    }));
+    let probe = Arc::new(easyhub_services::media::AccountedProbe(file_probe.clone()));
+    // The layer's late cell: it asks this probe whether a login exists. Bound once, right here; `verify_bound` checks it.
+    provider_layer.attach_probe(probe.clone());
+    // `CodexProviderSession::for_account(&layer, file)`: a missing login answers Node's "OpenAI OAuth not authenticated" at `auth()`.
+    let default_codex_file = account_store.credential_file("openai-oauth", "default").map_err(|e| ComposeError::AccountFile(e.to_string()))?; // new variant, with the flip
+    let codex_sessions: easyhub_services::media::generator::CodexSessions = {
+        let layer = provider_layer.clone();
+        Arc::new(move |file: Option<&std::path::Path>| {
+            let credential = match file {
+                Some(path) => easyhub_ai::oauth::CredentialFile::new(path.to_path_buf(), credential_io),
+                None => default_codex_file.clone(),
+            };
+            Arc::new(easyhub_services::media::provider_layer::CodexProviderSession::for_account(&layer, credential))
+                as Arc<dyn easyhub_services::media::codex_image::CodexSession>
+        })
+    };
+    // Empty `host`: the credential bindings a pristine unattended run hands the generator; the daemon is never one.
+    let media_generator: Arc<dyn easyhub_services::media::MediaGenerator> =
+        Arc::new(easyhub_services::media::StudioGenerator::new(easyhub_services::media::GeneratorParts {
+            data_dir: b.data_dir.clone(),
+            host: Vec::new(),
+            selected: selected_accounts.clone(),
+            accounts: probe.clone(),
+            http: json_post.clone(),
+            public: Arc::new(easyhub_services::media::RoutedPublicFetch::new(
+                routed_clients.clone(),
+                // The `WebLanes` the web tools are composed with (a plain pair of lane tokens, `easyhub_tools::web::WebLanes`).
+                easyhub_tools::web::WebLanes { extract: b.tokens.cpu_interactive, dns: b.tokens.interactive_io },
+            )),
+            pacer: Arc::new(easyhub_services::media::TokioPacer),
+            probe: file_probe.clone(),
+            provider_auth: provider_layer.clone(),
+            codex: codex_sessions,
+            acp_image: Some(acp_image),
+            dreamina: Some(dreamina.clone()),
+        }));
+    let media_ledger: Arc<dyn easyhub_services::media::MediaUsageLedger> = Arc::new(easyhub_services::media::QueuedLedger {
+        sink: usage_sink.clone(),
+        pricing: Arc::new(easyhub_ai::catalog::CatalogPricing(b.catalog.clone())),
+        now: now_ms.clone(),
+        new_id: Arc::new(easyhub_ai::registry::accounting::random_uuid),
+        account_of: easyhub_services::media::ledger_account_of(b.data_dir.clone(), Vec::new(), selected_accounts.clone()),
+    });
+
+    // The one `ProviderAdmin`: the account services (`AccountActions::over`, the account domain) and `DomainSeams.provider_roster` hold this same
+    // `Arc` (`impl ProviderRoster for ProviderAdmin`, wp-ai-admin-4). `new` takes `refresh`, `registry` and `config` (all built above) plus:
+    let provider_admin: Arc<easyhub_core_domains::domains::ai_account::admin::ProviderAdmin> =
+        easyhub_core_domains::domains::ai_account::admin::ProviderAdmin::production(easyhub_core_domains::domains::ai_account::production::AdminParts {
+            oauth: oauth_wiring,
+            builder: default_builder.clone(),
+            vault: process.vault.clone(),
+            config: config.clone(),
+            refresh: refresh.clone(),
+            registry: registry.clone(),
+            oauth_usage: oauth_usage.clone(),
+            io: credential_io,
+            browser: crate::mcp_surface::UrlOpener::new(
+                b.tokens.spawn_io,
+                (b.env)("SystemRoot").or_else(|| (b.env)("WINDIR")),
+                crate::mcp_surface::UrlOpener::is_wsl(&b.env),
+            ),
+        });
+    // The one settings effects: `DomainSeams.settings_effects` and the MCP inputs hold this `Arc`.
+    let settings_effects = crate::domain_seams::settings_effects::DaemonSettingsEffects::new(
+        configured_shell.clone(),
+        warmer.clone(),
+        config.clone(),
+        readiness.clone(),
+        registry.clone(),
+    );
+    // wp-svc-misc-9: the voice runtime installer. The manifest is the raw JSON of the bundled file (`local.rs::voice_manifest` parses the same file for the voice service; read twice, once per owner).
+    let voice_manifest: serde_json::Value = {
+        let path = b.package_root.join("src").join("runtime").join("channels").join("data").join("voice-runtime-manifest.json");
+        let shown = path.display().to_string();
+        #[allow(clippy::disallowed_methods, reason = "the body of an interactive-io lane job")]
+        let text =
+            easyhub_core_base::support::on_lane(b.tokens.interactive_io, &easyhub_rt::CancellationToken::new(), move |_lane| std::fs::read_to_string(path))
+                .await
+                .map_err(|error| ComposeError::VoiceManifest(format!("reading {shown}: {error:?}")))?
+                .map_err(|error| ComposeError::VoiceManifest(format!("reading {shown}: {error}")))?;
+        serde_json::from_str(&text).map_err(|error| ComposeError::VoiceManifest(format!("{shown} is not valid: {error}")))?
+    };
+    let voice_installer: Arc<dyn easyhub_services::voice::VoiceInstaller> = {
+        Arc::new(easyhub_services::voice::ManagedVoiceInstaller::new(easyhub_services::voice::InstallerParts {
+            data_dir: b.data_dir.clone(),
+            manifest: voice_manifest.clone(),
+            platform_keys: easyhub_services::tidy::install::platform_key_candidates(),
+            env_vars: std::env::vars().collect(),
+            pid: std::process::id(),
+            durability: b.tokens.durability_io,
+            bulk: b.tokens.cpu_bulk,
+            now: now_ms.clone(),
+        }))
+    };
+    let visualize_panes = Arc::new(easyhub_exthost::VisualizePanes::default());
+    let browser_input = Arc::new(easyhub_exthost::InputGateSlot::default());
+    // The desktop's screen reports (a display changed, the pill's Stop), bound to the phone's screen sessions once they are composed (below).
+    let screen_events = Arc::new(crate::compose_screen::ScreenEventsCell::default());
+    let connections_power: Arc<crate::compose_connections::LateConnectionsPower> = Arc::default();
+    let seams = DomainSeams {
+        provider_roster: provider_admin.clone(),
+        quota_resume: quota_store.clone(),
+        feature_activity: Arc::new(crate::compose_mcp::BridgeActivity::new(b.env.clone(), bridges.clone())),
+        live_route: live_route.clone(), // a late cell: SessionRoutePositions::new takes the built directory (flip-ce-2 LateLiveRoute)
+        settings_effects: settings_effects.clone(),
+        feature_effects: crate::domain_seams::feature_effects::DaemonFeatureEffects::new(
+            crate::domain_seams::office_fonts::OfficeFonts::new(
+                Arc::new(easyhub_services::local_provider::assets::ReqwestFetcher::default()),
+                b.tidy_processes.clone(),
+                b.tokens.durability_io,
+                crate::domain_seams::office_fonts::FontDirs::for_host(&|name| (b.env)(name), &home),
+                std::env::vars().collect(),
+            ),
+            config.clone(),
+            readiness.clone(),
+            registry.clone(),
+            gauge.clone(),
+            surface_generation.clone(),
+            acp_agents.clone(),
+        ),
+        local: crate::compose_domains::LocalSeams {
+            media_generator,
+            media_ledger,
+            dreamina: Some(dreamina.clone()),
+            voice_installer,
+            // wp-svc-misc-31: the hint line of the thread that asked for `voice/toggleVoice` (Node `setProgressHint`); published through the directory's ThreadState (late form here).
+            voice_progress: Arc::new(crate::domain_seams::thread_progress_hints::ThreadProgressHints::new(Arc::new(
+                easyhub_core::run_host::compose_parts::LateThreads(late.clone()),
+            ))),
+            voice_prompt: Some(Arc::new(DirectoryVoicePromptSource(late.clone()))),
+        },
+        user_activity: user_activity.clone(),
+        draft_routes: Arc::new(crate::compose_domains::AcpDraftStandby::new(acp_agents.clone())),
+        remote: built_remote.runtime.clone(),
+        connections_power: connections_power.clone(),
+        local_target: late_dialer.clone(), // bound by `serving::start` once the connection hub exists (true cycle: hub is built after compose)
+        notification_clicks: Arc::new(crate::domain_seams::notification_clicks::LoggedClicks),
+        screen_events: screen_events.clone(),
+        browser_surfaces: Arc::new(crate::domain_seams::browser_surfaces::FeedSurfaces::new(easyhub_core_session::session::terminal_host::AppFeedOpen::new(
+            b.sections.clone(),
+            b.presence.clone(),
+        ))),
+        visualize_panes: visualize_panes.clone(),
+        browser_input: browser_input.clone(),
+        instructions_changed: crate::domain_seams::profile_changes::InstructionsAnnounce::new(gauge.clone(), Arc::default()),
+        plugins: PluginSeams {
+            host: extension_host.clone(),
+            git: crate::domain_seams::git::ProcessGit::new(b.tidy_processes.clone(), tokio::runtime::Handle::current(), b.data_dir.clone()),
+            announce: plugins_announce.clone(),
+        },
+        setup_ui: late_setup_ui.clone(), // TRUE CYCLE (pool -> setup tool -> SetupRequests -> setup_ui -> directory -> pool): bound after `TurnPath::new`
+        network_proxy,
+        routed_clients,
+        system_proxy: net.system.clone(),
+        session_cwds: Arc::new(crate::compose_domains::HeaderCwds(late_headers.clone())),
+        compaction_host: config_hosts.clone(),
+        workflow_host: config_hosts.clone(),
+    };
+
+    // ---- 6. the config-side domains -----------------------------------------------------------
+    let domain_inputs = DomainInputs {
+        secrets: secret_changes.clone(),
+        voice_manifest,
+        tokens: b.tokens,
+        paths: DomainPaths {
+            data_dir: b.data_dir.clone(),
+            user_data_dir: b.user_data_dir.clone(),
+            package_root: b.package_root.clone(),
+            packaged_desktop: b.js_runtime.electron,
+        },
+        env: b.env.clone(),
+        app_feed: b.app_feed.clone(),
+        state: state.clone(),
+        config: config.clone(),
+        scoped_feeds: b.scoped_feeds.clone(),
+        host: b.host.clone(),
+        ext_host: b.ext_host.clone(),
+        processes: b.tidy_processes.clone(),
+        catalog: b.catalog.clone(),
+        models: Models { tick: b.models.tick.clone(), embeddings: b.models.embeddings.clone(), effort_judge: b.models.effort_judge.clone() },
+        scopes: OpScopeSource::new(b.gates.clone(), b.thread_gates.clone()),
+        limits: b.limits.clone(),
+        cancel: b.cancel.clone(),
+        local_provider: local_provider.clone(),
+        seams,
+    };
+    // Stage one needs nothing of the directory; stage two runs after `TurnPath::new` (below).
+    // The `agents` status reader reads the route positions of the live threads through a late cell bound after `TurnPath::new` (`SessionRoutePositions` takes the directory).
+    let route_positions = Arc::new(crate::late_route_positions::LateRoutePositions::default());
+    let route_setup_actions = crate::late_setup_actions::LateSetupActions::new(&easyhub_core_domains::domains::ai_admin::route_actions::ACTIONS);
+    // `read_agent_settings`, `set_agent_permission`, the connector switches: bound where the connector catalog and the project connectors exist.
+    let agent_settings_actions = crate::late_setup_actions::LateSetupActions::new(easyhub_core_agents::setup::AGENT_SETTINGS_ACTIONS);
+    boot.boot_mark("before-compose-domains-pre");
+    let pre = compose_domains_pre(&domain_inputs).await.map_err(ComposeError::ComposeDomains)?;
+    let media_service = pre.media_service.clone(); // for the relay media lane's gallery source, after `pre` is consumed
+    let route_setup_calls = Arc::new(crate::late_setup_actions::DomainCoreCalls(pre.late.clone()));
+    // `thread/setWorkflow`, `thread/setOutputStyle` and the other settings of a thread read the same workflow config and output styles as the config service.
+    let workflow_config = pre.workflow_config.clone();
+    let pre_late = pre.late.clone(); // the late domain table, for the terminal client's snapshot reads after `pre` is given to the post stage
+    let output_styles = pre.output_styles.clone();
+
+    // The one quota auto-resume switch (config key `quotaAutoResume`, on unless `false`). It is built here, ahead of the goals
+    // that `SessionQuota::over_config` needs, because the providers status reader (step 7) reads it too: `SessionQuota { goals, auto_resume }`
+    // below takes this same closure, as does the resume timer, so every reader sees one switch (wp-session-22 `auto_resume_enabled`).
+    let auto_resume: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let config = config.clone();
+        Arc::new(move || easyhub_core_session::session::quota_lane::auto_resume_enabled(&config))
+    };
+    let _quota_switch = crate::compose_mcp::QuotaSwitch(auto_resume.clone()); // -> `ProvidersStatus::new(provider_setup, provider_admin, Arc::new(quota_switch))` (wp-ai-admin-5, a status reader below)
+
+    // ---- 7. MCP / skills / agents / setup -----------------------------------------------------
+    // The core's one FolderWatcher (`FolderWatcher::new(sink)` takes ONE `ChangeSink`): the sink fans out to every watch owner, each of which keeps only
+    // its own watch ids (`bridge_files` keeps `mcp.bridge`; the skills watch, the transcript watcher and `git/watch` likewise).
+    let skills_watch = Arc::new(easyhub_mcp::skills_watch::SkillsWatch::new());
+    let transcript_sink = easyhub_services::memory::transcript::watcher::TranscriptSink::default();
+    let git_watch_sink = Arc::new(easyhub_scm::service::GitWatchSink::default()); // bound to the SCM service once it exists (step 11)
+    let core_watcher = Arc::new(
+        easyhub_workspace::watcher::FolderWatcher::new(Arc::new(crate::compose_mcp::FanOutSink(vec![
+            bridge_files.sink(),
+            skills_watch.sink(),
+            transcript_sink.change_sink(),
+            git_watch_sink.clone(),
+        ])))
+        .map_err(|e| ComposeError::Watcher(e.to_string()))?,
+    );
+    skills_watch.attach(core_watcher.clone()); // the skill and plugin roots are registered on it by the skill catalog's collections
+    boot.boot_mark("before-bridge-files");
+    bridge_files.start(core_watcher.clone()).await; // wp-mcp-4: nothing is up until the watcher exists    // The change marker of stored secrets (`easyhub-secrets-changed.json` beside the config); read as the baseline, announced on `Config::changes`.
+    // flip-ce-misc + flip-gaps-agent: the ONE channel runtime and admin (`AgentEffects`' `ServiceChannels`, the doctor, `SetupSeams.automation`). Nothing here needs the directory
+    // except `LateRoutineSessions`, bound after `TurnPath::new`.
+    let channel_work = easyhub_services::channels::RunningWork::default();
+    let channel_clock: Arc<dyn easyhub_services::scheduler::Clock> = Arc::new(easyhub_services::scheduler::SystemClock);
+    let routine_sessions = Arc::new(easyhub_core::run_host::late_routine_sessions::LateRoutineSessions::default());
+    let routine_agents: Arc<dyn easyhub_core::run_host::routine_host::RoutineAgents> =
+        Arc::new(easyhub_core::run_host::routine_host::DefinitionAgents::new(agents.clone()));
+    let routine_host = easyhub_core::run_host::routine_host::SessionRoutineHost::new(routine_agents.clone(), routine_sessions.clone(), heartbeats.clone());
+    let routine_records: Arc<dyn easyhub_services::bots::runtime::RoutineRecords> =
+        Arc::new(easyhub_services::bots::runtime::StoreRoutineRecords::new(schedules.clone(), webhooks.clone()));
+    let local_tz: chrono_tz::Tz = easyhub_js::time::local_zone(); // the process zone Node's `Date` local fields use (`TZ`, else the OS zone)
+    let routines = easyhub_services::bots::runtime::RoutineRuntime::new(routine_host, routine_records.clone(), channel_clock.clone(), local_tz);
+    let scheduler = easyhub_services::scheduler::Scheduler::new(
+        schedule_store.clone(),
+        Arc::new(easyhub_services::bots::runner::HomeScheduleRunner::new(routines.clone())),
+        channel_clock.clone(),
+        channel_work.clone(),
+        local_tz,
+        Vec::new(),
+    );
+    scheduler.set_prompts_dir(b.data_dir.join("prompts"), b.tokens.durability_io); // schedule.prompt (or `<name>.md` when empty) names a file under <DATA_DIR>/prompts, or an absolute path
+    let channel_config = crate::domain_seams::channel_stack::ConfigChannelSettings::new(config.clone());
+    let relay_url_env = (b.env)("EASYHUB_RELAY_URL");
+    let public_base: Arc<dyn easyhub_services::channels::PublicBase> =
+        Arc::new(crate::domain_seams::channel_stack::HookIdentityBase::new(b.tokens.durability_io, b.data_dir.clone(), relay_url_env.clone()));
+    let channel_agent_runtime: Arc<dyn easyhub_services::channels::AgentRuntime> =
+        Arc::new(crate::domain_seams::channel_stack::RegistryAgentRuntime::new(readiness.clone()));
+    // The webhook event rules (`channels.events`): the queue under `<data>/events`, the pipeline, and the sink that hands a fired event to the Lead as a `webhook` channel notification.
+    // The Lead `webhook` channel injection (flip-channel-router-1): `injectAndRecord` + the daemon's channel router over the late directory. A webhook has no target session, as in Node's
+    // daemon (`getSessionId: () => null`), so the sink is not pinned.
+    let event_sink: Arc<dyn crate::event_pipeline::EventSink> = crate::channel_router::ChannelEventSink::over_directory(late.clone());
+    let event_pipeline = channel_config.event_pipeline(
+        crate::event_pipeline::QueueFiles {
+            fs: b.files.clone(),
+            read: b.tokens.interactive_io,
+            write: b.tokens.durability_io,
+            root: easyhub_core_api::domain::common::AbsPath::new(b.data_dir.join("events")).expect("the data dir is absolute"),
+        },
+        event_sink,
+        webhook_store.clone(),
+        now_ms.clone(),
+    );
+    let channel_settings: Arc<dyn easyhub_services::channels::ChannelSettings> = Arc::new(channel_config);
+    let webhook_events: Option<Arc<dyn easyhub_services::bots::runner::WebhookEvents>> = Some(event_pipeline.clone());
+    let webhook_service = Arc::new(easyhub_services::webhooks::handler::WebhookService::new(
+        webhook_store.clone(),
+        Arc::new(easyhub_services::bots::runner::HomeWebhookDispatch::new(routines.clone(), webhooks.clone(), webhook_events, channel_work.clone())),
+        channel_settings.webhook_config().await.map_err(ComposeError::Channels)?,
+        channel_work.clone(),
+        now_ms.clone(),
+    ));
+    let tunnels: Arc<dyn easyhub_services::webhooks::lifecycle::TunnelStarter> =
+        Arc::new(easyhub_services::webhooks::relay::RelayTunnelStarter::new(b.tokens.durability_io, b.data_dir.clone(), relay_url_env));
+    let webhook_automation: Arc<dyn easyhub_services::channels::ports::AutomationServices> =
+        Arc::new(easyhub_services::channels::ports::WebhookAutomation::new(
+            channel_settings.clone(),
+            webhook_service.clone(),
+            Arc::new(crate::domain_seams::channel_stack::ServerListener::new(webhook_service.clone(), tunnels)),
+        ));
+    let channel_runtime = easyhub_services::channels::runtime::ChannelRuntime::new(scheduler, schedules.clone(), webhook_automation, channel_agent_runtime);
+    // `<data>/channels/status-snapshot.json` (cron next fire, deferred count, relay hook URL), written while the scheduler is armed.
+    channel_runtime.bind_status_snapshot(easyhub_services::channels::status_snapshot::StatusSnapshot::new(
+        channel_runtime.scheduler().clone(),
+        public_base.clone(),
+        channel_clock.clone(),
+        b.data_dir.join("channels").join("status-snapshot.json"),
+        b.tokens.durability_io,
+    ));
+    // The channels' config hot reload (Node's worker `configReloadWatch`): an edit of `channels` or `voice`, from any process, reloads the runtime.
+    let channel_config_follow = easyhub_core_config::config::ChannelConfigFollow::start(config.clone(), channel_runtime.clone());
+    let channel_admin = easyhub_services::channels::ChannelAdmin::new(easyhub_services::channels::AdminDeps {
+        schedules: schedules.clone(),
+        webhooks: webhooks.clone(),
+        owned: Arc::new(easyhub_services::channels::routines_db::OwnedRoutines::new(b.core_state.clone())),
+        routines: routines.clone(),
+        runtime: channel_runtime.clone(),
+        settings: channel_settings,
+        base: public_base,
+        probe: Arc::new(easyhub_services::channels::ports::ReqwestProbe::new(reqwest::Client::new())),
+        clock: channel_clock.clone(),
+        local_tz,
+        channel_start_disabled: easyhub_services::memory::cycles::config::env_flag((b.env)("EASYHUB_DISABLE_CHANNEL_START").as_deref(), false),
+        close_requested: close_requested.clone(),
+    });
+    // The effects' channel cell: the stack exists now (it was the cycle with `definitions`).
+    agent_channels
+        .bind(Arc::new(crate::domain_seams::agent_effects::ServiceChannels { admin: channel_admin.clone(), runtime: channel_runtime.clone() }))
+        .map_err(|_| ComposeError::AlreadyBound("agent channels"))?;
+    // `skills/skillsStatus{options:{projectPath}}`: bound with the workspace and the worktree manager, which are built after the skills.
+    let project_workspaces = Arc::new(crate::project_workspaces::LateProjectWorkspaces::default());
+    let mcp = mcp_services(McpInputs {
+        project_workspaces: project_workspaces.clone(),
+        tokens: b.tokens,
+        data_dir: b.data_dir.clone(),
+        package_root: b.package_root.clone(),
+        home: process.home_dir.clone(),
+        process_env: std::env::vars().collect(),
+        env: b.env.clone(),
+        hub: hub.clone(),
+        config: config.clone(),
+        tool_modules: pre.tool_modules.clone(),
+        extensions: pre.extensions.clone(),
+        extension_host: extension_host.clone(),
+        plugins: pre.plugins.clone(),
+        workflow: pre.workflow.clone(),
+        secret_store: easyhub_core_config::config::secret_changes::AnnouncingStore::new(keychain_store.clone(), secret_changes.clone()), // a saved/forgotten secret announces itself on the config's signal
+        verifier: gmail_mail.clone(),
+        surface: crate::mcp_surface::DaemonMcpSurface::new(
+            easyhub_core_session::session::UserCwd::new(b.data_dir.clone(), b.tokens.interactive_io),
+            Arc::new(easyhub_core::run_host::compose_parts::LateHeaders(late.clone())),
+            tool_surface.clone(),
+            pre.extensions.clone(),
+            plugins_announce.clone(), // cloned before it is moved to `announce:` below
+            crate::mcp_surface::UrlOpener::new(
+                b.tokens.spawn_io,
+                (b.env)("SystemRoot").or_else(|| (b.env)("WINDIR")),
+                crate::mcp_surface::UrlOpener::is_wsl(&b.env),
+            ),
+            surface_generation.clone(),
+        ),
+        scoped_feeds: b.scoped_feeds.clone(),
+        toasts: Arc::new(crate::compose_mcp::LateSessionToasts(late.clone())),
+        bridges: bridges.clone(),
+        hooks: hook_status.clone(),
+        hook_observer: hook_log.clone(),
+        skills_watch: skills_watch.clone(),
+        git: crate::domain_seams::git::ProcessGit::new(b.tidy_processes.clone(), tokio::runtime::Handle::current(), b.data_dir.clone()),
+        announce: plugins_announce,
+        settings_effects: settings_effects.clone(),
+        agents: agents.clone(),
+        setup: SetupSeams {
+            sessions: Arc::new(crate::late_session::LateCallerSessions(late.clone())), // TRUE CYCLE (setup tool -> callers -> directory -> pool)
+            heartbeat: heartbeats.clone(),
+            runs: held_home.clone(),
+            facts: session_facts.clone(),
+            desktop: pre.setup_requests.clone(),
+            // wp-svc-misc-28: `VoiceToggle` over the one `VoiceSetup` that `compose_domains` built for the voice service (`PreDomains.voice_setup`, see the brief).
+            voice: Arc::new(crate::compose_domains::VoiceToggle(pre.voice_setup.clone())),
+            // Every other owner's `SetupActions` as `compose_domains` collected them (wp-config-setup-1: `SettingsSetup`, ...);
+            // `SetupService::with_actions` takes them one at a time (compose_mcp.rs).
+            other_actions: {
+                let mut owners = pre.setup_actions.clone();
+                // `forget_provider_auth`, `set_provider_account`: over the one `ProviderAdmin`.
+                owners.push(Arc::new(easyhub_core_domains::domains::ai_admin::account_actions::AccountActions::over(
+                    provider_admin.clone(),
+                    easyhub_tools::orch::setup_input::input_schema(),
+                )));
+                // `set_route`, `set_agent_route`, `reset_route_fallback`, `continue_in_model` and the quota resume pair: a late cell, bound
+                // where the route service and the directory exist.
+                owners.push(route_setup_actions.clone());
+                owners.push(agent_settings_actions.clone());
+                owners
+            },
+            automation: channel_admin.clone(), // `schedules` / `webhooks` status and actions (`AutomationActions`)
+            // wp-config's `ConfigStatus` (the config-backed domains) first, then each other owner's reader; one reader per domain.
+            other_status: {
+                let mut readers = pre.status_readers.clone();
+                readers.push(Arc::new(crate::domain_seams::media_status::MediaStatus::new(pre.media_store.clone()))); // wp-svc-misc-29 `MediaStatus` (`domains() = ["media"]`), built over the media store
+                readers.push(Arc::new(easyhub_core_agents::setup::AgentsStatus::new(agents.clone(), pre.late.clone(), route_positions.clone()))); // wp-agent: `status agents`
+                // `status providers` (wp-ai-admin-5): pushed into `other_status`, never `with_status` on a built service; `config` is the `QuotaAutoResumeSetting` (`quotaAutoResume !== false`, wp-ai-admin-20).
+                readers.push(Arc::new(easyhub_core::run_host::provider_status_reader::ProvidersStatusReader::new(
+                    easyhub_core_domains::domains::ai_admin::provider_status::ProvidersStatus::new(
+                        provider_setup.clone(),
+                        provider_admin.clone(),
+                        Arc::new(config.clone()),
+                    ),
+                )));
+                readers
+            },
+        },
+    });
+    // The runtime scope connects while the daemon boots, without holding the boot up (boot/tools.mjs:57).
+    drop(mcp.glue.start_runtime_scope());
+
+    // ---- 8. the tool pool and the early rows --------------------------------------------------
+    // The agent job board: finished jobs are delivered through the (late-bound) session directory. FINDING: `on_change(owner)` is Node's session
+    // activity signal and no Rust consumer of it exists yet (SessionDirectory has no activity-touch API), so it stays `None` until wp-session adds one.
+    // The one agent-status listener over the late directory (flip-ce-6): the job board, `StoreWorkers` and `SessionDeps.agent_signals` (flip-ce-10) share it.
+    let activity = easyhub_core::run_host::agent_activity::AgentActivity::new(late.clone());
+    let job_board = easyhub_agent::agent_tool::board::JobBoard::new(
+        clock_agent.clone(),
+        Some(Arc::new(crate::compose_mcp::LateBoardNotifier(late.clone()))),
+        // The session-activity signal: the one `AgentActivity` listener (flip-ce-6); unbound, no thread is loaded, so nothing hears it, as in Node.
+        Some(activity.name_listener()),
+    );
+    // `completeBackgroundTask`: a job's error is stored as `presentErrorText(error, { surface: 'agent' })` (a cut provider stream reads as a lost
+    // connection, not `terminated`).
+    job_board.set_error_text(Arc::new(easyhub_agent::agent_tool::error_text::PresentedErrorText));
+    // The calls of EasyHub's tools an ACP agent made that went on past the time it waits for a call: delivered to their
+    // sessions as the agent jobs are, and read by the same `task` tool.
+    let call_board =
+        easyhub_agent::agent_tool::board::JobBoard::of_tool_calls(clock_agent.clone(), Some(Arc::new(crate::compose_mcp::LateBoardNotifier(late.clone()))));
+    // An agent stopping its own turn cancels the agent jobs it started (`abortSession`, `session-turns.mjs`).
+    {
+        let board = job_board.clone();
+        let cancel = Arc::new(move |session: &str| {
+            board.cancel_all(&easyhub_agent::agent_tool::board::CancelAll {
+                reason: "parent Agent turn aborted".to_owned(),
+                scope: easyhub_agent::agent_tool::scope::Scope { caller_session_id: Some(session.to_owned()), host_pid: None },
+                ..Default::default()
+            });
+        });
+        let _ = activity.bind_cancel_jobs(cancel);
+    }
+    let early = early_rows(EarlyIn {
+        data_dir: b.data_dir.clone(),
+        durability: b.tokens.durability_io,
+        threads: late_threads,
+        clock: clock.clone(),
+        board: job_board.clone(),
+        calls: call_board.clone(),
+        exec: b.exec.clone(),
+    });
+    // The `git` tool's `SessionWorktrees` (`WorktreeServices.sessions`): a late cell, bound right after `SessionWorkspaces` is built (it needs the directory) and in `verify_bound`.
+    let late_workspaces = Arc::new(crate::late_session::LateWorkspaces::default());
+    // ---- the tool pool: `orch::register::tools(Services{..})` ----
+    // Inputs the pool and the later stages both hold (moved up from where they were first needed): the one SCM engine, the turn review, the config document.
+    // The ONE SCM engine (git and `gh` through the process manager): the turn review's git runner, `Worktrees` (and so the worktree maintenance, the workspace
+    // sessions, the project service, the setup and the git tool) and the scm domain service take the same `Arc`. `<data>/scm-scratch` is review scratch only
+    // (flip-worktree-2): commit scratch is `<os tmp>/easyhub-commit-<pid>-*`, swept per commit by dead pid, so there is no boot sweep (`boot_sweep` is removed).
+    let scm = easyhub_scm::engine::Scm::new(b.process_manager.clone(), b.tokens.maintenance_io, b.data_dir.join("scm-scratch"));
+    let review_bases = Arc::new(easyhub_scm::worktree::review_bases::CapturedBases::new());
+    let turn_review =
+        Arc::new(easyhub_core_review::turn_review::TurnReview::over_scm(scm.clone(), b.tokens, &b.data_dir, |name| (b.env)(name), review_bases.clone()));
+    easyhub_core_review::turn_review::seams::follow_read_state(turn_review.clone(), &read_state);
+    // `getConfigSnapshot({ secrets: false })` (the route hop's `HopDeps.config`, the summary, explorer, maintainer and title hosts): the live agent config. The hosts read its
+    // `providers`, `agents`, `default` and the agent roster (`agent_disabled`), all of which are keys of the `agent` section, not of the file's root.
+    let config_snapshot: easyhub_core_run::run_host::hop_host::ConfigSnapshot = Arc::new({
+        let config = config.clone();
+        move || config.agent()
+    });
+    // The ONE human-only lock (`human-only-approval.ts`): the core sends the agent's Computer Use input to its own helper, so it holds that input while a session's screen
+    // takeover is open or the desktop shows a dialog only the person may answer (`host/humanOnly/*`, registered with the domains). The fill's gate and commands and every
+    // session's backend go through it.
+    let takeover_holds: Arc<dyn easyhub_core_session::session::secret_input::TakeoverHolds> = Arc::new(crate::late_session::LateHolds(late.clone()));
+    let human_only = Arc::new(easyhub_core_session::session::secret_input::HumanOnlyLock::new(takeover_holds.clone()));
+    // The core's takeover owner (the engine's `TakeoverPort`, `takeover/ready`): the takeover card and the sign-in window ask it whether the person may act.
+    let takeover = Arc::new(crate::takeover_port::CoreTakeover::new(takeover_holds.clone()).with_computer_drain(human_only.clone()));
+    // The human-only holds of the core's own cards (review-SINGLETONS-CORE: the Browser Use approval only); the browser engine's
+    // approval port takes one for a card's life.
+    let card_holds = Arc::new(easyhub_core_session::session::secret_input::CardHolds::new(human_only.clone()));
+    let tool_io = easyhub_core_api::domain::tool::ToolIo {
+        interactive: b.tokens.interactive_io,
+        durability: b.tokens.durability_io,
+        maintenance: b.tokens.maintenance_io,
+    };
+    // The agent trace and tool-failure log of this data directory: one buffer and file per kind, shared with every run's tool log.
+    let agent_trace = easyhub_core_run::run_host::failure_log::FailureWriter::for_data_dir(&b.data_dir, tool_io, clock_agent.clone());
+    // The timing row of each browser command (`traceBrowserTiming`), from the browser host and the secret fill alike, joins the agent trace only while it writes
+    // them (EASYHUB_AGENT_TRACE_TIMING / _VERBOSE and a trace file): otherwise no command is timed and no row is built.
+    let browser_timing: Option<easyhub_tools::desktop::host::BrowserTimingLog> = if agent_trace.timing_rows() {
+        let trace = Arc::clone(&agent_trace);
+        Some(Arc::new(move |args: serde_json::Map<String, serde_json::Value>| trace.record_browser_timing(&args)))
+    } else {
+        None
+    };
+    // The ONE secret fill (`approval/provideSecret`'s slots, the takeover gates, Computer Use commands on the session's helper, the claimed desktop channel): the redactor of each session's computer backend and the
+    // handoff env's `fill` (`compose-seams.md`, "secret redaction in tool replies"). TRUE CYCLE: the fill types on the helper pool and the pool wraps its backends with the fill's redaction: the pool is bound into `late_computer_hosts` right after it is built.
+    let fill = easyhub_core_session::session::secret_input::SecretFill::new(
+        secret.slots.clone(),
+        Arc::new(easyhub_core_session::session::secret_input::TakeoverGates::new(takeover_holds, human_only.clone())),
+        Arc::new(easyhub_core_session::session::secret_input::HostComputerCommands::new(late_computer_hosts.clone(), human_only.clone())),
+        b.claimed_host.clone(),
+    );
+    let fill = Arc::new(match &browser_timing {
+        Some(timing) => fill.with_timing(Arc::clone(timing)),
+        None => fill,
+    });
+    // Saved-login fills (s3-06, g25-fu-cu-a): the one registry of filled passwords, the redactor that hides them and the session
+    // secrets from every computer reply, and the turn clock that settles them (`SettlingSavedLogins` in `SessionDeps.snapshots`),
+    // started and stopped with each runtime (`SavedLoginRuntimeHooks` in `SessionDeps.runtime_hooks`).
+    let saved_logins = easyhub_core_session::session::secret_input::SavedLoginRegistry::new();
+    let saved_login_turns = easyhub_core_session::session::secret_input::SavedLoginTurnClock::new(saved_logins.clone());
+    // s3-bridge-core: the backend's saved-login fill takes the bridge's fill turn (the runtime's own turn number) before the core's clock.
+    let bridge_fill_turns = Arc::new(easyhub_tools::desktop::computer_bridge_run::FillTurns::default());
+    let bridge_saved_login_turns: Arc<dyn easyhub_core_session::session::secret_input::SavedLoginTurns> =
+        Arc::new(crate::compose_computer_bridge::BridgeFillTurns { fills: bridge_fill_turns.clone(), clock: saved_login_turns.clone() });
+    let redactor: Arc<dyn easyhub_core_session::session::secret_input::Redact> =
+        Arc::new(easyhub_core_session::session::secret_input::FullRedactor { saved: saved_logins.clone(), sessions: fill.clone() });
+    // The helper binary (`EASYHUB_COMPUTER_BIN`, else bundled `native-tools/`, else the local build); `cached` is `None`: nothing in this core downloads a native tool (the Computer places do not include the download).
+    let native_paths = Arc::new(easyhub_core::run_host::native_tools::NativeToolPaths::new(
+        b.env.clone(),
+        b.package_root.clone(),
+        Arc::new(easyhub_core::run_host::native_tools::FileServiceExists { files: b.files.clone(), lane: b.tokens.interactive_io }),
+        None,
+    ));
+    // s3-19: the pool, the desktop channel binding and the GNOME extension follower in one call; `computer.register` (below) serves
+    // `computer/userControl`, `computer/pointerReleased` and, in a test-hooks build, `dev/computer/run`.
+    let computer = crate::compose_computer::compose_computer(crate::compose_computer::ComputerInputs {
+        env: b.env.clone(),
+        paths: native_paths.clone(),
+        manager: b.process_manager.clone(),
+        wrap: Arc::new({
+            let (human_only, redactor, saved_logins, saved_login_turns, late_computer_hosts, host) =
+                (human_only.clone(), redactor.clone(), saved_logins.clone(), bridge_saved_login_turns.clone(), late_computer_hosts.clone(), b.host.clone());
+            move |session: &str, inner: Arc<dyn easyhub_core_api::domain::computer::ComputerBackend>| {
+                let redacted = Arc::new(easyhub_core_session::session::secret_input::RedactingComputerBackend::new(
+                    inner,
+                    easyhub_core_api::ids::ThreadId::from(session),
+                    redactor.clone(),
+                ));
+                let gated = Arc::new(easyhub_core_session::session::secret_input::GatedComputerBackend::new(redacted, human_only.clone()));
+                // The vault's answer is consumed by the fill and never reaches a model, so the desktop channel needs no redaction.
+                Arc::new(easyhub_core_session::session::secret_input::SavedLoginComputerBackend::new(
+                    gated,
+                    easyhub_core_api::ids::ThreadId::from(session),
+                    easyhub_tools::desktop::host::ChannelHostCommands::new(host.clone()),
+                    Arc::new(easyhub_core_session::session::secret_input::HostComputerCommands::new(late_computer_hosts.clone(), human_only.clone())),
+                    saved_logins.clone(),
+                    redactor.clone(),
+                    saved_login_turns.clone(),
+                )) as Arc<dyn easyhub_core_api::domain::computer::ComputerBackend>
+            }
+        }),
+        publisher: pre.state.publisher.clone(),
+        data_dir: b.data_dir.clone(),
+        config: config.clone(),
+        presence: computer_host.clone(),
+        blobs: blobs.clone(),
+        tokens: &b.tokens,
+        claimants: Arc::new(crate::computer_scope_report_service::ComputerClaimants(b.outgoing.clone())),
+        cancel: b.cancel.clone(),
+    })
+    .await;
+    let computer_pool: Option<Arc<easyhub_core::run_host::native_tools::ComputerSessionPool>> = computer.pool.clone();
+    late_computer_hosts.bind(computer_pool.clone()).map_err(|_| ComposeError::AlreadyBound("computer hosts"))?;
+    // Directory-side inputs of the pool, bound after `TurnPath::new` (true cycles, `flip-brief.md`): the `call_tool` dispatcher resolves through the pool it sits in, the session catalog reads the surface
+    // host that holds the pool, the react tool's reactions open threads on the directory, and the `agent` tool needs the `AgentPort` of `assemble(AgentParts{..})` (flip-agent-worlds-15 `LateAgentPort`).
+    let late_dispatcher = Arc::new(crate::late_session::LateDispatcher::default());
+    let late_catalog = Arc::new(crate::late_session::LateCatalog::default());
+    let late_list_catalog = Arc::new(crate::late_session::LateListCatalog::default()); // the `session` tool's list reads the thread list service, bound once it is built (below); in `verify_bound`
+    let late_listing = Arc::new(easyhub_core::run_host::tool_pool::session_control::LateListing::default());
+    let late_send = Arc::new(easyhub_core::run_host::tool_pool::session_send::LateSend::default());
+    let late_attachments = Arc::new(easyhub_core::run_host::tool_pool::session_attachments::LateAttachments::default()); // the `attachments` of a `session` or `agent` call
+    let late_bot_sources = Arc::new(easyhub_core::run_host::tool_pool::session_bots::LateBotSources::default());
+    let late_skills = Arc::new(crate::late_session::LateSkills::default());
+    let late_reactions = Arc::new(crate::late_session::LateReactions::default());
+    let late_agent_port = Arc::new(easyhub_core::run_host::late_agent_port::LateAgentPort::default());
+    // The process, terminal and pending-wait services the pool's `terminals`/`pending` are built over (compose-seams.md 'process, terminal, system'): ONE `PendingWaits` (also registered as a domain service
+    // for `ui/newTab/created` and `ui/terminalRun/claimed`; `cancel_all` at shutdown), ONE `TerminalService` whose tabs the `terminal` tool shares with the desktop's.
+    let pending_waits = easyhub_tools::desktop::pending::PendingWaits::new(
+        easyhub_rt::ticker().clone(),
+        easyhub_tools::desktop::pending::NEW_TAB_WAIT,
+        easyhub_tools::desktop::pending::TERMINAL_CLAIM_WAIT,
+    );
+    let process_feeds = easyhub_spawn::service::ProcessFeeds::new(b.local_processes.clone(), b.scoped_feeds.clone());
+    let terminal = easyhub_spawn::service::TerminalService::new(
+        b.local_processes.clone(),
+        process_feeds.clone(),
+        pre.state.publisher.clone(),
+        easyhub_spawn::service::TerminalServiceConfig { shell_integration_dir: Some(b.user_data_dir.join("shell-integration")) }, // `join(userDataPath, 'shell-integration')`, desktop-operations.ts:625
+    );
+    // The one "a folder is going away" hook set: `project/delete` (workspace) and worktree removal run it; the terminals register here (`termDisposeUnder`), the language servers where they are built.
+    let folder_releases = easyhub_workspace::release::FolderReleases::new();
+    folder_releases.add(Arc::new(crate::terminal_folder_release::TerminalFolderRelease::new(terminal.tabs().clone())));
+    // Browser/handoff host: the desktop channel, its replies redacted, and the runtime-only secret actions served by the fill (compose-seams.md 'secret redaction in tool replies').
+    let browser_channel = match browser_timing.clone() {
+        Some(timing) => easyhub_tools::desktop::host::ChannelHostCommands::with_timing(b.host.clone(), timing),
+        None => easyhub_tools::desktop::host::ChannelHostCommands::new(b.host.clone()),
+    };
+    // The browser engine (s4-engine-runner, s4-tool-adapter, s4-core-events-service): its host lane over the desktop channel, the one blob
+    // store, the frame files, the one secret fill, the core takeover and the one approval path. It runs a Browser Use action only when the
+    // connected desktop serves `browserEngine` (`EngineHostCommands`); any other desktop is sent `host/browser/command` as before.
+    let session_grants = easyhub_tools::policy::SessionGrantRegistry::new(); // the one "allow for this session" registry: the sessions' gates and the browser cards
+    let definition_names = Arc::new(easyhub_core::run_host::member_names::DefinitionNames::new(agents.clone())); // the room labels, the thread list's room rows and the browser card's requester share it
+    let run_gates = Arc::new(crate::compose_browser_engine::RunGates::new(Arc::new(crate::held_requests::HeldGates(held_requests.clone())))); // every run's approval gate (the held layer in front of the session's port), kept while the run holds it: a bridge command raises its card on its session's running turn
+    let engine_catalog: Arc<std::sync::OnceLock<Arc<easyhub_store::sqlite::SqliteStore>>> = Arc::default(); // bound once the session catalog is opened (below)
+    let engine_blobs: Arc<dyn easyhub_browser_engine::BlobPort> =
+        Arc::new(crate::compose_browser_engine::StoreBlobPort { blobs: blobs.clone(), lane: b.tokens.interactive_io });
+    let engine_files: Arc<dyn easyhub_browser_engine::FilePort> = Arc::new(crate::compose_browser_engine::EngineFiles { lane: b.tokens.interactive_io });
+    let engine_lane = Arc::new(easyhub_browser_engine::lane::host_lane::HostLane::new(b.host.clone(), engine_blobs.clone()));
+    let engine = Arc::new(easyhub_browser_engine::runner::runner::BrowserEngine::new(
+        engine_lane.clone(),
+        easyhub_browser_engine::runner::runner::EnginePorts {
+            mirror: engine_lane.mirror().clone(),
+            hold: engine_lane.hold().clone(),
+            approvals: easyhub_tools::desktop::browser_bridge_run::BridgeApprovals::new(
+                easyhub_tools::desktop::browser_approval::BrowserApprovals::new(
+                    grants.clone(),
+                    Arc::new(crate::compose_browser_engine::BrowserApprovalContext {
+                        late: late.clone(),
+                        allow_all: Arc::new(easyhub_core::run_host::mcp_seams::ConfigAllowAll(config.clone())),
+                        session_grants: session_grants.clone(),
+                        card_holds: card_holds.clone(),
+                        names: definition_names.clone(),
+                        catalog: engine_catalog.clone(),
+                        run_gates: run_gates.clone(),
+                        unattended: unattended.clone(),
+                    }),
+                    engine_files.clone(),
+                ),
+                grants.clone(),
+                session_grants.clone(),
+            ),
+            takeover: takeover.clone(),
+            blobs: engine_blobs,
+            files: engine_files,
+            secrets: Arc::new(crate::compose_browser_engine::FillSecretGuard { fill: fill.clone(), redactor: redactor.clone() }),
+            approval_policy: crate::compose_browser_engine::action_policy(&*b.env),
+            urls: crate::compose_browser_engine::url_policy(&*b.env),
+            frame_dir: crate::compose_browser_engine::frame_dir(&b.data_dir),
+        },
+    ));
+    // `downloads` with `attach: true` reads the completed download through the core.
+    engine.set_download_files(Arc::new(crate::compose_browser_engine::EngineFiles { lane: b.tokens.interactive_io }));
+    // What the desktop pushes reaches the engine's facts memory first, then the lane's sink (`host/browser/events`, `page/facts`, `userInput`, host gone).
+    let engine_sink = engine.sink(Arc::new(easyhub_browser_engine::lane::sink::EngineSinkImpl::new(engine_lane.mirror().clone(), engine_lane.hold().clone())));
+    let pool_host: Arc<dyn easyhub_tools::desktop::host::HostCommands> = Arc::new(easyhub_core_session::session::secret_input::SecretHostCommands::new(
+        Arc::new(easyhub_core_session::session::secret_input::RedactingHostCommands::new(
+            match browser_timing {
+                Some(timing) => {
+                    easyhub_tools::desktop::browser_engine::EngineHostCommands::with_timing(browser_channel, engine.clone(), b.host.clone(), timing)
+                }
+                None => easyhub_tools::desktop::browser_engine::EngineHostCommands::new(browser_channel, engine.clone(), b.host.clone()),
+            }
+            // Browser Use switched off in Settings fails the next command, and one in flight, as Node's `setBridgeEnabled(false)` did.
+            .switched(crate::compose_browser_engine::ConfigBrowserSwitch::new(config.clone())),
+            redactor.clone(),
+        )),
+        fill.clone(),
+    ));
+    let (bridge_host, bridge_engine) = (pool_host.clone(), engine.clone()); // `browser/bridge/run` runs over the same host commands and engine
+    #[cfg(feature = "test-hooks")]
+    let engine_tool_host = pool_host.clone(); // `test/browserEngine/run` runs over the same host commands the `browser` tools are built over
+    // The explorer (flip-agent-worlds-15): `AgentExplorer::standalone` over the shared lanes; the host is bound to the finished pool below.
+    let explorer_host = Arc::new(easyhub_core::run_host::explorer_host::ConfigExplorerHost::new(config_snapshot.clone(), provider_facts.clone()));
+    let explorer = Arc::new(
+        easyhub_core::run_host::explorer_env::ExplorerEnv {
+            clock: clock_agent.clone(),
+            cwd: easyhub_core_api::domain::common::AbsPath::new(startup_cwd.clone())
+                .ok_or_else(|| ComposeError::Config("the startup folder is not absolute".to_owned()))?,
+            files: b.files.clone(),
+            processes: b.process_manager.clone(),
+            io: tool_io,
+        }
+        .explorer(explorer_host.clone()),
+    );
+    let contacts = Arc::new(easyhub_core_agents::agents::ContactIds::new(mcp.agents.clone()));
+    let thread_state = Arc::new(LateThreads(late.clone()));
+    let late_requests = Arc::new(crate::late_session::LateRequests::default());
+    let (dispatch_policy, dispatch_connectors) = (policy.clone(), connectors.clone()); // both move into the turn path parts
+    // The project registry is the `projects` rows of the core state, the one the workspace's `project/*` methods write: the code-graph trust and the `session` tool's
+    // project listing read it too. A profile that came from Node brings its `projects.json` into the rows once, here, before anything reads them.
+    let project_registry = Arc::new(easyhub_workspace::catalog::Catalog::new(
+        b.core_state.clone(),
+        easyhub_workspace::lanes::Lanes {
+            interactive: b.tokens.interactive_io,
+            durability: b.tokens.durability_io,
+            maintenance: b.tokens.maintenance_io,
+            cpu_bulk: b.tokens.cpu_bulk,
+        },
+    ));
+    boot.boot_mark("before-project-registry-import");
+    match project_registry.import_registry(&easyhub_home).await {
+        Ok(true) => tracing::info!("[projects] projects.json joined the project rows of the core state"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "[projects] projects.json could not be joined into the project rows; the next start tries again"),
+    }
+    let project_list: Arc<dyn easyhub_core::run_host::tool_pool::session_port::ProjectList> =
+        Arc::new(crate::code_graph_trust::RegistryProjects { registry: project_registry.clone() });
+    let bot_ids: Arc<dyn easyhub_core::run_host::tool_pool::session_port::BotIds> =
+        Arc::new(easyhub_core::run_host::tool_pool::session_port::ContactBotIds::new(mcp.agents.clone(), contacts.clone()));
+    // What `session bots` reads besides the catalog; its report watches are the home delivery's, bound once that exists (in `verify_bound`).
+    let bot_world = Arc::new(crate::late_session::DaemonBotWorld::new(bot_ids.clone(), config.clone(), channel_admin.clone(), held_requests.clone()));
+    let mut tool_pool: Vec<Arc<dyn easyhub_core_api::domain::tool::Tool>> = easyhub_tools::orch::register::tools(easyhub_tools::orch::register::Services {
+        facts: Arc::new(easyhub_core::run_host::tool_pool::callers::ThreadCallers::new(thread_state.clone(), heartbeats.clone(), unattended.clone())),
+        sessions: Arc::new(
+            easyhub_core::run_host::tool_pool::session_port::DirectorySessionPort::new(easyhub_core::run_host::tool_pool::session_port::SessionPortParts {
+                callers: Arc::new(easyhub_core::run_host::tool_pool::callers::ThreadCallers::new(thread_state.clone(), heartbeats.clone(), unattended.clone())),
+                threads: thread_state.clone(),
+                requests: late_requests.clone(),
+                titles: Arc::new(easyhub_core_session::session::session_title::StoredTitles::new(
+                    thread_state.clone(),
+                    thread_state.clone(),
+                    clock_agent.clone(),
+                )),
+                ai_titles: Arc::new(config.clone()),
+                projects: project_list.clone(),
+                bots: bot_ids.clone(),
+                world: bot_world.clone(),
+                quota: quota_store.clone(),
+                suggestions: Arc::new(easyhub_core::run_host::tool_pool::session_port::HeartbeatSuggestions::new(heartbeat_store.clone(), now_ms.clone())),
+                catalog: late_list_catalog.clone(),
+                clock: clock_agent.clone(),
+                listing: late_listing.clone(),
+                send: late_send.clone(),
+                bot_sources: late_bot_sources.clone(),
+                io: b.tokens.interactive_io,
+            })
+            .with_attachments(late_attachments.clone()),
+        ),
+        agents: late_agent_port.clone(),
+        explorer: explorer.clone(),
+        skills: late_skills.clone(), // `CatalogSkillPort`, bound once the surface host exists (skills-producers-1)
+        catalog: late_catalog.clone(),
+        dispatcher: late_dispatcher.clone(),
+        setup: mcp.setup.clone(),
+        media: Arc::new(easyhub_services::media::tool::MediaToolService::new(
+            Arc::new(easyhub_services::media::tool::StudioGraph {
+                jobs: pre.media_jobs.clone(),
+                store: pre.media_store.clone(),
+                accounts: Some(Arc::new(easyhub_services::media::accounts::StudioAccounts {
+                    data_dir: b.data_dir.clone(),
+                    host: Vec::new(),
+                    selected: selected_accounts.clone(),
+                    probe: probe.clone(),
+                })),
+                dreamina: Some(dreamina),
+            }),
+            b.tokens.durability_io,
+            // `getSession(sessionId)?.sourceType`: the loaded session's header (a session that is not loaded has none).
+            Arc::new({
+                let late = late.clone();
+                move |session: &str| {
+                    use easyhub_core::run_host::session_catalog::RunningHeaders as _;
+                    let directory = late.directory().expect("session directory bound (compose::verify_bound)");
+                    directory
+                        .header(&easyhub_core_api::ids::ThreadId::from(session))
+                        .and_then(|header| header.get("sourceType").and_then(serde_json::Value::as_str).map(str::to_owned))
+                        .unwrap_or_default()
+                }
+            }),
+        )),
+        tidy: Arc::new(easyhub_services::tidy::front::TidyToolService(easyhub_services::tidy::tool::TidyTool::new(
+            Arc::new(easyhub_core::run_host::tidy_write_host::ProcessTidyHost {
+                plugin_data: b.data_dir.clone(),
+                native: native_paths.clone(),
+                write_host: Arc::new(easyhub_core::run_host::tidy_write_host::ReviewedWriteHost::new(
+                    b.files.clone(),
+                    tool_io,
+                    read_state.clone(),
+                    turn_review.clone(),
+                )),
+                outline_source: Arc::new(easyhub_services::tidy::graph_outline::GraphOutlineSource::new(b.tokens.cpu_bulk)),
+                fetcher: Arc::new(easyhub_services::local_provider::assets::ReqwestFetcher::default()),
+            }),
+            b.tidy_processes.clone(),
+        ))),
+        ext_pool: b.ext_host.clone(),
+        office_writes: Arc::new(easyhub_tools::orch::office_writes::TurnReviewWrites::new(Arc::new(
+            easyhub_core_review::turn_review::seams::ToolReviewRecorder::new(turn_review.clone(), Arc::new(crate::late_session::LiveThreadCwd(late.clone()))),
+        ))),
+        data_dir: b.data_dir.to_string_lossy().into_owned(),
+        todos: early.todos.clone(),
+        goals: early.goals.clone(),
+        reactions: late_reactions.clone(),
+        handoff: Arc::new(easyhub_core::run_host::handoff_env::SessionHandoffEnv::new(
+            unattended.clone(),
+            grants.clone(),
+            fill.clone(),
+            late_computer_hosts.clone(),
+            Arc::new(crate::late_session::LateAborts(late.clone())),
+        )),
+        ids: Arc::new(|| format!("secret_{}", easyhub_ai::registry::accounting::random_uuid())),
+        host: pool_host,
+        pending: pending_waits.clone(),
+        terminals: Arc::new(easyhub_tools::desktop::terminal::TabsTerminalPort::new(
+            terminal.tabs().clone(),
+            Arc::new(easyhub_tools::desktop::reveal::RevealingTerminalHost::new(
+                Arc::new(easyhub_core_session::session::terminal_host::DirectoryCwds::new(late.clone())),
+                Arc::new(easyhub_core_session::session::terminal_host::AudienceReveal::new(Arc::new(OutgoingAudience(b.outgoing.clone())), b.notifier.clone())),
+                pending_waits.clone(),
+            )),
+        )),
+        command_policy: Arc::new(easyhub_tools::desktop::terminal::ExecPolicyGate::node()),
+        computer: computer_pool.clone().map(|pool| pool as Arc<dyn easyhub_core_api::domain::computer::ComputerSessions>),
+    });
+    if easyhub_mcp::skill_catalog::skills_disabled_by_env() {
+        tool_pool.retain(|tool| tool.spec().name != "Skill");
+    }
+    // The code graph helper (this executable run as `graph-worker`) owns the graphs and their cache; its one host serves the tool, the
+    // workspace `project/codeGraph` adapter, the prewarm timer, the write notices, the worktree cleanup and the stop step
+    // (`Real::session_shutdown_step`). Nothing but a call starts it.
+    let code_graph_dir = b.data_dir.join("code-graph-cache");
+    let (code_graph_host, code_graph_driver) = easyhub_graph_host::GraphHost::new(easyhub_graph_host::HostConfig::new(
+        easyhub_graph_host::OwnedCommand::new(b.js_runtime.core_program.clone()).arg("graph-worker").arg("--cache-dir").arg(code_graph_dir.clone()),
+        code_graph_drain_limit(),
+    ));
+    drop(easyhub_rt::spawn("code-graph-host", easyhub_rt::TaskClass::Work, code_graph_driver));
+    let code_graph_host = Arc::new(code_graph_host);
+    // The files the session's own tools write re-read themselves in a running helper's held graphs at its next query (no walk of the tree).
+    read_state.on_invalidated(Arc::new({
+        let host = code_graph_host.clone();
+        move |paths: &[String]| host.changed(easyhub_tools::code_graph::changed_files(paths))
+    }));
+    // The `code_graph` tool: built here (the pool's `Services` does not carry it) so the composition keeps the Arc the prewarm timer and the
+    // workspace adapter share.
+    let code_graph = Arc::new(easyhub_tools::code_graph::CodeGraphTool::new(
+        Arc::new(crate::code_graph_trust::UserTrustedRoots {
+            registry: project_registry.clone(),
+            user_cwd: easyhub_core_session::session::UserCwd::new(b.data_dir.clone(), b.tokens.interactive_io),
+        }),
+        code_graph_host.clone(),
+    ));
+    tool_pool.push(code_graph.clone());
+    // The built-in file, process, git and web tools, the explorer's bind and the ready rows follow the worktrees (below): the `git` tool needs them, and the ready rows and the explorer keep a snapshot of the finished pool.
+
+    // ---- 10. memory, session deps, owed parts, the turn path ----------------------------------
+    // The one catalog index (`<data>/index/store.sqlite`): `StoreThreads` and `DirectoryImportSessions` hold this handle. Its open
+    // (a boot purge, a rebuild from the logs when needed) blocks, so it is a maintenance lane job.
+    boot.boot_mark("before-catalog-index-open");
+    let index_job_began = Arc::new(std::sync::OnceLock::new());
+    let open_index = async {
+        let (data, thread, read, rebuild, began) =
+            (b.data_dir.clone(), b.tokens.sqlite_writer_thread, b.tokens.interactive_io, b.rebuild.clone(), index_job_began.clone());
+        b.tokens
+            .maintenance_io
+            .submit(&b.cancel, move |lane| {
+                let _ = began.set(std::time::Instant::now());
+                easyhub_store::sqlite::SqliteStore::open_reporting(lane, thread, read, &data, Some(&rebuild), easyhub_store::sqlite::RepairStart::WithheldSet)
+            })
+            .map_err(|_| ComposeError::CatalogIndex("the maintenance lane refused the job".to_owned()))? // new variant, added with the flip
+            .await
+            .map_err(|_| ComposeError::CatalogIndex("the open job was dropped".to_owned()))?
+            .map_err(|e| ComposeError::CatalogIndex(e.to_string()))
+    };
+    // Loading the archive entries only reads `state/core.sqlite`; only projecting them needs the open catalog.
+    // Finish both opens before handling errors so an archive read failure cannot strand a queued catalog open.
+    let (catalog_index, archive_states) = tokio::join!(open_index, easyhub_store::archive_state::ArchiveStates::open(b.core_state.clone()),);
+    if let Some(began) = index_job_began.get() {
+        boot.boot_mark_at("catalog-index-job-started", *began);
+    }
+    let catalog_index = catalog_index?;
+    for (step, ended) in catalog_index.boot_steps() {
+        boot.boot_mark_at(&format!("catalog-index-{step}"), ended);
+    }
+    crate::catalog_index_section::spawn(catalog_index.clone(), state.publisher.clone(), b.cancel.child_token());
+    let archive_states = archive_states.map_err(|e| ComposeError::CatalogIndex(format!("the session archive authority: {e}")))?;
+    boot.boot_mark("before-archive-states-bind");
+    // The projection waits behind the catalog writer (seconds at start) and the first screen reads archive state through the bound
+    // snapshot, so only the binding is awaited; the entries are owed to the index until the projection (or the recent search,
+    // which settles owed entries first) writes them. The projection starts once the core serves (`ComposedCore::start_archive_projection`).
+    archive_states.bind_index_deferred(&catalog_index).map_err(|e| ComposeError::CatalogIndex(format!("the session archive authority: {e}")))?;
+    boot.boot_mark("archive-states-bound");
+    let _ = engine_catalog.set(Arc::new(catalog_index.clone())); // the browser card's requester reads the asking session's listed row
+    // A 1.4.5 desktop run on this data afterwards reads the archive state from its profile's `desktop-session-metadata.json`: every
+    // commit is mirrored there by the mirror's own task, after the commit answered. A failed write is owed and carried by the next
+    // one (and every entry is owed again at each start); the start does not wait for it.
+    if let Some(profile) = easyhub_migrate::desktop_profile::desktop_profile_dir(None)
+        && let Err(error) = archive_states.bind_desktop_mirror(&profile, b.tokens.durability_io)
+    {
+        tracing::warn!("[easyhub-session] The 1.4.5 session metadata file did not take the archive state yet: {error}");
+    }
+    // The bundled PostgreSQL runtime (downloaded first when the active one is missing or damaged, `ensureRuntime`), then the memory stack.
+    // Node installs the runtime inside the memory start (`supervisor.mjs:484`), which runs at the first memory use and never at daemon boot: so the install is handed to the
+    // stack as what it runs when the database is first opened, not awaited here (a fresh profile downloads about 22 MB and runs `initdb`).
+    // The first start downloads the database runtime and the embedding model: each is a desktop notice while it runs, so the app says so instead of looking hung (Node reported no progress here; the nothing-lost finding mem.pg-progress asks for it).
+    let start_notices = MemoryStartNotices::new(desktop_notices.clone());
+    let pg_runtime = {
+        use easyhub_services::memory::pg::runtime_install as pg;
+        let (data_dir, release_repositories, durability, bulk, now) =
+            (b.data_dir.clone(), pg::repositories_env(|name| (b.env)(name)), b.tokens.durability_io, b.tokens.cpu_bulk, now_ms.clone());
+        let notices = start_notices.clone();
+        let production: easyhub_services::memory::boot::PgInstall = Arc::new(move |cancel| {
+            let (data_dir, release_repositories, now, notices) = (data_dir.clone(), release_repositories.clone(), now.clone(), notices.clone());
+            Box::pin(async move {
+                let options = pg::InstallOptions {
+                    data_dir,
+                    manifest: pg::Manifest::bundled().map_err(|e| easyhub_services::memory::error::MemoryError::Runtime(e.to_string()))?,
+                    platform: pg::Platform::current(),
+                    release_repositories,
+                    durability,
+                    bulk,
+                    now,
+                    progress: Some(notices.sink(MemoryStartNotices::DATABASE)),
+                };
+                let installed = pg::ensure_runtime(&options, &cancel).await;
+                installed.map(|installed| installed.runtime_dir).map_err(|e| easyhub_services::memory::error::MemoryError::Runtime(e.to_string()))
+            })
+        });
+        #[cfg(test)]
+        let production = b.pg_install.clone().unwrap_or(production);
+        easyhub_services::memory::boot::PgRuntimeSource::Install(production)
+    };
+    let store_threads = Arc::new(easyhub_core_session::session::StoreThreads::new(
+        &b.data_dir,
+        blobs.clone(),
+        catalog_index.clone(),
+        easyhub_store::log::WriterDeps {
+            io: Arc::new(easyhub_store::log::OsIo),
+            blobs: blobs.clone(),
+            ownership: ownership.clone(),
+            index: Arc::new(catalog_index.clone()),
+        },
+        b.tokens.maintenance_io,
+    ));
+    // One instance for the actors and the logs: what a log rewrites after a mark is what the actors hold in full.
+    let sensitive_marks: Arc<dyn easyhub_core_session::session::SensitiveMarks> =
+        Arc::new(easyhub_core_session::session::store::SensitiveMarksOf::new(sensitive.clone()));
+    if store_threads.redact_with(sensitive_marks.clone()).is_err() {
+        unreachable!("the thread store is bound once, here");
+    }
+    // Before any thread is served (no directory can open a log yet): restore journaled marks and withhold every session still
+    // owing its rewrite from every read. The rewrites run behind the serving core (a start with hundreds owed spent minutes
+    // here before its first screen): each session is answered again once its own is done, a read of one still owed asks for
+    // it next, and the boot's progress counts them while they run. A quit ends them between two sessions; the journal keeps
+    // what is done, so the next start rewrites only the rest.
+    boot.boot_mark("before-sensitive-marks-settle");
+    let owed_rewrites =
+        store_threads.owe_marks(b.tokens.durability_io, Some(&b.rebuild)).await.map_err(|e| ComposeError::Config(format!("sensitive marks: {e:?}")))?;
+    boot.boot_mark("sensitive-marks-owed");
+    // Only now, with this boot's withheld set committed: waiting for every repair starts them, and one that ran before the set
+    // was in would project what it withholds, or leave a session whose mark was settled just before a kill with nothing to
+    // release it.
+    if catalog_index.rebuilding() {
+        let (index, log) = (catalog_index.clone(), b.log.clone());
+        drop(easyhub_rt::spawn("catalog-index-rebuild-end", easyhub_rt::TaskClass::Work, async move {
+            let ended = index.reconciled().await;
+            log.boot_mark("catalog-index-rebuild-ended");
+            if let Err(error) = ended {
+                tracing::warn!("[index] the rebuild behind the serving core ended unfinished: {error:?}");
+            }
+        }));
+    }
+    let mark_rewrites = MarkRewritesRun::start(owed_rewrites, b.cancel.child_token());
+    b.acquired.on_release("sensitive-mark-rewrites", mark_rewrites.stop());
+    // The stored sessions, shared with the search backfill and `StoredConsumers`; the snapshot cleanups, built once.
+    let session_lanes =
+        || easyhub_core_session::session::SessionLanes { cpu: b.tokens.cpu_interactive, io: b.tokens.interactive_io, durability: b.tokens.durability_io };
+    // A hook payload's `transcript_path` (`hookTranscriptPath`): the bus asks the session's export just before a handler runs; a delete removes the file (the purge's `transcript_export`).
+    hook_bus
+        .bind_transcripts(Arc::new(easyhub_core_session::session::transcript_export::TranscriptFiles::new(
+            &b.data_dir,
+            store_threads.clone(),
+            session_lanes(),
+            b.tokens.maintenance_io,
+        )))
+        .map_err(|_| ComposeError::AlreadyBound("hook transcripts"))?;
+    let stored_sessions = Arc::new(easyhub_core_session::session::search_backfill::StoredSearchSessions::new(store_threads.clone(), session_lanes()));
+    let late_cycle_llm = Arc::new(crate::late_session::LateCycleLlm::default()); // bound after `TurnPath::new` (the memory stack is an input of it)
+    if let Some(provider) = b.models.embeddings.clone() {
+        start_notices.follow_embedding_install(provider, b.acquired.token());
+    }
+    let memory = easyhub_services::memory::boot::MemoryStack::start(easyhub_services::memory::boot::MemoryBoot {
+        data_dir: b.data_dir.clone(),
+        pg_runtime,
+        embedder: b.models.embeddings.clone(),
+        embedding_provider: config.full().get("embedding").and_then(|e| e.get("provider")).and_then(serde_json::Value::as_str).map(str::to_owned),
+        flags: easyhub_services::memory::runtime::RuntimeFlags::default(),
+        progress: Some(start_notices.sink(MemoryStartNotices::EMBEDDING)),
+        sensitive: sensitive.clone(),
+        lane: b.tokens.durability_io,
+        maintenance: b.tokens.maintenance_io,
+        transcripts: Some(easyhub_services::memory::boot::TranscriptWatch {
+            projects_root: easyhub_home.join("projects"),
+            folders: core_watcher.clone(),
+            sink: transcript_sink,
+            timer: Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
+        }),
+        cycles: Some(easyhub_services::memory::boot::CycleBoot {
+            config: Arc::new(easyhub_services::memory::cycles::config::DocCycleConfig::new(
+                {
+                    let config = config.clone();
+                    Arc::new(move || config.full())
+                },
+                easyhub_services::memory::cycles::config::process_env(),
+            )),
+            llm: late_cycle_llm.clone(),
+            timer: Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
+        }),
+        backfill: Some(easyhub_services::memory::boot::BackfillBoot {
+            stored: stored_sessions.clone(),
+            timer: Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
+        }), // the same `StoredSearchSessions` as `StoredConsumers` and `StoredWorktreeSessions`
+        processes: b.tidy_processes.clone(),
+        cancel: b.acquired.token(), // a stop during startup ends the `initdb` and the PostgreSQL start wait
+    })
+    .await
+    .map_err(|e| ComposeError::MemoryRuntime(e.to_string()))?;
+    // The database notice covers the whole opening, `initdb` and the postmaster included: it goes when the opening ends (done, failed or cancelled), not when the download does.
+    memory.on_opening_end({
+        let notices = start_notices.clone();
+        Arc::new(move || notices.clear(MemoryStartNotices::DATABASE))
+    });
+    // Every later failure of this composition stops the stack, PostgreSQL last (`memoryRuntime.stop`, `daemon.mjs:377,383`); a composed core stops it in its own stop step.
+    b.acquired.on_release("memory", {
+        let memory = memory.clone();
+        async move { memory.stop_for_quit().await }
+    });
+    // The one session-search writer of the memory service: `SessionDeps.search` and the import sessions ingest through it.
+    // Under `EASYHUB_DAEMON_SKIP_MEMORY=1` the process has no memory runtime, and its session-search copy would start one.
+    let skip_memory = (b.env)("EASYHUB_DAEMON_SKIP_MEMORY").as_deref() == Some("1");
+    let session_search = Arc::new(easyhub_core_session::session::SessionSearchTurns::new((!skip_memory).then(|| memory.search())));
+    // The search-copy debts the owed rewrites leave (and an earlier boot's) are discharged through the memory stack; without
+    // a memory runtime they stay owed for a boot that has one, and no search answers those sessions meanwhile.
+    if !skip_memory {
+        mark_rewrites.discharge(store_threads.clone(), Arc::new(MemorySearchCopy { memory: memory.clone(), stored: stored_sessions.clone() }));
+    }
+    let pending = |directory: &Arc<easyhub_core_session::session::SessionDirectory>| pending_rows(directory, clock.clone());
+    let _ = pending;
+    // The thread store: `StoreThreads::over_data_dir` with the ONE `BlobStore` instead of a second one it would make itself:
+    // the sessions directory first (a maintenance job), then the writer deps the same way `over_data_dir` builds them.
+    {
+        let sessions_dir = b.data_dir.join("sessions");
+        b.tokens
+            .maintenance_io
+            .submit(&b.cancel, move |_lane| easyhub_store::fsio::create_dir_durable(&sessions_dir))
+            .map_err(|_| ComposeError::StateDir(std::io::Error::other("the maintenance lane refused the sessions directory")))?
+            .await
+            .map_err(|e| ComposeError::StateDir(std::io::Error::other(e)))?
+            .map_err(|e| ComposeError::StateDir(std::io::Error::other(format!("{e:?}"))))?;
+    }
+    let trusted_root_cleanup =
+        crate::worktree_cache_cleanups::TrustedRootCleanup::new(project_registry.clone(), &b.data_dir, b.tokens.maintenance_io, &b.cancel)
+            .await
+            .map_err(|e| ComposeError::StateDir(std::io::Error::other(e)))?;
+    let worktrees = Arc::new(
+        easyhub_scm::worktree::manager::Worktrees::new(scm.clone(), b.data_dir.clone())
+            .with_root_cleanup(Arc::new(easyhub_scm::worktree::release::FolderReleaseCleanup::new(folder_releases.clone())))
+            // `registerWorktreeCacheCleanups` (`daemon.mjs`): a removed worktree leaves no turn-review shadow or code-graph cache.
+            .with_root_cleanup(Arc::new(crate::worktree_cache_cleanups::TurnSnapshotCleanup::new(turn_review.clone())))
+            .with_root_cleanup(Arc::new(crate::worktree_cache_cleanups::CodeGraphCleanup::new(
+                code_graph_host.clone(),
+                code_graph_dir.clone(),
+                b.tokens.maintenance_io,
+            )))
+            .with_root_cleanup(Arc::new(trusted_root_cleanup))
+            .with_settings(Arc::new(easyhub_core_config::config::ConfigWorktreeSettings::new(config.clone())))
+            .with_activity(Arc::new(easyhub_scm::worktree::activity::Activity::new(&b.data_dir))),
+    );
+    let snapshot_cleanups = easyhub_core_session::session::worktree::SnapshotCleanups::new();
+    // The sessions the worktree jobs and the workspaces ask about (wu-scm-10), and the live-session ids, each ONE value shared by `WorktreeMaintenance`,
+    // `SessionWorkspaces` and `ProjectService`. `live` reads the late directory: `LateDirectory` is in `verify_bound`; an unbound read must never answer
+    // "no live sessions" (maintenance could then reclaim a live worktree), and `verify_bound` makes it unreachable.
+    let worktree_sessions: Arc<dyn easyhub_scm::worktree::maintenance::SessionSource> =
+        Arc::new(easyhub_core_session::session::worktree::worktree_sessions::StoredWorktreeSessions::new(
+            stored_sessions.clone(),
+            b.shell_control.tasks().clone(),
+            archive_states.clone(),
+        ));
+    let live_ids: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let late = late.clone();
+        Arc::new(move || {
+            late.directory().expect("session directory bound (compose::verify_bound)").loaded_ids().into_iter().map(|id| id.as_str().to_owned()).collect()
+        })
+    };
+    let worktree_maintenance = Arc::new(easyhub_core_session::session::worktree::worktree_maintenance::WorktreeMaintenance::new(
+        worktrees.clone(),
+        worktree_sessions.clone(),
+        {
+            let ids = live_ids.clone();
+            Arc::new(move || ids().into_iter().collect())
+        },
+        snapshot_cleanups.cancel_hook(),
+    ));
+    // ---- the built-in file, process, git and web tools (prompt-seed-1 §2) ------------------------------------------------------------------------------
+    // Node's `BUILTIN_TOOLS` in its order (`builtin-tools.mjs:95`: read, edit, shell, git, github, task, grep, glob, find, list), then `PATCH_TOOL_DEFS` (`apply_patch`), then the web defs
+    // (`collectStandaloneToolDefs`: web_search, web_fetch, local_fetch, image_fetch), after `code_graph`; the surfaces sort them into route order (`session_tools::route_rank`).
+    // `read`, `edit` and `apply_patch` share the ONE `ReadState`; `shell` and `task` the ONE `ExecRuntime`; `git` the engine's repository locks and the ONE `Worktrees`.
+    // Not here: `recall` and `memory`, which have no `Tool` implementation anywhere in the tree.
+    let ext_pool: Arc<dyn easyhub_core_api::domain::ext::ExtPool> = b.ext_host.clone();
+    let image_resizer: Arc<dyn easyhub_core_api::domain::ext::ImageResizer> = Arc::new(easyhub_exthost::ExtImageCodec::new(ext_pool.clone()));
+    tool_pool.push(Arc::new(easyhub_tools::fs::ReadTool::new(Some(ext_pool), Some(image_resizer)).with_state(read_state.clone())));
+    tool_pool.push(Arc::new(easyhub_tools::fs::EditTool::new().with_state(read_state.clone())));
+    tool_pool.push(Arc::new(easyhub_tools::fs::WriteTool::new().with_state(read_state.clone())));
+    // The shell is shared, so the foreign command names (`bash`, `run`) run the same tool.
+    let shell = Arc::new(easyhub_tools::exec::ShellTool::new(b.exec.clone()));
+    tool_pool.extend(easyhub_tools::exec::ForeignShellTool::of(&shell));
+    tool_pool.push(shell);
+    tool_pool.push(Arc::new(easyhub_tools::git::GitTool::with_locks(scm.locks.clone()).with_worktrees(Arc::new(easyhub_tools::git::WorktreeServices {
+        worktrees: worktrees.clone(),
+        stored: worktree_sessions.clone(),
+        live: {
+            let ids = live_ids.clone();
+            Arc::new(move || ids().into_iter().collect())
+        },
+        sessions: late_workspaces.clone(), // bound right after `SessionWorkspaces` is built; in `verify_bound`
+    }))));
+    // The agent's `github` is the desktop's GitHub client (one write queue per repository), its raw results kept in the data directory.
+    tool_pool.push(Arc::new(easyhub_tools::github::GithubTool::new(scm.github.clone(), Some(b.data_dir.clone()))));
+    // `task` also lists, reads, waits for and cancels the agent tasks (the job board's rows), as Node's did, and the tool calls
+    // that went on in the background.
+    tool_pool.push(Arc::new(
+        easyhub_tools::exec::TaskTool::new(b.exec.clone()).with_agent_tasks(Arc::new(job_board.clone())).with_agent_tasks(Arc::new(call_board.clone())),
+    ));
+    tool_pool.push(Arc::new(easyhub_tools::fs::GrepTool::new()));
+    tool_pool.push(Arc::new(easyhub_tools::fs::GlobTool::new()));
+    tool_pool.push(Arc::new(easyhub_tools::fs::FindTool::new()));
+    tool_pool.push(Arc::new(easyhub_tools::fs::ListTool::new()));
+    tool_pool.push(Arc::new(easyhub_tools::fs::ApplyPatchTool::new().with_state(read_state.clone())));
+    // The web tools over one `WebService`: pages render in the shared render browser, and the page and search caches persist in `cache.local.json` of the data directory (`web-search/lib/config.mjs`).
+    // `search` stays unset: the hosted search needs a `SearchHost` (the live Main route and the asking session), which has no implementation in the tree yet, so `web_search` answers Node's
+    // "web search provider unavailable" (`web/search.rs`); `web_fetch`, `local_fetch` and `image_fetch` do not depend on it.
+    let web_lanes = easyhub_tools::web::WebLanes { extract: b.tokens.cpu_interactive, dns: b.tokens.interactive_io };
+    let page_extractor: Arc<dyn easyhub_tools::web::PageExtractor> = Arc::new(easyhub_tools::web::HostExtractor::new(b.ext_host.clone()));
+    let page_renderer: Arc<dyn easyhub_tools::web::PageRenderer> =
+        easyhub_tools::web::BrowserRenderer::extracting_with(Arc::new(b.ext_host.render_browser()), &build_version, web_lanes, page_extractor.clone())
+            .map_err(|e| ComposeError::Config(format!("the web page renderer could not be built: {e}")))?;
+    let mut web_config = easyhub_tools::web::WebConfig::new(build_version.clone(), web_lanes);
+    web_config.renderer = Some(page_renderer);
+    web_config.extractor = Some(page_extractor);
+    web_config.cache_file = Some(easyhub_tools::web::CacheFile { path: b.data_dir.join("cache.local.json"), lane: b.tokens.maintenance_io });
+    // The hosted web search (`createNativeWebSearch`, `boot/providers.mjs:201-222`): one host for every thread; the asking thread picks the route cell and the session.
+    let search_host = Arc::new(easyhub_core_domains::domains::ai_admin::web_search_host::RegistrySearchHost {
+        cells: routes.clone() as Arc<dyn easyhub_core_ports::ports::route::LiveRoute>, // the route cell of every conversation (the one `routes`)
+        config: config.clone(),
+        catalog: b.catalog.clone(),
+        facts: provider_facts.clone(),
+    });
+    let search_usage = easyhub_tools::web::NativeSearchUsageSinks::new();
+    let search_sender = easyhub_tools::web::ProviderSearchSender::with_acp(
+        search_host.clone(),
+        easyhub_tools::web::SenderDeps {
+            broker: broker.clone(), // the one broker (`broker.admission()` lanes, shared with the main sends)
+            pricing: Arc::new(easyhub_ai::catalog::CatalogPricing(b.catalog.clone())),
+            ledger: Some(usage_sink.clone()), // the one ledger source, asked per row
+            sinks: search_usage.clone(),      // the registry the runs register their turn in (`TurnPathParts.search_usage`)
+            lane: easyhub_tools::web::SenderDeps::default_lane(&broker),
+            account: Arc::new(account_store.clone()), // the roster each row's account is read from
+            now: easyhub_tools::web::SenderDeps::system_clock(),
+        },
+        easyhub_acp::search::AgentWebSearch::new(acp_agents.clone()),
+    );
+    let hosted_search: Arc<dyn easyhub_tools::web::NativeWebSearch> =
+        easyhub_tools::web::HostedWebSearch::new(easyhub_tools::web::ConfiguredSearchRoutes::new(search_host), search_sender);
+    web_config.search = Some(hosted_search);
+    let web = easyhub_tools::web::WebService::new(web_config).map_err(|e| ComposeError::Config(format!("the web tools could not be built: {e}")))?;
+    tool_pool.extend(web.tools());
+    // After `tools(..)` (the pool holds `explore`, which holds the host) and after the last read-only tool is registered: `bind` keeps one snapshot, and Node's
+    // `readOnlyFilesystemTools()` (`tool-resolution.mjs:96`) is `code_graph, find, glob, list, grep, read`.
+    explorer_host.bind(&tool_pool);
+    tool_pool.extend(memory.tools(Arc::new(crate::memory_callers::ThreadMemoryCallers::new(
+        Arc::new(crate::late_session::LateCallerSessions(late.clone())),
+        mcp.callers.clone(),
+        held_home.clone(),
+    ))));
+    #[cfg(test)]
+    let kept_tool_pool = tool_pool.clone();
+    // ---- 9. the ready rows --------------------------------------------------------------------
+    let ready = ready_rows(
+        &process,
+        ReadyIn {
+            data_dir: b.data_dir.clone(),
+            env: b.env.clone(),
+            tool_pool: tool_pool.clone(),
+            hub: hub.clone(),
+            skills: mcp.catalog.clone(),
+            heartbeats: heartbeats.clone(),
+            blobs: blobs.clone(),
+        },
+    );
+    let ready_resolver = ready.resolver.clone(); // the dispatcher is built from the very values the turn path holds
+    boot.boot_mark("before-approval-ids");
+    let approval_ids = Arc::new(easyhub_core_base::approvals::StoreApprovalIds::open(b.core_state.clone()).await.map_err(ComposeError::State)?);
+    // The one side-question store and what a capture reads; `SideWiring` hands out the request source, the next-request source and the questions service.
+    let _sections = b.sections.clone(); // the composed one (`ComposedCore::sections()`), the same `serving::start` takes
+    // The purge hooks a deleted session runs (warm cache, read state, transcript offsets, provider connections, worker turns, the worker index).
+    // The worker index (flip-ce-7): `turn_starts` binds to it, the `Owed` rows and the host runtime read it. `StoreWorkers` hears the status signals (flip-ce-10).
+    let reap = Arc::new(easyhub_core::run_host::agent_inputs::ConfigReap::new(config.clone())); // the one reap `recover` also takes
+    let store_workers = Arc::new(easyhub_core_session::session::agent_registry::StoreWorkers::new(
+        catalog_index.clone(),
+        Arc::new(LateThreads(late.clone())),
+        b.tokens.interactive_io,
+        // The rows of sessions deleted while they still count, kept in the core's state as Node's index file keeps them.
+        Arc::new(easyhub_core_session::session::agent_registry::KeptRows::new(b.core_state.clone())),
+    ));
+    store_workers.bind_signals(activity.signals()).map_err(|_| ComposeError::AlreadyBound("store worker signals"))?;
+    let workers = store_workers.clone();
+    let agent_registry = Arc::new(easyhub_core_session::session::agent_registry::AgentRegistry::new(
+        store_workers,
+        Arc::new(easyhub_core::run_host::agent_inputs::LateLiveSessions(late.clone())),
+        reap.clone(),
+        clock.clone(),
+    ));
+    // A start whose index owes sessions their rows (a rebuild, or the repair of sessions an unclean exit left behind their
+    // log) holds the worker rows until the index has them all and the restart has settled them (below): no reader sees a
+    // worker before that, nor the rows of part of the index. Decided once, here: the hold and the settlement that opens it
+    // go together, whatever the repairs do meanwhile.
+    let worker_rows_held = catalog_index.rebuilding() || catalog_index.owes_projection();
+    if worker_rows_held {
+        agent_registry.hold_worker_rows();
+    }
+    // `sweepRestartFailures`: the recover call and every maintenance pass run it (the pass's timer is started below).
+    let restart_sweeper = Arc::new(crate::restart_sweep::RestartSweeper {
+        registry: Arc::downgrade(&agent_registry),
+        late: late.clone(),
+        reap: reap.clone(),
+        clock: clock.clone(),
+        board: job_board.clone(),
+    });
+    agent_registry.bind_sweeper(restart_sweeper.clone()).map_err(|_| ComposeError::AlreadyBound("agent restart sweep"))?;
+    // flip-gaps-pool-3: the computer-use helper pool (`Services.computer` of the tool pool) and its two lifetime hooks. The shells compose hands out as `Arc<dyn OwnedShells>`
+    // (`SessionDeletion.shells`, `SessionClose::new`, `AgentSessions::new`, the context-switch host) are the `ReapingShells` decorator, which releases the closing owner's computer
+    // session; `SessionDeps.snapshots` is `SettlingSnapshots`, which ends the turn's computer execution and defers the release. Without a helper (`None`) both are the plain values.
+    let owned_shells: Arc<dyn easyhub_core_session::session::shell_jobs::OwnedShells> = match &computer_pool {
+        Some(pool) => Arc::new(easyhub_core::run_host::native_tools::ReapingShells::new(b.shell_control.clone(), pool.clone())),
+        None => b.shell_control.clone(),
+    };
+    // A released session (a close or a delete) reaches the browser engine too.
+    let owned_shells: Arc<dyn easyhub_core_session::session::shell_jobs::OwnedShells> =
+        Arc::new(crate::compose_browser_engine::EngineSessionRelease::new(owned_shells, engine.clone()));
+    // And the calls of its tools that went on in the background.
+    let owned_shells: Arc<dyn easyhub_core_session::session::shell_jobs::OwnedShells> =
+        Arc::new(easyhub_core_session::session::shell_jobs::ReleasesToolCalls { shells: owned_shells, calls: call_board.clone() });
+    let shell_strips: Arc<dyn easyhub_core_session::session::shell_jobs::ShellStrips> = b.shell_control.clone();
+    // The one archive retention record (`desktop.retentionState`): `PurgeOwners.retention` (wp-session-33/-40).
+    let archive_retention = Arc::new(easyhub_core_session::session::thread_settings::ConfigArchiveRetention::new(
+        config.clone(),
+        Arc::new(|| easyhub_rt::utc_now!().timestamp_millis()),
+    ));
+    // flip-gaps-agent: the agent tool's `WorkerTurns` (the SAME value is `AgentParts.turns` and `PurgeOwners.worker_turns`); `changed` is `statusMayHaveChanged`.
+    let worker_turns = easyhub_agent::agent_tool::flow::worker_turns::WorkerTurns::new(
+        Arc::new(easyhub_core::run_host::agent_inputs::LateTurnSource(late.clone())),
+        agent_registry.clone(),
+        agent_registry.clone(),
+        clock_agent.clone(),
+        {
+            let activity = activity.clone();
+            Arc::new(move || activity.everyone())
+        },
+    );
+    // The conversation transcripts' writers, one per process: the sessions append through them, a delete stops them, and a marked
+    // value is redacted in their files through memory's ingest (its read position kept on the same line).
+    let transcript_files =
+        easyhub_core_session::session::transcript_writer::TranscriptFiles::new(&easyhub_home, b.tokens.durability_io, clock.clone(), sensitive.clone());
+    transcript_files.attach_ingest(memory.transcripts() as Arc<dyn easyhub_core_session::session::purge::IngestOffsets>);
+    let purge = easyhub_core_session::session::delete::PurgeHooks::new(easyhub_core_session::session::purge::PurgeOwners {
+        data_dir: b.data_dir.clone(),
+        easyhub_home: easyhub_home.clone(),
+        maintenance: b.tokens.maintenance_io,
+        read_state: read_state.clone(),
+        warm: warmer.clone(),
+        ingest_offsets: Some(memory.transcripts() as Arc<dyn easyhub_core_session::session::purge::IngestOffsets>), // accessor in HEAD (hang-lanes)
+        transcripts: Some(transcript_files.clone()),
+        providers: registry.clone(),
+        worker_turns: worker_turns.clone(),
+        retention: archive_retention.clone(), // wp-session-40: a delete forgets the restore Node's record kept
+        agents: agent_registry.clone(),
+    });
+    // The compaction world, built once: the session compactors take it (run-host-33, passed into the path), and so does the inheritance fit below.
+    // One summary host per process (`summary_host.rs`); no tool is offered to a summary, so its file/process services and progress sink are never used by it.
+    let summaries = Arc::new(easyhub_core::run_host::summary_host::SummaryServices::new(easyhub_core::run_host::summary_host::SummaryDeps {
+        facts: provider_facts.clone(),
+        catalog: b.catalog.clone(),
+        config: config_snapshot.clone(),
+        env: b.env.clone(),
+        clock: clock_agent.clone(),
+        data_dir: easyhub_core_api::domain::common::AbsPath::new(b.data_dir.clone())
+            .ok_or_else(|| ComposeError::Config("the data dir is not absolute".to_owned()))?,
+        files: b.files.clone(),
+        processes: b.process_manager.clone(),
+        progress: Arc::new(easyhub_core::run_host::summary_host::DroppedProgress), // Node emits no summary progress (run-host-38, D-sp-1)
+        io: easyhub_core_api::domain::tool::ToolIo {
+            interactive: b.tokens.interactive_io,
+            durability: b.tokens.durability_io,
+            maintenance: b.tokens.maintenance_io,
+        },
+    }));
+    // The Goal runtime was built before the providers: its title model (`wireGoalRuntime`'s `generateTitle`) is bound here.
+    early.goal_titles.bind(Arc::new(summaries.title_completion()));
+    // The automatic session titles (`createSessionTitleController`): the title model on the maintainer route, promoted over the stored sessions, its
+    // outcomes in the core's log. The sessions' turns reach it through `SessionDeps.titles`; the shutdown of the session directory disposes it.
+    let session_titles = {
+        use easyhub_core_session::session::session_title::{LineTitleLog, SessionTitles, StoredTitles, TitleDeps, TitleHooks};
+        let stored = Arc::new(StoredTitles::new(thread_state.clone(), thread_state.clone(), clock_agent.clone()));
+        let deps =
+            TitleDeps::new(Arc::new(summaries.title_completion()), stored, Arc::new(LineTitleLog(b.log.line_log())), Arc::new(easyhub_js::default_locale_tag));
+        Arc::new(TitleHooks::new(SessionTitles::new(deps)))
+    };
+    {
+        let (titles, closing) = (session_titles.clone(), close_requested.clone());
+        drop(easyhub_rt::spawn("session-titles-dispose", easyhub_rt::TaskClass::Work, async move {
+            closing.cancelled().await;
+            titles.dispose();
+        }));
+    }
+    // The attachment ports are shared by the compaction world and the context world's per-thread lowering (flip-attach).
+    let route_traits = Arc::new(easyhub_core::run_host::compaction_world::RegisteredRouteTraits::new(provider_facts.clone()));
+    let compaction_services = easyhub_core::run_host::compaction_world::CompactionServices {
+        config: config.clone(),
+        sensitive: sensitive.clone(),
+        docs: documents.clone(),
+        reader: attachments.clone(),
+        attachment_facts: attachment_facts.clone(),
+        files: attachment_files.clone(),
+        routes: easyhub_core::run_host::compaction_world::RegisteredRouteTraits::new(provider_facts.clone()),
+        requests: easyhub_core::run_host::compaction_world::ProcessSessionRequests::new(side_store.clone()),
+        summaries: summaries.clone(),
+    };
+    let compaction_world = Arc::new(easyhub_core::run_host::compaction_world::ProcessCompactionWorld::new(compaction_services));
+    let config_seams = Arc::new(
+        easyhub_core::run_host::run_seams::ConfigRunSeams::new(config.clone(), agents.clone(), b.package_root.join("src"), b.data_dir.clone(), b.env.clone())
+            .with_main_route({
+                let main = main_route.clone();
+                Arc::new(move || main.route())
+            })
+            .with_settings_changes(easyhub_core::run_host::settings_changes::SettingsChanges::start(config.clone(), secret_changes.clone())),
+    ); // run-host-28
+    let late_route_session = Arc::new(crate::late_session::LateRouteSession::default());
+    // The route service is built after the directory and reads it: the route a `thread/start` thread begins on and the pick held for a turn start are late cells, bound where it is built.
+    let late_new_route = Arc::new(easyhub_core::run_host::route_start::LateNewRoute::default());
+    let late_new_place = Arc::new(crate::late_session::LateNewPlace::default());
+    let late_draft_settings = Arc::new(crate::late_session::LateDraftSettings::default());
+    let late_pending_route = Arc::new(easyhub_core::run_host::route_start::LatePendingRoute::default());
+    // flip-surface: the one production `SurfaceHost`. It is built BEFORE the directory (it goes into `SessionDeps.new_tools` and the compaction world), so the
+    // directory-side reads are the late forms (`LateThreads`: `ThreadState` + `ThreadMessages`; `LateLiveSessions`), not `directory`/`SessionThreads` as the wiring row writes.
+    // The same `core_memory` value feeds the prompt rebuild and the host runtime.
+    let core_memory = easyhub_services::memory::core::context::CoreMemoryContext::new(b.tokens.durability_io, b.data_dir.clone(), {
+        let env = b.env.clone();
+        let config = config.clone();
+        Arc::new(move || {
+            config.agent().get("memoryTools").and_then(|tools| tools.get("enabled")).and_then(serde_json::Value::as_bool) == Some(false)
+                || easyhub_core_config::tool_modules::value::feature_env_override(&*env, "EASYHUB_BOOT_CORE_MEMORY") == Some(false)
+        })
+    });
+    // The workflow surface (flip-workflow-4): the `WorkflowSurface`, the `FeatureDenied` and the connector/contact reads of `LeadSurfaceHost`, one value.
+    // The standalone tools are the pool's own (`wireToolSurface`); the one delegation tool is `agent`.
+    // The prompt composition's shared inputs (ComposedPrompt and the host runtime's `workspace_context`).
+    let prompt_io = easyhub_core_api::domain::tool::ToolIo {
+        interactive: b.tokens.interactive_io,
+        durability: b.tokens.durability_io,
+        maintenance: b.tokens.maintenance_io,
+    };
+    let startup_probes = Arc::new(easyhub_core::run_host::prewarm::StartupProbes::new(prompt_io, b.tokens.cpu_interactive, b.process_manager.clone()));
+    let startup_observed = Arc::new(easyhub_core_prompt::prompt::probes::StartupObservations::new(clock_agent.clone()));
+    let prompt_facts =
+        Arc::new(easyhub_core::run_host::prewarm::PromptFacts::from_process(b.package_root.join("src"), b.data_dir.clone(), config.stored_instruction_files()));
+    let run_workflow_surface =
+        Arc::new(easyhub_core::run_host::workflow_surface::RunWorkflowSurface::new(easyhub_core::run_host::workflow_surface::SurfaceParts {
+            lane: b.tokens.interactive_io,
+            paths: easyhub_core_config::workflow::WorkflowPaths { root: b.package_root.join("src"), data: b.data_dir.clone() },
+            config: config.clone(),
+            agents: agents.clone(),
+            probes: Arc::new(crate::feature_probes::HostFeatureProbes::new(bridges.clone(), b.tokens.interactive_io, b.env.clone(), clock_agent.clone())),
+            env: b.env.clone(),
+            tool_profile: easyhub_app_protocol::v2::thread::ToolProfile::Interactive, // `normalizeToolProfile(undefined)`: the daemon's lead runtime is interactive; headless and heartbeat sessions carry their own profile in the header
+            // `standaloneTools`, not the whole pool: the built-ins, `todo` and `call_tool` are no standalone tools (`collectStandaloneToolDefs`).
+            standalone: easyhub_core::run_host::session_tools::internal_tools(&tool_pool),
+            agent_tools: vec!["agent".to_owned()],
+        }));
+    // The connected servers' tools per folder, read by the surface host and by the route change's tool refill (ResumeTools).
+    let session_mcp: Arc<dyn easyhub_core::run_host::session_tools::SessionMcp> = Arc::new(easyhub_core::run_host::session_tools::HubMcp {
+        hub: hub.clone(),
+        scopes: Arc::new({
+            let config = config.clone();
+            move || easyhub_mcp::scopes::ExtensionScopes::from_config(config.agent().get("extensionScopes").unwrap_or(&serde_json::Value::Null))
+        }),
+        connects: mcp.glue.clone(),
+    });
+    let hub_surface_host = Arc::new(easyhub_core::run_host::surface_host::HubSurfaceHost::new(&tool_pool, hub.clone())); // the bridge definitions and MCP instructions (`tool_surface::SurfaceHost`)
+    let skill_arm = Arc::new(easyhub_core::run_host::skill_session::HeaderSkillArm::new(
+        thread_state.clone(),
+        thread_state.clone(),
+        exclusions.clone(),
+        connector_policy.clone(),
+        hub_surface_host.clone(),
+        clock_agent.clone(),
+    ));
+    let compactors = Arc::new(
+        easyhub_core::run_host::compactors::SessionCompactors::new(compaction_world.clone(), clock_agent.clone())
+            .with_skills(mcp.catalog.clone(), skill_arm.clone()),
+    );
+    let surface_host = Arc::new(
+        easyhub_core::run_host::surface_host::LeadSurfaceHost::new(easyhub_core::run_host::surface_host::SurfaceSources {
+            mode: easyhub_core_session::session::thread_settings::normalize_tool_mode("").to_owned(), // `normalizeToolMode(undefined)`: the runtime default; a thread's own `toolMode` is read from its header by `mode(Some(&header))`
+            pool: tool_pool.clone(),
+            agent_tools: std::collections::HashSet::from(["agent"]),
+            mcp: session_mcp.clone(),
+            scopes: mcp.glue.clone(), // a new thread's own MCP scope (`rt.mcpScopeId`), opened on the hub by the glue
+            cwd: startup_cwd.clone(), // `rt.currentCwd` before any session exists
+            routes: routes.clone() as Arc<dyn easyhub_core_ports::ports::route::LiveRoute>,
+            feature_denied: run_workflow_surface.clone(), // `Arc<dyn FeatureDenied>`, read fresh per use
+            connectors: connector_policy.clone(),         // the `HostServices.connectors` Arc
+            orchestration_mode: Arc::new({
+                let config = config.clone();
+                move || easyhub_core_config::workflow::ids::configured_orchestration_mode(&config.agent())
+            }),
+            hidden_agent: Arc::new(|agent| agent.is_some_and(|a| easyhub_core_config::config::hidden_agents::hidden_agents().contains(a))),
+            prompt: Arc::new(easyhub_core::run_host::prompt_rebuild::ComposedPrompt {
+                io: prompt_io,
+                probes: startup_probes.clone(),
+                observed: startup_observed.clone(),
+                facts: prompt_facts.clone(),
+                config: Arc::new({
+                    let config = config.clone();
+                    move || prompt_config_slice(&config.full())
+                }),
+                core_memory: core_memory.clone(),
+                skills: Arc::new(easyhub_core::run_host::prompt_rebuild::CatalogPromptSkills(mcp.catalog.clone())),
+                user_cwd: easyhub_core_session::session::UserCwd::new(b.data_dir.clone(), b.tokens.interactive_io),
+            }),
+            skills: Arc::new(easyhub_core::run_host::mcp_seams::CatalogSkillsListed(mcp.catalog.clone())),
+            tool_host: hub_surface_host.clone(),
+            clock: clock_agent.clone(),
+            threads: Arc::new(easyhub_core::run_host::compose_parts::LateThreads(late.clone())),
+            messages: Arc::new(easyhub_core::run_host::compose_parts::LateThreads(late.clone())),
+            live: Arc::new(easyhub_core::run_host::agent_inputs::LateLiveSessions(late.clone())),
+            workflow: run_workflow_surface.clone(),
+            config_revision: Arc::new({
+                let config = config.clone();
+                move || config.revision()
+            }),
+            surface_generation: surface_generation.clone(),
+        })
+        .map_err(ComposeError::SurfaceVariant)?, // fallible: a `git`/`task` tool without the Lead text is refused (`VariantError`)
+    );
+    // The one context world: the manual compaction and `thread/contextStatus` read it.
+    let context_world = Arc::new(easyhub_core::run_host::context_world::LiveContextWorld {
+        threads: Arc::new(easyhub_core::run_host::compose_parts::LateThreads(late.clone())),
+        messages: Arc::new(easyhub_core::run_host::compose_parts::LateThreads(late.clone())),
+        routes: routes.clone() as Arc<dyn easyhub_core_ports::ports::route::LiveRoute>,
+        session: late_route_session.clone(), // a late cell: the adapter needs the directory, bound where `hop_sessions` builds it
+        host: surface_host.clone(),
+        // `MediaLowering` is the one meter and the image identities of a thread on a provider (compaction's own, `compaction_world.rs`).
+        lowering: Arc::new({
+            let (docs, reader, facts, route_traits) = (documents.clone(), attachments.clone(), attachment_facts.clone(), route_traits.clone());
+            move |thread: &easyhub_core_api::ids::ThreadId, provider: &str| {
+                let lowering = Arc::new(easyhub_core::run_host::media::MediaLowering::new(
+                    thread.clone(),
+                    docs.clone(),
+                    reader.clone(),
+                    facts.clone(),
+                    route_traits.no_documents(provider),
+                    easyhub_protocol::ProviderId::from(provider),
+                ));
+                (
+                    lowering.clone() as Arc<dyn easyhub_agent::compact::estimate::MediaMeter>,
+                    lowering as Arc<dyn easyhub_agent::compact::pressure::ImageIdentities>,
+                )
+            }
+        }),
+    });
+    // The route change of the session's route adapter and the fallback hop: context windows from the catalog, the cache policy of `autoClear` (read live),
+    // the tool surface a new route rebuilds through the surface host. `prepare_tools` is Node's `_prepareResumeTools`.
+    let route_facts_ai = Arc::new(easyhub_core::run_host::route_surface::AiRouteFacts {
+        catalog: b.catalog.clone(),
+        agent_window: {
+            let agents = acp_agents.clone();
+            Arc::new(move |provider: &str, model: &str| agents.preset_of_route(provider).and_then(|preset| agents.reported_window(preset, model)))
+        },
+        auto_clear: Arc::new({
+            let config = config.clone();
+            move || config.agent().get("autoClear").cloned().unwrap_or(serde_json::Value::Null)
+        }),
+        surface_host: hub_surface_host.clone(),
+        clock: clock_agent.clone(),
+        // wp-session-43/-46 (ResumeTools; AiRouteFacts.prepare_tools is then an Arc<dyn PrepareTools>): the same pool, MCP view and skill listing the surface host holds.
+        prepare_tools: Arc::new(easyhub_core::run_host::resume_tools::ResumeTools {
+            pool: tool_pool.clone(),
+            mcp: session_mcp.clone(),
+            skills: Arc::new(easyhub_core::run_host::mcp_seams::CatalogSkillsListed(mcp.catalog.clone())),
+            policy: Arc::new(easyhub_core::run_host::rules::ConfigRulesPolicy), // run-host-44
+        }),
+        hidden_agent: Arc::new(|agent| agent.is_some_and(|a| easyhub_core_config::config::hidden_agents::hidden_agents().contains(a))),
+        scopes: mcp.glue.clone(),              // a resumed thread takes (or opens) its MCP scope
+        resumed_surface: surface_host.clone(), // `restoreResumedToolSurface`: the Lead surface host puts a resumed thread's deferred surface back
+    });
+    let route_facts: Arc<dyn easyhub_core::run_host::route_change::RouteFacts> = route_facts_ai.clone();
+    let delegated = easyhub_core_session::session::delegated_host::DelegatedApprovalHost::new(); // also the hub below and `HostHandoffs`
+    let handoff_hub = easyhub_core_session::session::runtime_hooks::HandoffQuestionsHub::new(delegated.clone()); // `SessionDeps.runtime_hooks`; the room approvals ask the same hub
+    let late_agent_status = Arc::new(crate::late_session::LateAgentStatus::default()); // `SessionDeps.agent_status`, bound once the agent registry and the shell jobs exist
+    let late_turn_admission = Arc::new(crate::late_session::LateTurnAdmission::default()); // `SessionDeps.turn_admission`, bound with the session workspaces
+    let late_live_workspace = Arc::new(crate::late_session::LateLiveWorkspace::default()); // `SessionDeps.live_workspace`, bound with the session workspaces
+    let late_room_members = Arc::new(easyhub_core::run_host::room_approvals::LateRoomMembers::default()); // `SessionDeps.room_members`: bound to the rooms below
+    let late_live_rooms: Arc<std::sync::OnceLock<std::sync::Weak<easyhub_core_rooms::rooms::live::LiveRooms>>> = Arc::default();
+    let route_change = Arc::new(easyhub_core::run_host::route_change::RunHostRouteChange::new(route_facts, clock_agent.clone()));
+    // The manual compaction and the inheritance fit (composition values, built before the path: they need the compaction world and the hook bus).
+    let host_compaction = Arc::new(
+        easyhub_core::run_host::manual_compaction::HostManualCompaction::new(easyhub_core::run_host::manual_compaction::ManualParts {
+            world: context_world.clone(),
+            threads: Arc::new(easyhub_core::run_host::compose_parts::LateThreads(late.clone())),
+            config: config_seams.clone(),
+            compactors: compactors.clone(),
+            directory: late.clone(),
+            hooks: Arc::new(easyhub_core::run_host::compact_hooks::BusCompactHooks::new(hook_bus.clone(), {
+                // `session.cwd` and `hookCommonPayload` of the loaded session (`common_of_header`); a session that is not loaded runs hooks in the startup folder with Node's defaults.
+                let (late, startup_cwd) = (late.clone(), startup_cwd.clone());
+                Arc::new(move |thread: &easyhub_core_api::ids::ThreadId| match late.live_header(thread.as_str()) {
+                    Some(header) => (
+                        header.get("cwd").and_then(|v| v.as_str()).filter(|c| !c.is_empty()).map_or_else(|| startup_cwd.clone(), std::path::PathBuf::from),
+                        easyhub_core::run_host::compose_parts::common_of_header(&header),
+                    ),
+                    None => (startup_cwd.clone(), easyhub_mcp::hook_bus::HookCommon { permission_mode: Some("default".to_owned()), ..Default::default() }),
+                })
+            })),
+            gauge: gauge.clone(),
+            clock: clock_agent.clone(),
+            recover: {
+                // `recoverAgentWorkers()` (`session-ops.mjs:28-31`): the dead-row settlement, the restart notices (unawaited) and the tag refresh, on a Work task, never inline.
+                let (late, agent_registry, restart_sweeper) = (late.clone(), agent_registry.clone(), restart_sweeper.clone());
+                Arc::new(move |thread: &easyhub_core_api::ids::ThreadId| {
+                    let Some(directory) = late.directory() else { return };
+                    let pid = easyhub_core_session::session::agent_registry::LiveSessions::header(&*directory, thread.as_str())
+                        .and_then(|header| easyhub_agent::agent_tool::scope::positive_int(header.get("clientHostPid")))
+                        .unwrap_or(u64::from(std::process::id()));
+                    let (agent_registry, restart_sweeper) = (agent_registry.clone(), restart_sweeper.clone());
+                    drop(easyhub_rt::spawn("agent-recover", easyhub_rt::TaskClass::Work, async move {
+                        restart_sweeper.settle().await;
+                        {
+                            let restart_sweeper = restart_sweeper.clone();
+                            drop(easyhub_rt::spawn("agent-restart-notify", easyhub_rt::TaskClass::Work, async move { restart_sweeper.notify().await }));
+                        }
+                        if let Err(error) = easyhub_agent::agent_tool::host::Registry::refresh_tags_from_sessions(
+                            &*agent_registry,
+                            true,
+                            &easyhub_agent::agent_tool::scope::Scope { caller_session_id: None, host_pid: Some(pid) },
+                        )
+                        .await
+                        {
+                            tracing::warn!("[agent] the worker rows could not be read for the recovery's tag refresh: {error}");
+                        }
+                    }));
+                })
+            },
+            io: easyhub_core_api::domain::tool::ToolIo {
+                interactive: b.tokens.interactive_io,
+                durability: b.tokens.durability_io,
+                maintenance: b.tokens.maintenance_io,
+            },
+            data_dir: b.data_dir.clone(),
+            blobs: store_blobs.clone(),
+            reuses: reuses.clone(),
+        })
+        .with_warm_uses(warm_touches.clone()),
+    ); // the cache warmer's record: the idle auto-clear measures idleness from the last use of the prompt cache, warms included
+    // A thread that unloads or closes lets go of the media meters its compaction prepared and any pinned ext-host worker state.
+    side_store.on_end({
+        let compaction = host_compaction.clone();
+        let ext_host = b.ext_host.clone();
+        move |thread, end| {
+            if matches!(
+                end,
+                easyhub_core_session::session::turn_ops::SideEnd::Detach
+                    | easyhub_core_session::session::turn_ops::SideEnd::Tombstone
+                    | easyhub_core_session::session::turn_ops::SideEnd::Unload
+            ) {
+                compaction.release_thread(thread);
+                ext_host.release_thread(thread);
+            }
+        }
+    });
+    let manual_compaction: Arc<dyn easyhub_core_session::session::turn_ops::ManualCompaction> = host_compaction;
+    let snapshot_source = side_wiring.next();
+    let inheritance_fit: Arc<dyn easyhub_core_session::session::inheritance::InheritanceFit> =
+        Arc::new(easyhub_core::run_host::inheritance_fit::HostInheritanceFit::process(
+            b.catalog.clone(),
+            config_seams.clone(),
+            side_wiring.next(),
+            compaction_world.clone(),
+        ));
+    // `onSessionTurnStart(store.clearReleased)`: a turn of any origin clears the owner's release mark and its parked flag in the worker index.
+    let turn_starts: Arc<dyn easyhub_core_session::session::TurnStarts> = agent_registry.clone();
+    // An idle worker's completion wake is its owner's agent task: the agent tool, assembled after the sessions, takes it.
+    let late_worker_wakes = Arc::new(easyhub_core_session::session::LateWorkerWakes::default());
+    // `writeStatuslineRoute` / `clearGatewaySessionRoute`: ONE value, cloned (a clone shares the write queue): the route hop and the session deletion.
+    let gateway_routes = easyhub_core_session::session::gateway_routes::GatewaySessionRoutes::new(&b.data_dir, b.tokens.maintenance_io);
+    let gateway_settle = gateway_routes.clone(); // the stop procedure's drain (`gatewaySessionRoutesSettled`)
+    let liveness = easyhub_services::task_reports::runtime_state::RuntimeLiveness::new();
+    // The `agentPool` section lists a child as working from this map: a turn that starts or ends re-lists it, so a running
+    // agent stays listed for as long as it runs (the signals that wake it otherwise name no run's start or end).
+    liveness.bind_working_changed({
+        let changed = activity.changed();
+        Arc::new(move || changed.notify_one())
+    });
+    // flip-ce-12 + batch i: the code-graph prewarm timer over the runtime's side, built before the session deps because `SessionDeps.code_graph_prewarm` holds it (the sessions' busy-state changes, first
+    // visible output and cwd applications reach it: `prewarm_signals.rs`). Its busy probe reads the liveness map, which the composition makes first (`TurnPathParts.liveness`): no cycle through the path.
+    let runtime_cwd = Arc::new(std::sync::Mutex::new(startup_cwd.to_string_lossy().into_owned()));
+    let prewarm_world = Arc::new(crate::prewarm_world::DaemonPrewarmWorld {
+        tool: code_graph.clone(),
+        close_requested: close_requested.clone(),
+        cancel: b.cancel.child_token(),
+        liveness: liveness.clone(),
+        directory: late.clone(),
+        cwd: runtime_cwd,
+        env: b.env.clone(),
+    });
+    let prewarm_lazy = prewarm_world.lazy();
+    let code_graph_prewarm = easyhub_core::run_host::code_graph_prewarm::CodeGraphPrewarm::new(prewarm_world);
+    // The catalog warm-up defers while a turn runs or a session is being created (the same probe) and is woken with the prewarm.
+    b.catalog_warmup.bind_gates(Arc::new(crate::prewarm_world::DaemonWarmupGates {
+        liveness: liveness.clone(),
+        directory: late.clone(),
+        close_requested: close_requested.clone(),
+    }));
+    model_warmup
+        .bind(
+            model_list.clone(),
+            Arc::new(crate::prewarm_world::DaemonWarmupGates { liveness: liveness.clone(), directory: late.clone(), close_requested: close_requested.clone() }),
+        )
+        .map_err(|()| ComposeError::AlreadyBound("provider model warm-up"))?;
+    provider_warmup
+        .bind(
+            provider_init,
+            Arc::new(crate::prewarm_world::DaemonWarmupGates { liveness: liveness.clone(), directory: late.clone(), close_requested: close_requested.clone() }),
+        )
+        .map_err(|()| ComposeError::AlreadyBound("provider warm-up"))?;
+    let warmup_schedulers = Arc::new(crate::prewarm_world::WarmupSchedulers {
+        providers: provider_warmup.clone(),
+        models: model_warmup.clone(),
+        setup: setup_warmup.clone(),
+        catalog: b.catalog_warmup.clone(),
+        statusline: statusline_warmup.clone(),
+    });
+    let session_prewarm: Arc<dyn easyhub_core_session::session::prewarm_signals::CodeGraphPrewarmSignals> = Arc::new(crate::prewarm_world::WarmupSignals {
+        prewarm: easyhub_core::run_host::code_graph_prewarm::SessionPrewarm { prewarm: code_graph_prewarm, lazy: prewarm_lazy },
+        schedulers: warmup_schedulers.clone(),
+        channel_admin: channel_admin.clone(),
+    });
+    // The deferred channel start parks on the same busy probe (`channel-start.mjs:50-56`) and is woken with the warm-ups.
+    channel_admin.bind_busy({
+        let (liveness, late) = (liveness.clone(), late.clone());
+        Arc::new(move || crate::prewarm_world::busy_reason(&liveness, &late))
+    });
+    // The third wake source: a provider catalog refresh settling (failed or not) wakes every parked background warm-up
+    // (`provider-readiness.mjs` `settle` -> `rt.wakeDeferredWarmups()`), the same wake the sessions' busy-state changes give.
+    b.catalog.on_refresh_settled({
+        let signals = session_prewarm.clone();
+        Arc::new(move || signals.wake())
+    });
+    let gateway_usage = easyhub_core_session::session::gateway_usage::GatewayUsage::new(
+        &b.data_dir,
+        b.tokens.durability_io,
+        clock.clone(),
+        Arc::new(easyhub_ai::catalog::CatalogPricing(b.catalog.clone())),
+        Arc::new(easyhub_core_session::session::gateway_usage::TokioScheduler),
+    );
+    // `agentDisplayName` over the agents' definitions (`mcp.agents` is this same Arc): the session tool's envelopes and a
+    // sub-agent's approval card name who asks by it.
+    let agent_names: Arc<dyn easyhub_core_session::session::delegation::AgentNames> =
+        Arc::new(easyhub_core::run_host::tool_pool::session_send::DefinitionNames {
+            definitions: agents.clone(),
+            data_dir: b.data_dir.clone(),
+            io: b.tokens.interactive_io,
+        });
+    let owed = Owed {
+        approvals: run_gates.clone(),
+        liveness: liveness.clone(),
+        search_usage,
+        reuses: reuses.clone(),
+        // A session whose route names an ACP agent preset runs its turns in that agent, each begun by the turn path as every turn is.
+        outside: Some(Arc::new(crate::acp_tools::AgentTurns {
+            agents: acp_agents.clone(),
+            now_ms: now_ms.clone(),
+            blobs: blobs.clone(),
+            interactive: b.tokens.interactive_io,
+            media: Arc::new(easyhub_services::media::MediaStore::new(&b.data_dir, b.tokens.durability_io)),
+            ledger: ledger_source.sink(),
+            pricing: Arc::new(easyhub_ai::catalog::CatalogPricing(b.catalog.clone())),
+        })),
+        tokens: b.tokens,
+        clock: clock_agent.clone(),
+        paths: easyhub_store::paths::Paths { plugin_root: b.package_root.join("src"), data_dir: b.data_dir.clone() },
+        effort_judge: b.models.effort_judge.clone(),
+        side: side_wiring.requests(),
+        next: side_wiring.next(),
+        files: b.files.clone(),
+        processes: b.process_manager.clone(),
+        policy,
+        connectors,
+        agents: agents.clone(),
+        hub: hub.clone(),
+        blobs: store_blobs.clone(),
+        mcp: Arc::new(easyhub_core::run_host::session_tools::HubMcp {
+            hub: hub.clone(),
+            scopes: {
+                let config = config.clone();
+                Arc::new(move || easyhub_mcp::scopes::ExtensionScopes::from_config(config.agent().get("extensionScopes").unwrap_or(&serde_json::Value::Null)))
+            },
+            connects: mcp.glue.clone(),
+        }),
+        skills: mcp.catalog.clone(),
+        ext_pool: b.ext_host.clone(),
+        hook_bus: hook_bus.clone(),
+        config: config_seams.clone(),
+        // `SessionDeps`, built once the run factory exists. Every field is a constructor read from the tree;
+        // a `compile_error!` names the input that is not wired yet (all of them mine unless an owner is named).
+        // wp-session-22: `auto_resume` is `quota_lane::auto_resume_enabled` (config `quotaAutoResume`, on unless `false`).
+        // The resume timer takes this same closure, so the sessions and the timer read one switch.
+        deps: Box::new({
+            // `deps` is a `move` closure: it takes its own clones, so the composition below still holds every one of these.
+            let (config, gateway_routes, exclusions, registry, worktree_maintenance, surface_host, worktrees, owned_shells, job_board, blobs) = (
+                config.clone(),
+                gateway_routes.clone(),
+                exclusions.clone(),
+                registry.clone(),
+                worktree_maintenance.clone(),
+                surface_host.clone(),
+                worktrees.clone(),
+                owned_shells.clone(),
+                job_board.clone(),
+                blobs.clone(),
+            );
+            let (late_agent_status, late_turn_admission, late_room_members, handoff_hub, activity, turn_review, computer_pool) = (
+                late_agent_status.clone(),
+                late_turn_admission.clone(),
+                late_room_members.clone(),
+                handoff_hub.clone(),
+                activity.clone(),
+                turn_review.clone(),
+                computer_pool.clone(),
+            );
+            let late_new_route = late_new_route.clone();
+            let late_live_workspace = late_live_workspace.clone();
+            let late_draft_settings = late_draft_settings.clone();
+            let (reuses, side_store, late_live_rooms, session_ext_host) = (reuses.clone(), side_store.clone(), late_live_rooms.clone(), b.ext_host.clone());
+            let office_startup = crate::office_startup::OfficeStartup::new(handoff_hub.clone(), b.ext_host.clone(), b.data_dir.to_string_lossy().into_owned());
+            let mcp_glue = mcp.glue.clone();
+            // The sessions' lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `Stop`, `StopFailure`, `SessionEnd`, `CwdChanged`) over the one bus; a moved folder reconciles the session's MCP scope.
+            let lifecycle: Arc<dyn easyhub_core_session::session::lifecycle_hooks::LifecycleHooks> =
+                Arc::new(easyhub_core::run_host::lifecycle_hooks::BusLifecycleHooks::new(hook_bus.clone(), startup_cwd.clone(), mcp_glue.clone()));
+            let (session_routes, session_worker_turns, session_agents, session_saved_logins, session_delegated) =
+                (routes.clone(), worker_turns.clone(), agent_registry.clone(), saved_login_turns.clone(), delegated.clone());
+            let (early_todos, early_work) = (early.todos.clone(), early.work.clone());
+            let (early_goals, mcp_catalog, memory_module, memory_search) = (early.goals.clone(), mcp.catalog.clone(), memory.module(), memory.search());
+            // `SessionQuota::over_config(goals, config)` is exactly `{ goals, auto_resume: over_config }`; the closure is the one hoisted above.
+            let quota = easyhub_core_session::session::quota_lane::SessionQuota {
+                goals: easyhub_core_goal::goal::quota::GoalQuotaResume::new(
+                    quota_store.clone(),
+                    early_goals.clone(), /* batch-d: `early_rows` returns `Arc<GoalRuntime>` */
+                ),
+                auto_resume: auto_resume.clone(),
+            };
+            let session_surface = surface_generation.clone();
+            let store_threads = store_threads.clone();
+            let thread_deletions = thread_deletions.clone();
+            let transcript_files = transcript_files.clone();
+            let task_workspace: Arc<dyn easyhub_core_session::session::TaskWorkspace> = agents.clone();
+            let agent_names = agent_names.clone();
+            let new_place = late_new_place.clone();
+            let gateway_usage = gateway_usage.clone();
+            let _easyhub_home = easyhub_home.clone();
+            let sensitive = sensitive.clone();
+            // A turn's PDFs meet Node's intake limits before the message is accepted (`preparePromptSubmissionForProvider`).
+            let prompt_intake: Arc<dyn easyhub_core_session::session::PromptIntake> = Arc::new(easyhub_core::run_host::prompt_intake::PdfPromptIntake {
+                reader: attachments.clone(),
+                docs: documents.clone(),
+                native_pdf: {
+                    let routes = route_traits.clone();
+                    Arc::new(move |provider: &str| routes.native_pdf(provider))
+                },
+            });
+            let live_workspace: Arc<dyn easyhub_core_session::session::worktree::LiveWorkspace> = late_live_workspace.clone();
+            let context_status: Arc<dyn easyhub_core_session::session::thread_context::ContextStatusHost> =
+                Arc::new(easyhub_core_session::session::thread_context::LiveContextStatus::new(context_world.clone()));
+            let (data_dir, tokens, clock, features, route_change, quota, session_search) = (
+                b.data_dir.clone(),
+                b.tokens,
+                clock.clone(),
+                (
+                    Arc::new(WaitTap::new(b.server_requests.clone(), notifier_input.clone(), b.sections.clone()))
+                        as Arc<dyn easyhub_core_api::ServerRequestSink>,
+                    built_remote.registry.clone(),
+                ),
+                route_change.clone(),
+                quota,
+                session_search.clone(),
+            );
+            // The lifecycle's hold on turn starts (LR §5.1 step 1), through the late cell: `serving::attach` keeps it at the bound lifecycle's.
+            let start_hold = late_lifecycle.start_hold();
+            // A busy session is running work of the lifecycle (Node's `busySessions`), through the same cell.
+            let core_work: Arc<dyn easyhub_core_session::session::CoreWork> = late_lifecycle.clone();
+            let worker_wakes: Arc<dyn easyhub_core_session::session::WorkerWakes> = late_worker_wakes.clone();
+            let archive = archive_states.clone();
+            let read_state = read_state.clone();
+            let agents = agents.clone();
+            // A warm of a session that is not loaded leaves its book's evidence in the warmer's touch file, which the next load reads.
+            let kept_books = warm_touches.clone();
+            let acp_processes: Arc<dyn easyhub_core_session::session::purge::SessionAgentProcesses> =
+                Arc::new(crate::acp_tools::SessionAgents { agents: acp_agents.clone(), config: config.clone() });
+            let forget_shell_strip = crate::exec::forget_thread_for(&b.exec);
+            move |runs| easyhub_core_session::session::SessionDeps {
+                archive: archive.clone(),
+                completion_holders: Arc::default(),
+                store: store_threads,
+                cache_tail: Arc::new(easyhub_ai::cache_tail::Books::kept_in(kept_books)),
+                codec: Arc::new(easyhub_core_session::session::StoreCodec),
+                transcript: Arc::new(easyhub_core_session::session::transcript::RecordTranscript::new()),
+                prompts: Arc::new(easyhub_core_session::session::FilePromptHistory::new(&data_dir)),
+                runs,
+                surfaces: Arc::new(easyhub_core_session::session::HeaderToolSurfaces::new(exclusions.clone())), // the same exclusions the tool pool's catalog takes
+                wakes: b.wakes.clone(),                                                                         // `Exec.wakes`
+                search: session_search,
+                memory: Arc::new(easyhub_core_session::session::MemoryCloseIngest::new((!skip_memory).then(|| memory_module.clone()), sensitive.clone())),
+                transcripts: Some(transcript_files.clone()),
+                sensitive: sensitive_marks.clone(),
+                user_cwd: easyhub_core_session::session::UserCwd::new(data_dir.to_path_buf(), tokens.interactive_io),
+                // Over the ONE `blobs`: the session's attachments share its layout.
+                attachments: easyhub_core_session::session::user_facts::AttachmentStore(blobs),
+                session_grants: session_grants.clone(),
+                staged_originals: Arc::new(easyhub_core_session::session::staged_originals::StagedOriginals::new(&data_dir)),
+                prompt_intake,
+                feeds: Arc::new(easyhub_core_session::session::CoreThreadFeeds::new(&Default::default(), tokens.cpu_interactive)),
+                server_requests: features.0,
+                approval_ids,
+                devices: Arc::new(easyhub_core_base::approvals::devices::RegistryDevices::new(features.1)),
+                clock: clock.clone(),
+                turn_starts: turn_starts.clone(),
+                worker_wakes: worker_wakes.clone(),
+                start_hold,
+                core_work,
+                turn_review: turn_review.clone(),
+                side: side_wiring.questions(),
+                compaction: manual_compaction,
+                inherit: inheritance_fit,
+                route_change,
+                deletion: Arc::new(easyhub_core_session::session::purge::SessionDeletion {
+                    deleted: thread_deletions.clone(),
+                    search: Some(memory_search.clone()),
+                    worktrees: worktree_maintenance.clone(),
+                    board: job_board.clone(),
+                    gateway_routes: gateway_routes.clone(),
+                    shells: owned_shells.clone(),
+                    tool_events: Arc::new(easyhub_core_session::session::tool_events::ToolEventsLog::new(&data_dir, tokens.maintenance_io, clock.clone())),
+                    mcp_scopes: mcp_glue.clone(), // a closed session's MCP scope goes with it
+                    read_state: read_state.clone(),
+                    agents: Some(Arc::new(RetiredAgentPurge(agents.clone()))),
+                    agent_processes: Some(acp_processes), // a non-worker's ACP agent ends on unload/close/delete; a worker's ends on close, cleanup, park, or delete
+                    releases: {
+                        let (providers, worker_turns, agents, unloaded_routes, unloaded_goals, unloaded_rooms, unloaded_ext_host) = (
+                            registry.clone(),
+                            session_worker_turns.clone(),
+                            session_agents.clone(),
+                            session_routes.clone(),
+                            early_goals.clone(),
+                            late_live_rooms.clone(),
+                            session_ext_host.clone(),
+                        );
+                        let (rested_reuses, rested_sides) = (reuses.clone(), side_store.clone());
+                        let (routes, exclusions, logins, delegated, deleted_goals) =
+                            (session_routes.clone(), exclusions.clone(), session_saved_logins.clone(), session_delegated.clone(), early_goals.clone());
+                        let ended_providers = registry.clone();
+                        let (ended_shell_strip, deleted_shell_strip) = (forget_shell_strip.clone(), forget_shell_strip.clone());
+                        easyhub_core_session::session::purge::SessionReleases {
+                            // The thread rested: drop its reusable read-text cache and cached last side-question request/response.
+                            rested: vec![
+                                Arc::new(move |id: &str| rested_reuses.release_rested(id)),
+                                Arc::new(move |id: &str| rested_sides.release_rested(&easyhub_core_api::ids::ThreadId::from(id))),
+                            ],
+                            // The runtime is gone: its parked provider sockets and chains (the session's HTTP pin and throttled conversation stay until it ends), the listener on its turns, its Lead's view of its agents, its idle goal slot, idle room recent rows, and any pinned ext-host worker state.
+                            unloaded: vec![
+                                Arc::new(move |id: &str| providers.release_unloaded_session(id)),
+                                Arc::new(move |id: &str| worker_turns.forget(id)),
+                                Arc::new(move |id: &str| agents.forget_scope(id)),
+                                Arc::new(move |id: &str| unloaded_routes.release_unloaded(&easyhub_core_api::ids::ThreadId::from(id))),
+                                Arc::new(move |id: &str| unloaded_goals.release_unloaded(id)),
+                                Arc::new(move |id: &str| {
+                                    if let Some(rooms) = unloaded_rooms.get().and_then(std::sync::Weak::upgrade) {
+                                        rooms.release_session(id);
+                                    }
+                                }),
+                                Arc::new(move |id: &str| unloaded_ext_host.release_thread(&easyhub_core_api::ids::ThreadId::from(id))),
+                            ],
+                            // The session is over: what only the session itself owned, its HTTP pin and throttled conversation included.
+                            ended: vec![
+                                Arc::new(move |id: &str| ended_providers.release_session(id)),
+                                Arc::new(move |id: &str| routes.forget(&easyhub_core_api::ids::ThreadId::from(id))),
+                                Arc::new(move |id: &str| exclusions.forget(&easyhub_core_api::ids::ThreadId::from(id))),
+                                Arc::new(move |id: &str| delegated.session_ended(id)),
+                                ended_shell_strip,
+                            ],
+                            deleted: vec![
+                                Arc::new(move |id: &str| logins.session_deleted(&easyhub_core_api::ids::ThreadId::from(id))),
+                                Arc::new(move |id: &str| deleted_goals.forget_session(id)),
+                                deleted_shell_strip,
+                            ],
+                        }
+                    },
+                }),
+                purge,
+                // A Goal record written before the todo list still carries its tasks: the session's list adopts them (`goal-facade-api.mjs` `adoptLegacyTasks`).
+                goals: Arc::new(easyhub_core::run_host::legacy_goal_todos::AdoptingGoals::new(early_goals.clone(), early_todos.clone())),
+                todos: early_todos.clone(),
+                work: early_work.clone(),
+                quota,
+                agent_signals: activity.clone(),
+                agent_names,
+                warm: Arc::new(easyhub_core::run_host::warm_ports::WarmedTurns::new(warmer.clone())), // flip-channel-router-2: the turn-start warmer note (`ask-session.mjs:198-201,313`); the one `Arc<Warmer>`
+                notices: Arc::new(easyhub_core::run_host::desktop_notices::SessionDesktopNotices(desktop_notices.clone())), // flip-gaps-ai-3
+                titles: Some(session_titles),
+                settings_changed: {
+                    let config = config.clone();
+                    Arc::new(move |scope: &str| config.announce(easyhub_core_config::config::SETTINGS_CHANGED, serde_json::json!({ "scope": scope })))
+                },
+                surface: session_surface.clone(),
+                builtin_skills: Arc::new(CatalogBuiltinSkills(mcp_catalog.clone())), // turn-failure-4: the built-in skill names of the catalog the pool's Skill tool reads
+                shell_strips,
+                lifecycle,
+                code_graph_prewarm: session_prewarm.clone(), // batch i: the sessions' busy-state, first-visible and cwd events reach the one timer
+                agent_status: late_agent_status.clone(),
+                live_workspace: live_workspace.clone(),
+                context_status: context_status.clone(), // the load's status pass fills the display fields from the one context world
+                turn_admission: late_turn_admission.clone(),
+                runtime_hooks: Arc::new(SavedLoginRuntimeHooks { inner: office_startup, clock: saved_login_turns.clone() }),
+                resumed_tools: route_facts_ai.clone(), // `AiRouteFacts` is the `ResumedTools` too
+                room_members: late_room_members.clone(),
+                new_tools: surface_host.clone(), // `thread/start` composes its tools and prompt through it (flip-surface-2, -6)
+                new_tasks: easyhub_core_session::session::new_task::NewTaskReceipts::new(&data_dir.join("userdata"), tokens.durability_io), // the receipts of `thread/start` new tasks (<data>/userdata/new-task-receipts)
+                new_place,      // the registered Projects (`thread/fork`) and the draft's worktree step (`thread/start`); bound with the workspaces
+                task_workspace, // `thread/start` of `kind: task` begins in it (Node `taskWorkspace()`, `AgentDefinitions::task_workspace`)
+                empty_surface: surface_host.clone(), // `thread/clear` with `rebuildPrompt` rebuilds the emptied thread's surface and prompt through it
+                new_route: late_new_route.clone(), // `thread/start` settles its route first (the draft's pick, else the default) and seats it once created
+                draft_settings: late_draft_settings.clone(), // the new task's draft workflow and mode, through `thread/setWorkflow` / `thread/setOrchestrationMode` (bound below)
+                snapshots: Arc::new(crate::compose_browser_engine::EngineTurnSnapshots::new(
+                    Arc::new(easyhub_core_session::session::secret_input::SettlingSavedLogins::new(
+                        {
+                            let worktree_snapshots: Arc<dyn easyhub_core_session::session::turn_snapshots::TurnSnapshots> = Arc::new(
+                                easyhub_core_session::session::turn_snapshots::WorktreeTurnSnapshots::new(snapshot_cleanups.clone(), worktrees.clone()),
+                            );
+                            match &computer_pool {
+                                Some(pool) => Arc::new(easyhub_core::run_host::native_tools::SettlingSnapshots::new(worktree_snapshots, pool.clone())),
+                                None => worktree_snapshots,
+                            }
+                        },
+                        saved_login_turns.clone(),
+                    )),
+                    engine.clone(),
+                )), // wp-session-30; `directory.shutdown()` ends with `snapshots.dispose()`
+                lanes: easyhub_core_session::session::SessionLanes { cpu: tokens.cpu_interactive, io: tokens.interactive_io, durability: tokens.durability_io },
+                limits: Default::default(),
+                gateway_usage,
+            }
+        }),
+        compactors: compactors.clone(), // run-host-33
+        hop_sessions: {
+            let (config, bots, gauge, clock, route_change, gateway_routes, late_route_session) =
+                (config.clone(), ready.bots.clone(), gauge.clone(), clock.clone(), route_change.clone(), gateway_routes.clone(), late_route_session.clone());
+            Box::new(move |directory| {
+                let adapter = Arc::new(easyhub_core_session::session::route_session::SessionRouteAdapter::new(
+                    directory.clone(),
+                    Arc::new(easyhub_core_session::session::thread_state::SessionThreads::new(directory.clone())),
+                    route_change,
+                    Arc::new(gateway_routes),
+                    gauge,
+                    Arc::new(easyhub_core::run_host::route_config::ConfigRouteConfig::new(config, bots)),
+                    clock,
+                ));
+                // A fresh cell bound once, by the one call of this closure.
+                late_route_session.bind(adapter.clone()).expect("the route session cell is bound once, by the directory build");
+                Arc::new(easyhub_core_session::session::route_session::SessionHops::new(adapter))
+            })
+        },
+        directory: late.clone(),
+        tool_pool,
+        shells: Some(b.shell_control.clone()),
+        unattended: unattended.clone(),
+        exclusions: exclusions.clone(),
+    };
+    let route_bots = ready.bots.clone(); // read again after the path (route positions); `ready` moves into the parts
+    let notification_goals = early.goals.clone();
+    let path = TurnPath::new(turn_path_parts(&process, provider_facts.clone(), early, ready, owed)).map_err(ComposeError::TurnPath)?;
+    let directory = path.directory.clone();
+    // Every tool gate of the runtime refuses a call to a tool a setting switched off, as the settings stand at that call (a turn already running included).
+    path.gate_env.bind_feature_gates(run_workflow_surface.clone());
+    late.bind(&directory);
+    // The producer of this PC's own session notifications (a turn that finished or failed, an approval or a question that waits, a blocked goal): it decides
+    // WHEN and hands each event to the notification engine, which decides who hears it (the host toast, the relay push of each paired device).
+    let mut session_notifier = crate::domain_seams::notify_producer::SessionNotifier::start(crate::domain_seams::notify_producer::ProducerEnv {
+        engine: notify_engine.clone(),
+        audience: audience.clone(),
+        host: b.host.clone(),
+        push: push_sink.clone(),
+        answers: Arc::new(crate::domain_seams::notify_sources::DirectoryFinalAnswers::new(directory.clone())),
+        names: agent_names.clone(),
+        owners: Arc::new(crate::domain_seams::notify_sources::HeldRunOwners(held_home.clone())),
+        texts: Arc::new(crate::domain_seams::notify_sources::CatalogProducerTexts(crate::compose_connections::UiLanguage::over_sections(b.sections.clone()))),
+        enabled: Arc::new({
+            let closing = close_requested.clone();
+            move || !closing.is_cancelled()
+        }),
+        now_ms: now_ms.clone(),
+        log: b.log.line_log(),
+    });
+    session_notifier.follow_goals(notification_goals);
+    notifier_input.set(session_notifier.input()).map_err(|_| ComposeError::AlreadyBound("session notifier input"))?;
+    // A config reload or a settings save moves the loaded sessions onto the saved compaction (`adoptFullConfig` -> `syncSessionCompaction`); the daemon's config is never injected.
+    drop(easyhub_rt::spawn(
+        "compaction-follow",
+        easyhub_rt::TaskClass::Work,
+        easyhub_core::run_host::compaction_follow::follow(config.clone(), false, Arc::new(LateThreads(late.clone())), {
+            let directory = directory.clone();
+            Arc::new(move || directory.loaded_ids())
+        }),
+    ));
+    // The idle-time maintenance schedule (Node `startDaemonMaintenance`, daemon.mjs:938-980): one idle probe, the hourly `worktree-cleanup` task, a 60 s tick.
+    // Idle = no loaded session has a turn running or a stage still owning provider/tool work (`IN_FLIGHT_STAGES`, runtime-state.mjs:13: connecting,
+    // requesting, streaming, tool_running, cancelling). `WorktreeMaintenance::start` also spawns the startup reconcile off the boot path (daemon.mjs:1001-1015) and
+    // registers `worktree-cleanup` with `interval 60 * 60_000`, `initialDelay 3 * 60_000` (daemon.mjs:972-976; worktree_maintenance.rs CLEANUP_INTERVAL /
+    // CLEANUP_INITIAL_DELAY). The tick is `DEFAULT_TICK` = 60_000 ms (maintenance-schedule.mjs:19). Both lines log to the daemon log.
+    let maintenance_schedule = easyhub_core_base::maintenance::MaintenanceSchedule::new();
+    {
+        use futures::FutureExt;
+        let late = late.clone();
+        maintenance_schedule.register_idle_probe(Arc::new(move || {
+            let late = late.clone();
+            async move {
+                const IN_FLIGHT_STAGES: [&str; 5] = ["connecting", "requesting", "streaming", "tool_running", "cancelling"];
+                use easyhub_core_session::session::agent_registry::LiveSessions;
+                // Unbound must never read as idle (cleanup would run with no live-session view): `verify_bound` makes it unreachable.
+                let directory = late.directory().expect("session directory bound (compose::verify_bound)");
+                !LiveSessions::loaded(&*directory).into_iter().any(|id| {
+                    let stage = LiveSessions::runtime_stage(&*directory, &id).unwrap_or_default();
+                    LiveSessions::running(&*directory, &id) || IN_FLIGHT_STAGES.contains(&stage.as_str())
+                })
+            }
+            .boxed()
+        }));
+    }
+    let worktree_task = worktree_maintenance.start(&maintenance_schedule, &now_ms, b.log.line_log(), worktree_stop.clone());
+    let maintenance_loop = maintenance_schedule.start(easyhub_core_base::maintenance::DEFAULT_TICK, now_ms.clone(), maintenance_stop.clone());
+    // The ReadState 30-day sweep (Node `sweepStaleSnapshotScopes`), once at start, best effort, a maintenance-lane job (hang-lanes-143); not on the readiness path.
+    {
+        let (persist, lane) = (snapshot_persist.clone(), b.tokens.maintenance_io);
+        easyhub_rt::spawn("read-snapshot-sweep", easyhub_rt::TaskClass::Work, async move { persist.sweep_stale(lane, easyhub_rt::wall_clock!()).await });
+    }
+    // The eight inputs of `AgentHomeDelivery::new` (flip-home): one `LiveSurface` for the heartbeat tick, the doctor and the delivery; one delegated-approval host.
+    let live_surface = easyhub_core::run_host::heartbeat_parts::DirectoryLiveSurface::new(directory.clone());
+    let live_slot = easyhub_services::bots::delivery::env::LiveSlot::new();
+    live_slot.set(Some(live_surface.clone()));
+    let scheduler_clock: Arc<dyn easyhub_services::scheduler::Clock> = Arc::new(easyhub_services::scheduler::SystemClock);
+    let routine_queue = Arc::new(easyhub_services::bots::delivery::queue::RoutineResultQueue::new(
+        easyhub_services::bots::state_json::StateJson::new(b.data_dir.join("routine-results.json"), b.tokens.durability_io),
+        easyhub_services::bots::delivery::queue::HOME_QUEUE_LIMIT,
+        easyhub_services::bots::delivery::queue::QUEUE_CAPS,
+        scheduler_clock.clone(),
+        easyhub_core_session::session::delegated_host::HostHandoffs::new(delegated.clone()),
+    ));
+    // Node's `agentRoomHost()` registry: the delivery asks it on every relay, and it refuses with Node's text while no host is registered. The rooms stack below
+    // registers its `MemberRelay` once the rooms are recovered, and `Real::runtime_stop_steps` unregisters it (the desktop service's dispose in Node).
+    let room_hosts = Arc::new(easyhub_core_rooms::rooms::room_hosts::RoomHostRegistry::default());
+    let home_delivery = easyhub_services::bots::delivery::home::AgentHomeDelivery::new(
+        Arc::new(easyhub_core_session::session::home_threads::DirectoryHomeThreads::new(directory.clone())),
+        Arc::new(easyhub_core::run_host::home_directory::DefinitionsDirectory::new(agents.clone())),
+        live_slot.clone(),
+        room_hosts.clone(),
+        routine_queue,
+        scheduler_clock,
+        Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
+        easyhub_services::bots::delivery::env::DeliveryConfig::node(),
+    );
+    home_delivery.redact_with(sensitive.clone());
+    held_home.bind_delivery(home_delivery.clone()).map_err(|_| ComposeError::AlreadyBound("held home delivery"))?;
+    bot_world.bind(home_delivery.clone()).map_err(|_| ComposeError::AlreadyBound("bot world delivery"))?;
+    b.thread_gates.bind(directory.thread_ops()).map_err(|_| ComposeError::AlreadyBound("thread op gates"))?; // `thread_ops()` is called exactly once, here
+    let routine_evidence = Arc::new(easyhub_services::bots::StoreRoutineRecords::new(schedules.clone(), webhooks.clone()));
+    agent_evidence
+        .bind(Arc::new(easyhub_core_session::session::agent_evidence::SessionAgentEvidence::new(directory.clone(), routine_evidence.clone())))
+        .map_err(|_| ComposeError::AlreadyBound("agent evidence"))?;
+    // Node ran `migrateAgentKindMarkers` then `migrateBotStore` at the agent editor's first use: the stamp reads the home threads' greeting
+    // through the evidence bound above.
+    {
+        let guard = easyhub_core_config::user_data::UserData::process();
+        let data = b.data_dir.clone();
+        let legacy = b.cutover.as_ref().filter(|cutover| !cutover.legacy_homes.is_empty());
+        let evidence = easyhub_core_session::session::agent_evidence::SessionAgentEvidence::new(directory.clone(), routine_evidence);
+        let evidence = if let Some(cutover) = legacy { evidence.with_legacy_homes(cutover.legacy_homes.clone()) } else { evidence };
+        boot.boot_mark("before-agent-store-migrate");
+        let backup = Arc::new(move |lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, reason: &str| {
+            if let Err(error) = guard.backup_user_data(lane, &data, reason, &easyhub_core_config::user_data::BOT_SPLIT_BACKUP_DIRS) {
+                tracing::warn!("[user-data-backup] {reason}: {error:?}");
+            }
+        });
+        // The evidence is the context of each agent's home thread, read through the index: a home session owed its rows
+        // answers once its repair ends, and the start does not wait with it. Outside a cutover (whose home conversion
+        // needs the outcome) the migrations then run behind the serving core, so a first request may be served before
+        // them; a failure is retried at the next start either way.
+        if legacy.is_none() && catalog_index.owes_projection() {
+            let (agents, log) = (agents.clone(), b.log.clone());
+            drop(easyhub_rt::spawn("agent-store-migrate", easyhub_rt::TaskClass::Work, async move {
+                let outcome = agents.migrate_agent_store(&evidence, backup).await;
+                log.boot_mark("agent-store-migrated");
+                if let Err(error) = outcome {
+                    tracing::warn!("[bot-split] the agent store migrations did not run: {error}");
+                }
+            }));
+        } else {
+            let outcome = agents.migrate_agent_store(&evidence, backup).await;
+            boot.boot_mark("agent-store-migrated");
+            match outcome {
+                Ok((kinds, split)) if legacy.is_some() && (kinds.failed || split.failed || split.busy) => {
+                    return Err(ComposeError::BotCutover("the agent store migration did not finish; retry startup before converting home histories".into()));
+                }
+                Err(error) if legacy.is_some() => return Err(ComposeError::BotCutover(error.to_string())),
+                Err(error) => tracing::warn!("[bot-split] the agent store migrations did not run: {error}"),
+                Ok(_) => {}
+            }
+        }
+    }
+    let switches = Arc::new(easyhub_core_session::session::thread_switches::SessionSwitchAdapter::new(directory.clone(), run_workflow_surface.clone()));
+    session_facts
+        .bind(Arc::new(easyhub_core_session::session::setup_facts::SessionSetupFacts::new(directory.clone(), switches.clone(), b.data_dir.clone())))
+        .map_err(|_| ComposeError::AlreadyBound("session facts"))?;
+    // The quota resume timer, plain build order after the directory. `start()` is Node's `startQuotaResume` boot step (daemon.mjs:1132); `stop()` runs on the
+    // session-service stop path, before the store's token is cancelled. Kept in `Real`: a block-local one was dropped at the end of its block.
+    let quota_usage: Arc<dyn easyhub_core_session::session::quota_resume_host::QuotaUsage> =
+        Arc::new(easyhub_core::run_host::quota_usage::ProviderQuotaUsable::new(
+            process.env.clone(),
+            Arc::new(easyhub_core::run_host::quota_channel::HostQuotaChannel::new(b.host.clone())),
+            Arc::new(easyhub_core::run_host::quota_usage::UsageReadings { store: account_store.clone(), usage: oauth_usage.clone() }),
+            now_ms.clone(),
+        ));
+    let resume_timer = Arc::new(easyhub_core_session::session::quota_resume_scheduler::QuotaResumeScheduler::new(
+        quota_store.clone(),
+        Arc::new(easyhub_core_session::session::quota_resume_host::SessionResumeHost::new(directory.clone(), quota_usage)),
+        Arc::new(easyhub_core_session::session::quota_resume_scheduler::SystemResumeClock),
+        auto_resume.clone(), // the one switch
+        b.log.line_log(),    // `ResumeLog`
+    ));
+    let goal_recovery = Arc::new(easyhub_core_session::session::goal_recovery_host::SessionGoalRecovery::new(
+        directory.clone(),
+        easyhub_core_goal::goal::recovery::StoredGoals::new(b.data_dir.to_string_lossy().into_owned(), b.tokens.durability_io),
+        b.log.line_log(),
+    ));
+    late_setup_ui
+        .bind(Arc::new(easyhub_core_session::session::setup_ui::SessionSetupUi::new(directory.clone(), Arc::new(OutgoingWindows(b.outgoing.clone())))))
+        .map_err(|_| ComposeError::AlreadyBound("setup ui"))?;
+    b.outgoing.set_window_hook(Arc::new(SetupWindowHook(pre.setup_requests.clone()))).map_err(|_| ComposeError::AlreadyBound("window hook"))?;
+    warmup_schedulers.schedule_provider_warmup(); // the boot's scheduleProviderWarmup() (session.mjs:121)
+    warmup_schedulers.schedule_provider_model_warmup(); // the boot's scheduleProviderModelWarmup() (session.mjs:122): after the model list, the gates and the wakes exist
+    // The boot's scheduleAutomationAutostart() (session.mjs:126) without its 1.5 s timer: the compose has finished, so probe once and start enabled automation now.
+    channel_admin.schedule_automation_autostart();
+    warmup_schedulers.schedule_provider_setup_warmup(None); // the boot's scheduleProviderSetupWarmup() (session.mjs:123), default 300 ms
+    warmup_schedulers.schedule_model_catalog_warmup(&|name| std::env::var(name).ok()); // the boot's scheduleModelCatalogWarmup() (session.mjs:124)
+    // The pool's directory-side cells (true cycles, bound once, in `verify_bound`): the dispatcher is built from the very values the turn's own gate takes (`policy`, `connectors`, the resolver, `HostGateEnv`, the bus dispatch).
+    late_dispatcher
+        .bind(Arc::new(
+            easyhub_core::run_host::tool_pool::dispatcher::PipelineDispatcher::new(
+                directory.clone(),
+                dispatch_policy,
+                dispatch_connectors,
+                ready_resolver,
+                path.gate_env.clone(), // the turn's own env, so the bridge's gate reads the same live settings gates
+                Arc::new(easyhub_core::run_host::mcp_seams::BusPostToolDispatch::new(hook_bus.clone(), compose_parts::hook_common(late.clone()))),
+            )
+            .with_mcp(path.turn_settings.clone()),
+        ))
+        .map_err(|_| ComposeError::AlreadyBound("tool dispatcher"))?;
+    // An ACP agent is listed its session's tool surface; a call of one runs in the turn that made it (the `acpAgents` feature, phase 2).
+    let handed_tools =
+        Arc::new(crate::acp_tools::AgentSessionTools(easyhub_core::run_host::assemble::handed_tools::HandedTools::new(acp_next), call_board.clone()));
+    #[cfg(test)]
+    let kept_handed_tools = handed_tools.clone();
+    acp_agents.bind_tools(handed_tools);
+    late_catalog
+        .bind(Arc::new({
+            let threads = Arc::new(LateThreads(late.clone()));
+            easyhub_core::run_host::session_catalog::SessionCatalog::new(
+                directory.clone(),
+                threads.clone(),
+                threads,
+                exclusions.clone(),
+                hub_surface_host.clone(),
+                clock_agent.clone(),
+            )
+            .with_refresh(path.turn_settings.clone())
+            .with_status(Arc::new(crate::compose_domains::ServiceMcpStatus(pre.late.clone())))
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("session catalog"))?;
+    late_skills
+        .bind(Arc::new(easyhub_mcp::skill_port::CatalogSkillPort::new(
+            mcp.catalog.clone(),
+            skill_arm,
+            Arc::new(easyhub_core::run_host::skill_session::ThreadTranscript::new(Arc::new(LateThreads(late.clone())))),
+        )))
+        .map_err(|_| ComposeError::AlreadyBound("skill port"))?;
+    late_reactions
+        .bind(Arc::new(easyhub_core::run_host::session_reactions::SessionReactions::new(directory.clone(), path.reaction_targets.clone())))
+        .map_err(|_| ComposeError::AlreadyBound("reactions"))?;
+    // `late_agent_port.bind(assembled.port())` belongs right after `assemble(AgentParts{..})` (flip-agent-worlds-15), below.
+    // flip-surface-11: every turn start reconciles through the late `TurnSettings`; an unbound cell is a typed failure and is in `verify_bound` below.
+    // Node's turn preparation applies the route pick held for the turn (`applyPendingRoute`) before it reconciles the settings.
+    // The workflow and mode choices a thread made while its last turn ran apply from the next one (`applyPendingSessionSwitches`), after the held route pick and before the settings reconcile.
+    let session_switches = Arc::new(easyhub_core_session::session::thread_switches::SessionSwitchAdapter::new(directory.clone(), run_workflow_surface.clone()));
+    path.turn_settings
+        .bind(Arc::new(easyhub_core::run_host::route_start::TurnStart {
+            route: late_pending_route.clone(),
+            switches: session_switches.clone(),
+            settings: surface_host.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("turn settings"))?;
+    // The tool status the `tools/*` service and the MCP surface read (flip-ce-2): `preview` is async/fallible and `mode` takes the thread's header, no wiring change.
+    tool_surface
+        .bind(Arc::new(
+            easyhub_core_ports::ports::tools_status::SessionToolStatus::new(
+                Arc::new(easyhub_core_session::session::thread_state::SessionThreads::new(directory.clone())),
+                surface_host.clone(),
+            )
+            // `tools/toolsStatus` with `snapshot`: the provider request the thread's next send would carry.
+            .with_snapshots(snapshot_source),
+        ))
+        .map_err(|_| ComposeError::AlreadyBound("tool surface"))?;
+    // flip-gaps-agent, after the directory: the session-close seams, the `cycle1-agent` dispatch (and with it the memory cycles' late LLM), the route positions.
+    let runtime_release = Arc::new(easyhub_core_session::session::runtime_release::ThreadRuntimeRelease::new(
+        read_state.clone(),
+        liveness.clone(),
+        worktrees.clone(),
+        worktree_stop.clone(),
+    ));
+    let session_turns = Arc::new(
+        easyhub_core_session::session::agent_registry::flow::SessionTurns::new(directory.clone(), runtime_release)
+            .with_shells(b.shell_control.clone())
+            .with_admission(agent_registry.clone())
+            .with_mcp(mcp.glue.clone())
+            .with_files(
+                b.tokens.durability_io,
+                easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+            ),
+    ); // flip-agent-worlds-8: without it a turn is not admission-checked (agent-turns.mjs:96,108,116)
+    let session_close =
+        Arc::new(easyhub_core_session::session::close::SessionClose::new(directory.clone(), registry.clone(), owned_shells.clone(), read_state.clone()));
+    let agent_host = Arc::new(easyhub_core::run_host::agent_world::AgentHost::new(readiness.clone())); // kept concrete: `close()` at shutdown
+    // The `stall_abort` rows of a stopped dispatch join the tool-failure log, the one buffer and file of this data directory.
+    let stall_failures = Arc::clone(&agent_trace);
+    let stall_log: easyhub_core::run_host::agent_world::StallLog = Arc::new(move |ctx| stall_failures.record_watchdog_abort(&ctx));
+    let agent_world = Arc::new(easyhub_core::run_host::agent_world::AgentWorld::new(
+        config.clone(),
+        Arc::new(easyhub_core::run_host::agent_world::CatalogWindows(b.catalog.clone())),
+        b.env.clone(),
+        clock_agent.clone(),
+        stall_log,
+    ));
+    // ONE admission, shared by agents (`Pool::Agent`) and foreground shells (`Pool::Shell`).
+    let agent_admission = Arc::new(easyhub_core::run_host::admission::ResourceAdmission::new(
+        easyhub_core::run_host::admission::Limits::from_env(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get), &*b.env),
+        clock_agent.clone(),
+    ));
+    b.exec.set_admission(agent_admission.clone());
+    let dispatch_sessions = Arc::new(
+        easyhub_core::run_host::dispatch_sessions::SessionDispatch::new(
+            Arc::new(easyhub_core_session::session::dispatch_sessions::DispatchThreads::new(
+                directory.clone(),
+                session_turns.clone(),
+                session_close.clone(),
+                Some(b.shell_control.clone()),
+            )),
+            registry.clone(),
+            Some(Arc::new(crate::acp_tools::AgentAdmission(acp_agents.clone()))),
+            config.clone(),
+        )
+        .with_windows(Arc::new(easyhub_core::run_host::agent_world::CatalogWindows(b.catalog.clone()))),
+    );
+    let hidden_runner = Arc::new(easyhub_core::run_host::agent_dispatch::HiddenRoleRunner::new(agent_admission.clone(), dispatch_sessions, agent_world));
+    let agent_dispatch = Arc::new(easyhub_core::run_host::agent_dispatch::InlineAgentDispatch::new(
+        hidden_runner,
+        agent_host.clone(),
+        Arc::new(crate::memory_agent_watch::MemoryAgentWatch { lifecycle: late_lifecycle.clone() }),
+    )); // flip-caller-2
+    // Shutdown: `Real::session_shutdown_step` aborts the dispatch, then closes the host, before the directory shuts down.
+    late_cycle_llm
+        .bind(Arc::new(easyhub_core::run_host::cycle1_dispatch::Cycle1Dispatch::new(agent_dispatch.clone())))
+        .map_err(|_| ComposeError::AlreadyBound("cycle llm"))?;
+    // The owner teardown (flip-agent-worlds-11, replaces the -9 shutdown line): a process-exit stop closes each loaded owner's agents through `AgentSessions::teardown_owner`.
+    let agent_sessions = Arc::new(easyhub_core_session::session::agent_registry::sessions::AgentSessions::new(
+        directory.clone(),
+        Arc::new(LateThreads(late.clone())),
+        agent_registry.clone(),
+        Arc::new(gateway_routes.clone()),
+        clock.clone(),
+        owned_shells.clone(),
+        read_state.clone(),
+    )); // `AgentParts.sessions` and the owner teardown
+    directory
+        .set_owner_teardown(Arc::new(easyhub_core_session::session::agent_registry::sessions::AgentOwnerTeardown {
+            sessions: agent_sessions.clone(),
+            board: job_board.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("owner teardown"))?;
+    directory.set_row_writes(workers.clone()).map_err(|_| ComposeError::AlreadyBound("row writes"))?;
+    directory
+        .deps()
+        .completion_holders
+        .bind(Arc::new(easyhub_core_session::session::completion_holders::ProducerHolds {
+            registry: agent_registry.clone(),
+            board: job_board.clone(),
+            shells: b.exec.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("completion holders"))?;
+    // The idle release (`createIdleRelease`, agent-tool.mjs): an idle agent whose result was delivered is parked after 7 minutes.
+    drop(easyhub_rt::spawn(
+        "agent-idle-release",
+        easyhub_rt::TaskClass::Work,
+        easyhub_core_session::session::agent_registry::sessions::AgentSessions::keep_idle_release(Arc::downgrade(&agent_sessions), job_board.clone()),
+    ));
+    // Teardown's `closeOwnSession` (`teardown.mjs:258`): the stop closes each loaded session with the stop's reason, which bumps its generation (`lifecycle-barriers.mjs:272`).
+    directory.set_exit_close(session_close.clone()).map_err(|_| ComposeError::AlreadyBound("exit close"))?;
+    // `AgentParts.send_world` (flip-agent-send-1, -3): the agent tool's send path over the directory. The runtime facts, the blob sizes (a lane job over the blob store) and
+    // the session clock are `flip-agent-send-3`'s three fields; the queue has no `pending` any more. `assemble(AgentParts{..})` (flip-agent-worlds) takes this value.
+    let agent_send_world = Arc::new(easyhub_core::run_host::agent_send_world::AgentSendWorld {
+        sessions: agent_registry.clone(),
+        live: directory.clone(),
+        runtime: directory.clone(),
+        blob_sizes: Arc::new(easyhub_core::run_host::agent_send_world::StoreBlobSizes { blobs: blobs.clone(), io: b.tokens.interactive_io }),
+        clock: clock.clone(),
+        config: Arc::new(config.clone()),
+        bots: route_bots.clone(),
+        routes: chat_routes.clone(),
+        queue: Arc::new(easyhub_core::run_host::agent_send_world::DirectoryQueue { directory: directory.clone() }),
+        records: directory.clone(),
+        runs: unattended.clone(),
+        headers: Arc::new(easyhub_core::run_host::agent_send_world::ThreadHeaders(Arc::new(easyhub_core_session::session::thread_state::SessionThreads::new(
+            directory.clone(),
+        )))),
+    });
+    // The route positions: the `agents` status reader's third argument and the live-route facade's.
+    let route_positions_impl = Arc::new(easyhub_core_session::session::route_setup::SessionRoutePositions::new(
+        directory.clone(),
+        route_bots.clone(),
+        config_snapshot.clone(), // the one the run's hops read (`HopDeps.config`): the agent config
+    ));
+    route_positions.bind(route_positions_impl.clone()).map_err(|_| ComposeError::AlreadyBound("route positions"))?;
+    live_route
+        .bind(Arc::new(easyhub_core_session::session::route_setup::SessionLiveRoute::new(
+            route_positions_impl,
+            routes.clone() as Arc<dyn easyhub_core_ports::ports::route::LiveRoute>,
+        )))
+        .map_err(|_| ComposeError::AlreadyBound("live route"))?;
+    // The routine sessions of the channel stack (`LateRoutineSessions`): `CoreRoutineSessions::new(directory, unattended, spawn_flow, attachment_files, delivery)`.
+    // Daemon start (`settleAgentResults`, `daemon.mjs:1108`): dead-owner worker rows are settled here; their failure notices are
+    // queued at the end of the composition (below `verify_bound`), awaited (Node's resolves once the notices are queued).
+    // While the index projects sessions behind the serving core (a rebuild, or the repairs of a start: one session replayed
+    // from its first frame held `ready` back by minutes), the settlement runs behind it too: its read of the stored worker
+    // rows is answered by the index once every session that could hold one is projected (or with the failure of one that
+    // was not), and the held rows open with the settlement's own result.
+    if worker_rows_held {
+        let (registry, directory, reap, clock, log) = (agent_registry.clone(), directory.clone(), reap.clone(), clock.clone(), b.log.clone());
+        drop(easyhub_rt::spawn("agent-stale-rows-behind-index", easyhub_rt::TaskClass::Work, async move {
+            let live = easyhub_core_session::session::agent_registry::restart::Liveness {
+                probe: &crate::os_probe::OsProbe,
+                own_pid: u64::from(std::process::id()),
+                running: &|id| easyhub_core_session::session::agent_registry::LiveSessions::running(&*directory, id),
+                reap: &*reap,
+                now_ms: clock.now_ms(),
+            };
+            let settled = registry.recover_held_worker_rows(true, &live).await;
+            log.boot_mark("catalog-index-worker-rows-settled");
+            match settled {
+                Ok(_) => tracing::info!("[agent] worker rows settled once the index held them"),
+                // Every reader of the worker rows (the pool, a spawn's tag, the status) reports this failure from here on.
+                Err(error) => {
+                    tracing::warn!("[agent] restart settlement behind the index's projection failed; the worker rows answer with its failure: {error}")
+                }
+            }
+        }));
+    } else {
+        let live = easyhub_core_session::session::agent_registry::restart::Liveness {
+            probe: &crate::os_probe::OsProbe,
+            own_pid: u64::from(std::process::id()),
+            running: &|id| easyhub_core_session::session::agent_registry::LiveSessions::running(&*directory, id),
+            reap: &*reap,
+            now_ms: clock.now_ms(),
+        };
+        boot.boot_mark("before-stale-worker-rows");
+        agent_registry.recover_stale_worker_rows(true, &live).await.map_err(ComposeError::AgentRecover)?;
+        boot.boot_mark("stale-worker-rows-recovered");
+    }
+    // `reconcileRecoveredShellJobCompletions` (`shell-jobs.mjs:697-750`): the background shells the previous process left running end as
+    // failed and their owners are told, on a Work task beside the start, not on its path.
+    {
+        let exec = b.exec.clone();
+        drop(easyhub_rt::spawn("shell-restart-reconcile", easyhub_rt::TaskClass::Work, async move {
+            let alive = |pid: u32| easyhub_core_session::session::agent_registry::restart::ProcessProbe::alive(&crate::os_probe::OsProbe, u64::from(pid));
+            exec.reconcile_lost_jobs(&alive).await;
+        }));
+    }
+    // The maintenance pass's deadline timer: a worker row leaves the index when its reap deadline comes, not at the next agent event.
+    drop(easyhub_rt::spawn(
+        "agent-row-deadlines",
+        easyhub_rt::TaskClass::Work,
+        easyhub_core_session::session::agent_registry::AgentRegistry::keep_deadlines(Arc::downgrade(&agent_registry)),
+    ));
+    // The directory's `ThreadState` + `ThreadMessages` (`thread/header/read|patch`, messages): the memory recall source, the rooms' `DirectorySessions`, the prompt reroot and the workspace host share it.
+    let threads = Arc::new(easyhub_core_session::session::thread_state::SessionThreads::new(directory.clone()));
+    // flip-ce-13 + run-host-41: the pool's production inputs. `liveness` is the map the runs write; `ShellJobs` answers `waitedJobSilence` and the awaited
+    // owners over the whole job table (Node's task registry is process-wide, so no filter by loaded sessions). The pool is read by `AgentHomeService`.
+    let shell_jobs = Arc::new(easyhub_core::run_host::shell_jobs::ShellJobs(b.exec.clone()));
+    late_agent_status
+        .bind(Arc::new(easyhub_core_session::session::agent_registry::status_rows::AgentToolStatus::new(
+            agent_registry.clone(),
+            job_board.clone(),
+            directory.clone(),
+            shell_jobs.clone(),
+            clock.clone(),
+        )))
+        .map_err(ComposeError::AlreadyBound)?;
+    let agent_pool = Arc::new(easyhub_core_agents::agents::AgentPool::new(
+        Arc::new(easyhub_core::run_host::pool_inputs::RegistryPoolStore::new(agent_registry.clone(), directory.clone())),
+        Arc::new(easyhub_core::run_host::pool_inputs::DirectoryPoolLive::new(
+            directory.clone(),
+            liveness.clone(),
+            shell_jobs.clone(),
+            clock.clone(),
+            shell_jobs.clone(),
+            easyhub_core::run_host::group_usage_tokens::GroupUsageTokens::new(
+                ledger_source.clone(),
+                Arc::new({
+                    let activity = activity.clone();
+                    move || activity.everyone()
+                }),
+            ),
+            b.env.clone(),
+        )),
+    ));
+    // The `agentPool` section: the rows `agent/pool/list` answers, re-listed on every agent status signal (the pool is shared with `AgentHomeService`, whose idle stamps it keeps).
+    easyhub_core_agents::agents::pool_section::spawn_pool_section(
+        agent_pool.clone(),
+        activity.changed(),
+        Arc::new(PoolTap { inner: state.publisher.clone(), pool: agent_pool.clone(), input: notifier_input.clone() }),
+        b.cancel.clone(),
+    );
+    // ---- 10b. the post-directory domain stage: the two seams that read the directory ----
+    let composed = compose_domains_post(
+        &domain_inputs,
+        PostSeams {
+            session_attachments: Arc::new(easyhub_core_session::session::attachments::DesktopAttachmentHost::new(directory.clone(), blobs.clone(), &b.tokens)),
+            // The import service moves into this stage (follow-up after wp-svc-misc-26/28/29): plain build order, no late cell.
+            import_sessions: Arc::new(easyhub_core_session::session::import_sessions::DirectoryImportSessions::new(
+                directory.clone(),
+                Arc::new(catalog_index.clone()),
+                route_context.clone(),
+                clock.clone(),
+                session_search.clone(),
+            )),
+            doctor: crate::domain_seams::doctor::DaemonDoctorHost::new(crate::domain_seams::doctor::DoctorInputs {
+                data_dir: b.data_dir.clone(),
+                package_root: b.package_root.clone(),
+                runtime: crate::domain_seams::doctor::ScriptRuntime { program: b.js_runtime.program.clone(), electron: b.js_runtime.electron },
+                io: b.tokens.interactive_io,
+                providers: provider_setup.clone(),
+                routes: config_hosts.clone(),
+                channel_runtime: channel_runtime.clone(),
+                channel_admin: channel_admin.clone(),
+                hooks: hook_status.clone(),
+                bridge: bridges.clone(),
+                live: live_surface.clone(),
+            }),
+        },
+        pre,
+    )
+    .await
+    .map_err(ComposeError::ComposeDomains)?;
+    boot.boot_mark("domains-composed");
+
+    // ---- 11. register every service (registration-inventory.md); no `MockDomain`: what nobody claims is `ComposeError::Unclaimed` ----
+    let mut builder = easyhub_core_domains::domains::DomainsBuilder::new();
+    for service in composed.services.iter().chain(mcp.services.iter()) {
+        builder.register(service.clone())?;
+    }
+    // The workspace (fs, lsp, project*, search, transfer, git/review parts) and the document preview.
+    let workspace = easyhub_workspace::service::WorkspaceService::new(easyhub_workspace::service::Deps {
+        lanes: easyhub_workspace::lanes::Lanes {
+            interactive: b.tokens.interactive_io,
+            durability: b.tokens.durability_io,
+            maintenance: b.tokens.maintenance_io,
+            cpu_bulk: b.tokens.cpu_bulk,
+        },
+        feeds: b.scoped_feeds.clone(),
+        processes: b.process_manager.clone(),
+        tracked: Arc::new(easyhub_scm::tracked::GixTrackedFiles::new(b.tokens.maintenance_io)),
+        state: b.core_state.clone(),
+        recovery_dir: b.data_dir.join(easyhub_workspace::recovery::JOURNALS_DIR),
+        user_data_dir: b.user_data_dir.clone(),
+        sources: composed.transfer_sources.clone(),
+        code_graph: Some(Arc::new(easyhub_tools::code_graph::WorkspaceCodeGraph::new(code_graph.clone()))), // code-graph-adapter-1: the SAME `Arc<CodeGraphTool>` the pool registers
+        turn_review: Some(turn_review.clone() as Arc<dyn easyhub_core_api::turn_review::TurnReviewApi>),
+        releases: folder_releases.clone(),
+        upload_chunk_bytes: b.limits.max_blob_put_chunk_bytes,
+        secret_folders: vec![easyhub_home.clone(), b.data_dir.clone()],
+    })
+    .map_err(ComposeError::Workspace)?;
+    reuses.bind_watcher(workspace.watcher());
+    workspace.spawn_idle_sweeper(); // abandoned uploads go at their idle deadline, as Node's per-upload timer
+    workspace.set_task_folder(workspace_task_folder);
+    workspace.set_user_markdown_view({
+        let config = config.clone();
+        Arc::new(move || config.markdown_default_view())
+    });
+    // A paired phone's one-file grants (SPEC.md R44, DS 4.7): held per paired credential, and a conversation that left the
+    // catalog ends its grants (Node's `sessionRemoved`).
+    let phone_grants = Arc::new(easyhub_workspace::grants::GrantStore::new(
+        Arc::new(easyhub_workspace::transfer::SystemClock),
+        Arc::new(CatalogSessions {
+            sessions: Arc::new(catalog_index.clone()),
+            media: Arc::new(easyhub_services::media::MediaStore::new(&b.data_dir, b.tokens.durability_io)),
+        }),
+    ));
+    thread_deletions
+        .on_gone({
+            let (workspace, input) = (workspace.clone(), notifier_input.clone());
+            Arc::new(move |session: &str| {
+                workspace.session_removed(session);
+                if let Some(input) = input.get() {
+                    input.row_gone(session);
+                }
+            })
+        })
+        .map_err(|()| ComposeError::AlreadyBound("thread deletions"))?;
+    workspace.set_host(b.host.clone());
+    workspace.set_phone_grants(phone_grants.clone(), crate::domain_seams::remote::phone_credential(built_remote.registry.clone()));
+    // The relay media lane's sources: the gallery, a phone's download leases and its project-file preview leases.
+    built_remote.runtime.set_media_sources(Arc::new(crate::compose_media_lease::WorkspaceMediaSources::new(workspace.clone(), media_service.clone())));
+    // s1-ws-wire: the desktop file grants and the core page server (`projectFs/grant/*`, `projectFs/localPage/*`).
+    crate::compose_desktop_files::compose_desktop_files(&workspace, &b.data_dir);
+    // An unpair ends the device's grants, transfers and browser streams at once and, once the relay confirmed it, its notification
+    // preferences. The live view is composed below and fills its slot then.
+    let live_view_slot: Arc<std::sync::OnceLock<std::sync::Weak<crate::live_view::LiveViewService>>> = Arc::default();
+    built_remote
+        .events
+        .bind(Arc::new(crate::domain_seams::remote::PairedDeviceCleanup {
+            grants: phone_grants.clone(),
+            registry: built_remote.registry.clone(),
+            end_transfers: {
+                let workspace = workspace.clone();
+                Arc::new(move |owner| workspace.revoke_device(owner))
+            },
+            end_downloads: {
+                let workspace = workspace.clone();
+                Arc::new(move || workspace.revoke_all_downloads())
+            },
+            config: config.clone(),
+            live_view: live_view_slot.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("device cleanup"))?;
+    builder.register(workspace.clone() as Arc<dyn easyhub_core_api::service::DomainService>)?;
+    builder.register(Arc::new(easyhub_core_domains::domains::migrate_profile::MigrateProfileService::new(
+        b.data_dir.clone(),
+        easyhub_home.clone(),
+        b.user_data_dir.clone(),
+        config.clone(),
+        &b.tokens,
+    )))?; // `migrate/profile/*`
+    builder.register(Arc::new(easyhub_core_domains::domains::desktop_residual::DesktopResidualService::new(
+        Arc::new(easyhub_core_session::session::attachments::DesktopAttachmentHost::new(directory.clone(), blobs.clone(), &b.tokens)),
+        &b.tokens,
+    )))?; // `desktop/link/*`, `desktop/attachment/*`, `desktop/workflowConfig/read`, `desktop/fonts/list`
+    builder.register(Arc::new(easyhub_core_domains::domains::desktop_residual_b::DesktopResidualBService::new(
+        Arc::new(easyhub_core_session::session::attachments::DesktopAttachmentHost::new(directory.clone(), blobs.clone(), &b.tokens)),
+        Arc::new(easyhub_exthost::ExtImageCodec::new(b.ext_host.clone())),
+        &b.tokens,
+        b.data_dir.clone(),
+    )))?; // `desktop/localLink/open`, `desktop/attachment/write|thumbnail`, `desktop/launchVersion/*`, `desktop/modelBootstrap/read`, `desktop/nativeToolCache/gc`, `desktop/userFile/write`, `desktop/computer/inputAccess/request`
+    // `desktopPet/state/*`: the pet's stored settings at `<D>/desktop/desktop-pet.json`; the first read copies the recorded Electron
+    // profile's file there (create-only, the old file kept); a write is announced as `desktopPet/state/changed` on the app feed.
+    builder.register(Arc::new(easyhub_core_domains::domains::desktop_pet::DesktopPetService::new(
+        b.data_dir.clone(),
+        {
+            let data_dir = b.data_dir.clone();
+            Arc::new(move || easyhub_core_domains::domains::migrate_profile::recorded_profile_dir(&data_dir))
+        },
+        {
+            let config = config.clone();
+            Arc::new(move |prefs: &easyhub_app_protocol::v2::desktop_pet::DesktopPetPrefs| {
+                let params = easyhub_app_protocol::v2::desktop_pet::DesktopPetStateChangedParams { prefs: prefs.clone() };
+                if let Ok(params) = serde_json::to_value(params) {
+                    config.announce("desktopPet/state/changed", params);
+                }
+            })
+        },
+        &b.tokens,
+    )))?;
+    // A phone's pages: a registered project's entry or its device's granted file (the workspace's catalog and grant
+    // store), or a visualize pane's own file (the tabs the desktop set).
+    let page_documents = Arc::new(
+        easyhub_exthost::DocumentService::new(b.ext_host.clone(), b.user_data_dir.to_string_lossy().into_owned())
+            .with_relay_scope(Arc::new(crate::domain_seams::relay_files::WorkspaceRelayFiles(workspace.clone())), visualize_panes.clone()),
+    );
+    // A phone's reads of a visualize pane (`visualize/command`): its files through the workspace, its pages through this service.
+    visualize_panes.bind_files(Arc::new(crate::domain_seams::relay_files::WorkspacePaneFiles(workspace.clone())));
+    visualize_panes.bind_pages(page_documents.clone());
+    builder.register(page_documents)?;
+    builder.register(secret.service.clone())?; // `approval/provideSecret`: the same `SecretSlots` as `SecretFill`
+    builder.register(Arc::new(easyhub_core_session::session::secret_input::HumanOnlyService::new(human_only)))?; // `host/humanOnly/*`: the desktop's holds on the one human-only lock
+    builder.register(Arc::new(crate::takeover_port::TakeoverReadyService::new(takeover.clone()).with_secret_slots(secret.slots.clone())))?; // `takeover/ready`: the takeover card and the sign-in window ask whether the person may act
+    builder.register(Arc::new(crate::statusline_port::StatuslineService::new(
+        b.data_dir.clone(),
+        crate::statusline_port::StatuslineService::claude_config_dir(&|name| (b.env)(name).map(std::ffi::OsString::from), std::env::home_dir()),
+        b.catalog.clone(),
+        gateway_usage.clone(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |elapsed| elapsed.as_millis() as f64),
+        b.tokens.interactive_io,
+    )))?; // `statusline/read`: the footer's route status and limits (the one `GatewayUsage` the route spend is shared with)
+    builder.register(Arc::new(easyhub_tools::orch::status::ToolsService::new(tool_surface.clone())))?; // `tools/*`
+    let scm_service = easyhub_scm::service::ScmService::new(
+        scm.clone(),
+        b.scoped_feeds.clone(),
+        state.publisher.clone(),
+        Arc::new(easyhub_core_config::config::seams::ConfigFeatureGate::new(config.clone())),
+        turn_review.clone(), // `review/diff/get` of a turn or session: Node's turn-review reads
+        Arc::new(crate::compose_domains::HeaderCwds(late_headers.clone())),
+    );
+    scm_service.watch_folders(core_watcher.clone(), &git_watch_sink); // each `git/watch` follows its work tree on the core's one watcher
+    // A completed Git install is the change signal of `toolModules.git`'s local Git: the host tick has the section read it again.
+    scm_service.on_git_installed({
+        let tick = b.models.tick.clone();
+        Arc::new(move || tick.bump())
+    });
+    builder.register(Arc::new(easyhub_scm::service::ScmHandle(scm_service.clone())))?;
+    // PC access: the one secure-desktop installer over the bridge executable (Node: `secureDesktopExePath`: `native-tools/` of the package, else the crate's release build).
+    let secure_desktop_exe = {
+        let exists = easyhub_core::run_host::native_tools::FileServiceExists { files: b.files.clone(), lane: b.tokens.interactive_io };
+        let packaged = b.package_root.join("native-tools").join("easyhub-secure-desktop.exe");
+        if easyhub_core::run_host::native_tools::PathExists::exists(&exists, &packaged).await {
+            packaged
+        } else {
+            b.package_root.join("native").join("easyhub-secure-desktop").join("target").join("release").join("easyhub-secure-desktop.exe")
+        }
+    };
+    // PC access is built before remote access: an unpair runs in its queue (g25-fu-x) and the runtime's events reach it.
+    // The phone's screen control installs the secure-desktop helper through the same installer instance (one admin action at a time).
+    let (pc_installer, pc_helper) = crate::compose_screen::installer(secure_desktop_exe);
+    let pc_access = Arc::new(easyhub_core_domains::domains::pc_access::PcAccessService::new(
+        pc_installer,
+        Arc::new(easyhub_core_domains::domains::pc_access::RuntimeRoster(built_remote.runtime.clone())),
+    ));
+    // A delivered controller key is enrolled (delegated, no prompt) and an owed revocation is revoked: REMOTE_CONTROLLER_KEY_DELIVERED_EVENT / REMOTE_CONTROLLER_KEYS_OWED_EVENT of the desktop.
+    built_remote.events.bind_pc_access(pc_access.clone()).map_err(|_| ComposeError::AlreadyBound("PC access events"))?;
+    // The relay's refusal of an oversize frame is announced on the app feed as ui/relayPayloadRefused {bytes, limit} (Node's relay-payload-refused).
+    let app_announcer = config.clone();
+    built_remote
+        .events
+        .bind_app_feed(Arc::new(move |method, params| app_announcer.announce(method, params)))
+        .map_err(|_| ComposeError::AlreadyBound("app feed of the remote events"))?;
+    built_remote.events.bind_log(b.log.line_log()).map_err(|_| ComposeError::AlreadyBound("daemon log of the remote events"))?;
+    builder.register(Arc::new(
+        easyhub_core_domains::domains::remote_access::RemoteAccessService::new(
+            built_remote.runtime.clone(),
+            built_remote.registry.clone(),
+            domain_inputs.scopes.scopes("remoteAccess").map_err(ComposeError::ComposeDomains)?,
+        )
+        .with_pc_access(pc_access.clone()),
+    ))?;
+    builder.register(pc_access.clone())?;
+    // computer/userControl (the Computer Use pill), computer/pointerReleased and dev/computer/run (s3-13, g25-fu-cu-b: a `test-hooks`
+    // build started with EASYHUBD_TEST_HOOKS=1 serves the harness over the pool; the name stays in SERVICE_PENDING: an ordinary start
+    // registers nothing for it).
+    computer.register(&mut builder)?;
+    // s3-bridge-core: `computer/bridge/run|abort`, only where a computer pool exists (the names stay in SERVICE_PENDING for a start without one).
+    if let Some(pool) = &computer_pool {
+        builder.register(Arc::new(easyhub_tools::desktop::computer_bridge_run::ComputerBridgeRun::new(
+            Arc::new(crate::compose_computer_bridge::PoolBridgeHost(pool.clone())),
+            Arc::new(crate::compose_computer_bridge::FillBridgeSecrets { fill: fill.clone(), redactor: redactor.clone() }),
+            Arc::new(crate::compose_computer_bridge::RegistryBridgeSavedLogins(saved_logins.clone())),
+            Arc::new(crate::compose_computer::CoreComputerBlobs::new(blobs.clone(), b.tokens.interactive_io)),
+            bridge_fill_turns.clone(),
+        )))?;
+    }
+    builder.register(screen.clone())?;
+    builder.register(Arc::new(easyhub_core_domains::notify::timeline::ConnectionTimeline::new(built_remote.registry.clone(), {
+        let log = b.log.clone();
+        Arc::new(move |line: &str| log.console("info", line))
+    })))?;
+    builder.register(Arc::new(easyhub_core_domains::notify::service::NotifyService::new(
+        notify_engine.clone(),
+        audience.clone(),
+        b.host.clone(),
+        push_sink.clone(),
+        domain_inputs.scopes.scopes("notify").map_err(ComposeError::ComposeDomains)?,
+    )))?;
+    // process/* and terminal/* over the one manager and feeds built with the pool; `ui/newTab/created` and `ui/terminalRun/claimed` reach the one `PendingWaits`.
+    builder.register(easyhub_spawn::service::ProcessService::new(b.local_processes.clone(), process_feeds.clone()))?;
+    builder.register(terminal.clone())?;
+    builder.register(Arc::new(pending_waits.clone()))?;
+    // Rooms (spec desktop-services §9, flip-rooms-3/-4/-6/-7/-8): ONE `RoomCalls` over the live rooms is both the `RoomService` runner (`CallsRunner`) and the home delivery's relay
+    // (`MemberRelay`). The republish closures of the daemon port read `RoomSummaries`, which is built after the rooms (a cycle through `ThreadListService`): the late cell `LateRoomSummaries`.
+    let late_room_summaries = Arc::new(crate::late_session::LateRoomSummaries::default());
+    let rooms = Arc::new(easyhub_core_rooms::rooms::records::Rooms::new(easyhub_core_rooms::rooms::store::StateRoomStore::new(b.core_state.clone())));
+    // Node's one `lastArchiveStamp`, which the host's archive and the rooms' share (`ArchiveStamps`).
+    let archive_stamps: Arc<easyhub_core_session::session::thread_settings::ArchiveStamps> = Arc::default();
+    let room_sessions = Arc::new(
+        easyhub_core::run_host::directory_sessions::DirectorySessions::new(directory.clone(), threads.clone())
+            .with_archive_stamps(archive_stamps.clone())
+            .with_routes(late_route_session.clone()),
+    );
+    boot.boot_mark("before-room-hidden-import");
+    let hidden_import = {
+        let (room_sessions, data_dir, io) = (room_sessions.clone(), b.data_dir.clone(), b.tokens.interactive_io);
+        async move {
+            if let Err(error) = room_sessions.import_node_hidden(data_dir, io).await {
+                tracing::warn!("[session-hidden] the Node daemon's hidden set was not imported: {error:?}");
+            }
+        }
+    };
+    // The import reads and marks each hidden session, and a session owed its rows answers once its repair ends: while the
+    // index owes projections it runs behind the serving core. Cut off, it runs again at the next start.
+    if catalog_index.owes_projection() {
+        let log = b.log.clone();
+        drop(easyhub_rt::spawn("room-hidden-import", easyhub_rt::TaskClass::Work, async move {
+            hidden_import.await;
+            log.boot_mark("room-hidden-import-attempted");
+        }));
+    } else {
+        hidden_import.await;
+        boot.boot_mark("room-hidden-import-attempted");
+    }
+    // Node's supervisor step logs one line per step with `process.stderr.write` (`room-supervisor-completion.mjs` default `log`): the daemon's raw stderr.
+    let maintainer = Arc::new(easyhub_core_rooms::rooms::maintainer::RouteMaintainer::new(
+        Arc::new(easyhub_core::run_host::summary_routes::SummaryRoutes::new(
+            summaries.host(&easyhub_core_api::ids::ThreadId::from("room-supervisor"), &easyhub_store::schema::record::Header::new()),
+        )),
+        {
+            let log = b.log.clone();
+            Arc::new(move |chunk: &str| log.raw(chunk))
+        },
+    ));
+    // Node's rooms log (`agent-rooms.ts:190`) is `console.warn("[easyhub-rooms] <line>")` in the desktop main process. Rooms live in the core (spec §9), so it is the
+    // daemon's `console.warn`, which `installRedirect` (`daemon.mjs:844`) writes as `[<ISO>] [console.warn] [easyhub-rooms] <line>`: `console_warn_sink()` (wp-ai-svc-35), no `[daemon]` tag.
+    let room_log: Arc<dyn Fn(&str) + Send + Sync> = {
+        let warn = b.log.console_warn_sink();
+        Arc::new(move |line| warn(&format!("[easyhub-rooms] {line}")))
+    };
+    let room_approvals = Arc::new(easyhub_core::run_host::room_approvals::SessionRoomApprovals::new(directory.clone(), handoff_hub.clone())); // its room summaries are bound below, once they exist
+    let live_rooms = easyhub_core_rooms::rooms::live::LiveRooms::new(
+        rooms.clone(),
+        easyhub_core_rooms::rooms::live::RoomPorts {
+            // `DirectoryRoomDaemon` (flip-rooms-6): the log's rows, the members' turns and snapshots, abort; `republish` / `republish_catalog` are the summaries'.
+            daemon: Arc::new(easyhub_core::run_host::room_daemon::DirectoryRoomDaemon::new(directory.clone(), {
+                let summaries = late_room_summaries.clone();
+                Arc::new(move || summaries.republish())
+            })),
+            approvals: room_approvals.clone(),
+            labels: Arc::new(easyhub_core::run_host::room_labels::DefinitionLabels::new(definition_names.clone())), // flip-rooms-7
+            files: Arc::new(easyhub_core::run_host::room_files::SessionFiles::new(
+                // flip-rooms-8
+                directory.clone(),
+                b.tokens.durability_io,
+                b.data_dir.clone(),
+                easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+                documents.clone(),
+                room_log.clone(),
+            )),
+            sessions: room_sessions.clone(),
+            catalog: agents.clone(),
+            maintainer: maintainer.clone(),
+            preview: Arc::new(|text: &str| easyhub_core_rooms::rooms::preview::plain_preview_text(text)), // flip-rooms-9
+            log: room_log.clone(),
+            now: now_ms.clone(),
+        },
+    );
+    let room_calls = easyhub_core_rooms::rooms::calls::RoomCalls::new(
+        Arc::new(easyhub_core_rooms::rooms::exchange_run::ExchangeRunner::new(live_rooms.clone())),
+        room_log.clone(),
+    );
+    let _ = late_live_rooms.set(Arc::downgrade(&live_rooms));
+    live_rooms.bind_relays(Arc::new({
+        let calls = Arc::downgrade(&room_calls);
+        move |room: &str, error: &str| {
+            if let Some(calls) = calls.upgrade() {
+                calls.fail_relays(room, error)
+            }
+        }
+    }));
+    let room_runner = Arc::new(easyhub_core_rooms::rooms::runner::CallsRunner::new(room_calls.clone(), live_rooms.clone()));
+    late_room_members.bind(&live_rooms).map_err(|_| ComposeError::AlreadyBound("room members"))?;
+    late_room_members
+        .bind_stop(Arc::new({
+            let calls = Arc::downgrade(&room_calls);
+            move |room: &str| match calls.upgrade() {
+                Some(calls) => calls.stop_ticket(room).into_parts(),
+                None => (false, Box::pin(async { Ok(()) }) as easyhub_core_rooms::rooms::calls::StopSaved),
+            }
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("room stop"))?;
+    // The thread list with the room rows, and the room summaries over it (wp-session-32).
+    let room_rows: Arc<dyn easyhub_core_session::session::thread_list::ListRooms> =
+        Arc::new(easyhub_core::run_host::room_list::RoomListRows::new(rooms.clone(), room_runner.clone(), definition_names.clone()));
+    // `BotWork` (also the report host's bot-work registry): its `on_change` republishes the session's row (flip-agent-worlds-7), through a cell bound once the list service exists.
+    let bot_summaries = easyhub_core::run_host::bot_work_summaries::BotWorkSummaries::new();
+    let bot_work = Arc::new(easyhub_services::task_reports::host::BotWork::new({
+        let summaries = bot_summaries.clone();
+        Arc::new(move |session: &str| summaries.changed(session))
+    }));
+    let list_overlay = Arc::new(easyhub_core_session::session::thread_list::LiveListOverlay::new(directory.clone(), bot_work.clone())); // wp-session-37: the overlay reads the directory's handles and `bot_work.by_session()`
+    let catalog_handle = Arc::new(catalog_index.clone()); // the handle the idle sweep and the heartbeat's catalog read (Node listSessionCatalog)
+    late_listing
+        .bind(Arc::new(easyhub_core::run_host::tool_pool::session_control::StoreListing::new(
+            catalog_handle.clone(),
+            list_overlay.clone(),
+            directory.clone(),
+            agent_pool.clone(),
+            now_ms.clone(),
+        )))
+        .map_err(ComposeError::AlreadyBound)?;
+    let thread_list =
+        Arc::new(easyhub_core_session::session::thread_list::ThreadListService::new(catalog_handle.clone(), list_overlay.clone(), room_rows, agents.clone()));
+    thread_list.fence(store_threads.clone()); // a list is never older than a write whose reply or notification has gone out
+    late_list_catalog.bind(thread_list.clone()).map_err(|_| ComposeError::AlreadyBound("session list catalog"))?;
+    // A session counts as seen when a published catalog lists it (Node's seenSessions); the downloads of one that leaves the catalog end in the
+    // step its `thread/deleted` is published (`ThreadDeletions`).
+    thread_list.observe(phone_grants.clone());
+    thread_list.on_row(Arc::new({
+        let input = notifier_input.clone();
+        move |row: &easyhub_protocol::ThreadSummary| {
+            if let Some(input) = input.get() {
+                input.row(row.clone());
+            }
+        }
+    }));
+    // Subscribe before seeding persisted idle sessions; announce() only covers later changes.
+    // Composition has not started serving requests yet, so the initial rows precede live client work.
+    boot.boot_mark("before-notifier-catalog-seed");
+    let seed = {
+        let (thread_list, input, log) = (thread_list.clone(), session_notifier.input(), b.log.line_log());
+        async move {
+            let mut notification_cursor: Option<String> = None;
+            loop {
+                let page = match thread_list.summaries_page(notification_cursor.clone(), 256).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        log(&format!("[easyhub-turn-notification] initial catalog failed: {error}"));
+                        break;
+                    }
+                };
+                for summary in page.rows {
+                    input.row(summary);
+                }
+                for (id, error) in page.failed {
+                    log(&format!("[easyhub-turn-notification] initial row {} failed: {error}", id.as_str()));
+                }
+                let next = page.next;
+                if next.is_none() {
+                    break;
+                }
+                if next == notification_cursor {
+                    log("[easyhub-turn-notification] initial catalog cursor did not advance");
+                    break;
+                }
+                notification_cursor = next;
+            }
+        }
+    };
+    // A page of the catalog rests on every session: while the index still owes projections (a rebuild, the repairs of a
+    // start) it waits for them all, and the start does not wait with it. The seed then runs behind the serving core, once
+    // the catalog is whole; the rows the repairs write meanwhile reach the notifier as any other row change does.
+    if catalog_index.owes_projection() {
+        let log = b.log.clone();
+        drop(easyhub_rt::spawn("notifier-catalog-seed", easyhub_rt::TaskClass::Work, async move {
+            seed.await;
+            log.boot_mark("notifier-catalog-seed-ended");
+        }));
+    } else {
+        seed.await;
+        boot.boot_mark("notifier-catalog-seed-ended");
+    }
+    let heartbeat = easyhub_core::run_host::heartbeat_parts::production_heartbeat(easyhub_core::run_host::heartbeat_parts::HeartbeatHolds {
+        clock: channel_clock.clone(),
+        store: heartbeat_store.clone(),
+        activity: user_activity.clone(),
+        settings: easyhub_core_config::config::Settings::with_process_env(config.clone(), settings_effects.clone()),
+        agents: routine_agents.clone(),
+        directory: directory.clone(),
+        summaries: summaries.clone(),
+        delivery: home_delivery.clone(),
+        catalog: Arc::new(easyhub_core_session::session::heartbeat_catalog::StoredSessionCatalog::new(catalog_handle.clone(), list_overlay.clone())),
+        held: held_requests.clone(),
+        records: routine_records.clone(),
+        routines: routines.clone(),
+        wake_host: Arc::new(easyhub_core_session::session::heartbeat_host::SessionWakeHost::new(
+            directory.clone(),
+            session_close.clone(),
+            route_context.clone(),
+            home_delivery.clone(),
+        )),
+        marks: heartbeats.clone(),
+    });
+    bot_summaries.bind(thread_list.clone(), b.sections.clone()).map_err(|_| ComposeError::AlreadyBound("bot work summaries"))?;
+    // The index writer's row writes reach the app feed: `thread/started`, `thread/summary/updated`, `thread/deleted` (Node's roster push).
+    let room_publication = easyhub_core::run_host::room_publication::wire(
+        thread_list.clone(),
+        b.sections.clone(),
+        thread_deletions.clone(),
+        agents.clone(),
+        &catalog_index,
+        directory.clone(),
+        room_sessions.clone(),
+    )
+    .map_err(|_| ComposeError::AlreadyBound("thread edges"))?;
+    let (room_summaries, room_host) = (room_publication.summaries, room_publication.host);
+    // A call that answers after its session's row is on the app feed waits for the index's projection, then the edge it reported.
+    let rows_published: Arc<dyn easyhub_core_session::session::thread_edges::RowsPublished> =
+        Arc::new(easyhub_core_session::session::thread_edges::IndexRowsPublished { fence: store_threads.clone(), edges: room_publication.edges });
+    late_room_summaries.bind(room_summaries.clone()).map_err(|_| ComposeError::AlreadyBound("room summaries"))?;
+    room_approvals.bind_summaries(room_summaries.clone()).map_err(|_| ComposeError::AlreadyBound("room approvals summaries"))?;
+    // The rooms' first load (`agent-rooms.ts:353-362` `ready`), which every room call, a member forgotten and a member's relay await first: the rooms
+    // are hosted and members whose definition is proven deleted leave (`pruneDeleted`). A failed one is forgotten; the next caller loads again.
+    let rooms_ready = easyhub_core_rooms::rooms::ready::RoomsReady::new();
+    // The room ports a deleted agent leaves (the agent deletion's below, and the rooms' first load's).
+    let home_rooms = Arc::new(easyhub_core_rooms::rooms::sessions::SessionHomePorts::new(
+        mcp.agents.clone(),
+        room_sessions.clone(),
+        rooms.clone(),
+        room_host.clone(),
+        room_runner.clone(),
+        rooms_ready.clone(),
+    ));
+    rooms_ready
+        .bind({
+            let (live, rooms, homes, log) = (live_rooms.clone(), rooms.clone(), Arc::downgrade(&home_rooms), room_log.clone());
+            let sessions = b.cutover.as_ref().map(|cutover| cutover.sessions_bound.clone());
+            let closing = close_requested.clone();
+            move || {
+                let (live, rooms, homes, log) = (live.clone(), rooms.clone(), homes.clone(), log.clone());
+                let (sessions, closing) = (sessions.clone(), closing.clone());
+                async move {
+                    if let Some(sessions) = sessions {
+                        tokio::select! {
+                            () = sessions.cancelled() => {}
+                            () = closing.cancelled() => return Err(easyhub_core_rooms::rooms::RoomError::Port("the core is stopping before session migration is ready".into())),
+                        }
+                    }
+                    live.host_loaded(&rooms).await?;
+                    let Some(homes) = homes.upgrade() else { return Ok(()) };
+                    homes.prune_deleted(&*log).await
+                }
+            }
+        })
+        .map_err(ComposeError::AlreadyBound)?;
+    // Start-up `recover` (`agent-rooms.ts:465-480`), started and not awaited (`session-host.ts:430-432`): its failure is logged, not the core's start's.
+    // After the first load, rooms whose exchange a dead process left running are marked interrupted (flip-rooms-4) and the catalog
+    // is republished (`agent-rooms.ts:479`), ahead of the mutations that awaited the same load (`ready::recover`). Those wait for it, so
+    // its pass is bounded: one that does not end in time is the recovery's logged failure, and they go on.
+    drop(easyhub_core_rooms::rooms::ready::recover(
+        rooms.clone(),
+        rooms_ready.clone(),
+        {
+            let (live, rooms, summaries) = (live_rooms.clone(), rooms.clone(), room_summaries.clone());
+            move || async move {
+                live.recover(&rooms).await?;
+                easyhub_rt::time::timeout(ROOM_RECOVERY_REPUBLISH, summaries.republish_now()).await.map_err(|_| {
+                    easyhub_core_rooms::rooms::RoomError::Port(format!(
+                        "the catalog's republish after the rooms' first load did not end within {} s",
+                        ROOM_RECOVERY_REPUBLISH.as_secs()
+                    ))
+                })
+            }
+        },
+        room_log.clone(),
+    ));
+    // The core is the attached room host (`registerAgentRoomHost(host.agentRoomHost())`, desktop-service.ts:788).
+    let room_host_registration = room_hosts.register_host(
+        Arc::new(easyhub_core_rooms::rooms::room_relay::MemberRelay::new(rooms.clone(), room_calls.clone(), rooms_ready.clone())),
+        // `member` / `ask`: a `session` send to a room log (agent-room-messages.ts `addressee`, `acceptAsk`).
+        Some(Arc::new(easyhub_core_rooms::rooms::room_ask::RoomAsks::new(live_rooms.clone(), Arc::new(room_calls.clone()), rooms_ready.clone()))),
+    );
+    builder.register(Arc::new(easyhub_core_rooms::rooms::service::RoomService::new(
+        rooms.clone(),
+        room_host.clone(),
+        room_runner.clone(),
+        domain_inputs.scopes.scopes("room").map_err(ComposeError::ComposeDomains)?,
+        definition_names.clone(),
+        rooms_ready.clone(),
+        // A user's message into a room (`room/send`, the composer's `submitToSession` on a room log).
+        Arc::new(easyhub_core_rooms::rooms::user_send::UserSend::new(rooms.clone(), live_rooms.clone(), room_calls.clone())),
+    )))?;
+    // A room member's tool approval (wp-session-36) is wired through the ports above: `SessionRoomApprovals` is `RoomPorts.approvals` (`answer_member_approval`) and publishes the
+    // decorated view (`RoomSummaries::publish_room`, `thread/roomView/updated`), `DirectoryRoomDaemon::read_snapshot` carries `member_approval` as the snapshot's `toolApproval`, and
+    // `late_room_members` hands a resolved approval back to the rooms. A client answers the member's request as the response to its server request (P §8.3), not through a room method.
+    // The workspaces (wp-session-32): the project registry is the concrete `WorkspaceService`; `ProjectConnectors` and the agent connector API share ONE
+    // `ConnectorCatalog`; `SessionWorkspaces` is one value for the project service, the thread scm service, `ThreadSettingsParts` and the git tool.
+    let project_registry: Arc<dyn easyhub_core_session::project::service::Registry> = workspace.clone();
+    let connector_catalog: Arc<dyn easyhub_core_agents::agents::connector_api::ConnectorCatalog> =
+        Arc::new(easyhub_core_agents::agents::connector_api::McpConnectors::new(mcp.mcp_domain.clone(), connector_policy.clone()));
+    let project_connectors = easyhub_core_session::project::connectors::ProjectConnectors::new(
+        project_registry.clone(),
+        connector_catalog.clone(),
+        &b.data_dir,
+        easyhub_mcp::permissions::PolicyIo { maintenance: b.tokens.maintenance_io, interactive: b.tokens.interactive_io, durability: b.tokens.durability_io },
+    );
+    // The agent and project-connector setup actions (`setup-tool/agent-settings-actions.mjs`): the same connector catalog, grant store and project
+    // switches the settings surfaces use; a connector tool's widening asks on the calling turn's approval gate (`GateWidenCards`).
+    agent_settings_actions
+        .bind(Arc::new(easyhub_core_agents::setup::AgentSettingsSetup::new(
+            Arc::new(easyhub_core_agents::agents::AgentConnectors::new(mcp.agents.clone(), connector_catalog.clone())),
+            Arc::new(easyhub_core_agents::agents::AgentPermissions::new(grants.clone())),
+            Arc::new(project_connectors.clone()),
+            Arc::new(easyhub_core_agents::setup::GateWidenCards),
+            grants.clone(),
+        )))
+        .map_err(ComposeError::AlreadyBound)?;
+    let worktree_setup = Arc::new(easyhub_core_session::session::worktree::worktree_setup::WorktreeSetup::new(worktrees.clone(), b.process_manager.clone()));
+    // `SessionWorkspaceHost` needs the `HostRuntime`: the live one over the directory, the agent registry, the shells and the stores (flip-ce-misc rows).
+    let host_runtime: Arc<dyn easyhub_core_session::session::worktree::worktree_host_impl::HostRuntime> =
+        Arc::new(crate::host_runtime_draft::LiveHostRuntime {
+            directory: directory.clone(),
+            shells: b.shell_control.clone(),
+            registry: agent_registry.clone(),
+            callers: mcp.callers.clone(),
+            reuses: path.reuses.clone(),
+            read_state: read_state.clone(),
+            durability: b.tokens.durability_io,
+            prompt_reroot: easyhub_core_session::session::worktree::PromptReroot::new(directory.clone(), threads.clone())
+                .with_surface(surface_generation.clone()),
+            user_cwd: easyhub_core_session::session::UserCwd::new(b.data_dir.clone(), b.tokens.interactive_io),
+            board: job_board.clone(),
+            stored: easyhub_core_session::session::worktree::worktree_consumers::StoredConsumers::new(stored_sessions.clone()),
+            core_memory: core_memory.clone(),
+            prompt_io,
+            probes: startup_probes.clone(),
+            observed: startup_observed.clone(),
+            facts: prompt_facts.clone(),
+            instruction_files: Arc::new({
+                let config = config.clone();
+                move || prompt_config_slice(&config.full())["instructionFiles"].clone()
+            }),
+            config: config.clone(),
+        });
+    let workspaces = easyhub_core_session::session::worktree::SessionWorkspaces::new(
+        worktrees.clone(),
+        worktree_sessions.clone(),
+        {
+            let ids = live_ids.clone();
+            Arc::new(move || ids().into_iter().collect())
+        },
+        Arc::new(easyhub_core_config::config::ConfigWorktreeSettings::new(config.clone())),
+        Arc::new(easyhub_core_session::session::worktree::worktree_host_impl::SessionWorkspaceHost::new(
+            directory.clone(),
+            threads.clone(),
+            host_runtime,
+            worktree_setup.clone(),
+        )),
+        easyhub_core_session::session::worktree::AdmissionGate::new(),
+    );
+    late_workspaces.bind(Arc::new(workspaces.clone())).map_err(|_| ComposeError::AlreadyBound("session workspaces"))?;
+    let resolver = Arc::new(crate::project_workspaces::SessionProjectWorkspaces::new(
+        Arc::new(easyhub_core_session::session::thread_settings::WorkspaceFolders::new(workspace.clone(), session_lanes())),
+        worktrees.clone(),
+    ));
+    // `project/directory` and `project/touch` take a managed worktree path as Node's `projectScope` does: the one resolver.
+    workspace.set_managed_projects(resolver.clone());
+    project_workspaces.bind(resolver).map_err(|_| ComposeError::AlreadyBound("project workspaces"))?;
+    late_turn_admission.bind(Arc::new(workspaces.clone())).map_err(ComposeError::AlreadyBound)?;
+    late_live_workspace.bind(Arc::new(workspaces.clone())).map_err(ComposeError::AlreadyBound)?;
+
+    // ---- the agent tool (flip-agent-worlds chain, landed at 51e73b496): `assemble(AgentParts{..})`, after the session workspaces (`AgentParts.spawn_admission`) ----
+    let default_cwd = startup_cwd.to_string_lossy().into_owned();
+    let session_completions = Arc::new(easyhub_core_session::session::agent_registry::flow::SessionCompletions::new(directory.clone()));
+    let assembled = easyhub_agent::agent_tool::assemble(easyhub_agent::agent_tool::AgentParts {
+        board: job_board.clone(),
+        clock: clock_agent.clone(),
+        registry: agent_registry.clone(),
+        sessions: agent_sessions.clone(),
+        turn_sessions: session_turns.clone(),
+        turns: Arc::new(worker_turns.clone()),
+        reviews: Arc::new(easyhub_core_review::turn_review::seams::AgentTurnReviews::new(turn_review.clone())),
+        events: Arc::new(easyhub_core::run_host::hooks::HookSubagentEvents::new(hook_bus.clone(), {
+            // The session's folder and hook payload fields, as the compaction hooks read them; a session that is not loaded runs hooks in the startup folder with Node's defaults.
+            let (late, startup_cwd) = (late.clone(), startup_cwd.clone());
+            Arc::new(move |session: &str| match late.live_header(session) {
+                Some(header) => (
+                    header.get("cwd").and_then(|v| v.as_str()).filter(|c| !c.is_empty()).map_or_else(|| startup_cwd.clone(), std::path::PathBuf::from),
+                    easyhub_core::run_host::compose_parts::common_of_header(&header),
+                ),
+                None => (startup_cwd.clone(), easyhub_mcp::hook_bus::HookCommon { permission_mode: Some("default".to_owned()), ..Default::default() }),
+            })
+        })),
+        inbox: session_completions.clone(),
+        owner_notify: session_completions.clone(),
+        admission: agent_admission.clone(),
+        starts: Arc::new(easyhub_core_session::session::agent_registry::flow::AgentTaskStarts::default()),
+        workers: Arc::new(easyhub_core_session::session::agent_registry::workers::AgentWorkers::new(
+            directory.clone(),
+            threads.clone(),
+            agent_registry.clone(),
+            shell_jobs.clone(),
+            clock.clone(),
+        )),
+        status_changed: {
+            let activity = activity.clone();
+            Arc::new(move || activity.everyone())
+        },
+        spawn_world: Arc::new(easyhub_core::run_host::agent_spawn_world::DirectorySpawnWorld {
+            config: config.clone(),
+            bots: route_bots.clone(),
+            definitions: mcp.agents.clone(),
+            registry: agent_registry.clone(),
+            sessions: agent_sessions.clone(),
+            directory: directory.clone(),
+            providers: registry.clone(),
+            agents: Some(Arc::new(crate::acp_tools::AgentAdmission(acp_agents.clone()))),
+            windows: Arc::new(easyhub_core::run_host::agent_world::CatalogWindows(b.catalog.clone())),
+            statusline: Arc::new(gateway_routes.clone()),
+            runs: unattended.clone(),
+        }),
+        spawn_admission: Arc::new(workspaces.clone()),
+        send_world: agent_send_world.clone(),
+        terminal_trace: agent_registry.clone(),
+        env: Arc::new(easyhub_core::run_host::agent_inputs::FileEnvironment::new(b.files.clone(), b.tokens.interactive_io, default_cwd.clone())),
+        catalog: Some(Arc::new(easyhub_acp::routes::AgentModelCatalog {
+            inner: Arc::new(easyhub_core::run_host::agent_board::ModelListCatalog {
+                models: model_list.clone(),
+                registry: registry.clone(),
+                bots: route_bots.clone(),
+                agent_state: Arc::new(|_| None),
+            }),
+            agents: acp_agents.clone(),
+            settings: {
+                let config = config.clone();
+                Arc::new(move || config.agent().get("modelSettings").and_then(serde_json::Value::as_object).cloned().unwrap_or_default())
+            },
+        })),
+        scopes: directory.clone(),
+        errors: Arc::new(easyhub_agent::agent_tool::error_text::PlainErrorText),
+        default_cwd,
+        mcp_scope_id: None,
+    });
+    late_agent_port.bind(assembled.port()).map_err(|_| ComposeError::AlreadyBound("agent port"))?;
+    late_worker_wakes.bind(Arc::new(assembled.send.clone())).map_err(|_| ComposeError::AlreadyBound("worker wakes"))?;
+    let agent_runtime = assembled.runtime.clone();
+    // The routine sessions of the channel stack (`LateRoutineSessions`): the spawn flow is the agents the executor runs.
+    routine_sessions
+        .bind(easyhub_core::run_host::routine_host::CoreRoutineSessions::new(
+            directory.clone(),
+            unattended.clone(),
+            Arc::new(assembled.spawn.clone()),
+            attachment_files.clone(),
+            Arc::new(home_delivery.clone()),
+        ))
+        .map_err(|_| ComposeError::AlreadyBound("routine sessions"))?;
+    builder.register(Arc::new(easyhub_core_session::project::service::ProjectService::new(
+        project_registry.clone(),
+        worktrees.clone(),
+        workspaces.clone(),
+        worktree_sessions.clone(),
+        {
+            let ids = live_ids.clone();
+            Arc::new(move || ids().into_iter().collect())
+        },
+        project_connectors,
+        domain_inputs.scopes.scopes("project").map_err(ComposeError::ComposeDomains)?,
+    )))?;
+    let thread_scm = Arc::new(easyhub_core_session::session::worktree::worktree_service::ThreadScmService::new(
+        workspaces.clone(),
+        turn_review.clone(),
+        domain_inputs.scopes.scopes("git").map_err(ComposeError::ComposeDomains)?,
+    ));
+    // The directory's `thread/start` (draft worktree) and `thread/fork` (heir's Project) reach the workspace service and the Projects through this cell.
+    let new_place_folders: Arc<dyn easyhub_core_session::session::thread_settings::ProjectFolders> =
+        Arc::new(easyhub_core_session::session::thread_settings::WorkspaceFolders::new(workspace.clone(), session_lanes()));
+    late_new_place
+        .bind(Arc::new(easyhub_core_session::session::worktree::worktree_service::ScmNewThreadPlace::new(thread_scm.clone(), new_place_folders)))
+        .map_err(ComposeError::AlreadyBound)?;
+    builder.register(thread_scm)?;
+    // `thread/list`: the room rows overlay the stored list (wp-session-32).
+    // (`thread_list` itself is built above, before the room republish that reads it.)
+    builder.register(thread_list.clone())?;
+    // `model/list` (the same `ModelListService` the web-search rows call), with the ACP agents' entries after the catalog's while the feature is on and a CLI is ready.
+    builder.register(Arc::new(easyhub_acp::routes::AgentModelList {
+        inner: model_list.clone(),
+        agents: acp_agents.clone(),
+        settings: {
+            let config = config.clone();
+            Arc::new(move || config.agent().get("modelSettings").and_then(serde_json::Value::as_object).cloned().unwrap_or_default())
+        },
+    }))?;
+    // wp-ai-admin `RouteService` (EffortTuning): the route cell, the adapter the cell's writer applies through (the one bound `late_route_session`), the live route writer
+    // and the follow-the-thread route. `usage` is `ProviderUsageSources` (`StatuslineUsage`), whose api-key lookups need the api-key store and `ApiUsageService`.
+    let usage_sources = easyhub_core_domains::domains::ai_account::usage::sources::ProviderUsageSources::new(
+        oauth_usage.clone(),
+        registry.clone(),
+        account_store.clone(),
+        Arc::new(easyhub_ai::service::api_usage::ApiUsageService::new(
+            Arc::new(easyhub_ai::service::usage_ports::RoutedUsageHttp::following(http_send.clone())), // bare `fetch` follows redirects
+            media_keys.clone(), // the registry's one `ApiKeyStore` (builder_env.keys), never a second one
+            process.vault.clone(),
+            process.env.clone(),
+            credential_io,
+            b.data_dir.clone(),
+            now_ms.clone(),
+        )),
+    );
+    // The boot's scheduleStatuslineUsageWarmup() (session.mjs:125): it prepares the live Main route's OAuth provider and refreshes its usage reading.
+    statusline_warmup
+        .bind(
+            {
+                let main = main_route.clone();
+                Arc::new(move || main.route())
+            },
+            Arc::new(easyhub_core_domains::domains::ai_admin::statusline_warmup::ReadinessPrep {
+                keychain: keychain_live.clone(),
+                config: config.clone(),
+                loaded: loaded_config.clone(),
+                readiness: readiness.clone(),
+            }),
+            usage_sources.clone(),
+            Arc::new(crate::prewarm_world::DaemonWarmupGates { liveness: liveness.clone(), directory: late.clone(), close_requested: close_requested.clone() }),
+        )
+        .map_err(|()| ComposeError::AlreadyBound("statusline usage warm-up"))?;
+    warmup_schedulers.schedule_statusline_usage_warmup();
+    let route_writer = Arc::new(easyhub_core_ports::ports::route_write::LiveRouteWriter {
+        cell: routes.clone(),
+        session: late_route_session.clone(),
+        config: config.clone(),
+        facts: provider_facts.clone(),
+        usage: usage_sources.clone(),
+    });
+    let route_follow =
+        Arc::new(easyhub_core_ports::ports::route::SessionRoutes::new(threads.clone(), threads.clone(), late_route_session.clone(), routes.clone()));
+    // A `route/set` or `fast/set` with no thread acts on the pre-session route (`PRE_SESSION`): there is no session to follow, tune or switch, and
+    // asking the directory for one opened the sessions folder itself as a session (`session-store-open: unexpected entry`).
+    let route_session = Arc::new(easyhub_core_domains::domains::ai_admin::route_set_service::PreSessionAware { inner: route_follow.clone() });
+    let route_service = Arc::new(easyhub_core_domains::domains::ai_admin::route_service::RouteService {
+        config: config.clone(),
+        facts: provider_facts.clone(),
+        // Leaving an agent's route ends the agent's process; an agent's route has no provider usage to read.
+        writer: Arc::new(easyhub_acp::routes::AgentRouteWriter { inner: route_writer, agents: acp_agents.clone() }),
+        session: route_session,
+        models: model_list.clone(),
+        controls: directory.clone(),
+    });
+    // The route a `thread/start` thread begins on is the route service's, and so is the route a thread's runtime boots on (a session
+    // created on its creator's route, a thread resumed from its record). Bound before the recoveries below are spawned: a thread they
+    // open for use before the bind would keep the config's route instead of its record's.
+    late_new_route.bind(route_service.clone()).map_err(|_| ComposeError::AlreadyBound("new thread route"))?;
+    route_setup_actions
+        .bind(Arc::new(easyhub_core_domains::domains::ai_admin::route_actions::RouteActions {
+            writes: Arc::new(easyhub_core_domains::domains::ai_admin::route_actions::ServiceWrites {
+                routes: route_service.clone(),
+                agents: route_setter.clone(),
+            }),
+            sessions: Arc::new(easyhub_core_session::session::route_setup::SessionRouteSetup::new(directory.clone(), route_bots.clone(), route_setup_calls)),
+            callers: mcp.callers.clone(),
+            schema: easyhub_tools::orch::setup_input::input_schema(),
+        }))
+        .map_err(ComposeError::AlreadyBound)?;
+    // The task-report host (`createAgentTaskSessions`): a bot's sends are watched durably in its home's queue, followed to the final answer and reported
+    // there; the watches an earlier process left are re-attached at start. The same `BotWork` the list overlay reads; the `session` tool's send reports through it.
+    {
+        let pending_queue = easyhub_core::run_host::compose_parts::pending_rows(&directory, clock.clone()).queue;
+        let report_host = easyhub_services::task_reports::host::TaskReportHost::new(
+            Arc::new(home_delivery.clone()),
+            Arc::new(easyhub_core::run_host::task_report_store::DirectoryReportSessions {
+                directory: directory.clone(),
+                queue: pending_queue.clone(),
+                completions: session_completions.clone(),
+                lane: b.tokens.durability_io,
+                data_dir: b.data_dir.clone(),
+                scopes: easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+            }),
+            Arc::new(easyhub_core::run_host::task_report_store::DaemonReportAgents {
+                directory: directory.clone(),
+                queue: pending_queue,
+                board: job_board.clone(),
+                pool: agent_pool.clone(),
+                workers: agent_registry.clone(),
+                now_ms: now_ms.clone(),
+            }),
+            bot_work.clone(),
+            Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
+        );
+        let process_token = uuid::Uuid::now_v7().to_string();
+        let tasks = easyhub_services::task_reports::send::TaskSends::new(
+            report_host.clone(),
+            Arc::new(easyhub_core::run_host::tool_pool::session_send::DirectorySubmit(directory.clone())),
+            process_token.clone(),
+            now_ms.clone(),
+        );
+        late_attachments
+            .bind(Arc::new(easyhub_core::run_host::tool_pool::session_attachments::HandoffAttachments {
+                messages: directory.clone(),
+                lane: b.tokens.durability_io,
+                data_dir: b.data_dir.clone(),
+                scopes: easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+            }))
+            .map_err(ComposeError::AlreadyBound)?;
+        let (records, turns) = (agent_registry.clone(), directory.clone());
+        late_send
+            .bind(Arc::new(easyhub_core::run_host::tool_pool::session_send::SessionSend {
+                directory: directory.clone(),
+                tasks,
+                chains: easyhub_core::run_host::tool_pool::session_send::CallerChains {
+                    record: records,
+                    turn: Arc::new(move |id: &str| {
+                        let thread = easyhub_core_api::ids::ThreadId::from(id);
+                        (turns.turn_hop(&thread), turns.turn_bot_chain(&thread))
+                    }),
+                },
+                names: agent_names.clone(),
+                catalog: Arc::new(easyhub_core::run_host::tool_pool::session_send::ModelListRows(model_list.clone())),
+                effort: Arc::new(easyhub_core::run_host::tool_pool::session_send::RouteEffort(route_service.clone())),
+                rebind: Arc::new(easyhub_core::run_host::tool_pool::session_send::SendWorldRebind(agent_send_world.clone())),
+                create: Arc::new(easyhub_core::run_host::tool_pool::session_create::DirectoryCreate {
+                    directory: directory.clone(),
+                    projects: project_list.clone(),
+                    config: config.clone(),
+                    routes: route_context.clone(),
+                    listing: late_listing.clone(),
+                    data_dir: b.data_dir.clone(),
+                    io: b.tokens.interactive_io,
+                }),
+                rooms: room_hosts.clone(),
+                hop_limit: {
+                    let config = config.clone();
+                    Arc::new(move || config.bot_handoff_limit() as u32)
+                },
+            }))
+            .map_err(ComposeError::AlreadyBound)?;
+        late_bot_sources
+            .bind(Arc::new(easyhub_core::run_host::tool_pool::session_bots::LiveBotSources {
+                definitions: mcp.agents.clone(),
+                config: config.clone(),
+                delivery: home_delivery.clone(),
+                held: {
+                    let held = held_requests.clone();
+                    Arc::new(move || held.pending().iter().filter_map(|row| serde_json::to_value(row).ok()).collect())
+                },
+                automation: channel_admin.clone(),
+                overlay: list_overlay.clone(),
+                data_dir: b.data_dir.clone(),
+                io: b.tokens.interactive_io,
+                now_ms: now_ms.clone(),
+            }))
+            .map_err(ComposeError::AlreadyBound)?;
+        // `recoverScheduleResults()` (`daemon.mjs:1221`): the results an earlier process left queued are posted now.
+        let queued_results = home_delivery.clone();
+        drop(easyhub_rt::spawn("routine-results-recover", easyhub_rt::TaskClass::Work, async move {
+            if let Err(error) = queued_results.recover().await {
+                easyhub_rt::node_stderr!("routine results recovery failed: {error}");
+            }
+        }));
+        // `recover()`: every reporting turn an earlier process watched, and every quiet turn of a bot's it owned, re-attached.
+        drop(easyhub_rt::spawn("task-report-recover", easyhub_rt::TaskClass::Work, async move {
+            easyhub_services::task_reports::rearm::recover_task_watches(report_host, &process_token).await;
+        }));
+    }
+    // The control thread's empty Main route follows the config as Node's `adoptFullConfig` does (`syncEmptyMainRoute`).
+    let control_route_sync = route_service.follow_config();
+    // The pick a turn start applies is the follow's (`SessionRoutes::apply_pending`).
+    late_pending_route.bind(route_follow).map_err(|_| ComposeError::AlreadyBound("pending route"))?;
+    chat_routes
+        .bind(Arc::new(easyhub_core_domains::domains::ai_admin::chat_routes::ChatRoutes::new(route_service.clone())))
+        .map_err(|_| ComposeError::AlreadyBound("agent chat routes"))?;
+    // The archive and restore of a session with its sub-agent sessions: the user's (`thread/archive`) and the session auto-retention's.
+    let archive_trees = Arc::new(easyhub_core_session::session::archive_trees::ArchiveTrees::new(
+        directory.clone(),
+        Arc::new(catalog_index.clone()),
+        b.sections.clone(),
+        worktree_maintenance.clone(),
+        archive_stamps.clone(),
+    ));
+    let settings_service =
+        Arc::new(easyhub_core_session::session::thread_settings::ThreadSettings::new(easyhub_core_session::session::thread_settings::ThreadSettingsParts {
+            directory: directory.clone(),
+            workspaces: workspaces.clone(),
+            effort: route_service.clone(), // `impl EffortTuning for RouteService`; the same Arc as `RouteSetService.routes` and `ThreadRouteService`
+            projects: Arc::new(easyhub_core_session::session::thread_settings::WorkspaceFolders::new(workspace.clone(), session_lanes())),
+            trees: archive_trees.clone(),
+            ops: domain_inputs.scopes.scopes("thread").map_err(ComposeError::ComposeDomains)?,
+            surface: surface_generation.clone(),
+            rows: rows_published.clone(),
+        }));
+    // The `session` tool's thread requests: the settings service answers its methods (`thread/setCwd`, the sidebar's), the directory the rest.
+    late_requests
+        .bind(Arc::new(easyhub_core::run_host::tool_pool::session_port::SettingsRequests::new(directory.clone(), settings_service.clone())))
+        .map_err(ComposeError::AlreadyBound)?;
+    builder.register(settings_service)?;
+    // `thread/setWorkflow`, `thread/setOrchestrationMode`, `thread/setOutputStyle`, `thread/switchContext` (`compose-seams.md` "wu-thread-settings", landing wu-thread-settings-3; flip-brief A16): the context switch
+    // closes the thread being left as `deleteSession` does and moves the surface generation with the gauge (`GaugeTarget`, Node's `invalidateContextStatusCache` + `invalidatePreSessionToolSurface`).
+    let thread_settings = Arc::new(easyhub_core_config::workflow::thread_settings::ThreadSettings {
+        workflow: workflow_config.clone(),
+        styles: output_styles.clone(),
+        switches: session_switches.clone(),
+        context: Arc::new(easyhub_core_session::session::thread_switches::SessionContextSwitch::new(
+            directory.clone(),
+            session_close.clone(),
+            Arc::new(easyhub_core_session::session::thread_switches::GaugeTarget(gauge.clone(), surface_generation.clone())),
+        )),
+        ops: domain_inputs.scopes.scopes("thread").map_err(ComposeError::ComposeDomains)?,
+    });
+    // A new task's draft workflow and mode are these methods of the new thread (`configureDraft` → `invokeSession`).
+    late_draft_settings.bind(thread_settings.clone()).map_err(|_| ComposeError::AlreadyBound("draft settings"))?;
+    builder.register(thread_settings)?;
+    // `thread/contextStatus` (`ThreadContextService`) over the same world; `thread/backgroundTerminals/*`, `thread/listShellJobs`, `thread/listStoppableShellJobs`
+    // (`ShellJobsService`) over the one `SessionThreads`, the shell control and a git sight on the maintenance lane; both share the one `thread` op scope (in `OP_SCOPES`).
+    builder.register(Arc::new(easyhub_core_session::session::thread_context::ThreadContextService::new(Arc::new(
+        easyhub_core_session::session::thread_context::LiveContextStatus::new(context_world.clone()),
+    ))))?;
+    builder.register(Arc::new(easyhub_core_session::session::shell_jobs::ShellJobsService::new(
+        b.shell_control.clone(),
+        threads.clone(),
+        Arc::new(easyhub_core_session::session::workspace_sight::GitSight::new(b.tokens.maintenance_io)),
+        domain_inputs.scopes.scopes("thread").map_err(ComposeError::ComposeDomains)?,
+    )))?;
+    // `thread/turnActions/*` and `thread/resizeImage`: the directory, the agent runtime of `assemble(AgentParts{..})` (wp-agent), the ext-host image codec, the `thread` scope.
+    builder.register(Arc::new(easyhub_core_session::session::turn_actions::TurnActionsService::new(
+        directory.clone(),
+        agent_runtime,
+        Arc::new(easyhub_exthost::ExtImageCodec::new(b.ext_host.clone())),
+        domain_inputs.scopes.scopes("thread").map_err(ComposeError::ComposeDomains)?,
+    )))?;
+    // `thread/imageRecovery`: the local fixes of an image refusal and the state of the restore check, over the directory and the
+    // data directory the conversation's image choices are kept in.
+    builder.register(Arc::new(easyhub_core_session::session::image_recovery_service::ImageRecoveryService::new(
+        directory.clone(),
+        b.data_dir.clone(),
+        domain_inputs.scopes.scopes("thread").map_err(ComposeError::ComposeDomains)?,
+    )))?;
+    // `config/getSettingsSnapshot`, `thread/setProgressHint`, `thread/restoreOlderTranscript`, `thread/restoreNewerTranscript` (the terminal client's calls; `thread/rememberPromptHistory` is the thread actor's):
+    // the snapshot reads go through the late domain table the setup status readers use and the web-search route through the workflow config; the hint is the runtime section's.
+    let web_route = workflow_config.clone();
+    let snapshot_reads = easyhub_core_session::session::tui_client_methods::SettingsReads::new(pre_late.clone(), move || web_route.web_search_route());
+    builder.register(easyhub_core_session::session::tui_client_methods::TuiClientService::new(
+        snapshot_reads,
+        Arc::new(easyhub_core::run_host::compose_parts::LateThreads(late.clone())),
+    ))?;
+    // ---- the services whose constructors the tree and the draft both have (registration-inventory.md; flip-brief.md "Unregistered services") ----
+    // memory (`memory/recall`, `memory/memoryControl`): the memory stack's service over the stored sessions it recalls from.
+    builder.register(Arc::new(memory.service(Arc::new(easyhub_core_ports::ports::memory_source::SessionRecallSource::new(
+        Arc::new(LateThreads(late.clone())),
+        Arc::new(LateThreads(late.clone())),
+        Arc::new(config.clone()),
+    )))))?;
+    // thread/search: the read side of the session-search database the stack's ingest writer owns. A session still owing its
+    // sensitive rewrite is never answered: its copy holds text from before the rewrite until the rewrite drops it.
+    let search_hidden = store_threads.clone();
+    builder.register(easyhub_services::memory::thread_search::ThreadSearchService::hiding(
+        memory.search_access(),
+        Arc::new(move || search_hidden.search_withheld()),
+    ))?;
+    // channel/*: the admin and the call dispatch of the channel worker; `ChannelRuntime` is the lifecycle `activate_channel_bridge`/`reload_config` drive.
+    // `degraded` is `isChannelsDegraded()`, a constant `false` in Node (`crash-log.mjs:12`).
+    let channel_calls = easyhub_services::channels::CallDispatch::new(
+        Arc::new(easyhub_services::channels::bridge::BridgeCalls::new(easyhub_services::channels::ToolDispatch::new(
+            channel_runtime.clone(),
+            channel_work.clone(),
+            Box::new(|| false),
+        ))),
+        channel_work.clone(),
+    );
+    channel_calls.hear_bridge(&channel_runtime);
+    // `hostState.remoteSession`: the session the bridge is pinned to, published now and at each change of the binding.
+    let session_publisher = state.publisher.clone();
+    channel_calls.observe_binding(Arc::new(move |remote| {
+        easyhub_core_domains::domains::host::publish_remote_session(session_publisher.as_ref(), remote.acquired, remote.pinned_session_id, remote.cwd)
+    }));
+    // The pin a manual Remote ON saved (`channel-remote-intent.json` in the runtime root, where Node keeps it); `restore_remote_intent` activates it after ready.
+    boot.boot_mark("before-channel-intent-load");
+    channel_calls.load_intent(easyhub_services::channels::intent::IntentFile::new(&b.runtime_root, b.tokens.maintenance_io, b.log.line_log())).await;
+    boot.boot_mark("channel-intent-load-ended");
+    // The restore drops a pin only to a session known to be deleted (`storedSessionPresence`); an unreadable record keeps it.
+    let restore_directory = directory.clone();
+    channel_calls.bind_session_presence(Arc::new(move |id: String| {
+        let directory = restore_directory.clone();
+        Box::pin(async move { directory.stored_presence(&easyhub_core_api::ids::ThreadId::from(id.as_str())).await })
+    }));
+    builder.register(Arc::new(easyhub_services::channels::ChannelService::new(channel_admin.clone(), channel_calls.clone())))?;
+    // agent/*, lead, home: definitions with the connector and permission stores the tool gate holds, the Lead's appearance, and the bots' homes.
+    // The home threads, one value for the home methods, the lifecycle of the definition calls and Mixy's status: the stored
+    // sessions the retire pass reads, and the room ports a deleted agent leaves (`home_rooms`, above).
+    let agent_homes = easyhub_core_agents::agents::AgentHomeSessions::new(Arc::new(easyhub_core::run_host::agent_home_deps::SessionHomeDeps::new(
+        mcp.agents.clone(),
+        room_sessions.clone(),
+        directory.clone(),
+        stored_sessions.clone(),
+        home_rooms,
+    )));
+    let agent_greetings = easyhub_core_agents::agents::AgentGreetings::new(Arc::new(crate::agent_lifecycle::SessionGreetingDeps::new(
+        config.clone(),
+        mcp.agents.clone(),
+        agent_homes.clone(),
+        directory.clone(),
+    )));
+    // Node ran the agent-home retire and the greeting reconcile whenever `listAgents` was read; the pushed `agents`
+    // section calls `listed` after each catalog build, and builds once more now that the hook exists.
+    let agent_lifecycle = easyhub_core_agents::agents::AgentLifecycle::new(agent_homes.clone(), agent_greetings);
+    let listed_lifecycle = agent_lifecycle.clone();
+    assert!(agent_listed.set(Arc::new(move |agents| listed_lifecycle.listed(agents))).is_ok(), "the list hook is bound once");
+    agent_list_changed.notify_one();
+    builder.register(Arc::new(easyhub_core_agents::agents::AgentService::new(
+        mcp.agents.clone(),
+        easyhub_core_agents::agents::AgentConnectors::new(mcp.agents.clone(), connector_catalog.clone()),
+        easyhub_core_agents::agents::AgentPermissions::new(grants.clone()),
+        agent_lifecycle,
+    )))?;
+    builder.register(Arc::new(easyhub_core_agents::agents::DesktopLeadStatus::new(
+        easyhub_core_agents::agents::LeadService::new(
+            mcp.agents.clone(),
+            easyhub_core_agents::agents::LeadAppearance::new(config.clone()),
+            domain_inputs.scopes.scopes("agent").map_err(ComposeError::ComposeDomains)?,
+        ),
+        mcp.agents.clone(),
+        agent_homes.clone(),
+    )))?;
+    builder.register(Arc::new(easyhub_core_agents::agents::AgentHomeService::new(
+        agent_homes,
+        easyhub_core_agents::agents::AgentMemoryHost::new(Arc::new(easyhub_core_rooms::rooms::memory_control::RuntimeMemoryControl::scoped(
+            memory.memory_control(),
+        ))),
+        agent_pool,
+    )))?;
+    // thread/getSessionUsage; route/set and fast/set; thread/continueInModel and thread/quotaResume/*. The op scopes are `account` and `thread`
+    // (Node gates the model routes with the provider accounts, the thread routes with the thread ops).
+    builder.register(easyhub_core_domains::domains::ai_account::usage::session_usage::SessionUsageService::new(
+        ledger_source.clone(),
+        account_store.clone(),
+        threads.clone(),
+        threads.clone(),
+    ))?;
+    builder.register(Arc::new(easyhub_core_domains::domains::ai_admin::route_set_service::RouteSetService {
+        routes: route_service.clone(),
+        agents: route_setter.clone(),
+        ops: domain_inputs.scopes.scopes("account").map_err(ComposeError::ComposeDomains)?,
+    }))?;
+    builder.register(Arc::new(easyhub_core_domains::domains::ai_admin::thread_route_service::ThreadRouteService {
+        routes: route_service.clone(),
+        quota: quota_store.clone(),
+        sessions: directory.clone(),
+        ops: domain_inputs.scopes.scopes("thread").map_err(ComposeError::ComposeDomains)?,
+    }))?;
+    // account/* (+ `account/listWebSearchModels`) and usage/*: the provider admin and the sign-in flows over the one ledger source, the custom-provider admin (a transaction per key, over the
+    // stores the provider admin holds), the web-search catalog (wp-ai-admin-19) and the dashboards; the usage dashboard also reads the stored sessions' metadata (session-metadata-1: the directory).
+    let custom_providers = easyhub_core_domains::domains::ai_account::custom_admin::CustomAdmin::new(
+        easyhub_core_domains::domains::ai_account::custom_admin::CustomHost::new(
+            config.clone(),
+            process.vault.clone(),
+            media_keys.clone(),
+            account_store.clone(),
+            default_builder.clone(),
+            process.env.clone(),
+            easyhub_core_domains::domains::ai_account::custom_admin::CustomSeams {
+                broker: broker.clone(),
+                rotation: (*rotation).clone(),
+                log: b.log.line_log(),
+            },
+        ),
+        refresh.clone(),
+    );
+    let login_flows = easyhub_core_domains::domains::ai_account::flows::OAuthFlows::new(
+        std::time::Duration::from_millis(easyhub_core_domains::domains::ai_account::flows::DEFAULT_FLOW_TTL_MS),
+        Arc::new(easyhub_core_api::feed_publisher::LoginFeeds::new(b.scoped_feeds.clone())),
+    );
+    // The account service, with an ACP agent's sign-in among its login flows: one begun for an agent's route provider runs the agent's own login.
+    let account_ops = domain_inputs.scopes.scopes("account").map_err(ComposeError::ComposeDomains)?;
+    builder.register(Arc::new(easyhub_acp::login::AgentLogins {
+        agents: acp_agents.clone(),
+        flows: login_flows.clone(),
+        ops: account_ops.clone(),
+        inner: easyhub_core_domains::domains::ai_account::account::AccountService::new(
+            provider_admin.clone(),
+            login_flows,
+            ledger_source.clone(),
+            custom_providers,
+            Arc::new(easyhub_acp::routes::AgentWebSearchModels {
+                inner: web_search_models.clone(),
+                agents: acp_agents.clone(),
+                settings: {
+                    let config = config.clone();
+                    Arc::new(move || config.agent().get("modelSettings").and_then(serde_json::Value::as_object).cloned().unwrap_or_default())
+                },
+            }),
+            provider_setup.clone(),
+            dashboards.clone(),
+            usage_sources.clone(),
+            account_ops,
+            state.publisher.clone(), // `providerSetup` and `providerAccounts`
+            easyhub_core_domains::domains::ai_account::account::SectionWake {
+                config: config.changes(),
+                // The credential files Node reads on every call, and the stored-secret marker.
+                files: easyhub_core_config::section_watch::Watched {
+                    roots: vec![b.data_dir.join("provider-accounts")],
+                    files: [
+                        easyhub_ai::accounts::ACCOUNT_PROVIDERS.iter().map(|provider| format!("{provider}.json")).collect::<Vec<_>>(),
+                        vec![
+                            "provider-accounts.json".to_owned(),
+                            "anthropic-oauth-credentials.json".to_owned(),
+                            easyhub_core_config::config::secret_changes::SecretChanges::marker_name().to_owned(),
+                        ],
+                    ]
+                    .concat()
+                    .into_iter()
+                    .map(|name| (b.data_dir.clone(), std::ffi::OsString::from(name)))
+                    .collect(),
+                },
+            },
+        )
+        .map_err(|error| {
+            ComposeError::ComposeDomains(crate::compose_domains::ComposeDomainsError::Watch(easyhub_core_config::config::ConfigError::Io(
+                std::io::Error::other(error),
+            )))
+        })?,
+    }))?;
+    // The usage service carries the ACP agents' quota in the dashboard it answers and in the one the section is fed.
+    let agent_usage = crate::acp_usage::AgentUsage::new(
+        easyhub_core_domains::domains::ai_account::usage::UsageService::new(
+            ledger_source.clone(),
+            directory.clone(),
+            usage_sources.clone(),
+            account_store.clone(),
+            dashboards.clone(),
+        ),
+        Arc::new(acp_agents.clone()),
+        Arc::new(easyhub_core::run_host::quota_history::LedgerQuotaHistory::new(ledger_source.clone())),
+        {
+            let now = now_ms_epoch.clone();
+            Arc::new(move || now() as i64)
+        },
+        usage_push.publisher.clone(),
+    );
+    usage_push
+        .dashboard
+        .bind(Arc::new(crate::acp_usage::WithAgents {
+            providers: Arc::new(easyhub_core::run_host::usage_stats_feed::DashboardReading {
+                dashboards: dashboards.clone(),
+                sources: usage_sources.clone(),
+                accounts: account_store.clone(),
+            }),
+            usage: agent_usage.clone(),
+        }))
+        .map_err(|_| ComposeError::AlreadyBound("usage dashboard source"))?;
+    // The ledger opens here, at startup, rather than at its first record or statistics question: opening starts the feeds, which publish both
+    // `usage` entries at once, so a client that subscribes later is handed them. An open that fails is logged and tried again at the next ask.
+    boot.boot_mark("before-ledger-source");
+    if let Err(error) = ledger_source.get().await {
+        tracing::warn!(%error, "[usage] the ledger could not be opened at startup");
+    }
+    boot.boot_mark("ledger-open-attempted");
+    builder.register(agent_usage)?;
+    // modelProxy/run, modelProxy/cancel (and the `modelProxy/run/event` notifications): the PC end of the model proxy (model-proxy-1). They are in the method and notification tables at 51e73b496, so the
+    // unclaimed check asks for them. Every input is an instance held above: the registry, the one broker, the one account store and OAuth usage, the config, the registry's builder, key store and env.
+    // The PC's provider config is also its provider lookup (`runtime.provider`): a server reaches only what this PC's config enables.
+    let proxy_config = Arc::new(
+        easyhub_core::run_host::model_proxy_pc::PcProviderConfig::new(
+            Arc::new({
+                let loaded_config = loaded_config.clone();
+                move || loaded_config.providers()
+            }),
+            registry.clone(),
+            Arc::new(easyhub_core::run_host::model_proxy_pc::RegistryCredentials {
+                builder: default_builder.clone(),
+                keys: media_keys.clone(),
+                env: process.env.clone(),
+            }),
+        )
+        .with_switched_off(Arc::new({
+            let config = config.clone();
+            move |name| pc_provider_switched_off(&config.agent(), name)
+        })),
+    );
+    let proxy_runner = Arc::new(easyhub_core_domains::domains::ai_admin::model_proxy::ProxyRunner {
+        providers: proxy_config.clone(),
+        broker: broker.clone(),
+        quota: Arc::new(easyhub_core::run_host::model_proxy_pc::PcQuotaProbe::new(
+            Arc::new(easyhub_core::run_host::model_proxy_pc::UsageMeasure(Arc::new(easyhub_core::run_host::quota_usage::UsageReadings {
+                store: account_store.clone(),
+                usage: oauth_usage.clone(),
+            }))),
+            {
+                let now = now_ms_epoch.clone();
+                Arc::new(move || now() as i64)
+            },
+        )),
+        wire: Arc::new(easyhub_core::run_host::model_proxy_pc::PcWireRouter),
+        config: proxy_config,
+        catalog: b.catalog.clone(),
+    });
+    let model_proxy =
+        Arc::new(easyhub_core_domains::domains::ai_admin::model_proxy_service::ModelProxyService::new(proxy_runner, b.host.clone(), b.notifier.clone()));
+    builder.register(model_proxy.clone())?;
+    // The saved servers, their links and windows, the connect flow and the saved computers (`connections/*`, `remoteHosts/*`, `host/window/closed`).
+    let connections = crate::compose_connections::compose_connections(crate::compose_connections::ConnectionsInputs {
+        home: home.clone(),
+        data_dir: b.data_dir.clone(),
+        user_data_dir: b.user_data_dir.clone(),
+        env: b.env.clone(),
+        config: config.clone(),
+        processes: b.local_processes.clone(),
+        spawn_io: b.tokens.spawn_io,
+        durability_io: b.tokens.durability_io,
+        host: b.host.clone(),
+        outgoing: b.outgoing.clone(),
+        notifier: b.notifier.clone(),
+        scoped_feeds: b.scoped_feeds.clone(),
+        sections: b.sections.clone(),
+        model_proxy: model_proxy.clone(),
+        workspace: workspace.clone(),
+        style: toast_style,
+        claims: resource_claims.clone(),
+    })
+    .await;
+    builder.register(connections.service().clone())?;
+    connections_power.bind(connections.service().clone()).map_err(|_| ComposeError::AlreadyBound("connections power"))?;
+    // browser/stream, browser/webrtcSignal, browser/screenDisplays, browser/streamAck, host/browser/page, host/browser/frame: the phone's live
+    // view of Browser Use (SPEC R36) and its JPEG view.
+    let live_view = Arc::new(crate::live_view::LiveViewService::new(
+        b.host.clone(),
+        b.notifier.clone(),
+        b.host_media.clone(),
+        built_remote.runtime.clone(),
+        b.tokens.media_thread,
+        Arc::new(crate::live_view::PairedScreenAccess::new(
+            crate::domain_seams::remote::phone_credential(built_remote.registry.clone()),
+            crate::domain_seams::remote::screen_revoked(built_remote.registry.clone()),
+            crate::domain_seams::remote::peer_attached(built_remote.registry.clone()),
+        )),
+    ));
+    let _ = live_view_slot.set(Arc::downgrade(&live_view));
+    browser_input.bind(Arc::new(crate::live_view::LiveInputGate(Arc::downgrade(&live_view))));
+    visualize_panes
+        .bind_push(Arc::new(crate::domain_seams::remote::VisualizeNotifications { notifier: b.notifier.clone(), registry: built_remote.registry.clone() }));
+    builder.register(live_view.clone())?;
+    // The phone's whole-PC screen control (compose_screen): its access, displays, input, pill and quit step; the live view asks it for the picker's displays and grants it each paired connection.
+    let screens = crate::compose_screen::compose_screen(crate::compose_screen::ScreenInputs {
+        host: b.host.clone(),
+        registry: built_remote.registry.clone(),
+        events: screen_events,
+        pool: computer_pool.clone(),
+        native: native_paths.clone(),
+        manager: b.process_manager.clone(),
+        pc_access: pc_access.clone(),
+        helper: pc_helper,
+        blobs: Arc::new(crate::compose_computer::CoreComputerBlobs::new(blobs.clone(), b.tokens.interactive_io)),
+        data_dir: b.data_dir.clone(),
+    })
+    .await;
+    if let Some(phone) = screens.phone() {
+        live_view.bind_screens(phone).map_err(|_| ComposeError::AlreadyBound("phone screens"))?;
+    }
+    // The browser engine's host lane: what the claimed desktop pushes, and the end of its claim (s4-core-events-service).
+    let browser_engine = crate::browser_engine_service::BrowserEngineService::new(
+        engine_sink.clone(),
+        Arc::new(crate::compose_browser_engine::OutgoingClaimants(b.outgoing.clone())),
+    );
+    #[cfg(feature = "test-hooks")]
+    let browser_engine = browser_engine.with_test_hook(&*b.env, Arc::new(crate::compose_browser_engine::EngineToolRunner(engine_tool_host.clone())));
+    let browser_engine = Arc::new(browser_engine);
+    builder.register(browser_engine.clone())?;
+    // The desktop's loopback browser bridge runs each command it accepts through the same engine and host commands (browser/bridge/*).
+    builder.register(Arc::new(easyhub_tools::desktop::browser_bridge_run::BrowserBridgeRun::new(
+        bridge_host,
+        bridge_engine,
+        b.host.clone(),
+        Arc::new(crate::compose_browser_engine::FillSecretGuard { fill: fill.clone(), redactor: redactor.clone() }),
+    )))?;
+    // host/claim is answered by the server itself (it owns the connection registry, ClientRequest::HostClaim), so no domain service claims it.
+    let mut unclaimed = builder.unclaimed();
+    unclaimed.retain(|method| *method != "host/claim");
+    // Rows ahead of their service (see `SERVICE_PENDING`).
+    unclaimed.retain(|method| !SERVICE_PENDING.contains(method));
+    if !unclaimed.is_empty() {
+        return Err(ComposeError::Unclaimed { methods: unclaimed });
+    }
+    let domains = Arc::new(builder.build());
+    // The registered table, bound into the cell the doctor (`diagnostics/runDoctor`), the setup status readers and `load_tool`'s `mcpStatus` call through (`LateDomains`); unbound, every such read was "status unavailable".
+    composed.late.bind(domains.clone()).map_err(|_| ComposeError::AlreadyBound("domains"))?;
+    // Every late cell, once the last of them (the session workspaces) is bound.
+    // The five owners of per-connection state (run-host-36); `compose()` binds them into `ComposedCore::connection_owners()`, which `verify_bound` checks.
+    let connection_owners = crate::connection_close::ConnectionOwnersCell::default();
+    connection_owners
+        .bind(
+            crate::connection_close::ConnectionOwners::new(
+                terminal.clone(),
+                screen.clone(),
+                workspace.clone(),
+                composed.system.clone(),
+                built_remote.registry.clone(),
+                live_view,
+                scm_service.clone(),
+                browser_engine,
+            )
+            .with_owner(connections.service().clone())
+            .with_owner(built_remote.runtime.clone())
+            .with_owner(computer.scope_reports.clone())
+            .with_owner(composed.host.clone())
+            .with_owner(composed.client.clone())
+            .with_owner(composed.setup_requests.clone()),
+        )
+        .map_err(|_| ComposeError::AlreadyBound("connection owners"))?;
+    crate::compose::verify_bound(&[
+        &*late_requests,
+        &*bot_world,
+        &*late_new_place,
+        &*late_draft_settings,
+        &connection_owners,
+        &*late_agent_status,
+        &*late_turn_admission,
+        &*late_live_workspace,
+        &*room_approvals,
+        &*late,
+        &crate::late_session::LateReadinessHook(readiness.clone()),
+        &*late_room_summaries,
+        &*late_computer_hosts,
+        &*late_dispatcher,
+        &*late_catalog,
+        &*late_list_catalog,
+        &*late_listing,
+        &*late_send,
+        &*late_attachments,
+        &*late_bot_sources,
+        &*late_skills,
+        &*project_workspaces,
+        &*bot_summaries,
+        &*late_reactions,
+        &*late_agent_port,
+        &*late_cycle_llm,
+        &*route_positions,
+        &*live_route,
+        &*agent_channels,
+        &*chat_routes,
+        &*routine_sessions,
+        &easyhub_core::run_host::late_chats::LateAgentChats(late.clone()),
+        &*late_setup_ui,
+        &*late_workspaces,
+        &*path.turn_settings,
+        &*late_new_route,
+        &*late_pending_route,
+        &*late_route_session,
+        &*extension_host,
+        &crate::late_session::LateCallerSessions(late.clone()),
+        &easyhub_core::run_host::compose_parts::LateHeaders(late.clone()),
+        &easyhub_core::run_host::compose_parts::HookCommonCell(late.clone()),
+        &crate::late_session::LateMediaProbe(provider_layer.clone()),
+        &*setup_warmup,
+        &crate::setup_host::ModelWarmupCell(model_warmup.clone()),
+        &crate::setup_host::StatuslineWarmupCell(statusline_warmup.clone()),
+        &*b.thread_gates,
+        &*agent_evidence,
+        &*session_facts,
+        &*held_home,
+        &*live_route,
+        &*tool_surface,
+    ])?;
+    boot.boot_mark("cells-bound");
+    // `rearmCacheWarmsAfterRestart` (`daemon.mjs:1160`): the chains died with the previous process; the saved touches re-arm
+    // them once the providers are up. It rebuilds each request from its session, so it starts once the directory is bound.
+    drop(easyhub_rt::spawn("cache-warm-rearm", easyhub_rt::TaskClass::Work, async move {
+        warm_rearm.rearm_after_restart().await;
+    }));
+    // The restart failure notices open their owners' threads, and an opened thread's recovery starts a completion wake at once: its
+    // run reads the late cells above (turn admission, catalog, workspaces, ..), which panic while unbound and leave the thread with
+    // a started run no task drives. So the notices go only once every cell is bound. They go beside the start, not on its path:
+    // opening an owner replays its whole log (tens of MB for a long desktop session), which held `ready` back by seconds after
+    // every unclean exit. A notice not stored here stays owed on its row, and the maintenance sweep (`restart_sweep`) retries it.
+    {
+        let (registry, directory, board, stamp) =
+            (agent_registry.clone(), directory.clone(), job_board.clone(), easyhub_agent::agent_tool::stamp::iso_from_ms(clock.now_ms()));
+        drop(easyhub_rt::spawn("agent-restart-notices", easyhub_rt::TaskClass::Work, async move {
+            if let Err(error) = easyhub_core_session::session::agent_registry::restart::notify_restart_failures(&registry, &*directory, &board, &stamp).await {
+                tracing::warn!("[agent-tool] restart notifications at start failed; the sweep retries them: {error}");
+            }
+        }));
+    }
+    Ok(Real {
+        session_notifier,
+        screens,
+        defaults_separation,
+        control_route_sync,
+        late_lifecycle,
+        connection_owners,
+        local_dialer: late_dialer.clone(),
+        remote: built_remote,
+        directory,
+        agent_dispatch,
+        agent_host,
+        code_graph_host,
+        exec: b.exec.clone(),
+        maintenance_io: b.tokens.maintenance_io,
+        domains,
+        config,
+        close_requested,
+        resume_timer,
+        goal_recovery,
+        worktree_stop,
+        maintenance_stop,
+        worktree_task,
+        maintenance_loop: std::sync::Mutex::new(maintenance_loop),
+        mark_rewrites,
+        ledgers: ledger_source,
+        computer: computer_pool,
+        terminal,
+        room_host: room_host_registration,
+        channels: channel_runtime,
+        channel_admin: channel_admin.clone(),
+        channel_calls,
+        channel_config_follow,
+        config_watch: composed.watcher,
+        memory,
+        log: b.log.clone(),
+        publisher: state.publisher.clone(),
+        gateway_routes: gateway_settle,
+        model_proxy,
+        connections,
+        event_pipeline,
+        catalog_index: catalog_handle,
+        heartbeat,
+        heartbeat_run: Arc::default(),
+        sub_agent_retention: Arc::default(),
+        archive_stamps,
+        archive_trees,
+        system_idle: Arc::new(crate::session_retention::HostIdle(b.host.clone())),
+        core_state: b.core_state.clone(),
+        skip_memory,
+        gateway_usage,
+        workers: workers.clone(),
+        #[cfg(feature = "replay-controls")]
+        replay_writers: crate::replay_stores_settled::WriteBehind { workers, read_state: read_state.clone() },
+        #[cfg(test)]
+        turn_review,
+        #[cfg(test)]
+        tool_pool: kept_tool_pool,
+        #[cfg(test)]
+        handed_tools: kept_handed_tools,
+        acp_agents,
+        #[cfg(test)]
+        agent_registry,
+    })
+}
+
+/// Reads session header and recent transcript items for per-request Whisper vocabulary hints.
+struct DirectoryVoicePromptSource(Arc<easyhub_core::run_host::compose_parts::LateDirectory>);
+
+#[async_trait::async_trait]
+impl easyhub_services::voice::SessionPromptSource for DirectoryVoicePromptSource {
+    async fn prompt_context(&self, thread: &easyhub_core_api::ids::ThreadId) -> easyhub_services::voice::PromptContext {
+        let Some(directory) = self.0.directory() else {
+            return easyhub_services::voice::PromptContext::default();
+        };
+        let header = match directory.loaded_fields(thread, &["cwd", "title"]) {
+            Some(fields) => Some(fields),
+            None => directory.stored_fields(thread, &["cwd", "title"]).await,
+        };
+        let mut context = easyhub_services::voice::PromptContext {
+            project_path: header.as_ref().and_then(|h| h.get("cwd")).and_then(serde_json::Value::as_str).map(str::to_owned),
+            session_title: header.as_ref().and_then(|h| h.get("title")).and_then(serde_json::Value::as_str).map(str::to_owned),
+            recent_files: Vec::new(),
+            recent_texts: Vec::new(),
+        };
+        if let Ok(items) = directory.transcript_tail_items(thread, 32).await {
+            for item in items.iter().rev() {
+                match item {
+                    easyhub_protocol::ThreadItem::UserMessage { display_text, .. } if context.recent_texts.len() < 10 => {
+                        if !display_text.trim().is_empty() {
+                            context.recent_texts.push(display_text.clone());
+                        }
+                    }
+                    easyhub_protocol::ThreadItem::AgentMessage { text: easyhub_protocol::MaybeBlob::Inline(text), .. } if context.recent_texts.len() < 10 => {
+                        if !text.trim().is_empty() {
+                            context.recent_texts.push(text.clone());
+                        }
+                    }
+                    easyhub_protocol::ThreadItem::ToolCall { input, .. } if context.recent_files.len() < 24 => {
+                        collect_tool_input_paths(input, &mut context.recent_files);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        context
+    }
+}
+
+fn collect_tool_input_paths(input: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(map) = input.as_object() else { return };
+    for key in ["file_path", "filePath", "path", "target_file", "files", "paths"] {
+        match map.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => out.push(s.clone()),
+            Some(serde_json::Value::Array(arr)) => {
+                for entry in arr {
+                    if let Some(s) = entry.as_str().filter(|s| !s.trim().is_empty()) {
+                        out.push(s.to_owned());
+                    } else if let Some(s) = entry.get("file_path").or_else(|| entry.get("path")).and_then(serde_json::Value::as_str) {
+                        out.push(s.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,935 @@
+name: desktop-package
+
+on:
+  workflow_call:
+    inputs:
+      phase:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      tag:
+        required: false
+        type: string
+        default: ""
+      release_id:
+        required: false
+        type: string
+        default: ""
+      runner:
+        required: true
+        type: string
+      platform:
+        required: true
+        type: string
+      arch:
+        required: true
+        type: string
+      artifact_arch:
+        required: false
+        type: string
+        default: ""
+      target:
+        required: false
+        type: string
+        default: ""
+      prepared_runtime_id:
+        required: false
+        type: string
+        default: ""
+      windows_runtime_receipt_id:
+        required: false
+        type: string
+        default: ""
+    outputs:
+      prepared_runtime_id:
+        value: ${{ jobs.prepare.outputs.prepared_runtime_id }}
+      windows_runtime_receipt_id:
+        value: ${{ jobs.prepare.outputs.windows_runtime_receipt_id }}
+      assets:
+        value: ${{ jobs.package.outputs.assets }}
+      mac_feed_id:
+        value: ${{ jobs.package.outputs.mac_feed_id }}
+      linux_package_id:
+        value: ${{ jobs.package.outputs.linux_package_id }}
+    # Developer ID signing and notarization for the macOS package. Only the
+    # darwin caller passes them; without the full set the app stays unsigned.
+    secrets:
+      MAC_CERTIFICATE_P12_BASE64:
+        required: false
+      MAC_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_API_KEY_P8:
+        required: false
+      APPLE_API_KEY_ID:
+        required: false
+      APPLE_API_ISSUER:
+        required: false
+      # Azure Artifact Signing service principal for the Windows installer.
+      # Only the win32 caller passes them; without the full set it stays unsigned.
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_CLIENT_SECRET:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
+  # Outside the checkout: electron-builder runs CommonJS helpers (icon-tool.js)
+  # from this cache, and the repo's "type": "module" would load them as ESM.
+  ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/../electron-builder-cache
+
+jobs:
+  # Prepares the platform runtime fresh for this release (in parallel with
+  # easyhubd and server-cores) and hands it — plus the Windows join receipt — to
+  # `package` as same-run artifacts. Holds no signing secrets and touches no
+  # macOS keychains: every signing step and its cleanup stays inside `package`.
+  prepare:
+    name: prepare-${{ inputs.platform }}-${{ inputs.arch }}
+    if: inputs.phase == 'prepare'
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      prepared_runtime_id: ${{ steps.prepared-runtime-artifact.outputs.artifact-id }}
+      windows_runtime_receipt_id: ${{ steps.windows-runtime-receipt.outputs.artifact-id }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # The toolchain installed for the macOS native builds.
+      RUST_TOOLCHAIN: "1.99.1"
+      # No code-signing identity is pinned: EasyHub ships unsigned installers. The Windows secure-desktop helper reads its
+      # pin from EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT and EASYHUB_SECURE_DESKTOP_SIGNER_EKU at build time
+      # (option_env! in native/easyhub-secure-desktop/src/signature.rs); a build without them is unpinned and its
+      # elevated install is refused, so the helper's install path stays closed until a signer is configured.
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Prepare macOS PATH
+        if: inputs.platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Added before rustup and setup-node so rustup's shims stay ahead of Homebrew's
+          # standalone rust formula and setup-node's architecture-matched Node stays ahead of Homebrew's arm64 node.
+          if [ -d /opt/homebrew/bin ]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Put rustup shims ahead of Homebrew on PATH
+        if: inputs.platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ -d "$cargo_bin" ]; then
+            echo "$cargo_bin" >> "$GITHUB_PATH"
+          elif rustup_path="$(command -v rustup 2>/dev/null)"; then
+            echo "$(dirname "$rustup_path")" >> "$GITHUB_PATH"
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          architecture: ${{ inputs.arch }}
+      - name: Resolve package and native build cache keys
+        id: runtime-dependencies
+        shell: bash
+        run: |
+          npm_key=$(node scripts/dependency-lock-cache-key.mjs apps/desktop/package-lock.json)
+          echo "npm_key=$npm_key" >> "$GITHUB_OUTPUT"
+          # The workspace version Deploy rewrites is left out of the main-process module's key (its sources, patches and
+          # dependencies are all in it): prepare-runtime's own marker is version-neutral the same way.
+          echo "main_native_cargo=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/easyhub-main-native/Cargo.lock)" >> "$GITHUB_OUTPUT"
+          echo "npm_cache=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+          # The pin is compiled into the helper, so it keys the helper's build
+          # cache (a cache key cannot hold the DN's commas).
+          echo "signer_pin=$(node -e "process.stdout.write(require('node:crypto').createHash('sha256').update(process.env.EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT + '\n' + process.env.EASYHUB_SECURE_DESKTOP_SIGNER_EKU).digest('hex').slice(0, 16))")" >> "$GITHUB_OUTPUT"
+      - name: Download glibc 2.28 Linux native tools
+        if: inputs.platform == 'linux'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: native-tools-glibc228-${{ inputs.arch }}
+          path: native-out
+      - name: Restore desktop node_modules
+        id: desktop-node-modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/node_modules
+          key: &desktop-node-modules-key desktop-node-modules-v1-${{ inputs.runner }}-${{ inputs.platform }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
+      # Restore-only: `package` runs electron-builder and owns saving ELECTRON_BUILDER_CACHE.
+      - name: Restore Electron downloads
+        if: steps.desktop-node-modules.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.ELECTRON_CACHE }}
+            ${{ env.ELECTRON_BUILDER_CACHE }}
+          key: desktop-electron-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
+          restore-keys: desktop-electron-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-
+      # Skipped on darwin-x64: there the restore (~33s) and post-job save (~41s)
+      # cost more than the install it would speed up.
+      - name: Restore stable desktop npm downloads
+        if: inputs.platform != 'darwin' || inputs.arch != 'x64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.runtime-dependencies.outputs.npm_cache }}
+          key: desktop-npm-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
+      # The Windows runtime bundles the Chrome password importer, which
+      # prepare-runtime builds from the pinned upstream Rust source: a sparse
+      # clone plus two release cargo builds, ~230s of the ~280s Windows
+      # preparation, repeated on every release because nothing restored its
+      # output. prepare-runtime keeps a source-hash marker beside the built
+      # files and skips the build when it matches, so restoring that directory
+      # under the same hash makes the step free.
+      - name: Restore built browser importer
+        id: browser-import
+        if: inputs.platform == 'win32'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/browser-import
+          key: desktop-browser-import-v1-${{ inputs.arch }}-${{ inputs.runner }}-${{ hashFiles('rust-toolchain.toml', 'native/easyhub-browser-import/**', '!native/easyhub-browser-import/dist/**', '!native/easyhub-browser-import/target/**') }}
+      # The Windows secure-desktop helper (in-repo Rust, shipped in
+      # native-tools and installed as a service only on the phone's request)
+      # follows the same source-hash marker pattern.
+      - name: Restore built secure-desktop helper
+        id: secure-desktop
+        if: inputs.platform == 'win32'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/secure-desktop
+          key: desktop-secure-desktop-v1-${{ inputs.arch }}-${{ inputs.runner }}-${{ hashFiles('rust-toolchain.toml', 'native/easyhub-secure-desktop/**', '!native/easyhub-secure-desktop/dist/**', '!native/easyhub-secure-desktop/target/**') }}-signer-${{ steps.runtime-dependencies.outputs.signer_pin }}
+      # The Mica window library (in-repo Rust, loaded by the main process)
+      # follows the same source-hash marker pattern.
+      - name: Restore built window library
+        id: window-library
+        if: inputs.platform == 'win32'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/window-library
+          key: desktop-window-library-v2-${{ inputs.arch }}-${{ inputs.runner }}-${{ hashFiles('rust-toolchain.toml', 'native/easyhub-window/**', '!native/easyhub-window/dist/**', '!native/easyhub-window/target/**') }}
+      # The main-process Node-API module (native/easyhub-main-native: the Browser
+      # Use URL and redaction rules) is built by prepare-runtime on macOS and
+      # Windows for the target, with the same source-hash marker; Linux takes
+      # the glibc 2.28 build from native-out below. Every package carries it:
+      # the packaging-artifact check fails the build when it is missing.
+      - name: Restore built main-process native module
+        id: main-native
+        if: inputs.platform == 'darwin' || inputs.platform == 'win32'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/main-native
+          key: desktop-main-native-v1-${{ inputs.platform }}-${{ inputs.arch }}-${{ inputs.runner }}-rust${{ env.RUST_TOOLCHAIN }}-${{ steps.runtime-dependencies.outputs.main_native_cargo }}-${{ hashFiles('rust-toolchain.toml', 'native/easyhub-main-native/**', '!native/easyhub-main-native/target/**', '!native/easyhub-main-native/Cargo.lock', 'native/core/crates/easyhub-browser-rules/**','native/core/crates/easyhub-js/**', 'native/core/vendor/icu_collator/**') }}
+      # macOS and Windows bundle the native Computer Use helper, which
+      # prepare-runtime builds from native/easyhub-computer for the target
+      # (Windows with the runner's cargo, like the other in-repo helpers).
+      # Linux packages the glibc 2.28 build instead (EASYHUB_COMPUTER_NATIVE_BIN
+      # below), and prepare-runtime returns before any cargo call when that is
+      # set, so Linux needs no toolchain.
+      # prepare-runtime keeps a source-hash marker beside the built binary and
+      # skips the build when it matches, as with the Windows browser importer;
+      # the restored binary is still checked for the target architecture before
+      # it is packaged and signed.
+      - name: Restore built Computer Use backend
+        id: computer-native
+        if: inputs.platform == 'darwin' || inputs.platform == 'win32'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/computer-native
+          key: desktop-computer-native-v1-${{ inputs.platform }}-${{ inputs.arch }}-${{ inputs.runner }}-rust${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust-toolchain.toml', 'native/easyhub-computer/**', '!native/easyhub-computer/target/**') }}
+      # An exact backend hit means prepare-runtime's marker matches and it never
+      # calls rustc or cargo, so the toolchain installs only on a miss.
+      - name: Install Rust for the Computer Use backend
+        if: >-
+          inputs.platform == 'darwin'
+          && (steps.computer-native.outputs.cache-hit != 'true' || steps.main-native.outputs.cache-hit != 'true')
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ inputs.arch == 'x64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+      # Retried for a transient registry failure; a deterministic one fails
+      # all three attempts.
+      - name: Install desktop dependencies
+        if: steps.desktop-node-modules.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            npm ci --prefer-offline --no-audit --no-fund && exit 0
+            echo "npm ci failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
+        working-directory: apps/desktop
+      - name: Save desktop node_modules
+        if: steps.desktop-node-modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/node_modules
+          key: ${{ steps.desktop-node-modules.outputs.cache-primary-key }}
+      # Linux ships easyhub-computer/-graph (and easyhub_main_native.node) built in manylinux_2_28
+      # (native tools glibc 2.28; the package floor is 2.31 because of the
+      # runtime); graph must come from there, never from the pinned release
+      # download, which is built against a newer glibc. (The patch engine and
+      # the process manager are libraries of the core: no standalone binary of
+      # either is packaged.)
+      - name: Select glibc 2.28 native tools for packaging
+        if: inputs.platform == 'linux'
+        shell: bash
+        run: |
+          chmod +x native-out/easyhub-*
+          echo "EASYHUB_COMPUTER_NATIVE_BIN=$PWD/native-out/easyhub-computer" >> "$GITHUB_ENV"
+          echo "EASYHUB_NATIVE_TOOLS_OVERRIDE_DIR=$PWD/native-out" >> "$GITHUB_ENV"
+          echo "EASYHUB_NATIVE_TOOLS_REQUIRE_OVERRIDE=graph" >> "$GITHUB_ENV"
+      # Prepared fresh on every release (runs beside easyhubd and server-cores).
+      # The network-bound parts (the trimmed npm ci of what the core and the
+      # script interpreter load, native tool and importer source downloads) are
+      # retried. A failed attempt removes its partial state; a deterministic
+      # failure fails all three attempts.
+      - name: Prepare platform runtime
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+        run: |
+          for attempt in 1 2 3; do
+            EASYHUB_RUNTIME_NPM_CACHE="$(npm config get cache)" \
+            npm run prepare:runtime -- --platform=${INPUT_PLATFORM} --arch=${INPUT_ARCH} && exit 0
+            echo "prepare:runtime failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 15))
+          done
+          exit 1
+      - name: Save built browser importer
+        if: inputs.platform == 'win32' && steps.browser-import.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/browser-import
+          key: ${{ steps.browser-import.outputs.cache-primary-key }}
+      - name: Save built secure-desktop helper
+        if: inputs.platform == 'win32' && steps.secure-desktop.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/secure-desktop
+          key: ${{ steps.secure-desktop.outputs.cache-primary-key }}
+      - name: Save built window library
+        if: inputs.platform == 'win32' && steps.window-library.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/window-library
+          key: ${{ steps.window-library.outputs.cache-primary-key }}
+      - name: Save built main-process native module
+        if: (inputs.platform == 'darwin' || inputs.platform == 'win32') && steps.main-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/main-native
+          key: ${{ steps.main-native.outputs.cache-primary-key }}
+      - name: Save built Computer Use backend
+        if: (inputs.platform == 'darwin' || inputs.platform == 'win32') && steps.computer-native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/.cache/computer-native
+          key: ${{ steps.computer-native.outputs.cache-primary-key }}
+      - name: Verify packaged runtime dependency versions match the lockfile
+        shell: bash
+        run: node apps/desktop/scripts/verify-runtime-versions.mjs
+      # The one suite that reads the prepared runtime (apps/desktop/.runtime): the Windows helper it ships starts and answers
+      # --version. It skips unless a Windows runtime is prepared, so it can run only here, where one is (the release gate prepares
+      # none). Direct runner call: the package's `pretest` would build the main-process module this check does not read.
+      # Its receipt is the join leg windows/desktop-prepare/1of1 (handed to `package` by artifact ID and uploaded beside
+      # packaged-artifact.json of windows/desktop-package/1of1): release.yml's `prepared-runtime-join` requires its pass
+      # of the case the gate's Linux lanes skip before publish.
+      - name: The prepared Windows runtime ships a Computer Use helper that starts
+        if: inputs.platform == 'win32'
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          EASYHUB_RECEIPT: ${{ runner.temp }}/join-receipts/windows-runtime.json
+          EASYHUB_LEG: windows/desktop-prepare/1of1
+          EASYHUB_LEG_OS: windows
+          EASYHUB_SLOT: windows-runtime
+        run: |
+          node ../../scripts/test.mjs --import ./scripts/test-env.mjs --import ./scripts/test-tsx.mjs computer-native-package
+          # The receipt must exist, be complete and hold a test that ran; a skip here means the runtime this step exists to check was
+          # not prepared (the suite skips without one), which is not a pass: --strict accepts no skip, whatever the reviewed list holds.
+          node ../../scripts/ci/check-skips.mjs receipts --strict "$EASYHUB_RECEIPT"
+      # Packed as a tar stream so executable bits, symlinks and hidden files
+      # survive the artifact zip verbatim across macOS, Linux and Windows.
+      - name: Pack the prepared runtime
+        shell: bash
+        run: COPYFILE_DISABLE=1 tar -cf - -C apps/desktop .runtime > "$RUNNER_TEMP/prepared-runtime.tar"
+      - name: Upload the prepared runtime
+        id: prepared-runtime-artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-prepared-runtime-${{ inputs.platform }}-${{ inputs.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prepared-runtime.tar
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+      - name: Upload the prepared Windows runtime join receipt
+        id: windows-runtime-receipt
+        if: inputs.platform == 'win32'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-runtime-receipt-${{ inputs.ref }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/join-receipts/windows-runtime.json
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+
+  package:
+    name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
+    if: inputs.phase == 'package'
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      assets: ${{ steps.windows-assets.outputs.assets || steps.mac-assets.outputs.assets || steps.linux-subject.outputs.assets }}
+      mac_feed_id: ${{ steps.mac-feed.outputs.artifact-id }}
+      linux_package_id: ${{ steps.linux-package.outputs.artifact-id }}
+    timeout-minutes: 60
+    permissions:
+      contents: write # upload assets to the hidden draft release
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Prepare macOS PATH and keychain search list
+        if: inputs.platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Added before setup-node so setup-node's architecture-matched Node stays ahead of Homebrew's arm64 node.
+          if [ -d /opt/homebrew/bin ]; then
+            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          fi
+          root_certs=""
+          if [ -d "$ELECTRON_BUILDER_CACHE" ]; then
+            root_certs="$(cd "$ELECTRON_BUILDER_CACHE" && pwd -P)/electron-builder-root-certs.keychain"
+            if [ -e "$root_certs" ]; then
+              security delete-keychain "$root_certs" 2>/dev/null || true
+              rm -f "$root_certs"
+            fi
+          fi
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [ -n "$kc" ] || continue
+            [ -n "$root_certs" ] && [ "$kc" = "$root_certs" ] && continue
+            [ -e "$kc" ] || continue
+            keep+=("$kc")
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          architecture: ${{ inputs.arch }}
+      - name: Resolve desktop npm cache key
+        id: runtime-dependencies
+        shell: bash
+        run: |
+          npm_key=$(node scripts/dependency-lock-cache-key.mjs apps/desktop/package-lock.json)
+          echo "npm_key=$npm_key" >> "$GITHUB_OUTPUT"
+          echo "npm_cache=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore desktop node_modules
+        id: desktop-node-modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/node_modules
+          key: *desktop-node-modules-key
+      - name: Restore Electron downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.ELECTRON_CACHE }}
+            ${{ env.ELECTRON_BUILDER_CACHE }}
+          key: desktop-electron-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
+          restore-keys: desktop-electron-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-
+      - name: Restore stable desktop npm downloads
+        if: >-
+          (inputs.platform != 'darwin' || inputs.arch != 'x64')
+          && steps.desktop-node-modules.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.runtime-dependencies.outputs.npm_cache }}
+          key: desktop-npm-${{ runner.os }}-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.runtime-dependencies.outputs.npm_key }}
+      - name: Install desktop dependencies
+        if: steps.desktop-node-modules.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            npm ci --prefer-offline --no-audit --no-fund && exit 0
+            echo "npm ci failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
+        working-directory: apps/desktop
+      - name: Save desktop node_modules
+        if: steps.desktop-node-modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/node_modules
+          key: ${{ steps.desktop-node-modules.outputs.cache-primary-key }}
+      - name: Require the prepared runtime artifact ID
+        env:
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          PREPARED_RUNTIME_ID: ${{ inputs.prepared_runtime_id }}
+          WINDOWS_RECEIPT_ID: ${{ inputs.windows_runtime_receipt_id }}
+        shell: bash
+        run: |
+          [[ "$PREPARED_RUNTIME_ID" =~ ^[0-9]+$ ]]
+          if [ "${INPUT_PLATFORM}" = "win32" ]; then
+            [[ "$WINDOWS_RECEIPT_ID" =~ ^[0-9]+$ ]]
+          fi
+      - name: Download the prepared runtime
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.prepared_runtime_id }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/prepared-runtime
+      - name: Unpack the prepared runtime
+        shell: bash
+        run: |
+          rm -rf apps/desktop/.runtime
+          tar -xf - -C apps/desktop < "$RUNNER_TEMP/prepared-runtime/prepared-runtime.tar"
+      - name: Download the prepared Windows runtime join receipt
+        if: inputs.platform == 'win32'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.windows_runtime_receipt_id }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/join-receipts
+      # Needed by linux-verify-package.sh to verify packaged native-tool hashes.
+      - name: Download glibc 2.28 Linux native tools
+        if: inputs.platform == 'linux'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: native-tools-glibc228-${{ inputs.arch }}
+          path: native-out
+      # What the packaged-core smoke needs (scripts/rust-core/smoke-easyhubd.mjs loads the pure-JS, dependency-free `ws`):
+      # the copy the desktop install above already holds, where the script's own module resolution finds it, instead of a
+      # second install of the whole root tree. The helper it starts every child through is built once per run
+      # (easyhubd-build.yml, artifact treerun-<target>).
+      - name: Put the desktop install's ws where the core smoke runner resolves it
+        shell: bash
+        run: |
+          mkdir -p node_modules
+          cp -r apps/desktop/node_modules/ws node_modules/ws
+      - name: Resolve the process-tree helper of this platform
+        id: helper
+        shell: bash
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+        run: |
+          case "${INPUT_PLATFORM}-${INPUT_ARCH}" in
+            win32-x64) target=x86_64-pc-windows-msvc; exe=.exe ;;
+            darwin-arm64) target=aarch64-apple-darwin; exe= ;;
+            darwin-x64) target=x86_64-apple-darwin; exe= ;;
+            linux-x64) target=x86_64-unknown-linux-gnu; exe= ;;
+            linux-arm64) target=aarch64-unknown-linux-gnu; exe= ;;
+            *) echo "no process-tree helper for ${INPUT_PLATFORM}-${INPUT_ARCH}"; exit 1 ;;
+          esac
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "exe=$exe" >> "$GITHUB_OUTPUT"
+      # The caller runs this job after build-desktop-once, its prepare job, and server-cores (which waited for the four Unix
+      # easyhubd builds; each uploads its process-tree helper before its easyhubd), and the Windows one after easyhubd too, so
+      # every artifact below exists.
+      - name: Download common desktop output
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: desktop-out
+          path: apps/desktop/out
+      - name: Take the process-tree helper
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: treerun-${{ steps.helper.outputs.target }}
+          path: treerun-in
+      - name: Name the process-tree helper
+        shell: bash
+        run: |
+          chmod +x treerun-in/treerun${{ steps.helper.outputs.exe }}
+          helper="$PWD/treerun-in/treerun${{ steps.helper.outputs.exe }}"
+          # Git Bash's /d/a/... form is not a path node can open.
+          if command -v cygpath > /dev/null; then helper=$(cygpath -m "$helper"); fi
+          echo "EASYHUB_TREE_HELPER=$helper" >> "$GITHUB_ENV"
+      # The release's easyhubd for this package's target (easyhubd-build.yml, called by release.yml), laid out where
+      # stage-core.mjs takes it, and the manifest of the four server bundles built once for the whole run
+      # (server-cores-build.yml). electron-builder packs .runtime/core (this app's core) and the manifest
+      # .runtime/server-cores/servers.json as extraResources; the bundles are release assets the SSH install fetches
+      # against that manifest. A package takes neither the bundles nor the other platforms' easyhubd: the job that uploads
+      # the bundles checks them against the manifest and against every easyhubd of the run (release.yml
+      # server-bundle-assets), and publish waits for it.
+      - uses: ./.github/actions/stage-easyhubd
+        with:
+          target: ${{ steps.helper.outputs.target }}
+      - name: Download the server manifest
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: server-cores-manifest
+          path: server-cores-in
+      - name: Stage the cores (the app's own and the manifest of the server cores)
+        shell: bash
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+        run: node apps/desktop/scripts/stage-core.mjs --platform=${INPUT_PLATFORM} --arch=${INPUT_ARCH} --server-manifest=server-cores-in
+      - name: Select the fresh unpacked package output
+        id: package-output
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          PACKAGE_PLATFORM: ${{ inputs.platform }}
+          PACKAGE_ARCH: ${{ inputs.arch }}
+        run: |
+          output="$(node --input-type=module -e '
+            import { packagedOutputName } from "./scripts/packaged-output.mjs";
+            const { PACKAGE_PLATFORM: platform, PACKAGE_ARCH: arch } = process.env;
+            if (platform !== process.platform || arch !== process.arch) {
+              throw new Error(`Package lane ${platform}-${arch} cannot be verified on ${process.platform}-${process.arch}`);
+            }
+            console.log(packagedOutputName(platform, arch));
+          ')"
+          if [[ -L dist || -e "dist/$output" || -L "dist/$output" ]]; then
+            echo "::error::Expected a fresh package output at dist/$output before Electron Builder runs"
+            exit 1
+          fi
+          echo "name=$output" >> "$GITHUB_OUTPUT"
+          echo "started_at=$(node -p 'Date.now()')" >> "$GITHUB_OUTPUT"
+      - name: Build Windows installer
+        id: windows-package
+        if: inputs.platform == 'win32'
+        shell: pwsh
+        working-directory: apps/desktop
+        run: |
+          # Code signing is disabled: the installer is packaged unsigned.
+          "signed=false" >> $env:GITHUB_OUTPUT
+          npx --no-install electron-builder --win --x64 --publish never
+      - name: Verify Windows signatures
+        if: inputs.platform == 'win32' && steps.windows-package.outputs.signed == 'true'
+        shell: pwsh
+        working-directory: apps/desktop
+        run: |
+          # Every program the package carries is signed: the Rust core
+          # (easyhubd.exe is the app's backend; easyhub-askpass.exe runs on the
+          # user's machine), the secure-desktop helper (runs as LocalSystem once
+          # installed), the Computer Use helper, the importers and the app. The
+          # window library and the main-process module are signed through
+          # win.signExts (electron-builder.yml). The ONNX Runtime libraries are
+          # the vendor's own signed files and are not ours to sign.
+          $required = @(
+            'dist/win-unpacked/EasyHub.exe',
+            'dist/easyhub-desktop-win-x64.exe',
+            'dist/win-unpacked/resources/core/easyhubd.exe',
+            'dist/win-unpacked/resources/core/easyhub-askpass.exe',
+            'dist/win-unpacked/resources/native-tools/easyhub-secure-desktop.exe',
+            'dist/win-unpacked/resources/native-tools/easyhub-computer.exe',
+            'dist/win-unpacked/resources/native-tools/easyhub_window.node',
+            'dist/win-unpacked/resources/native-tools/easyhub_main_native.node'
+          )
+          # Every other program the app directory holds is checked too, so a program
+          # added to the package cannot ship unsigned behind a hand-kept list.
+          $appDir = (Resolve-Path 'dist/win-unpacked').Path
+          $staged = @(Get-ChildItem -LiteralPath $appDir -Recurse -File -Filter '*.exe' | ForEach-Object { 'dist/win-unpacked/' + $_.FullName.Substring($appDir.Length + 1).Replace('\', '/') })
+          $files = @($required + $staged | Select-Object -Unique)
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) { throw "$file is not in the package" }
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid') {
+              throw "$file signature is $($signature.Status): $($signature.StatusMessage)"
+            }
+            Write-Output "$file signed by $($signature.SignerCertificate.Subject)"
+          }
+          # The helper's own pinned-signer check, exactly as its elevated
+          # install runs it: a signer that no longer matches the pin above
+          # fails the release here, not every user's install.
+          & 'dist/win-unpacked/resources/native-tools/easyhub-secure-desktop.exe' verify-image
+          if ($LASTEXITCODE -ne 0) {
+            throw "the packaged secure-desktop helper does not match its release signer pin (exit $LASTEXITCODE)"
+          }
+      - name: Build Unix desktop package
+        id: unix-package
+        if: inputs.platform != 'win32'
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_TARGET: ${{ inputs.target }}
+          MAC_CERTIFICATE_P12_BASE64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          # fpm compresses the .deb payload with `tar -J` (XZ_OPT=-3), one
+          # thread by default; xz reads XZ_DEFAULTS before XZ_OPT, so -T0 uses
+          # every core while keeping fpm's preset. Empty (no options) elsewhere.
+          XZ_DEFAULTS: ${{ inputs.platform == 'linux' && '-T0' || '' }}
+        run: |
+          set -euo pipefail
+          signed=false
+          if [ "${INPUT_PLATFORM}" = darwin ]; then
+            # Sign and notarize only with the complete credential set: a signed
+            # but un-notarized app is still blocked by Gatekeeper, so a partial
+            # set fails here instead of shipping one.
+            present=0
+            for name in MAC_CERTIFICATE_P12_BASE64 MAC_CERTIFICATE_PASSWORD \
+              APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+              if [ -n "${!name}" ]; then present=$((present + 1)); fi
+            done
+            if [ "$present" -eq 5 ]; then
+              app_builder_tmp="$RUNNER_TEMP/app-builder-tmp"
+              rm -rf "$app_builder_tmp"
+              mkdir -p "$app_builder_tmp"
+              export APP_BUILDER_TMP_DIR="$app_builder_tmp"
+              export TMPDIR="$app_builder_tmp"
+              key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$key_path"
+              chmod 600 "$key_path"
+              # electron-builder imports the base64 .p12 into a temporary
+              # keychain; its afterSign hook (apps/desktop/scripts/notarize-mac.cjs)
+              # notarizes through notarytool with the API key and staples.
+              export CSC_LINK="$MAC_CERTIFICATE_P12_BASE64"
+              export CSC_KEY_PASSWORD="$MAC_CERTIFICATE_PASSWORD"
+              export APPLE_API_KEY="$key_path"
+              signed=true
+            elif [ "$present" -eq 0 ]; then
+              echo "::warning title=Unsigned macOS package::Developer ID signing secrets are not configured; packaging an unsigned app."
+              export CSC_IDENTITY_AUTO_DISCOVERY=false
+            else
+              echo "::error title=Incomplete macOS signing secrets::Configure all five Developer ID secrets or none."
+              exit 1
+            fi
+          fi
+          unset MAC_CERTIFICATE_P12_BASE64 MAC_CERTIFICATE_PASSWORD APPLE_API_KEY_P8
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          npx --no-install electron-builder --${INPUT_TARGET} --${INPUT_ARCH} --publish never
+      - name: Clean up macOS signing material and keychain search list
+        if: always() && inputs.platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$RUNNER_TEMP/app-builder-tmp"
+          tmp_real=""
+          if [ -d "$tmp_dir" ]; then
+            tmp_real="$(cd "$tmp_dir" && pwd -P)"
+            while IFS= read -r -d '' kc; do
+              security delete-keychain "$kc" 2>/dev/null || true
+            done < <(find "$tmp_dir" -type f \( -name '*.keychain' -o -name '*.keychain-db' \) -print0)
+            rm -rf "$tmp_dir"
+          fi
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+          root_certs=""
+          if [ -d "$ELECTRON_BUILDER_CACHE" ]; then
+            root_certs="$(cd "$ELECTRON_BUILDER_CACHE" && pwd -P)/electron-builder-root-certs.keychain"
+            if [ -e "$root_certs" ]; then
+              security delete-keychain "$root_certs" 2>/dev/null || true
+              rm -f "$root_certs"
+            fi
+          fi
+          keep=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            [ -n "$kc" ] || continue
+            [ -n "$root_certs" ] && [ "$kc" = "$root_certs" ] && continue
+            case "$kc" in
+              "$tmp_dir"/*) continue ;;
+            esac
+            if [ -n "$tmp_real" ]; then
+              case "$kc" in
+                "$tmp_real"/*) continue ;;
+              esac
+            fi
+            [ -e "$kc" ] || continue
+            keep+=("$kc")
+          done < <(security list-keychains -d user)
+          if [ "${#keep[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keep[@]}"
+          fi
+      # The package the release ships, for linux-desktop-verify to launch, update
+      # and run in distro containers (packages_prebuilt) instead of building a
+      # second, different package from the same commit.
+      - name: Record the Linux package bytes under verification
+        id: linux-subject
+        if: inputs.platform == 'linux'
+        shell: bash
+        run: node scripts/ci/release-assets.mjs record apps/desktop/dist/*.AppImage apps/desktop/dist/*.deb apps/desktop/dist/latest-linux*.yml
+      # github.event is the dispatch of the Deploy that called this: a release rehearsal's artifacts (unmerged code) live one day.
+      - name: Upload the Linux packages for verification
+        id: linux-package
+        if: inputs.platform == 'linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: easyhub-linux-packages-${{ inputs.arch }}-${{ github.run_attempt }}
+          path: |
+            apps/desktop/dist/*.AppImage
+            apps/desktop/dist/*.deb
+            apps/desktop/dist/latest-linux*.yml
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+      - name: Verify macOS signature and notarization
+        if: inputs.platform == 'darwin' && steps.unix-package.outputs.signed == 'true'
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          EASYHUB_PACKAGED_OUTPUT: ${{ steps.package-output.outputs.name }}
+        run: |
+          set -euo pipefail
+          app="dist/$EASYHUB_PACKAGED_OUTPUT/EasyHub.app"
+          test -d "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          # notarize-mac.cjs stapled the ticket and fails the build when that does not succeed; `stapler validate` would
+          # look it up on Apple's CloudKit service again (exit 68 on a dropped connection). Gatekeeper's assessment
+          # below reads the stapled ticket offline, so a missing or invalid one still fails here.
+          spctl --assess --type execute --verbose=4 "$app"
+      - name: Verify Linux package payloads (native-tool hashes, glibc floor <= 2.31)
+        if: inputs.platform == 'linux'
+        shell: bash
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+        run: bash apps/desktop/scripts/linux-verify-package.sh apps/desktop/dist native-out ${INPUT_ARCH} 2.31 extract
+      - name: Verify packaged updater metadata
+        run: npm run verify:update-metadata
+        working-directory: apps/desktop
+      # Source-shape packaging invariants (packaging.test.mjs) run in the
+      # release gate on every push; only the built artifact is checked here.
+      # The Google OAuth client is compiled into easyhubd (easyhubd-build.yml checks
+      # it there), so no secret is passed here.
+      - name: Verify this platform's packaged runtime layout
+        if: inputs.platform != 'win32'
+        run: npm run verify:packaging-artifact
+        working-directory: apps/desktop
+        env:
+          EASYHUB_PACKAGED_OUTPUT: ${{ steps.package-output.outputs.name }}
+          EASYHUB_PACKAGED_BUILD_STARTED_AT: ${{ steps.package-output.outputs.started_at }}
+      # The same check on Windows leaves the receipt of the join slot windows/desktop-package/1of1#packaged-artifact, which release.yml's
+      # `prepared-runtime-join` requires before any release sink (the plan's runs-after-packaging class). A skip is no pass.
+      - name: Verify this platform's packaged runtime layout (Windows, with its join receipt)
+        if: inputs.platform == 'win32'
+        shell: bash
+        working-directory: apps/desktop
+        env:
+          EASYHUB_PACKAGED_OUTPUT: ${{ steps.package-output.outputs.name }}
+          EASYHUB_PACKAGED_BUILD_STARTED_AT: ${{ steps.package-output.outputs.started_at }}
+          EASYHUB_RECEIPT: ${{ runner.temp }}/join-receipts/packaged-artifact.json
+          EASYHUB_LEG: windows/desktop-package/1of1
+          EASYHUB_LEG_OS: windows
+          EASYHUB_SLOT: packaged-artifact
+        run: |
+          npm run verify:packaging-artifact
+          node ../../scripts/ci/check-skips.mjs receipts --strict "$EASYHUB_RECEIPT"
+      - name: Upload the evidence of the prepared Windows runtime and the packaged artifact
+        if: inputs.platform == 'win32'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: join-evidence-release-${{ inputs.ref }}-windows-desktop-package-1of1
+          overwrite: true
+          path: ${{ runner.temp }}/join-receipts
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 14 }}
+      # The core this package ships (the file electron-builder packed from
+      # .runtime/core) boots on a fresh profile and answers a first call.
+      # Its runner (root `ws`) and process-tree helper (EASYHUB_TREE_HELPER) were prepared before the wait above.
+      - name: Smoke the packaged core
+        if: inputs.platform != 'win32'
+        run: node scripts/rust-core/smoke-easyhubd.mjs --easyhubd apps/desktop/.runtime/core/easyhubd
+      # The release is still a hidden draft here. Uploading while the packaged
+      # runtime smoke runs is safe: either failure keeps finalization blocked.
+      - name: Smoke and upload verified Windows assets in parallel
+        id: windows-assets
+        if: inputs.platform == 'win32'
+        timeout-minutes: 8
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_REF: ${{ inputs.ref }}
+        run: |
+          set -uo pipefail
+          assets=(
+            apps/desktop/dist/easyhub-desktop-win-x64.exe
+            apps/desktop/dist/easyhub-desktop-win-x64.exe.blockmap
+            apps/desktop/dist/latest.yml
+          )
+          for asset in "${assets[@]}"; do test -f "$asset"; done
+          bash .github/scripts/upload-release-assets.sh "${assets[@]}" &
+          upload_pid=$!
+          smoke_status=0
+          node scripts/rust-core/smoke-easyhubd.mjs --easyhubd apps/desktop/.runtime/core/easyhubd.exe || smoke_status=$?
+          upload_status=0
+          wait "$upload_pid" || upload_status=$?
+          test "$smoke_status" -eq 0
+          test "$upload_status" -eq 0
+      - name: Upload verified macOS assets to hidden draft
+        id: mac-assets
+        if: inputs.platform == 'darwin'
+        timeout-minutes: 7
+        env:
+          INPUT_ARTIFACT_ARCH: ${{ inputs.artifact_arch }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_REF: ${{ inputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(
+            "apps/desktop/dist/easyhub-desktop-mac-${INPUT_ARTIFACT_ARCH}.dmg"
+            "apps/desktop/dist/easyhub-desktop-mac-${INPUT_ARTIFACT_ARCH}.zip"
+            # The differential updater downloads <zip>.blockmap next to the zip.
+            "apps/desktop/dist/easyhub-desktop-mac-${INPUT_ARTIFACT_ARCH}.zip.blockmap"
+          )
+          for asset in "${assets[@]}"; do test -f "$asset"; done
+          # latest-mac.yml is not uploaded here: each architecture builds its
+          # own feed, and the publish job merges both into the one feed that
+          # electron-updater reads (scripts/merge-mac-update-feed.mjs).
+          test -f apps/desktop/dist/latest-mac.yml
+          bash .github/scripts/upload-release-assets.sh "${assets[@]}"
+      - name: Upload macOS update feed artifact for the publish job
+        id: mac-feed
+        if: inputs.platform == 'darwin'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-mac-feed-${{ inputs.arch }}-${{ github.run_attempt }}
+          path: apps/desktop/dist/latest-mac.yml
+          if-no-files-found: error
+          retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || '' }}
+      - name: Upload verified Linux asset to hidden draft
+        if: inputs.platform == 'linux'
+        timeout-minutes: 7
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_ARTIFACT_ARCH: ${{ inputs.artifact_arch }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_REF: ${{ inputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="apps/desktop/dist/easyhub-desktop-linux-${INPUT_ARTIFACT_ARCH}.AppImage"
+          # electron-updater on Linux reads latest-linux.yml (x64) or latest-linux-arm64.yml (arm64).
+          feed=apps/desktop/dist/latest-linux.yml
+          [ "${INPUT_ARTIFACT_ARCH}" = arm64 ] && feed=apps/desktop/dist/latest-linux-arm64.yml
+          # A .deb install updates through DebUpdater, which downloads the .deb
+          # named in the feed, so the .deb is a release asset too.
+          deb_arch=amd64
+          [ "${INPUT_ARCH}" = arm64 ] && deb_arch=arm64
+          deb="apps/desktop/dist/easyhub-desktop-linux-${deb_arch}.deb"
+          test -f "$asset"
+          test -f "$deb"
+          test -f "$feed"
+          # Every file the feed references must be among the uploaded assets.
+          for ref in $(grep -E '^\s*(-\s+)?(url|path):' "$feed" | sed -E "s/^\s*(-\s+)?(url|path):\s*//; s/['\"]//g"); do
+            case "$ref" in
+              "$(basename "$asset")"|"$(basename "$deb")") ;;
+              *) echo "::error::$feed references $ref, which is not uploaded"; exit 1 ;;
+            esac
+          done
+          grep -q "$(basename "$deb")" "$feed"
+          bash .github/scripts/upload-release-assets.sh "$asset" "$deb" "$feed"

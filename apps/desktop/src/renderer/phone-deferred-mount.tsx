@@ -1,0 +1,12 @@
+import { startTransition, useEffect, useState, type ReactNode } from 'react';
+import { isMobileRemoteSurface } from './mobile-surface';
+
+export function PhoneDeferredMount({ children, placeholder = null }: { children: ReactNode; placeholder?: ReactNode }) {
+  const [mounted, setMounted] = useState(() => !isMobileRemoteSurface());
+  useEffect(() => {
+    if (mounted) return undefined;
+    const frame = window.requestAnimationFrame(() => startTransition(() => setMounted(true)));
+    return () => window.cancelAnimationFrame(frame);
+  }, [mounted]);
+  return mounted ? children : placeholder;
+}

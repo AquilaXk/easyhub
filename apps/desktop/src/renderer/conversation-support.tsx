@@ -1,0 +1,822 @@
+import {
+  Fragment,
+  useCallback,
+  useMemo,
+  type Dispatch,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type SetStateAction,
+} from 'react';
+import { ArrowDown } from 'lucide-react';
+import type {
+  DesktopAbortOptions,
+  DesktopPromptContent,
+  DesktopSubmitOptions,
+  SessionSnapshot,
+} from '../shared/contract';
+import { t } from './i18n';
+import { describeError, ErrorMarker, ErrorNotice, errorWithKind } from './ErrorNotice';
+import { requestOpenModelPicker } from './model-picker-event';
+import { quotaResetLabel } from './quota-continue';
+import type { CommandSurface as CommandSurfaceName, SettingsSection } from './slash-commands';
+import type { Snapshot, TranscriptItem } from './desktop-types';
+import { ImageRefusalActions } from './ImageRefusalActions';
+import { imageRefusalOf } from './image-refusal';
+import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
+import { submissionIdentity, transcriptRowArchived, turnPromptText, type TranscriptRowModel } from './transcript-rows';
+import { showsResponseFooter, TranscriptResponseFooter, TranscriptRow } from './transcript-row';
+import { backgroundWorkCounts, completionActivityKey, hadLiveActivity, LiveActivity } from './transcript-status';
+import { dropTranscriptScrollDeviation } from './transcript-follow-rules';
+import { ToolActivityGroup } from './transcript-tool-ui';
+import { AskUserRecord, askUserCardKey, questionCardCallId, splitAskUser, toolCallsOf } from './ask-user-record';
+import { PreviewedTurnChangesCard, type TurnPreviewContext } from './transcript-visualize-card';
+import { ToolTurnProvider } from './TurnChangesCard';
+import { turnRecordOf } from './turn-changes-model';
+import { desktopPromptDisplayText, pendingPromptImages, type PendingPromptItem } from './conversation-prompt-items';
+import { nextComposerSubmissionId } from './composer-draft';
+
+/** The pane-local actions the composer is handed. They are wired once and
+ *  address the pane's own route through refs, so a prop change never
+ *  re-creates a handler the composer holds. */
+export type ConversationComposerActions = {
+  submit: (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<unknown>;
+  invokeResult: <T>(action: () => T | Promise<T>) => Promise<T | undefined>;
+  applySnapshot: (snapshot: SessionSnapshot | null) => void;
+  onNewTask: () => void;
+  onResumeSession: (id: string) => void;
+  onOpenSessions: () => void;
+  onOpenProjects: () => void;
+  onOpenSettings: (section?: SettingsSection | null) => void;
+  onOpenCommandSurface: (surface: CommandSurfaceName) => void;
+  onClearToNewTask?: (sessionId: string) => void;
+  onInherit: () => Promise<boolean>;
+};
+
+export type ToolActivityPart =
+  | { tools: TranscriptItem[]; asked?: undefined }
+  | { tools?: undefined; asked: TranscriptItem }
+  | { tools?: undefined; asked?: undefined; waiting: true };
+
+/** A roll-up cut after each question among its members, so the calls made
+ *  after a question are a roll-up of their own; any other item as it is. */
+function questionChunks(item: TranscriptItem, taken: (member: TranscriptItem) => boolean): TranscriptItem[] {
+  const members = toolCallsOf(item);
+  const chunks: TranscriptItem[][] = [[]];
+  for (const member of members) {
+    chunks.at(-1)?.push(member);
+    if (taken(member)) chunks.push([]);
+  }
+  if (!chunks.at(-1)?.length) chunks.pop();
+  if (chunks.length < 2) return [item];
+  return chunks.map((chunk, at) => ({
+    ...item,
+    ...(at > 0 ? { id: `${String(item.id)}:${at}` } : {}),
+    toolMembers: chunk,
+    count: chunk.length,
+    completedCount: chunk.reduce((done, member) => done + Number(member.completedCount ?? 0), 0),
+  }));
+}
+
+/** A tool group's calls in call order, cut at each question it holds (also
+ *  inside a roll-up): an answered one is its record, a waiting one the live
+ *  card. */
+export function toolActivityParts(
+  items: readonly TranscriptItem[],
+  hasCard: boolean,
+  cardKey?: string
+): ToolActivityPart[] {
+  const parts: ToolActivityPart[] = [];
+  let tools: TranscriptItem[] = [];
+  const cut = () => {
+    if (tools.length) parts.push({ tools });
+    tools = [];
+  };
+  const taken = (member: TranscriptItem) => {
+    const { asked, waiting } = splitAskUser([member], hasCard, cardKey);
+    return asked.length > 0 || waiting;
+  };
+  for (const item of items.flatMap((entry) => questionChunks(entry, taken))) {
+    const { rest, asked, waiting } = splitAskUser([item], hasCard, cardKey);
+    tools.push(...rest);
+    if (!asked.length && !waiting) continue;
+    cut();
+    for (const question of asked) parts.push({ asked: question });
+    if (waiting) parts.push({ waiting: true });
+  }
+  cut();
+  return parts;
+}
+
+/** Chromium defers a press that lands INSIDE the live selection: it waits for
+ *  a drag it is no longer allowed to start, so the next drag-select is
+ *  swallowed. Collapsing the selection first makes every press begin a fresh
+ *  range; shift-extend, the right-click menu and text fields keep theirs. */
+export function collapseSelectionOnPress(event: ReactMouseEvent<HTMLElement>) {
+  if (event.button !== 0 || event.shiftKey) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest?.('input, textarea, [contenteditable="true"]')) return;
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed) selection.removeAllRanges();
+}
+
+export function JumpToLatestButton({ visible, onJump }: { visible: boolean; onJump: () => void }) {
+  return (
+    <button
+      type="button"
+      className="jump-to-latest"
+      aria-hidden={visible ? undefined : true}
+      tabIndex={visible ? undefined : -1}
+      onPointerDown={(event) => {
+        if (!event.isPrimary || event.button !== 0) return;
+        // A live wheel/fling can cancel the later click. Take the tail on the
+        // press itself so the jump also stops the remaining scroll frames.
+        event.preventDefault();
+        onJump();
+      }}
+      // Native keyboard activation has no pointerdown and reports detail 0.
+      onClick={(event) => {
+        if (event.detail === 0) onJump();
+      }}
+      aria-label={t('Jump to latest message')}
+    >
+      <ArrowDown size={16} />
+    </button>
+  );
+}
+
+function optimisticPromptFor(
+  content: DesktopPromptContent,
+  options: DesktopSubmitOptions | undefined,
+  { id, queuedBehindTurn }: { id: string; queuedBehindTurn: boolean }
+): PendingPromptItem {
+  const submittedAt = Number(options?.submittedAt);
+  const trackedSubmittedAt = Number.isFinite(submittedAt) && submittedAt > 0 ? submittedAt : Date.now();
+  const images = pendingPromptImages(options);
+  return {
+    id,
+    kind: 'user',
+    text: desktopPromptDisplayText(content, options),
+    typed: true,
+    pending: true,
+    accepted: false,
+    submittedAt: trackedSubmittedAt,
+    at: trackedSubmittedAt,
+    queuedBehindTurn,
+    ...(images.length ? { images } : {}),
+  };
+}
+
+export type AcceptSnapshotContext = {
+  snapshotRevision?: string | number | null;
+  restoring?: boolean;
+  snapshotPreview?: boolean;
+};
+
+export function useConversationComposerActions({
+  acceptSnapshotContextRef,
+  armFollowOnSubmitRef,
+  composerActions,
+  draftModeRef,
+  goalSubmission,
+  goalSubmitScopeRef,
+  queuedBehindTurnAtSubmit,
+  routeSessionIdRef,
+  setOptimisticPrompts,
+  suppressDraftSubmitPaintHandoff,
+}: {
+  acceptSnapshotContextRef?: { current: AcceptSnapshotContext };
+  armFollowOnSubmitRef: { current: () => void };
+  composerActions: { current: ConversationComposerActions };
+  draftModeRef: { current: boolean };
+  goalSubmission: { current: { id: string; scope: string } | null };
+  goalSubmitScopeRef: { current: string };
+  queuedBehindTurnAtSubmit: { current: boolean };
+  routeSessionIdRef: { current: string };
+  setOptimisticPrompts: Dispatch<SetStateAction<PendingPromptItem[]>>;
+  suppressDraftSubmitPaintHandoff: { current: boolean };
+}) {
+  // Every handler below is wired once and reads the latest props through the
+  // stable refs passed in, so none of them lists a ref's `.current` as a dependency.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: stable refs and state setters, read at call time.
+  const composerSubmit = useCallback(async (content: DesktopPromptContent, options?: DesktopSubmitOptions) => {
+    const submissionId = String(options?.id || '').trim() || nextComposerSubmissionId();
+    const optimistic = optimisticPromptFor(content, options, {
+      id: submissionId,
+      queuedBehindTurn: queuedBehindTurnAtSubmit.current,
+    });
+    const trackedSubmittedAt = optimistic.submittedAt;
+    const materializingDraft = draftModeRef.current;
+    if (materializingDraft) suppressDraftSubmitPaintHandoff.current = true;
+    // Every idle submit closes completed goal chrome, even without a diff.
+    // The goal lane decides whether its goal is complete; queued follow-ups
+    // ride the active turn and must not touch the current chrome.
+    if (!queuedBehindTurnAtSubmit.current) {
+      goalSubmission.current = { id: submissionId, scope: goalSubmitScopeRef.current };
+    }
+    setOptimisticPrompts((current) => [...current.filter((item) => item.id !== submissionId), optimistic]);
+    armFollowOnSubmitRef.current();
+    window.easyhubDesktop?.perfLog?.(`prompt-submit phase=renderer-queued id=${submissionId}`);
+    const acceptedStartedAt = performance.now();
+    // The bubble owns the failed message (and its retry); the composer treats
+    // it as sent.
+    const keepFailedSteer = () => {
+      setOptimisticPrompts((current) =>
+        current.map((item) =>
+          String(item.id) === submissionId
+            ? { ...item, steer: 'failed' as const, retry: { content, options: { ...options, id: submissionId } } }
+            : item
+        )
+      );
+      return true;
+    };
+    const rollbackPendingFlags = () => {
+      if (materializingDraft) suppressDraftSubmitPaintHandoff.current = false;
+      if (goalSubmission.current?.id === submissionId) goalSubmission.current = null;
+    };
+    let accepted: unknown;
+    try {
+      const send = () =>
+        composerActions.current.submit(content, {
+          ...options,
+          id: submissionId,
+          submittedAt: trackedSubmittedAt,
+        });
+      // An idle refusal belongs to the composer that restores the draft; the
+      // global invocation handler would announce it and turn it into a second refusal.
+      accepted =
+        optimistic.queuedBehindTurn || options?.retryFailedTurn
+          ? await composerActions.current.invokeResult(send)
+          : await send();
+    } catch (error) {
+      rollbackPendingFlags();
+      if (optimistic.queuedBehindTurn) return keepFailedSteer();
+      setOptimisticPrompts((current) => current.filter((item) => String(item.id) !== submissionId));
+      throw error;
+    }
+    // A message sent behind a running turn already stands in the transcript:
+    // a failed send stays there as "Not sent · Send again" (with the composer
+    // cleared) instead of moving back into the editor.
+    if (accepted !== true && optimistic.queuedBehindTurn) return keepFailedSteer();
+    if (accepted !== true) rollbackPendingFlags();
+    const acceptContext = acceptSnapshotContextRef?.current;
+    const acceptedSnapshotRevision = acceptContext?.snapshotRevision;
+    const acceptedWhileRestoring = Boolean(acceptContext?.restoring || acceptContext?.snapshotPreview);
+    setOptimisticPrompts((current) =>
+      current.flatMap((item) => {
+        if (String(item.id) !== submissionId) return [item];
+        if (accepted !== true) return [];
+        return [
+          {
+            ...item,
+            accepted: true,
+            ...(acceptedSnapshotRevision !== undefined ? { acceptedSnapshotRevision } : {}),
+            ...(acceptedWhileRestoring ? { acceptedWhileRestoring: true } : {}),
+          },
+        ];
+      })
+    );
+    window.easyhubDesktop?.perfLog?.(
+      `prompt-submit phase=renderer-host-ack id=${submissionId}` +
+        ` accepted=${accepted === true ? 1 : 0}` +
+        ` wait=${(performance.now() - acceptedStartedAt).toFixed(0)}ms`
+    );
+    return accepted;
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: stable refs and state setter, read at call time.
+  const forwarded = useMemo(
+    () => ({
+      composerAbort: (options: DesktopAbortOptions = {}) =>
+        composerActions.current.invokeResult(() => {
+          const host = window.easyhubDesktop;
+          const sessionId = routeSessionIdRef.current;
+          return sessionId ? host.abortSession(sessionId, options) : { aborted: false };
+        }),
+      composerInvokeResult: <T,>(action: () => T | Promise<T>) => composerActions.current.invokeResult(action),
+      composerQueuedRestored: (ids: string[]) => {
+        if (ids.length === 0) return;
+        const restored = new Set(ids);
+        setOptimisticPrompts((current) => {
+          const next = current.filter((item) => !restored.has(String(item.id)));
+          return next.length === current.length ? current : next;
+        });
+      },
+      composerApplySnapshot: (next: SessionSnapshot | null) => composerActions.current.applySnapshot(next),
+      composerOnNewTask: () => composerActions.current.onNewTask(),
+      composerOnClearToNewTask: () => {
+        const sessionId = routeSessionIdRef.current;
+        if (sessionId) composerActions.current.onClearToNewTask?.(sessionId);
+      },
+      composerOnResumeSession: (id: string) => composerActions.current.onResumeSession(id),
+      composerOnOpenSessions: () => composerActions.current.onOpenSessions(),
+      composerOnOpenProjects: () => composerActions.current.onOpenProjects(),
+      composerOnOpenSettings: (section?: SettingsSection | null) => composerActions.current.onOpenSettings(section),
+      composerOnOpenCommandSurface: (surface: CommandSurfaceName) =>
+        composerActions.current.onOpenCommandSurface(surface),
+      composerOnInherit: () => composerActions.current.onInherit(),
+    }),
+    []
+  );
+  return { ...forwarded, composerSubmit };
+}
+
+/** Which surface a key belongs to: the transcript takes the paging keys, and
+ *  every printable keystroke lands in the composer wherever focus sits. */
+export function conversationKeyDownCapture(
+  event: ReactKeyboardEvent<HTMLElement>,
+  {
+    readOnly,
+    viewport,
+    onTranscriptKey,
+  }: {
+    readOnly: boolean;
+    viewport: { current: HTMLDivElement | null };
+    onTranscriptKey(input: { key: string }): void;
+  }
+): void {
+  if (readOnly) return;
+  const target = event.target as HTMLElement | null;
+  if (ownsTranscriptKey(event, target)) {
+    const element = viewport.current;
+    if (element) {
+      event.preventDefault();
+      onTranscriptKey({ key: event.key });
+      scrollTranscriptForKey(element, event.key);
+    }
+    return;
+  }
+  focusComposerForTyping(event, target);
+}
+
+const EDITABLE_SELECTOR = 'textarea, input, select, [contenteditable="true"]';
+
+function ownsTranscriptKey(event: ReactKeyboardEvent<HTMLElement>, target: HTMLElement | null): boolean {
+  const homeOrEnd = event.key === 'Home' || event.key === 'End';
+  if (!homeOrEnd && event.key !== 'PageUp' && event.key !== 'PageDown') return false;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+  if (homeOrEnd && target?.closest(EDITABLE_SELECTOR)) return false;
+  if (event.currentTarget.querySelector('[data-composer-palette-open="true"], [role="listbox"]')) return false;
+  return !target?.closest('[data-scrollable]');
+}
+
+function scrollTranscriptForKey(element: HTMLDivElement, key: string): void {
+  if (key === 'PageUp' || key === 'PageDown') {
+    const direction = key === 'PageDown' ? 1 : -1;
+    // A page is what shows above the dock: the scroller runs on under it (its shell clips that part).
+    const shown = Math.min(element.clientHeight, element.parentElement?.clientHeight ?? element.clientHeight);
+    element.scrollBy({ top: Math.round(shown * 0.9) * direction, behavior: 'auto' });
+    return;
+  }
+  // An absolute target is logical: a row offset the timeline still
+  // holds from a touch scroll ends with this write.
+  dropTranscriptScrollDeviation(element);
+  element.scrollTo({ top: key === 'Home' ? 0 : element.scrollHeight, behavior: 'auto' });
+}
+
+/** A printable key, or the IME "Process" key that starts a composition, pressed outside a field refocuses the composer before the character commits. */
+function focusComposerForTyping(event: ReactKeyboardEvent<HTMLElement>, target: HTMLElement | null): void {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key.length !== 1 && event.key !== 'Process') return;
+  if (!target || typeof target.closest !== 'function') return;
+  if (target.closest(EDITABLE_SELECTOR)) return;
+  // Structural hook, not the accessible name: the aria-label is
+  // localized, so matching its English copy never found the
+  // textarea outside the English UI.
+  event.currentTarget
+    .querySelector<HTMLTextAreaElement>('.composer-input-row textarea')
+    ?.focus({ preventScroll: true });
+}
+
+/** A turn's visualize cards and whether a row already seated them. */
+export type TurnCardsSeat = {
+  cards: ReactNode;
+  placed: boolean;
+  /** The files the turn showed as visualize cards: its changes card lists none of them. */
+  visualized?: readonly string[];
+  /** Unified turn-end reveal decision shared with `ToolVisualizeCards`. */
+  revealed?: boolean;
+  /** Synchronous preview-exclusion context shared with `ToolVisualizeCards`. */
+  previewContext?: TurnPreviewContext;
+};
+
+/** A prompt or turn end after `item`: a later turn has begun since it failed. */
+function laterTurnFollows(items: readonly TranscriptItem[], item: TranscriptItem | undefined): boolean {
+  const index = item ? items.indexOf(item) : -1;
+  if (index < 0) return false;
+  for (let next = index + 1; next < items.length; next += 1) {
+    const kind = items[next]?.kind;
+    if (kind === 'user' || kind === 'turndone') return true;
+  }
+  return false;
+}
+
+/** The quota stamp a stopped turn carries for the composer's stop card. */
+function stopQuota(item: TranscriptItem | undefined): { provider?: unknown; resetAt?: unknown } | undefined {
+  const quota = item?.quota;
+  return quota && typeof quota === 'object' ? (quota as { provider?: unknown; resetAt?: unknown }) : undefined;
+}
+
+/** The composer's stop card title for a stop it owns; null for any other failure. */
+function composerStopLabel(kind: string): string | null {
+  if (kind === 'quota') return t('Usage limit reached');
+  if (kind === 'entitlement') return t('Not included in your plan');
+  if (kind === 'billing') return t('Out of credits or at spend limit');
+  return null;
+}
+
+/** The fallback routes a failed turn skipped (`skippedFallbacks` on its end), as
+ *  one line naming them and, for the tooltip, why each was passed over. */
+function skippedFallbacksLine(item: unknown): { line: string; title: string } | null {
+  const skipped = (item as { skippedFallbacks?: unknown } | undefined)?.skippedFallbacks;
+  if (!Array.isArray(skipped) || !skipped.length) return null;
+  const routes = skipped.map((entry) => {
+    const route = (entry ?? {}) as Record<string, unknown>;
+    const name = String(route.providerName || route.provider || '');
+    const model = String(route.model || '');
+    return {
+      label: [name, model].filter(Boolean).join(' · ') || String(route.route || ''),
+      reason: String(route.reason || ''),
+    };
+  });
+  return {
+    line: t('Skipped fallback: {{routes}}', { routes: routes.map((route) => route.label).join(', ') }),
+    title: routes.map((route) => (route.reason ? `${route.label} — ${route.reason}` : route.label)).join('\n'),
+  };
+}
+
+function errorRowNode(
+  row: Extract<TranscriptRowModel, { _tag: 'Error' }>,
+  {
+    readOnly,
+    retryDisabled,
+    settledItems,
+    settledTurnKeys,
+    onRetryTurn,
+    onOpenSettings,
+    turnCards,
+    sessionId,
+  }: {
+    turnCards?: TurnCardsSeat;
+    /** The session whose conversation the failure belongs to: the image fixes are made on it. */
+    sessionId: string;
+    readOnly: boolean;
+    retryDisabled: boolean;
+    settledItems: readonly TranscriptItem[];
+    settledTurnKeys: readonly string[];
+    onRetryTurn(turnKey: string): void;
+    onOpenSettings(section?: SettingsSection | null): void;
+  }
+): ReactNode {
+  const retryKey = [...row.failures]
+    .reverse()
+    .find((failure) => turnPromptText(settledItems, settledTurnKeys, failure.turnKey))?.turnKey;
+  const errors = row.failures.map(({ item }) =>
+    errorWithKind(
+      String(item?.errorDetails || item?.detail || item?.message || item?.text || item?.label || t('Failed')),
+      item?.errorKind
+    )
+  );
+  const presentation = describeError(errors.at(-1));
+  const failureKind = presentation.kind;
+  const reauth = failureKind === 'reauth' || failureKind === 'authentication';
+  // A refused image send names the images and offers the local fixes beside it (never a retry of the same refusal).
+  const imageRefusal = imageRefusalOf(row.failures.at(-1)?.item?.errorKind);
+  const superseded = laterTurnFollows(settledItems, row.item);
+  const stopLabel = composerStopLabel(failureKind);
+  let notice: ReactNode;
+  if (superseded) {
+    notice = <ErrorMarker className="transcript-error-notice" label={stopLabel ?? t('Turn failed')} errors={errors} />;
+  } else if (stopLabel && typeof stopQuota(row.item)?.provider === 'string') {
+    // The composer's stop card owns the remedy; the transcript only marks where the turn stopped.
+    const resetAt = Number(stopQuota(row.item)?.resetAt) || Number(presentation.resetAt) || 0;
+    notice = (
+      <ErrorMarker
+        className="transcript-error-notice"
+        label={
+          failureKind === 'quota' && resetAt > 0
+            ? t('Usage limit reached · resets at {{time}}', { time: quotaResetLabel(resetAt) })
+            : stopLabel
+        }
+        errors={errors}
+        severity="action"
+        expandable={false}
+      />
+    );
+  } else {
+    let action: ReactNode;
+    if (readOnly) action = undefined;
+    else if (imageRefusal) action = <ImageRefusalActions refusal={imageRefusal} sessionId={sessionId} />;
+    else if (reauth) {
+      action = (
+        <button type="button" onClick={() => onOpenSettings('providers')}>
+          {t('Sign in again')}
+        </button>
+      );
+    } else if (failureKind === 'overloaded') {
+      action = (
+        <button type="button" onClick={() => requestOpenModelPicker()}>
+          {t('Switch model')}
+        </button>
+      );
+    }
+    const skipped = skippedFallbacksLine(row.failures.at(-1)?.item);
+    const providerName = (row.failures.at(-1)?.item?.errorKind as { providerName?: unknown } | undefined)?.providerName;
+    notice = (
+      <ErrorNotice
+        className="transcript-error-notice"
+        errors={errors}
+        provider={typeof providerName === 'string' ? providerName : undefined}
+        footnote={skipped?.line}
+        footnoteTitle={skipped?.title}
+        action={action}
+        onRetry={
+          presentation.retryable && !readOnly && retryKey && !transcriptRowArchived(row)
+            ? () => onRetryTurn(retryKey)
+            : undefined
+        }
+        retryDisabled={retryDisabled}
+        role="status"
+      />
+    );
+  }
+  const cardsRevealed = turnCards?.revealed !== false;
+  return row.turnChanges || turnCards ? (
+    <>
+      {notice}
+      {cardsRevealed ? seatTurnCards(turnCards) : null}
+      {row.turnChanges && cardsRevealed ? (
+        <PreviewedTurnChangesCard
+          turnChanges={row.turnChanges}
+          visualized={turnCards?.visualized}
+          previewContext={turnCards?.previewContext}
+        />
+      ) : null}
+    </>
+  ) : (
+    notice
+  );
+}
+
+function toolActivityPartKey(part: ToolActivityPart, cardKey: string | undefined, seen: Map<string, number>): string {
+  let base: string;
+  if (part.tools) {
+    const first = part.tools[0];
+    base = `tools:${String(first?.id ?? first?.callId ?? first?.name ?? 'group')}`;
+  } else if (part.asked) {
+    base = String(part.asked.id ?? part.asked.callId ?? 'asked');
+  } else {
+    base = `waiting:${cardKey ?? 'live'}`;
+  }
+  const count = seen.get(base) ?? 0;
+  seen.set(base, count + 1);
+  return count === 0 ? base : `${base}#${count}`;
+}
+
+function toolActivityRowNode(
+  row: Extract<TranscriptRowModel, { _tag: 'ToolActivity' }>,
+  {
+    disclosureScope,
+    settledItems,
+    settledTurnKeys,
+    liveItems,
+    snapshot,
+    questionCard,
+    quietTools,
+    turnCards,
+  }: {
+    disclosureScope: string;
+    settledItems: readonly TranscriptItem[];
+    settledTurnKeys: readonly string[];
+    liveItems: readonly TranscriptItem[];
+    snapshot: Snapshot;
+    questionCard?: ReactNode;
+    quietTools: boolean;
+    turnCards?: TurnCardsSeat;
+  }
+): ReactNode {
+  // Questions leave the tool roll-up: a waiting one is the live card, an
+  // answered one stays as its summary.
+  // Exactly one call holds the card (askUserCardKey).
+  const cardKey = questionCard
+    ? askUserCardKey(liveItems, questionCardCallId(questionCard, String(snapshot.toolApproval?.toolCallId ?? '')))
+    : undefined;
+  const parts = toolActivityParts(row.items, cardKey !== undefined, cardKey);
+  const record = turnRecordOf(settledItems, settledTurnKeys, row.turnKey);
+  if (parts.length === 1 && parts[0]?.tools) {
+    return quietTools ? null : (
+      <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
+        <ToolActivityGroup
+          items={row.items}
+          disclosureScope={disclosureScope}
+          turnKey={row.turnKey}
+          running={row.open === true}
+        />
+      </ToolTurnProvider>
+    );
+  }
+  const lastPart = parts.at(-1);
+  const seenKeys = new Map<string, number>();
+  return (
+    <ToolTurnProvider {...record} visualized={turnCards?.visualized}>
+      {parts.map((part) => {
+        const key = toolActivityPartKey(part, cardKey, seenKeys);
+        if (part.tools) {
+          return quietTools ? null : (
+            <ToolActivityGroup
+              key={key}
+              items={part.tools}
+              disclosureScope={disclosureScope}
+              turnKey={row.turnKey}
+              running={row.open === true && part === lastPart}
+            />
+          );
+        }
+        if (part.asked) return <AskUserRecord key={key} item={part.asked} />;
+        return <Fragment key={key}>{questionCard}</Fragment>;
+      })}
+    </ToolTurnProvider>
+  );
+}
+
+function assistantRowNode(
+  row: Extract<TranscriptRowModel, { _tag: 'AssistantPart' }>,
+  {
+    disclosureScope,
+    renderAssistantRow,
+    latestCompletion,
+    snapshot,
+    quietTools,
+    turnCards,
+  }: {
+    disclosureScope: string;
+    renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
+    latestCompletion: TranscriptItem | undefined;
+    snapshot: Snapshot;
+    quietTools: boolean;
+    turnCards?: TurnCardsSeat;
+  }
+): ReactNode {
+  const completionRow = row.completion ?? (row.item?.kind === 'turndone' ? row.item : undefined);
+  const isLatestCompletion =
+    Boolean(completionRow) &&
+    !snapshot.busy &&
+    Boolean(latestCompletion) &&
+    (row.completion === latestCompletion || row.item === latestCompletion);
+  const sessionId = String(snapshot.sessionId || '').trim();
+  const turnIdentity = submissionIdentity(row.turnKey);
+  const assistantProps: TranscriptAssistantRowProps = {
+    item: row.item,
+    live: Boolean(row.live),
+    revealKey: row.key,
+    // The coding transcript paces its live text; agent chat shows it whole.
+    paced: !quietTools,
+    completion: row.completion,
+    backgroundWork: isLatestCompletion ? backgroundWorkCounts(snapshot) : undefined,
+    animateComplete: hadLiveActivity(sessionId, turnIdentity),
+    completionActivityKey: completionActivityKey(sessionId, turnIdentity),
+    disclosureScope,
+  };
+  // Coding mode: a turn's status line is the last thing of the turn, so with
+  // cards the footer follows them instead of sitting inside the message.
+  const footerAfterCards =
+    !quietTools &&
+    Boolean(row.turnChanges) &&
+    Boolean(row.completion) &&
+    row.item?.kind === 'assistant' &&
+    showsResponseFooter(row.item, row.completion);
+  if (footerAfterCards) assistantProps.footerAfterCards = true;
+  const assistant = renderAssistantRow ? (
+    renderAssistantRow(assistantProps)
+  ) : (
+    <TranscriptAssistantRow {...assistantProps} />
+  );
+  const cardsRevealed = turnCards?.revealed !== false;
+  return row.turnChanges || turnCards ? (
+    <>
+      {assistant}
+      {cardsRevealed ? seatTurnCards(turnCards) : null}
+      {row.turnChanges && cardsRevealed ? (
+        <PreviewedTurnChangesCard
+          turnChanges={row.turnChanges}
+          visualized={turnCards?.visualized}
+          previewContext={turnCards?.previewContext}
+        />
+      ) : null}
+      {row.turnChanges && footerAfterCards && row.item && row.completion && (
+        <TranscriptResponseFooter
+          trailing
+          revealKey={assistantProps.revealKey}
+          item={row.item}
+          completion={row.completion}
+          animateComplete={assistantProps.animateComplete}
+          completionActivityKey={assistantProps.completionActivityKey}
+          backgroundWork={assistantProps.backgroundWork}
+        />
+      )}
+    </>
+  ) : (
+    assistant
+  );
+}
+
+/** One projected row as elements. Row kinds are a closed set, so this dispatch
+ *  is the whole mapping from the row model to the transcript's chrome. */
+export function transcriptRowNode(
+  row: TranscriptRowModel,
+  {
+    disclosureScope,
+    optimisticActivityStartedAt,
+    readOnly,
+    renderAssistantRow,
+    retryDisabled,
+    settledItems,
+    settledTurnKeys,
+    liveItems = settledItems,
+    latestCompletion,
+    snapshot,
+    onRetryTurn,
+    onOpenSettings,
+    questionCard,
+    quietTools = false,
+    turnCards,
+  }: {
+    /** Coding mode: the turn's visualize cards, seated above its changed-files card. */
+    turnCards?: TurnCardsSeat;
+    /** Agent mode: no tool rows; only a question that needs the user shows. */
+    quietTools?: boolean;
+    disclosureScope: string;
+    optimisticActivityStartedAt: number;
+    readOnly: boolean;
+    renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
+    retryDisabled: boolean;
+    /** The rows shown and their own turn keys: a row's retry and turn record are read from them. */
+    settledItems: readonly TranscriptItem[];
+    /** The last settled turndone; computed once per transcript, not per row. */
+    latestCompletion: TranscriptItem | undefined;
+    settledTurnKeys: readonly string[];
+    /** The live rows, when the rows shown are a history window: the pending question's call is among them. */
+    liveItems?: readonly TranscriptItem[];
+    snapshot: Snapshot;
+    onRetryTurn(turnKey: string): void;
+    onOpenSettings(section?: SettingsSection | null): void;
+    /** The pending ask_user card, shown where its tool call sits. */
+    questionCard?: ReactNode;
+  }
+): ReactNode {
+  if (row._tag === 'TurnGap') {
+    return <div className="transcript-turn-gap" aria-hidden="true" />;
+  }
+  if (row._tag === 'Error') {
+    return errorRowNode(row, {
+      readOnly,
+      retryDisabled,
+      settledItems,
+      settledTurnKeys,
+      onRetryTurn,
+      onOpenSettings,
+      turnCards,
+      sessionId: String(snapshot.sessionId || ''),
+    });
+  }
+  if (row._tag === 'Thinking') {
+    return (
+      <div className="live-activity-slot" data-busy="true">
+        <LiveActivity
+          snapshot={snapshot}
+          optimisticStartedAt={optimisticActivityStartedAt}
+          turnKey={submissionIdentity(row.turnKey)}
+        />
+      </div>
+    );
+  }
+  if (row._tag === 'UserMessage') {
+    return <TranscriptRow item={row.item} disclosureScope={disclosureScope} attachedUser={row.attachedUser} />;
+  }
+  if (row._tag === 'ToolActivity') {
+    return toolActivityRowNode(row, {
+      disclosureScope,
+      settledItems,
+      settledTurnKeys,
+      liveItems,
+      snapshot,
+      questionCard,
+      quietTools,
+      turnCards,
+    });
+  }
+  return assistantRowNode(row, {
+    disclosureScope,
+    renderAssistantRow,
+    latestCompletion,
+    snapshot,
+    quietTools,
+    turnCards,
+  });
+}
+
+/** The turn's visualize cards, seated once above its changed-files card. */
+function seatTurnCards(turnCards?: TurnCardsSeat): ReactNode {
+  if (!turnCards) return null;
+  turnCards.placed = true;
+  return turnCards.cards;
+}

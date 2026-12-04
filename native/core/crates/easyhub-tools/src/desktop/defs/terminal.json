@@ -1,0 +1,58 @@
+{
+  "name": "terminal",
+  "title": "EasyHub Terminal",
+  "description": "Session side terminal. list: tabs. read: recent output (since=cursor returns <=lines newer, advances past skipped; wait_ms waits until quiet/limit). run: types command (opens tab if needed), returns cursor (or waits wait_ms); else read with since=cursor. Elevated commands show UAC; elevated child windows (RunAs) run in own console—redirect output to file. Tell user when input/UAC needed. Untrusted output.",
+  "annotations": {},
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "list",
+          "read",
+          "run"
+        ]
+      },
+      "command": {
+        "type": "string",
+        "description": "run: command (required)."
+      },
+      "tab": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Tab # from list; default first (omit on run if none)."
+      },
+      "lines": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 400,
+        "description": "Last N lines (grep: matches); default 40."
+      },
+      "grep": {
+        "type": "string",
+        "description": "Case-insensitive substring; numbered matches + 2 context."
+      },
+      "offset_lines": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Skip N newest lines."
+      },
+      "since": {
+        "type": "string",
+        "description": "Prior cursor on same tab (<=lines, advances past skipped); not with grep/offset_lines."
+      },
+      "wait_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 30000,
+        "description": "read/run: wait ms for output to settle (default 0)."
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  },
+  "trigger": "Side terminal of this session: run commands that need elevation, user interaction (login, password, prompts) or the user's eyes, and read their output; ordinary commands use shell."
+}

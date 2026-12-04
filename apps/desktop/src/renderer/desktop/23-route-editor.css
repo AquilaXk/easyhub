@@ -1,0 +1,1379 @@
+/* Desktop layer 23 — Route editor, route sheet, model catalog.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+.route-editor {
+  position: relative;
+  width: max-content;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  display: inline-flex;
+}
+.route-trigger-copy {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: visible;
+}
+.model-route-label {
+  min-width: 0;
+  display: inline-block;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+/* A label wider than its lane (phone footer: the context gauge, mic and send
+   are fixed, so only the pill can give) ends in an ellipsis instead of a hard
+   cut at the lane edge. The open sheet is at least as wide as the full
+   label, so the whole name is always one tap away. */
+.route-trigger-copy > .model-route-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.model-route-label-effort {
+  color: var(--mx-text-muted);
+}
+.model-route-label-fast {
+  color: var(--mx-text-accent);
+}
+.model-route-label-ultra {
+  color: color-mix(in srgb, var(--mx-danger) 50%, var(--mx-warning));
+}
+.route-editor > .model-trigger > svg {
+  flex: 0 0 auto;
+}
+.route-editor > .model-trigger {
+  padding-right: 4px;
+}
+.route-sheet,
+.route-sheet-flyout {
+  --route-popover-x: 0;
+  --route-popover-y: 0;
+  position: fixed;
+  z-index: var(--mx-menu-z-index);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  animation: route-popover-in var(--mx-motion-slow) var(--mx-ease-emphasized) both;
+  will-change: transform, opacity;
+}
+.route-sheet[data-placement="above"],
+.route-sheet-flyout[data-placement="above"] {
+  --route-popover-y: 4px;
+  transform-origin: bottom right;
+}
+.route-sheet[data-placement="below"],
+.route-sheet-flyout[data-placement="below"] {
+  --route-popover-y: -4px;
+  transform-origin: top right;
+}
+.route-sheet-flyout[data-placement="left"] {
+  --route-popover-x: 4px;
+  transform-origin: top right;
+}
+.route-sheet-flyout[data-placement="right"] {
+  --route-popover-x: -4px;
+  transform-origin: top left;
+}
+.route-sheet-flyout[data-state="open"][data-placement="above"] {
+  transform-origin: bottom center;
+  animation-name: route-flyout-in-above;
+}
+.route-sheet-flyout[data-state="open"][data-placement="below"] {
+  transform-origin: top center;
+  animation-name: route-flyout-in-below;
+}
+.route-sheet[data-state="closing"],
+.route-sheet-flyout[data-state="closing"] {
+  pointer-events: none;
+  animation: route-popover-out var(--mx-motion-base) var(--mx-ease-exit) both;
+}
+/* Codex-style pill morph: the sheet grows OUT of the trigger pill, expanding
+   in both axes from the pill's size (vars set inline per open), and shrinks
+   back into it on close. Content fades in slightly after the surface. */
+.route-sheet {
+  animation: route-sheet-morph-in var(--mx-motion-slow) var(--mx-ease-emphasized) both;
+}
+.route-sheet[data-state="open"] > * {
+  animation: route-sheet-content-in var(--mx-motion-chrome) 45ms both;
+}
+.route-sheet[data-state="closing"] {
+  animation-name: route-sheet-morph-out;
+}
+/* The sheet anchors to the pill's LEFT edge, so it grows rightwards with it. */
+.route-sheet[data-placement="above"] {
+  transform-origin: bottom left;
+}
+.route-sheet[data-placement="below"] {
+  transform-origin: top left;
+}
+/* A pill at its row's right end grows leftwards: the sheet shares its RIGHT edge. */
+.route-sheet[data-align="end"][data-placement="above"] {
+  transform-origin: bottom right;
+}
+.route-sheet[data-align="end"][data-placement="below"] {
+  transform-origin: top right;
+}
+@keyframes route-sheet-morph-in {
+  from {
+    opacity: 0.35;
+    transform: scale(var(--route-morph-sx, 0.9), var(--route-morph-sy, 0.7));
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes route-sheet-morph-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: scale(var(--route-morph-sx, 0.9), var(--route-morph-sy, 0.7));
+  }
+}
+@keyframes route-sheet-content-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes route-popover-in {
+  from {
+    opacity: 0;
+    transform: translate(var(--route-popover-x), var(--route-popover-y)) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes route-popover-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translate(var(--route-popover-x), var(--route-popover-y)) scale(0.99);
+  }
+}
+@keyframes route-flyout-in-above {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scaleX(0.985) scaleY(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes route-flyout-in-below {
+  from {
+    opacity: 0;
+    transform: translateY(-7px) scaleX(0.985) scaleY(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.route-sheet-row,
+.route-sheet-option {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: inherit;
+  background: transparent;
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  text-align: left;
+  cursor: pointer;
+}
+/* Between the model rows and the conversation's workflow / delegation rows
+   (RouteEditor ROUTE_SEPARATOR_HEIGHT: 4 + 1 + 4). */
+.route-sheet-separator {
+  flex: 0 0 1px;
+  height: 1px;
+  margin: 4px 8px;
+  border: 0;
+  background: var(--mx-border-muted);
+}
+.route-sheet-row {
+  height: 36px;
+  min-height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  /* Codex-style: short labels take only their own width so the value
+     (model name) gets the remaining room instead of truncating early. */
+  grid-template-columns: max-content minmax(0, 1fr) 14px;
+  column-gap: 8px;
+}
+.route-sheet-row:hover,
+.route-sheet-row:focus-visible,
+.route-sheet-row[aria-expanded="true"],
+.route-sheet-option:hover,
+.route-sheet-option:focus-visible {
+  outline: 0;
+  background: var(--mx-hover);
+}
+.route-sheet-row:disabled,
+.route-sheet-option:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.route-sheet-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-sheet-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  text-overflow: ellipsis;
+  text-align: right;
+  white-space: nowrap;
+}
+.route-sheet-row svg,
+.route-sheet-option svg {
+  flex: 0 0 auto;
+  color: var(--mx-text-muted);
+}
+.route-sheet-option span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-selection-check,
+.route-sheet-option .route-selection-check {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: grid;
+  place-items: center;
+  overflow: visible;
+  color: var(--mx-text);
+}
+.route-selection-check svg,
+.route-sheet-option .route-selection-check svg {
+  width: 14px;
+  height: 14px;
+  color: currentColor;
+  stroke-width: 1.25px;
+}
+/* Auto effort switch, the sheet's last row, set off by a hairline. */
+.route-sheet-row.route-sheet-toggle {
+  display: flex;
+  justify-content: space-between;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+  border-radius: 0 0 var(--mx-radius-md) var(--mx-radius-md);
+}
+/* Stacked switches (Auto reasoning, then Daybreak Blue) share one hairline. */
+.route-sheet-row.route-sheet-toggle:has(+ .route-sheet-toggle) {
+  border-radius: 0;
+}
+.route-sheet-row.route-sheet-toggle + .route-sheet-toggle {
+  border-top: 0;
+}
+/* Codex-style submenu header + two-line speed options. */
+.route-sheet-flyout-title {
+  flex: 0 0 auto;
+  padding: 6px 10px 4px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+.route-sheet-option--rich {
+  min-height: 48px;
+  padding-block: 5px;
+}
+.route-sheet-option .route-sheet-option-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  white-space: normal;
+}
+.route-sheet-option-copy > span,
+.route-sheet-option-copy > small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-sheet-option-copy > small {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+/* Studio duration slider pane (continuous ranges have no discrete options). */
+.route-sheet-slider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 2px 10px 6px;
+}
+.route-sheet-slider input {
+  flex: 1;
+  min-width: 0;
+}
+.route-sheet-slider span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+/* Context pane: value header with inline default/reset, 10%-snap slider. */
+.route-context-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 10px 0;
+}
+.route-context-head strong {
+  font-size: var(--mx-font-category);
+  font-weight: var(--mx-weight-semibold);
+}
+.route-context-head small {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+}
+/* "1M · Default" tail: plain muted text at rest, a click restores default. */
+.route-context-reset {
+  margin-left: auto;
+  border: 0;
+  padding: 1px 7px;
+  border-radius: var(--mx-radius-pill);
+  background: transparent;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  cursor: pointer;
+}
+.route-context-reset:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+/* Fine-tune: a tune button in the title row turns the token figure into an input. */
+.route-context-titlebar {
+  position: relative;
+}
+.route-context-tune {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  color: var(--mx-text-faint);
+  cursor: pointer;
+}
+.route-context-tune svg {
+  width: 14px;
+  height: 14px;
+}
+.route-context-tune:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.route-context-tune[aria-pressed="true"] {
+  color: var(--mx-text-accent);
+  background: color-mix(in srgb, var(--mx-text-accent) 18%, transparent);
+}
+.route-context-tune:disabled {
+  cursor: default;
+  opacity: var(--mx-op-disabled);
+}
+.route-context-tokens.is-custom {
+  color: var(--mx-text-accent);
+}
+.route-context-num {
+  display: inline-flex;
+  align-items: baseline;
+  height: 20px;
+  padding: 0 4px;
+  margin: -1px 0;
+  border: 1px solid var(--mx-text-accent);
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-deep);
+}
+.route-context-num input {
+  width: 36px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--mx-text);
+  font: inherit;
+  line-height: 18px;
+  text-align: right;
+}
+.route-context-num em {
+  font-style: normal;
+  color: var(--mx-text-muted);
+}
+.route-context-slider {
+  display: flex;
+  padding: 6px 10px 4px;
+}
+.route-context-slider input {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  accent-color: var(--mx-text);
+  cursor: pointer;
+}
+.route-context-slider input:disabled {
+  cursor: default;
+  opacity: var(--mx-op-disabled);
+}
+.route-sheet,
+.route-sheet-flyout {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.route-sheet-flyout--model {
+  overflow: hidden;
+  padding: 0;
+}
+.model-catalog-panel,
+.model-catalog-panel .model-catalog-body,
+.model-catalog-panel .pane-surface-gate,
+.model-catalog-panel .pane-surface-gate-content,
+.model-catalog-panel .model-catalog-list {
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.model-catalog-panel {
+  width: 100%;
+  overflow: hidden;
+}
+.model-catalog-panel .model-catalog-body > .pane-surface-gate {
+  min-height: 0;
+}
+.model-catalog-panel .model-catalog-list {
+  gap: 8px;
+  padding: 8px;
+}
+.model-catalog-panel .model-search {
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 8px;
+}
+.model-catalog-panel .model-list {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 0;
+}
+/* Codex-style embedded catalog: flat single-line rows — no cards, no
+   descriptions; the check mark alone marks the active route. */
+.model-catalog-panel .model-list {
+  gap: 6px;
+}
+.model-catalog-panel .model-group {
+  gap: 2px;
+}
+.model-catalog-panel .model-items {
+  gap: 1px;
+}
+.model-catalog-panel .model-group h3 {
+  min-height: 28px;
+  padding: 0 8px;
+}
+/* Keep compact brand headers pinned, but paint the flyout surface beneath
+   them so scrolling rows never show through the header. */
+.model-catalog-panel .model-group--provider h3 {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--mx-bg-layer-1);
+}
+.model-catalog-panel .model-option-row {
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  box-shadow: none;
+}
+.model-catalog-panel .model-option-row:hover,
+.model-catalog-panel .model-option-row:focus-visible,
+.model-catalog-panel .model-option-row[data-active="true"],
+.model-catalog-panel .model-option-row[aria-selected="true"]:hover,
+.model-catalog-panel .model-option-row[aria-selected="true"][data-active="true"] {
+  background: var(--mx-hover);
+  box-shadow: none;
+}
+.model-catalog-panel .model-option-row[aria-selected="true"] {
+  background: transparent;
+  box-shadow: none;
+}
+.model-catalog-panel .model-row-copy strong {
+  font-weight: var(--mx-weight-regular);
+  padding-bottom: 0;
+}
+.model-catalog-panel .model-row-copy > small {
+  display: none;
+}
+.model-catalog-panel .model-provider-add {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+}
+.effort-control {
+  width: auto;
+  flex: 0 0 auto;
+}
+.send-button {
+  flex: 0 0 28px;
+  margin-left: 0;
+}
+/* Stop affordance stays a STATIC filled square sized like the send arrow —
+   a breathing pulse (scale to 1.12) reads oversized next to the send state. */
+/* Same contrast disc as send; only the glyph changes. The default 15px
+   square with a 2.5px stroke + fill read as an oversized foreign block next
+   to the send arrow — a smaller stroke-less rounded
+   square keeps the stop state in the app's quiet-glyph language. */
+.send-button.stop svg.lucide {
+  width: var(--mx-icon-xs);
+  height: var(--mx-icon-xs);
+  stroke: none;
+}
+/* Nothing to send: a faint arrow on a quiet plate — no ink disc until the
+   draft has content. */
+.send-button:disabled {
+  color: var(--mx-text-faint);
+  background: color-mix(in srgb, var(--mx-text) 9%, transparent);
+  box-shadow: none;
+  opacity: 1;
+}
+.task-drop-overlay {
+  inset: 6px;
+  border-color: var(--mx-focus);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mx-focus) 35%, transparent);
+}
+
+.slash-palette {
+  box-sizing: border-box;
+  max-height: min(344px, calc(var(--vvh, 100vh) - 32px));
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.slash-palette header {
+  position: sticky;
+  z-index: 1;
+  top: -4px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  /* The palette's own surface: layer-1 painted the label as a separate band. */
+  background: var(--mx-popup-bg);
+}
+/* A list that scrolls on fades its last visible row out instead of cutting
+   it mid-line. The fade
+   shrinks to nothing over the final 24px of scroll, from the position
+   scroll-progress.ts writes (no CSS scroll timeline, see
+   .transcript-scroll-fade in 12-transcript.css); a palette that does not
+   scroll reads 0, so it never fades. --mx-palette-fade is registered in
+   font-faces.css. */
+.slash-palette::after {
+  content: "";
+  position: sticky;
+  bottom: -4px;
+  z-index: 1;
+  display: block;
+  height: var(--mx-palette-fade);
+  margin-top: calc(-1 * var(--mx-palette-fade));
+  background: linear-gradient(transparent, var(--mx-popup-bg));
+  pointer-events: none;
+}
+.slash-palette {
+  animation: mx-menu-in var(--mx-motion-chrome);
+  --mx-palette-fade: calc(24px * clamp(0, (var(--mx-scroll-max) - var(--mx-scroll-top)) / 24, 1));
+}
+.slash-palette button {
+  width: 100%;
+  text-align: left;
+}
+.slash-palette button:focus-visible {
+  outline: 0;
+  background: var(--mx-hover);
+}
+.slash-palette code,
+.slash-palette button span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mx-select-trigger {
+  transition:
+    background var(--mx-motion-ink),
+    outline-color var(--mx-motion-ink),
+    box-shadow var(--mx-motion-ink);
+}
+.mx-select-trigger:focus-visible {
+  outline: 1px solid var(--mx-focus);
+  outline-offset: 0;
+}
+.mx-menu {
+  box-sizing: border-box;
+  overscroll-behavior: contain;
+}
+.mx-menu-item {
+  box-sizing: border-box;
+  user-select: none;
+}
+.mx-menu-item[aria-selected="true"] {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-regular);
+}
+.mx-menu-item[aria-selected="true"] svg {
+  color: var(--mx-icon);
+}
+.mx-menu-item:disabled {
+  pointer-events: none;
+  opacity: var(--mx-op-disabled);
+}
+
+.command-surface {
+  outline: 0;
+}
+.command-surface[data-surface="context"] {
+  width: min(920px, calc(100vw - 32px));
+  /* Stable frame: the loading state keeps the dialog at its settled height
+     so content arrival never resizes it. */
+  min-height: min(
+    560px,
+    calc(var(--vvh, 100vh) - var(--settings-layer-safe-top, 16px) - var(--settings-layer-safe-bottom, 16px))
+  );
+  max-height: var(--settings-panel-height);
+}
+/* ONE frame: the dialog WEARS the context card's own surface — top-light
+   gradient over layer-1 under a hairline — and the card inside drops its
+   frame, so the popup reads as that single card with its title inside it
+   instead of a card floating inside a second dialog box. The 24px body inset
+   goes with it: the sections carry their own padding, and the doubled inset
+   was pure height on a phone. */
+.command-surface[data-surface="context"] {
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius-card);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.command-surface[data-surface="context"] .easyhub-settings__panel {
+  max-height: var(--settings-panel-height);
+  background: transparent;
+}
+/* ONE header: the title, the reading
+   (ContextReading) and the close box share the bar, which runs straight on
+   into the usage bar under it — no hairline between them. Text rides the
+   sections' 22px column. */
+.command-surface[data-surface="context"] .easyhub-settings__header {
+  padding: 0 12px 0 22px;
+  border-bottom: 0;
+  background: transparent;
+}
+.context-reading {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-right: 4px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.context-reading > b {
+  color: var(--mx-text-soft);
+  font-weight: var(--mx-weight-medium);
+}
+/* With the reading in the title bar the overview is the bar alone, on the
+   same 22px column with an even band above and below it. */
+.command-surface[data-surface="context"] .context-usage-overview[data-reading="header"] {
+  padding: 2px 22px 18px;
+}
+/* The body is a fixed frame; the inspector's two panes scroll inside it so the
+   category list and the entry list never share one long page scroll. Every
+   box between the body and the inspector must hand the height down — the
+   pane gate's unlayered display:block/min-height:100% (settings.css) sits in
+   that chain, so it is re-pinned to 100% height here. */
+/* Grows with the window but stops at 760, like Settings and the usage
+   statistics; the panes scroll past it. */
+.command-surface[data-surface="context"] {
+  height: min(760px, var(--settings-panel-height));
+}
+.command-surface[data-surface="context"] .easyhub-settings__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+}
+.command-surface[data-surface="context"] .easyhub-settings__body > .pane-surface-gate,
+.command-surface[data-surface="context"] .easyhub-settings__body > .pane-surface-gate > .pane-surface-gate-content,
+.command-surface[data-surface="context"] .command-surface-content,
+.command-surface[data-surface="context"] .context-surface-view,
+.command-surface[data-surface="context"] .context-card {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.command-surface[data-surface="context"] .context-card {
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.command-surface[data-surface="context"] .context-usage-overview {
+  flex: 0 0 auto;
+}
+.command-surface .easyhub-settings__body {
+  gap: 28px;
+}
+.command-surface .easyhub-settings__header h1 {
+  flex: 1 1 auto;
+}
+.command-surface-header-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* /inherit readings: three label/value bands, the same row grammar the context
+   card next door uses. Loose baseline rows pushed every value onto the card's
+   far edge, so a short number floated a column away from its own label. */
+.command-surface-facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+.command-surface-facts > div {
+  min-width: 0;
+  min-height: 34px;
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-border-muted) 76%, transparent);
+}
+.command-surface-facts dt {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+.command-surface-facts dd {
+  min-width: 0;
+  margin: 0;
+  justify-self: end;
+  overflow: hidden;
+  color: var(--mx-text);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.command-surface-facts dd[data-tone="warn"] {
+  color: var(--mx-warning);
+}
+.command-surface-facts dd[data-tone="danger"] {
+  color: var(--mx-danger);
+}
+/* The Model row hosts the composer's picker; its popups must not be clipped. */
+.command-surface-facts dd.command-surface-facts-control {
+  overflow: visible;
+}
+/* Carry mode: two radio cards under the readings. */
+.inherit-surface-choices {
+  display: grid;
+  gap: 4px;
+}
+.inherit-surface-choice {
+  position: relative;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 9px 10px;
+  border-radius: var(--mx-radius-md);
+  box-shadow: inset 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-border-muted) 76%, transparent);
+  cursor: pointer;
+}
+.inherit-surface-choice:has(input:checked) {
+  background: var(--mx-hover);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-strong);
+}
+.inherit-surface-choice[data-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+.inherit-surface-choice input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.inherit-surface-radio {
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--mx-icon-muted);
+}
+.inherit-surface-choice input:checked + .inherit-surface-radio {
+  box-shadow: inset 0 0 0 1.5px var(--mx-text);
+  background: radial-gradient(var(--mx-text) 0 3.5px, transparent 4px);
+}
+.inherit-surface-choice input:focus-visible + .inherit-surface-radio {
+  outline: 2px solid var(--mx-accent);
+  outline-offset: 2px;
+}
+.inherit-surface-choice-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.inherit-surface-choice-text > b {
+  font-size: var(--mx-font-minor);
+  font-weight: 500;
+  line-height: 18px;
+}
+.inherit-surface-choice-text > span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.inherit-surface-choice-text > span.inherit-surface-choice-why {
+  color: var(--mx-danger);
+}
+/* /inherit wears ONE frame, exactly like the context surface: the dialog IS
+   the card. Before this it rented the 800×560 settings shell for three short
+   readings — half the popup was empty, the title was printed twice (header +
+   boxed group), and the action ran through the inner card's bottom edge. */
+.command-surface[data-surface="inherit"] {
+  width: min(400px, calc(100vw - 32px));
+  height: auto;
+  max-height: min(
+    560px,
+    calc(var(--vvh, 100vh) - var(--settings-layer-safe-top, 16px) - var(--settings-layer-safe-bottom, 16px))
+  );
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius-card);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.command-surface[data-surface="inherit"] .easyhub-settings__panel {
+  max-height: 100%;
+  background: transparent;
+}
+.command-surface[data-surface="inherit"] .easyhub-settings__header {
+  padding: 0 12px 0 20px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  background: transparent;
+}
+/* The bands carry their own inset, and the reserved scrollbar gutter goes with
+   the body padding — otherwise the footer hairline stops short of the frame. */
+.command-surface[data-surface="inherit"] .easyhub-settings__body {
+  flex: 0 1 auto;
+  gap: 0;
+  padding: 0;
+  overflow-y: auto;
+  scrollbar-gutter: auto;
+}
+.inherit-surface {
+  min-width: 0;
+  display: grid;
+}
+.inherit-surface-body {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  padding: 16px 16px 18px;
+}
+.inherit-surface-lede {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+/* The decision is its own band on the card's hairline. */
+.inherit-surface-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.inherit-surface-actions > button {
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-grey-100);
+  background: var(--mx-bg-contrast);
+  box-shadow: var(--mx-button-contrast);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  cursor: pointer;
+}
+/* Dismissal stays quiet next to the committing action. */
+.inherit-surface-actions > button.inherit-surface-cancel {
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  box-shadow: none;
+  font-weight: var(--mx-weight-regular);
+}
+.inherit-surface-actions > button.inherit-surface-cancel:hover:not(:disabled) {
+  background: var(--mx-hover);
+}
+.inherit-surface-actions > button:hover:not(:disabled) {
+  background: var(--mx-flat-hover-contrast);
+}
+.inherit-surface-actions > button:active:not(:disabled) {
+  background: var(--mx-flat-press-contrast);
+}
+/* /doctor wears the same ONE frame: verdict band, one row per check with its
+   fix, and the re-run action on the card's own footer hairline. The old
+   surface dumped the text report into a <pre> inside a boxed group. */
+.command-surface[data-surface="doctor"] {
+  width: min(560px, calc(100vw - 32px));
+  height: auto;
+  max-height: min(
+    720px,
+    calc(var(--vvh, 100vh) - var(--settings-layer-safe-top, 16px) - var(--settings-layer-safe-bottom, 16px))
+  );
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius-card);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+}
+.command-surface[data-surface="doctor"] .easyhub-settings__panel {
+  max-height: 100%;
+  background: transparent;
+}
+.command-surface[data-surface="doctor"] .easyhub-settings__header {
+  padding: 0 12px 0 20px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  background: transparent;
+}
+.command-surface[data-surface="doctor"] .easyhub-settings__body {
+  flex: 0 1 auto;
+  gap: 0;
+  padding: 0;
+  overflow-y: auto;
+  scrollbar-gutter: auto;
+}
+.doctor-surface {
+  min-width: 0;
+  display: grid;
+}
+.doctor-surface [data-level="ok"] > svg,
+.doctor-surface-counts > [data-level="ok"] {
+  color: var(--mx-success);
+}
+.doctor-surface [data-level="warn"] > svg,
+.doctor-surface-counts > [data-level="warn"] {
+  color: var(--mx-warning);
+}
+.doctor-surface [data-level="fail"] > svg,
+.doctor-surface-counts > [data-level="fail"] {
+  color: var(--mx-danger);
+}
+.doctor-surface-note:not(.mx-empty-state) {
+  margin: 0;
+  padding: 18px 20px;
+}
+.doctor-surface-note {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.doctor-surface-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 20px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.doctor-surface-summary > svg {
+  flex: 0 0 auto;
+}
+.doctor-surface-summary strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+.doctor-surface-counts {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.doctor-surface-counts > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.doctor-surface-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 8px;
+  list-style: none;
+}
+.doctor-check {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--mx-radius-md);
+}
+.doctor-check[data-level="warn"] {
+  background: color-mix(in srgb, var(--mx-warning-bg) 55%, transparent);
+}
+.doctor-check[data-level="fail"] {
+  background: color-mix(in srgb, var(--mx-danger-bg) 55%, transparent);
+}
+.doctor-check > svg {
+  margin-top: 2px;
+}
+.doctor-check-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.doctor-check-label {
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+.doctor-check-detail,
+.doctor-check-hint {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+  overflow-wrap: anywhere;
+}
+.doctor-check-hint {
+  color: var(--mx-text);
+}
+.doctor-check-hint::before {
+  content: "→ ";
+}
+.doctor-check-fix {
+  align-self: center;
+  min-height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-action-bg);
+  box-shadow: none;
+  font-size: var(--mx-font-minor);
+  cursor: pointer;
+}
+.doctor-check-fix:hover {
+  background: var(--mx-hover);
+}
+.doctor-surface-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 16px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.doctor-surface-actions > button {
+  min-height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-grey-100);
+  background: var(--mx-bg-contrast);
+  box-shadow: var(--mx-button-contrast);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  cursor: pointer;
+}
+.doctor-surface-actions > button:hover:not(:disabled) {
+  background: var(--mx-flat-hover-contrast);
+}
+.command-surface .settings-group-body {
+  min-width: 0;
+  overflow: hidden;
+}
+.command-surface .settings-resource {
+  min-width: 0;
+  align-items: center;
+}
+.command-surface .settings-resource > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+.command-surface .settings-resource p {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.command-surface .settings-resource-actions {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.command-surface button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: not-allowed;
+}
+.command-surface .settings-loading {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .composer textarea {
+    padding-inline: 12px;
+  }
+  .route-controls {
+    max-width: calc(100% - 56px);
+  }
+  .command-surface .easyhub-settings__body {
+    padding: 20px 16px 24px;
+  }
+  .command-surface .settings-group-body {
+    padding-inline: 14px;
+  }
+  .command-surface .settings-resource {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .command-surface .settings-resource-actions {
+    justify-content: flex-start;
+  }
+}
+
+/* Context usage surfaces: isolated from transcript, settings, and composer ownership. */
+.session-header-content h1 {
+  width: fit-content;
+  min-width: 0;
+  max-width: min(52ch, 100%);
+  flex: 0 1 auto;
+}
+/* The context gauge dims when a session has no usage to report yet. */
+.session-context-indicator[data-active="false"] > button {
+  color: var(--mx-text-faint);
+  opacity: 0.45;
+}
+.session-context-indicator > button:disabled {
+  cursor: default;
+}
+.session-context-indicator {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  margin-left: 0;
+}
+.session-context-indicator > button {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text-muted);
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+}
+.session-context-indicator > button:hover,
+.session-context-indicator > button:focus-visible {
+  color: var(--mx-text);
+  background: transparent;
+  outline: none;
+}
+.session-context-indicator[data-open="true"] > button {
+  color: var(--mx-text);
+  background: transparent;
+  box-shadow: none;
+}
+/* The 28px button already centers the 20px ring (place-items: center); an
+   extra optical nudge left the gauge 1px below the capsule's center inside
+   the round island plate. */
+.session-context-indicator svg {
+  width: 20px;
+  height: 20px;
+  transform: rotate(-90deg);
+}
+.session-context-indicator circle {
+  fill: none;
+  stroke-width: 2;
+}
+.session-context-indicator .context-usage-track {
+  stroke: var(--mx-text-faint);
+}
+/* The filled arc is a meter, so it takes the accent until its tone turns. */
+.session-context-indicator .context-usage-value {
+  stroke: var(--mx-accent);
+  stroke-linecap: round;
+}
+/* Quota tone: the filled arc crosses into warning
+   at 70% and danger at 90% — the same thresholds the usage meters use, so a
+   context window that is running out reads at a glance. The popover's own
+   percentage follows the ring. */
+.session-context-indicator[data-tone="warning"] .context-usage-value {
+  stroke: var(--mx-warning);
+}
+.session-context-indicator[data-tone="danger"] .context-usage-value {
+  stroke: var(--mx-danger);
+}
+.session-context-indicator[data-tone="warning"] .context-popover-header b {
+  color: var(--mx-warning);
+}
+.session-context-indicator[data-tone="danger"] .context-popover-header b {
+  color: var(--mx-danger);
+}
+.session-context-popover {
+  position: absolute;
+  z-index: 20;
+  /* The island hangs at the transcript's top-right corner, so its card opens
+     DOWNWARD against the right edge, and nothing above the composer can be
+     covered by it. */
+  top: calc(100% + 6px);
+  right: 0;
+  /* One compact fixed width. */
+  width: 220px;
+  max-width: calc(100vw - 24px);
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+  padding: 8px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-2px);
+  transition:
+    opacity var(--mx-motion-ink),
+    transform var(--mx-motion-ink),
+    visibility var(--mx-motion-fast);
+  pointer-events: none;
+}
+.session-context-indicator[data-open="true"] .session-context-popover {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+/* Hover bridge: the card hangs 6px off the gauge, and crossing that gap left
+   the slot's subtree — the card closed before the pointer could ever reach the
+   Compact button inside it.
+   A 6px sliver flush with the card's own width was not enough: it met the gauge
+   without overlapping it, and a pointer drifting sideways passed beside it. The
+   frame now overlaps both ends and runs past both card edges. */
+.session-context-popover::before {
+  content: "";
+  position: absolute;
+  top: calc(-1 * var(--mx-popup-bridge-reach));
+  right: calc(-1 * var(--mx-popup-bridge-spread));
+  left: calc(-1 * var(--mx-popup-bridge-spread));
+  height: var(--mx-popup-bridge-reach);
+}
+/* The row is a grouping element only; its label/value join the popover grid so
+   both columns align across rows. */
+.session-context-popover > div {
+  min-height: 36px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--mx-radius-md);
+}
+.session-context-popover > .context-popover-header {
+  min-height: 30px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+  padding-block: 0;
+  color: var(--mx-text-muted);
+}
+.context-popover-header > span {
+  font-weight: var(--mx-weight-semibold);
+}
+.session-context-popover span {
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  white-space: nowrap;
+}
+.session-context-popover b {
+  justify-self: end;
+  text-align: right;
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  color: var(--mx-text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* A listed model its provider cannot serve yet (signed out): muted, with the
+   reason on the trailing edge instead of the selection check. */
+.model-option-row[data-unavailable] {
+  color: var(--mx-text-muted);
+  cursor: default;
+}
+.model-option-row .model-row-unavailable {
+  margin-left: auto;
+  color: var(--mx-warning);
+  font-size: 12px;
+}

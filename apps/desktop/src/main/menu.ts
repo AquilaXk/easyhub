@@ -1,0 +1,79 @@
+import { Menu, type MenuItemConstructorOptions } from 'electron';
+import { nativeT } from './native-i18n';
+
+interface NativeMenuExtras {
+  /** Opens the phone pairing window (starts the remote legs on demand). */
+  showRemoteAccess?: () => void;
+}
+
+function nativeMenuTemplate(development: boolean, extras?: NativeMenuExtras): MenuItemConstructorOptions[] {
+  const template: MenuItemConstructorOptions[] = [];
+  if (process.platform === 'darwin') {
+    template.push({ role: 'appMenu' });
+  }
+  const fileItems: MenuItemConstructorOptions[] = [];
+  if (extras?.showRemoteAccess) {
+    fileItems.push(
+      // The Windows shell is frameless (no visible menu bar), so the
+      // accelerator IS the entry point there; macOS shows the item too.
+      { label: nativeT('Remote Access…'), accelerator: 'CmdOrCtrl+Shift+R', click: extras.showRemoteAccess },
+      { type: 'separator' }
+    );
+  }
+  template.push(
+    {
+      label: nativeT('File'),
+      submenu:
+        process.platform === 'darwin'
+          ? [...fileItems, { role: 'close', label: nativeT('Close window'), accelerator: 'CmdOrCtrl+Shift+W' }]
+          : // Ctrl+Q belongs to the focused workspace tab. Keep explicit menu
+            // quit available without registering an accelerator ahead of React.
+            [...fileItems, { role: 'quit', label: nativeT('Quit EasyHub'), registerAccelerator: false }],
+    },
+    {
+      label: nativeT('Edit'),
+      submenu: [
+        { role: 'undo', label: nativeT('Undo') },
+        { role: 'redo', label: nativeT('Redo') },
+        { type: 'separator' },
+        { role: 'cut', label: nativeT('Cut') },
+        { role: 'copy', label: nativeT('Copy') },
+        { role: 'paste', label: nativeT('Paste') },
+        { role: 'selectAll', label: nativeT('Select All') },
+      ],
+    },
+    {
+      label: nativeT('View'),
+      submenu: [
+        ...(development
+          ? [
+              { role: 'reload' as const, label: nativeT('Reload') },
+              { role: 'forceReload' as const, label: nativeT('Force Reload') },
+            ]
+          : []),
+        { type: 'separator' },
+        {
+          role: 'togglefullscreen',
+          label: nativeT('Toggle Full Screen'),
+          accelerator: process.platform === 'darwin' ? 'Ctrl+Cmd+F' : 'F11',
+        },
+      ],
+    },
+    {
+      label: nativeT('Window'),
+      submenu: [
+        { role: 'minimize', label: nativeT('Minimize'), accelerator: 'CmdOrCtrl+M' },
+        {
+          role: 'close',
+          label: nativeT('Close window'),
+          accelerator: process.platform === 'darwin' ? 'CmdOrCtrl+Shift+W' : undefined,
+        },
+      ],
+    }
+  );
+  return template;
+}
+
+export function installNativeMenu(development: boolean, extras?: NativeMenuExtras): void {
+  Menu.setApplicationMenu(Menu.buildFromTemplate(nativeMenuTemplate(development, extras)));
+}

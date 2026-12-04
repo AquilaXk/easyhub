@@ -1,0 +1,308 @@
+import type { RendererCacheName } from '../shared/renderer-cache';
+import type { TranscriptItem } from './desktop-types';
+import { profileCacheStorage } from './profile-cache-storage';
+import { isThreadDivider } from './transcript-primitives';
+import type { TranscriptRowModel } from './transcript-rows';
+import {
+  TRANSCRIPT_AFTER_CHANGES_STEP_PX,
+  TRANSCRIPT_BAND_LEAD_PX,
+  TRANSCRIPT_COLLAPSED_TOOL_ROW_PX,
+  TRANSCRIPT_DIVIDER_STEP_PX,
+  TRANSCRIPT_LIVE_ASSISTANT_ROW_PX,
+  TRANSCRIPT_PART_STEP_PX,
+  TRANSCRIPT_ROW_ESTIMATE,
+  TRANSCRIPT_THINKING_ROW_PX,
+} from './transcript-virtual-cache';
+
+/** What paints the rows: a coding transcript, a bot's chat, or a group room
+ *  (member speeches, a band that is empty between member turns). */
+export type TranscriptRowSurface = 'coding' | 'agent' | 'room';
+
+// The key is the phone's and the browser's; the desktop's heights are the main
+// process's cache of that name.
+const STORAGE_KEY = 'easyhub.transcript-row-heights.v2';
+const PROFILE_CACHE = 'transcript-row-heights-v2' satisfies RendererCacheName;
+const KEY_LIMIT = 2_000;
+const SHAPE_SAMPLES = 24;
+const SHAPE_LIMIT = 400;
+const SHAPE_WIDTH_STEP = 32;
+const SAVE_DELAY_MS = 2_000;
+
+interface StoredHeights {
+  keys: [string, number][];
+  shapes: [string, number[]][];
+}
+
+function lengthBucket(text: string): number {
+  // 0, 1-31, 32-63, 64-127, … : wraps grow with length, coarsely.
+  return text.length === 0 ? 0 : Math.min(14, Math.floor(Math.log2(text.length)) - 3);
+}
+
+function textOf(item: TranscriptItem | undefined): string {
+  return typeof item?.text === 'string' ? item.text : '';
+}
+
+/** Markdown block features that change a reply's height beyond its length. */
+function markdownFeatures(text: string): string {
+  const fences = (text.match(/^\s*(```|~~~)/gm)?.length ?? 0) >> 1;
+  const tableRows = text.match(/^\s*\|.*\|\s*$/gm)?.length ?? 0;
+  const listItems = text.match(/^\s*(?:[-*+]|\d+[.)])\s+/gm)?.length ?? 0;
+  const headings = text.match(/^\s*#{1,6}\s/gm)?.length ?? 0;
+  const paragraphs = text.split(/\n\s*\n/).filter((part) => part.trim()).length;
+  const bucket = (count: number) => {
+    if (count === 0) return 0;
+    if (count < 3) return 1;
+    return count < 8 ? 2 : 3;
+  };
+  return `${Math.min(fences, 3)}${bucket(tableRows)}${bucket(listItems)}${bucket(headings)}${bucket(paragraphs)}`;
+}
+
+/** Coarse content signature: rows with one shape render to similar heights. */
+export function transcriptRowShape(row: TranscriptRowModel): string {
+  switch (row._tag) {
+    case 'TurnGap':
+    case 'Thinking':
+      return row._tag;
+    case 'UserMessage': {
+      const text = textOf(row.item);
+      const lines = Math.min(8, text.split('\n').length);
+      // A steer line (waiting, sending or read) adds one fixed-height line.
+      const steerLine = row.item?.steer || row.item?.steered === true || row.item?.fromQueue === true ? 1 : 0;
+      return `user:${lengthBucket(text)}:${lines}:${row.attachedUser ? 1 : 0}:${steerLine}`;
+    }
+    case 'AssistantPart': {
+      const text = textOf(row.item);
+      // A room's typing bubble, quiet pass and speech are all empty-or-short
+      // notices of very different heights: one shape would blend them.
+      return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(text)}:${markdownFeatures(text)}:${row.completion ? 1 : 0}:${row.turnChanges ? 1 : 0}`;
+    }
+    case 'ToolActivity': {
+      const count = row.items.length;
+      const kinds = [...new Set(row.items.map((item) => item?.kind ?? ''))].sort().join('+');
+      return `tool:${kinds}:${count > 8 ? 9 : count}`;
+    }
+    case 'Error':
+      return `error:${row.failures.length > 1 ? 2 : 1}:${row.turnChanges ? 1 : 0}`;
+  }
+}
+
+/** A row's kind: an unmeasured row of a shape not seen yet is estimated from the rows of its kind measured at that
+ *  width, not from one height for every row. A message's kind keeps its length: a one-line note is not as tall as the
+ *  long replies of its kind. */
+export function transcriptRowKind(row: TranscriptRowModel): string {
+  switch (row._tag) {
+    case 'UserMessage':
+      return `user:${lengthBucket(textOf(row.item))}`;
+    case 'AssistantPart':
+      return `reply:${row.item?.kind ?? ''}${row.item?.room?.kind ? `/${row.item.room.kind}` : ''}:${lengthBucket(textOf(row.item))}`;
+    case 'ToolActivity':
+      return `tool:${row.items.length > 8 ? 9 : row.items.length}`;
+    case 'Error':
+      return 'error';
+    default:
+      return row._tag;
+  }
+}
+
+/** Deterministic base prior when no row/shape height is learned yet (coding surface). */
+export function deterministicRowBasePrior(
+  row: TranscriptRowModel | undefined,
+  surface: TranscriptRowSurface = 'coding'
+): number | null {
+  if (!row || surface !== 'coding') return null;
+  if (row._tag === 'Thinking') return TRANSCRIPT_THINKING_ROW_PX;
+  if (row._tag === 'AssistantPart' && row.live === true) return TRANSCRIPT_LIVE_ASSISTANT_ROW_PX;
+  if (row._tag === 'ToolActivity') return TRANSCRIPT_COLLAPSED_TOOL_ROW_PX;
+  return null;
+}
+
+/** Deterministic initial height prior including neighbour band/step padding (coding surface). */
+export function transcriptRowInitialPrior(
+  rows: readonly TranscriptRowModel[],
+  index: number,
+  surface: TranscriptRowSurface = 'coding'
+): number | null {
+  const row = rows[index];
+  const base = deterministicRowBasePrior(row, surface);
+  if (base === null || !row) return null;
+  const before = index > 0 ? rows[index - 1] : undefined;
+  const previous = before?._tag;
+  const leadsBand = previous === 'AssistantPart' || previous === 'ToolActivity';
+  const partAbove = previous === 'AssistantPart' || previous === 'ToolActivity' || previous === 'Error';
+  const dividedAbove = before?._tag === 'AssistantPart' && isThreadDivider(before.item);
+  if (row._tag === 'Thinking') {
+    return base + (leadsBand ? TRANSCRIPT_BAND_LEAD_PX : 0);
+  }
+  const dividerStep = dividedAbove;
+  const stepBefore = !dividerStep && partAbove;
+  const afterChanges =
+    stepBefore && (before?._tag === 'AssistantPart' || before?._tag === 'Error') && Boolean(before.turnChanges);
+  let topPadding = 0;
+  if (dividerStep) topPadding = TRANSCRIPT_DIVIDER_STEP_PX;
+  else if (afterChanges) topPadding = TRANSCRIPT_AFTER_CHANGES_STEP_PX;
+  else if (stepBefore) topPadding = TRANSCRIPT_PART_STEP_PX;
+  return base + topPadding;
+}
+
+/** Keys derived from an item id survive reloads; positional keys do not. */
+function persistentKey(row: TranscriptRowModel): boolean {
+  if (row._tag === 'UserMessage' || row._tag === 'AssistantPart')
+    return row.item?.id !== undefined && row.item?.id !== null;
+  if (row._tag === 'ToolActivity') return row.items.some((item) => item?.id !== undefined && item?.id !== null);
+  return row._tag === 'TurnGap';
+}
+
+function median(samples: readonly number[]): number {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1] ?? TRANSCRIPT_ROW_ESTIMATE;
+}
+
+/** Every call takes an optional `variant`: what the row paints in its current
+ *  context beyond its own content (an agent chat's tool round: how many lines
+ *  it draws, transcript-list-estimates.ts). Rows learn and are remembered per
+ *  variant, so a row whose variant changed is not estimated from its old height. */
+export interface TranscriptRowHeightStore {
+  /** Best known height for an unmeasured row at this width: its own, its shape's, then its kind's. */
+  estimate(
+    row: TranscriptRowModel | undefined,
+    width: number,
+    surface?: TranscriptRowSurface,
+    variant?: string
+  ): number;
+  /** Whether `estimate` would return the row's or its shape's learned height, not a fallback. */
+  knows(row: TranscriptRowModel | undefined, width: number, surface?: TranscriptRowSurface, variant?: string): boolean;
+  /** A settled measured height of `row` at this width (0 for a row that paints
+   *  nothing). True when it taught a shape something new (a first sample or a
+   *  moved median). */
+  record(
+    row: TranscriptRowModel,
+    width: number,
+    size: number,
+    surface?: TranscriptRowSurface,
+    variant?: string
+  ): boolean;
+}
+
+export function createTranscriptRowHeightStore(
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null
+): TranscriptRowHeightStore {
+  const keys = new Map<string, number>();
+  const shapes = new Map<string, number[]>();
+  const medians = new Map<string, number>();
+  const sampled = new Set<string>();
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const raw = storage?.getItem(STORAGE_KEY);
+    const stored = raw ? (JSON.parse(raw) as Partial<StoredHeights>) : null;
+    for (const [key, size] of stored?.keys ?? []) if (typeof key === 'string' && size >= 0) keys.set(key, size);
+    for (const [shape, samples] of stored?.shapes ?? []) {
+      if (typeof shape !== 'string' || !Array.isArray(samples) || samples.length === 0) continue;
+      shapes.set(shape, samples.slice(-SHAPE_SAMPLES));
+      medians.set(shape, median(samples));
+    }
+  } catch {
+    /* unreadable store: start empty */
+  }
+  const save = () => {
+    saveTimer = null;
+    try {
+      storage?.setItem(STORAGE_KEY, JSON.stringify({ keys: [...keys], shapes: [...shapes] } satisfies StoredHeights));
+    } catch {
+      /* quota or private mode: estimates stay in memory */
+    }
+  };
+  const scheduleSave = () => {
+    if (!storage || saveTimer) return;
+    saveTimer = setTimeout(save, SAVE_DELAY_MS);
+  };
+  // Coding keys carry no surface: the heights stored before surfaces existed
+  // were all learned there.
+  const surfaceOf = (surface: TranscriptRowSurface) => (surface === 'coding' ? '' : `${surface}|`);
+  // No variant leaves the key as it was stored before variants existed.
+  const variantOf = (variant = '') => (variant ? `|${variant}` : '');
+  const keyAt = (row: TranscriptRowModel, width: number, surface: TranscriptRowSurface = 'coding', variant?: string) =>
+    `${surfaceOf(surface)}${Math.round(width)}|${row.key}${variantOf(variant)}`;
+  const bucketAt = (width: number, surface: TranscriptRowSurface = 'coding') =>
+    `${surfaceOf(surface)}${Math.round(width / SHAPE_WIDTH_STEP) * SHAPE_WIDTH_STEP}`;
+  const shapeAt = (row: TranscriptRowModel, width: number, surface?: TranscriptRowSurface, variant?: string) =>
+    `${bucketAt(width, surface)}|${transcriptRowShape(row)}${variantOf(variant)}`;
+  // Kinds are learned beside the shapes, under a prefix no shape takes.
+  const kindAt = (row: TranscriptRowModel, width: number, surface?: TranscriptRowSurface, variant?: string) =>
+    `${bucketAt(width, surface)}|kind=${transcriptRowKind(row)}${variantOf(variant)}`;
+  /** Adds a sample to a shape or kind; true when its median moved. */
+  const sample = (shape: string, size: number) => {
+    const before = medians.get(shape);
+    const samples = shapes.get(shape) ?? [];
+    samples.push(size);
+    if (samples.length > SHAPE_SAMPLES) samples.splice(0, samples.length - SHAPE_SAMPLES);
+    shapes.delete(shape);
+    shapes.set(shape, samples);
+    medians.set(shape, median(samples));
+    while (shapes.size > SHAPE_LIMIT) {
+      const oldest = shapes.keys().next().value;
+      if (oldest === undefined) break;
+      shapes.delete(oldest);
+      medians.delete(oldest);
+    }
+    return medians.get(shape) !== before;
+  };
+  return {
+    estimate(row, width, surface, variant) {
+      if (!row || !(width > 0)) return deterministicRowBasePrior(row, surface) ?? TRANSCRIPT_ROW_ESTIMATE;
+      const known = keys.get(keyAt(row, width, surface, variant));
+      if (known !== undefined) return known;
+      return (
+        medians.get(shapeAt(row, width, surface, variant)) ??
+        medians.get(kindAt(row, width, surface, variant)) ??
+        deterministicRowBasePrior(row, surface) ??
+        TRANSCRIPT_ROW_ESTIMATE
+      );
+    },
+    knows(row, width, surface, variant) {
+      if (!row || !(width > 0)) return false;
+      return keys.has(keyAt(row, width, surface, variant)) || medians.has(shapeAt(row, width, surface, variant));
+    },
+    record(row, width, size, surface, variant) {
+      if (!(width > 0) || !(size >= 0)) return false;
+      const rounded = Math.round(size);
+      const key = keyAt(row, width, surface, variant);
+      if (persistentKey(row)) {
+        if (keys.get(key) !== rounded) {
+          keys.delete(key);
+          keys.set(key, rounded);
+          while (keys.size > KEY_LIMIT) {
+            const oldest = keys.keys().next().value;
+            if (oldest === undefined) break;
+            keys.delete(oldest);
+          }
+          scheduleSave();
+        }
+      }
+      // One sample per row: a row re-measured on every streamed chunk or
+      // toggle must not outvote the rest of its shape.
+      if (sampled.has(key)) return false;
+      if (sampled.size >= KEY_LIMIT * 4) sampled.clear();
+      sampled.add(key);
+      sample(kindAt(row, width, surface, variant), rounded);
+      const moved = sample(shapeAt(row, width, surface, variant), rounded);
+      scheduleSave();
+      return moved;
+    },
+  };
+}
+
+let sharedStore: TranscriptRowHeightStore | null = null;
+
+/** The app-wide store, persisted in the desktop's profile file, or in localStorage on the phone and browser surfaces. */
+export function transcriptRowHeightStore(): TranscriptRowHeightStore {
+  if (!sharedStore) {
+    let storage: Pick<Storage, 'getItem' | 'setItem'> | null = profileCacheStorage(PROFILE_CACHE);
+    try {
+      storage ??= typeof window !== 'undefined' ? window.localStorage : null;
+    } catch {
+      storage = null;
+    }
+    sharedStore = createTranscriptRowHeightStore(storage);
+  }
+  return sharedStore;
+}

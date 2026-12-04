@@ -1,0 +1,178 @@
+/* The ONE error surface: panes, forms, settings rows and
+   toasts all paint the same unboxed line — red mark, one or two lines of copy,
+   quiet text actions aligned under the copy. No card, no fill, no border. */
+.error-notice {
+  --error-notice-indent: 23px;
+  min-width: 0;
+  max-width: 100%;
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-ui);
+}
+/* Hangul wraps between words, never inside one; Han and Kana keep their own breaking. */
+.error-notice:lang(ko) {
+  word-break: keep-all;
+}
+.error-notice-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.error-notice-summary > svg {
+  flex: 0 0 15px;
+  margin-top: 2px;
+  color: var(--mx-danger);
+}
+/* The mark says who acts next: muted where trying again is the remedy (and
+   for any polite status), red only where the user must do something first. */
+.error-notice[role="status"] .error-notice-summary > svg,
+.error-notice[data-severity="transient"] .error-notice-summary > svg {
+  color: var(--mx-text-muted);
+}
+.error-notice[data-severity="action"] .error-notice-summary > svg {
+  color: var(--mx-danger);
+}
+/* A failed turn's copy sits one step under full ink so it never reads as
+   transcript body text. */
+.error-notice.transcript-error-notice {
+  color: var(--mx-text-soft);
+}
+/* An older failure, or a stop another surface explains: one quiet line, its
+   notice behind "View details". */
+.error-marker .error-notice-summary {
+  align-items: center;
+  gap: 6px;
+}
+.error-marker .error-notice-summary > svg {
+  flex-basis: 14px;
+  width: 14px;
+  height: 14px;
+  margin-top: 0;
+}
+.error-marker-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.error-marker[data-severity="action"] .error-marker-label {
+  color: var(--mx-text-soft);
+}
+.error-notice.error-marker {
+  --error-notice-indent: 20px;
+}
+.error-notice-copy {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.error-notice-copy > span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.error-notice-count {
+  flex: none;
+  color: var(--mx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.error-notice .error-notice-recovery {
+  margin: 0;
+  padding-left: var(--error-notice-indent);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  overflow-wrap: anywhere;
+}
+.error-notice .error-notice-footnote {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.error-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 2px;
+  margin-left: calc(var(--error-notice-indent) - 5px);
+}
+.error-notice button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text-muted);
+  background: transparent;
+  font-size: var(--mx-font-meta);
+  cursor: pointer;
+}
+.error-notice button:hover:not(:disabled) {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.error-notice button:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+.error-notice .error-notice-dismiss {
+  flex: none;
+  margin-top: -3px;
+}
+.error-notice-actions svg[data-open="false"] {
+  rotate: -90deg;
+}
+.error-notice-details {
+  min-width: 0;
+  max-height: 220px;
+  padding-left: var(--error-notice-indent);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.error-notice-details pre {
+  margin: 0;
+  padding: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: var(--mx-font-meta);
+  color: var(--mx-text-muted);
+}
+.error-notice-details pre + pre {
+  border-top: var(--mx-hairline) solid var(--mx-border);
+}
+.mx-toast > .error-notice {
+  width: 100%;
+}
+.mx-toast:has(> .error-notice) {
+  display: block;
+}
+@media (pointer: coarse) {
+  .error-notice button {
+    min-height: 36px;
+    min-width: 36px;
+  }
+}
+/* A toast reads its whole sentence: it offers no "Show details" when the
+   details are its headline, so a clamp would hide the fix the notice names. */
+.mx-toast .error-notice-copy > span {
+  display: block;
+  overflow: visible;
+}
+/* A phone toast's dismiss takes the 44px tier hung into the toast's 12px
+   padding, so the copy keeps its line. */
+html[data-easyhub-mobile-tabs] .mx-toast .error-notice .error-notice-dismiss {
+  min-width: var(--mx-touch);
+  min-height: var(--mx-touch);
+  justify-content: center;
+  margin: -12px -12px -12px 0;
+}

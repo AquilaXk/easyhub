@@ -1,0 +1,25 @@
+{
+  "name": "@easyhub/protocol-client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "EasyHub protocol 2 client library: handshake, typed calls, reconnect ladder, op reconciliation, blobs, feed store and DesktopSessionState fold.",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "node --import ../../scripts/test-tsx.mjs --test test/*.test.ts test/*.test.mjs test/rows/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "@easyhub/protocol": "file:../protocol"
+  }
+}

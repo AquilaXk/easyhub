@@ -1,0 +1,412 @@
+/* Desktop layer 16 — Menus, toasts, tooltips.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+@import "./menu-items.css";
+@import "./menu-sheets.css";
+
+.mx-menu {
+  position: fixed;
+  /* Select menus open from dialog fields too (agent editor at z 940):
+     transient popovers stay on top of every modal layer. */
+  z-index: var(--mx-menu-z-index);
+  min-width: 160px;
+  max-width: min(368px, calc(100vw - 16px));
+  max-height: min(240px, calc(var(--vvh, 100vh) - 16px));
+  padding: var(--mx-menu-inset);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  animation: mx-menu-in var(--mx-motion-chrome);
+}
+.mx-menu[data-trigger-style="settings"] {
+  min-width: 160px;
+}
+/* The chosen option is a plain plate — no ring (polish pass). */
+.mx-menu-item[aria-selected="true"] {
+  color: var(--mx-text);
+  background: var(--mx-bg-layer-2);
+  box-shadow: none;
+  font-weight: var(--mx-weight-regular);
+}
+.mx-menu-item[aria-selected="true"]:hover,
+.mx-menu-item[aria-selected="true"]:focus-visible,
+.mx-menu-item[aria-selected="true"][data-active="true"] {
+  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-bg-layer-2);
+}
+.mx-menu-item[aria-selected="true"]:focus-visible {
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* The label only: a leading face (OpenSelect `leading`) keeps its own size,
+   and the spans that draw it are not labels. */
+.mx-menu-item > span:not(.mx-select-leading) {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* OpenSelect `tiles`: the options as a grid, each its picture above its label. */
+.mx-menu[data-layout="tiles"] {
+  display: grid;
+  grid-template-columns: repeat(var(--mx-menu-columns), minmax(0, 1fr));
+  align-content: start;
+  gap: 2px;
+  max-height: min(320px, calc(var(--vvh, 100vh) - 16px));
+}
+.mx-menu-tile {
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  min-height: 60px;
+  padding: 8px 4px 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.mx-menu-tile > .mx-select-leading {
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+}
+.mx-menu-tile > span:not(.mx-select-leading) {
+  flex: none;
+  max-width: 100%;
+}
+
+/* The menu a selection inside a reply opens (ReplySelectionMenu). */
+.reply-selection-menu {
+  position: fixed;
+  z-index: var(--mx-menu-z-index);
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  white-space: nowrap;
+}
+.reply-selection-menu > button {
+  height: var(--mx-menu-row-height);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: var(--mx-font-ui);
+  color: var(--mx-text);
+  background: transparent;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  cursor: pointer;
+}
+.reply-selection-menu > button > svg {
+  color: var(--mx-text-muted);
+}
+.reply-selection-menu > button:hover,
+.reply-selection-menu > button:focus-visible {
+  background: var(--mx-hover);
+  outline: 0;
+}
+.reply-selection-menu > button:disabled {
+  opacity: 0.4;
+  cursor: default;
+  background: transparent;
+}
+.reply-selection-ask {
+  width: min(320px, calc(100vw - 32px));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 3px 0 8px;
+}
+html[data-easyhub-mobile-tabs] .reply-selection-menu > button {
+  height: 34px;
+  padding: 0 12px;
+}
+::highlight(reply-quote) {
+  background-color: color-mix(in srgb, Highlight 45%, transparent);
+}
+
+/* Toasts. */
+.mx-toast-region {
+  position: fixed;
+  z-index: var(--mx-toast-z-index);
+  /* Fallback lane; DesktopToastRegion places it inline (right, top, width,
+     maxHeight) under the main panel's tab strip. */
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  top: 54px;
+  width: min(320px, calc(100vw - 32px - env(safe-area-inset-right, 0px)));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(var(--vvh, 100vh) - 32px);
+  /* A scroll box clips at its padding edge. The lane is the CONTENT box and
+     the padding grows outward over matching negative margins to hold the
+     popup shadow's reach (0 12px 28px: 16px above, 28px beside, 40px below),
+     so toasts still land exactly where the inline placement measures them.
+     The right reserve ends at the default 16px window margin. */
+  box-sizing: content-box;
+  padding: 16px 16px 40px 28px;
+  margin: -16px -16px -40px -28px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: none;
+  scrollbar-width: none;
+}
+.mx-toast-region::-webkit-scrollbar {
+  display: none;
+}
+.mx-toast {
+  width: 320px;
+  max-width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  pointer-events: auto;
+  animation: mx-toast-in var(--mx-motion-chrome);
+}
+/* The phone lane spans the screen (measureToastLane), and its toasts fill it. */
+html[data-easyhub-mobile-tabs] .mx-toast-region > .mx-toast {
+  width: auto;
+}
+/* A remote device is waiting for approval while Settings → Connection is
+   closed: one quiet toast-styled notice in the toast lane (top-right, under
+   the tab strip) that opens the page where the approval dialog lives. */
+.remote-claim-notice {
+  position: fixed;
+  z-index: var(--mx-toast-z-index);
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  top: calc(54px + env(safe-area-inset-top, 0px));
+  max-width: min(360px, calc(100vw - 32px - env(safe-area-inset-right, 0px)));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 10px 10px 14px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  font-size: var(--mx-font-ui);
+  animation: mx-toast-in var(--mx-motion-chrome);
+}
+.remote-claim-notice-text {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+}
+.remote-claim-notice-text b {
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-semibold);
+}
+.remote-claim-notice-text span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.remote-claim-notice button {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  color: var(--mx-text);
+  background: var(--mx-hover);
+  font: inherit;
+  font-weight: var(--mx-weight-label);
+  cursor: pointer;
+}
+.remote-claim-notice button:hover {
+  background: var(--mx-hover);
+}
+/* Phones: hang from the tab strip like the app-update banner. */
+html[data-easyhub-mobile-tabs] .remote-claim-notice {
+  top: calc(max(8px, env(safe-area-inset-top, 0px)) + 60px);
+  left: calc(12px + env(safe-area-inset-left, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  max-width: none;
+}
+html[data-easyhub-mobile-tabs] .remote-claim-notice button {
+  min-height: var(--mx-touch, 44px);
+}
+@keyframes mx-toast-in {
+  from {
+    opacity: var(--mx-op-soft);
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.mx-toast > svg {
+  flex: 0 0 16px;
+  margin-top: 2px;
+  color: var(--mx-icon);
+}
+.mx-toast[data-tone="error"] > svg {
+  color: var(--mx-danger);
+}
+.mx-toast[data-tone="success"] > svg {
+  color: var(--mx-success);
+}
+.mx-toast-copy {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+.mx-toast-copy b {
+  overflow: hidden;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mx-toast-close {
+  width: 20px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-icon-muted);
+  background: transparent;
+}
+.mx-toast-close:hover {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+.mx-toast-close {
+  cursor: pointer;
+}
+/* A toast's action (Undo) sits between its words and its close button. */
+.mx-toast-action {
+  flex: none;
+  align-self: center;
+}
+html[data-easyhub-mobile-tabs] .mx-toast-action {
+  min-height: var(--mx-touch, 44px);
+}
+
+/* Tooltips. */
+.mx-tooltip {
+  position: fixed;
+  /* The top transient layer: above menus, the route sheet and their flyouts,
+     so a control inside a floating surface still shows its label. A trigger
+     whose popup is open shows none (TooltipLayer). */
+  z-index: var(--mx-tooltip-z-index);
+  max-width: min(280px, calc(100vw - 16px));
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text);
+  background: var(--mx-popup-bg);
+  box-shadow: var(--mx-popup-shadow);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: 16px;
+  letter-spacing: 0;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+  animation: mx-tooltip-in var(--mx-motion-chrome);
+}
+.mx-tooltip:has(.mx-keybind) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 5px 4px 7px;
+}
+.mx-keybind {
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 2px;
+}
+.mx-keybind kbd {
+  min-width: 14px;
+  height: 14px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0 3px;
+  border: 0;
+  border-radius: var(--mx-radius-hair);
+  color: var(--mx-text-muted);
+  background: var(--mx-bg-layer-3);
+  /* Keybind chips: flat 14px chips on layer-03 — no ring, no drop. */
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-regular);
+  line-height: 1;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+
+.mx-tooltip[data-side="bottom"] {
+  transform-origin: top center;
+}
+.mx-tooltip[data-side="top"] {
+  transform-origin: bottom center;
+}
+@keyframes mx-tooltip-in {
+  from {
+    opacity: 0;
+    scale: 0.96;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+/* Composer selects use the same custom popover instead of the platform menu. */
+.effort-control {
+  height: 28px;
+  display: flex;
+  align-items: center;
+}
+.effort-control .mx-select-root {
+  min-width: 82px;
+}
+.effort-control .mx-select-trigger {
+  height: 28px;
+  padding: 0 5px 0 8px;
+  color: var(--mx-text-muted);
+  background: transparent;
+  box-shadow: none;
+  line-height: var(--mx-line-ui);
+}
+.effort-control .mx-select-value {
+  line-height: var(--mx-line-ui);
+}
+.effort-control .mx-select-trigger:hover,
+.effort-control .mx-select-trigger[aria-expanded="true"] {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.model-trigger,
+.effort-control .mx-select-trigger {
+  color: var(--mx-text);
+}

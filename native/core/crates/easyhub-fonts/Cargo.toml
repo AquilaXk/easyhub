@@ -1,0 +1,29 @@
+[package]
+name = "easyhub-fonts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Font faces, system font discovery, CSS font matching with fallback, HarfBuzz-equal shaping and canvas measureText"
+
+[lints]
+workspace = true
+
+[dependencies]
+futures = { workspace = true, features = ["alloc"] }
+easyhub-fsio = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-statefile = { workspace = true }
+rustybuzz = { workspace = true }
+sha2 = { workspace = true }
+ttf-parser = { workspace = true }
+unicode-bidi = { workspace = true }
+unicode-script = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }

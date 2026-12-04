@@ -1,0 +1,52 @@
+[package]
+name = "easyhub-office-pdf"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The office PDF backend: the layout of a PDF's text with its ruled lines, boxes and links, the tables read from it, the images it paints, its outline and a text search over the layout, on the easyhub-pdf reader"
+autotests = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "features"
+path = "tests/features/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+flate2 = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-js = { workspace = true }
+easyhub-office-com = { workspace = true }
+easyhub-office-crypto = { workspace = true }
+easyhub-pdf = { workspace = true }
+easyhub-raster = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }
+easyhub-office-base = { workspace = true }
+easyhub-ooxml = { workspace = true }
+easyhub-rt = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "process", "io-util", "macros"] }
+uuid = { workspace = true, features = ["v4"] }
+easyhub-fonts = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+easyhub-testkit = { workspace = true }
+serde_json = { workspace = true }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+flate2 = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "net", "io-util", "sync", "macros"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-office-com = { workspace = true, features = ["test-support"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }

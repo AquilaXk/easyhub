@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 1,
+  "dataset": "terminal-bench/terminal-bench-2-1",
+  "defaults": {
+    "concurrent": 8,
+    "attempts": 1,
+    "maxRetries": 2
+  },
+  "suites": {
+    "core": [
+      "code-from-image",
+      "db-wal-recovery",
+      "fix-code-vulnerability",
+      "git-leak-recovery",
+      "log-summary-date-ranges",
+      "multi-source-data-merger",
+      "polyglot-c-py",
+      "prove-plus-comm"
+    ],
+    "full": [],
+    "readprobe": [
+      "kv-store-grpc",
+      "mteb-retrieve",
+      "pytorch-model-cli",
+      "db-wal-recovery"
+    ],
+    "retry15": [
+      "adaptive-rejection-sampler",
+      "configure-git-webserver",
+      "db-wal-recovery",
+      "dna-insert",
+      "extract-moves-from-video",
+      "filter-js-from-html",
+      "gpt2-codegolf",
+      "install-windows-3.11",
+      "make-doom-for-mips",
+      "mteb-leaderboard",
+      "pytorch-model-cli",
+      "regex-chess",
+      "sqlite-with-gcov",
+      "train-fasttext",
+      "video-processing"
+    ],
+    "regex-chess": [
+      "regex-chess"
+    ],
+    "server-tasks": [
+      "kv-store-grpc",
+      "pypi-server"
+    ],
+    "git-failures": [
+      "configure-git-webserver",
+      "custom-memory-heap-crash",
+      "extract-elf",
+      "fix-git",
+      "fix-ocaml-gc",
+      "git-leak-recovery",
+      "merge-diff-arc-agi-task",
+      "modernize-scientific-stack"
+    ]
+  },
+  "published": {
+    "opus": {
+      "jobsDir": "jobs-full-opus5-solo-20260825-155233",
+      "modelLabel": "Claude Opus 5",
+      "baselineLabel": "Claude Code",
+      "docHeading": "Claude Opus 5 vs Claude Code"
+    },
+    "sol": {
+      "jobsDir": "jobs-full-sol-xhigh-k5-20260825-182921",
+      "modelLabel": "GPT-5.6 Sol xhigh",
+      "baselineLabel": "Codex CLI",
+      "docHeading": "GPT-5.6 Sol xhigh vs Codex CLI"
+    }
+  },
+  "baselines": {
+    "codex-gpt61-sol": {
+      "label": "Codex CLI · GPT-6.1 Sol xhigh",
+      "jobsDir": "jobs-codex-sol61-xhigh-full/2026-10-15__13-09-29",
+      "harness": "codex",
+      "model": "gpt-6.1-sol",
+      "finalContextMedianTokens": 33753,
+      "costLowerBound": false
+    },
+    "codex-gpt56-sol": {
+      "label": "Codex CLI · GPT-5.6 Sol xhigh",
+      "jobsDir": "jobs-full-codex-k5-20260831-050151/2026-08-31__05-01-53",
+      "harness": "codex",
+      "model": "gpt-5.6-sol",
+      "finalContextMedianTokens": 34300,
+      "costLowerBound": false
+    },
+    "claude-code-opus5": {
+      "label": "Claude Code · Claude Opus 5 high",
+      "jobsDir": "jobs-full-cc-n8/2026-08-02__19-20-02",
+      "harness": "claude-code",
+      "model": "claude-opus-5",
+      "finalContextMedianTokens": 38177,
+      "costDetails": "records/baselines/cc-baseline-plus.json",
+      "costLowerBound": false
+    }
+  },
+  "presets": {
+    "deepseek-flash-go": {
+      "suite": "core",
+      "routeProfile": "deepseek-flash-go"
+    },
+    "sol-xhigh": {
+      "suite": "core",
+      "routeProfile": "sol-xhigh-nofast"
+    },
+    "sol-xhigh-fast": {
+      "suite": "core",
+      "routeProfile": "sol-xhigh-fast"
+    },
+    "git-failures-sol-xhigh": {
+      "suite": "git-failures",
+      "routeProfile": "sol-xhigh-fast"
+    },
+    "gpt55-xhigh-fast": {
+      "suite": "core",
+      "routeProfile": "gpt55-xhigh-fast"
+    },
+    "grok46-xhigh": {
+      "suite": "core",
+      "routeProfile": "grok46-xhigh"
+    },
+    "grok46-high": {
+      "suite": "core",
+      "routeProfile": "grok46-high"
+    },
+    "opus5-solo": {
+      "suite": "core",
+      "routeProfile": "opus5-solo"
+    },
+    "opus55-high": {
+      "suite": "core",
+      "routeProfile": "opus55-high"
+    },
+    "sol61-high": {
+      "suite": "core",
+      "routeProfile": "sol61-high"
+    },
+    "sol61-xhigh": {
+      "suite": "core",
+      "routeProfile": "sol61-xhigh"
+    },
+    "full-sol-xhigh": {
+      "suite": "full",
+      "routeProfile": "sol-xhigh-nofast",
+      "compareTo": "codex-gpt61-sol"
+    },
+    "full-sol-xhigh-k5": {
+      "suite": "full",
+      "routeProfile": "sol-xhigh-nofast",
+      "compareTo": "codex-gpt61-sol",
+      "attempts": 5
+    },
+    "full-opus5-solo": {
+      "suite": "full",
+      "routeProfile": "opus5-solo",
+      "compareTo": "claude-code-opus5"
+    },
+    "full-sol61": {
+      "suite": "full",
+      "routeProfile": "sol61-xhigh",
+      "compareTo": "codex-gpt61-sol"
+    },
+    "readprobe-opus5": {
+      "suite": "readprobe",
+      "routeProfile": "opus5-solo",
+      "attempts": 2
+    },
+    "regexchess-opus5-solo": {
+      "suite": "regex-chess",
+      "routeProfile": "opus5-solo",
+      "concurrent": 1
+    },
+    "servertasks-sol-xhigh": {
+      "suite": "server-tasks",
+      "routeProfile": "sol-xhigh-nofast",
+      "compareTo": "codex-gpt61-sol",
+      "concurrent": 2
+    },
+    "retry15-opus5-solo": {
+      "suite": "retry15",
+      "routeProfile": "opus5-solo"
+    },
+    "grokbuild": {
+      "suite": "core",
+      "routeProfile": "grokbuild"
+    },
+    "opengo-free": {
+      "suite": "core",
+      "routeProfile": "opengo-free"
+    },
+    "opengo-free-n1": {
+      "suite": "core",
+      "routeProfile": "opengo-free",
+      "concurrent": 1
+    }
+  }
+}

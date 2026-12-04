@@ -1,0 +1,849 @@
+/* Desktop layer 24 — Context surface and utility dock chrome.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+.context-surface-view {
+  min-width: 0;
+}
+.context-card {
+  min-width: 0;
+  display: grid;
+  overflow: hidden;
+  border-radius: var(--mx-radius-xl);
+  background: transparent;
+  box-shadow: var(--mx-card-outline);
+}
+.context-usage-overview,
+.context-mix {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.context-usage-overview {
+  padding: 22px 22px 20px;
+}
+.context-mix {
+  padding: 18px 20px 20px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+/* The caption between the two sections owned no rule, so it ran to the card
+   edge while the sections stayed on their 22px column. It now rides that column and owns its own bottom band. */
+.context-card > p {
+  margin: 0;
+  padding: 0 22px 20px;
+}
+.context-usage-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+.context-usage-heading strong {
+  color: var(--mx-text);
+  /* The dashboard-figure tier the Usage cards share. */
+  font-size: var(--mx-font-page-title);
+  font-weight: var(--mx-weight-semibold);
+  line-height: 1.1;
+  letter-spacing: var(--mx-tracking-tight);
+}
+.context-usage-heading span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.context-main-bar {
+  width: 100%;
+  height: 8px;
+  overflow: hidden;
+  display: block;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-hover);
+}
+.context-main-bar span {
+  height: 100%;
+  display: flex;
+  overflow: hidden;
+  border-radius: inherit;
+  background: var(--mx-text-accent);
+}
+.context-main-bar b {
+  display: block;
+  flex-shrink: 0;
+  height: 100%;
+  background: var(--ctx-color, var(--mx-text-accent));
+}
+.context-mix-row > span {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-minor);
+}
+/* Section heading matches the settings group-heading tier. */
+.context-surface-view h3 {
+  color: var(--mx-text);
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-body);
+}
+
+.context-surface-view h3 {
+  margin: 0;
+}
+/* Cursor-style composition: one stacked bar + color-chip legend. */
+.context-stack-bar {
+  display: flex;
+  gap: 1px;
+  height: 8px;
+  overflow: hidden;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-hover);
+}
+.context-stack-bar b {
+  height: 100%;
+  min-width: 2px;
+  background: var(--ctx-color, var(--mx-text-accent));
+}
+.context-mix-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.context-mix-row {
+  min-width: 0;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.context-mix-row i {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  border-radius: var(--mx-radius-sm);
+  background: var(--ctx-color, var(--mx-text-accent));
+}
+.context-mix-row strong {
+  margin-left: auto;
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+/* Category palette: the shared chart inks (01-tokens.css), which already
+   step one shade deeper on light. Free space is not a category — it keeps
+   its own dim plate grey. */
+:is(.context-surface-view, .session-rail-context) [data-context-key="messages"],
+:is(.context-surface-view, .session-rail-context) [data-context-key="user"] {
+  --ctx-color: var(--mx-chart-purple);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="assistant"] {
+  --ctx-color: var(--mx-chart-blue);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="reasoning"] {
+  --ctx-color: var(--mx-chart-orange);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="toolResults"] {
+  --ctx-color: var(--mx-chart-teal);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="attachments"] {
+  --ctx-color: var(--mx-chart-pink);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="tools"] {
+  --ctx-color: var(--mx-chart-green);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="mcp"] {
+  --ctx-color: var(--mx-chart-mauve);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="agents"] {
+  --ctx-color: var(--mx-chart-violet);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="skills"] {
+  --ctx-color: var(--mx-chart-gold);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="memory"] {
+  --ctx-color: var(--mx-chart-sky);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="system"] {
+  --ctx-color: var(--mx-chart-grey);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="host"] {
+  --ctx-color: var(--mx-chart-gold);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="used"] {
+  --ctx-color: var(--mx-text-accent);
+}
+:is(.context-surface-view, .session-rail-context) [data-context-key="free"] {
+  --ctx-color: var(--mx-chart-grey);
+}
+@media (max-width: 640px) {
+  .context-mix-grid {
+    grid-template-columns: 1fr;
+  }
+  .context-usage-heading {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+
+/* Inspector = master/detail. Categories
+   navigate on the left; the right pane always shows the outcome of the last
+   choice, so a click has one obvious destination. Both panes scroll on their
+   own inside the dialog's fixed frame. */
+/* No rule above the panes: the bar's own band separates them. Between the panes runs one hairline that stops 24px short
+   of both ends and fades out there. It
+   is a grid item over the nav's right edge, so its length follows the pane
+   height as the dialog grows, and it never scrolls with the nav's rows. */
+.context-inspector {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(300px, 5fr) minmax(0, 7fr);
+}
+.context-inspector::after {
+  content: "";
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: end;
+  align-self: center;
+  width: var(--mx-hairline);
+  height: calc(100% - 48px);
+  background: linear-gradient(transparent, var(--mx-border-muted) 12%, var(--mx-border-muted) 88%, transparent);
+  pointer-events: none;
+}
+.context-inspector-nav,
+.context-inspector-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+/* The nav is a column whose card is the LAST, growing child: it runs to the
+   pane's bottom edge instead of stopping short and leaving an unframed band
+   under the rows. Rows stay anchored at the top. */
+.context-inspector-nav {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 16px 16px 22px;
+}
+.context-inspector-nav > .context-mix-list {
+  flex: 1 0 auto;
+  align-content: start;
+}
+/* The detail pane is a column whose LAST child (list or preview) takes the
+   remaining height and scrolls; the bar above it stays put. */
+.context-inspector-detail {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 0 22px 16px 16px;
+}
+/* The session's spend under both panes: label faint, figure bright, spacing
+   alone between figures; turns and compactions follow at the same spacing
+   (pushed to the far end they read as a detached group). */
+.context-session-usage {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  /* Seven figures plus the turn count share one line at the dialog's width. */
+  column-gap: 16px;
+  row-gap: 4px;
+  padding: 10px 22px 16px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-meta);
+  font-variant-numeric: tabular-nums;
+}
+.context-session-usage span {
+  white-space: nowrap;
+}
+.context-session-usage strong {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-semibold);
+}
+.context-session-usage-end {
+  display: inline-flex;
+  gap: 16px;
+}
+.context-inspector .context-block-map {
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 3px;
+}
+.context-inspector .context-block-map i {
+  min-height: 12px;
+}
+/* Category list rides the popup action plate — one
+   framed card with hairline-separated rows, the same plate the Compact
+   button uses, so it reads as a control group and not loose text. */
+.context-mix-list {
+  display: grid;
+  gap: 0;
+  overflow: hidden;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-popup-action-bg);
+  box-shadow: var(--mx-popup-action-ring);
+}
+.context-mix-list > .context-mix-row {
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.context-mix-remainder {
+  display: grid;
+  background: var(--mx-bg-layer-1);
+}
+.context-mix-remainder .context-mix-row + .context-mix-row {
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.context-mix-remainder .context-mix-row,
+.context-mix-remainder .context-mix-row strong {
+  color: var(--mx-text-faint);
+}
+.context-inspector .context-mix-row {
+  width: 100%;
+  min-height: 36px;
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 12px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.context-inspector button.context-mix-row:hover {
+  background: var(--mx-hover);
+}
+.context-inspector button.context-mix-row[aria-pressed="true"] {
+  background: var(--mx-hover);
+  outline: 0;
+  box-shadow: inset 2px 0 0 var(--ctx-color, var(--mx-text-accent));
+}
+.context-inspector button.context-mix-row[aria-pressed="true"] > span {
+  color: var(--mx-text);
+}
+.context-inspector button.context-mix-row:focus-visible {
+  outline: 0;
+  box-shadow: var(--mx-list-focus-ring);
+}
+/* Detail pane: a 48px bar in the dialog header's grammar (icon slot · title ·
+   meta · icon slot), then the scrolling list or preview under it. */
+.context-detail-empty {
+  min-height: 160px;
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+}
+.context-detail-empty p {
+  margin: 0;
+  max-width: 260px;
+}
+.context-detail-bar {
+  flex: 0 0 48px;
+  min-width: 0;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.context-detail-bar > i {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  margin: 0 4px 0 6px;
+  border-radius: var(--mx-radius-sm);
+  background: var(--ctx-color, var(--mx-text-accent));
+}
+.context-detail-bar h3 {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-detail-bar > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.context-inspector .context-detail-icon {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  background: transparent;
+  color: var(--mx-icon-muted);
+}
+.context-inspector .context-detail-icon svg {
+  width: var(--mx-icon-md);
+  height: var(--mx-icon-md);
+}
+.context-inspector .context-detail-icon:hover {
+  color: var(--mx-icon);
+  background: var(--mx-hover);
+}
+.context-detail-note {
+  flex: 0 0 auto;
+  padding: 8px 0 0;
+}
+.context-inspector .context-mix-row > span {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.context-inspector .context-mix-row > span small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.context-inspector .context-mix-row em {
+  min-width: 44px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.context-inspector .context-mix-row strong {
+  min-width: 72px;
+  margin-left: 0;
+  text-align: right;
+}
+.context-inspector .context-mix-row[data-empty="true"],
+.context-inspector .context-mix-row[data-empty="true"] strong {
+  color: var(--mx-text-faint);
+}
+.context-inspector .context-mix-row[data-empty="true"] i {
+  opacity: 0.35;
+}
+.context-block-map {
+  display: grid;
+  grid-template-columns: repeat(32, minmax(0, 1fr));
+  gap: 3px;
+}
+.context-block-map i {
+  min-height: 9px;
+  aspect-ratio: 1;
+  border-radius: var(--mx-radius-hair);
+  background: var(--ctx-color, var(--mx-text-accent));
+}
+.context-block-map [data-context-key="free"] {
+  opacity: 0.25;
+}
+/* Hovering a block names its share in a bubble; the map answers at the same
+   time by dimming every OTHER category, so the colour run under the pointer
+   reads as one contiguous share and its row in the list lights up with it.
+   Free space is already faint, so under a hover it brightens instead. */
+.context-block-map {
+  position: relative;
+}
+.context-block-bubble {
+  position: absolute;
+  z-index: 2;
+  transform: translate(-50%, calc(-100% - 8px));
+  padding: 5px 9px;
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-popup-action-bg);
+  box-shadow: var(--mx-popup-action-ring);
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.context-block-bubble[data-flip="true"] {
+  transform: translate(-50%, 8px);
+}
+.context-block-map i {
+  transition: opacity var(--mx-motion-fast) linear;
+  cursor: pointer;
+}
+.context-block-map i[data-context-key="free"],
+.context-block-map i[data-context-key="host"],
+.context-block-map i[data-context-key="used"] {
+  cursor: default;
+}
+.context-block-map[data-hover="true"] i[data-muted="true"] {
+  opacity: 0.1;
+}
+.context-block-map[data-hover="true"] i[data-context-key="free"]:not([data-muted="true"]) {
+  opacity: 0.6;
+}
+.context-inspector .context-mix-row[data-hot="true"] {
+  background: var(--mx-hover);
+}
+.context-inspector-note {
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-minor);
+  overflow-wrap: anywhere;
+}
+.context-inspector button {
+  color: var(--mx-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border: var(--mx-hairline) solid transparent;
+  border-radius: var(--mx-radius-md);
+  padding: 6px 10px;
+  background: var(--mx-action-bg);
+}
+.context-inspector button[aria-pressed="true"],
+.context-inspector button:focus-visible {
+  outline: 2px solid var(--mx-text-accent);
+  outline-offset: -2px;
+}
+.context-entry-section {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.context-entry-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  gap: 0;
+  align-content: start;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+/* One bounded column at every level. An auto track takes the width of its
+   widest row, so a turn with a long tool summary pushed the whole list wider
+   than the pane and added a sideways scrollbar; now that row ellipsizes and
+   every row keeps the same width. */
+.context-entry-list,
+.context-entry-group {
+  grid-template-columns: minmax(0, 1fr);
+}
+.context-entry-list button {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  padding: 6px 12px 6px 20px;
+  border: 0;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  border-radius: 0;
+  background: transparent;
+}
+.context-entry-list button > span:first-child {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+}
+.context-entry-tools {
+  flex-basis: 100%;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-entry-list button:hover {
+  background: var(--mx-hover);
+}
+.context-entry-list button:focus-visible {
+  outline: 0;
+  box-shadow: var(--mx-list-focus-ring);
+}
+.context-entry-list button[data-state="deferred"],
+.context-entry-list button[data-state="deferred"] strong {
+  color: var(--mx-text-faint);
+}
+.context-entry-badge {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: var(--mx-radius-pill);
+  background: var(--mx-hover);
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  vertical-align: middle;
+}
+/* Group heads are the list's own section rows: chevron · name · count · sum,
+   in the same 36px rhythm as the rows they fold. */
+.context-entry-group {
+  display: grid;
+}
+.context-entry-list .context-entry-group-head {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 8px;
+  padding: 6px 12px 6px 8px;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-semibold);
+  background: var(--mx-bg-layer-1);
+}
+.context-entry-group-head svg {
+  color: var(--mx-icon-muted);
+  transition: transform var(--mx-motion-chrome, 120ms);
+}
+.context-entry-group[data-open="true"] .context-entry-group-head svg {
+  transform: rotate(90deg);
+}
+.context-entry-group-head > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-entry-group-head small {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+}
+.context-entry-group-head strong {
+  min-width: 72px;
+  text-align: right;
+}
+.context-entry-list p:not(.mx-empty-state) {
+  margin: 0;
+  padding: 10px 12px;
+}
+.context-entry-list p {
+  color: var(--mx-text-faint);
+  font-size: var(--mx-font-minor);
+}
+.context-entry-list span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.context-entry-list strong {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.context-preview-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 12px 0 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 12px;
+}
+@media (max-width: 640px) {
+  .context-block-map {
+    grid-template-columns: repeat(16, minmax(0, 1fr));
+  }
+  .context-inspector {
+    grid-template-columns: 1fr;
+  }
+  .context-inspector::after {
+    display: none;
+  }
+  .context-inspector-nav {
+    padding: 14px 16px;
+    border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  }
+  .context-inspector-detail {
+    grid-column: 1;
+    grid-row: 2;
+    padding: 0 16px 14px;
+    min-height: 240px;
+  }
+  .context-session-usage {
+    padding: 10px 16px 14px;
+  }
+}
+
+/* Round-2 polish: review bar, queue remove, popover, compact action. */
+/* ── Side-dock view body (Agents / Search / Source Control / PRs) ──
+   The workbench side section owns width, open state and the resize edge;
+   this box only stacks an optional title row over ONE retained view. */
+.utility-dock {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+  /* Flat layout: square dock, hairline-separated — no card chrome.
+     Rail surface = window band, mirroring the left sidebar: both side
+     panels share one tone and only the CENTER workspace sheet reads
+     lighter (rails/editor separation). */
+  border-radius: 0;
+  background: var(--mx-window-band);
+  box-shadow: none;
+  overflow: hidden;
+  animation: none;
+  transition: none;
+}
+.utility-dock > .utility-dock-header,
+.utility-dock > .utility-dock-body {
+  width: 100%;
+  min-width: 0;
+}
+.utility-dock-header {
+  flex: 0 0 35px;
+  height: 35px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  margin-top: 4px;
+  /* Dock walks the SAME 12px box line as the left rail: title text opens on it and every band container below
+     shares the inset. */
+  padding: 0 12px;
+  background: var(--mx-window-band);
+  color: var(--mx-text);
+  font-size: var(--mx-font-meta);
+  line-height: 35px;
+  text-transform: uppercase;
+}
+.utility-dock-header > b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--mx-weight-medium);
+}
+.utility-dock-project-row {
+  box-sizing: border-box;
+  min-width: 0;
+  /* The shared 31px row band (plus its hairline) around a 28px boxed select. */
+  height: 32px;
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  /* Boxes ride the dock's 12px box line. */
+  padding: 0 12px;
+  border-bottom: 1px solid var(--mx-border-muted);
+  background: var(--mx-window-band);
+}
+.dock-project-select {
+  min-width: 0;
+  width: 100%;
+}
+.dock-project-select .mx-select-trigger {
+  width: 100%;
+  height: 28px;
+  max-width: none;
+  justify-content: flex-start;
+  align-items: center;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text);
+  background: transparent;
+  font-size: var(--mx-font-minor);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-minor);
+}
+.dock-project-select .mx-select-trigger:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.dock-project-select .mx-select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: var(--mx-line-minor);
+}
+.utility-dock-body {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+  padding: 0;
+  contain: paint;
+}
+/* Retained view layers: only the active one participates in layout, and it
+   is transparent to it so the pane box below fills the body directly. */
+.utility-dock-view-section[data-active="false"] {
+  display: none;
+}
+.utility-dock-view-section[data-active="true"],
+.utility-dock-view-section[data-active="true"] > .utility-dock-view-section-body {
+  display: contents;
+}
+/* ONE pane box for every tab: a flex
+   column that owns the scroll, with the same 4px top inset everywhere. The
+   horizontal gutter belongs to each pane's own content (tree, list, band),
+   so rows keep their tuned insets while the frame stays identical. */
+.utility-dock-pane {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  /* clip, not hidden: hidden still allows PROGRAMMATIC sideways scrolling,
+     and Outline's scrollIntoView() used that to shove the whole pane left
+     until every row lost its first characters. */
+  overflow-x: clip;
+  overflow-y: auto;
+  padding: 0 0 8px;
+}
+/* Agents and Source Control already own their vertical scrollers. Keeping the
+   pane scrollable as well lets their last row / commit region move past the
+   fixed web side-panel frame. Contain the pane so only the inner list scrolls. */
+.utility-dock-pane[data-tab="agents"],
+.utility-dock-pane[data-tab="source-control"] {
+  overflow-y: hidden;
+}
+.utility-dock-pane > .utility-dock-header {
+  width: 100%;
+  min-width: 0;
+  flex: 0 0 32px;
+  align-self: stretch;
+}
+/* `visibility` can be re-enabled by a visible nested StableContentSwap
+   (Source Control owns one), so the parent layer also gates compositing.
+   Opacity preserves the mounted/measured subtree while making descendant
+   visibility overrides unable to bleed through another Dock tab. */
+/* pointer-events must gate with opacity: an invisible pane stacked above the
+   active tab otherwise swallows every click and keeps the commit box
+   untypeable. */
+.utility-dock-pane[data-surface-active="false"] {
+  opacity: 0;
+  pointer-events: none;
+}
+.utility-dock-pane[data-surface-active="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* Nothing inside a pane may impose a width: flex items default to
+   min-width:auto, which lets one long unbreakable name inflate the column. */
+.utility-dock-pane > * {
+  min-width: 0;
+}
+/* Panel-specific headers and their bodies stay in one stable layer, so a tab
+   commit can never pair a Search toolbar with Source Control content. */
+.utility-dock-pane[data-tab="agents"],
+.utility-dock-pane[data-tab="search"],
+.utility-dock-pane[data-tab="source-control"],
+.utility-dock-pane[data-tab="pull-requests"] {
+  overflow: hidden;
+  padding: 0;
+}

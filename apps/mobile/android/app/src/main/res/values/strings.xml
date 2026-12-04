@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="app_name">EasyHub</string>
+    <string name="title_activity_main">EasyHub</string>
+    <string name="package_name">io.easyhub.app</string>
+    <string name="custom_url_scheme">io.easyhub.app</string>
+    <!-- The relay origin (https://host) the app asks for the newest version; empty: no relay, GitHub only. -->
+    <string name="relay_origin"></string>
+    <string name="download_cannot_save">This download cannot be saved from here.</string>
+    <string name="download_started">Downloading %1$s</string>
+    <string name="download_failed">The download could not be started.</string>
+</resources>

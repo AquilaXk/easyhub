@@ -1,0 +1,89 @@
+[package]
+name = "easyhub-core-replays"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The replays of Node's recordings against easyhub-core, outside the library so an edit rebuilds one test target, not the library's unit-test binary."
+autotests = false
+
+[lints]
+workspace = true
+
+# Helpers two or more test targets share go here (compiled once, linked by each target); there are none yet.
+[lib]
+doctest = false
+test = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+easyhub-exthost = { workspace = true, features = ["test-support"] }
+easyhub-statefile = { workspace = true }
+easyhub-tools = { workspace = true, features = ["policy-observer", "test-support"] }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+easyhub-core-goal = { workspace = true }
+easyhub-core-rooms = { workspace = true, features = ["test-support"] }
+bytes = { workspace = true }
+flate2 = { workspace = true }
+tokio-tungstenite = { workspace = true }
+zstd = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true, features = ["ring", "std"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
+easyhub-migrate = { workspace = true, features = ["crash-hook"] }
+easyhub-trace = { workspace = true, features = ["flush-probe"] }
+easyhub-core = { workspace = true, features = ["count-work", "replay-bytes", "test-support"] }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+futures = { workspace = true, features = ["alloc", "async-await", "std", "executor"] }
+easyhub-agent = { workspace = true, features = ["test-support"] }
+easyhub-ai = { workspace = true, features = ["count-work", "replay-bytes", "test-support", "virtual-clock"] }
+easyhub-app-protocol = { workspace = true }
+easyhub-core-agents = { workspace = true }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-core-base = { workspace = true, features = ["test-support"] }
+easyhub-core-config = { workspace = true, features = ["count-work"] }
+easyhub-core-domains = { workspace = true, features = ["count-work"] }
+easyhub-core-ports = { workspace = true }
+easyhub-core-prompt = { workspace = true }
+easyhub-core-session = { workspace = true, features = ["crash-gates", "replay-settled", "test-support", "virtual-clock"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-ledger = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
+easyhub-store = { workspace = true, features = ["crash-hook", "test-support"] }
+easyhub-testkit = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "sync", "time"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-core-review = { workspace = true, features = ["test-support"] }
+easyhub-core-run = { workspace = true, features = ["replay-controls", "test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-mcp = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points", "replay-controls", "test-support"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-scm = { workspace = true, features = ["write-queue-hook"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-app-server = { workspace = true, features = ["replay-controls"] }
+easyhub-browser-engine = { workspace = true, features = ["test-support"] }
+fancy-regex = { workspace = true, features = ["probe"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-graph-host = { workspace = true, features = ["test-support"] }

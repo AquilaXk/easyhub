@@ -1,0 +1,585 @@
+/* Desktop layer 14 — Live activity band, turn status, milestones.
+   Loaded in fixed order from ../desktop.css; the cascade depends on that
+   order, so rules must never move between layers or be re-sorted. */
+/* Busy-band slot: no box at all while idle (display: contents keeps the
+   thread's flex/gap grammar identical to the band being a direct child), but
+   a reserved 24px box for the WHOLE busy turn — the band flickering null
+   during a snapshot source swap must not shift the thread (진입/전환 튐). */
+.live-activity-slot {
+  display: contents;
+}
+.live-activity-slot[data-busy="true"] {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 24px;
+  min-height: 24px;
+}
+.live-activity {
+  position: relative;
+  height: 24px;
+  min-height: 24px;
+}
+.live-activity-status {
+  width: max-content;
+  max-width: 100%;
+  height: 24px;
+  min-height: 24px;
+  display: flex;
+  /* One row in any column: the quiet cue clips its own text with an ellipsis
+     (below), as a shrunk item with unclipped text painted over the next (#326). */
+  flex-wrap: nowrap;
+  /* Same contract as the settled footer: verb and readout run at one size, so
+     centring the boxes centres the text too. */
+  align-items: center;
+  gap: 7px;
+  /* Muted like the tool rows: in full ink the verb read as transcript body
+     text. */
+  color: var(--mx-text-muted);
+}
+.live-activity-reasoning {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  padding-top: 4px;
+}
+.live-activity-reasoning .thinking-disclosure pre {
+  padding: 6px 8px;
+  border-radius: var(--mx-radius-sm);
+  background: var(--mx-workspace-sheet);
+}
+/* Only ongoing work has an entrance: completed statuses remain static.
+   The fade belongs to work that STARTS on screen, never to a band
+   restored by re-entering the session. */
+.live-activity-status[data-animate="true"] {
+  animation: transcript-milestone-enter 260ms var(--mx-ease-emphasized);
+}
+.live-activity-icon {
+  width: 16px;
+  height: 20px;
+  flex: 0 0 16px;
+  align-self: center;
+  display: grid;
+  place-items: center;
+  line-height: 0;
+  /* No optical nudge. The -1px lift belonged to stroke icons whose ink hangs
+     high in their viewBox; the rhombus is drawn centred in its own 12px box,
+     and the settled ◈ is now centred by box math too — with the lift the mark
+     hopped a pixel at the exact moment the turn settled. */
+}
+/* The activity spinner: one 270 degree arc in currentColor (transcript-status.tsx), the status text's own colour,
+   turned by its 14px HTML host. */
+.live-activity-logo {
+  display: block;
+  grid-area: 1 / 1;
+  width: 14px;
+  height: 14px;
+}
+.live-activity-logo svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+.live-activity-arc,
+.turn-status-logo .arc {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+}
+/* The turn runs on the compositor (no main-thread frame while a turn runs) and STEPS, as VS Code's codicon-loading
+   does: one turn is 30 frames of 1/24 s (1250ms), 12deg a step. The duration is a whole number of 1/24 s frames, so
+   the loop sits on the same grid as the text sweep, and Chromium ticks the compositor at the step interval instead of
+   the display's refresh rate. The rotation runs on the HTML host, never on the svg: Chromium does not hand a CSS
+   animation on an SVG element to the compositor. The arc reaches 5.5px from the centre, inside the rotating 14px box's
+   inscribed circle, so nothing is clipped. */
+.live-activity-arcs {
+  animation: live-activity-logo-spin calc(30s / 24) steps(30, end) infinite;
+}
+@keyframes live-activity-logo-spin {
+  from {
+    rotate: 0deg;
+  }
+  to {
+    rotate: 360deg;
+  }
+}
+/* Completion that happens in view: the muted logo pose fades out as the check
+   draws in and the label fades up. Settled rows never carry data-animate. */
+.turn-status-mark {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  align-self: center;
+  display: block;
+  color: currentColor;
+}
+.turn-status-mark .turn-status-icon {
+  position: absolute;
+  inset: 0;
+}
+.turn-status-logo {
+  position: absolute;
+  inset: 1px;
+  width: 14px;
+  height: 14px;
+  overflow: visible;
+  color: var(--mx-text-muted);
+}
+.turn-status[data-animate="true"] .turn-status-logo {
+  animation: turn-status-logo-out 260ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+.turn-status[data-animate="true"] .turn-status-check path {
+  stroke-dasharray: 1;
+  animation: turn-status-check-draw 300ms 80ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+}
+.turn-status[data-animate="true"] > span {
+  animation: turn-status-label-in 260ms 90ms ease both;
+}
+@keyframes turn-status-logo-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+}
+@keyframes turn-status-check-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes turn-status-label-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+/* The verb's sweep is the shared comet in 22-markdown.css. */
+.live-activity [data-component="text-shimmer"] {
+  min-width: 0;
+  max-width: 100%;
+  font-weight: var(--mx-weight-medium);
+}
+.live-activity [data-slot="text-shimmer-char"] {
+  font-variant-numeric: tabular-nums;
+}
+/* The byline is STATIC and one tier down: it reports numbers, the verb
+   reports the work. Keeping it out of the shimmer is what lets the sweep run
+   to completion (see TranscriptView), and the smaller muted type stops the
+   band from reading as one long emphasised sentence. */
+.live-activity-meta {
+  min-width: 0;
+  color: var(--mx-text-muted);
+  /* Explicit 400: the band around it runs at 600, and inheriting that would
+     make the running clock bolder than the settled one. The gauge is read,
+     not emphasised, and has to match the settled row's timestamp exactly. */
+  font-weight: var(--mx-weight-regular);
+  /* Same size as the verb beside it (and as the settled row's clock): a
+     smaller face centred in the same row cannot share the verb's baseline,
+     and the leftover fraction snapped visibly at 125%/150%. */
+  font-size: var(--mx-font-ui);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Both band texts are 24px boxes with centred content, the same construction
+   the settled footer uses — equal baseline offsets, so baseline alignment puts
+   the verb and the readout on one line without lifting either off the row's
+   centre. */
+.live-activity-status > [data-component="text-shimmer"],
+.live-activity-meta {
+  min-height: 24px;
+}
+.live-activity-meta::before,
+.live-activity-quiet::before {
+  content: "\00B7";
+  margin-right: 7px;
+  color: var(--mx-text-faint);
+}
+/* On the one-row band the verb and the quiet cue give way first, ending in
+   an ellipsis; the clock (the meta's first part) is the last thing to go: the
+   meta only shrinks once they are gone, and loses its tail before its start. */
+.live-activity-status > [data-component="text-shimmer"] {
+  flex: 0 1 auto;
+  line-height: 24px;
+}
+/* Block spans, so the verb ellipsizes (the glint's copy does in its own box). */
+.live-activity-status > [data-component="text-shimmer"],
+.live-activity-status > [data-component="text-shimmer"] [data-slot="text-shimmer-char"] {
+  min-width: 0;
+  max-width: 100%;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live-activity-meta {
+  flex: 0 0.001 auto;
+  display: block;
+  line-height: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The quiet cue takes the room the line has left; its text ellipsizes, its
+   Stop control stays whole. */
+.live-activity-quiet {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.live-activity-quiet::before,
+.live-activity-quiet > .quiet-cue-stop {
+  flex: none;
+}
+.live-activity-quiet > span:first-of-type {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The pinned bot overlay stands over the transcript's column (a narrow
+   window): the token readout, which reaches the row's right end, gives way
+   so the row ends before the bot. The verb and the clock stay. */
+html[data-pet-over-transcript] .live-activity-tokens {
+  display: none;
+}
+.thinking-disclosure {
+  max-width: 100%;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-medium);
+}
+.thinking-disclosure summary {
+  width: max-content;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text-muted);
+  cursor: pointer;
+  line-height: var(--mx-line-ui);
+}
+.thinking-disclosure summary:hover,
+.thinking-disclosure summary:focus-visible {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.thinking-disclosure pre {
+  max-width: 100%;
+  max-height: 280px;
+  margin: 8px 0 0;
+  padding: 4px 0 0;
+  overflow: auto;
+  border-radius: 0;
+  color: var(--mx-text-muted);
+  /* Reasoning part: quiet muted prose, no boxed plate. */
+  background: transparent;
+  box-shadow: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-ui);
+}
+.turn-status.complete,
+.turn-status.success,
+.turn-status.failed,
+.turn-status.interrupted {
+  width: max-content;
+  max-width: 100%;
+  /* ONE 24px row for every state of the turn — settled status, live band and
+     the 24px copy control all share it, so nothing shifts between states and
+     the icons line up. */
+  min-height: 24px;
+  /* The phrase — not the marker — has to carry the row's baseline out to the
+     footer: a flex container reports its first baseline-aligned item, and the
+     mark is an empty box that would synthesise one from its border edge. So
+     the mark leaves the flex flow entirely (absolute, see ::before) and the
+     span is the only item left, centred in the full 24px box. */
+  position: relative;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 0;
+  line-height: var(--mx-line-ui);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-medium);
+}
+.turn-status.complete,
+.turn-status.success {
+  color: var(--mx-text-muted);
+  /* A settled turn is history, not news: regular weight, so "Response
+     complete" stops reading as loud as the answer above it. The running band keeps its medium weight. */
+  font-weight: var(--mx-weight-regular);
+}
+.turn-status.complete .turn-status-icon,
+.turn-status.success .turn-status-icon {
+  color: currentColor;
+  transform: none;
+}
+/* Waiting on background work reuses .turn-status.complete's 24px row; three
+   accent dots hop in turn ahead of the label, so finishing swaps content in
+   place without a height change. */
+.turn-status-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.turn-status-dots > span {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+  animation: turn-status-dot-hop 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.turn-status-dots > span:nth-child(2) {
+  animation-delay: 220ms;
+}
+.turn-status-dots > span:nth-child(3) {
+  animation-delay: 440ms;
+}
+@keyframes turn-status-dot-hop {
+  0%,
+  8% {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  22% {
+    opacity: 1;
+    transform: translateY(-2.5px);
+  }
+  36%,
+  70% {
+    opacity: 1;
+    transform: none;
+  }
+  90%,
+  100% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-status-dots > span {
+    animation: none;
+    opacity: 1;
+  }
+}
+.turn-status.failed {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) max-content;
+  align-items: start;
+  color: var(--mx-danger);
+}
+.turn-status.failed > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.turn-status.failed .turn-status-icon {
+  align-self: start;
+  margin-top: 2px;
+}
+.turn-status.interrupted {
+  color: var(--mx-warning);
+}
+.turn-status-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  align-self: center;
+  display: block;
+  transform: translateY(-1px);
+  /* Milestone marks carry more ink than row glyphs; 1.5px in real pixels
+     is the 2.25 stroke of the 24-unit grid. */
+  stroke-width: 1.5px;
+}
+.turn-status.complete small,
+.turn-status.success small {
+  /* The clock is the settled twin of the live band's `4m 36s · 12.7k tokens`
+     readout, so it takes that exact spec — 12px muted behind a quiet middot —
+     instead of floating at the phrase's own size with no separator. */
+  color: var(--mx-text-muted);
+  /* One size and one 20px line box for every text on the settled row (phrase,
+     detail, clock): a smaller face centred in the same row carries its own
+     baseline, and that remainder is what read as unaligned. Colour, not size,
+     keeps this rung quiet. */
+  font-size: var(--mx-font-ui);
+  line-height: var(--mx-line-ui);
+  font-weight: var(--mx-weight-regular);
+  font-variant-numeric: tabular-nums;
+}
+.turn-status.complete small::before,
+.turn-status.success small::before {
+  content: "\00B7";
+  margin-right: 7px;
+  color: var(--mx-text-faint);
+}
+.compaction-divider {
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* Breathing room on BOTH sides: this row cuts the
+     thread in two, and at 5px it read as just another line in the stream
+     instead of a boundary between two halves of the conversation. */
+  padding: 12px 0;
+  color: var(--mx-accent);
+  background: transparent;
+  /* Compaction splits the reading flow, so its label stays on the same tier
+     as the prose around it instead of shrinking to operational chrome. */
+  font-size: var(--mx-font-body);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-body);
+}
+.compaction-divider::before {
+  content: none;
+}
+.compaction-divider::after {
+  content: "";
+  min-width: 24px;
+  /* 2px on a solid hairline ink: a thinner or paler rule would be fainter
+     than the seams around it, yet it is supposed to SPLIT the thread. Neutral, because compaction is a timeline event that
+     needs no action — the colour budget stays with running work, failures
+     and approvals. */
+  height: 2px;
+  flex: 1;
+  margin-left: 4px;
+  background: var(--mx-border-strong);
+}
+.compaction-icon {
+  /* 16px, on the shared icon ladder like every other row glyph. */
+  flex: 0 0 var(--mx-icon-md);
+  align-self: center;
+  display: block;
+  color: var(--mx-accent);
+  /* Same milestone weight as .turn-status-icon, in real pixels. */
+  stroke-width: 1.5px;
+  transform: translateY(-1px);
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--mx-accent) 45%, transparent));
+}
+.compaction-divider > span,
+.compaction-divider > small {
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compaction-divider > span {
+  flex: 0 1 auto;
+}
+.compaction-divider > small {
+  /* Yield secondary detail before truncating the primary label. */
+  flex: 0 100000 auto;
+  max-width: min(52%, 440px);
+  /* The readout matches every other gauge in the thread: 12px muted. It was
+     still tinted with the accent this row no longer uses. */
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+}
+@keyframes transcript-milestone-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+/* Ongoing activity remains readable without its entrance or looping glyphs. */
+@media (prefers-reduced-motion: reduce) {
+  .live-activity-status[data-animate="true"],
+  .live-activity-arcs,
+  .turn-status[data-animate="true"] > span,
+  .turn-status[data-animate="true"] .turn-status-check path {
+    animation: none;
+  }
+  .turn-status[data-animate="true"] .turn-status-check path {
+    stroke-dasharray: none;
+  }
+  .turn-status[data-animate="true"] .turn-status-logo {
+    display: none;
+  }
+}
+/* A paused UI freezes the spinner in its static pose (the arc at the top), not mid-turn. */
+:root[data-easyhub-motion="paused"] .live-activity-arcs {
+  animation: none;
+}
+/* Loops nobody can see hold still (a loop off screen or under an opaque pane
+   still costs a composited frame per step), each signal an exact fact the
+   app already has: a transcript row outside the virtualizer's visible range
+   (12-transcript.css also holds the mark there), a conversation parked under
+   a utility tab, a retained pane surface, a dock pane that is not the open
+   dock's active view. The dots also hold with a hidden document (the mark
+   drops to its static pose above). */
+:is([data-conversation-parked="true"], [data-retained], .utility-dock-pane[data-surface-active="false"])
+  .live-activity-arcs,
+:is(
+    :root[data-easyhub-motion="paused"],
+    .transcript-virtual-row[data-offscreen="true"],
+    [data-conversation-parked="true"],
+    [data-retained],
+    .utility-dock-pane[data-surface-active="false"]
+  )
+  :is(.turn-status-dots > span, .mx-chat-dots > i, .agent-room-dots > i) {
+  animation-play-state: paused;
+}
+/* The approval card's Office preview strip (ApprovalCard.tsx); the card
+   itself is a question card (15-composer.css). */
+.office-approval-preview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.office-approval-preview figure {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border-radius: var(--mx-radius-sm);
+  background: var(--mx-bg-base);
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.office-approval-preview img {
+  display: block;
+  width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+  background: white;
+}
+.office-approval-preview figcaption {
+  padding: 4px 7px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+/* A transcript diff is the same class of object as a fenced code card, so it
+   wears that card's chrome: the muted hairline and the shared card surface.
+   --mx-border plus a --mx-bg-layer-1 header band would make it the brightest
+   box in the tool body while every neighbour is a flat tint. The header
+   carries padding (without it the icon, file name and stat chip touch the
+   frame) and sets a border-style with the colour, since a colour alone
+   paints no separator; both are in `.diff-file > header` below. */
+.code-diff {
+  border-radius: var(--mx-radius-lg);
+  background: transparent;
+  box-shadow: 0 0 0 var(--mx-hairline) var(--mx-border-muted);
+}
+.diff-file > header {
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 12px;
+  border-bottom: var(--mx-hairline) solid var(--mx-border-muted);
+  color: var(--mx-text-faint);
+  background: var(--mx-surface-plate);
+  font-size: var(--mx-font-meta);
+}
+/* Multi-file patches: a top rule separates stacked files. */
+.diff-file + .diff-file > header {
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}

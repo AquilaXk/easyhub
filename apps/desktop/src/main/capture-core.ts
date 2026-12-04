@@ -1,0 +1,237 @@
+import type { spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+
+import { CAPTURE_PROJECT_FILES, captureAgentConfig, captureShowcaseAnswers } from './capture-host';
+import { CorePortRelay, type CoreEndpoint, type CorePortRelayOptions } from './core-port/relay';
+import { requestCoreStop, resolveLocalCore, type CoreProcess } from './protocol/local-core';
+import { openCore } from './protocol/open-core';
+import type { WsEndpoint } from './protocol/ws-connector';
+
+/** Where the capture core keeps everything. */
+export interface CaptureProfile {
+  readonly root: string;
+  readonly home: string;
+  readonly data: string;
+  readonly runtime: string;
+  readonly bridges: string;
+  readonly project: string;
+  readonly config: string;
+}
+
+export function captureProfile(userData: string): CaptureProfile {
+  const root = join(resolve(userData), 'core-profile');
+  return {
+    root,
+    home: join(root, 'home'),
+    data: join(root, 'data'),
+    runtime: join(root, 'runtime'),
+    bridges: join(root, 'bridges'),
+    project: join(root, 'project'),
+    config: join(root, 'data', 'easyhub-config.json'),
+  };
+}
+
+/** The environment of the capture core: the parent's, with every store the core reads or writes moved into the profile
+ *  and the relay off, so a core started from a shell that carries the installed app's paths still touches none of them. */
+export function captureCoreEnvironment(
+  profile: CaptureProfile,
+  base: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    // The names the app and the core own are the parent's; only the binary the harness named is kept.
+    if (!/^(EASYHUB_|EASYHUBD_)/i.test(key) || key.toUpperCase() === 'EASYHUBD_BIN') env[key] = value;
+  }
+  return {
+    ...env,
+    EASYHUB_DESKTOP_USER_DATA: profile.root,
+    EASYHUB_HOME: profile.home,
+    EASYHUB_CONFIG_DIR: profile.home,
+    EASYHUB_USER_DATA_BACKUP_ROOT: join(profile.home, 'backups', 'user-data'),
+    EASYHUB_DATA_DIR: profile.data,
+    EASYHUB_RUNTIME_ROOT: profile.runtime,
+    EASYHUB_BRIDGE_DISCOVERY_DIR: profile.bridges,
+    EASYHUB_PROJECTS_FILE: join(profile.root, 'projects.json'),
+    EASYHUB_DISABLE_PROJECT_MARKERS: '1',
+    EASYHUB_RELAY_URL: 'off',
+  };
+}
+
+/** The scripted model endpoint the profile's provider points at (scripts/live/lib/provider.mjs). */
+export interface CaptureProvider {
+  readonly baseURL: string;
+  readonly state: { readonly queue: object[] };
+  close(): Promise<void>;
+}
+
+export interface CaptureProviderModule {
+  startProvider(): Promise<CaptureProvider>;
+  providerConfig(baseURL: string): { agent: { providers: Record<string, unknown> } };
+  customProviderId: string;
+}
+
+async function loadProviderModule(): Promise<CaptureProviderModule> {
+  // The live runner's own provider and ids: one scripted endpoint for every harness. They are plain modules without
+  // declarations, and the capture is a development harness (a packaged build excludes it).
+  // @ts-expect-error TS7016: no declaration file beside scripts/live/lib
+  const provider = await import('../../../../scripts/live/lib/provider.mjs');
+  // @ts-expect-error TS7016: no declaration file beside scripts/live/lib
+  const paths = await import('../../../../scripts/live/lib/paths.mjs');
+  return {
+    startProvider: provider.startProvider,
+    providerConfig: provider.providerConfig,
+    customProviderId: paths.CUSTOM as string,
+  };
+}
+
+export interface CaptureFixtures {
+  /** The files of the project the showcase edits, by relative path. */
+  projectFiles: Readonly<Record<string, string>>;
+  /** The scripted answers of the showcase for a project at `projectPath`. */
+  showcaseAnswers(projectPath: string): object[];
+  now?(): Date;
+}
+
+export const captureFixtures: CaptureFixtures = {
+  projectFiles: CAPTURE_PROJECT_FILES,
+  showcaseAnswers: captureShowcaseAnswers,
+};
+
+/** What `startCaptureCore` leans on, replaceable by a test. */
+export interface CaptureCoreDependencies {
+  loadProvider?(): Promise<CaptureProviderModule>;
+  /** The attach-or-start routine of the core (protocol/local-core.ts `resolveLocalCore`). */
+  resolveCore?: typeof resolveLocalCore;
+  /** The link main keeps to the core: it reports the window scope the relay needs. */
+  openLink?(
+    resolveEndpoint: () => Promise<WsEndpoint>,
+    onScope: (scope: number | null) => void
+  ): Promise<{ close(): Promise<void> }>;
+  spawnImpl?: typeof spawn;
+  bin?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  version?: string;
+}
+
+export interface CaptureCore {
+  readonly endpoint: WsEndpoint;
+  readonly profile: CaptureProfile;
+  /** The project the showcase edits (an absolute path inside the profile). */
+  readonly projectPath: string;
+  /** The window scope the core's initialize reply carried; null when it does not speak it. */
+  windowScope(): number | null;
+  /** Queues the showcase's model answers on the scripted endpoint. */
+  queueShowcase(): void;
+  stop(): Promise<void>;
+}
+
+const STOP_TIMEOUT_MS = 10_000;
+
+async function defaultOpenLink(
+  resolveEndpoint: () => Promise<WsEndpoint>,
+  onScope: (scope: number | null) => void,
+  version: string
+): Promise<{ close(): Promise<void> }> {
+  const client = await openCore({
+    resolve: resolveEndpoint,
+    version,
+    capabilities: { approvalsInbox: true },
+    onInitialized: (reply) => {
+      const scope = reply.capabilities?.windowScope;
+      onScope(typeof scope === 'number' && scope > 0 ? scope : null);
+    },
+  })();
+  return { close: () => client.close() };
+}
+
+export async function startCaptureCore(
+  { userData, fixtures = captureFixtures }: { userData: string; fixtures?: CaptureFixtures },
+  dependencies: CaptureCoreDependencies = {}
+): Promise<CaptureCore> {
+  const baseEnv = dependencies.baseEnv ?? process.env;
+  const bin = dependencies.bin ?? baseEnv.EASYHUBD_BIN ?? '';
+  if (!bin) throw new Error('The capture core needs EASYHUBD_BIN to name the built easyhubd.');
+  const profile = captureProfile(userData);
+  for (const directory of [profile.home, profile.data, profile.runtime, profile.bridges, profile.project]) {
+    mkdirSync(directory, { recursive: true });
+  }
+  for (const [relative, content] of Object.entries(fixtures.projectFiles)) {
+    const file = join(profile.project, relative);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+  const providerModule = await (dependencies.loadProvider ?? loadProviderModule)();
+  const provider = await providerModule.startProvider();
+  let child: CoreProcess | null = null;
+  let link: { close(): Promise<void> } | null = null;
+  const closeAll = async (): Promise<void> => {
+    await link?.close().catch(() => {});
+    await provider.close().catch(() => {});
+  };
+  try {
+    const agent = captureAgentConfig(
+      providerModule.providerConfig(provider.baseURL).agent.providers,
+      { provider: providerModule.customProviderId, model: 'smoke' },
+      fixtures.now?.()
+    );
+    writeFileSync(profile.config, JSON.stringify({ agent }, null, 2));
+    const env = captureCoreEnvironment(profile, baseEnv);
+    const resolveEndpoint = (dependencies.resolveCore ?? resolveLocalCore)({
+      runtimeRoot: profile.runtime,
+      bin,
+      env: () => env,
+      environmentReady: () => Promise.resolve(),
+      onLaunched: (launched) => {
+        child = launched;
+      },
+      ...(dependencies.spawnImpl ? { spawnImpl: dependencies.spawnImpl } : {}),
+    });
+    const endpoint = await resolveEndpoint();
+    let scope: number | null = null;
+    const onScope = (value: number | null): void => {
+      scope = value;
+    };
+    link = await (dependencies.openLink
+      ? dependencies.openLink(resolveEndpoint, onScope)
+      : defaultOpenLink(resolveEndpoint, onScope, dependencies.version ?? '0.0.0'));
+    return {
+      endpoint,
+      profile,
+      projectPath: profile.project,
+      windowScope: () => scope,
+      queueShowcase: () => {
+        provider.state.queue.push(...fixtures.showcaseAnswers(profile.project));
+      },
+      async stop() {
+        await closeAll();
+        await requestCoreStop({
+          child,
+          bin,
+          runtimeRoot: profile.runtime,
+          env,
+          timeoutMs: STOP_TIMEOUT_MS,
+          ...(dependencies.spawnImpl ? { spawnImpl: dependencies.spawnImpl } : {}),
+        });
+      },
+    };
+  } catch (error) {
+    await closeAll();
+    throw error;
+  }
+}
+
+/** The relay a capture window opens its port through: one endpoint, this core, under the role a main window has. */
+export function createCaptureRelay(
+  core: Pick<CaptureCore, 'endpoint' | 'windowScope'>,
+  options: Pick<CorePortRelayOptions, 'createSocket' | 'createChannel' | 'log'> = {}
+): CorePortRelay {
+  const endpoints: CoreEndpoint[] = [
+    { slot: 'primary', url: core.endpoint.url, token: core.endpoint.token, target: 'local', role: 'main' },
+  ];
+  return new CorePortRelay({
+    endpointFor: async () => endpoints,
+    coreWindowScope: async () => core.windowScope(),
+    ...options,
+  });
+}

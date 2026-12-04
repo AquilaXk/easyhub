@@ -1,0 +1,2 @@
+# Trivy suppressions. Every entry needs a reason and a review date.
+# Suppress only after confirming the finding cannot be fixed in this repo.

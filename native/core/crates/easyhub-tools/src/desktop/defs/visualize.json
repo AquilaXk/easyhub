@@ -1,0 +1,237 @@
+{
+  "name": "visualize",
+  "title": "EasyHub Visualize",
+  "description": "Show files, inline diagrams/charts/HTML/Markdown, or a web URL in the desktop side panel. Tabs reload on file edits, so do not re-open after edits. open: input.targets or input.content ({kind, source, title?}, max 512 KiB; mermaid/svg/markdown static, chart ECharts JSON, html runs scripts), optional label, version, verify (true = check only, hidden from user, closes when turn ends); off-screen HTML opens already report load problems and layout findings. close: optional tab. annotate: tab + add | remove | clear; HTML only, never edits the file. capture: tab, optional output (.png in project or session scratch; omit to return the image inline). export: tab + format (png|pdf) + output (project path), optional version and overwrite (design/ only); single HTML renders whole off screen (PDF: HTML only; PNG has a pixel cap). check: tab; page runtime problems and layout findings. inspect: tab, optional viewport and selector; rendered DOM landmarks, interactive elements and layout findings. act: tab + steps (15 s total), optional pane, viewport (off screen), output (.png) or capture (inline); synthetic DOM events, stops on first failure; off screen each call loads a fresh page, so put dependent steps in one call. Any result about a tab reports page problems when present; fix them and re-check before reporting done. Outside network is blocked in HTML tabs unless the user allows it. Returns final results in this call.",
+  "annotations": {},
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "open",
+          "close",
+          "annotate",
+          "capture",
+          "export",
+          "check",
+          "inspect",
+          "act"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 3,
+            "description": "open: 1-3 file paths (side by side), relative to the working directory or absolute in any folder, or exactly one http(s) URL as the only target."
+          },
+          "content": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mermaid",
+                  "svg",
+                  "chart",
+                  "html",
+                  "markdown"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 524288,
+                "description": "Diagram text, SVG/HTML/Markdown source, or an ECharts option as JSON (chart)."
+              },
+              "title": {
+                "type": "string",
+                "description": "Tab title; re-opening the same title adds a version."
+              }
+            },
+            "required": [
+              "kind",
+              "source"
+            ],
+            "additionalProperties": false,
+            "description": "open: render this directly instead of files. Exclusive with targets."
+          },
+          "label": {
+            "type": "string",
+            "description": "open: tab label."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "open (file tabs): kept version number to show read-only instead of the live files. export: kept version number to render instead of the live page."
+          },
+          "verify": {
+            "type": "boolean",
+            "description": "open (files or content): true to check your own work only; the user is not shown the tab and it closes when the turn ends."
+          },
+          "tab": {
+            "type": "string",
+            "description": "Tab id from open (close: omit for all)."
+          },
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "selector": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "selector"
+              ],
+              "additionalProperties": false
+            },
+            "description": "annotate: CSS selectors to outline."
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "annotate: selectors to un-outline."
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "annotate: remove all outlines."
+          },
+          "output": {
+            "type": "string",
+            "description": "capture: optional project or session-scratch path ending .png (omit to return the image inline). export: project path ending .png or .pdf (matching format). act: optional project or session-scratch path ending .png for a capture of the final state."
+          },
+          "capture": {
+            "type": "boolean",
+            "description": "act: true to return a capture of the final state inline (ignored when output is set)."
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 25,
+            "items": {
+              "type": "object",
+              "properties": {
+                "do": {
+                  "type": "string",
+                  "enum": [
+                    "click",
+                    "type",
+                    "key",
+                    "scroll",
+                    "wait",
+                    "evaluate"
+                  ]
+                },
+                "selector": {
+                  "type": "string",
+                  "maxLength": 500,
+                  "description": "CSS selector of the target element."
+                },
+                "text": {
+                  "type": "string",
+                  "maxLength": 10000,
+                  "description": "type: the new field value."
+                },
+                "key": {
+                  "type": "string",
+                  "maxLength": 40,
+                  "description": "key: a key or chord, e.g. Enter, Shift+Tab."
+                },
+                "x": {
+                  "type": "integer",
+                  "description": "scroll: pixels to the right (negative = left)."
+                },
+                "y": {
+                  "type": "integer",
+                  "description": "scroll: pixels down (negative = up)."
+                },
+                "ms": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10000,
+                  "description": "wait: pause length."
+                },
+                "timeout": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10000,
+                  "description": "wait with selector: longest wait for it to be shown (default 5000)."
+                },
+                "script": {
+                  "type": "string",
+                  "maxLength": 20000,
+                  "description": "evaluate: one JS expression or IIFE; its JSON-serializable result is returned."
+                }
+              },
+              "required": [
+                "do"
+              ],
+              "additionalProperties": false
+            },
+            "description": "act: the steps, run in order; the first failure stops the rest. Off screen, each act call starts from a fresh page, so put dependent steps in one call."
+          },
+          "pane": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6,
+            "description": "act: the pane (1-based position in the tab) to operate; default the first HTML page."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "png",
+              "pdf"
+            ],
+            "description": "export: file format."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "export: replace an existing output file; honored only for paths under design/."
+          },
+          "viewport": {
+            "type": "object",
+            "properties": {
+              "width": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 3000
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 4000
+              }
+            },
+            "required": [
+              "width"
+            ],
+            "additionalProperties": false,
+            "description": "inspect, act: size to lay the page out at (height defaults to 800; act applies it off screen); omit for the panel's current size."
+          },
+          "selector": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "inspect: CSS selector scoping the read-out to one subtree."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  }
+}

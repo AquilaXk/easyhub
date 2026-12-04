@@ -1,0 +1,39 @@
+{
+  "name": "explore",
+  "title": "Explore",
+  "description": "Parallel read-only explorers outside context (~25s, unverified; known file/name→grep/read); path:line evidence. Ask where, not how/why. For searches one batch can't cover. 120s/10 rounds each, 24k chars shared. Final results returned.",
+  "annotations": {
+    "title": "Explore",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "maxItems": 8
+          }
+        ],
+        "description": "Self-contained question(s); one explorer each."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  }
+}

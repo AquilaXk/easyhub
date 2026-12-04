@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- EasyHub window band (CSS mx-window-band): system bars, splash and the
+         pre-paint window all match the app chrome so nothing flashes white. -->
+    <color name="easyhubBand">#181818</color>
+    <!-- The phone app's background: the cover over a relay page that failed to
+         load, the same colour as the service worker's offline frame. -->
+    <color name="easyhubOfflineFrame">#111111</color>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "easyhub",
+  "title": "EasyHub Built-in",
+  "description": "Skills bundled with EasyHub. Installed and toggled through Settings → Built-in, never listed as a plugin.",
+  "skills": "./skills"
+}

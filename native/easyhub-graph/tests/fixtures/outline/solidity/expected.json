@@ -1,0 +1,114 @@
+[
+  {
+    "name": "./LibMath.sol",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "forge-std/Test.sol",
+    "symbolType": "module",
+    "isImport": true,
+    "isExported": false,
+    "easyhubKind": "import"
+  },
+  {
+    "name": "Point",
+    "symbolType": "struct",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "struct"
+  },
+  {
+    "name": "Kind",
+    "symbolType": "enum",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "enum"
+  },
+  {
+    "name": "freeAdd",
+    "symbolType": "function",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "IVault",
+    "symbolType": "interface",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "interface"
+  },
+  {
+    "name": "Deposited",
+    "symbolType": "event",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "event"
+  },
+  {
+    "name": "deposit",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "LibMath",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "library"
+  },
+  {
+    "name": "add",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": false,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "Vault",
+    "symbolType": "class",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "contract"
+  },
+  {
+    "name": "Status",
+    "symbolType": "enum",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "enum"
+  },
+  {
+    "name": "Position",
+    "symbolType": "struct",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "struct"
+  },
+  {
+    "name": "Deposited",
+    "symbolType": "event",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "event"
+  },
+  {
+    "name": "deposit",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": true,
+    "easyhubKind": "function"
+  },
+  {
+    "name": "_hidden",
+    "symbolType": "method",
+    "isImport": false,
+    "isExported": false,
+    "easyhubKind": "function"
+  }
+]

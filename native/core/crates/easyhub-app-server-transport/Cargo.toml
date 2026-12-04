@@ -1,0 +1,47 @@
+[package]
+name = "easyhub-app-server-transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+easyhub-app-protocol = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true }
+# The phone's streaming mailbox (stream_mailbox.rs) judges a text append on the session state's JSON, with JS string rules.
+easyhub-js = { workspace = true }
+serde_json = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true, features = ["std"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
+# The listener needs only the server-side handshake, no TLS.
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[dev-dependencies]
+# The relay-only grant is judged by the real server's origin gate, behind the real listener.
+easyhub-app-server = { workspace = true, features = ["replay-controls"] }
+easyhub-testkit = { workspace = true }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "macros", "test-util"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-app-protocol = { workspace = true }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-protocol = { workspace = true }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }

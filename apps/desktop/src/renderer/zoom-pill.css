@@ -1,0 +1,160 @@
+/* Zoom pill (ZoomPill.tsx), shared by the browser panes and the editor
+   previews: floats at the bottom centre of its positioned content box, above
+   the page or document. It lives
+   with the component, not in the lazily loaded browser stylesheet, so every
+   surface gets the same look. */
+.browser-zoom-pill {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 4px 0 2px;
+  /* Opaque app plate with a strong ring: a translucent pill vanished on white
+     pages (the plate bled into the page). */
+  border: 1px solid var(--mx-border-strong);
+  border-radius: var(--mx-radius-pill);
+  /* --mx-surface-plate is a translucent tint; mix it over the opaque base. */
+  background: color-mix(in srgb, var(--mx-text) 6%, var(--mx-bg-base));
+  color: var(--mx-text-muted);
+  box-shadow: var(--mx-floating);
+  transition:
+    color var(--mx-motion-chrome),
+    opacity var(--mx-motion-chrome);
+}
+.browser-zoom-percent-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.browser-zoom-percent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  min-width: 52px;
+  justify-content: center;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  background: transparent;
+  color: inherit;
+  font-size: var(--mx-font-minor);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.browser-zoom-percent:hover {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.browser-zoom-menu {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  min-width: 128px;
+  padding: 4px;
+  border: var(--mx-popup-border);
+  border-radius: var(--mx-popup-radius);
+  background: var(--mx-popup-bg);
+  color: var(--mx-text);
+  box-shadow: var(--mx-popup-shadow);
+}
+.browser-zoom-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 4px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  background: transparent;
+  color: inherit;
+  font-size: var(--mx-font-minor);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.browser-zoom-menu-item:hover,
+.browser-zoom-menu-item:focus-visible {
+  background: var(--mx-hover);
+}
+.browser-zoom-menu-check {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+}
+.browser-zoom-pill:hover,
+.browser-zoom-pill:focus-within,
+.browser-zoom-pill:active {
+  color: var(--mx-text);
+}
+.browser-zoom-step {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mx-radius-pill);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.browser-zoom-step:hover:not(:disabled) {
+  color: var(--mx-text);
+  background: var(--mx-hover);
+}
+.browser-zoom-separator {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--mx-border);
+}
+.browser-zoom-step:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
+/* Touch tier: a 44dp pill holding 44dp steps; no hover rest state. */
+html[data-easyhub-mobile-tabs] .browser-zoom-pill {
+  height: var(--mx-touch);
+  bottom: 12px;
+  padding: 0 6px 0 2px;
+  opacity: var(--mx-op-soft);
+}
+/* The open menu lives inside the pill: the pill is solid while it is open,
+   so the page does not show through the menu. */
+html[data-easyhub-mobile-tabs] .browser-zoom-pill:has(> .browser-zoom-percent-wrap > .browser-zoom-menu) {
+  opacity: 1;
+}
+html[data-easyhub-mobile-tabs] .browser-zoom-step {
+  width: var(--mx-touch);
+  height: var(--mx-touch);
+}
+html[data-easyhub-mobile-tabs] .browser-zoom-step > svg {
+  width: 14px;
+  height: 14px;
+}
+html[data-easyhub-mobile-tabs] .browser-zoom-percent {
+  height: var(--mx-touch);
+  min-width: 56px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+html[data-easyhub-mobile-tabs] .browser-zoom-percent > svg {
+  width: 12px;
+  height: 12px;
+}
+html[data-easyhub-mobile-tabs] .browser-zoom-menu {
+  bottom: calc(100% + 8px);
+  min-width: 140px;
+}
+html[data-easyhub-mobile-tabs] .browser-zoom-menu-item {
+  min-height: 32px;
+  font-size: 12px;
+}
