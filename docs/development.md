@@ -119,3 +119,17 @@ signed but un-notarized app.
 
 The hardened-runtime entitlements live in
 `apps/desktop/build/entitlements.mac.plist`.
+
+## Optional publish targets
+
+Deploy publishes the GitHub Release (desktop packages and the runtime, graph and
+voice assets) with no extra secrets. Two targets run only when their secrets
+are set; without them the run logs a `::notice::` and skips the target, and the
+release still completes.
+
+- `NPM_TOKEN` publishes the `easyhub` npm package. Without it the post-release
+  npm check is skipped too.
+- `RELAY_SSH_KEY` and `RELAY_KNOWN_HOSTS` stage and deploy the production relay.
+  Both are needed. Without them the post-release `/app` check is skipped too.
+
+A release rehearsal publishes and deploys nothing either way.

@@ -1,6 +1,8 @@
 # TODO
 
-- Publish the first EasyHub release (`npm run release:patch`, QA approval): installed npm packages fetch runtime assets from AquilaXk/easyhub releases and 404 until then.
+- Publish the first EasyHub release (`npm run release:patch`, QA approval); it no longer needs `NPM_TOKEN` or the relay secrets: installed npm packages fetch runtime assets from AquilaXk/easyhub releases and 404 until then.
+- Add `NPM_TOKEN` to publish the npm package.
+- Decide how releases get the Google OAuth client: `release.yml` and `easyhubd-build.yml` still require `EASYHUB_GOOGLE_OAUTH_CLIENT_ID`/`_SECRET`, and `easyhub-mcp` (`build.rs`, `connectors.rs`) embeds and reads them for the Google connectors.
 - Run an EasyHub relay and set the default relay host and the mobile `EASYHUB_MOBILE_RELAY_ORIGIN`; remote pairing needs a user-configured relay until then.
 - Get a code-signing certificate and restore the Windows signing step in `desktop-package.yml` with a new publisher pin.
 - Re-record `remote-protocol-chat-{live,refusals}.core` fixtures on Windows (they still carry the old daemon's `binarySha256`).
