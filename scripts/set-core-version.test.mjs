@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { workspaceVersion } from './check-release-version.mjs';
-import { CORE_VERSION_LOCKS, setCoreVersion } from './set-core-version.mjs';
+import { CORE_VERSION_LOCKS, setCoreVersion, workspaceMembers } from './set-core-version.mjs';
 
 const MANIFEST =
   '[workspace]\nmembers = ["crates/a"]\n\n[workspace.package]\nversion = "1.4.5" # == root package.json version\nedition = "2024"\n\n[workspace.dependencies]\nserde = { version = "1.4.5" }\n';
@@ -38,6 +38,12 @@ async function tree() {
   await mkdir(join(root, 'native/core'), { recursive: true });
   await writeFile(join(root, 'native/core/Cargo.toml'), MANIFEST);
   await writeFile(join(root, 'native/core/Cargo.lock'), LOCK);
+  const crate = async (dir, name, version) => {
+    await mkdir(join(root, 'native/core/crates', dir), { recursive: true });
+    await writeFile(join(root, 'native/core/crates', dir, 'Cargo.toml'), `[package]\nname = "${name}"\n${version}\n`);
+  };
+  await crate('a', 'easyhub-a', 'version.workspace = true');
+  await crate('workspace-hack', 'easyhub-workspace-hack', 'version = "0.1.0"');
   for (const crate of ['easyhub-main-native', 'easyhub-spawn']) {
     await mkdir(join(root, 'native', crate), { recursive: true });
     await writeFile(join(root, 'native', crate, 'Cargo.lock'), LOCK);
@@ -65,7 +71,8 @@ test('the workspace version and the workspace crates of Cargo.lock move; registr
 test('every tracked lock that carries workspace crates is one the release moves, and the release commits it', async () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const version = await workspaceVersion(join(root, 'native/core/Cargo.toml'));
-  const member = new RegExp(`name = "easyhub-[^"]+"\\r?\\nversion = "${version.replaceAll('.', '\\.')}"\\r?\\n(?!source = )`);
+  const names = (await workspaceMembers(root)).join('|');
+  const member = new RegExp(`name = "(?:${names})"\\r?\\nversion = "${version.replaceAll('.', '\\.')}"\\r?\\n(?!source = )`);
   const tracked = execFileSync('git', ['ls-files', '*Cargo.lock'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean);
   const carrying = [];
   for (const path of tracked) if (member.test(await readFile(join(root, path), 'utf8'))) carrying.push(path);
@@ -85,10 +92,18 @@ test('the real workspace crates are all found in the real lock file', async () =
   const root = fileURLToPath(new URL('..', import.meta.url));
   const lock = await readFile(join(root, 'native/core/Cargo.lock'), 'utf8');
   const version = await workspaceVersion(join(root, 'native/core/Cargo.toml'));
-  const members = [
-    ...lock.matchAll(
-      new RegExp(`name = "(easyhub-[^"]+)"\\nversion = "${version.replaceAll('.', '\\.')}"\\n(?!source = )`, 'g')
-    ),
-  ];
+  const members = [...lock.matchAll(new RegExp(`name = "((?:${(await workspaceMembers(root)).join('|')}))"\\nversion = "${version.replaceAll('.', '\\.')}"\\n(?!source = )`, 'g'))];
   assert.ok(members.length > 30, `found ${members.length} workspace crates at ${version}`);
+});
+
+test('a path crate with a version of its own moves with no release, even at the release version', async () => {
+  const root = await tree();
+  assert.deepEqual(await workspaceMembers(root), ['easyhub-a']);
+  // The release is at 0.1.0 beside the workspace hack's own 0.1.0.
+  await writeFile(join(root, 'native/core/Cargo.toml'), MANIFEST.replace('"1.4.5" # ==', '"0.1.0" # =='));
+  for (const lock of CORE_VERSION_LOCKS) await writeFile(join(root, lock), LOCK.replace('name = "easyhub-a"\nversion = "1.4.5"', 'name = "easyhub-a"\nversion = "0.1.0"'));
+  assert.deepEqual(await setCoreVersion('0.1.1', root), { from: '0.1.0', lockEntries: 3 });
+  const lock = await readFile(join(root, 'native/core/Cargo.lock'), 'utf8');
+  assert.match(lock, /name = "easyhub-a"\nversion = "0\.1\.1"/);
+  assert.match(lock, /name = "easyhub-workspace-hack"\nversion = "0\.1\.0"/);
 });
