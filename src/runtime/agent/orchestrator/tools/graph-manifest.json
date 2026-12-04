@@ -4,27 +4,27 @@
   "assets": {
     "darwin-arm64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-darwin-arm64",
-      "sha256": "00dfb8c860bd737a8e46e4fb0414d87f48e0c7fffa21aee75b9d7e4709e5ef40"
+      "sha256": "af751281bd88dcc6bdb7e90c7c2991d7d81eebadaf0d4f8a58435d4951a8382c"
     },
     "darwin-x64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-darwin-x64",
-      "sha256": "de65ad678350c1816513a8ec37f84f0dc63a651020fda798638a0a967e160d58"
+      "sha256": "a4e18d17941a148613d9b3c0f4e05e629122aa34b2b017fa09c60fff944713ed"
     },
     "linux-arm64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-linux-arm64",
-      "sha256": "7403f656e7cd9f0165914f087067df61f78bb48412c7c5bb9f4ca624b0bd14a6"
+      "sha256": "390c24f1721d857f840ffc24bce0718490bb47563caf2e7d8734d5e50b397471"
     },
     "linux-x64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-linux-x64",
-      "sha256": "a04bbcfc2a266fe4bc64d7af54fb84000611a9343a785d01e242a4fe20182140"
+      "sha256": "e23759d2f2fce86707ac8063fa44ea3fc2497ddc5caf3830e2dc1cd1ceeb89d2"
     },
     "win32-arm64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-win32-arm64.exe",
-      "sha256": "29fd70ca4aff983adebeeac2ab7873049da629efde53853bbfc688b18ad37977"
+      "sha256": "a7b268f1d54ec2db166c0852b0d322adc91c305f01ac3bb49b473f3c582c5a60"
     },
     "win32-x64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/graph-v0.1.0/easyhub-graph-win32-x64.exe",
-      "sha256": "3e97020e514e44859519fe73ade228be88a1c8955d0b1e426f9308bd694d59d9"
+      "sha256": "e5f643a4b57f8298be07747df9447f86bed34fc6c4e5f87da8ffedb815e13137"
     }
   }
 }
