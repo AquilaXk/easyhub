@@ -880,7 +880,7 @@ mod tests {
         let (state, _) = CoreState::open(tokens().sqlite_writer_thread, tokens().interactive_io, &path).unwrap();
         let ids = IdAllocator::new(state.clone(), "approval", 2).await.unwrap();
         state.write(|tx| tx.put_meta("seq:approval", "broken")).await.unwrap();
-        let settle = || tokio::time::sleep(std::time::Duration::from_millis(200));
+        let settle = || easyhub_rt::time::sleep(std::time::Duration::from_millis(200));
         assert_eq!(ids.next().await.unwrap(), 1);
         // The background reservation started by the first id fails on the broken counter.
         settle().await;
