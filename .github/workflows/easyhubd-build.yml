@@ -18,7 +18,8 @@
 # neither). The release profile (native/core/Cargo.toml) strips the symbols and does not LTO link. Compiled crates are not cached:
 # sccache on the GitHub cache wrote an entry per crate and target (3.4 GB in the first half hour of run 46008650381, 395
 # refused writes on one leg) into the 10 GB the repository shares, which evicted the gate's dependency entries and its own.
-# Each program starts once on its own OS before it is uploaded (the x86_64 macOS leg cannot run its own binary).
+# Each program starts once on its own OS before it is uploaded (the x86_64 macOS leg builds on an arm64 Mac and starts its
+# programs through Rosetta 2).
 # Called once per run: the artifact names are unique per run.
 name: easyhubd-build
 
@@ -80,7 +81,9 @@ jobs:
     name: easyhubd-${{ matrix.target }}
     needs: runners
     runs-on: ${{ matrix.own && contains(needs.runners.outputs.online, format(',{0},', matrix.own)) && matrix.own || matrix.runner }}
-    timeout-minutes: 90
+    # The x86_64 macOS leg: a hosted Intel Mac took 57 to 70 minutes cold and was cut at 90 (run 47527505788). It builds on an
+    # arm64 Mac now; the rest is margin, under the 270 minutes server-cores waits for the artifact (server-cores-build.yml).
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -92,9 +95,10 @@ jobs:
           - { target: x86_64-pc-windows-msvc, runner: windows-2022, own: easyhub-pc2, exe: ".exe", run_version: true }
           # A runner of its own on the M4, so the two macOS legs build side by side.
           - { target: aarch64-apple-darwin, runner: macos-15, own: easyhub-m4-build2, exe: "", run_version: true }
-          # libvpx has no prebuilt for this target and is built from its source: on an Intel runner for its host, on the M4
-          # for the target ("Build the programs").
-          - { target: x86_64-apple-darwin, runner: macos-15-intel, own: easyhub-m4-build, exe: "", run_version: true, nasm: true }
+          # libvpx has no prebuilt for this target and is built from its source for x86_64 on an arm64 Mac, hosted or the M4
+          # ("Build the programs"); the hosted Intel Mac needed 57 to 70 minutes and was cut at 90 (run 47527505788). The
+          # programs start through Rosetta 2.
+          - { target: x86_64-apple-darwin, runner: macos-15, own: easyhub-m4-build, exe: "", run_version: true, nasm: true }
           # The Linux legs build on the PC's Linux while it is on, each on a runner of its own, and keep the container's build
           # folder: a hosted runner compiled each from nothing in 28 minutes (run 46071779966). The arm64 leg cross-builds
           # there (`cross`: the Dockerfile of an x86_64 image whose compiler targets arm64 with the same glibc 2.28): the
@@ -173,6 +177,15 @@ jobs:
             ${{ runner.temp }}/cargo-git
           key: easyhubd-cargo-${{ matrix.target }}-${{ steps.cargo-lock.outputs.key }}
           restore-keys: easyhubd-cargo-${{ matrix.target }}-
+      # The x86_64 programs of this leg start on an arm64 Mac through Rosetta 2 ("Every program starts ..."). The hosted image
+      # may not have it; the project's own M4 does, and then nothing is installed.
+      - name: Install Rosetta 2 (x86_64 programs on an arm64 machine)
+        if: ${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
       # libvpx's x86 assembly.
       # libvpx built from its source: nasm assembles it, and the crate's build script reads the archive with llvm-nm.
       - name: Install nasm and llvm-tools

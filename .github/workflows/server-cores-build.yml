@@ -67,8 +67,8 @@ jobs:
           key: server-node-v2-${{ hashFiles('apps/desktop/scripts/node-pin.json') }}
       # Server cores are Linux and macOS only, so the Windows build is not waited for. The job starts with the
       # release and waits here for the four Unix builds (a failed one fails this at once). The deadline covers a build
-      # (easyhubd-build.yml allows 90 minutes) behind a hosted macOS queue of up to three hours (its former 100 minutes
-      # ran out in run 47497922875 while the macos-15-intel build was still queued); the script's own deadline comes
+      # (easyhubd-build.yml allows 120 minutes) behind a hosted macOS queue of up to three hours (its former 100 minutes
+      # ran out in run 47497922875 while the macOS x64 build was still queued); the script's own deadline comes
       # before the step's, so a timeout names the artifact.
       - name: Wait for the Unix easyhubd builds
         timeout-minutes: 280

@@ -2181,6 +2181,28 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, ma
   }
 });
 
+// The x86_64 macOS programs are built on an arm64 Mac and start there through Rosetta 2. The hosted Intel Mac built them in
+// 57 to 70 minutes and was cut at 90 in run 47527505788.
+test('the x86_64 macOS programs build on an arm64 Mac and Rosetta 2 is there before anything starts them', () => {
+  const build = parse(read('.github/workflows/easyhubd-build.yml')).jobs.build;
+  const leg = build.strategy.matrix.include.find((entry) => entry.target === 'x86_64-apple-darwin');
+  assert.equal(leg.runner, 'macos-15', 'the hosted fallback is arm64');
+  assert.equal(leg.own, 'easyhub-m4-build');
+  assert.ok(build['timeout-minutes'] >= 120, 'a cold libvpx and core build fits with margin');
+  const steps = stepsOf(build);
+  const at = (name) => steps.findIndex((step) => step.name === name);
+  const rosetta = at('Install Rosetta 2 (x86_64 programs on an arm64 machine)');
+  assert.ok(rosetta >= 0, 'the leg installs Rosetta 2');
+  assert.equal(steps[rosetta].if, "${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}");
+  assert.match(steps[rosetta].run, /\/usr\/sbin\/softwareupdate --install-rosetta --agree-to-license/);
+  assert.match(steps[rosetta].run, /arch -x86_64 \/usr\/bin\/true\s*$/, 'the step ends with the check');
+  const launches = steps.flatMap((step, i) => (/\bout\/(easyhubd|easyhub|easyhub-askpass|treerun)\b/.test(step.run ?? '') && /\$\{run\[@\]\}|--version|--help/.test(step.run ?? '') ? [i] : []));
+  assert.ok(launches.length > 0, 'a step starts the programs');
+  for (const i of launches) assert.ok(rosetta < i, `Rosetta 2 is installed before "${steps[i].name}"`);
+  assert.ok(rosetta < at('Build the programs'));
+  assert.equal(steps.find((step) => step.name === 'Build the programs').env.X86_64_ON_ARM, "${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}");
+});
+
 // The macOS signing and packaging lanes run on GitHub-hosted runners: a label no machine serves queues forever.
 test('release lanes that sign or package on macOS use hosted runners, the x64 lane on a native Intel host', () => {
   const workflows = ['release.yml', 'server-cores-build.yml', 'mobile-ios.yml'].map((file) => [
