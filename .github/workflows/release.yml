@@ -665,7 +665,7 @@ jobs:
       matrix:
         include:
           - { key: linux-arm64, runner: ubuntu-22.04-arm }
-          - { key: darwin-arm64, runner: easyhub-m4-gate }
+          - { key: darwin-arm64, runner: macos-15 }
           - { key: win32-x64, runner: windows-2022 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -675,14 +675,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
-      - name: Give the check a home of its own (the project's own machine)
-        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
-        shell: bash
-        run: |
-          home="$RUNNER_TEMP/verify-npm-home"
-          rm -rf "$home"
-          mkdir -p "$home"
-          printf 'HOME=%s\nEASYHUB_HOME=%s\n' "$home" "$home/.easyhub" >> "$GITHUB_ENV"
       - name: Require the verified npm artifact ID
         env:
           NPM_ARTIFACT: ${{ needs.pack-npm.outputs.artifact_id }}
@@ -695,10 +687,6 @@ jobs:
           path: npm-package
       - name: Start the launcher from the packed package and the archive of this platform
         run: node scripts/check-npm-packages.mjs --dir npm-package/npm-tarballs --runtime npm-package/npm-runtime --run ${{ matrix.key }}
-      - name: Remove the scratch home
-        if: always() && runner.environment == 'self-hosted' && runner.os != 'Windows'
-        shell: bash
-        run: rm -rf "$RUNNER_TEMP/verify-npm-home"
 
   # Desktop update feed. electron-updater reads latest.yml from the LATEST
   # GitHub release, so a tag without these assets leaves every installed app
@@ -754,7 +742,7 @@ jobs:
     with:
       phase: prepare
       ref: ${{ inputs.ref }}
-      runner: easyhub-m4-gate
+      runner: macos-15
       platform: darwin
       arch: arm64
 
@@ -769,7 +757,7 @@ jobs:
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
-      runner: easyhub-m4-gate
+      runner: macos-15
       platform: darwin
       arch: arm64
       artifact_arch: arm64
@@ -790,7 +778,7 @@ jobs:
     with:
       phase: prepare
       ref: ${{ inputs.ref }}
-      runner: easyhub-m4-gate
+      runner: macos-15-intel
       platform: darwin
       arch: x64
 
@@ -805,7 +793,7 @@ jobs:
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
-      runner: easyhub-m4-gate
+      runner: macos-15-intel
       platform: darwin
       arch: x64
       artifact_arch: x64
@@ -1307,7 +1295,7 @@ jobs:
     name: publish-mobile-ios
     needs: [coverage-gate, push-release-refs, publish, mobile-ios]
     if: ${{ !inputs.rehearsal && inputs.mobile_version != '' }}
-    runs-on: easyhub-m4-gate
+    runs-on: macos-15
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1324,21 +1312,6 @@ jobs:
           ref: ${{ inputs.ref }}
           sparse-checkout: apps/mobile/scripts
           persist-credentials: false
-
-      - name: Prepare runner PATH and keychain search list
-        run: |
-          set -euo pipefail
-          if [ -d /opt/homebrew/bin ]; then
-            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          fi
-          keep=()
-          while IFS= read -r line; do
-            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
-            if [ -n "$kc" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
-          done < <(security list-keychains -d user)
-          if [ "${#keep[@]}" -gt 0 ]; then
-            security list-keychains -d user -s "${keep[@]}"
-          fi
 
       - name: Select Xcode 26 (App Store Connect requires the iOS 26 SDK)
         run: |

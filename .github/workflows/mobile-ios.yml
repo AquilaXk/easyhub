@@ -62,7 +62,7 @@ concurrency:
 jobs:
   archive:
     if: ${{ !inputs.rehearsal }}
-    runs-on: easyhub-m4-gate
+    runs-on: macos-15
     timeout-minutes: 120
     defaults:
       run:
@@ -75,21 +75,6 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-
-      - name: Prepare runner PATH and keychain search list
-        run: |
-          set -euo pipefail
-          if [ -d /opt/homebrew/bin ]; then
-            echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          fi
-          keep=()
-          while IFS= read -r line; do
-            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
-            if [ -n "$kc" ] && [ -e "$kc" ]; then keep+=("$kc"); fi
-          done < <(security list-keychains -d user)
-          if [ "${#keep[@]}" -gt 0 ]; then
-            security list-keychains -d user -s "${keep[@]}"
-          fi
 
       - name: Select Xcode 26 (App Store Connect requires the iOS 26 SDK)
         run: |
