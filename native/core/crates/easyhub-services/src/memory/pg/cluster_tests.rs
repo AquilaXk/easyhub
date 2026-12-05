@@ -63,6 +63,9 @@ async fn questions(seen: &mut tokio::sync::mpsc::UnboundedReceiver<()>, n: usize
 
 type Starting = tokio::task::JoinHandle<Result<PgCluster>>;
 
+/// How many ports the OS is asked for while a held one with a bindable neighbour is looked for.
+const PORT_PICKS: usize = 64;
+
 /// The cluster directory of the profile `dir`, created.
 fn pgdata(dir: &Path) -> PathBuf {
     let pgdata = dir.join("pgdata");
@@ -70,12 +73,24 @@ fn pgdata(dir: &Path) -> PathBuf {
     pgdata
 }
 
+/// A port this test holds, of the ones the OS hands out, whose next port can be bound. Windows reserves blocks of ports (Hyper-V and WinNAT: 58284-58824
+/// on one runner) that refuse every bind, and the OS hands out the port just below one: the scan above it found nothing within `PORT_SPAN` (run 47497922875).
+fn held_port_with_a_bindable_neighbour() -> (std::net::TcpListener, u16) {
+    for _ in 0..PORT_PICKS {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        if port < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+            return (held, port);
+        }
+    }
+    panic!("none of {PORT_PICKS} ports from the OS has a bindable neighbour");
+}
+
 /// A port another process holds is never chosen: the scan goes on above it, as Node's `findFreePort` does (each port probed by a
 /// listener on 127.0.0.1, `pg/process.mjs:59,101`; `allocatePort`, `pg/supervisor.mjs:75,84`).
 #[tokio::test]
 async fn a_held_port_is_skipped_for_the_next_one() {
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = held.local_addr().unwrap().port();
+    let (held, port) = held_port_with_a_bindable_neighbour();
     let chosen = free_port(port).await.expect("a free port above the held one");
     assert_ne!(chosen, port, "the held port is not chosen");
     assert!(chosen > port && chosen <= port.saturating_add(PORT_SPAN), "{chosen} lies in the scanned span above {port}");
