@@ -1,5 +1,6 @@
 //! The one OS watcher (DS §4.3): a single `notify` backend for the whole core,
-//! every consumer attached by reference. Changes are pushed; nothing polls.
+//! every consumer attached by reference. Changes are pushed; nothing here polls. (The config file's reload adds a slow stat
+//! poll of its own beside this watch, since FSEvents can drop events on macOS VMs: `ConfigWatcher`.)
 //! Events of a watch are collected for a fixed trailing 250 ms window and pushed
 //! as one `fs/changed` per kind. A recursive watch of a checkout, or of a folder
 //! inside one, also follows its repository's git dirs (a linked worktree keeps
