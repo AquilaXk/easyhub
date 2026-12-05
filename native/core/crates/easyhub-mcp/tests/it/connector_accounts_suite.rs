@@ -129,7 +129,17 @@ fn accounts_config(accounts: Vec<Value>) -> easyhub_mcp::McpServerConfig {
 
 async fn wait_account(server: &easyhub_mcp::McpServer, wanted: impl Fn(&easyhub_mcp::server::ServerState) -> bool) {
     let mut state = server.subscribe();
-    tokio::time::timeout(std::time::Duration::from_secs(60), state.wait_for(|state| wanted(state))).await.unwrap().unwrap();
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(60), state.wait_for(|state| wanted(state))).await;
+    // A wait that ends unreached names the server and what it was in, so a flaky run says where it stood.
+    let Ok(reached) = reached else {
+        let now = server.state();
+        let instructions = match &*now {
+            easyhub_mcp::server::ServerState::Ready(ready) => format!(" with instructions {:?}", ready.instructions),
+            _ => String::new(),
+        };
+        panic!("MCP server {} was {}{instructions} after 60s, not the awaited state", server.name(), now.describe());
+    };
+    reached.expect("the server's state channel stays open");
 }
 
 async fn call_group(hub: &easyhub_mcp::McpHub, server: &easyhub_mcp::McpServer, args: Value) -> Result<Value, easyhub_mcp::server::CallError> {
