@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-09-29T21:03:55.028Z",
+  "generated_at": "2026-12-04T17:25:46.000Z",
   "release_tag": "runtime-v0.1.0",
   "pg": {
     "major": 16,
@@ -12,28 +12,28 @@
   "assets": {
     "darwin-arm64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/runtime-v0.1.0/easyhub-runtime-darwin-arm64-pg16.4-pgvector0.8.2.tar.gz",
-      "sha256": "fc32456c841b3b48444c11c5e7c7175fd25119b90058bb98f38a43fc9c73e0e1",
-      "size": 23429982
+      "sha256": "d1a5008f23d85d93d4c6e693bb322bd55574d335b9afbc68f2129a1703a61268",
+      "size": 23437293
     },
     "darwin-x64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/runtime-v0.1.0/easyhub-runtime-darwin-x64-pg16.4-pgvector0.8.2.tar.gz",
-      "sha256": "15e36fc986772cb048ee96ed0f8292217b6d8b3ae13b6ed6083c31459a10233e",
-      "size": 23713039
+      "sha256": "de4e917235b36f55623581111aaeb457bd5de3adf04464faa5bf80b5aff05bec",
+      "size": 23712894
     },
     "linux-arm64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/runtime-v0.1.0/easyhub-runtime-linux-arm64-pg16.4-pgvector0.8.2.tar.gz",
-      "sha256": "942c0ae30e6c0ba4f3a54fc43eb33918cd0e87f758784e8d21679d50a76a7a52",
-      "size": 22913680
+      "sha256": "05410e814eab564ba4aaf790eba473fde4184e75b688fe0bb63d15d82f26c34b",
+      "size": 22905276
     },
     "linux-x64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/runtime-v0.1.0/easyhub-runtime-linux-x64-pg16.4-pgvector0.8.2.tar.gz",
-      "sha256": "2a8bf2a2e64e91c5964d783b6aee3d064eee7df14b94a2f05bf8eb519d11b310",
-      "size": 23309220
+      "sha256": "d9c4cf4126e357b6be4f7ae34fbca23a9b8bdd8137f4c76231fbd55153714c0d",
+      "size": 23321942
     },
     "win32-x64": {
       "url": "https://github.com/AquilaXk/easyhub/releases/download/runtime-v0.1.0/easyhub-runtime-win32-x64-pg16.4-pgvector0.8.2.tar.gz",
-      "sha256": "4f66bf83fcd9ba6e9cf4d843437ea2c605f7952cc0b499896b99e1ef9eefac4c",
-      "size": 22885626
+      "sha256": "f24edaed055dfa6ea1cb529513c0a6e730eeb41dca1b896498ba9db12a506e6d",
+      "size": 22885610
     }
   }
 }
