@@ -28,6 +28,18 @@ export interface InspectOptions {
   notBefore?: number;
 }
 
+/** File times come from the kernel's coarse clock (a timer tick, up to 10 ms behind Date.now() on Linux) and some
+ *  filesystems round them down further. A file written right after the flow started can therefore carry a time a few
+ *  ms before the start; this much is tolerated so it is not mistaken for an older file. */
+export const FILE_TIME_SLACK_MS = 50;
+
+/** True when the file's times show it existed before `notBefore`. A birth time of 0 means the filesystem or kernel
+ *  does not report one (older Linux, some container filesystems), so only the modification time decides then. */
+export function predatesFlow(mtimeMs: number, birthtimeMs: number, notBefore: number): boolean {
+  const floor = notBefore - FILE_TIME_SLACK_MS;
+  return mtimeMs < floor || (birthtimeMs > 0 && birthtimeMs < floor);
+}
+
 const READ_ONLY_NO_FOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 
 const sameFile = (a: BigIntStats, b: { dev: bigint; ino: bigint }): boolean => a.dev === b.dev && a.ino === b.ino;
@@ -61,12 +73,8 @@ export async function inspectPasswordCsvFile(path: string, options: InspectOptio
       throw new PasswordCsvFileError('The file is too large to be a password export.');
     const mtimeMs = Number(opened.mtimeMs);
     const birthtimeMs = Number(opened.birthtimeMs);
-    if (
-      options.notBefore !== undefined &&
-      (mtimeMs < options.notBefore || (birthtimeMs > 0 && birthtimeMs < options.notBefore))
-    ) {
+    if (options.notBefore !== undefined && predatesFlow(mtimeMs, birthtimeMs, options.notBefore))
       throw new PasswordCsvFileError('The file is older than this import.');
-    }
     const head = Buffer.alloc(Math.min(CSV_HEAD_BYTES, Number(opened.size)));
     const { bytesRead } = await handle.read(head, 0, head.length, 0);
     const format = sniffPasswordCsvFormat(head.subarray(0, bytesRead));

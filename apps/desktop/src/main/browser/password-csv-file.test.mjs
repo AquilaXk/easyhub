@@ -19,9 +19,11 @@ import test from 'node:test';
 import { CSV_MAX_BYTES } from './password-csv.ts';
 import {
   deletePasswordCsvFile,
+  FILE_TIME_SLACK_MS,
   inspectPasswordCsvFile,
   isUnsafeWindowsPath,
   PasswordCsvFileError,
+  predatesFlow,
   readPasswordCsvFile,
 } from './password-csv-file.ts';
 
@@ -90,6 +92,33 @@ test('a file written before the flow started is not the new export', async (t) =
   assert.equal((await inspectPasswordCsvFile(path, { notBefore: started - 120_000 })).format, 'chrome');
   const fresh = w.file('fresh.csv');
   assert.equal((await inspectPasswordCsvFile(fresh, { notBefore: started - 1_000 })).name, 'fresh.csv');
+});
+
+test('a file time a coarse clock put a few ms before the start still counts, an older one does not', async (t) => {
+  const w = workspace(t);
+  const path = w.file('coarse.csv');
+  const started = Date.now();
+  const lagged = new Date(started - FILE_TIME_SLACK_MS / 5);
+  utimesSync(path, lagged, lagged);
+  assert.equal((await inspectPasswordCsvFile(path, { notBefore: started })).name, 'coarse.csv');
+  const past = new Date(started - FILE_TIME_SLACK_MS * 4);
+  utimesSync(path, past, past);
+  await assert.rejects(inspectPasswordCsvFile(path, { notBefore: started }), refused(/older than this import/));
+});
+
+test('predatesFlow: no birth time falls back to the modification time, a reported birth time still counts', () => {
+  const start = 1_000_000;
+  const slack = FILE_TIME_SLACK_MS;
+  // Birth time unavailable (0), as on Linux kernels or container filesystems without statx btime.
+  assert.equal(predatesFlow(start + 5, 0, start), false);
+  assert.equal(predatesFlow(start - 1, 0, start), false, 'a coarse mtime just before the start is tolerated');
+  assert.equal(predatesFlow(start - slack, 0, start), false, 'the tolerance edge is inclusive');
+  assert.equal(predatesFlow(start - slack - 1, 0, start), true);
+  // A file that already existed (old birth time) stays refused even when its mtime is fresh.
+  assert.equal(predatesFlow(start + 5, start - slack - 1, start), true);
+  assert.equal(predatesFlow(start + 5, start - 1, start), false);
+  // A birth time of exactly 0 means unknown, not ancient.
+  assert.equal(predatesFlow(start, 0, start), false);
 });
 
 test('a file over the size cap is refused, one at the cap passes the size check', async (t) => {

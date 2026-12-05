@@ -93,6 +93,18 @@ test('restarting the guide moves the cut-off: an earlier export no longer qualif
   assert.equal(guide.status().state, 'waiting');
 });
 
+test('an export whose coarse file time lands a few ms before the start is still offered', async (t) => {
+  const { guide, downloads, emit } = setup(t);
+  const at = Date.now();
+  guide.start();
+  const path = join(downloads, 'coarse.csv');
+  writeFileSync(path, EXPORT);
+  const lagged = new Date(at - 10);
+  utimesSync(path, lagged, lagged);
+  emit('coarse.csv');
+  await until(() => guide.status().state === 'found', 'detection');
+});
+
 test('a symlink, a huge file and a name with a path in it are all ignored', {
   skip: process.platform === 'win32',
 }, async (t) => {
