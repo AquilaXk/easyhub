@@ -2144,7 +2144,7 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, ma
     assert.match(driveDStep.if, /runner\.environment == 'github-hosted'/, `${jobName} never sets drive D on self-hosted PC`);
   }
 
-  // Only core-real (macos) can route to easyhub-m4-gate (via core_real_matrix); no static gate job targets it
+  // No static gate job targets the self-hosted signing Mac that does not exist for EasyHub
   for (const [name, job] of Object.entries(gate.jobs))
     assert.doesNotMatch(String(job['runs-on'] ?? ''), /easyhub-m4-gate/, `${name} must not target easyhub-m4-gate`);
 
@@ -2179,4 +2179,27 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, ma
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// The macOS signing and packaging lanes run on GitHub-hosted runners: a label no machine serves queues forever.
+test('release lanes that sign or package on macOS use hosted runners, the x64 lane on a native Intel host', () => {
+  const workflows = ['release.yml', 'server-cores-build.yml', 'mobile-ios.yml'].map((file) => [
+    file,
+    parse(read(`.github/workflows/${file}`)),
+  ]);
+  for (const file of readdirSync(new URL('.github/workflows/', ROOT)))
+    assert.doesNotMatch(read(`.github/workflows/${file}`), /easyhub-m4-gate/, `${file} names the missing signing Mac`);
+  const [release, serverCores, mobile] = workflows.map(([, doc]) => doc);
+  const lanes = {
+    'desktop-darwin-arm64-prepare': 'macos-15',
+    'desktop-darwin-arm64': 'macos-15',
+    'desktop-darwin-x64-prepare': 'macos-15-intel',
+    'desktop-darwin-x64': 'macos-15-intel',
+  };
+  for (const [name, runner] of Object.entries(lanes)) assert.equal(release.jobs[name].with.runner, runner, name);
+  assert.equal(release.jobs['publish-mobile-ios']['runs-on'], 'macos-15');
+  assert.equal(serverCores.jobs['sign-darwin']['runs-on'], 'macos-15');
+  assert.equal(mobile.jobs.archive['runs-on'], 'macos-15');
+  const darwinNpm = release.jobs['verify-npm-install'].strategy.matrix.include.find((leg) => leg.key === 'darwin-arm64');
+  assert.equal(darwinNpm.runner, 'macos-15');
 });

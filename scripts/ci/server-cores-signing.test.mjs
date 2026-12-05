@@ -164,7 +164,7 @@ test('a release uploads the signed set’s bundles to its draft after checking t
   }
 });
 
-test('the Developer ID reaches only our macOS signing runner', () => {
+test('the Developer ID reaches only the hosted macOS signing job', () => {
   const holders = Object.entries(build.jobs).filter(([, job]) =>
     SECRETS.some((name) => JSON.stringify(job).includes(`secrets.${name}`))
   );
@@ -172,7 +172,7 @@ test('the Developer ID reaches only our macOS signing runner', () => {
     holders.map(([name]) => name),
     ['sign-darwin']
   );
-  for (const [name, job] of holders) assert.equal(job['runs-on'], 'easyhub-m4-gate', name);
+  for (const [name, job] of holders) assert.equal(job['runs-on'], 'macos-15', name);
 });
 
 // easyhubd may come from the project's own build machines: a program of the bundles must never run beside the

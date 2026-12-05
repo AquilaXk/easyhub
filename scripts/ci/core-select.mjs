@@ -320,15 +320,15 @@ const DOCTEST_DIRS = JSON.parse(
 // Where the macOS jobs outside the core's matrices run while the project's own Mac is on (GitHub's macOS runners are few: a
 // job waiting for one was cancelled unacquired, run 46456221656, and a release failed for it): the runner that built the
 // archive, for the job that reads it in place (core-pg-macos), and the Mac's second build runner for the remaining gate jobs.
-// `easyhub-m4-gate` is reserved for signing and packaging, except `core-real (macos)` below.
+// Signing and packaging run on hosted runners only (release.yml, server-cores-build.yml, mobile-ios.yml).
 const OWN_MACS = { macos_gate: 'easyhub-m4-build', macos_side: 'easyhub-m4-build2' };
 
 // core-real's systems, with the target of the shipped easyhubd the release's call boots (release.yml `easyhubd`).
 const REAL = {
   linux: { runner: 'ubuntu-22.04', unix: true, target: 'x86_64-unknown-linux-gnu' },
-  // On easyhub-m4-gate (the one gate job allowed there): on easyhub-m4-build2 it could take the runner before release.yml's
-  // aarch64 easyhubd leg and deadlock waiting for its artifact; holding easyhub-m4-gate only delays the iOS archive.
-  macos: { runner: 'macos-15', ownRunner: 'easyhub-m4-gate', unix: true, target: 'aarch64-apple-darwin' },
+  // Always hosted: on easyhub-m4-build2 it could take the runner before release.yml's aarch64 easyhubd leg and deadlock
+  // waiting for its artifact.
+  macos: { runner: 'macos-15', unix: true, target: 'aarch64-apple-darwin' },
   windows: { runner: 'windows-2022', unix: false, target: 'x86_64-pc-windows-msvc' },
 };
 function jobMatrices({ scope, tests, entry, easyhubdDev, easyhubdWindows, systems, ownMachines }) {
@@ -584,10 +584,7 @@ export function selectCore({
     systems,
     ownMachines,
   });
-  const real = (shipped ? SYSTEMS.map((system) => system.os) : systems).map((os) => {
-    const { ownRunner, ...system } = REAL[os];
-    return { os, ...system, runner: ownMachines.includes(ownRunner) ? ownRunner : system.runner };
-  });
+  const real = (shipped ? SYSTEMS.map((system) => system.os) : systems).map((os) => ({ os, ...REAL[os] }));
   // Clippy and the plain stable compile on the systems the archive is built for (the full gate's three, Linux otherwise).
   const lint =
     scope === 'none'

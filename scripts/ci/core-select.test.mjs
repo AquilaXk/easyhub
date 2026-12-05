@@ -291,7 +291,7 @@ test('the full gate (a call, a manual full run) selects every crate on the three
       [os]
     );
   assert.equal(result.windows_build, 'windows-2022');
-  // a system whose own build runner is online builds its archive there, and easyhub-m4-gate never builds an archive
+  // a system whose own build runner is online builds its archive there
   const buildRunners = (ownMachines) => {
     const run = select([], { all: true, ownMachines });
     return [
@@ -300,7 +300,6 @@ test('the full gate (a call, a manual full run) selects every crate on the three
     ];
   };
   assert.deepEqual(buildRunners([]), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
-  assert.deepEqual(buildRunners(['easyhub-m4-gate']), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
   assert.deepEqual(buildRunners(['easyhub-m4-build']), ['ubuntu-22.04', 'easyhub-m4-build', 'windows-2022']);
   assert.deepEqual(buildRunners(['easyhub-pc', 'easyhub-m4-build', 'another']), [
     'ubuntu-22.04',
@@ -311,19 +310,18 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   assert.deepEqual(buildRunners(['easyhub-pc-linux']), ['easyhub-pc-linux', 'macos-15', 'windows-2022']);
   assert.deepEqual([...new Set(JSON.parse(result.test_matrix_macos).include.map((leg) => leg.runner))], ['macos-15']);
   // macOS gate jobs split across easyhub-m4-build (archive build, tests, pg), easyhub-m4-build2 (lint, side),
-  // and easyhub-m4-gate (core-real only, so waiting for arm64 easyhubd cannot deadlock easyhub-m4-build2)
+  // while core-real stays on a hosted runner (waiting for arm64 easyhubd must not deadlock easyhub-m4-build2)
   const macRunners = (ownMachines) => {
     const run = select([], { all: true, ownMachines });
     const of = (matrix) => JSON.parse(run[matrix]).include.find((entry) => entry.os === 'macos').runner;
     return [run.macos_gate, run.macos_side, of('lint_matrix'), of('core_real_matrix')];
   };
   assert.deepEqual(macRunners([]), ['macos-15', 'macos-15', 'macos-15', 'macos-15']);
-  assert.deepEqual(macRunners(['easyhub-m4-gate']), ['macos-15', 'macos-15', 'macos-15', 'easyhub-m4-gate']);
-  assert.deepEqual(macRunners(['easyhub-m4-gate', 'easyhub-m4-build', 'easyhub-m4-build2', 'easyhub-pc']), [
+  assert.deepEqual(macRunners(['easyhub-m4-build', 'easyhub-m4-build2', 'easyhub-pc']), [
     'easyhub-m4-build',
     'easyhub-m4-build2',
     'easyhub-m4-build2',
-    'easyhub-m4-gate',
+    'macos-15',
   ]);
   assert.deepEqual(macRunners(['easyhub-m4-build']), ['easyhub-m4-build', 'macos-15', 'macos-15', 'macos-15']);
   assert.deepEqual(macRunners(['easyhub-m4-build2']), [
