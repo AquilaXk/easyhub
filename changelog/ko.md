@@ -5,8 +5,8 @@
 
 ## Unreleased
 
-- Chrome 비밀번호를 한 번의 안내 흐름으로 가져옵니다. 직접 읽을 수 있는 값(Windows, macOS)을 먼저 가져온 뒤 Chrome 내보내기 페이지를 열고, 다운로드 폴더에서 내보낸 CSV를 찾아 가져오고 삭제합니다. Firefox, Bitwarden, 1Password, LastPass 내보내기 파일도 읽습니다. 저장된 값과 다른 비밀번호는 선택을 기다리며, 가져오기는 되돌릴 수 있습니다. 쿠키 가져오기는 없앴습니다.
-
 ## v0.1.0 - 2026-12-04
+
+- Chrome 비밀번호를 한 번의 안내 흐름으로 가져옵니다. 직접 읽을 수 있는 값(Windows, macOS)을 먼저 가져온 뒤 Chrome 내보내기 페이지를 열고, 다운로드 폴더에서 내보낸 CSV를 찾아 가져오고 삭제합니다. Firefox, Bitwarden, 1Password, LastPass 내보내기 파일도 읽습니다. 저장된 값과 다른 비밀번호는 선택을 기다리며, 가져오기는 되돌릴 수 있습니다. 쿠키 가져오기는 없앴습니다.
 
 EasyHub의 첫 릴리스입니다. mixdog에서 파생했습니다. 출처와 라이선스 표기는 `NOTICE.md`를 참고하세요.
