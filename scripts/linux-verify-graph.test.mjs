@@ -458,6 +458,16 @@ test('release: the process-tree helper is built beside easyhubd and the packager
   const serverCores = JSON.stringify(load('server-cores-build.yml').jobs['server-cores'].steps);
   assert.match(serverCores, /wait-for-artifact\.sh \\"easyhubd-\$target\\"/);
   assert.doesNotMatch(serverCores, /pc-windows/);  // Only the x86_64 relay is built and used.
+  // The wait covers a build behind a hosted macOS queue (run 47497922875 gave up at 100 minutes): the script's deadline
+  // ends before its step, which ends before the job, and the job stays under GitHub's 360-minute cap.
+  const cores = load('server-cores-build.yml').jobs['server-cores'];
+  const wait = cores.steps.find((step) => step.name === 'Wait for the Unix easyhubd builds');
+  const waitMinutes = Number(/wait-for-artifact\.sh "easyhubd-\$target" "easyhubd-\$target" (\d+)/.exec(wait.run)[1]);
+  const buildMinutes = load('easyhubd-build.yml').jobs.build['timeout-minutes'];
+  assert.ok(waitMinutes >= buildMinutes + 120, `${waitMinutes} minutes of waiting leave a build less than two hours of queue`);
+  assert.ok(wait['timeout-minutes'] > waitMinutes, 'the script reports its own timeout before the step is cut');
+  assert.ok(cores['timeout-minutes'] >= wait['timeout-minutes'] + 15, 'the job has time left to stage and upload after the wait');
+  assert.ok(cores['timeout-minutes'] <= 360, 'GitHub caps a job at 360 minutes');
   const include = load('easyhubd-build.yml').jobs.build.strategy.matrix.include;
   assert.deepEqual(
     include.filter((leg) => leg.relay).map((leg) => leg.target),

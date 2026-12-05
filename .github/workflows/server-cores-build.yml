@@ -42,7 +42,8 @@ jobs:
   server-cores:
     name: server-cores
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    # The wait below, then about twenty minutes to stage the cores and upload the bundles. A queued job's time is not counted against it.
+    timeout-minutes: 300
     permissions:
       contents: read
       actions: read # poll this run for the easyhubd artifacts
@@ -65,14 +66,17 @@ jobs:
           path: apps/desktop/.runtime/node-cache/*.tar.gz
           key: server-node-v2-${{ hashFiles('apps/desktop/scripts/node-pin.json') }}
       # Server cores are Linux and macOS only, so the Windows build is not waited for. The job starts with the
-      # release and waits here for the four Unix builds (a failed one fails this at once).
+      # release and waits here for the four Unix builds (a failed one fails this at once). The deadline covers a build
+      # (easyhubd-build.yml allows 90 minutes) behind a hosted macOS queue of up to three hours (its former 100 minutes
+      # ran out in run 47497922875 while the macos-15-intel build was still queued); the script's own deadline comes
+      # before the step's, so a timeout names the artifact.
       - name: Wait for the Unix easyhubd builds
-        timeout-minutes: 100
+        timeout-minutes: 280
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
-            bash .github/scripts/wait-for-artifact.sh "easyhubd-$target" "easyhubd-$target" 100
+            bash .github/scripts/wait-for-artifact.sh "easyhubd-$target" "easyhubd-$target" 270
           done
       - uses: ./.github/actions/stage-easyhubd
         with:
