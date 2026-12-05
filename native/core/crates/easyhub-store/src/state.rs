@@ -729,6 +729,9 @@ impl IdAllocator {
                 let mut b = self.shared.blocks.lock().expect("allocator lock");
                 if let Some(id) = b.current.next() {
                     if b.next.is_none() && !b.refilling && b.current.end - b.current.start <= self.block / 2 {
+                        // A failure left by an earlier reservation is replaced by this one, so the error a caller
+                        // gets always comes from the one reservation in flight and none is left to land later.
+                        b.failed = None;
                         self.refill(&mut b);
                     }
                     return Ok(id);
@@ -866,6 +869,25 @@ mod tests {
         assert_eq!(ids.next().await.unwrap(), 2);
         assert!(ids.next().await.is_err());
         // Repaired, the next call reserves again.
+        state.write(|tx| tx.put_meta("seq:approval", "10")).await.unwrap();
+        assert_eq!(ids.next().await.unwrap(), 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_reservation_is_retried_once_and_no_older_one_lands_after_the_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let (state, _) = CoreState::open(tokens().sqlite_writer_thread, tokens().interactive_io, &path).unwrap();
+        let ids = IdAllocator::new(state.clone(), "approval", 2).await.unwrap();
+        state.write(|tx| tx.put_meta("seq:approval", "broken")).await.unwrap();
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(ids.next().await.unwrap(), 1);
+        // The background reservation started by the first id fails on the broken counter.
+        settle().await;
+        assert_eq!(ids.next().await.unwrap(), 2);
+        // Both blocks are used up: the one reservation in flight reports the broken counter.
+        assert!(ids.next().await.is_err());
+        settle().await;
         state.write(|tx| tx.put_meta("seq:approval", "10")).await.unwrap();
         assert_eq!(ids.next().await.unwrap(), 10);
     }
