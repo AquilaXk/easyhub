@@ -522,7 +522,7 @@ export class BrowserProfileImportService {
       workDirectory: exactTemporaryJob(this.options.temporaryDirectory, `${jobId}-passwords`),
       scheme: this.valueScheme(),
     });
-    // Merge, never replace: a login Chrome no longer has stays, and a login saved from a chat or 설정 keeps
+    // Merge, never replace: a login Chrome no longer has stays, and a login saved from a chat or in Settings keeps
     // everything but its password. Rows the vault leaves out (Android app logins, plain-HTTP sites) are not
     // read failures and are not counted. A password that differs from the stored one waits for the person.
     const step = await this.passwordFlow.session.apply('chrome', found.entries);
