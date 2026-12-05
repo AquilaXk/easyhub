@@ -253,7 +253,12 @@ async fn glob_bounds_depth_for_patterns_without_globstar() {
 
 #[tokio::test]
 async fn glob_bounded_mtime_and_natural_see_entries_past_accum_cap() {
-    let root = AbsPath::new(std::env::temp_dir().join("easyhub-fs-past-accum-cap").join("ws")).unwrap();
+    // The files are in memory, but the walk's path guard reads the real disk for each of the 50 001 entries: one `lstat` per
+    // ancestor down to the first one that does not exist. Under the drive root that is two, where under the temp directory
+    // it is as many as the temp path is deep, which took this test past the search's 17.5 s budget on a loaded Windows
+    // VM (run 47497922875).
+    let drive_root = std::env::temp_dir().ancestors().last().expect("the temp directory has a root").to_path_buf();
+    let root = AbsPath::new(drive_root.join("easyhub-fs-past-accum-cap").join("ws")).unwrap();
     let mut seeds: Vec<(String, Vec<u8>)> = (0..50_000).map(|i| (format!("f/{i:05}.txt"), Vec::new())).collect();
     seeds.push(("zz/newest.txt".to_owned(), Vec::new()));
     let state = Arc::new(SpyState { newest_path: Some(root.join("zz/newest.txt")), ..SpyState::default() });
