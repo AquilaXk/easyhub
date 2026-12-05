@@ -197,7 +197,7 @@ function createBrowserHostStorage(
   const profileImporter = new BrowserProfileImportService({
     userDataDirectory: app.getPath('userData'),
     temporaryDirectory: app.getPath('temp'),
-    downloadsDirectory: app.getPath('downloads'),
+    downloadsDirectory: () => app.getPath('downloads'),
   });
 
   const lazyDelegate = <T extends object>(resolve: () => T, overrides?: Partial<Record<keyof T, unknown>>): T =>

@@ -118,8 +118,9 @@ interface BrowserProfileImportOptions {
   dpapiUnprotect?: DpapiUnprotect;
   /** Test seam: the platform whose Chrome profile is read; Windows and macOS can import directly. */
   platform?: NodeJS.Platform;
-  /** Where Chrome saves its password export; watched while the guided step waits for it. */
-  downloadsDirectory?: string;
+  /** Where Chrome saves its password export; watched while the guided step waits for it. Read on the first password
+   *  import, not at start: a profile without a known Downloads folder must still start the app. */
+  downloadsDirectory?: string | (() => string);
   /** Test seam: opens Chrome on its password export page. */
   openChromeExport?: () => Promise<boolean>;
   /** Test seam: macOS Keychain access, which only macOS can provide. */
@@ -204,26 +205,43 @@ function chromeProfiles(userData: string, localState: ChromeLocalState): Browser
 
 export class BrowserProfileImportService {
   private readonly historyFile: string;
-  private readonly passwordFlow: PasswordImportFlow;
+  private passwordFlowInstance: PasswordImportFlow | undefined;
   private activeJobId = '';
 
   constructor(private readonly options: BrowserProfileImportOptions) {
     this.historyFile = join(options.userDataDirectory, 'browser-imported-history.json');
-    this.passwordFlow = new PasswordImportFlow({
-      downloadsDirectory: options.downloadsDirectory ?? join(this.home(), 'Downloads'),
+  }
+
+  /** The password import flow, made on first use. */
+  private get passwordFlow(): PasswordImportFlow {
+    this.passwordFlowInstance ??= new PasswordImportFlow({
+      downloadsDirectory: this.downloadsDirectory(),
       vault: this.vault(),
       seal: (plaintext) => safeStorage.encryptString(plaintext),
       unseal: unsealVault,
       encryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      openChrome: options.openChromeExport,
+      openChrome: this.options.openChromeExport,
     });
+    return this.passwordFlowInstance;
+  }
+
+  /** The configured Downloads folder, or the home folder's when the system knows none. */
+  private downloadsDirectory(): string {
+    const configured = this.options.downloadsDirectory;
+    const fallback = join(this.home(), 'Downloads');
+    if (typeof configured !== 'function') return configured ?? fallback;
+    try {
+      return configured() || fallback;
+    } catch {
+      return fallback;
+    }
   }
 
   /** Delete everything an import copied out of Chrome: the password vault,
    *  the history list and what earlier versions kept for the cookie import. */
   async clearImportedData(): Promise<void> {
     if (this.activeJobId) throw new Error('A browser import is running; clear its data after it finishes.');
-    this.passwordFlow.close();
+    this.passwordFlowInstance?.close();
     const root = this.options.userDataDirectory;
     // The vault's last-good copy and any damaged copy kept aside hold the same passwords.
     // Only a missing directory is empty; any other failure must not report the copies as gone.

@@ -422,3 +422,24 @@ test('a declined Keychain prompt fails only the password item', async (t) => {
   assert.equal(result.counts.passwords, 0);
   assert.match(result.errors.passwords, /Keychain access/);
 });
+
+test('a system without a known Downloads folder still creates the service, and the guided step falls back to the home one', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'easyhub-import-downloads-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let reads = 0;
+  const service = new BrowserProfileImportService({
+    userDataDirectory: join(root, 'user-data'),
+    temporaryDirectory: join(root, 'temp'),
+    homeDirectory: root,
+    platform: 'linux',
+    downloadsDirectory: () => {
+      reads += 1;
+      throw new Error("Failed to get 'downloads' path");
+    },
+  });
+  assert.equal(reads, 0, 'nothing reads the Downloads folder until a password import asks for it');
+  await service.clearImportedData();
+  assert.equal(reads, 0, 'clearing imported data does not start the password flow');
+  assert.equal(service.downloadsDirectory(), join(root, 'Downloads'));
+  assert.equal(reads, 1);
+});
