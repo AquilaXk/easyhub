@@ -1,6 +1,10 @@
 # TODO
 
-- Finish the first release v0.1.0: `runtime-v0.1.0`, `graph-v0.1.0` and `voice-runtime-v0.1.0` are public and the app release is a hidden draft. Re-run Deploy (`native=auto`, `mobile=skip`) once the last run's failures are fixed; until then installed npm packages and the Release Gate's runtime downloads 404.
+- Finish the first release v0.1.0: `runtime-v0.1.0`, `graph-v0.1.0` and `voice-runtime-v0.1.0` are public and the app release is a hidden draft. Deploy run 47527505788 (`native=auto`, `mobile=skip`) is the current attempt; if it fails, confirm each fix on its own gate leg before the next Deploy. Until the app release is public, installed npm packages and the Release Gate's runtime downloads 404.
+- Keep the push Release Gate on `main` green after the first release, so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
+- Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
+- Cache Rust builds in CI (for example sccache or a cargo target cache) for the core-build, core-tests and easyhubd legs; macOS `core-build` takes about 50 minutes and the darwin-x64 `easyhubd` build 57-70 minutes from cold.
+- Decide on a self-hosted macOS runner (this Mac, workspace on the external SSD) for the release's macOS jobs; hosted macOS queued up to 104 minutes per Deploy.
 - Add the Apple (`MAC_CERTIFICATE_*`, `APPLE_API_*`, `IOS_DIST_*`) and Firebase secrets, then ship the mobile apps with Deploy `mobile=auto`; the first release skips mobile and packages macOS unsigned.
 - Add `NPM_TOKEN` to publish the npm package.
 - Add the EasyHub Google OAuth client secrets so builds embed a Google sign-in client.
