@@ -16,3 +16,5 @@
 - Confirm on Windows that boot cleanup of the retired `antigravity-oauth` files skips junctions.
 - Offer to save a password when the user signs in on a site in the built-in browser; today only chat-typed and manually added logins reach the vault.
 - Try the guided password import on Windows and macOS with a real Chrome export (DPAPI, Keychain prompt, Downloads watcher); only fakes cover it so far.
+- Cache the verified ancestor directory in the fs path guard (`symlink_target_refusal`) so a large glob stats each parent once, not once per entry; Windows pays about 8 `lstat` calls per walked file today.
+- If `connector_accounts_suite::the_connector_instructions_list_its_accounts_before_the_servers_own` times out again on macOS, read its new panic message; a group stuck in Starting needs a startup bound on the connector group's `initialize()` wait.
