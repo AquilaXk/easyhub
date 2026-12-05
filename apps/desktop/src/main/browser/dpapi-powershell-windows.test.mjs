@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-import { readChromeLogins } from './chrome-login-data.ts';
+import { readChromeLogins, windowsChromeScheme } from './chrome-login-data.ts';
 import { createPowerShellDpapi } from './dpapi-powershell.ts';
 
 const windowsOnly = { skip: process.platform !== 'win32' && 'Windows only' };
@@ -65,9 +65,8 @@ test('a Chrome profile whose key and old passwords Windows protects is read end 
 
   const report = await readChromeLogins({
     profileDirectory: profile,
-    userDataDirectory: userData,
     workDirectory: join(root, 'work'),
-    unprotect: createPowerShellDpapi(),
+    scheme: windowsChromeScheme(userData, createPowerShellDpapi()),
   });
   assert.deepEqual(
     report.entries.map(({ username, password }) => [username, password]).sort(),
