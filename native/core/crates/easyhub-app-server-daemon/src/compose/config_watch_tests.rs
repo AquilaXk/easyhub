@@ -33,6 +33,8 @@ async fn the_hand_edit_reaches_the_core() {
     .unwrap();
     let config = core.real.config.clone();
     let mut changes = config.changes();
+    let passes = config.watch_passes();
+    let passes_before = *passes.borrow();
     // The hand edit, made after the composition returned: what the file holds (nothing yet on a fresh profile) plus one key,
     // saved in place as an editor saves it.
     let file = crate::compose_flip::config_file(&data);
@@ -54,5 +56,12 @@ async fn the_hand_edit_reaches_the_core() {
     eprintln!("[config-watch] the wait ended after {:?} (adopted: {}); the stop begins", edited.elapsed(), adopted.is_ok());
     easyhub_rt::time::timeout(Duration::from_secs(30), core.stop("config watch test")).await.expect("the core stopped within 30 seconds");
     eprintln!("[config-watch] the stop ended {:?} after the edit", edited.elapsed());
-    assert!(adopted.is_ok(), "the hand edit never reached the composed core's document: its file watch is gone");
+    // A failed wait says which step is missing: no pass of the watch (the OS never told the watch), a pass that adopted nothing (the
+    // reload), or an edit another writer overwrote (the file no longer holds the key).
+    let passed = *passes.borrow() - passes_before;
+    let on_disk = std::fs::read_to_string(&file).map_or_else(|error| format!("unreadable: {error}"), |text| text.contains("watchProbe").to_string());
+    assert!(
+        adopted.is_ok(),
+        "the hand edit never reached the composed core's document: the watch ran {passed} reload passes since the edit; the file holds the key: {on_disk}"
+    );
 }
