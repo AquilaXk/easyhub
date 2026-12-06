@@ -171,6 +171,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let released = Arc::new(AtomicBool::new(false));
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket test: loopback listener of the test
         let endpoint = StalledEndpoint { url: format!("ws://{addr}/devtools/browser/stalled"), released: released.clone() };
         let error = HtmlBrowser::launch_with_timeout(&endpoint, Duration::from_millis(100)).await.err().expect("stalled socket must time out");
         assert_eq!(error, "Timed out after 100 ms while connecting to the render browser");

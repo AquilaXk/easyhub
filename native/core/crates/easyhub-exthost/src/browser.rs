@@ -286,6 +286,7 @@ mod tests {
             .await
             .expect("stdout is discarded so large stdout writes never block endpoint startup")
             .expect("endpoint published");
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket test: loopback fake DevTools endpoint
         assert!(ws.starts_with("ws://"));
         browser.shutdown().await;
     }
