@@ -259,6 +259,8 @@ impl Entry {
     }
 }
 
+type ExitNotify = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The `process:<handle>` feeds. A feed is pumped from its process's event stream, starting at
 /// the first attach, so the first subscriber is registered before any frame exists and the
 /// process's whole retained output reaches it as live frames.
@@ -267,7 +269,7 @@ pub struct ProcessFeeds {
     scoped: Arc<dyn ScopedFeeds>,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     finished: Mutex<VecDeque<Arc<Entry>>>,
-    on_exit: OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_exit: OnceLock<ExitNotify>,
     /// The terminal lane ([`TERMINAL_LANE_FEED`]), live for the life of the core.
     lane: FramePublisher,
 }
@@ -678,11 +680,13 @@ impl ProcessFeeds {
     }
 
     /// Where the current feed of `handle` stands.
+    #[cfg(all(test, feature = "core-test", windows))]
     pub(crate) fn position_of(&self, handle: &str) -> FeedPosition {
         self.entries.lock().unwrap().get(handle).expect("the feed exists").publisher.feed.position()
     }
 
     /// Whether `handle` has a feed now.
+    #[cfg(all(test, feature = "core-test", windows))]
     pub(crate) fn has_feed(&self, handle: &str) -> bool {
         self.entries.lock().unwrap().contains_key(handle)
     }

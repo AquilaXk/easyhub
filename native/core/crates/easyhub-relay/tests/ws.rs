@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use easyhub_relay::ws::codec::{Receiver, ReceiverEvent, frame_header};
 use easyhub_relay::ws::handshake::{self, HandshakeRequest};
-use easyhub_relay::ws::{Gate, Holder, RawTap, ReadyState, Refused, ServerOptions, WebSocket, WebSocketServer, WsEvent, WsEvents};
+use easyhub_relay::ws::{Gate, Holder, RawTap, ReadyState, Refused, SendError, ServerOptions, WebSocket, WebSocketServer, WsEvent, WsEvents};
 use easyhub_rt::time::{Instant, sleep, timeout};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -995,24 +995,27 @@ async fn outbound_byte_ceiling_destroys_stalled_socket_and_fails_overflow_send()
         }
         last
     });
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     // Queue 1 MiB frames against a non-reading peer until the 2 MiB ceiling trips.
-    let mut overflow_tx = Some(tx);
-    for i in 0..8 {
-        let cb: Option<easyhub_relay::ws::FlushCallback> = if i == 7 {
-            let tx = overflow_tx.take().expect("once");
+    for _ in 0..8 {
+        let tx = tx.clone();
+        ws.send_text(
+            "a".repeat(1024 * 1024),
             Some(Box::new(move |res| {
                 let _ = tx.send(res);
-            }))
-        } else {
-            None
-        };
-        ws.send_text("a".repeat(1024 * 1024), cb);
+            })),
+        );
     }
-    let result = timeout(Duration::from_secs(5), rx).await.expect("overflow callback ran").expect("channel");
-    assert!(result.is_err(), "overflow send must fail closed");
+    drop(tx);
+    let mut results = Vec::new();
+    while let Some(res) = timeout(Duration::from_secs(5), rx.recv()).await.expect("callbacks ran") {
+        results.push(res);
+    }
+    assert_eq!(results.len(), 8);
+    assert!(results.iter().any(|res| matches!(res, Err(SendError::Destroyed))), "the overflowing frame must fail with SendError::Destroyed, got {results:?}");
     let last = timeout(Duration::from_secs(5), reader).await.expect("reader finished").expect("join");
     assert!(matches!(last, Some(WsEvent::Close { code: 1006, .. })), "stalled socket closes with 1006, got {last:?}");
+    assert_eq!(ws.ready_state(), ReadyState::Closed);
 }
 
 #[tokio::test]
@@ -1039,9 +1042,36 @@ async fn outbound_frame_ceiling_destroys_stalled_socket_and_fails_overflow_send(
         })),
     );
     let result = timeout(Duration::from_secs(5), rx).await.expect("overflow callback ran").expect("channel");
-    assert!(result.is_err(), "frame-count overflow send must fail closed");
+    assert_eq!(result, Err(SendError::Destroyed), "frame-count overflow send must fail with Destroyed");
     let last = timeout(Duration::from_secs(5), reader).await.expect("reader finished").expect("join");
     assert!(matches!(last, Some(WsEvent::Close { code: 1006, .. })), "stalled socket closes with 1006, got {last:?}");
+    assert_eq!(ws.ready_state(), ReadyState::Closed);
+}
+
+#[tokio::test]
+async fn close_on_full_outbound_queue_destroys_cleanly_without_regressing_ready_state() {
+    let options = ServerOptions { max_outbound_frames: 4, close_timeout: Duration::from_secs(30), ..ServerOptions::new(1024) };
+    let session = open_session(options, upgrade(), |_| {}).await;
+    let Session { client: _stalled_client, ws, mut events, server: _server, .. } = session;
+    let reader = tokio::spawn(async move {
+        let mut last = None;
+        while let Some(ev) = events.next().await {
+            last = Some(ev);
+        }
+        last
+    });
+    for _ in 0..4 {
+        ws.send_text("c".repeat(1024 * 1024), None);
+    }
+    assert!(ws.close(1000, b"bye").is_ok());
+    let last = timeout(Duration::from_secs(5), reader).await.expect("close on full queue destroys immediately").expect("join");
+    assert!(matches!(last, Some(WsEvent::Close { code: 1006, .. })), "expected 1006 close, got {last:?}");
+    assert_eq!(ws.ready_state(), ReadyState::Closed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ws.buffered_amount() != 0 {
+        assert!(Instant::now() < deadline, "buffered bytes must drain to 0, still {}", ws.buffered_amount());
+        sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

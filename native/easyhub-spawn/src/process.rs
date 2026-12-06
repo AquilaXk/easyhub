@@ -401,7 +401,7 @@ impl ManagedProcess {
     /// Every kill path. Whether a Windows kill took effect is decided by the
     /// job's emptiness after the root exit (run_spawn), not by this call.
     pub(crate) fn terminate(&self) {
-        let _ = self.control.terminate();
+        self.control.terminate();
     }
 
     pub(crate) fn preserve_descendants(&self) -> std::io::Result<()> {

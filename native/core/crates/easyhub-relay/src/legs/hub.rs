@@ -525,7 +525,7 @@ pub(super) fn announce_phone(hub: &Arc<Hub>, device_id: &str, conn: &Conn, timin
 /// `{"resync":"desktop-gone"}` and an older build just resyncs. `throttle` caps a notice the phone's own traffic provokes to one per
 /// second; the notice at the time the leg goes is not throttled.
 pub(super) fn signal_desktop_gone(shared: &PhoneShared, throttle: bool) {
-    if !shared.socket.is_open() {
+    if !shared.socket.is_open() || shared.socket.buffered_amount() > policy::PHONE_QUEUE_LIMIT_BYTES {
         return;
     }
     let now = Instant::now();
@@ -535,9 +535,7 @@ pub(super) fn signal_desktop_gone(shared: &PhoneShared, throttle: bool) {
     }
     *gone_at = Some(now);
     drop(gone_at);
-    if shared.socket.buffered_amount() <= policy::PHONE_QUEUE_LIMIT_BYTES {
-        shared.socket.send_text(Bytes::from_static(policy::DESKTOP_GONE_NOTICE.as_bytes()), None);
-    }
+    shared.socket.send_text(Bytes::from_static(policy::DESKTOP_GONE_NOTICE.as_bytes()), None);
 }
 
 /// The payload of one phone frame on its way up the desktop leg.

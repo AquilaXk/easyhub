@@ -1180,7 +1180,7 @@ fn publish_exit(
     // The record is kept for replay and `list`, its emptied job is not (Node keeps nothing of a child after its exit).
     proc.containment.release_if_empty();
     proc.feed.push_exit(exit);
-    inner.finished(&proc, reaped);
+    inner.finished(proc, reaped);
 }
 
 /// Waits, from the root's end, until node-pty would have raised the terminal's exit (see [`NodePtyExit`]): [`NODE_PTY_FLUSH`] without
@@ -1233,6 +1233,8 @@ async fn node_pty_end(proc: &Proc, drain: &Drain) {
     }
 }
 
+type LaunchedProcess = (SpawnedProcess, Arc<Proc>, Arc<Feed>, Option<crate::feed::Subscription>);
+
 /// Creates the process and its threads; runs on io-spawn.
 #[allow(clippy::too_many_arguments, reason = "Internal launch path threading cancellation state without extra allocation.")]
 fn launch_process(
@@ -1243,7 +1245,7 @@ fn launch_process(
     subscribe: bool,
     gone: &CancellationToken,
     abandoned: &(dyn Fn() -> bool + Sync),
-) -> Result<(SpawnedProcess, Arc<Proc>, Arc<Feed>, Option<crate::feed::Subscription>), ProcessError> {
+) -> Result<LaunchedProcess, ProcessError> {
     let launch = Launch::of(&request.command, &inner.config.default_shell);
     let env = environment(&request.env);
     if !request.cwd.as_path().is_dir() {
@@ -1324,11 +1326,11 @@ fn launch_process(
         abort_start(root);
         return Err(io_error(&error));
     }
-    if let (Some(input), Some(writer)) = (input, writer) {
-        if let Err(error) = start_writer(&proc, input, writer) {
-            abort_start(root);
-            return Err(io_error(&error));
-        }
+    if let (Some(input), Some(writer)) = (input, writer)
+        && let Err(error) = start_writer(&proc, input, writer)
+    {
+        abort_start(root);
+        return Err(io_error(&error));
     }
     let root = Arc::new(Mutex::new(Some(root)));
     let waiter = {
@@ -2347,11 +2349,10 @@ mod leftovers {
             .unwrap();
         let mut events = manager.subscribe(&handle, Some(0)).unwrap();
         let mut out = Vec::new();
-        loop {
-            match tokio::time::timeout(WAIT, events.next()).await.expect("the shell's exit is published").expect("the feed is open") {
-                ProcessEvent::Output { bytes, .. } => out.extend(bytes),
-                ProcessEvent::Exited { .. } => break,
-            }
+        while let ProcessEvent::Output { bytes, .. } =
+            tokio::time::timeout(WAIT, events.next()).await.expect("the shell's exit is published").expect("the feed is open")
+        {
+            out.extend(bytes);
         }
         let printed = String::from_utf8_lossy(&out).into_owned();
         let server: libc::pid_t = printed.split("CHILD=").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|pid| pid.parse().ok()).unwrap();

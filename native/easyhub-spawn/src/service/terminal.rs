@@ -197,7 +197,7 @@ async fn publish_sections(mut changes: mpsc::UnboundedReceiver<Change>, tabs: Ar
         match change {
             Change::Activity(id, state) => activity_changed = note_activity(&mut activity, &tabs, id, state),
             Change::Owner(change) => {
-                let owner = (!change.owner.is_empty()).then(|| SizeOwner { cols: change.cols, rows: change.rows, owner: change.owner });
+                let owner = (!change.owner.is_empty()).then_some(SizeOwner { cols: change.cols, rows: change.rows, owner: change.owner });
                 owners.insert(change.id, owner);
                 tabs_changed = true;
             }

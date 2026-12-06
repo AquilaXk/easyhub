@@ -408,12 +408,11 @@ async fn a_group_is_signalled_only_while_its_id_is_still_ours() {
             tree.root_reaped();
         }
         tree.signal_group(Signal::Kill);
-        let events = log.lock().unwrap().clone();
-        events
+        log.lock().unwrap().clone()
     };
     let row = |token: &str| json!({"pid": ROOT, "ppid": 1, "pgid": ROOT, "token": token});
     let kill = json!({"op": "kill", "target": "group", "id": ROOT, "signal": "SIGKILL"});
-    assert_eq!(signalled(false, json!([[row("anything")]])), [kill.clone()], "the root runs: the group is ours, nothing is read");
+    assert_eq!(signalled(false, json!([[row("anything")]])), std::slice::from_ref(&kill), "the root runs: the group is ours, nothing is read");
     assert_eq!(signalled(true, json!([[]])), [json!({"op": "read"}), kill.clone()], "the id is free: nobody else holds it");
     assert_eq!(signalled(true, json!([[row("rt")]])), [json!({"op": "read"}), kill], "the same process still holds it");
     assert_eq!(signalled(true, json!([[row("someone-else")]])), [json!({"op": "read"})], "another process holds the id");

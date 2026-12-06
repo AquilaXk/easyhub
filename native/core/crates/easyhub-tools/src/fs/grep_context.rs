@@ -777,6 +777,7 @@ mod tests {
 
         struct Counting;
 
+        // SAFETY: delegates all allocation methods directly to `std::alloc::System`, preserving `GlobalAlloc` invariants.
         unsafe impl GlobalAlloc for Counting {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
                 add(layout.size());

@@ -294,10 +294,10 @@ pub(super) fn settle_exit(state: &mut TaskState, status: std::io::Result<ExitSta
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
-                if state.signal.is_none() {
-                    if let Some(signal) = exit.signal() {
-                        state.signal = Some(signal_name(signal));
-                    }
+                if state.signal.is_none()
+                    && let Some(signal) = exit.signal()
+                {
+                    state.signal = Some(signal_name(signal));
                 }
             }
             if state.timed_out {

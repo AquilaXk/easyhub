@@ -193,6 +193,7 @@ fn a_replay_reads_the_lane_queue_bound_from_the_environment_again() {
     assert_eq!(process_lane_settings()(&key).max_queue, 7, "read once per process");
     easyhub_ai::reset_process_state();
     assert_eq!(process_lane_settings()(&key).max_queue, 9, "a replay's process reads the environment it starts with");
+    // SAFETY: this test's process (nextest runs each test in its own) has no other thread reading the environment.
     unsafe { std::env::remove_var(NAME) };
 }
 

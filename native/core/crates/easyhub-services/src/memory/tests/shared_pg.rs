@@ -67,6 +67,7 @@ fn job_forbids_breakaway() -> bool {
     // nextest 0.9.151 / nextest-runner 0.129.0 create_job() sets BREAKAWAY_OK.
     // Other runners can forbid it. Only a positively identified job restriction
     // selects the old owned-cluster path; query/spawn/auth/database failures remain errors.
+    // SAFETY: Win32 job queries use valid local out-pointers (`&mut in_job`, `&mut limits`) with exact byte size.
     unsafe {
         let mut in_job = 0;
         assert_ne!(IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job), 0, "query current job: {}", std::io::Error::last_os_error());

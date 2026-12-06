@@ -1014,6 +1014,7 @@ mod tests {
         #[cfg(unix)]
         {
             let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: `c` is a NUL-terminated path in this test's temporary directory; `mkfifo` creates a 0600 FIFO.
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert!(matches!(s.locate_file(id).unwrap(), Some(Located::Special(_))));
             assert!(s.resolve_file(id).unwrap().is_none());

@@ -1093,8 +1093,9 @@ async fn subscribe_output_notifies_on_output_and_exit() {
 #[test]
 fn the_replay_window_holds_200000_units_at_its_boundary() {
     const EMOJI: &str = "\u{1F600}";
+    type ReplayBoundaryCase<'a> = (&'a str, Vec<Vec<(&'a str, usize)>>, usize, [u64; 4], [u64; 4], u64, bool);
     // (case, chunks as (text, repeat), units in the window, its first and last four units, cursor, whether it was trimmed)
-    let cases: [(&str, Vec<Vec<(&str, usize)>>, usize, [u64; 4], [u64; 4], u64, bool); 6] = [
+    let cases: [ReplayBoundaryCase<'_>; 6] = [
         ("exactly full", vec![vec![("a", 199_999)], vec![("b", 1)]], 200_000, [97, 97, 97, 97], [97, 97, 97, 98], 200_000, false),
         ("one unit over", vec![vec![("a", 200_000)], vec![("b", 1)]], 200_000, [97, 97, 97, 97], [97, 97, 97, 98], 200_001, true),
         ("cut inside a non-BMP character, one chunk", vec![vec![(EMOJI, 1), ("a", 199_999)]], 200_000, [0xDE00, 97, 97, 97], [97, 97, 97, 97], 200_001, true),

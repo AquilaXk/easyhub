@@ -238,6 +238,7 @@ struct Core {
     close_frame_received: bool,
     /// A receiver error was emitted (`_receiver._writableState.errorEmitted`).
     errored: bool,
+    finished: bool,
     close_code: Option<u16>,
     close_message: Bytes,
     close_timer: Option<JoinHandle<()>>,
@@ -274,6 +275,11 @@ impl Inner {
         self.ready.store(state as u8, Ordering::SeqCst);
     }
 
+    /// Moves `Open -> Closing` without ever regressing `Closed -> Closing`.
+    fn transition_to_closing(&self) {
+        let _ = self.ready.compare_exchange(ReadyState::Open as u8, ReadyState::Closing as u8, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
     fn destroy(&self) {
         self.destroy.send_replace(true);
     }
@@ -302,14 +308,14 @@ impl Inner {
         let (head, head_len) = frame_header(opcode, true, payload.len());
         let size = head_len + payload.len();
         if !try_reserve_count(&self.queued_frames, self.max_outbound_frames) {
-            self.set_ready(ReadyState::Closing);
+            self.transition_to_closing();
             self.destroy();
             Self::fail_later(on_flushed, SendError::Destroyed);
             return false;
         }
         if !try_reserve_bytes(&self.buffered, size, self.max_outbound_bytes) {
             self.queued_frames.fetch_sub(1, Ordering::SeqCst);
-            self.set_ready(ReadyState::Closing);
+            self.transition_to_closing();
             self.destroy();
             Self::fail_later(on_flushed, SendError::Destroyed);
             return false;
@@ -362,7 +368,7 @@ impl Inner {
         }
         let payload = close_payload(code, reason)?;
         let socket = Arc::clone(self);
-        self.enqueue(
+        if !self.enqueue(
             OP_CLOSE,
             Bytes::from(payload),
             Some(Box::new(move |result| {
@@ -379,15 +385,20 @@ impl Inner {
                 }
             })),
             false,
-        );
-        self.set_ready(ReadyState::Closing);
+        ) {
+            return Ok(());
+        }
+        self.transition_to_closing();
         let socket = Arc::clone(self);
         let timeout = self.close_timeout;
         let timer = tokio::spawn(async move {
             easyhub_rt::time::sleep(timeout).await;
             socket.destroy();
         });
-        if let Some(previous) = lock(&self.core).close_timer.replace(timer) {
+        let mut core = lock(&self.core);
+        if core.finished {
+            timer.abort();
+        } else if let Some(previous) = core.close_timer.replace(timer) {
             previous.abort();
         }
         Ok(())
@@ -459,6 +470,7 @@ impl Inner {
         self.destroy();
         let (code, reason) = {
             let mut core = lock(&self.core);
+            core.finished = true;
             if let Some(timer) = core.close_timer.take() {
                 timer.abort();
             }

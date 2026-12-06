@@ -571,7 +571,13 @@ impl<R: Reader, S: Signals, C: Clock> Tree<R, S, C> {
             tracker.absorb_shutdown(&table, false, &self.reader);
             tracker.shutdown_tracked.iter().filter(|identity| table.row(identity.pid).relation(identity) == Relation::Same).cloned().collect::<Vec<_>>()
         };
-        targets.iter().fold(false, |due, target| self.signals.kill_identified(target) != Signalled::Gone || due)
+        let mut due = false;
+        for target in &targets {
+            if self.signals.kill_identified(target) != Signalled::Gone {
+                due = true;
+            }
+        }
+        due
     }
 
     /// A tree kill of the group while the command still runs, or while the group is still ours. The
@@ -649,7 +655,13 @@ impl<R: Reader, S: Signals, C: Clock> Tree<R, S, C> {
     #[cfg(unix)]
     pub(crate) fn terminate_kept(&self) -> bool {
         let kept: Vec<Identity> = self.tracker().shutdown_tracked.iter().cloned().collect();
-        kept.iter().fold(false, |sent, identity| self.signals.term_identified(identity) == Signalled::Sent || sent)
+        let mut sent = false;
+        for identity in &kept {
+            if self.signals.term_identified(identity) == Signalled::Sent {
+                sent = true;
+            }
+        }
+        sent
     }
 
     /// `killShellDescendants`: ends the group while it is still ours, then the verified identities

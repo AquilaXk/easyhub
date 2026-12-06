@@ -43,6 +43,7 @@ fn grow(bytes: usize) {
     PEAK.fetch_max(now, Ordering::Relaxed);
 }
 
+// SAFETY: delegates all allocation methods directly to `std::alloc::System`, preserving `GlobalAlloc` invariants.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         grow(l.size());

@@ -261,10 +261,10 @@ fn join_drained_pumps(pumps: [Pump; 2]) {
         thread::sleep(Duration::from_millis(10));
     }
     for (done, thread) in pumps {
-        if done.load(Ordering::Acquire) {
-            if let Some(thread) = thread {
-                let _ = thread.join();
-            }
+        if done.load(Ordering::Acquire)
+            && let Some(thread) = thread
+        {
+            let _ = thread.join();
         }
     }
 }

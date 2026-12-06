@@ -133,6 +133,11 @@ pub type Published = tokio::sync::oneshot::Receiver<()>;
 /// How the relay feed's pump tells a tab where it is; what it returns is a publication the pump waits for before it goes on.
 pub type PumpTell = Arc<dyn Fn(PumpPoint) -> Option<Published> + Send + Sync>;
 
+pub type OnSpawnHook = Arc<dyn Fn(SpawnedTerminal<'_>) + Send + Sync>;
+pub type OnDisposeHook = Arc<dyn Fn(&str, &TerminalId) + Send + Sync>;
+#[cfg(feature = "core-test")]
+pub type GateWaitingHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct TerminalConfig {
     /// EasyHub's own directory for shell startup files; without it only file-less integrations
     /// (PowerShell, cmd) apply.
@@ -144,9 +149,9 @@ pub struct TerminalConfig {
     pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub events: Arc<dyn TerminalEvents>,
     /// Told of each terminal a spawn made, once and before its tab is listed (see [`SpawnedTerminal`]).
-    pub on_spawn: Option<Arc<dyn Fn(SpawnedTerminal<'_>) + Send + Sync>>,
+    pub on_spawn: Option<OnSpawnHook>,
     /// Told of each terminal a disposal ended (by whoever disposed it), once its tab is out of the list and its process is ended.
-    pub on_dispose: Option<Arc<dyn Fn(&str, &TerminalId) + Send + Sync>>,
+    pub on_dispose: Option<OnDisposeHook>,
     /// Tests only: tabs run over pipes, not a PTY (which adds sequences of its own), so the bytes a scripted child writes are
     /// exactly the bytes the replay window holds. See `crate::scripted`.
     #[cfg(feature = "core-test")]
@@ -154,7 +159,7 @@ pub struct TerminalConfig {
     /// Tests only: told the id whose claim gate a caller found taken, just before it waits for it. A test holds an
     /// announcement under the gate and waits for this signal, so "the call waits for the gate" is an event, not a quiet period.
     #[cfg(feature = "core-test")]
-    pub gate_waiting: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub gate_waiting: Option<GateWaitingHook>,
     /// The manual lease clock (see [`LeaseClockSetting`]); [`TerminalConfig::new`] takes it from the environment.
     #[cfg(feature = "lease-clock")]
     pub lease_clock: Option<LeaseClockSetting>,
@@ -749,20 +754,16 @@ impl TerminalTabs {
         };
         #[allow(unused_mut)]
         let mut spawn = spawn;
-        #[allow(unused_mut)]
-        let mut options = SpawnOptions {
+        let options = SpawnOptions {
             ring_bytes: Some(self.config.replay_limit),
             replays_after_exit: true,
             filter: Some(Box::new(TabFilter::new(Arc::clone(&tab)))),
             on_exit: Some(on_exit),
             // The tab's exit comes when Node's node-pty raised it, on this runtime's clock.
             node_pty_exit: Some(NodePtyExit { runtime: tokio::runtime::Handle::current() }),
-            ..SpawnOptions::default()
+            #[cfg(feature = "scripted-shell")]
+            scripted_frames: crate::scripted::in_place_of(&mut spawn),
         };
-        #[cfg(feature = "scripted-shell")]
-        {
-            options.scripted_frames = crate::scripted::in_place_of(&mut spawn);
-        }
         let (_, output) = self.manager.spawn_with_output(spawn, options).await.map_err(TerminalError::Process)?;
         if tab.output.set(Arc::clone(&output)).is_err() {
             unreachable!("a new tab's output is set by its own spawn only");

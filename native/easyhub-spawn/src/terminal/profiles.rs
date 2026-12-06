@@ -103,7 +103,7 @@ async fn wsl_distributions(manager: &LocalProcessManager, wsl: &Path, cwd: &Path
             }
         }
     }
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
     String::from_utf16_lossy(&units)
         .split(['\r', '\n'])
         .map(|line| easyhub_js::js_trim(&line.replace('\0', "")).to_owned())
@@ -176,10 +176,10 @@ fn git_bash() -> Option<PathBuf> {
             git_dirs.push(dir);
         }
     };
-    if let Some(git) = find_on_path("git.exe") {
-        if let Some(root) = git.parent().and_then(Path::parent).and_then(Path::parent) {
-            add(root.to_path_buf());
-        }
+    if let Some(git) = find_on_path("git.exe")
+        && let Some(root) = git.parent().and_then(Path::parent).and_then(Path::parent)
+    {
+        add(root.to_path_buf());
     }
     for root in [env_var("ProgramW6432"), env_var("ProgramFiles"), env_var("ProgramFiles(x86)")].into_iter().flatten() {
         add(PathBuf::from(root));

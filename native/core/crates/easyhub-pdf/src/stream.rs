@@ -257,12 +257,10 @@ impl PdfStream {
             let length = if i == 0 { Some(raw.len()) } else { None };
             match filters.decode(&spec.name, &bytes, spec.params.as_deref(), length, max_output) {
                 Ok(Some(out)) => {
-                    check_limit(out.len(), max_output)?;
                     bytes = Cow::Owned(out);
                 }
                 Ok(None) => {
                     tracing::warn!("Filter \"{}\" is not supported.", spec.name);
-                    check_limit(bytes.len(), max_output)?;
                 }
                 Err(e) if e.is_fatal() => return Err(e),
                 Err(e) => {
@@ -316,5 +314,29 @@ mod tests {
         let guard = Guard::new(None, Budget { max_bytes: 10, ..Budget::default() });
         let out = stream.decode(&CodecFilters, &guard).expect("decoded output fits budget");
         assert_eq!(out, b"ABCDEFGH");
+    }
+
+    #[test]
+    fn oversized_raw_stream_with_missing_crypt_cipher_still_enforces_budget() {
+        let chain = vec![FilterSpec { name: "Crypt".to_owned(), params: None }];
+        let raw = ByteStream::from_vec(vec![b'y'; 256]);
+        let stream = PdfStream::new(Arc::new(Dict::new()), &raw, chain, None, false, false);
+        let guard = Guard::new(None, Budget { max_bytes: 64, ..Budget::default() });
+        let err = stream.decode(&CodecFilters, &guard).expect_err("Crypt without cipher must still enforce budget");
+        assert!(matches!(err, PdfError::ResourceLimit(_)), "expected ResourceLimit, got {err:?}");
+    }
+
+    #[test]
+    fn parser_rejects_filter_array_exceeding_max_chain_len() {
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+
+        let filters = "/FlateDecode ".repeat(MAX_FILTER_CHAIN_LEN + 1);
+        let pdf_obj = format!("<< /Length 3 /Filter [ {filters}] >>\nstream\nabc\nendstream");
+        let guard = Guard::new(None, Budget::default());
+        let stream = ByteStream::from_vec(pdf_obj.into_bytes());
+        let mut parser = Parser::new(Lexer::new(stream, guard), None, true, false).expect("parser init");
+        let err = parser.get_obj(None).expect_err("oversized /Filter array must fail in parser");
+        assert!(matches!(err, PdfError::ResourceLimit(_)), "expected ResourceLimit, got {err:?}");
     }
 }

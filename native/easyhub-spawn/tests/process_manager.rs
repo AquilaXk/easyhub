@@ -835,6 +835,23 @@ fn scoped(h: &easyhub_protocol::ProcessHandle, scope: &std::sync::Arc<TestScope>
     SpawnRequest { owner, ..request(h, long_sleep()) }
 }
 
+fn hold_scope_lock(scope: &std::sync::Arc<TestScope>) -> (std::sync::mpsc::Sender<bool>, std::thread::JoinHandle<()>) {
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let scope = std::sync::Arc::clone(scope);
+    let holder = std::thread::spawn(move || {
+        let mut state = scope.state.lock().unwrap();
+        let _ = locked_tx.send(());
+        if let Ok(revoke) = release_rx.recv()
+            && revoke
+        {
+            state.0 = true;
+        }
+    });
+    locked_rx.recv().unwrap();
+    (release_tx, holder)
+}
+
 /// A launch queued before its scope's revocation and reaching its creation while the revocation holds the scope is refused when the
 /// revocation completes: nothing is created. The revocation is held with the scope's own lock (a barrier), not timed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -843,14 +860,13 @@ async fn a_queued_helper_launch_whose_scope_is_revoked_meanwhile_creates_nothing
     let scope = std::sync::Arc::new(TestScope::default());
     let (told, asked) = std::sync::mpsc::channel();
     *scope.asked.lock().unwrap() = Some(told);
-    let revoking = scope.state.lock().unwrap();
+    let (release_lock, holder) = hold_scope_lock(&scope);
     let h = handle("revoked-meanwhile");
     let (manager, request) = (m.clone(), scoped(&h, &scope));
     let launch = tokio::spawn(async move { manager.spawn(request).await });
     tokio::task::spawn_blocking(move || asked.recv()).await.unwrap().expect("the launch asked for its commit");
-    let mut revoking = revoking;
-    revoking.0 = true;
-    drop(revoking);
+    release_lock.send(true).unwrap();
+    tokio::task::spawn_blocking(move || holder.join().unwrap()).await.unwrap();
     assert_eq!(launch.await.unwrap(), Err(ProcessError::Revoked));
     assert!(m.info(&h).is_err(), "no process was created");
     assert!(scope.state.lock().unwrap().1.is_empty());
@@ -899,13 +915,14 @@ async fn shutdown_reaps_its_own_children_and_closes_admission() {
     let scope = std::sync::Arc::new(TestScope::default());
     let (told, asked) = std::sync::mpsc::channel();
     *scope.asked.lock().unwrap() = Some(told);
-    let hold = scope.state.lock().unwrap();
+    let (release_lock, holder) = hold_scope_lock(&scope);
     let (manager, req) = (m.clone(), scoped(&queued, &scope));
     let launch = tokio::spawn(async move { manager.spawn(req).await });
     tokio::task::spawn_blocking(move || asked.recv_timeout(WAIT)).await.unwrap().unwrap();
     let mut stop = Box::pin(m.shutdown());
     let pending = poll_once(&mut stop).await.is_pending();
-    drop(hold);
+    release_lock.send(false).unwrap();
+    tokio::task::spawn_blocking(move || holder.join().unwrap()).await.unwrap();
 
     let launched = tokio::time::timeout(WAIT, launch).await.unwrap().unwrap();
     let stopped = tokio::time::timeout(WAIT, stop).await.unwrap();

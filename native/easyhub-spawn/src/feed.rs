@@ -217,10 +217,10 @@ impl Feed {
             state.parked += 1;
             state = self.gate.wait(state).unwrap_or_else(|e| e.into_inner());
             state.parked -= 1;
-            if state.parked == 0 {
-                if let Some(since) = state.parked_since.take() {
-                    state.parked_before += since.elapsed();
-                }
+            if state.parked == 0
+                && let Some(since) = state.parked_since.take()
+            {
+                state.parked_before += since.elapsed();
             }
             #[cfg(feature = "core-test")]
             {

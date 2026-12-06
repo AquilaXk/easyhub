@@ -32,6 +32,9 @@ pub(super) struct ManualLeaseClock {
 
 /// Per tab id, the connections claiming its size, oldest claim first; the newest claim owns.
 /// Claims belong to the id, not to a running process (Node's `sizeClaims`): a claim made before
+#[cfg(feature = "core-test")]
+type GateWaitingHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// the tab exists stands, and only a dispose forgets it.
 pub(super) struct Claims {
     pub(super) map: Mutex<HashMap<String, Vec<SizeClaim>>>,
@@ -45,7 +48,7 @@ pub(super) struct Claims {
     #[cfg(feature = "lease-clock")]
     pub(super) manual: Option<ManualLeaseClock>,
     #[cfg(feature = "core-test")]
-    pub(super) gate_waiting: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(super) gate_waiting: Option<GateWaitingHook>,
 }
 
 /// How many ids one connection may hold a size claim on at once. Node bounds nothing (`sizeClaims`, terminal-manager.ts:455): a

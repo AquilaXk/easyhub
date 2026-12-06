@@ -489,13 +489,13 @@ pub struct Container {
 /// nested ones of the same name; an empty element (`<tag/>`) is not a container, and `None` is an unclosed one.
 pub fn container_inner(xml: &str, tag: &str, from: usize) -> Option<Container> {
     let t = tag_pattern(tag);
-    let opener = compiled(&format!(r"<{t}(?:\s[^>]*?)?(/?)>"), "g");
+    let opener = compiled(&format!(r"<{t}(?:\s[^<>]*?)?(/?)>"), "g");
     let rest = xml.get(from..)?;
     let open_end = {
         let open = opener.captures_iter(rest).find(|found| found.get(1) != Some("/"))?;
         from + open.range().end
     };
-    let scanner = compiled(&format!(r"<{t}(?:\s[^>]*?)?(/?)>|</{t}>"), "g");
+    let scanner = compiled(&format!(r"<{t}(?:\s[^<>]*?)?(/?)>|</{t}>"), "g");
     let mut depth = 1_usize;
     for found in scanner.captures_iter(&xml[open_end..]) {
         let range = found.range();
@@ -749,11 +749,23 @@ mod tests {
 
     #[test]
     fn deeply_nested_xml_fails_closed_at_depth_limit() {
-        let depth = MAX_XML_NESTING_DEPTH + 10;
+        let exact_open = "<w:p>".repeat(MAX_XML_NESTING_DEPTH);
+        let exact_close = "</w:p>".repeat(MAX_XML_NESTING_DEPTH);
+        let at_limit = format!("{exact_open}ok{exact_close}");
+        assert_eq!(top_level_elements(&at_limit, &["w:p"]).len(), 1);
+        assert!(container_inner(&at_limit, "w:p", 0).is_some());
+
+        let depth = MAX_XML_NESTING_DEPTH + 1;
         let open = "<w:p>".repeat(depth);
         let close = "</w:p>".repeat(depth);
         let hostile = format!("{open}text{close}");
         assert!(top_level_elements(&hostile, &["w:p"]).is_empty());
+        assert!(container_inner(&hostile, "w:p", 0).is_none());
+    }
+
+    #[test]
+    fn unclosed_opening_tags_do_not_backtrack_quadratically() {
+        let hostile = "<w:p ".repeat(20_000);
         assert!(container_inner(&hostile, "w:p", 0).is_none());
     }
 

@@ -476,7 +476,7 @@ impl TaskRegistry {
 
     /// Asks the publisher for one wake-up at the earliest moment a shown finished row ages out.
     fn reschedule(&self, inner: &mut Inner) {
-        let next = self.visible_done(inner).into_iter().filter_map(|r| Self::expires_at(r)).min();
+        let next = self.visible_done(inner).into_iter().filter_map(Self::expires_at).min();
         if next != inner.scheduled {
             inner.scheduled = next;
             if let Some(at) = next {
