@@ -277,7 +277,7 @@ pub struct FsError {
     pub kind: FsErrorKind,
     pub path: Option<AbsPath>,
     /// The failing step of a write; `None` for every other failure.
-    pub step: Option<FsStep>,
+    pub step: Option<Box<FsStep>>,
 }
 
 impl FsError {
@@ -286,7 +286,7 @@ impl FsError {
     }
 
     pub fn at(mut self, step: FsStep) -> Self {
-        self.step = Some(step);
+        self.step = Some(Box::new(step));
         self
     }
 }
@@ -409,5 +409,16 @@ pub trait FileService: Send + Sync {
     /// `search_text`. Implementations may send one total per file instead of individual matches.
     fn search_summary(&self, lane: MaintenanceIo, request: SearchRequest) -> Box<dyn EventSource<Result<SearchMatch, FsError>>> {
         self.search_text(lane, request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FsError;
+
+    #[test]
+    fn fs_error_stays_compact_across_platforms() {
+        // Keep well below clippy::result_large_err's 128-byte threshold on both Unix and Windows.
+        assert!(std::mem::size_of::<FsError>() <= 88, "FsError grew to {} bytes", std::mem::size_of::<FsError>());
     }
 }
