@@ -8,6 +8,8 @@ export interface SavedPc {
   deviceId: string;
   name: string;
   lastConnectedAt: number;
+  /** Once this PC negotiates directional E2EE transport, pin it so legacy downgrades are refused. */
+  transportPinned?: boolean;
 }
 
 export function readSavedPcs(raw?: string | null): SavedPc[] {
@@ -22,6 +24,7 @@ export function readSavedPcs(raw?: string | null): SavedPc[] {
         deviceId: row.deviceId.toLowerCase(),
         name: typeof row.name === 'string' ? row.name.slice(0, 80) : '',
         lastConnectedAt: Number.isFinite(row.lastConnectedAt) ? Number(row.lastConnectedAt) : 0,
+        ...(row.transportPinned === true ? { transportPinned: true } : {}),
       });
     }
     return pcs.slice(0, MAX_SAVED);
@@ -33,8 +36,37 @@ export function readSavedPcs(raw?: string | null): SavedPc[] {
 /** Remember (or refresh) a PC; the newest is first. */
 export function rememberPc(list: SavedPc[], pc: SavedPc): SavedPc[] {
   const existing = list.find((entry) => entry.deviceId === pc.deviceId);
-  const merged = { ...pc, name: pc.name || existing?.name || '' };
+  const pinned = existing?.transportPinned === true || pc.transportPinned === true;
+  const merged: SavedPc = {
+    ...pc,
+    name: pc.name || existing?.name || '',
+    ...(pinned ? { transportPinned: true } : {}),
+  };
   return [merged, ...list.filter((entry) => entry.deviceId !== pc.deviceId)].slice(0, MAX_SAVED);
+}
+
+/** Whether this PC previously negotiated directional E2EE transport and refuses legacy downgrades. */
+export function isPcTransportPinned(deviceId: string): boolean {
+  if (!deviceId) return false;
+  const normalized = deviceId.toLowerCase();
+  return readSavedPcs().some((pc) => pc.deviceId === normalized && pc.transportPinned === true);
+}
+
+/** Permanently pin a PC to directional E2EE transport once negotiated. */
+export function pinPcTransport(deviceId: string): void {
+  if (!deviceId || !ROUTE_ID.test(deviceId)) return;
+  const normalized = deviceId.toLowerCase();
+  const list = readSavedPcs();
+  const existing = list.find((pc) => pc.deviceId === normalized);
+  if (existing?.transportPinned === true) return;
+  const next = existing
+    ? list.map((pc) => (pc.deviceId === normalized ? { ...pc, transportPinned: true } : pc))
+    : rememberPc(list, { deviceId: normalized, name: '', lastConnectedAt: Date.now(), transportPinned: true });
+  try {
+    localStorage.setItem(SAVED_PCS_KEY, JSON.stringify(next));
+  } catch {
+    /* private storage */
+  }
 }
 
 /** Store the name a PC announced after authenticating, replacing an empty or

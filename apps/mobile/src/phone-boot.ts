@@ -17,7 +17,12 @@ import {
 import { connectionTimeline, type ConnectionTimeline } from '../../desktop/src/renderer/remote-connection-timeline.ts';
 import { setRemoteHostName, setRemoteHostOpenAccess } from '../../desktop/src/renderer/remote-host-access-state.ts';
 import { publishMediaKey, revokeMediaKey } from '../../desktop/src/renderer/remote-media-lane.ts';
-import { currentDeviceId, savePcName } from '../../desktop/src/renderer/remote-saved-pcs.ts';
+import {
+  currentDeviceId,
+  isPcTransportPinned,
+  pinPcTransport,
+  savePcName,
+} from '../../desktop/src/renderer/remote-saved-pcs.ts';
 import type { SendLink } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
 import {
   NATIVE_BACKGROUND_EVENT,
@@ -432,6 +437,10 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         if (generation === pairingGeneration) dialLink = link;
       },
       ...(env.webrtc ? { webrtc: env.webrtc } : {}),
+      minimumMode: () => (isPcTransportPinned(ctx.deviceId) ? 'transport' : 'legacy'),
+      transportNegotiated: (enabled) => {
+        if (enabled) pinPcTransport(ctx.deviceId);
+      },
       ...(env.now ? { now: env.now } : {}),
       random,
       signal: controller.signal,

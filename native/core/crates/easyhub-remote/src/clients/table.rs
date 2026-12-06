@@ -7,7 +7,10 @@ use serde_json::{Map, Value, json};
 
 use std::sync::Arc;
 
-use crate::e2ee::{Challenge, Channel, E2eeError, PairingMaterial, Sealed, ServerIdentity, Wire, accept_client_hello, is_hello};
+use crate::e2ee::{
+    AcceptHelloPolicy, Challenge, Channel, E2eeError, MinimumSecurityMode, PairingMaterial, Sealed, ServerIdentity, Wire, accept_client_hello_with_policy,
+    is_hello,
+};
 use crate::leg::frame::Payload;
 use crate::transport::coordinator::EndReason;
 use crate::transport::session::TransportSession;
@@ -149,9 +152,18 @@ pub struct ReadyContext<'a> {
 pub struct ClientTable {
     clients: HashMap<String, Client>,
     next_generation: u64,
+    minimum_mode: MinimumSecurityMode,
 }
 
 impl ClientTable {
+    pub fn set_minimum_mode(&mut self, mode: MinimumSecurityMode) {
+        self.minimum_mode = mode;
+    }
+
+    pub fn minimum_mode(&self) -> MinimumSecurityMode {
+        self.minimum_mode
+    }
+
     pub fn len(&self) -> usize {
         self.clients.len()
     }
@@ -304,11 +316,12 @@ impl ClientTable {
     }
 
     pub fn receive(&mut self, identity: &ServerIdentity, client_id: &str, payload: &Payload, ready: &ReadyContext<'_>) -> Received {
+        let minimum_mode = self.minimum_mode;
         let Some(client) = self.clients.get_mut(client_id) else { return Received::Dropped };
         let channel = match &mut client.link {
             Link::Pending => {
                 return match payload {
-                    Payload::Text(text) => handshake(identity, client, text, ready),
+                    Payload::Text(text) => handshake(identity, client, text, ready, minimum_mode),
                     Payload::Binary(_) => Received::Dropped,
                 };
             }
@@ -342,15 +355,17 @@ impl ClientTable {
     }
 }
 
-fn handshake(identity: &ServerIdentity, client: &mut Client, text: &str, ready: &ReadyContext<'_>) -> Received {
+fn handshake(identity: &ServerIdentity, client: &mut Client, text: &str, ready: &ReadyContext<'_>, minimum_mode: MinimumSecurityMode) -> Received {
     let Ok(hello) = serde_json::from_str::<Value>(text) else { return Received::Dropped };
     if !is_hello(&hello) || hello["challenge"] != client.challenge.challenge() {
         // A hello for a challenge this leg never sent answers the previous leg's: a race, not a
         // failed authentication.
         return Received::Dropped;
     }
-    let Ok(mut channel) = accept_client_hello(identity, &client.challenge, &hello) else {
-        return Received::Close("relay encryption authentication failed");
+    let mut channel = match accept_client_hello_with_policy(identity, &client.challenge, &hello, AcceptHelloPolicy { minimum_mode }) {
+        Ok(channel) => channel,
+        Err(E2eeError::DowngradeRejected) => return Received::Close("relay encryption mode downgraded"),
+        Err(_) => return Received::Close("relay encryption authentication failed"),
     };
     let mut message = Map::new();
     message.insert("type".into(), json!("e2ee-ready"));

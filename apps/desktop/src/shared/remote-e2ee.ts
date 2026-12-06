@@ -1,12 +1,25 @@
-import { packPlaintext, relayE2EECompressionSupported, unpackPlaintext } from './remote-e2ee-compression';
+import {
+  MAX_E2EE_PLAINTEXT_BYTES,
+  packPlaintext,
+  relayE2EECompressionSupported,
+  unpackPlaintext,
+} from './remote-e2ee-compression';
 export { relayE2EECompressionSupported } from './remote-e2ee-compression';
 
 const E2EE_VERSION = 1 as const;
 const E2EE_CONTEXT = 'easyhub-relay-e2ee-v1';
 const E2EE_BINARY_MAGIC = new Uint8Array([0x4d, 0x58, 0x45, 0x01]);
 const E2EE_BINARY_HEADER_BYTES = 24;
+// WHY: AES-256-GCM authentication tag is fixed at 16 bytes.
+const E2EE_GCM_TAG_BYTES = 16;
+// WHY: Fixed JSON envelope overhead around base64url ciphertext in an `e2ee-box` text frame, with whitespace headroom.
+const E2EE_TEXT_BOX_ENVELOPE_HEADROOM_BYTES = 256;
+// WHY: Pairing and Web Push sealed JSON payloads are under 300 bytes (~400 base64url chars); capping at 4 KiB blocks pre-decrypt DoS.
+export const RELAY_E2EE_MAX_SEALED_BOX_CIPHERTEXT_B64_LEN = 4096;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+export type RelayE2EEMinimumMode = 'legacy' | 'transport';
 
 export interface RelayE2EEPairingMaterial {
   version: typeof E2EE_VERSION;
@@ -409,7 +422,18 @@ const E2EE_CONTROL_MAGIC = new Uint8Array([0x4d, 0x58, 0x43, 0x01]);
  *  `splitRemoteTransportPayload`. */
 export const RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES = 1024 * 1024;
 export const RELAY_E2EE_TRANSPORT_MAX_BOX_BYTES =
-  E2EE_BINARY_HEADER_BYTES + RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES + 16;
+  E2EE_BINARY_HEADER_BYTES + RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES + E2EE_GCM_TAG_BYTES;
+// WHY: Legacy frames cap plaintext at MAX_E2EE_PLAINTEXT_BYTES (64 MiB), so ciphertext cannot exceed plaintext + 16-byte GCM tag.
+export const RELAY_E2EE_LEGACY_MAX_CIPHERTEXT_BYTES = MAX_E2EE_PLAINTEXT_BYTES + E2EE_GCM_TAG_BYTES;
+export const RELAY_E2EE_LEGACY_MAX_BOX_BYTES = E2EE_BINARY_HEADER_BYTES + RELAY_E2EE_LEGACY_MAX_CIPHERTEXT_BYTES;
+// COUPLING: Must equal REMOTE_TRANSPORT_MAX_CONTROL_BOX_BYTES in shared/remote-transport.ts (65_461).
+export const RELAY_E2EE_CONTROL_MAX_BOX_BYTES = 64 * 1024 - 6 - 64 - 5;
+export const RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES =
+  RELAY_E2EE_CONTROL_MAX_BOX_BYTES - E2EE_BINARY_HEADER_BYTES - E2EE_GCM_TAG_BYTES;
+
+function maxBase64UrlLength(rawBytes: number): number {
+  return Math.ceil((rawBytes * 4) / 3);
+}
 
 function transportInfo(
   domain: RelayE2EEDomain,
@@ -593,6 +617,16 @@ export class RelayE2EEChannel {
 
   decryptJson(raw: unknown): Promise<unknown> {
     const turn = runInTurn(this.receiveQueue, async (): Promise<unknown> => {
+      const maxBoxBytes = this.transport ? RELAY_E2EE_TRANSPORT_MAX_BOX_BYTES : RELAY_E2EE_LEGACY_MAX_BOX_BYTES;
+      const maxCiphertextBytes = maxBoxBytes - E2EE_BINARY_HEADER_BYTES;
+      const maxCiphertextB64 = maxBase64UrlLength(maxCiphertextBytes);
+      if (typeof raw === 'string' && raw.length > maxCiphertextB64 + E2EE_TEXT_BOX_ENVELOPE_HEADROOM_BYTES) {
+        throw new Error('Relay encrypted frame exceeds its bound.');
+      }
+      const rawBytes = binaryBytes(raw);
+      if (rawBytes && rawBytes.byteLength > maxBoxBytes) {
+        throw new Error('Relay encrypted frame exceeds its bound.');
+      }
       const binary = decodeBinaryBox(raw);
       let sequence: number;
       let nonce: Uint8Array;
@@ -603,6 +637,11 @@ export class RelayE2EEChannel {
         ciphertext = binary.ciphertext;
       } else {
         const parsed = typeof raw === 'string' ? (JSON.parse(raw) as unknown) : raw;
+        const candidateCiphertext =
+          parsed && typeof parsed === 'object' ? (parsed as { ciphertext?: unknown }).ciphertext : undefined;
+        if (typeof candidateCiphertext === 'string' && candidateCiphertext.length > maxCiphertextB64) {
+          throw new Error('Relay encrypted frame exceeds its bound.');
+        }
         if (!isBox(parsed)) throw new Error('Expected an encrypted relay frame.');
         sequence = parsed.sequence;
         nonce = base64UrlDecode(parsed.nonce);
@@ -610,8 +649,10 @@ export class RelayE2EEChannel {
       }
       if (sequence <= this.receiveSequence) throw new Error('Rejected replayed relay frame.');
       if (nonce.byteLength !== 12) throw new Error('Invalid relay frame nonce.');
-      if (this.transport && ciphertext.byteLength > RELAY_E2EE_TRANSPORT_MAX_BOX_BYTES - E2EE_BINARY_HEADER_BYTES) {
-        throw new Error('Relay transport record exceeds its bound.');
+      if (ciphertext.byteLength > maxCiphertextBytes) {
+        throw new Error(
+          this.transport ? 'Relay transport record exceeds its bound.' : 'Relay encrypted frame exceeds its bound.'
+        );
       }
       const plaintext = await cryptoApi().subtle.decrypt(
         {
@@ -706,6 +747,10 @@ export class RelayE2EEChannel {
     const keys = this.transportKeys();
     // A broken app stream may still say `close` on the control domain.
     if (!this.confirmed) throw new Error('Relay encryption handshake is not confirmed.');
+    const body = encoder.encode(JSON.stringify(value));
+    if (body.byteLength > RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES) {
+      throw new RangeError(`Relay transport control record exceeds ${RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES} bytes.`);
+    }
     const lane = controlLane(laneValue);
     if (this.laneState(lane) === 'retired') throw new Error('Control lane epoch is retired.');
     const sequence = ++this.controlSendSequence;
@@ -717,7 +762,7 @@ export class RelayE2EEChannel {
         additionalData: this.controlAad(this.direction(true), lane, sequence),
       },
       keys.controlSend,
-      arrayBuffer(encoder.encode(JSON.stringify(value)))
+      arrayBuffer(body)
     );
     // Observed here so a failure is never unhandled while it waits its turn.
     sealing.catch(() => undefined);
@@ -744,7 +789,11 @@ export class RelayE2EEChannel {
     const keys = this.transportKeys();
     const lane = controlLane(laneValue);
     const bytes = binaryBytes(raw);
-    if (!bytes || E2EE_CONTROL_MAGIC.some((byte, index) => bytes[index] !== byte)) {
+    if (!bytes) throw new Error('Expected a transport control box.');
+    if (bytes.byteLength > RELAY_E2EE_CONTROL_MAX_BOX_BYTES) {
+      throw new Error('Relay transport control box exceeds its bound.');
+    }
+    if (E2EE_CONTROL_MAGIC.some((byte, index) => bytes[index] !== byte)) {
       throw new Error('Expected a transport control box.');
     }
     const copy = bytes.slice();
@@ -932,6 +981,18 @@ export async function sealRelayE2EEPairingMaterial(
   };
 }
 
+function isValidSealedBoxFields(nonce: unknown, ciphertext: unknown): nonce is string {
+  return (
+    typeof nonce === 'string' &&
+    /^[A-Za-z0-9_-]{16}$/u.test(nonce) &&
+    typeof ciphertext === 'string' &&
+    ciphertext.length >= 22 &&
+    ciphertext.length <= RELAY_E2EE_MAX_SEALED_BOX_CIPHERTEXT_B64_LEN &&
+    ciphertext.length % 4 !== 1 &&
+    /^[A-Za-z0-9_-]+$/u.test(ciphertext)
+  );
+}
+
 /** null for anything that does not open: a forged or corrupted box is a
  *  refused approval, never a half-applied pairing. */
 export async function openSealedRelayE2EEPairingMaterial(
@@ -940,7 +1001,12 @@ export async function openSealedRelayE2EEPairingMaterial(
 ): Promise<RelayE2EEPairingMaterial | null> {
   try {
     const box = sealed as Partial<SealedRelayE2EEPairing> | null;
-    if (!box || box.version !== E2EE_VERSION || !isRelayClaimPublicKey(box.ephemeralPublicKey)) {
+    if (
+      !box ||
+      box.version !== E2EE_VERSION ||
+      !isRelayClaimPublicKey(box.ephemeralPublicKey) ||
+      !isValidSealedBoxFields(box.nonce, box.ciphertext)
+    ) {
       return null;
     }
     const key = await claimSealKey({
@@ -950,9 +1016,9 @@ export async function openSealedRelayE2EEPairingMaterial(
       ephemeralPublicKey: box.ephemeralPublicKey,
     });
     const plaintext = await cryptoApi().subtle.decrypt(
-      { name: 'AES-GCM', iv: arrayBuffer(base64UrlDecode(String(box.nonce || ''))) },
+      { name: 'AES-GCM', iv: arrayBuffer(base64UrlDecode(box.nonce)) },
       key,
-      arrayBuffer(base64UrlDecode(String(box.ciphertext || '')))
+      arrayBuffer(base64UrlDecode(box.ciphertext as string))
     );
     const parsed = JSON.parse(decoder.decode(new Uint8Array(plaintext))) as Partial<RelayE2EEPairingMaterial>;
     if (
@@ -1042,7 +1108,12 @@ export async function openRelayWebPushKeys(
 ): Promise<RelayWebPushKeys | null> {
   try {
     const box = sealed as Partial<SealedRelayWebPushKeys> | null;
-    if (!box || box.version !== E2EE_VERSION || !/^[A-Za-z0-9_-]{87}$/u.test(String(box.ephemeralPublicKey || ''))) {
+    if (
+      !box ||
+      box.version !== E2EE_VERSION ||
+      !/^[A-Za-z0-9_-]{87}$/u.test(String(box.ephemeralPublicKey || '')) ||
+      !isValidSealedBoxFields(box.nonce, box.ciphertext)
+    ) {
       return null;
     }
     const key = await webPushSealKey({
@@ -1055,11 +1126,11 @@ export async function openRelayWebPushKeys(
     const plaintext = await cryptoApi().subtle.decrypt(
       {
         name: 'AES-GCM',
-        iv: arrayBuffer(base64UrlDecode(String(box.nonce || ''))),
+        iv: arrayBuffer(base64UrlDecode(box.nonce)),
         additionalData: arrayBuffer(encoder.encode(endpoint)),
       },
       key,
-      arrayBuffer(base64UrlDecode(String(box.ciphertext || '')))
+      arrayBuffer(base64UrlDecode(box.ciphertext as string))
     );
     const parsed = JSON.parse(decoder.decode(new Uint8Array(plaintext))) as Partial<RelayWebPushKeys>;
     const p256dh = String(parsed.p256dh || '');
@@ -1077,8 +1148,10 @@ export async function createRelayE2EEClientHandshake(
   /** `transportWebrtc`: this browser runs the transport stream core; it is
    *  selected only on a challenge offering it with binary frames, and
    *  `channel.confirmHandshake(e2ee-ready)` must run before sending.
+   *  `verifyTranscript`: compute and require transcript confirmation even
+   *  when `transportWebrtc` is not opted into.
    *  `helloFields`: further hello members, covered by the transcript. */
-  options: { transportWebrtc?: boolean; helloFields?: Record<string, unknown> } = {}
+  options: { transportWebrtc?: boolean; verifyTranscript?: boolean; helloFields?: Record<string, unknown> } = {}
 ): Promise<{ hello: RelayE2EEHello; channel: RelayE2EEChannel }> {
   if (pairing.version !== E2EE_VERSION || !isRelayE2EEChallenge(challenge)) {
     throw new Error('Unsupported relay encryption handshake.');
@@ -1106,7 +1179,8 @@ export async function createRelayE2EEClientHandshake(
   for (const [name, value] of Object.entries(options.helloFields ?? {})) {
     if (!Object.hasOwn(hello, name)) hello[name] = value;
   }
-  const transcript = options.transportWebrtc === true ? await handshakeTranscript(challenge, hello) : null;
+  const verifyTranscript = options.transportWebrtc === true || options.verifyTranscript === true;
+  const transcript = verifyTranscript ? await handshakeTranscript(challenge, hello) : null;
   hello.proof = await helloProof(
     pairing.pairingSecret,
     challenge.challenge,
@@ -1133,13 +1207,18 @@ export async function createRelayE2EEClientHandshake(
 export async function acceptRelayE2EEClientHello(
   identity: RelayE2EEServerIdentity,
   expectedChallenge: RelayE2EEChallenge,
-  hello: RelayE2EEHello
+  hello: RelayE2EEHello,
+  options: { minimumMode?: RelayE2EEMinimumMode } = {}
 ): Promise<RelayE2EEChannel> {
   if (!isRelayE2EEHello(hello) || hello.challenge !== expectedChallenge.challenge) {
     throw new Error('Relay encryption authentication failed.');
   }
   const offered = expectedChallenge.transportWebrtc === 1;
   const selected = hello.transportWebrtc !== undefined;
+  const minimumMode = options.minimumMode ?? 'legacy';
+  if (minimumMode === 'transport' && !selected) {
+    throw new Error('Relay encryption mode downgraded below required minimum.');
+  }
   if (selected && !relayE2EETransportNegotiated(expectedChallenge, hello)) {
     throw new Error('Relay encryption authentication failed.');
   }

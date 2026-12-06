@@ -7,9 +7,18 @@ import {
   acceptRelayE2EEClientHello,
   createRelayE2EEChallenge,
   createRelayE2EEClientHandshake,
+  generateRelayClaimKeyPair,
   generateRelayE2EEServerIdentity,
+  openRelayWebPushKeys,
+  openSealedRelayE2EEPairingMaterial,
+  RELAY_E2EE_CONTROL_MAX_BOX_BYTES,
+  RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES,
+  RELAY_E2EE_LEGACY_MAX_BOX_BYTES,
+  RELAY_E2EE_MAX_SEALED_BOX_CIPHERTEXT_B64_LEN,
   relayE2EEPairingMaterial,
   RELAY_E2EE_RELAY_LANE as RELAY,
+  sealRelayE2EEPairingMaterial,
+  sealRelayWebPushKeys,
 } from './remote-e2ee';
 
 const subtle = webcrypto.subtle;
@@ -442,4 +451,77 @@ test('connection churn keeps the lane table bounded and rejects every old epoch'
   assert.equal((await server.openControl(await client.sealControl({}, previous), previous)).stale, false);
   assert.throws(() => server.registerControlLane(lane(999)), /retired/);
   assert.throws(() => server.activateControlLane(lane(999)), /not pending/);
+});
+
+test('minimumMode transport rejects legacy client hellos while allowing transport hellos', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const challenge = { ...createRelayE2EEChallenge(), binaryFrames: 1, transportWebrtc: 1 };
+  const legacy = await createRelayE2EEClientHandshake(relayE2EEPairingMaterial(identity), challenge);
+  await assert.rejects(
+    () => acceptRelayE2EEClientHello(identity, challenge, legacy.hello, { minimumMode: 'transport' }),
+    /downgraded/
+  );
+  const upgraded = await createRelayE2EEClientHandshake(relayE2EEPairingMaterial(identity), challenge, {
+    transportWebrtc: true,
+  });
+  const server = await acceptRelayE2EEClientHello(identity, challenge, upgraded.hello, { minimumMode: 'transport' });
+  assert.equal(server.transportEnabled, true);
+});
+
+test('verifyTranscript checks server transcript even when transportWebrtc is not opted into', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const challenge = { ...createRelayE2EEChallenge(), binaryFrames: 1, transportWebrtc: 1 };
+  const client = await createRelayE2EEClientHandshake(relayE2EEPairingMaterial(identity), challenge, {
+    verifyTranscript: true,
+  });
+  assert.equal(client.channel.transportEnabled, false);
+  const server = await acceptRelayE2EEClientHello(identity, challenge, client.hello);
+  assert.equal(server.transportEnabled, false);
+  await assert.rejects(() => client.channel.encryptBinary({ early: 1 }), /not confirmed/);
+  assert.throws(() => client.channel.confirmHandshake({ type: 'e2ee-ready', version: 1 }), /transcript mismatch/);
+  assert.throws(
+    () => client.channel.confirmHandshake({ type: 'e2ee-ready', version: 1, transcript: 'A'.repeat(43) }),
+    /transcript mismatch/
+  );
+  client.channel.confirmHandshake(ready(server));
+  assert.deepEqual(await server.decryptJson(await client.channel.encryptBinary({ ok: true })), { ok: true });
+});
+
+test('control, legacy receive, and sealed box length bounds fail closed before decrypt', async () => {
+  const { client, server } = await session();
+  await assert.rejects(
+    () => client.sealControl({ pad: 'a'.repeat(RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES) }, RELAY),
+    /exceeds/
+  );
+  // Refused sealControl did not consume sequence 1.
+  const okCtl = await client.sealControl({ t: 'ping' }, RELAY);
+  assert.deepEqual(await server.openControl(okCtl, RELAY), { stale: false, sequence: 1, value: { t: 'ping' } });
+  await assert.rejects(() => server.openControl(new Uint8Array(RELAY_E2EE_CONTROL_MAX_BOX_BYTES + 1), RELAY), /exceeds/);
+
+  const legacySession = await session({ offer: false, accept: false });
+  await assert.rejects(
+    () => legacySession.server.decryptJson(new Uint8Array(RELAY_E2EE_LEGACY_MAX_BOX_BYTES + 1)),
+    /exceeds/
+  );
+
+  const identity = await generateRelayE2EEServerIdentity();
+  const claimPair = await generateRelayClaimKeyPair();
+  const sealedPairing = await sealRelayE2EEPairingMaterial(relayE2EEPairingMaterial(identity), claimPair.publicKey);
+  assert.equal(
+    await openSealedRelayE2EEPairingMaterial(
+      { ...sealedPairing, ciphertext: 'A'.repeat(RELAY_E2EE_MAX_SEALED_BOX_CIPHERTEXT_B64_LEN + 4) },
+      claimPair
+    ),
+    null
+  );
+
+  const pushKeys = { p256dh: 'B'.repeat(87), auth: 'a'.repeat(22) };
+  const sealedPush = await sealRelayWebPushKeys(relayE2EEPairingMaterial(identity), 'https://push.example/1', pushKeys);
+  assert.equal(
+    await openRelayWebPushKeys(identity, 'https://push.example/1', {
+      ...sealedPush,
+      ciphertext: 'A'.repeat(RELAY_E2EE_MAX_SEALED_BOX_CIPHERTEXT_B64_LEN + 4),
+    }),
+    null
+  );
 });

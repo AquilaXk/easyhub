@@ -307,3 +307,156 @@ test('a ready session parked on desktop-gone marks parked.offline so takeover wa
   await secondReady;
   assert.equal(ws.closes.length, 0);
 });
+
+test('without webrtc, RelaySession still verifies server transcript when transportWebrtc was offered', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const pairing = relayE2EEPairingMaterial(identity);
+  const ws = new RelayHoldingSocket();
+  const state: ConnectorState = { active: null, current: null, parked: null };
+  const deps: RelayConnectorDeps = {
+    pairing: () => pairing,
+    socketUrl: () => 'wss://relay.example/ws',
+    createSocket: () => ws,
+  };
+
+  const readyPromise = new Promise<TransportWriter>((resolve, reject) => {
+    new RelaySession({
+      state,
+      deps,
+      ws,
+      pairing,
+      reuse: null,
+      sink: { frame: () => {}, closed: () => {} },
+      resolve,
+      reject,
+    });
+  });
+
+  ws.onopen?.();
+  const challenge = { ...createRelayE2EEChallenge(), binaryFrames: 1 as const, transportWebrtc: 1 as const };
+  const helloSent = ws.waitForSend((frame) => typeof frame === 'string' && frame.includes('e2ee-hello'));
+  ws.onmessage?.({ data: JSON.stringify(challenge) });
+  const helloRaw = await helloSent;
+  const server = await acceptRelayE2EEClientHello(identity, challenge, JSON.parse(helloRaw as string));
+  // Tamper the transcript in e2ee-ready: without the fix, webrtc===undefined skipped confirmHandshake!
+  const tamperedReady = await server.encryptBinary({
+    type: 'e2ee-ready',
+    version: 1,
+    hostName: 'PC',
+    transcript: 'A'.repeat(43),
+  });
+  ws.onmessage?.({ data: tamperedReady });
+  await assert.rejects(() => readyPromise, /1002 frame failed/);
+
+  // Control: with the matching transcript (still without webrtc), the handshake succeeds.
+  const wsOk = new RelayHoldingSocket();
+  const stateOk: ConnectorState = { active: null, current: null, parked: null };
+  const readyOk = new Promise<TransportWriter>((resolve, reject) => {
+    new RelaySession({
+      state: stateOk,
+      deps: { ...deps, createSocket: () => wsOk },
+      ws: wsOk,
+      pairing,
+      reuse: null,
+      sink: { frame: () => {}, closed: () => {} },
+      resolve,
+      reject,
+    });
+  });
+  wsOk.onopen?.();
+  const challengeOk = { ...createRelayE2EEChallenge(), binaryFrames: 1 as const, transportWebrtc: 1 as const };
+  const helloOkSent = wsOk.waitForSend((frame) => typeof frame === 'string' && frame.includes('e2ee-hello'));
+  wsOk.onmessage?.({ data: JSON.stringify(challengeOk) });
+  const serverOk = await acceptRelayE2EEClientHello(identity, challengeOk, JSON.parse((await helloOkSent) as string));
+  wsOk.onmessage?.({
+    data: await serverOk.encryptBinary({
+      type: 'e2ee-ready',
+      version: 1,
+      hostName: 'PC',
+      ...serverOk.handshakeConfirmation(),
+    }),
+  });
+  const writerOk = await readyOk;
+  writerOk.close(1000, 'client closed');
+});
+
+test('minimumMode transport rejects a legacy-only challenge or missing webrtc fail-closed', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const pairing = relayE2EEPairingMaterial(identity);
+  const ws = new RelayHoldingSocket();
+  const state: ConnectorState = { active: null, current: null, parked: null };
+  const deps: RelayConnectorDeps = {
+    pairing: () => pairing,
+    socketUrl: () => 'wss://relay.example/ws',
+    createSocket: () => ws,
+    minimumMode: () => 'transport',
+  };
+
+  const readyPromise = new Promise<TransportWriter>((resolve, reject) => {
+    new RelaySession({
+      state,
+      deps,
+      ws,
+      pairing,
+      reuse: null,
+      sink: { frame: () => {}, closed: () => {} },
+      resolve,
+      reject,
+    });
+  });
+
+  ws.onopen?.();
+  ws.onmessage?.({ data: JSON.stringify({ ...createRelayE2EEChallenge(), binaryFrames: 1 }) });
+  await assert.rejects(() => readyPromise, /encryption downgrade/);
+  assert.equal(ws.sent.length, 0, 'no e2ee-hello is sent after downgrade rejection');
+});
+
+test('legacy RelaySession refuses outbound frames exceeding e2ee-ready uplink ceiling without sending', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const pairing = relayE2EEPairingMaterial(identity);
+  const ws = new RelayHoldingSocket();
+  const state: ConnectorState = { active: null, current: null, parked: null };
+  const deps: RelayConnectorDeps = {
+    pairing: () => pairing,
+    socketUrl: () => 'wss://relay.example/ws',
+    createSocket: () => ws,
+  };
+
+  const readyPromise = new Promise<TransportWriter>((resolve, reject) => {
+    new RelaySession({
+      state,
+      deps,
+      ws,
+      pairing,
+      reuse: null,
+      sink: { frame: () => {}, closed: () => {} },
+      resolve,
+      reject,
+    });
+  });
+
+  ws.onopen?.();
+  const challenge = createRelayE2EEChallenge();
+  const helloSent = ws.waitForSend((frame) => typeof frame === 'string' && frame.includes('e2ee-hello'));
+  ws.onmessage?.({ data: JSON.stringify(challenge) });
+  const helloRaw = await helloSent;
+  const server = await acceptRelayE2EEClientHello(identity, challenge, JSON.parse(helloRaw as string));
+  const readyFrame = await server.encryptJson({
+    type: 'e2ee-ready',
+    version: 1,
+    hostName: 'PC',
+    uplinkCapacityBytes: 2048,
+    uplinkBinaryCeilingBytes: 1024,
+    uplinkTextCeilingBytes: 256,
+  });
+  ws.onmessage?.({ data: readyFrame });
+  const writer = await readyPromise;
+  ws.sent.length = 0;
+
+  let claimPromise: Promise<void> | undefined;
+  writer.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'echo', params: { pad: 'x'.repeat(500) } }), (p) => {
+    claimPromise = p;
+  });
+  await assert.rejects(() => claimPromise!, /payload too large/);
+  assert.equal(ws.sent.length, 0, 'oversize legacy frame was never placed on the socket');
+});

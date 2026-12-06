@@ -14,6 +14,11 @@ import {
   CarrierDeparture,
   type RemoteTransportPeer,
 } from '../../desktop/src/renderer/remote-transport-peer.ts';
+import {
+  RELAY_DEFAULT_MAX_FRAME_BYTES,
+  readRelayUplinkCeilings,
+  relayFrameByteLength,
+} from '../../desktop/src/shared/remote-payload-limit.ts';
 import { FRAME_NOT_SENT_MESSAGE } from '../../desktop/src/shared/remote-transport.ts';
 import type { RelayConnectorDeps, RelaySocket } from './relay-connector.ts';
 
@@ -71,6 +76,7 @@ const CLOSE_CATEGORIES: readonly string[] = [
   'feed restore failed',
   'feed restore refused',
   'handshake failed',
+  'encryption downgrade',
   'version refused',
   'attempt failed',
   'connect timed out',
@@ -139,6 +145,10 @@ export class RelaySession {
   private channel: RelayE2EEChannel | null = null;
   private mediaSid = '';
   private binaryFrames = false;
+  private legacyCeilings: { binary: number; text: number } = {
+    binary: RELAY_DEFAULT_MAX_FRAME_BYTES,
+    text: RELAY_DEFAULT_MAX_FRAME_BYTES,
+  };
   private peer: RemoteTransportPeer | null = null;
   // The current challenge offered the transport: a transcript in `e2ee-ready` is then expected, and without the offer forbidden.
   private offerSeen = false;
@@ -213,7 +223,11 @@ export class RelaySession {
       this.lastTrafficGeneration = wakeGeneration;
       this.inbound = this.inbound
         .then(() => (this.finished ? undefined : this.handle(event.data, wakeGeneration)))
-        .catch(() => this.fail(CLOSE_PROTOCOL_ERROR, 'frame failed', true));
+        .catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : '';
+          const reason = message.startsWith('encryption downgrade') ? 'encryption downgrade' : 'frame failed';
+          this.fail(CLOSE_PROTOCOL_ERROR, reason, true);
+        });
     };
     ws.onclose = (event) => this.finish(event.code, event.reason, true);
     ws.onerror = () => {};
@@ -488,14 +502,18 @@ export class RelaySession {
     this.channel = null;
     this.closePeer();
     this.binaryFrames = challenge.binaryFrames === 1;
-    this.offerSeen = challenge.transportWebrtc === 1 && challenge.binaryFrames === 1;
+    this.offerSeen = challenge.transportWebrtc === 1;
     this.arm(HANDSHAKE_DEADLINE_MS);
     const webrtc = this.deps.webrtc;
     const optIn = webrtc !== undefined && remoteTransportOptIn(challenge, true);
+    const minimumMode = this.deps.minimumMode?.() ?? 'legacy';
+    if (minimumMode === 'transport' && !optIn) {
+      throw new Error('encryption downgrade: host requires directional transport mode');
+    }
     const handshake = await createRelayE2EEClientHandshake(
       this.pairing,
       challenge,
-      optIn ? { transportWebrtc: true } : {}
+      optIn ? { transportWebrtc: true } : { verifyTranscript: true }
     );
     // A newer challenge arrived while this one was being answered.
     if (this.finished || mine !== this.generation) return;
@@ -557,10 +575,22 @@ export class RelaySession {
     if (!channel) throw new Error('relay data before the encryption handshake');
     channel.confirmHandshake(hello);
     this.peer?.confirm();
+    const ceilings = readRelayUplinkCeilings(hello);
+    if (ceilings) {
+      this.legacyCeilings = {
+        binary:
+          ceilings.binary > 0
+            ? Math.min(ceilings.binary, RELAY_DEFAULT_MAX_FRAME_BYTES)
+            : RELAY_DEFAULT_MAX_FRAME_BYTES,
+        text:
+          ceilings.text > 0 ? Math.min(ceilings.text, RELAY_DEFAULT_MAX_FRAME_BYTES) : RELAY_DEFAULT_MAX_FRAME_BYTES,
+      };
+    }
     this.ready = true;
     clearTimeout(this.deadline);
     this.deadline = undefined;
     const key = channel.mediaKey;
+    this.deps.transportNegotiated?.(channel.transportEnabled);
     this.deps.ready?.(hello as Record<string, unknown>, key ? { sid: this.mediaSid, key } : undefined);
     this.resolveOpen(this.writer);
   }
@@ -602,6 +632,12 @@ export class RelaySession {
           const sealed = this.binaryFrames ? await channel.encryptBinary(request) : await channel.encryptJson(request);
           // The leg may have ended while the frame was sealing: it never reaches the relay, and its call is not told it left.
           if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
+          const wireBytes = relayFrameByteLength(sealed);
+          const limit = typeof sealed === 'string' ? this.legacyCeilings.text : this.legacyCeilings.binary;
+          if (wireBytes > limit) {
+            if (isRequest) this.inflight.delete(request?.id);
+            return notLeft?.(new Error(`payload too large for the relay (${wireBytes} > ${limit} bytes)`));
+          }
           this.sendPlain(sealed);
           if (left) this.wsDeparture.since(this.wsDeparture.position()).then(left, notLeft);
         }

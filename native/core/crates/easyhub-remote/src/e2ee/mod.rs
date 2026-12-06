@@ -14,11 +14,14 @@ mod sealed;
 
 pub use channel::{Channel, ControlOpen, Sealed, Wire};
 pub use control::ControlLane;
-pub use handshake::{Challenge, ClientHandshakeOptions, ServerIdentity, accept_client_hello, create_client_handshake, is_hello, secret_from_jwk};
+pub use handshake::{
+    AcceptHelloPolicy, Challenge, ClientHandshakeOptions, MinimumSecurityMode, ServerIdentity, accept_client_hello, accept_client_hello_with_policy,
+    create_client_handshake, is_hello, secret_from_jwk,
+};
 pub use pack::{MAX_PLAINTEXT_BYTES, pack_plaintext, unpack_plaintext};
 pub use sealed::{
-    ClaimKeyPair, PairingMaterial, SealedBox, WebPushKeys, generate_claim_key_pair, is_claim_public_key, open_sealed_pairing, open_web_push_keys, seal_pairing,
-    seal_web_push_keys,
+    ClaimKeyPair, MAX_SEALED_BOX_CIPHERTEXT_B64_LEN, PairingMaterial, SealedBox, WebPushKeys, generate_claim_key_pair, is_claim_public_key,
+    open_sealed_pairing, open_web_push_keys, seal_pairing, seal_web_push_keys,
 };
 
 use base64::Engine;
@@ -29,9 +32,17 @@ pub(crate) const CONTEXT: &str = "easyhub-relay-e2ee-v1";
 pub(crate) const BINARY_MAGIC: [u8; 4] = [0x4d, 0x58, 0x45, 0x01];
 pub(crate) const CONTROL_MAGIC: [u8; 4] = [0x4d, 0x58, 0x43, 0x01];
 pub(crate) const BOX_HEADER_BYTES: usize = 24;
-/// Largest application plaintext of one transport record (1 MiB).
+// WHY: AES-256-GCM authentication tag is fixed at 16 bytes.
+pub(crate) const GCM_TAG_BYTES: usize = 16;
+// WHY: Largest application plaintext of one transport record (1 MiB).
 pub const TRANSPORT_MAX_PLAINTEXT_BYTES: usize = 1024 * 1024;
-pub const TRANSPORT_MAX_BOX_BYTES: usize = BOX_HEADER_BYTES + TRANSPORT_MAX_PLAINTEXT_BYTES + 16;
+pub const TRANSPORT_MAX_BOX_BYTES: usize = BOX_HEADER_BYTES + TRANSPORT_MAX_PLAINTEXT_BYTES + GCM_TAG_BYTES;
+// WHY: Legacy frames cap plaintext at MAX_PLAINTEXT_BYTES (64 MiB), so ciphertext cannot exceed plaintext + 16-byte GCM tag.
+pub const LEGACY_MAX_CIPHERTEXT_BYTES: usize = MAX_PLAINTEXT_BYTES + GCM_TAG_BYTES;
+pub const LEGACY_MAX_BOX_BYTES: usize = BOX_HEADER_BYTES + LEGACY_MAX_CIPHERTEXT_BYTES;
+// COUPLING: Must equal transport::consts::MAX_CONTROL_BOX_BYTES (MAX_MESSAGE_BYTES - PREFIX_BYTES = 65_461).
+pub const CONTROL_MAX_BOX_BYTES: usize = 64 * 1024 - 6 - 64 - 5;
+pub const CONTROL_MAX_PLAINTEXT_BYTES: usize = CONTROL_MAX_BOX_BYTES - BOX_HEADER_BYTES - GCM_TAG_BYTES;
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum E2eeError {
@@ -39,6 +50,8 @@ pub enum E2eeError {
     Invalid(&'static str),
     #[error("Relay encryption authentication failed.")]
     Auth,
+    #[error("Relay encryption mode downgraded below required minimum.")]
+    DowngradeRejected,
     #[error("Rejected replayed relay frame.")]
     Replay,
     #[error("Relay encryption handshake is not confirmed.")]

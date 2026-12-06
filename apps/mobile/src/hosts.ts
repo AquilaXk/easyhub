@@ -8,6 +8,8 @@ export interface PairedHost {
   deviceId: string;
   name: string;
   lastOpenedAt: number;
+  /** Once this host negotiates directional E2EE transport, pin it so legacy downgrades are refused. */
+  transportPinned?: boolean;
 }
 
 export interface HostBook {
@@ -52,9 +54,20 @@ export function rememberHost(
     deviceId: link.deviceId,
     name: name.trim().slice(0, 80) || existing?.name || defaultHostName(link),
     lastOpenedAt: now,
+    ...(existing?.transportPinned ? { transportPinned: true } : {}),
   };
   const hosts = [entry, ...book.hosts.filter((host) => host.url !== link.url)].slice(0, MAX_SAVED_HOSTS);
   return { hosts, last: link.url };
+}
+
+/** Pin a paired host to directional E2EE transport so future legacy downgrades are refused. */
+export function pinHostTransport(book: HostBook, url: string): HostBook {
+  const target = book.hosts.find((host) => host.url === url);
+  if (!target || target.transportPinned === true) return book;
+  return {
+    ...book,
+    hosts: book.hosts.map((host) => (host.url === url ? { ...host, transportPinned: true } : host)),
+  };
 }
 
 export function forgetHost(book: HostBook, url: string): HostBook {
@@ -125,6 +138,7 @@ export function readHostBook(raw: string | null | undefined): HostBook {
         ...link,
         name: typeof name === 'string' && name ? name.slice(0, 80) : defaultHostName(link),
         lastOpenedAt: Number((item as { lastOpenedAt?: unknown }).lastOpenedAt) || 0,
+        ...((item as { transportPinned?: unknown }).transportPinned === true ? { transportPinned: true } : {}),
       });
     }
     const last = typeof parsed.last === 'string' && hosts.some((host) => host.url === parsed.last) ? parsed.last : '';

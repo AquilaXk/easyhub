@@ -13,7 +13,7 @@
 // once negotiated, the direct data-channel carrier (the desktop side of that
 // negotiation is the core's carrier, SPEC §4.7).
 import type { Connector, Target, TransportWriter } from '../../../packages/protocol-client/src/index.ts';
-import type { RelayE2EEPairingMaterial } from '../../desktop/src/shared/remote-e2ee.ts';
+import type { RelayE2EEMinimumMode, RelayE2EEPairingMaterial } from '../../desktop/src/shared/remote-e2ee.ts';
 import { CLOSE_NORMAL, CLOSE_PHONE_ENDED, RelaySession, closeParked, type ConnectorState } from './relay-session.ts';
 
 /** The browser WebSocket surface this connector uses. */
@@ -65,6 +65,10 @@ export interface RelayConnectorDeps {
   resyncHint?(word: Readonly<Record<string, unknown>>): void;
   /** Monotonic millisecond clock; defaults to `performance.now()`. */
   now?(): number;
+  /** Minimum E2EE security mode required for this host; `'transport'` refuses legacy fallback. */
+  minimumMode?(): RelayE2EEMinimumMode;
+  /** Called once an authenticated `e2ee-ready` completes, with whether directional transport keys were negotiated. */
+  transportNegotiated?(transportEnabled: boolean): void;
   /** Present only where `RTCPeerConnection` exists: its absence is the transport opt-out. */
   webrtc?: {
     createPeer(configuration: RTCConfiguration): RTCPeerConnection;

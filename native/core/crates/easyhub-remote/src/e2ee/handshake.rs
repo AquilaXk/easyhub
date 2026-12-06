@@ -160,12 +160,45 @@ pub fn is_hello(hello: &Value) -> bool {
     valid_hello(hello)
 }
 
+/// Minimum E2EE security mode accepted for a relay session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MinimumSecurityMode {
+    /// Accept both legacy single-key frames and directional transport keys.
+    #[default]
+    Legacy,
+    /// Require negotiated directional transport keys (`transportWebrtc` + `binaryFrames`).
+    Transport,
+}
+
+/// Server-side admission policy for `accept_client_hello_with_policy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcceptHelloPolicy {
+    pub minimum_mode: MinimumSecurityMode,
+}
+
 pub fn accept_client_hello(identity: &ServerIdentity, challenge: &Challenge, hello: &Value) -> Result<Channel, E2eeError> {
+    accept_client_hello_with_policy(identity, challenge, hello, AcceptHelloPolicy::default())
+}
+
+pub fn accept_client_hello_with_policy(
+    identity: &ServerIdentity,
+    challenge: &Challenge,
+    hello: &Value,
+    policy: AcceptHelloPolicy,
+) -> Result<Channel, E2eeError> {
     if !valid_hello(hello) || hello["challenge"] != challenge.challenge() {
         return Err(E2eeError::Auth);
     }
     let offered = challenge.flag("transportWebrtc");
     let selected = !hello["transportWebrtc"].is_null();
+    match policy.minimum_mode {
+        MinimumSecurityMode::Legacy => {}
+        MinimumSecurityMode::Transport => {
+            if !selected {
+                return Err(E2eeError::DowngradeRejected);
+            }
+        }
+    }
     if selected && !(offered && challenge.flag("binaryFrames") && hello["transportWebrtc"] == 1 && hello["binaryFrames"] == 1) {
         return Err(E2eeError::Auth);
     }
@@ -210,6 +243,8 @@ fn transport_keys(material: &SessionMaterial<'_>, role: Role) -> Result<Transpor
 pub struct ClientHandshakeOptions {
     /// The phone runs the transport stream core and opts in when the challenge offers it.
     pub transport: bool,
+    /// Compute and require handshake transcript verification in `e2ee-ready` even when `transport` is false.
+    pub verify_transcript: bool,
     /// Further hello members, added before the proof so the transcript covers them.
     pub hello_fields: Vec<(String, Value)>,
     /// A fixed ephemeral key (known-answer tests); random when absent.
@@ -238,7 +273,7 @@ pub fn create_client_handshake(pairing: &PairingMaterial, challenge: &Challenge,
     for (name, value) in options.hello_fields {
         map.entry(name).or_insert(value);
     }
-    let transcript = options.transport.then(|| handshake_transcript(challenge.as_value(), &hello));
+    let transcript = (options.transport || options.verify_transcript).then(|| handshake_transcript(challenge.as_value(), &hello));
     let proof = hello_proof(
         &pairing.pairing_secret,
         challenge.challenge(),

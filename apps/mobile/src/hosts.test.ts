@@ -8,6 +8,8 @@ import {
   fetchHostPresence,
   launchTarget,
   parseCodeInput,
+  pinHostTransport,
+  readHostBook,
   redeemCode,
   rememberHost,
 } from './hosts.ts';
@@ -140,4 +142,20 @@ test('there is no default relay: a build without one cannot redeem a code', asyn
   }) as typeof fetch);
   assert.deepEqual(result, { ok: false, reason: 'no-relay' });
   assert.equal(fetched, false, 'nothing is sent anywhere');
+});
+
+test('transportPinned persists through rememberHost and readHostBook round-trips', () => {
+  const link = { url: `https://a.example/d/${DEVICE}/`, deviceId: DEVICE };
+  let book = rememberHost(emptyHostBook(), link, 1, 'Desk');
+  assert.equal(book.hosts[0].transportPinned, undefined);
+  book = pinHostTransport(book, link.url);
+  assert.equal(book.hosts[0].transportPinned, true);
+  // Re-opening or renaming preserves the pin.
+  const refreshed = rememberHost(book, link, 2, 'Desk Renamed');
+  assert.equal(refreshed.hosts[0].transportPinned, true);
+  // Persisted JSON restores the pin; untrusted non-boolean values are ignored.
+  const restored = readHostBook(JSON.stringify(refreshed));
+  assert.equal(restored.hosts[0].transportPinned, true);
+  const forged = readHostBook(JSON.stringify({ hosts: [{ ...link, name: 'X', lastOpenedAt: 1, transportPinned: 'yes' }], last: link.url }));
+  assert.equal(forged.hosts[0].transportPinned, undefined);
 });

@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use super::control::{ControlLane, ControlLanes, LaneSlot};
 use super::pack::{MAX_PLAINTEXT_BYTES, pack_plaintext, unpack_plaintext};
 use super::{
-    BINARY_MAGIC, BOX_HEADER_BYTES, CONTEXT, CONTROL_MAGIC, E2eeError, TRANSPORT_MAX_BOX_BYTES, TRANSPORT_MAX_PLAINTEXT_BYTES, VERSION, b64, is_b64url_len,
-    random, unb64,
+    BINARY_MAGIC, BOX_HEADER_BYTES, CONTEXT, CONTROL_MAGIC, CONTROL_MAX_BOX_BYTES, CONTROL_MAX_PLAINTEXT_BYTES, E2eeError, GCM_TAG_BYTES, LEGACY_MAX_BOX_BYTES,
+    LEGACY_MAX_CIPHERTEXT_BYTES, TRANSPORT_MAX_BOX_BYTES, TRANSPORT_MAX_PLAINTEXT_BYTES, VERSION, b64, is_b64url_len, random, unb64,
 };
 
 /// A box as it arrives from the carrier.
@@ -91,8 +91,15 @@ struct BoxParts<'a> {
     ciphertext: std::borrow::Cow<'a, [u8]>,
 }
 
+// WHY: Fixed JSON envelope overhead around base64url ciphertext in an `e2ee-box` text frame, with headroom for whitespace.
+const TEXT_BOX_ENVELOPE_HEADROOM_BYTES: usize = 256;
+
+fn max_b64url_len(raw_bytes: usize) -> usize {
+    (raw_bytes * 4).div_ceil(3)
+}
+
 fn decode_binary_box<'a>(bytes: &'a [u8], magic: &[u8; 4]) -> Option<BoxParts<'a>> {
-    if bytes.len() < BOX_HEADER_BYTES + 16 || bytes[..4] != magic[..] {
+    if bytes.len() < BOX_HEADER_BYTES + GCM_TAG_BYTES || bytes[..4] != magic[..] {
         return None;
     }
     let sequence = u64::from_be_bytes(bytes[4..12].try_into().ok()?);
@@ -102,19 +109,32 @@ fn decode_binary_box<'a>(bytes: &'a [u8], magic: &[u8; 4]) -> Option<BoxParts<'a
     Some(BoxParts { sequence, nonce: bytes[12..24].try_into().ok()?, ciphertext: std::borrow::Cow::Borrowed(&bytes[BOX_HEADER_BYTES..]) })
 }
 
-fn decode_text_box(text: &str) -> Result<BoxParts<'static>, E2eeError> {
+fn decode_text_box(text: &str, max_ciphertext_bytes: usize) -> Result<BoxParts<'static>, E2eeError> {
+    let max_b64 = max_b64url_len(max_ciphertext_bytes);
+    if text.len() > max_b64.saturating_add(TEXT_BOX_ENVELOPE_HEADROOM_BYTES) {
+        return Err(E2eeError::TooLarge);
+    }
     let bad = E2eeError::Invalid("Expected an encrypted relay frame.");
     let parsed: Value = serde_json::from_str(text).map_err(|_| bad.clone())?;
     let ok = parsed["type"] == "e2ee-box" && parsed["version"] == VERSION;
     let sequence = parsed["sequence"].as_u64().filter(|s| (1..=9_007_199_254_740_991).contains(s));
     let nonce = parsed["nonce"].as_str().filter(|n| is_b64url_len(n, 16));
-    let ct =
-        parsed["ciphertext"].as_str().filter(|c| c.len() >= 22 && c.len() % 4 != 1 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    let ct = parsed["ciphertext"].as_str();
     let (true, Some(sequence), Some(nonce), Some(ct)) = (ok, sequence, nonce, ct) else {
         return Err(bad);
     };
+    if ct.len() > max_b64 {
+        return Err(E2eeError::TooLarge);
+    }
+    if ct.len() < 22 || ct.len() % 4 == 1 || !ct.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(bad);
+    }
     let nonce: [u8; 12] = unb64(nonce)?.try_into().map_err(|_| E2eeError::Invalid("Invalid relay frame nonce."))?;
-    Ok(BoxParts { sequence, nonce, ciphertext: std::borrow::Cow::Owned(unb64(ct)?) })
+    let ciphertext = unb64(ct)?;
+    if ciphertext.len() > max_ciphertext_bytes {
+        return Err(E2eeError::TooLarge);
+    }
+    Ok(BoxParts { sequence, nonce, ciphertext: std::borrow::Cow::Owned(ciphertext) })
 }
 
 impl Channel {
@@ -220,14 +240,24 @@ impl Channel {
 
     /// Opens one application box; the plaintext is the frame's JSON text.
     pub fn open(&mut self, wire: Wire<'_>) -> Result<Vec<u8>, E2eeError> {
+        let (max_box_bytes, max_ciphertext_bytes) = if self.transport.is_some() {
+            (TRANSPORT_MAX_BOX_BYTES, TRANSPORT_MAX_BOX_BYTES - BOX_HEADER_BYTES)
+        } else {
+            (LEGACY_MAX_BOX_BYTES, LEGACY_MAX_CIPHERTEXT_BYTES)
+        };
         let parts = match wire {
-            Wire::Binary(bytes) => decode_binary_box(bytes, &BINARY_MAGIC).ok_or(E2eeError::Invalid("Expected an encrypted relay frame."))?,
-            Wire::Text(text) => decode_text_box(text)?,
+            Wire::Binary(bytes) => {
+                if bytes.len() > max_box_bytes {
+                    return Err(E2eeError::TooLarge);
+                }
+                decode_binary_box(bytes, &BINARY_MAGIC).ok_or(E2eeError::Invalid("Expected an encrypted relay frame."))?
+            }
+            Wire::Text(text) => decode_text_box(text, max_ciphertext_bytes)?,
         };
         if parts.sequence <= self.receive_sequence {
             return Err(E2eeError::Replay);
         }
-        if self.transport.is_some() && parts.ciphertext.len() > TRANSPORT_MAX_BOX_BYTES - BOX_HEADER_BYTES {
+        if parts.ciphertext.len() > max_ciphertext_bytes {
             return Err(E2eeError::TooLarge);
         }
         let aad = self.app_aad(direction(false, self.role), parts.sequence);
@@ -270,6 +300,9 @@ impl Channel {
         if !self.confirmed {
             return Err(E2eeError::Unconfirmed);
         }
+        if plaintext.len() > CONTROL_MAX_PLAINTEXT_BYTES {
+            return Err(E2eeError::TooLarge);
+        }
         if matches!(self.lanes.slot(lane)?, LaneSlot::Retired) {
             return Err(E2eeError::Invalid("Control lane epoch is retired."));
         }
@@ -289,6 +322,9 @@ impl Channel {
     /// high-water mark, or any box on a retired lane, is `Stale`, never an error.
     pub fn open_control(&mut self, raw: &[u8], lane: &ControlLane) -> Result<ControlOpen, E2eeError> {
         self.transport_keys()?;
+        if raw.len() > CONTROL_MAX_BOX_BYTES {
+            return Err(E2eeError::TooLarge);
+        }
         let parts = decode_binary_box(raw, &CONTROL_MAGIC).ok_or(E2eeError::Invalid("Expected a transport control box."))?;
         let slot = self.lanes.slot(lane)?;
         match self.lanes.high_water(&slot) {

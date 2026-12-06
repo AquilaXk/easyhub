@@ -12,6 +12,15 @@ use super::channel::cipher;
 use super::kdf::{derive_key, public_key_b64};
 use super::{CONTEXT, E2eeError, VERSION, b64, is_b64url_len, random, unb64};
 
+// WHY: Pairing and Web Push sealed JSON payloads are under 300 bytes (~400 base64url chars); capping at 4 KiB blocks multi-megabyte pre-decrypt DoS.
+pub const MAX_SEALED_BOX_CIPHERTEXT_B64_LEN: usize = 4096;
+
+fn valid_sealed_ciphertext_b64(value: &str) -> bool {
+    (22..=MAX_SEALED_BOX_CIPHERTEXT_B64_LEN).contains(&value.len())
+        && value.len() % 4 != 1
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingMaterial {
@@ -70,12 +79,17 @@ pub fn seal_pairing(material: &PairingMaterial, client_public_key: &str) -> Resu
 
 /// `None` for anything that does not open: a refused approval, never a half-applied pairing.
 pub fn open_sealed_pairing(sealed: &SealedBox, pair: &ClaimKeyPair) -> Option<PairingMaterial> {
-    if sealed.version != VERSION || !is_claim_public_key(&sealed.ephemeral_public_key) {
+    if sealed.version != VERSION
+        || !is_claim_public_key(&sealed.ephemeral_public_key)
+        || !is_b64url_len(&sealed.nonce, 16)
+        || !valid_sealed_ciphertext_b64(&sealed.ciphertext)
+    {
         return None;
     }
     let key = claim_key(&pair.secret, &sealed.ephemeral_public_key, &pair.public_key, &sealed.ephemeral_public_key).ok()?;
     let nonce = unb64(&sealed.nonce).ok().filter(|n| n.len() == 12)?;
-    let plaintext = cipher(&key).decrypt(Nonce::from_slice(&nonce), unb64(&sealed.ciphertext).ok()?.as_slice()).ok()?;
+    let ct = unb64(&sealed.ciphertext).ok()?;
+    let plaintext = cipher(&key).decrypt(Nonce::from_slice(&nonce), ct.as_slice()).ok()?;
     let parsed: PairingMaterial = serde_json::from_slice(&plaintext).ok()?;
     (parsed.version == VERSION && is_b64url_len(&parsed.server_public_key, 87) && is_b64url_len(&parsed.pairing_secret, 43)).then_some(parsed)
 }
@@ -99,7 +113,11 @@ pub fn seal_web_push_keys(pairing: &PairingMaterial, endpoint: &str, keys: &WebP
 
 /// `None` for a box sealed for another PC, another endpoint, or without the pairing secret.
 pub fn open_web_push_keys(identity: &super::ServerIdentity, endpoint: &str, sealed: &SealedBox) -> Option<WebPushKeys> {
-    if sealed.version != VERSION || !is_b64url_len(&sealed.ephemeral_public_key, 87) {
+    if sealed.version != VERSION
+        || !is_b64url_len(&sealed.ephemeral_public_key, 87)
+        || !is_b64url_len(&sealed.nonce, 16)
+        || !valid_sealed_ciphertext_b64(&sealed.ciphertext)
+    {
         return None;
     }
     let key =

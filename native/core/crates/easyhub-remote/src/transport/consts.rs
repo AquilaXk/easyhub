@@ -66,6 +66,8 @@ const MEDIA_FRAME_MAX_BYTES: usize = 4 + 12 + 64 * 1024 + GCM_TAG_BYTES;
 pub const MEDIA_CHUNK_MAX_CHARS: usize = (MEDIA_FRAME_MAX_BYTES * 4).div_ceil(3);
 pub const MAX_CONTROL_BOX_BYTES: usize = MAX_MESSAGE_BYTES - PREFIX_BYTES;
 pub const MAX_CONTROL_PLAINTEXT_BYTES: usize = MAX_CONTROL_BOX_BYTES - BOX_HEADER_BYTES - GCM_TAG_BYTES;
+const _: () = assert!(MAX_CONTROL_BOX_BYTES == crate::e2ee::CONTROL_MAX_BOX_BYTES);
+const _: () = assert!(MAX_CONTROL_PLAINTEXT_BYTES == crate::e2ee::CONTROL_MAX_PLAINTEXT_BYTES);
 
 /// `JSON.stringify({v:1,t:'ack',through:MAX_SAFE_INTEGER,ranges:[]})`.
 const LONGEST_ACK_ENVELOPE: &str = r#"{"v":1,"t":"ack","through":9007199254740991,"ranges":[]}"#;
