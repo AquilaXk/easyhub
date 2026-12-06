@@ -63,8 +63,11 @@ async fn questions(seen: &mut tokio::sync::mpsc::UnboundedReceiver<()>, n: usize
 
 type Starting = tokio::task::JoinHandle<Result<PgCluster>>;
 
-/// How many ports the OS is asked for while a held one with a bindable neighbour is looked for.
+/// How many ports the OS is asked for while a held one with bindable neighbours is looked for.
+// WHY: Windows Hyper-V/WinNAT reserves 100+ port blocks and concurrent test workers claim single ephemeral ports.
 const PORT_PICKS: usize = 64;
+// WHY: holding multiple simultaneously bindable neighbours within PORT_SPAN avoids landing directly below a reserved block.
+const MIN_BINDABLE_NEIGHBOURS: usize = 4;
 
 /// The cluster directory of the profile `dir`, created.
 fn pgdata(dir: &Path) -> PathBuf {
@@ -73,17 +76,31 @@ fn pgdata(dir: &Path) -> PathBuf {
     pgdata
 }
 
-/// A port this test holds, of the ones the OS hands out, whose next port can be bound. Windows reserves blocks of ports (Hyper-V and WinNAT: 58284-58824
-/// on one runner) that refuse every bind, and the OS hands out the port just below one: the scan above it found nothing within `PORT_SPAN` (run 47497922875).
+/// A port this test holds, of the ones the OS hands out, that has multiple simultaneously bindable neighbours within `PORT_SPAN`.
+/// Windows reserves blocks of ports (Hyper-V and WinNAT: 58284-58824 on one runner, 63779-63977 on run 47638625930) that refuse
+/// every bind; keeping rejected listeners alive forces fresh OS picks and requiring multiple simultaneous neighbours prevents a
+/// concurrent test from taking the sole free port just below a reserved block.
 fn held_port_with_a_bindable_neighbour() -> (std::net::TcpListener, u16) {
+    let mut rejected = Vec::new();
     for _ in 0..PORT_PICKS {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        if port < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
-            return (held, port);
+        if port > u16::MAX - PORT_SPAN {
+            rejected.push(held);
+            continue;
         }
+        let mut neighbours = Vec::with_capacity(MIN_BINDABLE_NEIGHBOURS);
+        for candidate in (port + 1)..=port.saturating_add(PORT_SPAN) {
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+                neighbours.push(listener);
+                if neighbours.len() == MIN_BINDABLE_NEIGHBOURS {
+                    return (held, port);
+                }
+            }
+        }
+        rejected.push(held);
     }
-    panic!("none of {PORT_PICKS} ports from the OS has a bindable neighbour");
+    panic!("none of {PORT_PICKS} ports from the OS has {MIN_BINDABLE_NEIGHBOURS} bindable neighbours within PORT_SPAN");
 }
 
 /// A port another process holds is never chosen: the scan goes on above it, as Node's `findFreePort` does (each port probed by a
