@@ -210,6 +210,7 @@ fn ensure_spec_has_no_nuls(spec: &Spawn<'_>) -> io::Result<()> {
     Ok(())
 }
 
+// SAFETY: standard Win32 kernel32 directory query functions with matching C/system ABI signatures.
 unsafe extern "system" {
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;

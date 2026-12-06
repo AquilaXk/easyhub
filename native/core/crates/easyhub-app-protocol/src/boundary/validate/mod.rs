@@ -1,12 +1,5 @@
 //! Per-method input validation at the protocol boundary: each group owns some methods and answers for them.
 
-// These boundary functions return the canonical ErrorData wire DTO by value.
-// Its largest inline variant contains two JsonValue values (144 bytes in the
-// current diagnostic); strings/collections retain their existing owned storage.
-// Boxing every refusal would add an allocation and change public validation
-// signatures solely to satisfy a size heuristic. Keep the wire/API representation
-// and limit this design allowance to this validation subtree.
-
 use serde_json::Value;
 
 use crate::error::ErrorData;

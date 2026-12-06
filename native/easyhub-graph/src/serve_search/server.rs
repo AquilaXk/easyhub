@@ -106,6 +106,7 @@ pub(super) fn process_snapshot(id: u64) -> serde_json::Value {
         high: u32,
     }
 
+    // SAFETY: standard Win32 kernel32 process-enumeration and timing functions with matching ABI signatures.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;

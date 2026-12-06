@@ -209,7 +209,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{
         accept_hdr_async,
-        tungstenite::handshake::server::{Request, Response},
+        tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response},
     };
 
     use super::*;
@@ -224,23 +224,25 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::result_large_err)] // the handshake callback's error type is fixed by tungstenite
     async fn upgrade_carries_the_bearer_token_and_no_origin_and_text_frames_round_trip() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let connector = connector_to(&listener).await;
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut seen = None;
-            let mut ws = accept_hdr_async(tcp, |req: &Request, resp: Response| {
-                seen = Some((
+        type SeenHandshake = (String, Option<String>, bool);
+        struct CaptureHandshake<'a>(&'a mut Option<SeenHandshake>);
+        impl Callback for CaptureHandshake<'_> {
+            fn on_request(self, req: &Request, resp: Response) -> Result<Response, ErrorResponse> {
+                *self.0 = Some((
                     req.uri().path().to_string(),
                     req.headers().get(AUTHORIZATION).map(|v| v.to_str().unwrap().to_string()),
                     req.headers().contains_key("origin"),
                 ));
                 Ok(resp)
-            })
-            .await
-            .unwrap();
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connector = connector_to(&listener).await;
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut seen = None;
+            let mut ws = accept_hdr_async(tcp, CaptureHandshake(&mut seen)).await.unwrap();
             let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no text frame") };
             ws.send(Message::text(format!("echo:{t}"))).await.unwrap();
             // A client close is answered by the library; drain until the stream ends.

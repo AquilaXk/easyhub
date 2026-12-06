@@ -52,7 +52,9 @@ impl KeyboardWorld for Live {
             top: Wid,
             threads: Vec<u32>,
         }
+        // SAFETY: `EnumChildWindows` synchronously invokes `visit` with the `&mut Search` pointer passed in `LPARAM`.
         unsafe extern "system" fn visit(child: windows::Win32::Foundation::HWND, state: LPARAM) -> windows::core::BOOL {
+            // SAFETY: `state.0` points to the live `Search` struct owned by `focus_candidates` for the duration of `EnumChildWindows`.
             let search = &mut *(state.0 as *mut Search);
             if belongs_to_top(search.top, wid(child)) {
                 search.threads.push(native::pid_thread(wid(child)).1);

@@ -65,6 +65,9 @@ fn as_active(wparam: usize) -> usize {
     (wparam & !0xffff) | 1
 }
 
+/// # Safety
+/// Invoked by Windows subclass dispatch with a valid `hwnd` and message arguments for `SUBCLASS_ID`.
+// SAFETY: all Win32 subclass and window-proc FFI calls receive the live `hwnd` provided by the OS callback.
 unsafe extern "system" fn keep_active(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize, _id: usize, _data: usize) -> isize {
     match message {
         // A minimized window's activation change goes through unchanged.
