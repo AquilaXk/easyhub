@@ -110,10 +110,29 @@ export const REVIEWED = {
   },
 };
 
-// A string that starts with `..`. Spelling the leading `../` run apart from `[^"]*` made a long run backtrack quadratically.
-const DOTDOT = /"(\.\.[^"]*)"((?:\s*\)?\s*\.join\(\s*"[^"]+"\s*\))*)/g;
+// A string literal that starts with `..`; trailing `.join("...")` chains are scanned linearly to avoid regex backtracking.
+const DOTDOT = /"(\.\.[^"]*)"/g;
+const JOIN_CALL = /\.join\(\s*"([^"]+)"\s*\)/y;
 const REPO_LITERAL =
   /"((?:src|apps|packages|scripts|bin|benchmarks|native|vendor|docs|design|changelog|LICENSES|node_modules)\/[^"]+|package(?:-lock)?\.json)"/g;
+
+function consumeJoinLiterals(line, start) {
+  const parts = [];
+  let pos = start;
+  while (pos < line.length) {
+    while (pos < line.length && /\s/.test(line[pos])) pos += 1;
+    if (line[pos] === ')') {
+      pos += 1;
+      while (pos < line.length && /\s/.test(line[pos])) pos += 1;
+    }
+    JOIN_CALL.lastIndex = pos;
+    const step = JOIN_CALL.exec(line);
+    if (!step) break;
+    parts.push(step[1]);
+    pos = JOIN_CALL.lastIndex;
+  }
+  return parts;
+}
 
 const crateDirOf = (file, manifests) => {
   let dir = posix.dirname(file);
@@ -298,8 +317,8 @@ export function reachesOf(file, text, crate) {
       if (!inCode(match)) continue;
       const ups = match[1].split('/').filter((part) => part === '..').length;
       let path = posix.normalize(posix.join(crate, match[1]));
-      for (const join of (match[2] ?? '').matchAll(/join\(\s*"([^"]+)"/g))
-        path = posix.normalize(posix.join(path, join[1]));
+      for (const literalPart of consumeJoinLiterals(line, match.index + match[0].length))
+        path = posix.normalize(posix.join(path, literalPart));
       const ownBase = /CARGO_MANIFEST_DIR|manifest_dir|crate_dir/.test(line) || file.endsWith('/build.rs');
       if (path === '.' || path === '..' || path.startsWith('../')) reaches.push({ ...at, review: 'root' });
       else if (outside(path) || ownBase || ups < 2) reaches.push({ ...at, path });
