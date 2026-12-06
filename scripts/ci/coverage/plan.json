@@ -19,6 +19,10 @@
         {
           "id": "office-page",
           "producer": "node"
+        },
+        {
+          "id": "docs-site",
+          "producer": "node"
         }
       ]
     },
@@ -765,6 +769,17 @@
       "requires": [
         {
           "anyOf": ["linux/root-fast/1of1#office-page"]
+        }
+      ]
+    },
+    {
+      "name": "docs-site",
+      "family": "node",
+      "owner": "release-engineering",
+      "include": ["docs-site/tests/*.test.mjs"],
+      "requires": [
+        {
+          "anyOf": ["linux/root-fast/1of1#docs-site"]
         }
       ]
     },

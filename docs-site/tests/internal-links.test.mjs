@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
-import {
+import { pathToFileURL } from "node:url";
+import internalLinks, {
   checkInternalLinks,
   decodeEntities,
   internalTarget,
@@ -95,23 +96,42 @@ describe("internal-links unit tests", () => {
   });
 });
 
-describe("built dist/ verification", () => {
-  it("contains zero broken links or missing /easyhub prefixes in dist/", () => {
-    const distDir = fileURLToPath(new URL("../dist", import.meta.url));
-    const files = new Set();
-    const pages = new Map();
-    for (const entry of readdirSync(distDir, { withFileTypes: true, recursive: true })) {
-      if (!entry.isFile()) continue;
-      const abs = join(entry.parentPath, entry.name);
-      const rel = "/" + relative(distDir, abs).split(sep).join("/");
-      files.add(rel);
-      if (rel.endsWith(".html")) {
-        pages.set(rel, scanHtml(readFileSync(abs, "utf8")));
-      }
+describe("astro:build:done integration hook", () => {
+  it("passes on a built directory with valid internal links and fails closed on broken links", () => {
+    const dir = mkdtempSync(join(tmpdir(), "easyhub-docs-links-"));
+    try {
+      mkdirSync(join(dir, "getting-started"), { recursive: true });
+      writeFileSync(
+        join(dir, "index.html"),
+        '<a href="/easyhub/getting-started/#providers">Providers</a>',
+      );
+      writeFileSync(
+        join(dir, "getting-started", "index.html"),
+        '<h2 id="providers">Providers</h2>',
+      );
+      const logs = [];
+      const integration = internalLinks(OPTIONS);
+      integration.hooks["astro:build:done"]({
+        dir: pathToFileURL(dir),
+        logger: { info: (msg) => logs.push(msg) },
+      });
+      assert.equal(logs.length, 1);
+      assert.match(logs[0], /checked 1 internal links across 2 pages/);
+
+      writeFileSync(
+        join(dir, "index.html"),
+        '<a href="/getting-started/">missing base</a><a href="/easyhub/missing/">nope</a>',
+      );
+      assert.throws(
+        () =>
+          integration.hooks["astro:build:done"]({
+            dir: pathToFileURL(dir),
+            logger: { info: () => {} },
+          }),
+        /2 broken internal link\(s\)/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    assert.ok(pages.size >= 20, `expected built docs pages, got ${pages.size}`);
-    const { checked, broken } = checkInternalLinks(files, pages, OPTIONS);
-    assert.ok(checked > 500, `expected >500 checked links, got ${checked}`);
-    assert.deepEqual(broken, []);
   });
 });

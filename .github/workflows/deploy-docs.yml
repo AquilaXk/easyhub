@@ -32,12 +32,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-node-ci
+      - name: Run docs-site unit tests
+        run: node --test docs-site/tests/*.test.mjs
       - name: Build with Astro
         uses: withastro/action@e84f40bd8d2caa9e768ec82ad30dd81f0b280853 # v6.1.2
         with:
           path: ./docs-site
           node-version: 22
           package-manager: bun@1.4.4
+      - name: Verify built docs links
+        run: node docs-site/tests/verify-dist.mjs
 
   deploy:
     needs: build

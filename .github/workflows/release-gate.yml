@@ -246,7 +246,7 @@ jobs:
           DESKTOP_RE="^(${WORKFLOW}|apps/desktop/|apps/mobile/src/|apps/relay/lib/(feedback-attachments|media-http|relay-close-codes)\.mjs$|native/core/|packages/|src/|vendor/|LICENSES/|README\.md$|NOTICE\.md$|CHANGELOG\.md$|changelog/[^/]*\.md$|${MANIFESTS}|scripts/(prune-desktop-runtime|prune-embedding-runtime|native-binary-arch|native-tool-download|runtime-dependency-cache-key)(\.test)?\.mjs$)"
           # The Rust toolchain pin is not here: it selects the Rust core's jobs (core-select.mjs), the only ones that
           # compile. bin/ is the npm launcher; its test is in the root lane.
-          RUNTIME_RE="^(\.github/workflows/|native/|scripts/|src/|packages/|apps/easyhubd-npm/|bin/|benchmarks/terminal-bench-2\.1/analysis/|apps/mobile/fixtures/|${MANIFESTS})"
+          RUNTIME_RE="^(\.github/workflows/|native/|scripts/|src/|packages/|apps/easyhubd-npm/|bin/|benchmarks/terminal-bench-2\.1/analysis/|apps/mobile/fixtures/|docs-site/|${MANIFESTS})"
           # Native patch changes are tested from the checkout, not the published binary.
           PATCH_RE="^(native/easyhub-patch/|${STANDALONE_NEXTEST_INPUTS}|${MANIFESTS})"
           MOBILE_RE="^(apps/mobile/|\.github/workflows/release-gate\.yml$|\.github/workflows/mobile-[^/]*\.yml$)"
@@ -610,6 +610,13 @@ jobs:
           EASYHUB_SLOT: office-page
           EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/office-page.json
         run: node scripts/ci/node-runner.mjs native/core/crates/easyhub-office-author/assets/page/*.test.mjs
+      # The docs-site unit tests sit outside scripts/test.mjs discovery roots and need no built dist/.
+      - name: Run the docs-site unit tests
+        if: matrix.shard == 1
+        env:
+          EASYHUB_SLOT: docs-site
+          EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/docs-site.json
+        run: node scripts/ci/node-runner.mjs docs-site/tests/*.test.mjs
       # A skipped or todo test outside scripts/ci/coverage/exceptions.json fails the job (check-skips.mjs): on a clean checkout a test that
       # skips because its material is absent would otherwise be green and test nothing.
       - name: Check that no test of the root default lane skipped outside the reviewed list
@@ -618,7 +625,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           receipts=("$RECEIPTS/runtime.json")
-          if [[ "$SHARD" == 1 ]]; then receipts+=("$RECEIPTS/office-page.json"); fi
+          if [[ "$SHARD" == 1 ]]; then receipts+=("$RECEIPTS/office-page.json" "$RECEIPTS/docs-site.json"); fi
           node scripts/ci/check-skips.mjs receipts "${receipts[@]}"
       - name: Upload the evidence of this leg
         uses: ./.github/actions/upload-evidence
