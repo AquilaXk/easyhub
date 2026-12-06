@@ -382,6 +382,9 @@ where
             HeadersTimeout,
             Notified,
         }
+        // Before the first request arrives, bound the connection with headers_timeout so zero-byte peers cannot hold
+        // MAX_CONNECTIONS permits indefinitely.
+        let initial_deadline = (self.served == 0).then(|| Instant::now() + self.limits.headers_timeout);
         let mut started: Option<Instant> = None;
         loop {
             if !self.buf.is_empty() {
@@ -404,9 +407,14 @@ where
             if shared.is_destroyed() || (self.lifecycle.is_closing() && self.buf.is_empty()) {
                 return Next::Close;
             }
-            // After a response the socket idles for keepAliveTimeout; before the first request it waits for ever.
+            // After a response the socket idles for keepAliveTimeout; before the first request it is bounded by headersTimeout.
             let inactivity = (self.served > 0).then(|| self.limits.keep_alive_timeout + self.limits.keep_alive_buffer);
-            let headers_deadline = started.map(|at| at + self.limits.headers_timeout);
+            let headers_deadline = match (started, initial_deadline) {
+                (Some(at), Some(initial)) => Some((at + self.limits.headers_timeout).min(initial)),
+                (Some(at), None) => Some(at + self.limits.headers_timeout),
+                (None, Some(initial)) => Some(initial),
+                (None, None) => None,
+            };
             let wake = {
                 let read = async {
                     match inactivity {
@@ -433,7 +441,8 @@ where
                 // The peer closed: half a head is a bad request, nothing is a quiet end.
                 Wake::Read(_) => return if self.buf.is_empty() { Next::Close } else { Next::Refuse(400) },
                 Wake::Inactive => return Next::Close,
-                Wake::HeadersTimeout => return Next::Refuse(408),
+                // A silent zero-byte peer closes without lingering so its connection permit is released immediately.
+                Wake::HeadersTimeout => return if self.buf.is_empty() { Next::Close } else { Next::Refuse(408) },
                 Wake::Notified => {}
             }
         }

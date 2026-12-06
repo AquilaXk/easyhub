@@ -34,3 +34,27 @@ async fn an_upgraded_socket_holds_its_place_in_the_connection_limit_until_it_is_
     drop(socket);
     assert_eq!(server.free_connection_slots(), MAX_CONNECTIONS);
 }
+
+#[tokio::test]
+async fn a_zero_byte_connection_times_out_and_releases_its_permit() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let limits = Limits { headers_timeout: std::time::Duration::from_millis(80), ..Limits::default() };
+    let server = Server::start(0, None, Arc::new(Keep(Mutex::new(tx))), limits).await.unwrap();
+    assert_eq!(server.free_connection_slots(), MAX_CONNECTIONS);
+    let mut silent = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+    // Wait until the server closes the silent connection and frees its permit.
+    let mut buf = [0u8; 64];
+    let read = easyhub_rt::time::timeout(std::time::Duration::from_secs(2), tokio::io::AsyncReadExt::read(&mut silent, &mut buf))
+        .await
+        .expect("silent connection closed before deadline")
+        .unwrap();
+    assert_eq!(read, 0, "silent zero-byte peer closes without response body");
+    drop(silent);
+    for _ in 0..40 {
+        if server.free_connection_slots() == MAX_CONNECTIONS {
+            break;
+        }
+        easyhub_rt::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(server.free_connection_slots(), MAX_CONNECTIONS, "connection permit must be released");
+}

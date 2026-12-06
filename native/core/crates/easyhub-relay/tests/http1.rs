@@ -578,7 +578,15 @@ async fn a_head_that_cannot_be_served_is_refused_with_a_bare_status_line_and_clo
     let (server, addr) = echo_server().await;
     let big = format!("GET / HTTP/1.1\r\nHost: h\r\nX-Big: {}\r\n\r\n", "a".repeat(20 * 1024));
     assert!(exchange(addr, big.as_bytes()).await.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
-    for malformed in ["GARBAGE\r\n\r\n", "GET / HTTP/1.1\r\nBad Header\r\n\r\n", "GET / HTTP/2.5\r\nHost: h\r\n\r\n"] {
+    for malformed in [
+        "GARBAGE\r\n\r\n",
+        "GET / HTTP/1.1\r\nBad Header\r\n\r\n",
+        "GET / HTTP/2.5\r\nHost: h\r\n\r\n",
+        "POST /body HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        "POST /body HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n0\r\n\r\n",
+        "POST /body HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "GET /hello HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    ] {
         let text = exchange(addr, malformed.as_bytes()).await;
         assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n") && text.contains("Connection: close"), "{malformed:?}: {text}");
     }

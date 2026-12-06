@@ -251,12 +251,16 @@ fn has_token(value: &str, token: &str) -> bool {
     value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
-fn framing_of(content_length: Option<u64>, transfer_encoding: Option<String>) -> Result<Framing, HeadError> {
+fn framing_of(minor: u8, content_length: Option<u64>, transfer_encoding: Option<&str>) -> Result<Framing, HeadError> {
     match (content_length, transfer_encoding) {
         (Some(_), Some(_)) => Err(HeadError::Malformed),
         (None, Some(coding)) => {
-            let last = coding.rsplit(',').next().map_or("", str::trim);
-            if last.eq_ignore_ascii_case("chunked") { Ok(Framing::Chunked) } else { Err(HeadError::Malformed) }
+            if minor == 0 {
+                return Err(HeadError::Malformed);
+            }
+            // Only bare `chunked` is supported; compound, duplicate, or unknown transfer codings are rejected to prevent
+            // request smuggling.
+            if coding.eq_ignore_ascii_case("chunked") { Ok(Framing::Chunked) } else { Err(HeadError::Malformed) }
         }
         (Some(0), None) | (None, None) => Ok(Framing::None),
         (Some(length), None) => Ok(Framing::Length(length)),
@@ -270,6 +274,7 @@ fn build(request: &httparse::Request<'_, '_>, head_len: usize) -> Result<ParsedH
     }
     let minor = request.version.ok_or(HeadError::Malformed)?;
     let mut headers = Headers::default();
+    let mut host_seen = false;
     let mut content_length: Option<u64> = None;
     let mut transfer_encoding: Option<String> = None;
     let (mut connection_close, mut connection_keep_alive, mut connection_upgrade, mut upgrade_header) = (false, false, false, false);
@@ -277,13 +282,24 @@ fn build(request: &httparse::Request<'_, '_>, head_len: usize) -> Result<ParsedH
         let name = header.name.to_ascii_lowercase();
         let value = latin1(trim_ows(header.value));
         match name.as_str() {
+            "host" => {
+                if host_seen {
+                    return Err(HeadError::Malformed);
+                }
+                host_seen = true;
+            }
             "content-length" => {
                 if content_length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(HeadError::Malformed);
                 }
                 content_length = Some(value.parse::<u64>().map_err(|_| HeadError::Malformed)?);
             }
-            "transfer-encoding" => transfer_encoding = Some(value.clone()),
+            "transfer-encoding" => {
+                if transfer_encoding.is_some() {
+                    return Err(HeadError::Malformed);
+                }
+                transfer_encoding = Some(value.clone());
+            }
             "connection" => {
                 connection_close |= has_token(&value, "close");
                 connection_keep_alive |= has_token(&value, "keep-alive");
@@ -294,7 +310,7 @@ fn build(request: &httparse::Request<'_, '_>, head_len: usize) -> Result<ParsedH
         }
         headers.add(&name, value);
     }
-    let framing = framing_of(content_length, transfer_encoding)?;
+    let framing = framing_of(minor, content_length, transfer_encoding.as_deref())?;
     let keep_alive = if minor == 1 { !connection_close } else { connection_keep_alive };
     Ok(ParsedHead {
         method: method.to_owned(),
@@ -337,7 +353,7 @@ mod tests {
         let parsed = head("POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nbody");
         assert_eq!(parsed.framing, Framing::Length(4));
         assert_eq!(parsed.head_len, "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n".len());
-        assert_eq!(head("POST /p HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n").framing, Framing::Chunked);
+        assert_eq!(head("POST /p HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n").framing, Framing::Chunked);
         assert_eq!(head("GET / HTTP/1.1\r\n\r\n").framing, Framing::None);
     }
 
@@ -363,6 +379,15 @@ mod tests {
             "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
             "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: \r\n\r\n",
+            "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n",
+            "GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n",
             "GET / HTTP/2.0\r\n\r\n",
         ] {
             assert!(matches!(parse(text.as_bytes(), MAX_HEADER_BYTES), Parse::Refused(HeadError::Malformed)), "{text:?}");
