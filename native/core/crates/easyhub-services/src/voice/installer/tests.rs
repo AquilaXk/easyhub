@@ -213,3 +213,20 @@ async fn a_lock_is_listed_while_held_and_unlinked_when_its_install_is_dropped() 
     installer.release(lock).await;
     assert!(!path.exists() && !held().contains(&path));
 }
+
+#[tokio::test]
+async fn zero_expected_size_and_gzip_bomb_fail_closed() {
+    let mut world = world(None).await;
+    world.manifest["model"]["size"] = json!(0);
+    world.manifest["models"]["standard"]["size"] = json!(0);
+    let dir = tempfile::tempdir().unwrap();
+    let err = installer(dir.path(), &world.manifest, "test-x64").install(Missing { whisper: false, model: true, ffmpeg: false }, None).await.unwrap_err();
+    assert!(err.contains("missing a positive size"), "{err}");
+
+    let gz_path = dir.path().join("bomb.gz");
+    let out_path = dir.path().join("out.bin");
+    std::fs::write(&gz_path, gz_of(&vec![b'0'; 8192])).unwrap();
+    let err = extract_gz_bounded(&gz_path, &out_path, 1024).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(!out_path.exists(), "oversized output file is removed on failure");
+}

@@ -21,6 +21,15 @@ use super::Actions;
 use super::file_error;
 use crate::office::get_full_path;
 
+// WHY: bounds untrusted workbook entry counts scanned during page-setup DPI repair.
+const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+// WHY: bounds single worksheet XML decompressed bytes during DPI repair.
+const MAX_SHEET_BYTES: u64 = 128 * 1024 * 1024;
+// WHY: bounds total decompressed worksheet bytes read across a workbook.
+const MAX_TOTAL_SHEET_BYTES: u64 = 512 * 1024 * 1024;
+// WHY: bounds raw workbook file size read into memory before DPI repair.
+const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// An entry name decoded by its language-encoding flag (bit 11, which a valid Unicode Path field sets): UTF-8 with it,
 /// CP437 without, as zip 2 read it. zip 9 reads any valid UTF-8 as UTF-8, so two distinct CP437 names could become one.
 fn entry_name(raw: &[u8], flags: u16) -> String {
@@ -71,15 +80,31 @@ fn decode(bytes: &[u8]) -> String {
 /// The package with every zero DPI of its worksheets set to 96, and how many entries changed. The package is returned as it
 /// was (and the count is 0) when nothing needed repair.
 pub fn repair_package(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    repair_package_with_limits(bytes, MAX_ARCHIVE_ENTRIES, MAX_SHEET_BYTES, MAX_TOTAL_SHEET_BYTES)
+}
+
+fn repair_package_with_limits(bytes: &[u8], max_entries: usize, max_sheet_bytes: u64, max_total_sheet_bytes: u64) -> Result<(Vec<u8>, usize), String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if archive.len() > max_entries {
+        return Err(format!("Workbook archive exceeds entry count limit ({} > {max_entries})", archive.len()));
+    }
     let mut repaired: Vec<(usize, String)> = Vec::new();
+    let mut total_sheet_bytes: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
         if !sheet_entry().is_match(&entry_name(entry.name_raw(), entry.flags().as_u16())) {
             continue;
         }
+        let cap = max_sheet_bytes.min(max_total_sheet_bytes.saturating_sub(total_sheet_bytes));
+        if entry.size() > cap {
+            return Err("Worksheet XML exceeds uncompressed size limit".to_owned());
+        }
         let mut raw = Vec::new();
-        entry.read_to_end(&mut raw).map_err(|error| error.to_string())?;
+        (&mut entry).take(cap.saturating_add(1)).read_to_end(&mut raw).map_err(|error| error.to_string())?;
+        if raw.len() as u64 > cap {
+            return Err("Worksheet XML exceeds uncompressed size limit".to_owned());
+        }
+        total_sheet_bytes = total_sheet_bytes.saturating_add(raw.len() as u64);
         let xml = decode(&raw);
         let updated = dpi_attribute().replace_all(&xml, "${1}=\"96\"");
         if updated != xml {
@@ -121,7 +146,10 @@ pub fn repair_excel_page_setup_dpi<P: WriteProof>(actions: &Actions<'_, P>, path
     let full = get_full_path(path)?;
     let mut stream = actions.env.platform.open_exclusive(Path::new(&full)).map_err(|error| file_error("Open", 4, &full, &error))?;
     let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    (&mut stream).take(MAX_PACKAGE_BYTES.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err("Workbook file exceeds size limit".to_owned());
+    }
     let (repaired, changed) = repair_package(&bytes)?;
     // The exclusive handle has no way to shorten the file, so it is let go before the repaired package replaces the content.
     drop(stream);
@@ -202,5 +230,24 @@ mod tests {
     #[test]
     fn a_file_that_is_not_a_package_is_an_error() {
         assert!(repair_package(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn adversarial_workbook_bounds_fail_closed_on_sheet_bomb_total_size_and_entry_count() {
+        let payload = vec![b' '; 32 * 1024];
+        let bomb = package(&[("xl/worksheets/sheet1.xml", &payload)]);
+        let err = repair_package_with_limits(&bomb, 10, 4 * 1024, 1024 * 1024).unwrap_err();
+        assert!(err.contains("uncompressed size limit"), "{err}");
+
+        let multi = package(&[
+            ("xl/worksheets/sheet1.xml", &vec![b'a'; 2048]),
+            ("xl/worksheets/sheet2.xml", &vec![b'b'; 2048]),
+            ("xl/worksheets/sheet3.xml", &vec![b'c'; 2048]),
+        ]);
+        let err = repair_package_with_limits(&multi, 10, 4096, 5000).unwrap_err();
+        assert!(err.contains("uncompressed size limit"), "{err}");
+
+        let err = repair_package_with_limits(&multi, 2, 4096, 1024 * 1024).unwrap_err();
+        assert!(err.contains("entry count limit"), "{err}");
     }
 }

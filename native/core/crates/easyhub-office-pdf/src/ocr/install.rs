@@ -7,6 +7,7 @@
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use easyhub_fsio::{ReadProof, WriteProof};
 use easyhub_rt::{CancellationToken, LaneTokens};
@@ -16,7 +17,20 @@ use sha2::{Digest, Sha256};
 use super::lane_job;
 
 /// The upper bound of what one archive may unpack to.
+// WHY: bounds decompressed OCR engine and language payloads against gzip/zip bombs.
 const MAX_UNPACKED_BYTES: u64 = 1 << 30;
+// WHY: prevents stalled OCR engine or language downloads from hanging indefinitely.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+// WHY: bounds raw compressed OCR downloads buffered in memory before checksum verification.
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+// WHY: bounds zip entry counts unpacked from an OCR engine archive.
+const MAX_ZIP_ENTRIES: usize = 4_096;
+// WHY: bounds concurrent OCR language downloads from a single `a+b+c` specification.
+const MAX_LANGUAGES: usize = 16;
+
+/// Pinned lowercase hex SHA-256 digests of `.traineddata.gz` archives fetched from the default CDN.
+/// Languages without a pinned digest are refused fail-closed when `lang_path` is `None`.
+pub const LANGUAGE_SHA256: &[(&str, &str)] = &[];
 
 /// How a release asset is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,15 +86,43 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 async fn download(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder().build().map_err(|error| error.to_string())?;
-    let response = client.get(url).send().await.map_err(|error| error.to_string())?;
+    download_with_limits(url, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES).await
+}
+
+fn format_reqwest_error(url: &str, error: &reqwest::Error) -> String {
+    if error.is_timeout() { format!("OCR download from {url} timed out") } else { error.to_string() }
+}
+
+async fn download_with_limits(url: &str, timeout: Duration, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder().timeout(timeout).build().map_err(|error| error.to_string())?;
+    let mut response = client.get(url).send().await.map_err(|error| format_reqwest_error(url, &error))?;
     if !response.status().is_success() {
         return Err(format!("Network error while fetching {url}. Response code: {}", response.status().as_u16()));
     }
-    response.bytes().await.map(|bytes| bytes.to_vec()).map_err(|error| error.to_string())
+    if response.content_length().is_some_and(|declared| declared > max_bytes) {
+        return Err(format!("OCR download from {url} exceeds the size limit ({max_bytes} bytes)"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| format_reqwest_error(url, &error))? {
+        if (body.len() + chunk.len()) as u64 > max_bytes {
+            return Err(format!("OCR download from {url} exceeds the size limit ({max_bytes} bytes)"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn gunzip_bounded(archive: &[u8], max_unpacked: u64, context: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    GzDecoder::new(archive).take(max_unpacked.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| format!("{context}: {error}"))?;
+    if bytes.len() as u64 > max_unpacked {
+        return Err(format!("{context}: unpacked size exceeds limit ({max_unpacked} bytes)"));
+    }
+    Ok(bytes)
 }
 
 /// A file of an unpacked asset: where it goes under the folder, its bytes, whether it is a program.
+#[derive(Debug)]
 struct Unpacked {
     path: PathBuf,
     bytes: Vec<u8>,
@@ -88,14 +130,20 @@ struct Unpacked {
 }
 
 fn unpack(asset: &EngineAsset, archive: &[u8]) -> Result<Vec<Unpacked>, String> {
+    unpack_with_limits(asset, archive, MAX_ZIP_ENTRIES, MAX_UNPACKED_BYTES)
+}
+
+fn unpack_with_limits(asset: &EngineAsset, archive: &[u8], max_entries: usize, max_unpacked: u64) -> Result<Vec<Unpacked>, String> {
     match asset.format {
         ArchiveFormat::Gzip => {
-            let mut bytes = Vec::new();
-            GzDecoder::new(archive).take(MAX_UNPACKED_BYTES).read_to_end(&mut bytes).map_err(|error| format!("The OCR engine archive is damaged: {error}"))?;
+            let bytes = gunzip_bounded(archive, max_unpacked, "The OCR engine archive is damaged")?;
             Ok(vec![Unpacked { path: PathBuf::from(asset.executable), bytes, program: true }])
         }
         ArchiveFormat::Zip => {
             let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|error| format!("The OCR engine archive is damaged: {error}"))?;
+            if zip.len() > max_entries {
+                return Err(format!("The OCR engine archive exceeds entry count limit ({} > {max_entries})", zip.len()));
+            }
             let mut files = Vec::new();
             let mut total = 0u64;
             for index in 0..zip.len() {
@@ -105,12 +153,20 @@ fn unpack(asset: &EngineAsset, archive: &[u8]) -> Result<Vec<Unpacked>, String> 
                 if entry.is_dir() {
                     continue;
                 }
-                total = total.saturating_add(entry.size());
-                if total > MAX_UNPACKED_BYTES {
+                let remaining = max_unpacked.saturating_sub(total);
+                if entry.size() > remaining {
                     return Err("The OCR engine archive unpacks to more than it may".to_owned());
                 }
-                let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-                entry.read_to_end(&mut bytes).map_err(|error| format!("The OCR engine archive is damaged: {error}"))?;
+                let mut bytes = Vec::new();
+                // Read remaining + 1 so forged zip headers cannot bypass the bound.
+                (&mut entry)
+                    .take(remaining.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| format!("The OCR engine archive is damaged: {error}"))?;
+                if bytes.len() as u64 > remaining {
+                    return Err("The OCR engine archive unpacks to more than it may".to_owned());
+                }
+                total = total.saturating_add(bytes.len() as u64);
                 let program = path == Path::new(asset.executable);
                 files.push(Unpacked { path, bytes, program });
             }
@@ -218,6 +274,21 @@ fn is_url(base: &str) -> bool {
 
 /// The decompressed data of one language: from the CDN (or the URL `lang_path` names) or from a local folder.
 async fn fetch_language(lanes: &LaneTokens, name: &str, lang_path: Option<&str>, cancel: &CancellationToken) -> Result<Vec<u8>, String> {
+    fetch_language_with_pins(lanes, name, lang_path, LANGUAGE_SHA256, MAX_UNPACKED_BYTES, cancel).await
+}
+
+async fn fetch_language_with_pins(
+    lanes: &LaneTokens,
+    name: &str,
+    lang_path: Option<&str>,
+    pins: &[(&str, &str)],
+    max_unpacked: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, String> {
+    let pinned_sha = pins.iter().find_map(|(lang, sha)| (*lang == name).then_some(*sha));
+    if lang_path.is_none() && pinned_sha.is_none() {
+        return Err(format!("OCR language '{name}' has no pinned SHA-256 checksum for CDN download"));
+    }
     let file = format!("{name}.traineddata.gz");
     let data = match lang_path {
         Some(base) if !is_url(base) => {
@@ -227,13 +298,22 @@ async fn fetch_language(lanes: &LaneTokens, name: &str, lang_path: Option<&str>,
         Some(base) => download(&format!("{}/{file}", base.trim_end_matches('/'))).await?,
         None => download(&format!("https://cdn.jsdelivr.net/npm/@tesseract.js-data/{name}/4.0.0_best_int/{file}")).await?,
     };
-    if !data.starts_with(&[0x1f, 0x8b]) {
-        return Ok(data);
-    }
+    let expected_sha = pinned_sha.map(str::to_ascii_lowercase);
+    let lang_name = name.to_owned();
     lane_job(lanes.cpu_bulk, cancel, move |_| {
-        let mut bytes = Vec::new();
-        GzDecoder::new(data.as_slice()).take(MAX_UNPACKED_BYTES).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-        Ok::<_, String>(bytes)
+        if let Some(expected) = expected_sha {
+            let actual = hex(&Sha256::digest(&data));
+            if actual != expected {
+                return Err(format!("OCR language '{lang_name}' download does not match its pinned checksum (expected {expected}, got {actual})"));
+            }
+        }
+        if !data.starts_with(&[0x1f, 0x8b]) {
+            if data.len() as u64 > max_unpacked {
+                return Err(format!("OCR language '{lang_name}' data exceeds size limit ({max_unpacked} bytes)"));
+            }
+            return Ok(data);
+        }
+        gunzip_bounded(&data, max_unpacked, &format!("OCR language '{lang_name}' archive is damaged"))
     })
     .await?
 }
@@ -269,10 +349,14 @@ pub async fn ensure_languages(
     lang_path: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    let names = language_names(languages);
+    if names.len() > MAX_LANGUAGES {
+        return Err(format!("Too many OCR languages requested ({} > {MAX_LANGUAGES})", names.len()));
+    }
     let folder = cache_path.to_path_buf();
     lane_job(lanes.durability_io, cancel, move |lane| easyhub_fsio::create_dir_all(lane, &folder)).await?.map_err(|error| error.to_string())?;
     let mut downloads = tokio::task::JoinSet::new();
-    for name in language_names(languages) {
+    for name in names {
         downloads.spawn(ensure_language(*lanes, name.to_owned(), cache_path.to_path_buf(), lang_path.map(str::to_owned), cancel.clone()));
     }
     while let Some(done) = downloads.join_next().await {
@@ -299,4 +383,115 @@ pub fn cached_languages<P: ReadProof>(proof: &P, cache_path: &Path) -> Vec<Strin
 /// Whether the program is installed already.
 pub fn engine_installed<P: ReadProof>(proof: &P, engine_root: &Path, assets: &[EngineAsset], platform: &str) -> bool {
     asset_for(assets, platform).is_some_and(|asset| easyhub_fsio::is_file(proof, engine_root.join(ENGINE_VERSION).join(asset.executable)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).expect("encode gz");
+        encoder.finish().expect("finish gz")
+    }
+
+    #[test]
+    fn gunzip_and_unpack_fail_closed_instead_of_truncating() {
+        let bomb = gzip(&vec![b'0'; 8192]);
+        let err = gunzip_bounded(&bomb, 1024, "test").unwrap_err();
+        assert!(err.contains("unpacked size exceeds limit"), "{err}");
+
+        let asset = EngineAsset { platform: "test", url: "", sha256: "", format: ArchiveFormat::Gzip, executable: "tesseract" };
+        let err = unpack_with_limits(&asset, &bomb, 16, 1024).unwrap_err();
+        assert!(err.contains("unpacked size exceeds limit"), "{err}");
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..4 {
+            writer.start_file(format!("lib{i}.so"), opts).expect("start");
+            writer.write_all(&vec![b'a'; 512]).expect("write");
+        }
+        writer.start_file("tesseract", opts).expect("start");
+        writer.write_all(b"bin").expect("write");
+        let zip_bytes = writer.finish().expect("finish").into_inner();
+        let zip_asset = EngineAsset { format: ArchiveFormat::Zip, ..asset };
+        let err = unpack_with_limits(&zip_asset, &zip_bytes, 2, 1024 * 1024).unwrap_err();
+        assert!(err.contains("entry count limit"), "{err}");
+        let err = unpack_with_limits(&zip_asset, &zip_bytes, 16, 1000).unwrap_err();
+        assert!(err.contains("unpacks to more than it may"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_limits_enforce_size_cap_and_timeout_and_language_pins_fail_closed() {
+        // 1. Oversized HTTP response (both Content-Length and streamed chunked body) fails closed.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut req = [0u8; 512];
+                    let _ = socket.read(&mut req).await;
+                    let req_str = String::from_utf8_lossy(&req);
+                    if req_str.starts_with("GET /big ") {
+                        let body = vec![b'x'; 2048];
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    } else if req_str.starts_with("GET /chunked ") {
+                        let chunk = vec![b'y'; 2048];
+                        let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", chunk.len());
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&chunk).await;
+                        let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                    } else {
+                        // Stall forever to trigger timeout.
+                        easyhub_rt::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+        let err = download_with_limits(&format!("http://{addr}/big"), Duration::from_secs(5), 512).await.unwrap_err();
+        assert!(err.contains("exceeds the size limit"), "{err}");
+        let err = download_with_limits(&format!("http://{addr}/chunked"), Duration::from_secs(5), 512).await.unwrap_err();
+        assert!(err.contains("exceeds the size limit"), "{err}");
+        let err = download_with_limits(&format!("http://{addr}/stall"), Duration::from_millis(80), 4096).await.unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("timed out"), "{err}");
+        server.abort();
+
+        // 2. Unpinned default CDN language download fails closed without network access.
+        let lanes = easyhub_rt::testing::tokens();
+        let cancel = CancellationToken::new();
+        let err = fetch_language_with_pins(&lanes, "eng", None, &[], 1024, &cancel).await.unwrap_err();
+        assert!(err.contains("no pinned SHA-256"), "{err}");
+
+        // 3. Pinned SHA-256 mismatch fails closed, matching SHA-256 succeeds, oversized gzip fails closed.
+        let dir = PathBuf::from(easyhub_testkit::target_tmpdir!()).join("ocr-install-bounds");
+        if easyhub_testkit::exists(&dir) {
+            easyhub_testkit::remove_dir_all(&dir);
+        }
+        easyhub_testkit::create_dir_all(&dir);
+        let gz_bytes = gzip(b"traineddata");
+        let good_sha = hex(&Sha256::digest(&gz_bytes));
+        easyhub_testkit::write(&dir.join("eng.traineddata.gz"), &gz_bytes);
+        let dir_str = dir.to_string_lossy().into_owned();
+        let bad_sha = "0".repeat(64);
+        let err = fetch_language_with_pins(&lanes, "eng", Some(&dir_str), &[("eng", bad_sha.as_str())], 1024, &cancel).await.unwrap_err();
+        assert!(err.contains("does not match its pinned checksum"), "{err}");
+        let ok = fetch_language_with_pins(&lanes, "eng", Some(&dir_str), &[("eng", good_sha.as_str())], 1024, &cancel).await.expect("pinned match");
+        assert_eq!(ok, b"traineddata");
+        let err = fetch_language_with_pins(&lanes, "eng", Some(&dir_str), &[("eng", good_sha.as_str())], 4, &cancel).await.unwrap_err();
+        assert!(err.contains("unpacked size exceeds limit"), "{err}");
+
+        // 4. Language count cap rejects > MAX_LANGUAGES.
+        let too_many = (0..=MAX_LANGUAGES).map(|i| format!("l{i}")).collect::<Vec<_>>().join("+");
+        let err = ensure_languages(&lanes, &too_many, &dir, Some(&dir_str), &cancel).await.unwrap_err();
+        assert!(err.contains("Too many OCR languages"), "{err}");
+        easyhub_testkit::remove_dir_all(&dir);
+    }
 }

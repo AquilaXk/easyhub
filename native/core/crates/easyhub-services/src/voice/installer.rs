@@ -25,7 +25,7 @@ macro_rules! with_proof {
 }
 
 use std::collections::BTreeSet;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -48,6 +48,8 @@ const LOCK_MAX_AGE_MS: i64 = 30 * 60 * 1000;
 const LOCK_POLL: Duration = Duration::from_millis(250);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(1200);
+// WHY: caps decompressed voice runtime gz binaries written to disk against gzip bombs.
+const MAX_GZ_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The CUDA toolkit and driver facts a variant's `requires` is matched against.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -330,9 +332,20 @@ fn chmod_extracted(root: &Path, executable: &str) {
 /// `extractGz`: the single compressed file to `dest`, flushed to disk.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a bulk-lane job")]
 fn extract_gz(archive: &Path, dest: &Path) -> io::Result<()> {
-    let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
+    extract_gz_bounded(archive, dest, MAX_GZ_UNPACKED_BYTES)
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a bulk-lane job")]
+fn extract_gz_bounded(archive: &Path, dest: &Path, max_bytes: u64) -> io::Result<()> {
+    let decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
+    let mut limited = decoder.take(max_bytes.saturating_add(1));
     let mut out = std::fs::File::create(dest)?;
-    io::copy(&mut decoder, &mut out)?;
+    let copied = io::copy(&mut limited, &mut out)?;
+    if copied > max_bytes {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("gzip archive exceeds unpacked size limit ({max_bytes} bytes)")));
+    }
     out.flush()?;
     out.sync_all()
 }
@@ -627,8 +640,10 @@ impl Steps for ManagedVoiceInstaller {
     ) -> Result<(), String> {
         let sink: Option<ProgressSink> =
             progress.map(|inner| Arc::new(move |progress: Progress| inner(Progress { label: phase.to_owned(), ..progress })) as ProgressSink);
-        let limit = if expected == 0 { u64::MAX } else { expected };
-        let spec = Spec { url, dest, max_bytes: limit, expected_bytes: expected, label: "voice runtime download", lane: self.parts.bulk };
+        if expected == 0 {
+            return Err(format!("[voice-runtime] manifest entry for {phase} is missing a positive size ({url})"));
+        }
+        let spec = Spec { url, dest, max_bytes: expected, expected_bytes: expected, label: "voice runtime download", lane: self.parts.bulk };
         let outcome = easyhub_rt::time::timeout(timeout, download_once(&spec, sink.as_ref(), &CancellationToken::new())).await;
         match outcome {
             Ok(Ok(_)) => Ok(()),

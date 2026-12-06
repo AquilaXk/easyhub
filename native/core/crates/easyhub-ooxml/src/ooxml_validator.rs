@@ -33,6 +33,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// The pinned validator package version.
 pub const VERSION: &str = "0.3.0";
 const MAX_ARCHIVE_BYTES: u64 = 160 * 1024 * 1024;
+// WHY: bounds tar entry counts scanned while extracting the validator binary from a tarball.
+const MAX_TAR_ENTRIES: usize = 1_024;
+// WHY: bounds total decompressed tarball bytes read through gzip when extracting the validator binary.
+const MAX_UNPACKED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+// WHY: bounds the extracted validator binary buffered in memory.
+const MAX_VALIDATOR_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 5 * 1024 * 1024;
 /// A cached binary of at most this size is a truncated or failed download, never the validator: the real executable is
 /// tens of megabytes.
@@ -550,16 +556,37 @@ fn verify_integrity(archive: &[u8], integrity: &str) -> Result<()> {
 
 /// The body of the tarball's entry named `wanted` (`package/<binary>`).
 fn archive_entry(archive: &[u8], wanted: &str) -> Result<Vec<u8>> {
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
-    let entries = tar.entries().map_err(|error| ValidatorError(error.to_string()))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| ValidatorError(error.to_string()))?;
-        if entry.path_bytes().as_ref() != wanted.as_bytes() {
-            continue;
+    archive_entry_with_limits(archive, wanted, MAX_TAR_ENTRIES, MAX_UNPACKED_ARCHIVE_BYTES, MAX_VALIDATOR_BINARY_BYTES)
+}
+
+fn archive_entry_with_limits(archive: &[u8], wanted: &str, max_entries: usize, max_unpacked_archive: u64, max_binary_bytes: u64) -> Result<Vec<u8>> {
+    let limited_gz = flate2::read::GzDecoder::new(archive).take(max_unpacked_archive.saturating_add(1));
+    let mut tar = tar::Archive::new(limited_gz);
+    let mut seen = 0usize;
+    {
+        let entries = tar.entries().map_err(|error| ValidatorError(error.to_string()))?;
+        for entry in entries {
+            seen += 1;
+            if seen > max_entries {
+                return fail(format!("OOXML validator archive exceeds entry count limit ({max_entries})"));
+            }
+            let mut entry = entry.map_err(|error| ValidatorError(error.to_string()))?;
+            if entry.path_bytes().as_ref() != wanted.as_bytes() {
+                continue;
+            }
+            if entry.size() > max_binary_bytes {
+                return fail("OOXML validator binary exceeds unpacked size limit");
+            }
+            let mut body = Vec::new();
+            (&mut entry).take(max_binary_bytes.saturating_add(1)).read_to_end(&mut body).map_err(|error| ValidatorError(error.to_string()))?;
+            if body.len() as u64 > max_binary_bytes {
+                return fail("OOXML validator binary exceeds unpacked size limit");
+            }
+            return Ok(body);
         }
-        let mut body = Vec::new();
-        entry.read_to_end(&mut body).map_err(|error| ValidatorError(error.to_string()))?;
-        return Ok(body);
+    }
+    if tar.into_inner().limit() == 0 {
+        return fail("OOXML validator archive exceeds unpacked size limit");
     }
     fail(format!("OOXML validator archive is missing {wanted}"))
 }
@@ -750,4 +777,44 @@ pub fn validate_in<P: WriteProof>(lane: &P, env: &Environment, path: &Path, requ
         return Ok(ValidationResult::failed(runtime, Some(reason)));
     }
     Ok(parse_validator_output(&exit.stdout, runtime, request.office_version))
+}
+
+#[cfg(test)]
+mod archive_bounds_tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, *path, *data).expect("append tar entry");
+            }
+            builder.finish().expect("finish tar");
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar_bytes).expect("encode gz");
+        encoder.finish().expect("finish gz")
+    }
+
+    #[test]
+    fn archive_entry_fails_closed_on_binary_size_and_entry_count() {
+        let payload = vec![b'x'; 4096];
+        let oversized = tar_gz(&[("package/validator", &payload)]);
+        let err = archive_entry_with_limits(&oversized, "package/validator", 16, 1024 * 1024, 1024).unwrap_err();
+        assert!(err.0.contains("unpacked size limit"), "{err}");
+
+        let many = tar_gz(&[("a", b"1"), ("b", b"2"), ("c", b"3"), ("package/validator", b"ok")]);
+        let err = archive_entry_with_limits(&many, "package/validator", 2, 1024 * 1024, 1024).unwrap_err();
+        assert!(err.0.contains("entry count limit"), "{err}");
+
+        let ok = archive_entry_with_limits(&many, "package/validator", 16, 1024 * 1024, 1024).expect("within bounds");
+        assert_eq!(ok, b"ok");
+    }
 }

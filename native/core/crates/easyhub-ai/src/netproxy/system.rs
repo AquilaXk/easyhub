@@ -626,28 +626,35 @@ impl Drop for ResolverHandle {
 /// Reads `reg query` for the Internet Settings key (Windows).
 pub struct WindowsRegistry;
 
+// WHY: caps reg.exe stdout buffered in memory when reading Windows Internet Settings.
+const MAX_REG_OUTPUT_BYTES: u64 = 1024 * 1024;
+
 fn reg_exe() -> std::path::PathBuf {
     let root = std::env::var("SystemRoot").ok().filter(|root| !root.is_empty()).unwrap_or_else(|| r"C:\Windows".into());
     std::path::Path::new(&root).join("System32").join("reg.exe")
 }
 
+fn read_bounded_output<R: std::io::Read>(reader: R, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
 fn query_registry_key(key: &str) -> Option<HashMap<String, String>> {
-    use std::io::Read;
     let mut command = std::process::Command::new(reg_exe());
     command.args(["query", key]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        let _ = tx.send(bytes);
+        let _ = tx.send(read_bounded_output(stdout, MAX_REG_OUTPUT_BYTES));
     });
     let output = match rx.recv_timeout(REG_QUERY_TIMEOUT) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -662,5 +669,16 @@ impl RegistryReader for WindowsRegistry {
     async fn read(&self) -> Option<RegistryValues> {
         let settings = tokio::task::spawn_blocking(|| query_registry_key(INTERNET_SETTINGS_KEY)).await.ok()??;
         Some(registry_values(&settings))
+    }
+}
+
+#[cfg(test)]
+mod bounded_reg_output_tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_output_accepts_within_cap_and_rejects_oversized_stream() {
+        assert_eq!(read_bounded_output(std::io::Cursor::new(vec![b'a'; 64]), 64), Some(vec![b'a'; 64]));
+        assert_eq!(read_bounded_output(std::io::Cursor::new(vec![b'a'; 65]), 64), None);
     }
 }

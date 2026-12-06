@@ -7,6 +7,12 @@ use std::io::Read;
 use std::path::Path;
 
 const TAR_BLOCK: usize = 512;
+// WHY: bounds managed engine archive entry counts against directory-entry bombs.
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+// WHY: bounds decompressed bytes extracted from managed engine archives against zip/gzip/tar bombs.
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+// WHY: bounds GNU long-name payloads inside ustar tar headers.
+const MAX_TAR_LONG_NAME_BYTES: usize = 4_096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractError {
@@ -47,14 +53,26 @@ fn field(block: &[u8], start: usize, len: usize) -> String {
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
-fn octal(block: &[u8], start: usize, len: usize) -> usize {
-    usize::from_str_radix(easyhub_js::js_trim(&field(block, start, len)), 8).unwrap_or(0)
+fn octal_checked(block: &[u8], start: usize, len: usize) -> Result<usize, ExtractError> {
+    let raw = field(block, start, len);
+    let trimmed = easyhub_js::js_trim(&raw);
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    usize::from_str_radix(trimmed, 8).map_err(|_| ExtractError::Other(format!("invalid octal field in tar header: {trimmed:?}")))
 }
 
 /// Minimal ustar/GNU reader: regular files and directories, `prefix`, GNU long names, pax skipped.
 pub fn parse_ustar(buffer: &[u8]) -> Vec<TarEntry> {
+    parse_ustar_checked(buffer, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES).unwrap_or_default()
+}
+
+/// Fail-closed ustar/GNU reader enforcing strict octal sizes, checked arithmetic, truncation checks,
+/// entry count cap, and total payload byte cap.
+pub fn parse_ustar_checked(buffer: &[u8], max_entries: usize, max_bytes: u64) -> Result<Vec<TarEntry>, ExtractError> {
     let mut entries = Vec::new();
-    let mut offset = 0;
+    let mut total_bytes: u64 = 0;
+    let mut offset: usize = 0;
     let mut long_name = String::new();
     while offset + TAR_BLOCK <= buffer.len() {
         let header = &buffer[offset..offset + TAR_BLOCK];
@@ -62,14 +80,22 @@ pub fn parse_ustar(buffer: &[u8]) -> Vec<TarEntry> {
             break;
         }
         let name = field(header, 0, 100);
-        let mode = octal(header, 100, 8) as u32;
-        let size = octal(header, 124, 12);
+        let mode = octal_checked(header, 100, 8)? as u32;
+        let size = octal_checked(header, 124, 12)?;
         let typeflag = header[156];
         let prefix = field(header, 345, 155);
-        let data_start = offset + TAR_BLOCK;
-        let data = &buffer[data_start.min(buffer.len())..(data_start + size).min(buffer.len())];
-        offset = data_start + size.div_ceil(TAR_BLOCK) * TAR_BLOCK;
+        let data_start = offset.checked_add(TAR_BLOCK).ok_or_else(|| ExtractError::Other("tar header offset overflow".to_owned()))?;
+        let data_end = data_start.checked_add(size).ok_or_else(|| ExtractError::Other("tar entry size overflow".to_owned()))?;
+        if data_end > buffer.len() {
+            return Err(ExtractError::Other("truncated tar entry payload".to_owned()));
+        }
+        let padded = size.div_ceil(TAR_BLOCK).checked_mul(TAR_BLOCK).ok_or_else(|| ExtractError::Other("tar entry padding overflow".to_owned()))?;
+        offset = data_start.checked_add(padded).ok_or_else(|| ExtractError::Other("tar next offset overflow".to_owned()))?;
+        let data = &buffer[data_start..data_end];
         if typeflag == b'L' {
+            if data.len() > MAX_TAR_LONG_NAME_BYTES {
+                return Err(ExtractError::Other("tar GNU long name exceeds limit".to_owned()));
+            }
             long_name = String::from_utf8_lossy(data).trim_end_matches('\0').to_owned();
             continue;
         }
@@ -87,12 +113,26 @@ pub fn parse_ustar(buffer: &[u8]) -> Vec<TarEntry> {
             continue;
         }
         match typeflag {
-            b'5' => entries.push(TarEntry { name: full.trim_end_matches('/').to_owned(), dir: true, mode, data: Vec::new() }),
-            0 | b'0' => entries.push(TarEntry { name: full, dir: false, mode, data: data.to_vec() }),
+            b'5' => {
+                if entries.len() >= max_entries {
+                    return Err(ExtractError::Other(format!("archive exceeds entry count limit ({max_entries})")));
+                }
+                entries.push(TarEntry { name: full.trim_end_matches('/').to_owned(), dir: true, mode, data: Vec::new() });
+            }
+            0 | b'0' => {
+                if entries.len() >= max_entries {
+                    return Err(ExtractError::Other(format!("archive exceeds entry count limit ({max_entries})")));
+                }
+                total_bytes = total_bytes.saturating_add(data.len() as u64);
+                if total_bytes > max_bytes {
+                    return Err(ExtractError::Other(format!("archive exceeds unpacked size limit ({max_bytes} bytes)")));
+                }
+                entries.push(TarEntry { name: full, dir: false, mode, data: data.to_vec() });
+            }
             _ => {}
         }
     }
-    entries
+    Ok(entries)
 }
 
 #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
@@ -113,10 +153,9 @@ fn write_entry(dest: &Path, name: &str, data: &[u8], mode: u32) -> Result<String
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
 pub fn extract_tar_gz(src: &Path, dest: &Path) -> Result<Vec<String>, ExtractError> {
-    let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(fs::File::open(src)?).read_to_end(&mut raw)?;
+    let raw = gunzip_bounded(src, MAX_ARCHIVE_BYTES)?;
     let mut written = Vec::new();
-    for entry in parse_ustar(&raw) {
+    for entry in parse_ustar_checked(&raw, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)? {
         if !is_safe_entry_path(&entry.name) {
             return Err(ExtractError::Unsafe(entry.name));
         }
@@ -158,8 +197,17 @@ fn entry_name(raw: &[u8], flags: u16) -> String {
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
 pub fn extract_zip(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool) -> Result<Vec<String>, ExtractError> {
+    extract_zip_bounded(src, dest, skip, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
+fn extract_zip_bounded(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool, max_entries: usize, max_bytes: u64) -> Result<Vec<String>, ExtractError> {
     let mut archive = zip::ZipArchive::new(fs::File::open(src)?).map_err(|e| ExtractError::Other(e.to_string()))?;
+    if archive.len() > max_entries {
+        return Err(ExtractError::Other(format!("zip archive exceeds entry count limit ({} > {max_entries})", archive.len())));
+    }
     let mut written = Vec::new();
+    let mut total_bytes: u64 = 0;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| ExtractError::Other(e.to_string()))?;
         let name = entry_name(file.name_raw(), file.flags().as_u16());
@@ -174,8 +222,16 @@ pub fn extract_zip(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool) -> Resu
             continue;
         }
         let mode = file.unix_mode().unwrap_or(0);
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        if file.size() > remaining {
+            return Err(ExtractError::Other(format!("zip archive exceeds unpacked size limit ({max_bytes} bytes)")));
+        }
         let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
+        (&mut file).take(remaining.saturating_add(1)).read_to_end(&mut data)?;
+        if data.len() as u64 > remaining {
+            return Err(ExtractError::Other(format!("zip archive exceeds unpacked size limit ({max_bytes} bytes)")));
+        }
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
         written.push(write_entry(dest, &name, &data, mode)?);
     }
     Ok(written)
@@ -192,15 +248,33 @@ pub fn extract_archive(archive: &str, src: &Path, dest: &Path, bin_path: &str) -
         "zip" => extract_zip(src, dest, |_| false),
         "tar.gz" | "tgz" => extract_tar_gz(src, dest),
         "gz" => write_binary(dest, bin_path, &gunzip(src)?),
-        "none" | "" => write_binary(dest, bin_path, &fs::read(src)?),
+        "none" | "" => write_binary(dest, bin_path, &read_bounded(src, MAX_ARCHIVE_BYTES)?),
         other => Err(ExtractError::Unsupported(other.to_owned())),
     }
 }
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
 fn gunzip(src: &Path) -> Result<Vec<u8>, ExtractError> {
+    gunzip_bounded(src, MAX_ARCHIVE_BYTES)
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
+fn gunzip_bounded(src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
     let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(fs::File::open(src)?).read_to_end(&mut raw)?;
+    flate2::read::GzDecoder::new(fs::File::open(src)?).take(max_bytes.saturating_add(1)).read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(ExtractError::Other(format!("gzip archive exceeds unpacked size limit ({max_bytes} bytes)")));
+    }
+    Ok(raw)
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
+fn read_bounded(src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
+    let mut raw = Vec::new();
+    fs::File::open(src)?.take(max_bytes.saturating_add(1)).read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(ExtractError::Other(format!("binary exceeds size limit ({max_bytes} bytes)")));
+    }
     Ok(raw)
 }
 
@@ -315,5 +389,43 @@ mod tests {
         assert_eq!(extract_archive("zip", &archive, &out, "").unwrap(), ["\u{251C}\u{2310}x.txt", "\u{E9}x.txt"]);
         assert_eq!(std::fs::read(out.join("\u{251C}\u{2310}x.txt")).unwrap(), b"first");
         assert_eq!(std::fs::read(out.join("\u{E9}x.txt")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn adversarial_ustar_gzip_and_zip_bounds_fail_closed() {
+        // Invalid octal size fails closed instead of silently becoming 0.
+        let mut bad_octal = tar_header("a.txt", 4, b'0');
+        bad_octal[124..135].copy_from_slice(b"not_octal!!");
+        assert!(parse_ustar_checked(&bad_octal, 16, 4096).is_err());
+
+        // Truncated payload (declared size > buffer) fails closed.
+        let truncated = tar_header("a.txt", 2048, b'0');
+        assert!(parse_ustar_checked(&truncated, 16, 4096).is_err());
+
+        // Entry count and total byte caps fail closed.
+        let multi = tar(&[("a", b"1111", b'0'), ("b", b"2222", b'0'), ("c", b"3333", b'0')]);
+        assert!(parse_ustar_checked(&multi, 2, 4096).is_err());
+        assert!(parse_ustar_checked(&multi, 16, 8).is_err());
+        assert_eq!(parse_ustar_checked(&multi, 16, 12).unwrap().len(), 3);
+
+        // Gzip bomb fails closed instead of unbounded allocation.
+        let dir = tempfile::tempdir().unwrap();
+        let gz_path = dir.path().join("bomb.gz");
+        std::fs::write(&gz_path, gz(&vec![b'0'; 8192])).unwrap();
+        assert!(gunzip_bounded(&gz_path, 1024).is_err());
+
+        // Zip bomb & entry count cap fail closed.
+        let zip_path = dir.path().join("bomb.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for i in 0..3 {
+                w.start_file(format!("f{i}.bin"), o).unwrap();
+                w.write_all(&vec![b'z'; 2048]).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        assert!(extract_zip_bounded(&zip_path, &dir.path().join("z1"), |_| false, 2, 1024 * 1024).is_err());
+        assert!(extract_zip_bounded(&zip_path, &dir.path().join("z2"), |_| false, 10, 4096).is_err());
     }
 }

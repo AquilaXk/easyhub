@@ -15,6 +15,13 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
+// WHY: caps untrusted OOXML zip entry counts against central-directory floods.
+const MAX_ZIP_ENTRIES: usize = 50_000;
+// WHY: caps single-entry decompressed memory against deflate zip bombs.
+const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+// WHY: caps total decompressed memory across all entries in one OOXML package.
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// One entry of a package.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -203,11 +210,19 @@ impl Package {
     }
 
     fn load_with(bytes: &[u8], check_crc: bool) -> Result<Self, String> {
+        Self::load_with_limits(bytes, check_crc, MAX_ZIP_ENTRIES, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES)
+    }
+
+    fn load_with_limits(bytes: &[u8], check_crc: bool, max_entries: usize, max_entry_bytes: u64, max_total_bytes: u64) -> Result<Self, String> {
         if bytes.len() < 22 {
             return Err(no_end_of_central_directory(bytes));
         }
         let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| read_error(&error, bytes))?;
+        if archive.len() > max_entries {
+            return Err(format!("Zip archive exceeds entry count limit ({} > {max_entries})", archive.len()));
+        }
         let mut package = Self::new();
+        let mut total_bytes: u64 = 0;
         for number in 0..archive.len() {
             let mut file = archive.by_index(number).map_err(|error| read_error(&error, bytes))?;
             let name = resolve(&entry_name(file.name_raw(), file.flags().as_u16()));
@@ -215,8 +230,12 @@ impl Package {
             let date = file.last_modified().unwrap_or_default();
             let mut data = Vec::new();
             if !dir {
-                // A checksum that does not match is reported after the whole entry was read: kept when it is not compared.
-                if let Err(error) = file.read_to_end(&mut data) {
+                let entry_cap = max_entry_bytes.min(max_total_bytes.saturating_sub(total_bytes));
+                if file.size() > entry_cap {
+                    return Err("Zip archive exceeds uncompressed size limit".to_owned());
+                }
+                // Read up to entry_cap + 1 so lying zip headers cannot bypass the bound.
+                if let Err(error) = (&mut file).take(entry_cap.saturating_add(1)).read_to_end(&mut data) {
                     let checksum = error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("Invalid checksum");
                     if !checksum {
                         return Err(error.to_string());
@@ -225,6 +244,10 @@ impl Package {
                         return Err("Corrupted zip : CRC32 mismatch".to_owned());
                     }
                 }
+                if data.len() as u64 > entry_cap {
+                    return Err("Zip archive exceeds uncompressed size limit".to_owned());
+                }
+                total_bytes = total_bytes.saturating_add(data.len() as u64);
             }
             package.add(&name, data, dir, date, false);
         }
@@ -477,5 +500,32 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn adversarial_zip_bounds_fail_closed_on_entry_count_entry_size_and_total_size() {
+        // Deflated bomb: small compressed input expanding beyond per-entry cap.
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("bomb.xml", deflated).expect("start");
+        writer.write_all(&vec![b'0'; 64 * 1024]).expect("write");
+        let bomb = writer.finish().expect("finish").into_inner();
+        assert!(bomb.len() < 1024, "deflated payload stays tiny on disk");
+        let err = Package::load_with_limits(&bomb, true, 10, 4 * 1024, 1024 * 1024).unwrap_err();
+        assert!(err.contains("uncompressed size limit"), "{err}");
+
+        // Multiple entries within per-entry cap whose sum exceeds total cap.
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..4 {
+            writer.start_file(format!("part{i}.xml"), deflated).expect("start");
+            writer.write_all(&vec![b'a'; 2048]).expect("write");
+        }
+        let multi = writer.finish().expect("finish").into_inner();
+        let err = Package::load_with_limits(&multi, true, 10, 4096, 5000).unwrap_err();
+        assert!(err.contains("uncompressed size limit"), "{err}");
+
+        // Entry count bomb exceeding max_entries.
+        let err = Package::load_with_limits(&multi, true, 2, 4096, 1024 * 1024).unwrap_err();
+        assert!(err.contains("entry count limit"), "{err}");
     }
 }
