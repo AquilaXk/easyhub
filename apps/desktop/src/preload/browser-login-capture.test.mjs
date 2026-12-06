@@ -348,4 +348,71 @@ test('prefers visible username inputs over hidden inputs and ignores hidden inpu
   } finally {
     hiddenOnlyStep1.cleanup();
   }
+
+  const disabledHidden = setupDom(`
+    <form id="f2">
+      <input type="hidden" name="username" autocomplete="username" disabled value="disabled-user" />
+      <input type="password" value="pw-step2" />
+    </form>
+  `);
+  try {
+    disabledHidden.dom.window.document
+      .getElementById('f2')
+      .dispatchEvent(new disabledHidden.dom.window.Event('submit', { bubbles: true }));
+    assert.deepEqual(disabledHidden.signals, [{ kind: 'submit', username: '', password: 'pw-step2' }]);
+  } finally {
+    disabledHidden.cleanup();
+  }
+});
+
+test('treats SPA modal Cancel and Close buttons without type="button" as auxiliary controls while preserving form submit buttons', async () => {
+  const spa = setupDom(
+    `
+    <div id="modal">
+      <button id="close" aria-label="Close">×</button>
+      <button id="cancel">Cancel</button>
+      <input name="email" type="email" value="spa@example.com" />
+      <input name="password" type="password" value="spa-pw" />
+      <button id="signin">Sign in</button>
+    </div>
+  `,
+    { settleDelayMs: 25 }
+  );
+  try {
+    const doc = spa.dom.window.document;
+    // Direct clicks on Cancel / Close without type="button" must not capture credentials.
+    doc.getElementById('cancel').dispatchEvent(new spa.dom.window.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('close').dispatchEvent(new spa.dom.window.MouseEvent('click', { bubbles: true }));
+    assert.deepEqual(spa.signals, []);
+
+    // Clicking Sign in captures and arms settle; clicking Cancel before removal cancels settle.
+    doc.getElementById('signin').dispatchEvent(new spa.dom.window.MouseEvent('click', { bubbles: true }));
+    assert.deepEqual(spa.signals, [{ kind: 'submit', username: 'spa@example.com', password: 'spa-pw' }]);
+    doc.getElementById('cancel').dispatchEvent(new spa.dom.window.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('modal').remove();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(spa.signals, [{ kind: 'submit', username: 'spa@example.com', password: 'spa-pw' }]);
+  } finally {
+    spa.cleanup();
+  }
+
+  const formWithResetLabel = setupDom(`
+    <form id="f">
+      <button id="glyph-close" aria-label="Close">×</button>
+      <input name="email" type="email" value="reset@example.com" />
+      <input name="password" type="password" value="new-pw" />
+      <button id="reset-submit">Reset password</button>
+    </form>
+  `);
+  try {
+    const doc = formWithResetLabel.dom.window.document;
+    doc.getElementById('glyph-close').addEventListener('click', (event) => event.preventDefault());
+    doc.getElementById('glyph-close').dispatchEvent(new formWithResetLabel.dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.deepEqual(formWithResetLabel.signals, []);
+
+    doc.getElementById('reset-submit').dispatchEvent(new formWithResetLabel.dom.window.MouseEvent('click', { bubbles: true }));
+    assert.deepEqual(formWithResetLabel.signals, [{ kind: 'submit', username: 'reset@example.com', password: 'new-pw' }]);
+  } finally {
+    formWithResetLabel.cleanup();
+  }
 });

@@ -119,8 +119,8 @@ function scoreUsernameField(
   const type = inputType(element);
   const tokens = autocompleteTokens(element);
   if (!visible) {
-    // Allow a hidden username field only as a step-2 carrier alongside a password field.
-    if (!passwordElement || type !== 'hidden') return -1;
+    // Allow a hidden username field only as an active step-2 carrier alongside a password field.
+    if (!passwordElement || type !== 'hidden' || element.disabled || !element.isConnected) return -1;
     const identity = `${element.name || ''} ${element.id || ''}`;
     if (!tokens.includes('username') && !tokens.includes('email') && !/(?:user|email|login|account)/i.test(identity)) {
       return -1;
@@ -186,7 +186,8 @@ function isExplicitSubmitControl(control: Element): boolean {
   }
   if (control.tagName === 'BUTTON') {
     const rawType = (control.getAttribute('type') || '').trim().toLowerCase();
-    return rawType === '' || rawType === 'submit';
+    if (rawType === 'submit') return true;
+    return rawType === '' && Boolean((control as HTMLButtonElement).form ?? control.closest('form'));
   }
   return false;
 }
@@ -196,6 +197,7 @@ function isAuxiliaryControl(control: Element): boolean {
     return true;
   }
   if (control.hasAttribute('aria-pressed') || control.hasAttribute('aria-expanded')) return true;
+  if (CLOSE_GLYPH_RE.test(String(control.textContent || '').trim())) return true;
   if (isExplicitSubmitControl(control)) return false;
   const label = [
     control.getAttribute('aria-label'),
@@ -207,7 +209,6 @@ function isAuxiliaryControl(control: Element): boolean {
     .map((part) => String(part || '').trim())
     .filter(Boolean)
     .join(' ');
-  if (CLOSE_GLYPH_RE.test(String(control.textContent || '').trim())) return true;
   return NON_SUBMIT_CONTROL_RE.test(label);
 }
 
@@ -311,11 +312,13 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
         return;
       }
       clearLastSubmit();
-      lastSubmit = { username, password: pickedPassword.password, at: timestamp };
-      lastSubmitTimer = setTimeout(() => {
-        lastSubmitTimer = null;
-        lastSubmit = null;
-      }, dedupeWindowMs);
+      if (dedupeWindowMs > 0) {
+        lastSubmit = { username, password: pickedPassword.password, at: timestamp };
+        lastSubmitTimer = setTimeout(() => {
+          lastSubmitTimer = null;
+          lastSubmit = null;
+        }, dedupeWindowMs);
+      }
       send({ kind: 'submit', username, password: pickedPassword.password });
       scheduleSettle(pickedPassword.element);
       return;

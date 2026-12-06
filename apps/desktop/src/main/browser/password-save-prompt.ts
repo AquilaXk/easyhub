@@ -180,7 +180,8 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     if (now() - entry.submittedAt > STAGED_SUBMISSION_TTL_MS) return;
     if (guest.isDestroyed() || options.isAgentControlled?.(guest)) return;
     if (neverOrigins.has(entry.origin) || !options.vault.isWritable()) return;
-    const targetLandedOrigin = landedOrigin || entry.origin;
+    const targetLandedOrigin = landedOrigin ? secureOrigin(landedOrigin) : entry.origin;
+    if (!targetLandedOrigin || !sameSite(entry.origin, targetLandedOrigin)) return;
     const gen = bumpGeneration(guest);
     inFlight.set(guest, {
       origin: entry.origin,
@@ -234,6 +235,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
         const username = signal.username || rememberedUsernameFor(guest, origin);
         if (!username) return;
         rememberedUsernames.delete(guest);
+        pendingMap.delete(guest);
         inFlight.delete(guest);
         bumpGeneration(guest);
         staged.set(guest, {
@@ -245,9 +247,12 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
         });
         return;
       }
-      case 'settled':
+      case 'settled': {
+        const candidate = staged.get(guest);
+        if (!candidate || candidate.origin !== origin) return;
         void promote(guest);
         return;
+      }
       default: {
         const exhaustive: never = signal;
         return exhaustive;
@@ -290,6 +295,10 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     guest.on('did-navigate-in-page', (_event: unknown, url: string, isMainFrame: boolean) => {
       if (!isMainFrame) return;
       const destOrigin = secureOrigin(url);
+      const active = pendingMap.get(guest);
+      if (active && !isAllowedPromptOrigin(destOrigin, active.origin, active.landedOrigin)) {
+        pendingMap.delete(guest);
+      }
       const activePromotion = inFlight.get(guest);
       if (
         activePromotion &&

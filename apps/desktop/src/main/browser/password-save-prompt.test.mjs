@@ -363,6 +363,14 @@ test('invalidates in-flight promote() on cross-origin navigation, error response
       expectedOffered: false,
     },
     {
+      name: 'cross-origin bounce-back did-navigate',
+      interrupt: (guest) => {
+        guest.navigate('https://evil.other.org/', 200);
+        guest.navigate('https://bank.example.com/dashboard', 200);
+      },
+      expectedOffered: false,
+    },
+    {
       name: 'same-origin HTTP 401 did-navigate',
       interrupt: (guest) => guest.navigate('https://bank.example.com/login', 401),
       expectedOffered: false,
@@ -445,4 +453,70 @@ test('rejects capture signals when senderFrame.url is empty instead of falling b
   } finally {
     cleanup();
   }
+});
+
+test('clears stale pending prompt on a subsequent login submit even when the new login matches the vault or fails', async () => {
+  const { vault, waitPromotions, cleanup } = fakeVault();
+  try {
+    await vault.upsert({
+      origin: 'https://app.example.com',
+      username: 'bob@example.com',
+      password: 'bob-saved-password',
+      source: 'manual',
+    });
+    const prompts = createBrowserPasswordSavePrompts({ vault });
+    const guest = fakeGuest('https://app.example.com/login');
+    prompts.watch(guest);
+
+    prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'alice@example.com', password: 'alice-new-password' });
+    guest.navigate('https://app.example.com/dashboard', 200);
+    await waitPromotions();
+    assert.equal(prompts.pending(guest)?.username, 'alice@example.com');
+
+    // User returns to login on the same origin and signs in as bob (already saved).
+    guest.navigate('https://app.example.com/login', 200);
+    assert.equal(prompts.pending(guest)?.username, 'alice@example.com');
+    prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'bob@example.com', password: 'bob-saved-password' });
+    assert.equal(prompts.pending(guest), undefined, 'new submit must clear previous pending prompt immediately');
+    guest.navigate('https://app.example.com/dashboard', 200);
+    await waitPromotions();
+    assert.equal(prompts.pending(guest), undefined, 'alice prompt must not linger after bob matches saved password');
+  } finally {
+    cleanup();
+  }
+});
+
+test('ignores cross-origin settled signals and rejects cross-site or insecure explicit landedOrigin in promote()', async () => {
+  let matchCalls = 0;
+  const prompts = createBrowserPasswordSavePrompts({
+    vault: {
+      isWritable: () => true,
+      matchLogin: async () => {
+        matchCalls += 1;
+        return 'missing';
+      },
+      upsert: async () => {},
+    },
+  });
+  const guest = fakeGuest('https://bank.example.com/login');
+  prompts.watch(guest);
+  prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'alice', password: 'secret' });
+
+  // Settled signal from a different frame origin must neither query the vault nor promote staged credentials.
+  guest.setFrameUrl('https://evil.other.org/modal');
+  prompts.capture(guest, guest.mainFrame, { kind: 'settled' });
+  await Promise.resolve();
+  assert.equal(matchCalls, 0);
+  assert.equal(prompts.pending(guest), undefined);
+
+  // Direct promote() with cross-site or non-HTTPS landedOrigin must fail closed.
+  await prompts.promote(guest, 'https://evil.other.org');
+  assert.equal(matchCalls, 0);
+  assert.equal(prompts.pending(guest), undefined);
+
+  guest.setFrameUrl('https://bank.example.com/login');
+  prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'alice', password: 'secret' });
+  await prompts.promote(guest, 'http://bank.example.com');
+  assert.equal(matchCalls, 0);
+  assert.equal(prompts.pending(guest), undefined);
 });
