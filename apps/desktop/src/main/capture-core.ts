@@ -2,6 +2,7 @@ import type { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
+import desktopPackage from '../../package.json';
 import { CAPTURE_PROJECT_FILES, captureAgentConfig, captureShowcaseAnswers } from './capture-host';
 import { CorePortRelay, type CoreEndpoint, type CorePortRelayOptions } from './core-port/relay';
 import { requestCoreStop, resolveLocalCore, type CoreProcess } from './protocol/local-core';
@@ -194,7 +195,7 @@ export async function startCaptureCore(
     };
     link = await (dependencies.openLink
       ? dependencies.openLink(resolveEndpoint, onScope)
-      : defaultOpenLink(resolveEndpoint, onScope, dependencies.version ?? '0.0.0'));
+      : defaultOpenLink(resolveEndpoint, onScope, dependencies.version ?? desktopPackage.version));
     return {
       endpoint,
       profile,
