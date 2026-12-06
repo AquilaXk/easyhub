@@ -29,12 +29,14 @@ function watchBrowserGuest(
     leave: ReturnType<typeof createBrowserLeaveConfirmation>;
     pageIdentity: ReturnType<typeof createBrowserHostPageIdentity>['store'];
     linkedSignIns: BrowserHostFoundation['linkedSignIns'];
+    passwordSave: BrowserHostFoundation['passwordSave'];
   }
 ): void {
   const { leave } = watchers;
   watchers.display.track(guest);
   // "Continue with Google/GitHub" sign-ins this page completes are remembered.
   watchers.linkedSignIns.watch(guest);
+  watchers.passwordSave.watch(guest);
   watchers.displayTextures.attach(guest);
   watchers.nativeViews?.watch(guest);
   watchers.fullscreen?.watch(guest);
@@ -85,6 +87,7 @@ export function createBrowserHostPages(options: {
     | 'nativeView'
     | 'sendToRenderer'
     | 'linkedSignIns'
+    | 'passwordSave'
   >;
   onGuest?: (guest: WebContents) => void;
   /** Cancel the agent on a page a person took over natively. */
@@ -121,6 +124,7 @@ export function createBrowserHostPages(options: {
         leave: base.leave,
         pageIdentity: base.pageIdentity.store,
         linkedSignIns: base.linkedSignIns,
+        passwordSave: base.passwordSave,
       });
       options.onGuest?.(guest);
     },

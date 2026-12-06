@@ -72,3 +72,72 @@ test('a HID chooser connects only the device a person picks', async (context) =>
   await act(async () => document.querySelector('footer button:not(.primary)').click());
   assert.deepEqual(sent.at(-1), { type: 'answer-dialog', requestId: 'permission_2', accept: false });
 });
+
+test('a save-password prompt renders site and username, focuses the card (not Save), and sends save/dismiss/never answers', async (context) => {
+  const show = render(context);
+  const sent = [];
+  const control = async (action) => sent.push(action);
+
+  await show({
+    frame: {
+      url: 'https://app.example.com/dashboard',
+      dialog: {
+        id: 'save_password_1',
+        type: 'save-password',
+        message: '',
+        savePassword: { origin: 'https://app.example.com', username: 'alice@example.com' },
+      },
+    },
+    control,
+  });
+
+  const card = document.querySelector('.browser-page-prompt');
+  const primary = document.querySelector('footer .primary');
+  const neverBtn = document.querySelector('footer .browser-save-password-never');
+  const buttons = [...document.querySelectorAll('footer button')];
+  assert.equal(document.querySelector('header h3').textContent, t('Save password?'));
+  assert.equal(primary.textContent, t('Save'));
+  assert.equal(neverBtn.textContent, t('Never for this site'));
+  assert.equal(document.activeElement, card, 'focuses the card so Enter after login cannot save by accident');
+  assert.match(document.querySelector('.browser-save-password-details').textContent, /app\.example\.com/);
+  assert.match(document.querySelector('.browser-save-password-details').textContent, /alice@example\.com/);
+
+  await act(async () => primary.click());
+  assert.deepEqual(sent.at(-1), {
+    type: 'answer-dialog',
+    requestId: 'save_password_1',
+    accept: true,
+    promptText: '',
+  });
+
+  await show({
+    frame: {
+      url: 'https://app.example.com/dashboard',
+      dialog: {
+        id: 'save_password_2',
+        type: 'save-password',
+        message: '',
+        savePassword: { origin: 'https://app.example.com', username: 'alice@example.com', update: true },
+      },
+    },
+    control,
+  });
+  assert.equal(document.querySelector('header h3').textContent, t('Update password?'));
+  assert.equal(document.querySelector('footer .primary').textContent, t('Update'));
+
+  await act(async () => document.querySelector('footer .browser-save-password-never').click());
+  assert.deepEqual(sent.at(-1), {
+    type: 'answer-dialog',
+    requestId: 'save_password_2',
+    accept: false,
+    remember: 'site',
+  });
+
+  // Not now button dismisses without remembering.
+  await act(async () => buttons[1].click());
+  assert.deepEqual(sent.at(-1), {
+    type: 'answer-dialog',
+    requestId: 'save_password_2',
+    accept: false,
+  });
+});

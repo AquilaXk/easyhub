@@ -120,7 +120,7 @@ export interface DesktopBrowserCredentialSuggestion {
   label: string;
 }
 
-export type DesktopVaultLoginSource = 'chat' | 'manual' | 'chrome' | 'csv';
+export type DesktopVaultLoginSource = 'chat' | 'manual' | 'chrome' | 'csv' | 'browser';
 
 /** A saved login as 설정 › 인증 관리 lists it: never a password or an
  *  authenticator key, only whether one is stored. */
@@ -336,6 +336,16 @@ export interface DesktopBrowserPageDialog {
     siteListFull?: boolean;
     /** A device chooser (`hid`): the devices a person may pick one of. */
     devices?: Array<{ id: string; name: string }>;
+  };
+  /** A `save-password` dialog offers to save or update a login the person just
+   *  signed in with on this site; the password itself never leaves main. */
+  savePassword?: {
+    /** The HTTPS origin the login will be saved under. */
+    origin: string;
+    /** The username/email captured from the sign-in form. */
+    username: string;
+    /** True when a login for this origin and username already exists with a different password. */
+    update?: boolean;
   };
 }
 

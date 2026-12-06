@@ -36,6 +36,8 @@ function sourceText(row: AuthRow): string {
       return t('From CSV');
     case 'chat':
       return t('Saved from chat');
+    case 'browser':
+      return t('Saved from browser');
     case 'manual':
       return t('Added manually');
     default:

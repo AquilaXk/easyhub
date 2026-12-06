@@ -1,0 +1,273 @@
+/** Captures sign-in form submissions inside the built-in browser partition's
+ *  isolated preload context and notifies the main process directly. Never
+ *  exposes globals to page JavaScript and never logs or persists credentials. */
+
+// COUPLING: apps/desktop/src/main/browser/password-save-prompt.ts listens on this exact channel.
+export const BROWSER_PAGE_LOGIN_CHANNEL = 'easyhub-browser-page-login';
+
+// WHY: bound captured login field lengths before crossing guest IPC.
+export const MAX_LOGIN_USERNAME_CHARS = 512;
+// WHY: bound captured login passwords before crossing guest IPC.
+export const MAX_LOGIN_PASSWORD_CHARS = 4096;
+// WHY: bound DOM walk on large documents so capture never stalls page input.
+const MAX_WALKED_ELEMENTS = 4096;
+// WHY: wait briefly after an SPA submit to see whether the login form closed without navigating.
+const SPA_SETTLE_DELAY_MS = 900;
+// WHY: coalesce click-on-submit-button + form submit events for the same gesture.
+const SUBMIT_DEDUPE_MS = 250;
+// WHY: reject control characters that cannot belong to a valid login identifier.
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export type BrowserPageLoginSignal =
+  | { kind: 'username'; username: string }
+  | { kind: 'submit'; username: string; password: string }
+  | { kind: 'settled' };
+
+function autocompleteTokens(element: HTMLInputElement): string[] {
+  return String(element.autocomplete || element.getAttribute('autocomplete') || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function inputType(element: HTMLInputElement): string {
+  return String(element.type || 'text').toLowerCase();
+}
+
+function isHiddenByStyle(element: HTMLElement): boolean {
+  if (element.getAttribute('aria-hidden') === 'true' || element.hidden) return true;
+  const view = element.ownerDocument?.defaultView;
+  if (!view || typeof view.getComputedStyle !== 'function') return false;
+  const style = view.getComputedStyle(element);
+  if (style.display === 'none' || style.visibility === 'hidden') return true;
+  if (style.opacity !== '' && Number(style.opacity) === 0) return true;
+  // In real Chromium, a rendered document has non-zero root layout; in jsdom rects are always 0x0.
+  const rootRect = element.ownerDocument.documentElement?.getBoundingClientRect?.();
+  if (rootRect && (rootRect.width > 0 || rootRect.height > 0)) {
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return true;
+  }
+  return false;
+}
+
+function isVisibleInput(element: HTMLInputElement): boolean {
+  if (!element.isConnected || element.disabled) return false;
+  if (inputType(element) === 'hidden') return false;
+  return !isHiddenByStyle(element);
+}
+
+function collectInputs(root: Document | Element): HTMLInputElement[] {
+  const inputs: HTMLInputElement[] = [];
+  let visited = 0;
+  const visit = (node: ParentNode): void => {
+    const elements = node.querySelectorAll('*');
+    for (let i = 0; i < elements.length && visited < MAX_WALKED_ELEMENTS; i++) {
+      visited += 1;
+      const el = elements[i];
+      if (el.tagName === 'INPUT') inputs.push(el as HTMLInputElement);
+      const shadow = (el as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot;
+      if (shadow) visit(shadow);
+    }
+  };
+  visit(root);
+  return inputs;
+}
+
+function cleanUsername(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_LOGIN_USERNAME_CHARS || CONTROL_CHAR_RE.test(trimmed)) return '';
+  return trimmed;
+}
+
+function cleanPassword(raw: string): string {
+  if (!raw || raw.length > MAX_LOGIN_PASSWORD_CHARS) return '';
+  return raw;
+}
+
+function selectPassword(inputs: readonly HTMLInputElement[]): { element: HTMLInputElement; password: string } | null {
+  const candidates = inputs.filter((element) => {
+    if (!isVisibleInput(element) || inputType(element) !== 'password') return false;
+    if (autocompleteTokens(element).includes('one-time-code')) return false;
+    return cleanPassword(element.value).length > 0;
+  });
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    return { element: candidates[0], password: cleanPassword(candidates[0].value) };
+  }
+  // Multiple non-empty password fields: accept when all match (e.g. new-password + confirm)
+  // or when two new-password fields match alongside a current-password field.
+  const newPasswordFields = candidates.filter((el) => autocompleteTokens(el).includes('new-password'));
+  if (newPasswordFields.length >= 2) {
+    const first = cleanPassword(newPasswordFields[0].value);
+    if (first && newPasswordFields.every((el) => el.value === first)) {
+      return { element: newPasswordFields[0], password: first };
+    }
+    return null;
+  }
+  const first = cleanPassword(candidates[0].value);
+  if (first && candidates.every((el) => el.value === first)) {
+    return { element: candidates[0], password: first };
+  }
+  return null;
+}
+
+function scoreUsernameField(element: HTMLInputElement, passwordElement: HTMLInputElement | null): number {
+  const type = inputType(element);
+  const tokens = autocompleteTokens(element);
+  const visible = isVisibleInput(element);
+  if (!visible) {
+    // Allow a hidden username field only when explicitly marked as a username/email carrier (2-step logins).
+    if (type !== 'hidden') return -1;
+    const identity = `${element.name || ''} ${element.id || ''}`;
+    if (!tokens.includes('username') && !tokens.includes('email') && !/(?:user|email|login|account)/i.test(identity)) {
+      return -1;
+    }
+  } else if (!['text', 'email', 'tel', 'url'].includes(type)) {
+    return -1;
+  }
+  if (tokens.includes('one-time-code') || tokens.includes('cc-number')) return -1;
+  const identity = [
+    element.name,
+    element.id,
+    element.placeholder,
+    element.getAttribute('aria-label'),
+  ]
+    .map((part) => String(part || ''))
+    .join(' ');
+  let score = visible ? 30 : 0;
+  if (tokens.includes('username')) score += 120;
+  if (tokens.includes('email')) score += 100;
+  if (type === 'email') score += 60;
+  if (/(?:user|email|login|identifier|account|id\b)/i.test(identity)) score += 50;
+  if (passwordElement && element.compareDocumentPosition(passwordElement) & 4) score += 15;
+  return score;
+}
+
+function selectUsername(inputs: readonly HTMLInputElement[], passwordElement: HTMLInputElement | null): string {
+  let best: { value: string; score: number } | null = null;
+  for (const element of inputs) {
+    const value = cleanUsername(element.value);
+    if (!value) continue;
+    const score = scoreUsernameField(element, passwordElement);
+    if (score < 0) continue;
+    if (!best || score > best.score) best = { value, score };
+  }
+  return best?.value ?? '';
+}
+
+function isElementNode(target: EventTarget | null): target is Element {
+  return Boolean(target && typeof target === 'object' && (target as { nodeType?: unknown }).nodeType === 1);
+}
+
+function findSubmitControl(target: EventTarget | null): Element | null {
+  if (!isElementNode(target) || typeof target.closest !== 'function') return null;
+  const control = target.closest('button, input[type="submit"], input[type="button"], [role="button"]');
+  if (!control) return null;
+  if (control.tagName === 'BUTTON' && String((control as HTMLButtonElement).type || '').toLowerCase() === 'reset') {
+    return null;
+  }
+  return control;
+}
+
+export interface BrowserLoginCaptureOptions {
+  document: Document;
+  window: Window;
+  send(signal: BrowserPageLoginSignal): void;
+  now?: () => number;
+  settleDelayMs?: number;
+}
+
+/** Installs passive capture-phase listeners to detect sign-in submissions. */
+export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions): () => void {
+  const { document, window, send } = options;
+  const now = options.now ?? (() => Date.now());
+  const settleDelayMs = options.settleDelayMs ?? SPA_SETTLE_DELAY_MS;
+  let lastSubmit: { username: string; password: string; at: number } | null = null;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchedPassword: HTMLInputElement | null = null;
+
+  const clearSettle = (): void => {
+    if (settleTimer !== null) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    watchedPassword = null;
+  };
+
+  const scheduleSettle = (passwordElement: HTMLInputElement): void => {
+    clearSettle();
+    watchedPassword = passwordElement;
+    settleTimer = setTimeout(() => {
+      const target = watchedPassword;
+      settleTimer = null;
+      watchedPassword = null;
+      if (!target) return;
+      if (!target.isConnected || !isVisibleInput(target)) {
+        send({ kind: 'settled' });
+      }
+    }, settleDelayMs);
+  };
+
+  const inspect = (scopeRoot: Document | Element | null): void => {
+    const scopedInputs = scopeRoot ? collectInputs(scopeRoot) : [];
+    const docInputs = scopeRoot === document ? scopedInputs : collectInputs(document);
+    const pickedPassword = selectPassword(scopedInputs) ?? selectPassword(docInputs);
+    if (pickedPassword) {
+      const formInputs = pickedPassword.element.form ? collectInputs(pickedPassword.element.form) : scopedInputs;
+      const username = selectUsername(formInputs, pickedPassword.element) || selectUsername(docInputs, pickedPassword.element);
+      const timestamp = now();
+      if (
+        lastSubmit &&
+        lastSubmit.username === username &&
+        lastSubmit.password === pickedPassword.password &&
+        timestamp - lastSubmit.at <= SUBMIT_DEDUPE_MS
+      ) {
+        return;
+      }
+      lastSubmit = { username, password: pickedPassword.password, at: timestamp };
+      send({ kind: 'submit', username, password: pickedPassword.password });
+      scheduleSettle(pickedPassword.element);
+      return;
+    }
+    // Step 1 of a two-step login: remember the entered username/email when no password field is shown yet.
+    const username = selectUsername(scopedInputs.length ? scopedInputs : docInputs, null);
+    if (username) send({ kind: 'username', username });
+  };
+
+  const onSubmit = (event: Event): void => {
+    const form = isElementNode(event.target) ? event.target : document;
+    inspect(form);
+  };
+
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    const target = event.target;
+    if (!isElementNode(target) || target.tagName !== 'INPUT') return;
+    const input = target as HTMLInputElement;
+    inspect(input.form ?? document);
+  };
+
+  const onClick = (event: Event): void => {
+    const control = findSubmitControl(event.target);
+    if (!control) return;
+    const form = (control as HTMLButtonElement).form ?? control.closest('form');
+    inspect(form ?? document);
+  };
+
+  const onPageHide = (): void => {
+    clearSettle();
+  };
+
+  document.addEventListener('submit', onSubmit, true);
+  document.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('click', onClick, true);
+  window.addEventListener('pagehide', onPageHide, true);
+
+  return () => {
+    clearSettle();
+    document.removeEventListener('submit', onSubmit, true);
+    document.removeEventListener('keydown', onKeyDown, true);
+    document.removeEventListener('click', onClick, true);
+    window.removeEventListener('pagehide', onPageHide, true);
+  };
+}

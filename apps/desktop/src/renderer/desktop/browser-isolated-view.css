@@ -190,3 +190,38 @@
   color: var(--mx-text-muted);
   font-size: var(--mx-font-meta);
 }
+/* Built-in browser save-password summary card. */
+.browser-page-prompt .mx-dialog-body .browser-save-password-details {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  display: grid;
+  gap: 6px;
+  border: 1px solid var(--mx-border);
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-layer-1);
+  font-size: var(--mx-font-ui);
+}
+.browser-save-password-details > div {
+  display: grid;
+  grid-template-columns: minmax(72px, auto) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+}
+.browser-save-password-details dt {
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+}
+.browser-save-password-details dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--mx-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.browser-page-prompt footer.browser-save-password-footer {
+  flex-wrap: wrap;
+}
+.browser-page-prompt footer.browser-save-password-footer > .browser-save-password-never {
+  margin-inline-end: auto;
+}

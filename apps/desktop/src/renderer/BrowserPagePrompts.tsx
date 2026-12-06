@@ -49,6 +49,11 @@ export function BrowserPagePrompts({
   // A site asking for a permission: nothing is granted until a person picks
   // Allow, so no button is focused for Enter to press by accident.
   const asking = dialog?.type === 'permission';
+  // A built-in browser sign-in save/update offer: takes container focus (not
+  // the Save button) so an Enter right after signing in never saves by accident.
+  const savePassword = dialog?.type === 'save-password' ? dialog.savePassword : undefined;
+  const savingPassword = Boolean(savePassword);
+  const nonAutoFocusDialog = asking || savingPassword;
   // A device chooser: Connect waits until a person picks one of the devices
   // still offered (one unplugged meanwhile drops out of the list and the pick).
   const devices = asking ? dialog?.permission?.devices : undefined;
@@ -81,6 +86,9 @@ export function BrowserPagePrompts({
   const deny = () => {
     if (dialog) void answer({ type: 'answer-dialog', requestId: dialog.id, accept: false, ...rememberField });
   };
+  const neverSavePassword = () => {
+    if (dialog) void answer({ type: 'answer-dialog', requestId: dialog.id, accept: false, remember: 'site' });
+  };
   const dismiss = (): false => {
     if (!busy && !waiting) {
       if (dialog) {
@@ -102,19 +110,28 @@ export function BrowserPagePrompts({
       origin: withoutScheme(dialog?.permission?.origin ?? ''),
     });
   } else if (asking) body = permissionBody(dialog?.permission);
+  else if (savePassword) {
+    body = savePassword.update
+      ? t('Update the saved password for {{origin}}?', { origin: withoutScheme(savePassword.origin) })
+      : t('Save this password for {{origin}} in your EasyHub vault?', { origin: withoutScheme(savePassword.origin) });
+  }
   let confirmLabel = t('OK');
   if (leaving) confirmLabel = t('Leave');
   else if (devices) confirmLabel = t('Connect');
   else if (asking) confirmLabel = t('Allow');
+  else if (savePassword) confirmLabel = savePassword.update ? t('Update') : t('Save');
+  let dialogTitle = pageHost(frame.url);
+  if (leaving) dialogTitle = t('Leave site?');
+  else if (savePassword) dialogTitle = savePassword.update ? t('Update password?') : t('Save password?');
   return (
     <section
       className="browser-page-prompt mx-dialog"
       role={dialog ? 'alertdialog' : 'dialog'}
-      aria-label={dialog ? pageHost(frame.url) : t('Choose files')}
-      // A permission card takes focus itself, not a button: Escape reaches
-      // it and Enter grants nothing.
-      tabIndex={asking ? -1 : undefined}
-      ref={asking ? focusOnArrival : undefined}
+      aria-label={dialog ? dialogTitle : t('Choose files')}
+      // A permission or save-password card takes focus itself, not a button:
+      // Escape reaches it and Enter grants or saves nothing.
+      tabIndex={nonAutoFocusDialog ? -1 : undefined}
+      ref={nonAutoFocusDialog ? focusOnArrival : undefined}
       onKeyDown={(event) => {
         event.stopPropagation();
         if (event.key === 'Escape') dismiss();
@@ -123,10 +140,11 @@ export function BrowserPagePrompts({
       {dialog ? (
         <>
           <header>
-            <h3>{leaving ? t('Leave site?') : pageHost(frame.url)}</h3>
+            <h3>{dialogTitle}</h3>
           </header>
           <div className="mx-dialog-body">
             {asking && !devices ? <div>{body}</div> : <p>{body}</p>}
+            {savePassword && <SavePasswordDetails origin={savePassword.origin} username={savePassword.username} />}
             {devices && dialog && (
               <DeviceChooser
                 promptId={dialog.id}
@@ -163,10 +181,20 @@ export function BrowserPagePrompts({
             )}
           </div>
           {!waiting && (
-            <footer>
+            <footer className={savingPassword ? 'browser-save-password-footer' : undefined}>
+              {savingPassword && (
+                <button
+                  type="button"
+                  className="browser-save-password-never"
+                  disabled={busy}
+                  onClick={neverSavePassword}
+                >
+                  {t('Never for this site')}
+                </button>
+              )}
               {cancellable && (
                 <button type="button" disabled={busy} onClick={asking && !devices ? deny : dismiss}>
-                  {asking && !devices ? t('Deny') : t('Cancel')}
+                  {asking && !devices ? t('Deny') : savingPassword ? t('Not now') : t('Cancel')}
                 </button>
               )}
               <button
@@ -175,7 +203,7 @@ export function BrowserPagePrompts({
                 disabled={busy || (devices !== undefined && !picked)}
                 onClick={accept}
                 // biome-ignore lint/a11y/noAutofocus: a page dialog must put focus on its default action
-                autoFocus={dialog.type !== 'prompt' && !asking}
+                autoFocus={dialog.type !== 'prompt' && !nonAutoFocusDialog}
               >
                 {confirmLabel}
               </button>
@@ -192,6 +220,25 @@ export function BrowserPagePrompts({
         )
       )}
     </section>
+  );
+}
+
+function SavePasswordDetails({ origin, username }: { origin: string; username: string }) {
+  return (
+    <dl className="browser-save-password-details">
+      <div>
+        <dt>{t('Site')}</dt>
+        <dd>{withoutScheme(origin)}</dd>
+      </div>
+      <div>
+        <dt>{t('Username')}</dt>
+        <dd>{username}</dd>
+      </div>
+      <div>
+        <dt>{t('Password')}</dt>
+        <dd aria-label={t('Hidden')}>••••••••</dd>
+      </div>
+    </dl>
   );
 }
 

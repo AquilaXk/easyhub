@@ -7358,5 +7358,11 @@
   "… +{{lines}} lines": "… +{{lines}} lignes",
   "… Show more": "… Afficher plus",
   "… {{omitted}} characters omitted …": "… {{omitted}} caractères omis …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Never for this site": "Jamais pour ce site",
+  "Save password?": "Enregistrer le mot de passe ?",
+  "Save this password for {{origin}} in your EasyHub vault?": "Enregistrer ce mot de passe pour {{origin}} dans votre coffre EasyHub ?",
+  "Saved from browser": "Enregistré depuis le navigateur",
+  "Update password?": "Mettre à jour le mot de passe ?",
+  "Update the saved password for {{origin}}?": "Mettre à jour le mot de passe enregistré pour {{origin}} ?"
 }

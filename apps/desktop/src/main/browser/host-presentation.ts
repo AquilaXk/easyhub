@@ -150,6 +150,7 @@ export function createBrowserHostPresentation(options: {
     | 'urlPolicy'
     | 'sendToRenderer'
     | 'partition'
+    | 'passwordSave'
   >;
   lifecycle: Lifecycle;
   tools: Pick<Toolkit, 'emulation' | 'dispatchInput' | 'dialogs' | 'refActions'>;
@@ -218,6 +219,7 @@ export function createBrowserHostPresentation(options: {
     controller: (guest) => sessions.sessionIdForGuest(guest),
     leave,
     permissions: options.base.partition.permissions,
+    passwordSave: options.base.passwordSave,
   });
   const remote = createBrowserHostRemoteControl({
     sessionTabs,

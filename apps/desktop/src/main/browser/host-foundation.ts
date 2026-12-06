@@ -24,6 +24,7 @@ import { createBrowserLeaveConfirmation } from './leave-confirmation';
 import { createBrowserLinkedSignIns } from './linked-sign-in';
 import { LinkedSignInStore } from './linked-sign-in-store';
 import { createBrowserPartition } from './partition';
+import { createBrowserPasswordSavePrompts } from './password-save-prompt';
 import type { BrowserPermissionPolicyStore } from './permissions';
 import type { FillEngine } from './credential-autofill';
 import { CredentialVault } from './credential-vault';
@@ -128,6 +129,14 @@ function createBrowserHostStorage(
   permissionPolicy?: BrowserPermissionPolicyStore
 ) {
   const vault = new CredentialVault({ userDataDirectory: app.getPath('userData') });
+  const passwordSave = createBrowserPasswordSavePrompts({
+    vault,
+    isAgentControlled: (guest) => state.peek(guest as WebContents)?.actor === 'agent',
+    onError: (error) =>
+      onDiagnostic?.('browser-password-save-prompt-failed', {
+        error: redactBrowserText((error as Error).message || String(error)),
+      }),
+  });
   const linkedSignInStore = new LinkedSignInStore({ userDataDirectory: app.getPath('userData') });
   // Linked sign-in memory (linked-sign-in.ts): the tabs' OAuth round trips.
   const linkedSignIns = createBrowserLinkedSignIns({
@@ -170,6 +179,7 @@ function createBrowserHostStorage(
       defaultSessionId: DEFAULT_BROWSER_SESSION_ID,
       // A form_post callback's fields, for linked sign-in's state check.
       onNavigationPost: (webContentsId, url, chunks) => linkedSignIns.navigationPost(webContentsId, url, chunks),
+      onLoginCapture: (guest, senderFrame, payload) => passwordSave.capture(guest, senderFrame, payload),
       onRequestRefused: (webContentsId, url, reason) => {
         const guest = webContentsId === undefined ? null : webContents.fromId(webContentsId);
         if (guest) state.recordRefusedRequest(guest, url, reason);
@@ -261,6 +271,7 @@ function createBrowserHostStorage(
     stopSessionAutosave,
     profileImporter,
     vault,
+    passwordSave,
     linkedSignInStore,
     linkedSignIns,
     signIns,

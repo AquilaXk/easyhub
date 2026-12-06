@@ -4,6 +4,7 @@ import { type BrowserGuestStateStore, beginEdit } from './host-state';
 import type { createBrowserDialogReport } from './dialog-report';
 import type { createBrowserRefActions } from './ref-actions';
 import type { BrowserLeaveConfirmation } from './leave-confirmation';
+import type { BrowserPasswordSavePrompts } from './password-save-prompt';
 import type { BrowserPermissions } from './permissions';
 
 type PromptControl = Extract<DesktopBrowserPageControl, { type: 'answer-dialog' | 'choose-files' }>;
@@ -24,6 +25,8 @@ export function createBrowserLocalPrompts(host: {
   /** Site permission requests, asked as a `permission` dialog only a person
    *  answers; the agent's handle_dialog never reaches them. */
   permissions?: Pick<BrowserPermissions, 'pending' | 'answer'>;
+  /** Built-in browser sign-in save/update offers, answered only by a person. */
+  passwordSave?: Pick<BrowserPasswordSavePrompts, 'pending' | 'answer'>;
 }) {
   const ids = new WeakMap<object, string>();
   const picking = new WeakSet<object>();
@@ -72,6 +75,16 @@ export function createBrowserLocalPrompts(host: {
       const { id: permissionId, ...asking } = permission;
       return { id: permissionId, type: 'permission', message: '', permission: asking };
     }
+    const savePassword = host.passwordSave?.pending(guest);
+    if (savePassword) {
+      const { id: saveId, origin, username, update } = savePassword;
+      return {
+        id: saveId,
+        type: 'save-password',
+        message: '',
+        savePassword: { origin, username, ...(update ? { update: true } : {}) },
+      };
+    }
     const dismissed = host.state.for(guest).dismissedDialog;
     if (dismissed && !acknowledged.has(dismissed)) return { id: id(dismissed), type: 'dismissed', message: '' };
     return undefined;
@@ -111,10 +124,14 @@ export function createBrowserLocalPrompts(host: {
     const leave = host.leave;
     const dismissed = host.state.for(guest).dismissedDialog;
     const permissions = host.permissions;
+    const passwordSave = host.passwordSave;
     if (leave?.pending(guest)) {
       if (!leave.answer(guest, input.requestId, input.accept)) throw new Error(PROMPT_CHANGED);
     } else if (permissions?.pending(guest)) {
       if (!permissions.answer(guest, input.requestId, input.accept, input.deviceId, input.remember))
+        throw new Error(PROMPT_CHANGED);
+    } else if (passwordSave?.pending(guest)) {
+      if (!(await passwordSave.answer(guest, input.requestId, input.accept, input.remember)))
         throw new Error(PROMPT_CHANGED);
     } else if (dismissed && id(dismissed) === input.requestId) {
       acknowledged.add(dismissed);

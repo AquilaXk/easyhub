@@ -319,3 +319,46 @@ test('a dialog dismissed unseen is a notice the pane acknowledges, below a real 
   state.noteDismissedDialog(page, { type: 'prompt', message: 'Again' }, 'early');
   assert.notEqual(service.describe(page).dialog.id, notice.id, 'a later dismissal is a new notice');
 });
+
+test('a save-password prompt surfaces through local prompts and routes answers to passwordSave', async () => {
+  const state = new BrowserGuestStateStore();
+  const page = {};
+  let pending = { id: 'save_password_1', origin: 'https://shop.example', username: 'user@shop.example', update: false };
+  const answers = [];
+  const service = createBrowserLocalPrompts({
+    state,
+    controller: () => 's1',
+    uploads: {},
+    dialogs: {},
+    chooseFiles: async () => assert.fail('unexpected'),
+    passwordSave: {
+      pending: (guest) => (guest === page ? pending : undefined),
+      answer: async (guest, requestId, accept, remember) => {
+        if (guest !== page || !pending || pending.id !== requestId) return false;
+        answers.push({ requestId, accept, remember });
+        pending = undefined;
+        return true;
+      },
+    },
+  });
+
+  assert.deepEqual(service.describe(page).dialog, {
+    id: 'save_password_1',
+    type: 'save-password',
+    message: '',
+    savePassword: { origin: 'https://shop.example', username: 'user@shop.example' },
+  });
+
+  await assert.rejects(
+    service.answer(page, { type: 'answer-dialog', requestId: 'save_password_wrong', accept: true }, () => {}),
+    /prompt changed/i
+  );
+
+  await service.answer(
+    page,
+    { type: 'answer-dialog', requestId: 'save_password_1', accept: false, remember: 'site' },
+    () => {}
+  );
+  assert.deepEqual(answers, [{ requestId: 'save_password_1', accept: false, remember: 'site' }]);
+  assert.equal(service.describe(page).dialog, undefined);
+});

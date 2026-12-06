@@ -7210,5 +7210,11 @@
   "… +{{lines}} lines": "… +{{lines}}行",
   "… Show more": "… さらに表示",
   "… {{omitted}} characters omitted …": "… {{omitted}} 文字を省略 …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Never for this site": "このサイトでは保存しない",
+  "Save password?": "パスワードを保存しますか？",
+  "Save this password for {{origin}} in your EasyHub vault?": "{{origin}} のこのパスワードを EasyHub ボルトに保存しますか？",
+  "Saved from browser": "ブラウザから保存",
+  "Update password?": "パスワードを更新しますか？",
+  "Update the saved password for {{origin}}?": "{{origin}} の保存済みパスワードを更新しますか？"
 }

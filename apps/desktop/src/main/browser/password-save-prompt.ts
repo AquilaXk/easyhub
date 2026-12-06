@@ -1,0 +1,279 @@
+/** Main-process owner of built-in browser "Save password?" / "Update password?"
+ *  prompts. Captured passwords remain strictly in main-process memory until the
+ *  user accepts (sealing into CredentialVault) or declines (discarded at once);
+ *  passwords never cross IPC back to the desktop shell renderer. */
+import type { IpcMain, IpcMainEvent, Session, WebContents, WebFrameMain } from 'electron';
+
+import {
+  BROWSER_PAGE_LOGIN_CHANNEL,
+  MAX_LOGIN_PASSWORD_CHARS,
+  MAX_LOGIN_USERNAME_CHARS,
+  type BrowserPageLoginSignal,
+} from '../../preload/browser-login-capture';
+import { type CredentialVault, secureOrigin } from './credential-vault';
+
+// WHY: drop staged sign-in candidates if no navigation or SPA settle completes within a minute.
+const STAGED_SUBMISSION_TTL_MS = 60_000;
+// WHY: retain step-1 usernames briefly for two-step sign-in flows on the same origin.
+const STEP1_USERNAME_TTL_MS = 5 * 60_000;
+// WHY: cap the in-memory "never save for this site" set so memory stays bounded.
+const MAX_NEVER_ORIGINS = 500;
+// WHY: reject control characters that cannot belong to a valid login identifier.
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/** What the renderer sees for a pending save-password prompt: never the password. */
+export interface BrowserPasswordSavePrompt {
+  id: string;
+  origin: string;
+  username: string;
+  update: boolean;
+}
+
+export type BrowserPasswordSaveVault = Pick<CredentialVault, 'isWritable' | 'matchLogin' | 'upsert'>;
+
+export type PasswordSaveGuest = Pick<WebContents, 'on' | 'once' | 'getURL' | 'isDestroyed'> & {
+  mainFrame?: Pick<WebFrameMain, 'url'> | null;
+};
+
+interface StagedSubmission {
+  origin: string;
+  username: string;
+  password: string;
+  fromUrl: string;
+  submittedAt: number;
+}
+
+interface RememberedUsername {
+  origin: string;
+  username: string;
+  seenAt: number;
+}
+
+interface PendingSaveEntry extends BrowserPasswordSavePrompt {
+  password: string;
+}
+
+/** Fail-closed validation of a guest preload login signal. */
+export function parseBrowserLoginSignal(raw: unknown): BrowserPageLoginSignal | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  switch (record.kind) {
+    case 'settled':
+      return { kind: 'settled' };
+    case 'username': {
+      if (typeof record.username !== 'string') return null;
+      const username = record.username.trim();
+      if (!username || username.length > MAX_LOGIN_USERNAME_CHARS || CONTROL_CHAR_RE.test(username)) return null;
+      return { kind: 'username', username };
+    }
+    case 'submit': {
+      if (typeof record.username !== 'string' || typeof record.password !== 'string') return null;
+      const username = record.username.trim();
+      if (username.length > MAX_LOGIN_USERNAME_CHARS || CONTROL_CHAR_RE.test(username)) return null;
+      const password = record.password;
+      if (!password || password.length > MAX_LOGIN_PASSWORD_CHARS) return null;
+      return { kind: 'submit', username, password };
+    }
+    default:
+      return null;
+  }
+}
+
+export interface BrowserPasswordSaveOptions {
+  vault: BrowserPasswordSaveVault;
+  /** True when the agent (not a person) is currently driving this page. */
+  isAgentControlled?(guest: PasswordSaveGuest): boolean;
+  now?: () => number;
+  onError?(error: unknown): void;
+}
+
+export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOptions) {
+  const now = options.now ?? (() => Date.now());
+  const staged = new WeakMap<PasswordSaveGuest, StagedSubmission>();
+  const rememberedUsernames = new WeakMap<PasswordSaveGuest, RememberedUsername>();
+  const pendingMap = new WeakMap<PasswordSaveGuest, PendingSaveEntry>();
+  const generations = new WeakMap<PasswordSaveGuest, number>();
+  const neverOrigins = new Set<string>();
+  let serial = 0;
+
+  const bumpGeneration = (guest: PasswordSaveGuest): number => {
+    const next = (generations.get(guest) ?? 0) + 1;
+    generations.set(guest, next);
+    return next;
+  };
+
+  const rememberNeverOrigin = (origin: string): void => {
+    if (neverOrigins.has(origin)) return;
+    if (neverOrigins.size >= MAX_NEVER_ORIGINS) {
+      const oldest = neverOrigins.values().next().value;
+      if (oldest !== undefined) neverOrigins.delete(oldest);
+    }
+    neverOrigins.add(origin);
+  };
+
+  const clearGuest = (guest: PasswordSaveGuest): void => {
+    bumpGeneration(guest);
+    staged.delete(guest);
+    rememberedUsernames.delete(guest);
+    pendingMap.delete(guest);
+  };
+
+  const rememberedUsernameFor = (guest: PasswordSaveGuest, origin: string): string => {
+    const entry = rememberedUsernames.get(guest);
+    if (!entry) return '';
+    if (entry.origin !== origin || now() - entry.seenAt > STEP1_USERNAME_TTL_MS) {
+      rememberedUsernames.delete(guest);
+      return '';
+    }
+    return entry.username;
+  };
+
+  async function promote(guest: PasswordSaveGuest): Promise<void> {
+    const entry = staged.get(guest);
+    if (!entry) return;
+    staged.delete(guest);
+    if (now() - entry.submittedAt > STAGED_SUBMISSION_TTL_MS) return;
+    if (guest.isDestroyed() || options.isAgentControlled?.(guest)) return;
+    if (neverOrigins.has(entry.origin) || !options.vault.isWritable()) return;
+    const gen = bumpGeneration(guest);
+    let match: 'same' | 'different' | 'missing';
+    try {
+      match = await options.vault.matchLogin(entry.origin, entry.username, entry.password);
+    } catch (error) {
+      options.onError?.(error);
+      return;
+    }
+    if (generations.get(guest) !== gen || guest.isDestroyed()) return;
+    if (neverOrigins.has(entry.origin) || options.isAgentControlled?.(guest)) return;
+    if (match === 'same') return;
+    pendingMap.set(guest, {
+      id: `save_password_${++serial}`,
+      origin: entry.origin,
+      username: entry.username,
+      password: entry.password,
+      update: match === 'different',
+    });
+  }
+
+  /** Accepts one main-frame login capture signal from the browser partition preload. */
+  function capture(
+    guest: PasswordSaveGuest,
+    senderFrame: Pick<WebFrameMain, 'url'> | null | undefined,
+    rawPayload: unknown
+  ): void {
+    if (guest.isDestroyed() || options.isAgentControlled?.(guest)) return;
+    // Strictly require main-frame origin; cross-origin subframes cannot spoof the page's site.
+    if (!senderFrame || (guest.mainFrame && senderFrame !== guest.mainFrame)) return;
+    const frameUrl = typeof senderFrame.url === 'string' && senderFrame.url ? senderFrame.url : guest.getURL();
+    const origin = secureOrigin(frameUrl);
+    if (!origin || neverOrigins.has(origin) || !options.vault.isWritable()) return;
+    const signal = parseBrowserLoginSignal(rawPayload);
+    if (!signal) return;
+    switch (signal.kind) {
+      case 'username':
+        rememberedUsernames.set(guest, { origin, username: signal.username, seenAt: now() });
+        return;
+      case 'submit': {
+        const username = signal.username || rememberedUsernameFor(guest, origin);
+        if (!username) return;
+        rememberedUsernames.delete(guest);
+        bumpGeneration(guest);
+        staged.set(guest, {
+          origin,
+          username,
+          password: signal.password,
+          fromUrl: frameUrl,
+          submittedAt: now(),
+        });
+        return;
+      }
+      case 'settled':
+        void promote(guest);
+        return;
+      default: {
+        const exhaustive: never = signal;
+        return exhaustive;
+      }
+    }
+  }
+
+  /** Watches one browser guest's navigations and teardown to promote or drop candidates. */
+  function watch(guest: PasswordSaveGuest): void {
+    guest.on('did-navigate', (_event: unknown, url: string, httpResponseCode: number) => {
+      const active = pendingMap.get(guest);
+      if (active && secureOrigin(url) !== active.origin) {
+        pendingMap.delete(guest);
+      }
+      const candidate = staged.get(guest);
+      if (!candidate) return;
+      if (typeof httpResponseCode === 'number' && httpResponseCode >= 400) {
+        staged.delete(guest);
+        return;
+      }
+      void promote(guest);
+    });
+    guest.on('did-navigate-in-page', (_event: unknown, url: string, isMainFrame: boolean) => {
+      if (!isMainFrame) return;
+      const candidate = staged.get(guest);
+      if (!candidate || url === candidate.fromUrl) return;
+      void promote(guest);
+    });
+    guest.once('destroyed', () => clearGuest(guest));
+  }
+
+  /** The currently offered save-password prompt for `guest`, without its secret. */
+  function pending(guest: PasswordSaveGuest): BrowserPasswordSavePrompt | undefined {
+    const entry = pendingMap.get(guest);
+    if (!entry) return undefined;
+    return {
+      id: entry.id,
+      origin: entry.origin,
+      username: entry.username,
+      update: entry.update,
+    };
+  }
+
+  /** Resolves the pending save-password prompt for `guest`. Returns false if stale. */
+  async function answer(
+    guest: PasswordSaveGuest,
+    requestId: string,
+    accept: boolean,
+    remember?: 'site' | 'all'
+  ): Promise<boolean> {
+    const entry = pendingMap.get(guest);
+    if (!entry || entry.id !== requestId) return false;
+    pendingMap.delete(guest);
+    bumpGeneration(guest);
+    if (accept) {
+      await options.vault.upsert({
+        origin: entry.origin,
+        username: entry.username,
+        password: entry.password,
+        source: 'browser',
+      });
+    } else if (remember === 'site') {
+      rememberNeverOrigin(entry.origin);
+    }
+    return true;
+  }
+
+  return { capture, watch, pending, answer, promote };
+}
+
+export type BrowserPasswordSavePrompts = ReturnType<typeof createBrowserPasswordSavePrompts>;
+
+/** Receives login capture signals only from guests running inside `partition`. */
+export function installBrowserPasswordSaveIpc(
+  ipc: Pick<IpcMain, 'on' | 'removeListener'>,
+  partition: Session,
+  onCapture: (guest: WebContents, senderFrame: WebFrameMain | null, payload: unknown) => void
+): () => void {
+  const listener = (event: IpcMainEvent, payload: unknown) => {
+    if (event.sender.isDestroyed() || event.sender.session !== partition) return;
+    onCapture(event.sender, event.senderFrame, payload);
+  };
+  ipc.on(BROWSER_PAGE_LOGIN_CHANNEL, listener);
+  return () => {
+    ipc.removeListener(BROWSER_PAGE_LOGIN_CHANNEL, listener);
+  };
+}

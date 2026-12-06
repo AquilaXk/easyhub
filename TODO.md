@@ -15,7 +15,6 @@
 - Get a code-signing certificate and restore the Windows signing step in `desktop-package.yml` with a new publisher pin.
 - Re-record `remote-protocol-chat-{live,refusals}.core` fixtures on Windows (they still carry the old daemon's `binarySha256`), then point `apps/desktop/src/shared/core-lanes/service-route.ts` to `../desktop-runtime/` and delete the temporary `apps/desktop/src/shared/core-src/runtime/agent/orchestrator/session/agent-room.{mjs,d.mts}` shim.
 - Confirm on Windows that boot cleanup of the retired `antigravity-oauth` files skips junctions (add a Windows junction test in `native/core/crates/easyhub-core-config/src/config/retired_files.rs` and verify reparse point handling in `native/core/crates/easyhub-statefile/src/publish.rs:331-343`).
-- Offer to save a password when the user signs in on a site in the built-in browser; today only chat-typed and manually added logins reach the vault.
 - Try the guided password import on Windows and macOS with a real Chrome export (DPAPI, Keychain prompt, Downloads watcher); only fakes cover it so far.
 - If `connector_accounts_suite::the_connector_instructions_list_its_accounts_before_the_servers_own` times out again on macOS, read its new panic message and bound the connector group `initialize()` wait (`server.rs:981` `startup_timeout = None`, `connector_transport.rs:345-350`).
 - Migrate remaining `#[allow(clippy::disallowed_*)]` attributes in `native/core/crates` (703 production attributes across 369 files; 373 in tests) to `easyhub-fsio` lane proof tokens.

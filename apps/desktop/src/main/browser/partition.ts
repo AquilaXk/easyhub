@@ -4,6 +4,7 @@ import { rememberBrowserIdentity } from './browser-identity';
 import { BROWSER_PARTITION } from './host-types';
 import { createBrowserDownloadLedger } from './downloads';
 import { installBrowserPageZoom } from './page-zoom';
+import { installBrowserPasswordSaveIpc } from './password-save-prompt';
 import { type BrowserPermissionPolicyStore, createBrowserPermissions } from './permissions';
 import { redactBrowserText } from './redaction';
 import { browserRequestDisposition } from './request-scheme';
@@ -40,6 +41,8 @@ interface BrowserPartitionHost {
   permissionPolicy?: BrowserPermissionPolicyStore;
   /** The page a frame asking for a device belongs to. */
   guestForFrame?(frame: WebFrameMain): WebContents | null | undefined;
+  /** Sign-in capture signal sent by the isolated browser-page preload. */
+  onLoginCapture?(guest: WebContents, senderFrame: WebFrameMain | null, payload: unknown): void;
 }
 
 export function createBrowserPartition(host: BrowserPartitionHost) {
@@ -96,12 +99,16 @@ export function createBrowserPartition(host: BrowserPartitionHost) {
   });
   partitionSession.on('will-download', downloadLedger.onWillDownload);
   const uninstallPageZoom = installBrowserPageZoom(ipcMain, partitionSession);
+  const uninstallLoginCapture = host.onLoginCapture
+    ? installBrowserPasswordSaveIpc(ipcMain, partitionSession, host.onLoginCapture)
+    : () => {};
 
   return {
     session: partitionSession,
     downloadLedger,
     permissions,
     dispose(): void {
+      uninstallLoginCapture();
       uninstallPageZoom();
       partitionSession.removeListener('will-download', downloadLedger.onWillDownload);
       permissions.uninstall(partitionSession);

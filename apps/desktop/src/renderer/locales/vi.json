@@ -7273,5 +7273,11 @@
   "… +{{lines}} lines": "… +{{lines}} dòng",
   "… Show more": "… Xem thêm",
   "… {{omitted}} characters omitted …": "… đã lược bỏ {{omitted}} ký tự …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Never for this site": "Không bao giờ cho trang này",
+  "Save password?": "Lưu mật khẩu?",
+  "Save this password for {{origin}} in your EasyHub vault?": "Lưu mật khẩu này cho {{origin}} vào kho EasyHub?",
+  "Saved from browser": "Đã lưu từ trình duyệt",
+  "Update password?": "Cập nhật mật khẩu?",
+  "Update the saved password for {{origin}}?": "Cập nhật mật khẩu đã lưu cho {{origin}}?"
 }

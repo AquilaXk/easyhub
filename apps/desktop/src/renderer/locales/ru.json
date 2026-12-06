@@ -7432,5 +7432,11 @@
   "… +{{lines}} lines": "… ещё строк: {{lines}}",
   "… Show more": "… Показать больше",
   "… {{omitted}} characters omitted …": "… пропущено символов: {{omitted}} …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Never for this site": "Никогда для этого сайта",
+  "Save password?": "Сохранить пароль?",
+  "Save this password for {{origin}} in your EasyHub vault?": "Сохранить этот пароль для {{origin}} в хранилище EasyHub?",
+  "Saved from browser": "Сохранено из браузера",
+  "Update password?": "Обновить пароль?",
+  "Update the saved password for {{origin}}?": "Обновить сохранённый пароль для {{origin}}?"
 }

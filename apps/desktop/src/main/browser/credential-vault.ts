@@ -21,8 +21,8 @@ import { translateNativeUi } from '../../shared/native-ui';
 
 export const VAULT_FILE_NAME = 'browser-password-vault.bin';
 
-export type VaultLoginSource = 'chat' | 'manual' | 'chrome' | 'csv';
-const SOURCES: readonly VaultLoginSource[] = ['chat', 'manual', 'chrome', 'csv'];
+export type VaultLoginSource = 'chat' | 'manual' | 'chrome' | 'csv' | 'browser';
+const SOURCES: readonly VaultLoginSource[] = ['chat', 'manual', 'chrome', 'csv', 'browser'];
 
 export interface VaultLoginEntry {
   origin: string;
@@ -406,6 +406,27 @@ export class CredentialVault {
       if (!login) return;
       login.lastUsedAt = Date.now();
       await this.save(logins);
+    });
+  }
+
+  /** Whether this vault can seal logins right now (OS keychain available, or a test seam). */
+  isWritable(): boolean {
+    return !this.usesSafeStorage || safeStorage.isEncryptionAvailable();
+  }
+
+  /** Compare a candidate login against what the vault already holds for
+   *  `(origin, username)` without exposing any stored password outside the vault. */
+  matchLogin(origin: string, username: string, password: string): Promise<'same' | 'different' | 'missing'> {
+    return this.transaction(async () => {
+      const wanted = secureOrigin(origin);
+      const user = field(username).trim();
+      const secret = field(password);
+      if (!wanted || !user || !secret) return 'missing';
+      const existing = (await this.load()).find(
+        (login) => secureOrigin(login.url) === wanted && login.username === user
+      );
+      if (!existing) return 'missing';
+      return existing.password === secret ? 'same' : 'different';
     });
   }
 

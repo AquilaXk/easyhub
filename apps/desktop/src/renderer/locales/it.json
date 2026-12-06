@@ -7356,5 +7356,11 @@
   "… +{{lines}} lines": "… +{{lines}} righe",
   "… Show more": "… Mostra altro",
   "… {{omitted}} characters omitted …": "… {{omitted}} caratteri omessi …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Never for this site": "Mai per questo sito",
+  "Save password?": "Salvare la password?",
+  "Save this password for {{origin}} in your EasyHub vault?": "Salvare questa password per {{origin}} nel vault EasyHub?",
+  "Saved from browser": "Salvato dal browser",
+  "Update password?": "Aggiornare la password?",
+  "Update the saved password for {{origin}}?": "Aggiornare la password salvata per {{origin}}?"
 }

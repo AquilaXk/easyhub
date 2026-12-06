@@ -7210,5 +7210,11 @@
   "… +{{lines}} lines": "… 還有 {{lines}} 行",
   "… Show more": "… 顯示更多",
   "… {{omitted}} characters omitted …": "… 已省略 {{omitted}} 個字元 …",
-  "→ {{value0}}": "→ {{value0}}"
+  "→ {{value0}}": "→ {{value0}}",
+  "Never for this site": "此網站永不儲存",
+  "Save password?": "儲存密碼？",
+  "Save this password for {{origin}} in your EasyHub vault?": "要將 {{origin}} 的此密碼儲存到 EasyHub 保險庫嗎？",
+  "Saved from browser": "從瀏覽器儲存",
+  "Update password?": "更新密碼？",
+  "Update the saved password for {{origin}}?": "要更新 {{origin}} 已儲存的密碼嗎？"
 }
