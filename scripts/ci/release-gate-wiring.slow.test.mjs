@@ -1022,7 +1022,6 @@ test('release-gate.yml: the build is a clean checkout and no tracked script read
 // on Linux alone is named below and exempt: cargo names every program there by its build's hash.
 const LINUX_ONLY_BUILDS = {
   'easyhubd-build.yml#build step "Build the programs (glibc 2.28)"': 'the Linux legs, in their container (matrix.image)',
-  'linux-arm-push.yml#core': 'the Linux arm64 machine',
 };
 // `nextest list` builds what it lists, as `run` does, unless it is given a build (the exemption below).
 const CARGO_BUILD = /\bcargo\s+(?:\+\S+\s+)?(?:build|test|run|nextest\s+(?:run|archive|list))\b/;
@@ -1134,7 +1133,6 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
   }
   assert.deepEqual(kept.sort(), [
     'easyhubd-build.yml#build',
-    'linux-arm-push.yml#core',
     'release-gate.yml#core-build-linux',
     'release-gate.yml#core-build-macos',
     'release-gate.yml#core-tests-windows',

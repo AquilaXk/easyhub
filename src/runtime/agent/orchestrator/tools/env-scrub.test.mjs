@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { applyShellEgressPolicy, scrubLoaderVars, scrubProviderSecrets, scrubRuntimeRootVars } from './env-scrub.mjs';
+import { scrubLoaderVars, scrubProviderSecrets, scrubRuntimeRootVars } from './env-scrub.mjs';
 
 test('loader scrub removes exact and wildcard injection keys in place, preserving ordinary configuration', () => {
   const env = {
@@ -53,27 +53,6 @@ test('secret scrub preserves public build keys and non-secret provider configura
     GPG_KEY: 'fixture-public',
     PATH: '/fixture/bin',
   });
-});
-
-test('web-search disabled preserves ordinary shell network environment', () => {
-  const previous = process.env.EASYHUB_FEATURE_WEB_SEARCH;
-  process.env.EASYHUB_FEATURE_WEB_SEARCH = '0';
-  try {
-    const env = {
-      HTTP_PROXY: 'http://proxy.example:8080',
-      HTTPS_PROXY: 'http://proxy.example:8080',
-      NO_PROXY: 'localhost',
-    };
-    assert.equal(applyShellEgressPolicy(env), env);
-    assert.deepEqual(env, {
-      HTTP_PROXY: 'http://proxy.example:8080',
-      HTTPS_PROXY: 'http://proxy.example:8080',
-      NO_PROXY: 'localhost',
-    });
-  } finally {
-    if (previous === undefined) delete process.env.EASYHUB_FEATURE_WEB_SEARCH;
-    else process.env.EASYHUB_FEATURE_WEB_SEARCH = previous;
-  }
 });
 
 test('spawned children never inherit the Electron execution-mode switch', () => {

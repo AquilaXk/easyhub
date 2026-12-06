@@ -54,10 +54,6 @@ export function scrubLoaderVars(env) {
   return env;
 }
 
-export function applyShellEgressPolicy(env) {
-  return env;
-}
-
 export function scrubProviderSecrets(env) {
   if (!env || typeof env !== 'object') return env;
   for (const k of Object.keys(env)) {

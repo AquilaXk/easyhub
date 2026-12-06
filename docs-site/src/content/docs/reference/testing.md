@@ -382,7 +382,7 @@ on every platform, and none exists today), a target kind it does not know, a lin
 target folder or a folder of it that is not a profile folder, such as a triple's; never followed), a link where a program is
 written, or a file it cannot remove (on Windows the error names the processes running it). The cost is the programs' own compile and link
 where nothing else of theirs changed (none on a version change, which rebuilds every workspace crate). The Linux release
-container's kept `/tmp/target` (`easyhubd-build.yml`) and `linux-arm-push.yml`'s core keep their folders without it, safe because
+container's kept `/tmp/target` (`easyhubd-build.yml`) keeps its folder without it, safe because
 the names there are hashed. A hosted runner never has the case: its checkout is new and the dependency cache holds no workspace
 file (`prune-core-target.mjs`).
 
@@ -393,7 +393,7 @@ finds from the step's working directory). It does not read a build's profile or 
 it refuses what would move a build's output from the target folder the removal reads: `--target-dir`, `--artifact-dir`,
 `--config` or `-Z` on the build, and `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR` or `CARGO_HOME` in the
 build step's own env or written to `$GITHUB_ENV` between the removal and a build. A build started through a script or composite
-action of the repository fails the test, since what it builds cannot be read there, and the two Linux-only builds above are named
+action of the repository fails the test, since what it builds cannot be read there, and the Linux-only build above is named
 as exempt. It reads commands as written: a build whose command comes from a variable is not seen.
 
 What ships is checked as well. `easyhub` hands a line that names a helper subcommand to the `easyhubd` beside it only when that
