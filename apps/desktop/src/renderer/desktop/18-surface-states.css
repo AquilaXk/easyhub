@@ -39,8 +39,9 @@
    logo to a dot. The arcs keep
    their sweep; the box opacity sets the watermark's quiet weight. */
 .pane-surface-cover .window-loading-mark {
-  width: 200px;
-  height: 200px;
+  /* COUPLING: Must match .thread-welcome-task .welcome-logo in 12-transcript.css (pane-cover-mark.test.mjs). */
+  width: 64px;
+  height: 64px;
   /* The mark inks itself with --mx-text-soft inline; the watermark's ink is
      the full text tone. */
   --mx-text-soft: var(--mx-text);

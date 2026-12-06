@@ -423,11 +423,13 @@ html:is([data-window-material="mica"], [data-easyhub-skin]) :is(.transcript-shel
 }
 /* Empty editor: a quiet brand watermark anchors the otherwise
    blank canvas without becoming an app-card or another clickable surface.
-   Letterpress scale (ref vscode editorgroupview.css): 256px on the fully
-   empty workspace, 200px on secondary empty surfaces (draft pane, Studio). */
+   WHY: The solid EasyHub mark carries much higher ink density than a thin
+   wireframe letterpress, so compact emblem sizing (80px on the empty
+   workspace, 64px on secondary empty surfaces like draft pane and Studio)
+   keeps empty canvases calm and balanced. */
 .welcome-logo {
-  width: 256px;
-  height: 256px;
+  width: 80px;
+  height: 80px;
   display: grid;
   place-items: center;
   color: var(--mx-text);
@@ -435,8 +437,8 @@ html:is([data-window-material="mica"], [data-easyhub-skin]) :is(.transcript-shel
 }
 .thread-welcome-task .welcome-logo,
 .studio-blank .welcome-logo {
-  width: 200px;
-  height: 200px;
+  width: 64px;
+  height: 64px;
 }
 .welcome-logo svg {
   width: 100%;
@@ -462,7 +464,7 @@ html:is([data-easyhub-skin], [data-easyhub-user-theme]) .welcome-logo {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 42px;
+  margin-top: 28px;
   font-size: var(--mx-font-ui);
   /* Description-foreground-class ink; faint is illegible here. */
   color: var(--mx-text-muted);
