@@ -392,7 +392,6 @@ impl ModelSource {
     }
 
     /// One fetch: the adapter's records, as the catalog stores them.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn list(&self) -> Result<Vec<ModelRecord>, ProviderError> {
         let listed = self.listing().await?;
         // No catalog publishes this answer: its caller is the one it is shown to.
@@ -422,7 +421,6 @@ impl ModelSource {
     /// - a partial roster (the rows the provider stated without the catalog that completes them) is shown in place of none
     ///   kept, never stored, with the rest of the same answer, which the catalog completes once that catalog is there
     ///   ([`Self::completed`]).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn listing(&self) -> Result<SourceListing, ProviderError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(answer) = &self.answer {
@@ -545,7 +543,6 @@ impl ModelSource {
 
     /// A failed fetch of a kept roster, by its route's rule (see [`Self::listing`]); `previous` is the signed-in account's
     /// kept roster, `within_ttl` whether it is within its TTL.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn roster_failed(
         &self,
         roster: Roster,
@@ -580,7 +577,6 @@ impl ModelSource {
 
     /// A failed fetch with no roster kept: the floor where the provider has one (Node's offline answer), else the failure
     /// (which is the catalog's retry state).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn failed(&self, error: ProviderError, env: &dyn Fn(&str) -> Option<String>) -> Result<SourceListing, ProviderError> {
         if let Some(floor) = self.floor {
             // Node writes the failure to stderr and answers its floor. The floor is no answer of the provider: it carries the

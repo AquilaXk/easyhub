@@ -64,7 +64,6 @@ pub struct RouteInputs {
     pub catalog: Option<Arc<dyn ModelTraits>>,
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub(super) async fn fetch_json(
     http: &dyn HttpSend,
     profile: &CompatProfile,
@@ -90,7 +89,6 @@ pub(super) async fn fetch_json(
     fetch_listing(http, profile, url, headers, key).await
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn fetch_listing(
     http: &dyn HttpSend,
     profile: &CompatProfile,
@@ -696,7 +694,6 @@ impl CompatAdapter {
 
     /// One attempt of this provider's key and transport on another of its wires (`codec`): the gateway's
     /// Responses wire rides the same account as its Chat wire.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn attempt_with(&self, codec: &dyn WireCodec, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
         let request = self.with_default_effort(request);
         let mut wire = codec.encode(&request)?;

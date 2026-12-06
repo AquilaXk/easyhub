@@ -205,10 +205,12 @@ impl Uia {
                 unsafe { root.FindAllBuildCache(TreeScope_Descendants, &condition.get(), &cache.get()) }.map(Mta::new).map_err(|error| error.message())
             })?
             .get();
+        // SAFETY: `found` is a live `IUIAutomationElementArray` returned by `FindAllBuildCache`.
         let count = unsafe { found.Length() }.map_err(to_error)?.max(0) as usize;
         let read_text = !window.class_name.starts_with(CHROMIUM_PREFIX);
         let mut nodes = Vec::new();
         for index in 0..count.min(limit) {
+            // SAFETY: `index < count`, so `index as i32` is within the bounds of `found`.
             let Ok(element) = (unsafe { found.GetElement(index as i32) }) else {
                 continue;
             };

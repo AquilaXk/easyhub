@@ -86,6 +86,7 @@ pub(super) fn top_window(automation: &IUIAutomation, element: &IUIAutomationElem
         if handle != 0 && native::root_of(handle) == handle {
             return handle;
         }
+        // SAFETY: `walker` and `current` are live UIA COM interfaces on the MTA thread.
         match walker.as_ref().and_then(|walker| unsafe { walker.GetParentElement(&current) }.ok()) {
             Some(parent) => current = parent,
             None => return handle,
@@ -134,9 +135,11 @@ impl Element for UiaElement {
         Some((rect.left as f64, rect.top as f64, (rect.right - rect.left) as f64, (rect.bottom - rect.top) as f64))
     }
     fn enabled(&self) -> bool {
+        // SAFETY: `self.element` is a live UIA COM interface; property read returns an error if stale.
         unsafe { self.element.CurrentIsEnabled() }.is_ok_and(|flag| flag.as_bool())
     }
     fn alive(&self) -> bool {
+        // SAFETY: `self.element` is a live UIA COM interface; property read returns an error if stale.
         unsafe { self.element.CurrentProcessId() }.is_ok()
     }
     fn press(&self) -> Result<(), String> {
@@ -153,10 +156,12 @@ impl Element for UiaElement {
     }
     fn toggle_state(&self) -> Option<String> {
         let toggle = self.pattern::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?;
+        // SAFETY: `toggle` is a live UIA toggle pattern COM interface.
         unsafe { toggle.CurrentToggleState() }.ok().map(|state| toggle_label(state).to_string())
     }
     fn expand_state(&self) -> Option<String> {
         let pattern = self.pattern::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)?;
+        // SAFETY: `pattern` is a live UIA expand/collapse pattern COM interface.
         unsafe { pattern.CurrentExpandCollapseState() }.ok().map(|state| expand_label(state).to_string())
     }
     fn set_expanded(&self, expanded: bool) -> Result<(), String> {
@@ -165,19 +170,23 @@ impl Element for UiaElement {
     }
     fn value(&self) -> Option<String> {
         let pattern = self.pattern::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+        // SAFETY: `pattern` is a live UIA value pattern COM interface.
         unsafe { pattern.CurrentValue() }.ok().map(|value| value.to_string())
     }
     fn settable(&self) -> bool {
+        // SAFETY: `pattern` is a live UIA value pattern COM interface.
         self.pattern::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .is_some_and(|pattern| unsafe { pattern.CurrentIsReadOnly() }.is_ok_and(|flag| !flag.as_bool()))
             && !self.ignores_value_write()
     }
     fn read_only(&self) -> bool {
+        // SAFETY: `pattern` is a live UIA value pattern COM interface.
         self.pattern::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .is_some_and(|pattern| unsafe { pattern.CurrentIsReadOnly() }.is_ok_and(|flag| flag.as_bool()))
     }
     fn ignores_value_write(&self) -> bool {
         // An Excel cell echoes a value write it never enters.
+        // SAFETY: `self.element` is a live UIA COM interface.
         text(unsafe { self.element.CurrentClassName() }) == "XLSpreadsheetCell"
     }
     fn set_value(&self, value: &str) -> Result<(), String> {
@@ -196,11 +205,13 @@ impl Element for UiaElement {
         let Some(pattern) = self.pattern::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) else {
             return Ok(None);
         };
+        // SAFETY: `pattern` is a live UIA scroll pattern COM interface.
         let scrollable = unsafe { if horizontal { pattern.CurrentHorizontallyScrollable() } else { pattern.CurrentVerticallyScrollable() } }
             .is_ok_and(|flag| flag.as_bool());
         if !scrollable {
             return Ok(None);
         }
+        // SAFETY: `pattern` is a live UIA scroll pattern COM interface.
         let read = || unsafe { if horizontal { pattern.CurrentHorizontalScrollPercent() } else { pattern.CurrentVerticalScrollPercent() } }.unwrap_or(0.0);
         let before = read();
         let amount = if increments < 0 { ScrollAmount_SmallDecrement } else { ScrollAmount_SmallIncrement };
@@ -251,6 +262,7 @@ impl Element for UiaElement {
     }
     fn range_value(&self) -> Option<String> {
         let pattern = self.pattern::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)?;
+        // SAFETY: `pattern` is a live UIA range-value pattern COM interface.
         unsafe { pattern.CurrentValue() }.ok().map(|value| value.to_string())
     }
     fn source(&self) -> &'static str {
@@ -267,9 +279,11 @@ impl Element for UiaElement {
         unsafe { self.element.CurrentControlType() }.map(|kind| role_of(kind.0).to_string()).unwrap_or_default()
     }
     fn name(&self) -> String {
+        // SAFETY: `self.element` is a live UIA COM interface.
         text(unsafe { self.element.CurrentName() })
     }
     fn automation_id(&self) -> String {
+        // SAFETY: `self.element` is a live UIA COM interface.
         text(unsafe { self.element.CurrentAutomationId() })
     }
     fn top_window(&self) -> Wid {
@@ -277,6 +291,7 @@ impl Element for UiaElement {
     }
     fn selected(&self) -> Option<bool> {
         let pattern = self.pattern::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?;
+        // SAFETY: `pattern` is a live UIA selection-item pattern COM interface.
         unsafe { pattern.CurrentIsSelected() }.ok().map(|flag| flag.as_bool())
     }
     fn scroll_percent(&self) -> Option<(f64, f64)> {

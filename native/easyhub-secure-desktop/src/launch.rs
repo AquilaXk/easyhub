@@ -109,6 +109,7 @@ struct ExtendedLimits {
 
 fn query_limits(job: HANDLE) -> windows::core::Result<ExtendedLimits> {
     let mut limits = ExtendedLimits::default();
+    // SAFETY: `job` is a valid job handle and `limits` is a `#[repr(C)]` struct matching `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
     let ok = unsafe {
         jobs::QueryInformationJobObject(
             job.0,
@@ -125,6 +126,7 @@ fn query_limits(job: HANDLE) -> windows::core::Result<ExtendedLimits> {
 }
 
 fn set_limits(job: HANDLE, limits: &ExtendedLimits) -> windows::core::Result<()> {
+    // SAFETY: `job` is a valid job handle and `limits` is a `#[repr(C)]` struct matching `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
     let ok = unsafe {
         jobs::SetInformationJobObject(
             job.0,
@@ -160,6 +162,7 @@ pub struct BootstrapJob {
 impl BootstrapJob {
     /// A new unnamed job whose only limit is kill-on-close.
     pub fn new() -> windows::core::Result<Self> {
+        // SAFETY: Passing null attributes and null name creates an unnamed job object wrapped immediately in `OwnedHandle`.
         let raw = unsafe { jobs::CreateJobObjectW(std::ptr::null(), PCWSTR::null()) };
         let job = OwnedHandle::new(HANDLE(raw)).ok_or_else(windows::core::Error::from_thread)?;
         let limits = ExtendedLimits { basic: BasicLimits { limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, ..Default::default() }, ..Default::default() };
@@ -214,16 +217,19 @@ impl JobAttributeList {
         // and the lpAttributeList to NULL"; it fails, reporting the size
         // (https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-initializeprocthreadattributelist).
         let mut size = 0usize;
+        // SAFETY: Passing `None` queries the required byte size for a one-entry attribute list.
         let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
         if size == 0 {
             return Err(windows::core::Error::from_thread());
         }
         let mut list = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        // SAFETY: `list` is pointer-aligned and sized to at least `size` bytes reported by the sizing call above.
         unsafe {
             InitializeProcThreadAttributeList(Some(LPPROC_THREAD_ATTRIBUTE_LIST(list.as_mut_ptr() as *mut core::ffi::c_void)), 1, None, &mut size)?;
         }
         // Initialized: from here on `Drop` deletes it.
         let built = JobAttributeList { list, jobs: Box::new(job.handle()) };
+        // SAFETY: `built.jobs` is heap-boxed and owned by `built`, so its address stays valid until `Drop` calls `DeleteProcThreadAttributeList`.
         unsafe {
             UpdateProcThreadAttribute(
                 built.raw(),
@@ -245,6 +251,7 @@ impl JobAttributeList {
 
 impl Drop for JobAttributeList {
     fn drop(&mut self) {
+        // SAFETY: `self.list` was initialized by `InitializeProcThreadAttributeList` and `self.jobs` is still alive during `DeleteProcThreadAttributeList`.
         unsafe { DeleteProcThreadAttributeList(self.raw()) };
     }
 }
@@ -277,6 +284,7 @@ fn start_in_job(
     let thread = thread.ok_or_else(windows::core::Error::from_thread)?;
     // `ResumeThread` returns `(DWORD)-1` on failure
     // (https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-resumethread).
+    // SAFETY: `thread` owns the valid primary thread handle returned by process creation.
     if unsafe { ResumeThread(thread.get()) } == u32::MAX {
         return Err(windows::core::Error::from_thread());
     }
@@ -314,6 +322,7 @@ fn wide_z(value: &str) -> Vec<u16> {
 }
 
 fn enable_privilege(token: HANDLE, name: PCWSTR) {
+    // SAFETY: `token` is a valid process token opened with `TOKEN_ADJUST_PRIVILEGES`, `name` is a static NUL-terminated privilege constant, and `privileges` has `PrivilegeCount == 1`.
     unsafe {
         let mut luid = LUID::default();
         if LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid).is_err() {
@@ -353,6 +362,7 @@ pub fn helper_keeps_privilege(name: &str) -> bool {
 /// retargeted to `session_id`. Retargeting needs `SeTcbPrivilege`, which is
 /// enabled on the process token first.
 pub fn session_token(session_id: u32, kind: TOKEN_TYPE) -> windows::core::Result<OwnedHandle> {
+    // SAFETY: Both `OpenProcessToken` and `DuplicateTokenEx` handles are wrapped in `OwnedHandle`, and `session` is a valid 4-byte `u32` matching `TokenSessionId`.
     unsafe {
         let mut raw_token = HANDLE::default();
         OpenProcessToken(
@@ -377,6 +387,9 @@ pub fn session_token(session_id: u32, kind: TOKEN_TYPE) -> windows::core::Result
 }
 
 /// The name of a privilege LUID (`SeTcbPrivilege`, …).
+///
+/// # Safety
+/// `luid` must be a valid Windows privilege LUID reference.
 unsafe fn privilege_name(luid: &LUID) -> Option<String> {
     // 128 UTF-16 units: well above the longest privilege constant
     // (`SeDelegateSessionUserImpersonatePrivilege`, 39 characters).
@@ -390,6 +403,7 @@ unsafe fn privilege_name(luid: &LUID) -> Option<String> {
 /// ([`HELPER_KEPT_PRIVILEGES`]). Fails rather than launch a helper holding
 /// privileges it was meant to lose. Returns the names removed.
 fn strip_privileges(token: HANDLE) -> windows::core::Result<Vec<String>> {
+    // SAFETY: `current` and `request` are `u32`-aligned buffers sized for `TOKEN_PRIVILEGES` and its trailing `LUID_AND_ATTRIBUTES` array; slice lengths come directly from `held.PrivilegeCount` and `removals.len()`.
     unsafe {
         let mut needed = 0u32;
         // Sizing call: expected to fail with ERROR_INSUFFICIENT_BUFFER.
@@ -470,6 +484,7 @@ pub fn launch_in_session(
     start_in_job(
         BootstrapJob::new()?,
         PWSTR(desktop_wide.as_mut_ptr()),
+        // SAFETY: `dup` is a valid primary token, `command_wide` and `desktop_wide` are mutable NUL-terminated UTF-16 buffers, and `startup` points into a valid `STARTUPINFOEXW`.
         |startup, flags, info| unsafe {
             CreateProcessAsUserW(
                 Some(dup.get()),

@@ -137,6 +137,7 @@ impl From<String> for Refusal {
 /// bytes cannot change or be swapped (rename needs delete access) while held.
 fn open_denying_writers(path: &Path) -> Result<OwnedHandle, String> {
     let wide_path = wide(&path.to_string_lossy());
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and the returned file handle is wrapped immediately in `OwnedHandle`.
     let handle = unsafe { CreateFileW(PCWSTR(wide_path.as_ptr()), FILE_GENERIC_READ.0, FILE_SHARE_READ, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) }
         .map_err(|error| format!("open source image {}: {error}", path.display()))?;
     OwnedHandle::new(handle).ok_or_else(|| format!("open source image {}: invalid handle", path.display()))
@@ -146,8 +147,10 @@ fn open_denying_writers(path: &Path) -> Result<OwnedHandle, String> {
 /// reads through the same handle and moves its file pointer). The helper is a
 /// few MiB, so the size is bounded well under a sane ceiling before allocating.
 fn read_all(handle: &OwnedHandle, label: &str) -> Result<Vec<u8>, String> {
+    // SAFETY: `handle` owns a valid readable file handle.
     unsafe { SetFilePointerEx(handle.get(), 0, None, FILE_BEGIN) }.map_err(|error| format!("rewind {label}: {error}"))?;
     let mut size: i64 = 0;
+    // SAFETY: `handle` owns a valid file handle and `size` is a valid out-pointer.
     unsafe { GetFileSizeEx(handle.get(), &mut size) }.map_err(|error| format!("size {label}: {error}"))?;
     if !(0..=256 * 1024 * 1024).contains(&size) {
         return Err(format!("{label} has an implausible size ({size} bytes)"));
@@ -156,6 +159,7 @@ fn read_all(handle: &OwnedHandle, label: &str) -> Result<Vec<u8>, String> {
     let mut offset = 0usize;
     while offset < buffer.len() {
         let mut read = 0u32;
+        // SAFETY: `handle` is valid and `buffer[offset..]` / `read` are valid writable buffers for synchronous `ReadFile`.
         unsafe { ReadFile(handle.get(), Some(&mut buffer[offset..]), Some(&mut read), None) }.map_err(|error| format!("read {label}: {error}"))?;
         if read == 0 {
             return Err(format!("{label} ended early ({offset} of {} bytes)", buffer.len()));
@@ -189,6 +193,7 @@ fn verify_signed_handle(path: &str, handle: &OwnedHandle, pin: &SignerPin) -> Re
         ..Default::default()
     };
     data.Anonymous.pFile = &mut file_info;
+    // SAFETY: `wide_path`, `file_info`, `action`, and `data` all remain live for both `WTD_STATEACTION_VERIFY` and `WTD_STATEACTION_CLOSE` calls.
     let status = unsafe { WinVerifyTrust(HWND(std::ptr::null_mut()), &mut action, &mut data as *mut _ as *mut _) };
     // The signer certificate lives in the provider state: use it before CLOSE.
     let verdict = if status == 0 {
@@ -198,6 +203,7 @@ fn verify_signed_handle(path: &str, handle: &OwnedHandle, pin: &SignerPin) -> Re
     };
     // Always release the provider state, whatever the verdict.
     data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: Closes the provider state allocated by the `WTD_STATEACTION_VERIFY` call above while `data` and `action` are still valid.
     unsafe {
         WinVerifyTrust(HWND(std::ptr::null_mut()), &mut action, &mut data as *mut _ as *mut _);
     }
@@ -208,18 +214,22 @@ fn verify_signed_handle(path: &str, handle: &OwnedHandle, pin: &SignerPin) -> Re
 /// the time its signature is verified as of (the timestamp time when the
 /// signature is countersigned, as release signatures are).
 fn signer_from_state(state: HANDLE) -> Result<(*const CERT_CONTEXT, FILETIME), String> {
+    // SAFETY: `state` is an active WinTrust provider state handle prior to `WTD_STATEACTION_CLOSE`.
     let provider = unsafe { WTHelperProvDataFromStateData(state) };
     if provider.is_null() {
         return Err("Authenticode verification left no provider data".into());
     }
+    // SAFETY: `provider` is non-null and owned by the open WinTrust state.
     let signer = unsafe { WTHelperGetProvSignerFromChain(provider, 0, false, 0) };
     if signer.is_null() {
         return Err("Authenticode verification found no signer".into());
     }
+    // SAFETY: `signer` is non-null and valid for the lifetime of the open WinTrust state.
     let signer = unsafe { &*signer };
     if signer.csCertChain == 0 || signer.pasCertChain.is_null() {
         return Err("the Authenticode signer has no certificate chain".into());
     }
+    // SAFETY: `csCertChain > 0` and `pasCertChain` is non-null, so element 0 (the leaf signer cert) is readable.
     let cert = unsafe { (*signer.pasCertChain).pCert };
     if cert.is_null() {
         return Err("the Authenticode signer has no certificate".into());
@@ -315,6 +325,7 @@ pub const REVOCATION_UNKNOWN: &str = "could not check certificate revocation (of
 fn check_revocation(cert: *const CERT_CONTEXT, verified_as_of: &FILETIME) -> Result<(), Refusal> {
     let para = CERT_CHAIN_PARA { cbSize: size_of::<CERT_CHAIN_PARA>() as u32, dwUrlRetrievalTimeout: REVOCATION_RETRIEVAL_TIMEOUT_MS, ..Default::default() };
     let mut chain: *mut CERT_CHAIN_CONTEXT = std::ptr::null_mut();
+    // SAFETY: `cert` is a valid non-null `CERT_CONTEXT` borrowed from the open WinTrust state; `chain` receives a CryptoAPI-allocated chain freed below.
     unsafe {
         CertGetCertificateChain(
             None,
@@ -328,7 +339,9 @@ fn check_revocation(cert: *const CERT_CONTEXT, verified_as_of: &FILETIME) -> Res
         )
     }
     .map_err(|error| Refusal::RevocationUnknown(format!("{REVOCATION_UNKNOWN}: build the signer chain: {error}")))?;
+    // SAFETY: `CertGetCertificateChain` succeeded, so `chain` points to a valid `CERT_CHAIN_CONTEXT`.
     let error_status = unsafe { (*chain).TrustStatus.dwErrorStatus };
+    // SAFETY: Frees the `CERT_CHAIN_CONTEXT` allocated by `CertGetCertificateChain` exactly once.
     unsafe { CertFreeCertificateChain(chain) };
     revocation_verdict(error_status)
 }
@@ -350,17 +363,21 @@ fn revocation_verdict(error_status: u32) -> Result<(), Refusal> {
 /// A certificate's subject as an X.500 DN, most specific RDN first
 /// (`CN=…, O=…, L=…, S=…, C=…`), values with separators quoted.
 fn cert_subject_dn(cert: *const CERT_CONTEXT) -> Result<String, String> {
+    // SAFETY: `cert` is a valid non-null `CERT_CONTEXT` borrowed from the open WinTrust state.
     let info = unsafe { (*cert).pCertInfo };
     if info.is_null() {
         return Err("the signer certificate has no subject".into());
     }
+    // SAFETY: `info` was checked non-null and belongs to `cert`.
     let name = unsafe { &(*info).Subject as *const CRYPT_INTEGER_BLOB };
     let format = CERT_STRING_TYPE(CERT_X500_NAME_STR.0 | CERT_NAME_STR_REVERSE_FLAG);
+    // SAFETY: `name` points to a valid `Subject` blob; passing `None` queries the required UTF-16 length.
     let length = unsafe { CertNameToStrW(X509_ASN_ENCODING, name, format, None) };
     if length <= 1 {
         return Err("the signer certificate has an empty subject".into());
     }
     let mut buffer = vec![0u16; length as usize];
+    // SAFETY: `buffer` has length `length` UTF-16 units as reported by the sizing call above.
     let written = unsafe { CertNameToStrW(X509_ASN_ENCODING, name, format, Some(&mut buffer)) } as usize;
     let end = buffer[..written.min(buffer.len())].iter().position(|&c| c == 0).unwrap_or(written);
     Ok(String::from_utf16_lossy(&buffer[..end]))
@@ -370,14 +387,18 @@ fn cert_subject_dn(cert: *const CERT_CONTEXT) -> Result<String, String> {
 fn cert_ekus(cert: *const CERT_CONTEXT) -> Result<Vec<String>, String> {
     let flags = CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG.0;
     let mut size = 0u32;
+    // SAFETY: `cert` is a valid `CERT_CONTEXT`; passing `None` queries the required byte size for `CTL_USAGE`.
     unsafe { CertGetEnhancedKeyUsage(cert, flags, None, &mut size) }.map_err(|error| format!("read the signer certificate's key usages: {error}"))?;
     // u64 storage keeps the CTL_USAGE header and its pointer array aligned.
     let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
     let usage = buffer.as_mut_ptr() as *mut CTL_USAGE;
+    // SAFETY: `buffer` is 8-byte aligned and at least `size` bytes long for `CTL_USAGE` and its OID strings.
     unsafe { CertGetEnhancedKeyUsage(cert, flags, Some(usage), &mut size) }.map_err(|error| format!("read the signer certificate's key usages: {error}"))?;
+    // SAFETY: `CertGetEnhancedKeyUsage` initialized `CTL_USAGE` inside `buffer`, which remains alive through the loop.
     let usage = unsafe { &*usage };
     (0..usage.cUsageIdentifier as usize)
         .map(|index| {
+            // SAFETY: `index < usage.cUsageIdentifier`, so `rgpszUsageIdentifier.add(index)` points to a valid NUL-terminated ASCII OID string inside `buffer`.
             unsafe { (*usage.rgpszUsageIdentifier.add(index)).to_string() }.map_err(|error| format!("a signer key usage is not an OID string: {error}"))
         })
         .collect()
@@ -448,10 +469,13 @@ fn check_signer(signer: &SignerIdentity, pin: &SignerPin) -> Result<(), String> 
 /// The NT path (`\Device\HarddiskVolumeN\…`) the running image is mapped from,
 /// as it is named *now*: the mapping follows the file through renames.
 fn own_image_name() -> Result<String, String> {
+    // SAFETY: Passing null returns the base address of the current executable module without transferring ownership.
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(|error| format!("locate the running image: {error}"))?;
     let mut buffer = vec![0u16; 32 * 1024];
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle, `module.0` is this image's mapped base, and `buffer` is writable UTF-16 storage.
     let length = unsafe { GetMappedFileNameW(GetCurrentProcess(), module.0 as *const core::ffi::c_void, &mut buffer) };
     if length == 0 {
+        // SAFETY: `GetLastError` reads thread-local Win32 error state set by `GetMappedFileNameW`.
         return Err(format!("resolve the running image's name (error {})", unsafe { GetLastError() }.0));
     }
     Ok(String::from_utf16_lossy(&buffer[..length as usize]))
@@ -461,8 +485,10 @@ fn own_image_name() -> Result<String, String> {
 fn final_nt_path(handle: &OwnedHandle) -> Result<String, String> {
     let mut buffer = vec![0u16; 32 * 1024];
     let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_NT.0);
+    // SAFETY: `handle` owns a valid open file handle and `buffer` is writable UTF-16 storage.
     let length = unsafe { GetFinalPathNameByHandleW(handle.get(), &mut buffer, flags) } as usize;
     if length == 0 || length >= buffer.len() {
+        // SAFETY: `GetLastError` reads thread-local Win32 error state set by `GetFinalPathNameByHandleW`.
         return Err(format!("resolve the held image's path (error {})", unsafe { GetLastError() }.0));
     }
     Ok(String::from_utf16_lossy(&buffer[..length]))

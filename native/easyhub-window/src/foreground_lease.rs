@@ -82,6 +82,7 @@ extern "system" {
 }
 
 fn lock_set_foreground(code: u32) -> Call {
+    // SAFETY: `LockSetForegroundWindow` takes only a Win32 lock/unlock flag value and has no pointer preconditions.
     let ok = unsafe { LockSetForegroundWindow(code) } != 0;
     let error = if ok { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32 };
     Call { ok, error }
@@ -95,6 +96,7 @@ pub struct Win32 {
 impl Win32 {
     pub fn new() -> std::result::Result<Self, String> {
         let mut frequency = 0i64;
+        // SAFETY: `&mut frequency` is a valid, aligned out-pointer to an `i64` for `QueryPerformanceFrequency`.
         if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 || frequency <= 0 {
             return Err("QueryPerformanceFrequency failed".to_owned());
         }
@@ -105,6 +107,7 @@ impl Win32 {
 impl Native for Win32 {
     fn now(&self) -> std::result::Result<f64, String> {
         let mut count = 0i64;
+        // SAFETY: `&mut count` is a valid, aligned out-pointer to an `i64` for `QueryPerformanceCounter`.
         if unsafe { QueryPerformanceCounter(&mut count) } == 0 {
             return Err("QueryPerformanceCounter failed".to_owned());
         }
@@ -112,11 +115,13 @@ impl Native for Win32 {
     }
 
     fn foreground_process_id(&self) -> std::result::Result<u32, String> {
+        // SAFETY: `GetForegroundWindow` takes no arguments and returns 0 when no foreground window exists.
         let window = unsafe { GetForegroundWindow() };
         if window == 0 {
             return Ok(0);
         }
         let mut pid = 0u32;
+        // SAFETY: `window` is a non-null HWND from `GetForegroundWindow` and `&mut pid` is a valid aligned `u32` out-pointer.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
         Ok(pid)
     }

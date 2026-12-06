@@ -14,8 +14,6 @@
 //! (`openai-ws.mjs:312`); `openai-oauth` enriches only
 //! (`openai-oauth-catalog.mjs:137`), because the backend curates that list.
 
-#![allow(clippy::result_large_err, reason = "the frozen provider error type is returned unboxed")]
-
 use crate::transport::deadlines::OPENAI_CATALOG;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -293,7 +291,6 @@ impl OpenAiModels {
     }
 
     /// One fetch with one credential read, and the identity of that credential: the answer is its account's.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn list_with_credential(&self) -> Result<(Vec<ModelRecord>, easyhub_core_api::domain::provider::RosterIdentity), ProviderError> {
         let credential = self.credentials.current().await?;
         let (url, headers, identity) = match self.codec.route() {

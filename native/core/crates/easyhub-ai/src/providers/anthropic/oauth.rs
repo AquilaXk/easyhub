@@ -185,7 +185,6 @@ fn file_error(cause: &dyn std::fmt::Display) -> ProviderError {
 
 /// The stored credential, or `None` when signed out. An unreadable file is
 /// an error, never a logout.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn load_stored(file: &CredentialFile) -> Result<Option<StoredOAuth>, ProviderError> {
     match file.credential::<Document>().await {
         Ok(Some(mut document)) => {
@@ -201,7 +200,6 @@ async fn load_stored(file: &CredentialFile) -> Result<Option<StoredOAuth>, Provi
 
 /// Writes `next` only if the stored login is still `from`: its token pair, for its account. Returns whether it was
 /// written. Another process may have refreshed meanwhile, or a sign-in stored the same pair for another account.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn publish(file: &CredentialFile, from: &StoredOAuth, next: &StoredOAuth) -> Result<bool, ProviderError> {
     file.keep(&[&next.access_token, &next.refresh_token]);
     let (access, refresh, owner) = (from.access_token.clone(), from.refresh_token.clone(), from.identity.clone());
@@ -222,7 +220,6 @@ async fn publish(file: &CredentialFile, from: &StoredOAuth, next: &StoredOAuth) 
 }
 
 /// Marks the stored grant dead; tokens stay intact.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn mark_reauth_required(file: &CredentialFile, stored: &StoredOAuth, status: u16) -> Result<(), ProviderError> {
     let mut dead = stored.clone();
     dead.reauth_required = Some(true);
@@ -355,7 +352,6 @@ fn token_identity(response: &Value) -> Option<Value> {
 }
 
 /// A successful token response applied to the credential it replaces.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn apply_token_response(previous: &StoredOAuth, response: &Value, now_ms: u64, flow: TokenFlow) -> Result<StoredOAuth, ProviderError> {
     let field = |snake: &str, camel: &str| {
         response
@@ -441,7 +437,6 @@ fn refresh_failure(status: u16, body: &[u8], previous: &StoredOAuth, cli_version
 
 /// One POST to the token endpoint and its parse into the credential that
 /// replaces `previous`.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn token_call(
     http: &dyn HttpSend,
     request: WireRequest,
@@ -491,7 +486,6 @@ struct RefreshParts {
 }
 
 impl RefreshParts {
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn stored(&self) -> Result<StoredOAuth, ProviderError> {
         match load_stored(&self.file).await? {
             Some(stored) if !stored.access_token.is_empty() => Ok(stored),
@@ -504,7 +498,6 @@ impl RefreshParts {
     /// refreshes first has stored its pair before this one reads the file, and this one never spends the old grant. The
     /// file is the one the flight was pinned to (`file`), held for the whole refresh: a handle that follows the
     /// selected account and one bound to that account's file take the same lease.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn refresh(mut self, file: CredentialFile, held: Attempt, rejected: bool, lease_ms: Option<u64>) -> Result<Attempt, ProviderError> {
         self.file = file;
         let lock = refresh_lock_path(self.file.path());
@@ -513,7 +506,6 @@ impl RefreshParts {
 
     /// `rejected`: the server refused `held`'s access token. `lease_ms`: refresh unless the token outlasts that window
     /// (`preflightAnthropicOAuthCredentials`), instead of the usual skew.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange(&self, held: Attempt, rejected: bool, lease_ms: Option<u64>) -> Result<Attempt, ProviderError> {
         // Reload first: another process may already have rotated the pair. The flight acts only on the login its callers
         // hold (`held`); one stored since is used as it is, never refreshed or marked on their behalf.
@@ -602,7 +594,6 @@ impl OAuthSession {
         self.parts.cli_version.clone()
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn stored(&self) -> Result<StoredOAuth, ProviderError> {
         self.parts.stored().await
     }
@@ -613,14 +604,12 @@ impl OAuthSession {
     }
 
     /// A usable access token, refreshing first when it is near expiry.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn access_token(&self) -> Result<String, ProviderError> {
         self.attempt().await.map(|attempt| attempt.access_token)
     }
 
     /// What one attempt is made on: a usable access token (refreshed first when it is near expiry) and the login it
     /// was served under, which [`Self::after_rejection`] takes back.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn attempt(&self) -> Result<Attempt, ProviderError> {
         let stored = self.stored().await?;
         if stored.reauth_required == Some(true) {
@@ -634,12 +623,10 @@ impl OAuthSession {
 
     /// What to send next after the server rejected `rejected`'s token: the login it was made on is refreshed, unless
     /// another caller already replaced its token. A login stored since the attempt is returned as it is.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn after_rejection(&self, rejected: &Attempt) -> Result<Attempt, ProviderError> {
         self.refresh_for(rejected.clone(), true, None).await
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn refresh_for(&self, held: Attempt, rejected: bool, lease_ms: Option<u64>) -> Result<Attempt, ProviderError> {
         // When the file holds another login by the time this settles, the caller gets that login's token: the roster row is
         // the identity, as in Node 1.4.5, so this is the rule and not a leak.
@@ -656,7 +643,6 @@ impl OAuthSession {
     /// `lease_ms` more (no recorded expiry counts as short), whatever the usual skew says; the refreshed pair is
     /// persisted before this returns. Errors when signed out, when the grant is dead, or when the endpoint grants less
     /// than the lease. Returns the persisted credential's expiry (epoch ms) and whether a refresh ran.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn ensure_lease(&self, lease_ms: u64) -> Result<LeaseOutcome, ProviderError> {
         let before = self.stored().await?;
         if before.reauth_required == Some(true) {

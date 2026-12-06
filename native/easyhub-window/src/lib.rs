@@ -98,6 +98,7 @@ fn window(hwnd: &BigInt) -> Hwnd {
 /// Installing twice replaces the first installation.
 #[napi]
 pub fn install(hwnd: BigInt) -> bool {
+    // SAFETY: Caller invokes on the window-owning thread with a live Win32 HWND; `keep_active` matches `SUBCLASSPROC`.
     unsafe { SetWindowSubclass(window(&hwnd), keep_active, SUBCLASS_ID, 0) != 0 }
 }
 
@@ -105,6 +106,7 @@ pub fn install(hwnd: BigInt) -> bool {
 /// example because the window was already destroyed. Owning thread only.
 #[napi]
 pub fn uninstall(hwnd: BigInt) -> bool {
+    // SAFETY: Called on the window-owning thread; comctl32 safely returns 0 if `hwnd` or `(keep_active, SUBCLASS_ID)` is absent.
     unsafe { RemoveWindowSubclass(window(&hwnd), keep_active, SUBCLASS_ID) != 0 }
 }
 
@@ -113,6 +115,7 @@ pub fn uninstall(hwnd: BigInt) -> bool {
 /// over the custom title bar. Owning thread only.
 #[napi]
 pub fn activate(hwnd: BigInt) {
+    // SAFETY: Called on the window-owning thread with a standard `WM_NCACTIVATE` message and no pointer payload.
     unsafe {
         DefWindowProcW(window(&hwnd), WM_NCACTIVATE, 1, -1);
     }

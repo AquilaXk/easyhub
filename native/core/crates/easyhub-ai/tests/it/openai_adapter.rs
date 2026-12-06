@@ -162,8 +162,10 @@ impl WsDial for ScriptedDial {
                 Box::new(ScriptSocket { sent: self.sent.clone(), frames: frames.into_iter().map(Ok).collect() }),
                 Response::builder().status(101).body(None).unwrap(),
             )),
-            Dialed::Rejected(status) => Err(ConnectError::Rejected(Response::builder().status(status).body(Some(b"{}".to_vec())).unwrap())),
-            Dialed::Refused(status, body) => Err(ConnectError::Rejected(Response::builder().status(status).body(Some(body.as_bytes().to_vec())).unwrap())),
+            Dialed::Rejected(status) => Err(ConnectError::Rejected(Box::new(Response::builder().status(status).body(Some(b"{}".to_vec())).unwrap()))),
+            Dialed::Refused(status, body) => {
+                Err(ConnectError::Rejected(Box::new(Response::builder().status(status).body(Some(body.as_bytes().to_vec())).unwrap())))
+            }
         }
     }
 }

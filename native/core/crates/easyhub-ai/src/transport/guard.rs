@@ -256,9 +256,9 @@ impl<T: WsDial> WsDial for Guarded<T> {
                 clean_upgrade(&mut response, &matcher);
                 Ok((Box::new(RedactedSocket { inner: socket, matcher, _lease: lease }), response))
             }
-            Err(ConnectError::Rejected(mut response)) => {
-                clean_upgrade(&mut response, &matcher);
-                Err(ConnectError::Rejected(response))
+            Err(ConnectError::Rejected(mut rejection)) => {
+                clean_upgrade(&mut rejection, &matcher);
+                Err(ConnectError::Rejected(rejection))
             }
             Err(ConnectError::Proxy { code, message }) => Err(ConnectError::Proxy { code, message: matcher.redact_str(&message) }),
             Err(other) => Err(other),
@@ -415,7 +415,7 @@ mod tests {
                 .header("x-echo", "token guard-ws-token-77b1")
                 .body(Some(b"the credential guard-ws-token-77b1 was refused".to_vec()))
                 .unwrap();
-            Err(ConnectError::Rejected(rejection))
+            Err(ConnectError::Rejected(Box::new(rejection)))
         }
     }
 

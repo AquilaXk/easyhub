@@ -112,7 +112,6 @@ fn error_of(message: &str) -> ProviderError {
 /// aborted after the provider accepted it is still accounted; `report` hears a failure to persist
 /// the warm's refusal (the warm's own error is what the caller gets). A warm the gate skips sends
 /// nothing.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub async fn send_cache_warm(
     ctx: &WarmContext<'_>,
     cancel: &CancellationToken,
@@ -127,7 +126,7 @@ pub async fn send_cache_warm(
     let ended = Arc::new(Mutex::new(None));
     let (failure, error) = match run(&watchdog, &ended, cancel, deadlines, post, on_usage).await {
         Ok(usage) => return Ok(usage),
-        Err(failed) => failed,
+        Err(failed) => *failed,
     };
     // The warm's own error is what the caller needs; a failure to persist the refusal is reported.
     if let Err(message) = gate.record_refusal(target, &error, cancel.is_cancelled()).await {
@@ -136,9 +135,8 @@ pub async fn send_cache_warm(
     Err(failure)
 }
 
-type Failed = (WarmFailure, ProviderError);
+type Failed = Box<(WarmFailure, ProviderError)>;
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn run(
     watchdog: &Arc<Watchdog>,
     ended: &Arc<Mutex<Option<String>>>,
@@ -149,12 +147,12 @@ async fn run(
 ) -> Result<WarmUsage, Failed> {
     let response = tokio::select! {
         biased;
-        response = post() => response.map_err(|e| (failure_of(&e), e))?,
+        response = post() => response.map_err(|e| Box::new((failure_of(&e), e)))?,
         () = easyhub_rt::time::sleep_until_unrefed(watchdog.deadline()) => {
             let text = watchdog.expired_text();
-            return Err((WarmFailure::new(text.clone()), error_of(&text)));
+            return Err(Box::new((WarmFailure::new(text.clone()), error_of(&text))));
         }
-        () = cancel.cancelled() => return Err((WarmFailure::new(ABORTED), error_of(ABORTED))),
+        () = cancel.cancelled() => return Err(Box::new((WarmFailure::new(ABORTED), error_of(ABORTED)))),
     };
     let mut body = Guarded { inner: response.body, watchdog: watchdog.clone(), cancel: cancel.clone(), ended: ended.clone() };
     let rearm = watchdog.clone();
@@ -170,6 +168,6 @@ async fn run(
             failure.message = text;
         }
         let error = failure.error.clone().unwrap_or_else(|| error_of(&failure.message));
-        (failure, error)
+        Box::new((failure, error))
     })
 }

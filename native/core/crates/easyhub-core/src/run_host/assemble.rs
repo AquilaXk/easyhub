@@ -337,7 +337,6 @@ fn wire_pin_of(route: Option<&Value>) -> Option<easyhub_core_api::domain::provid
 /// A provider no family serves is one that is not there: a custom provider just removed has no entry for the readiness to build
 /// (`ensureProviderEnabled` adds only `enabled: true`), and a live Node turn finds `getProvider` empty and says `Provider "<id>" not available`
 /// (`ask-turn-execute.mjs:178`). Any other readiness failure escapes as it is.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
 fn unserved_provider(provider_id: &str, message: String) -> Result<Option<Arc<dyn easyhub_core_api::domain::provider::ProviderAdapter>>, TurnError> {
     if easyhub_core_run::run_host::route_fallback::is_unserved(provider_id, &message) {
         return Ok(None);
@@ -385,7 +384,6 @@ fn not_available(
 /// `ensureCodexWireSessionId` (`ask-turn-open.mjs:85`): a Codex session with no valid stored wire identity (a fork
 /// or a cold heir does not carry the source's, `cold-heir.mjs:70`) mints one and stores it before its first request.
 /// `Some` is the session's header as stored afterwards; `None` when the session needed none.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
 pub(crate) async fn ensure_codex_wire_id(
     directory: &easyhub_core_session::session::SessionDirectory,
     thread: &ThreadId,
@@ -834,20 +832,12 @@ impl HostRunParts {
     }
 
     /// The tools a run of `thread` calls on `surface`: the session's own, behind them the registry ([`Self::surface_tools`]).
-    #[allow(
-        clippy::result_large_err,
-        reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract"
-    )]
     async fn run_tools(&self, thread: &ThreadId, header: &Header, surface: &easyhub_tools::policy::SessionSurface) -> Result<ToolSet, TurnError> {
         let SessionTools { tools, builtins, agent, .. } = self.services.seams.tools(thread, header, surface).await.map_err(refuse)?;
         Ok(self.surface_tools(ToolSet::with_builtins(tools, builtins).for_agent(agent), header, surface))
     }
 
     /// What every tool call of the turn shares.
-    #[allow(
-        clippy::result_large_err,
-        reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract"
-    )]
     fn tool_env(&self, input: &AssembleInput<'_>, header: &Header, cwd: &Path) -> Result<ToolEnv, TurnError> {
         let s = &self.services;
         Ok(ToolEnv {
@@ -884,10 +874,6 @@ impl HostRunParts {
 
     /// The route's provider, readied; `Ok(None)` when it is not available, as for a route an agent serves. `Err` is a
     /// readiness failure, which says nothing about the provider's availability.
-    #[allow(
-        clippy::result_large_err,
-        reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract"
-    )]
     async fn ready_provider(
         &self,
         thread: &ThreadId,
@@ -912,11 +898,6 @@ impl HostRunParts {
             },
         })
     }
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract"
-    )]
     async fn request_parts(
         &self,
         source: RequestSource<'_>,
@@ -1297,10 +1278,6 @@ impl HostRunParts {
     /// Composes a session's prompt under the token of the turn it runs in: the probes it asks for are settled first,
     /// its sources are read on the io-interactive lane and it is assembled on the cpu-interactive lane (see
     /// [super::prewarm::compose]).
-    #[allow(
-        clippy::result_large_err,
-        reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract"
-    )]
     pub async fn compose_prompt<R: Send + 'static>(&self, job: super::prewarm::ComposeJob<R>) -> Result<R, TurnError> {
         let seams = &self.services.seams;
         let facts = Arc::new(super::prewarm::PromptFacts::from_process(seams.plugin_root(), seams.data_dir(), seams.stored_instruction_files()));
@@ -1308,7 +1285,6 @@ impl HostRunParts {
         super::prewarm::compose(&self.services.io, &self.services.probes, &self.services.observed, facts, &cancel, job).await.map_err(refuse)
     }
 }
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
 fn cwd_of(header: &Header) -> Result<PathBuf, TurnError> {
     let cwd = text(header, "cwd");
     if !cwd.is_empty() {
@@ -1317,7 +1293,6 @@ fn cwd_of(header: &Header) -> Result<PathBuf, TurnError> {
     std::env::current_dir().map_err(|_| refuse("the session has no working directory"))
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract")]
 async fn pin_wire_route(
     directory: &SessionDirectory,
     input: &AssembleInput<'_>,
@@ -1670,10 +1645,6 @@ impl RunParts for HostRunParts {
 }
 
 impl HostRunParts {
-    #[allow(
-        clippy::result_large_err,
-        reason = "Preserve the canonical structured core/provider failure by value without boxing or changing this call contract"
-    )]
     async fn assemble_with_route(
         &self,
         input: AssembleInput<'_>,

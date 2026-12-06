@@ -268,12 +268,10 @@ impl HandoffUserTool {
         value.is_object().then_some(value)
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn record(&self, thread: &ThreadId, gate: &GateRecord, response: &str, device: &str) -> Result<(), ToolError> {
         self.env.record_decision(thread, gate, response, device).await.map_err(|message| action_failed("handoff", message))
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     /// What the secret request is bound to (the page's origin and form, empty for a computer field); the
     /// handoff outcome when it cannot be bound.
     async fn bind_secret(&self, ctx: &ToolContext, h: &Handoff, request_id: &str) -> Result<Value, &'static str> {
@@ -311,7 +309,6 @@ impl HandoffUserTool {
         if filled != "user_skipped" && HANDOFF_OUTCOMES.contains(&filled.as_str()) { filled } else { "blocked".to_owned() }
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn secret(&self, ctx: &ToolContext, h: &Handoff, gate: &GateRecord) -> Result<String, ToolError> {
         let thread = &ctx.thread_id;
         let request_id = (self.ids)();
@@ -355,7 +352,6 @@ impl HandoffUserTool {
         Ok(outcome)
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn takeover(&self, ctx: &ToolContext, h: &Handoff, gate: &GateRecord) -> Result<String, ToolError> {
         let thread = &ctx.thread_id;
         let tab_input = |mut base: Value| {

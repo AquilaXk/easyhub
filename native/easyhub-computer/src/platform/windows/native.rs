@@ -33,6 +33,7 @@ pub fn wid(handle: HWND) -> Wid {
 }
 
 pub fn is_window(handle: Wid) -> bool {
+    // SAFETY: `IsWindow` accepts any HWND value and returns false for invalid or stale handles.
     handle != 0 && unsafe { IsWindow(Some(hwnd(handle))) }.as_bool()
 }
 
@@ -73,22 +74,27 @@ pub fn is_visible(handle: Wid) -> bool {
 }
 
 pub fn is_iconic(handle: Wid) -> bool {
+    // SAFETY: `IsIconic` safely handles any HWND value and returns false for stale handles.
     unsafe { IsIconic(hwnd(handle)) }.as_bool()
 }
 
 pub fn is_zoomed(handle: Wid) -> bool {
+    // SAFETY: `IsZoomed` safely handles any HWND value and returns false for stale handles.
     unsafe { IsZoomed(hwnd(handle)) }.as_bool()
 }
 
 pub fn foreground() -> Wid {
+    // SAFETY: `GetForegroundWindow` takes no arguments and returns null when no foreground window exists.
     wid(unsafe { GetForegroundWindow() })
 }
 
 pub fn root_of(handle: Wid) -> Wid {
+    // SAFETY: `GetAncestor` accepts any HWND value and returns null for invalid handles.
     wid(unsafe { GetAncestor(hwnd(handle), GA_ROOT) })
 }
 
 pub fn owner_of(handle: Wid) -> Wid {
+    // SAFETY: `GetWindow` accepts any HWND value and returns an error/null when no owner exists.
     wid(unsafe { GetWindow(hwnd(handle), GW_OWNER) }.unwrap_or_default())
 }
 
@@ -315,6 +321,7 @@ pub fn info(handle: Wid, with_app: bool) -> Option<WindowInfo> {
 }
 
 fn is_shown(info: &WindowInfo, handle: Wid) -> bool {
+    // SAFETY: `IsWindowVisible` safely handles any HWND value and returns false for stale handles.
     unsafe { IsWindowVisible(hwnd(handle)) }.as_bool() && !is_cloaked(handle) && info.width > 0 && info.height > 0
 }
 
@@ -372,6 +379,7 @@ pub fn related_windows(target: Wid) -> Vec<Wid> {
     }
     let mut related = Vec::new();
     enumerate(|handle| {
+        // SAFETY: `IsWindowVisible` safely accepts any enumerated HWND and returns false if stale.
         if handle != target && unsafe { IsWindowVisible(hwnd(handle)) }.as_bool() && !is_cloaked(handle) && is_owned_by(handle, target) {
             related.push(handle);
         }
@@ -404,6 +412,7 @@ pub fn is_contained_same_process(candidate: Wid, surface: Wid) -> bool {
 }
 
 pub fn is_responding(handle: Wid) -> bool {
+    // SAFETY: `IsHungAppWindow` accepts any HWND and returns false for invalid handles.
     is_window(handle) && !unsafe { IsHungAppWindow(hwnd(handle)) }.as_bool()
 }
 

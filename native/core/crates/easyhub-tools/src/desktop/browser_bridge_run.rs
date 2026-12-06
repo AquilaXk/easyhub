@@ -166,10 +166,6 @@ impl BridgeApprovals {
 
     /// A schedule or webhook run (and the work it started) never asks: saving the routine was the user's grant. The bot that owns
     /// the run still blocks (an operator `confirm` always asks and a payment is refused, both in `ask`).
-    #[allow(
-        clippy::result_large_err,
-        reason = "Keep the canonical structured tool error and existing call contract by value without an extra boxing allocation"
-    )]
     async fn unattended(&self, prompt: &BrowserApprovalPrompt) -> Result<ApprovalAnswer, ToolError> {
         let owner = js_trim(&prompt.unattended_agent);
         if owner.is_empty() {

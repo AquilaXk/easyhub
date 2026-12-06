@@ -1367,7 +1367,7 @@ async fn drive(scenario: &Value, run: Run, harness: &Harness) -> Driven {
                 .collect();
             let results: Vec<AgentMessage> = observer.3.lock().expect("observed").clone();
             let finalized = finalize_interrupted_turn(Interrupted {
-                transcript: failure.transcript,
+                transcript: failure.into_inner().transcript,
                 current_user_text: "go".to_owned(),
                 response_started: !calls.is_empty() || !results.is_empty(),
                 partial_assistant: String::new(),

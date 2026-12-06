@@ -81,7 +81,6 @@ impl<T> HostStream<T> {
 
 #[async_trait]
 impl<T: Yield> EventSource<Result<T, FsError>> for HostStream<T> {
-    #[allow(clippy::result_large_err, reason = "the item type of the file service's streams, which this stream is one of")]
     async fn next(&mut self) -> Option<Result<T, FsError>> {
         if self.ended {
             return None;

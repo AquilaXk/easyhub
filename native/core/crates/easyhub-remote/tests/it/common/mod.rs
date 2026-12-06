@@ -229,7 +229,6 @@ pub async fn driven_relay(clients: Value) -> Relay {
     driven_relay_with(clients, true).await
 }
 /// [`driven_relay`] whose answer to `revoke-client` is `revoke_ok` (a relay that fails to unpair a device).
-#[allow(clippy::result_large_err, reason = "Test fixture preserves the existing structured protocol/error response without boxing solely for lint.")]
 #[allow(clippy::disallowed_types, reason = "Test-only single stream receiver ownership spans recv().await; a synchronous mutex would block the executor.")]
 pub async fn driven_relay_with(clients: Value, revoke_ok: bool) -> Relay {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -246,14 +245,17 @@ pub async fn driven_relay_with(clients: Value, revoke_ok: bool) -> Relay {
             // Decided before the dial is reported: the test re-arms the flag for the next dial as soon as it sees this one.
             let refused = refusing.load(std::sync::atomic::Ordering::SeqCst);
             let _ = legs_tx.send(std::time::Instant::now());
-            let upgrade = |_: &Request, response: Response| {
-                if refused {
-                    return Err(Response::builder().status(503).body(None).unwrap());
+            struct Upgrade(bool);
+            impl tokio_tungstenite::tungstenite::handshake::server::Callback for Upgrade {
+                fn on_request(self, _: &Request, response: Response) -> Result<Response, tokio_tungstenite::tungstenite::handshake::server::ErrorResponse> {
+                    if self.0 {
+                        return Err(Response::builder().status(503).body(None).unwrap());
+                    }
+                    Ok(response)
                 }
-                Ok(response)
-            };
+            }
             // A refused upgrade ends this dial; the desktop backs off and dials again.
-            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, upgrade).await else { continue };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, Upgrade(refused)).await else { continue };
             let caps = json!({ "type": "relay-capabilities", "textFrames": 1, "maxFrameBytes": 1_048_576, "nativePush": 1, "nativePushPlatforms": ["fcm"], "webPush": 1 });
             ws.send(Message::Text(caps.to_string().into())).await.unwrap();
             loop {

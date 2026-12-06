@@ -5,7 +5,6 @@
 //! model is assigned (`AssignModel`), the transcript is lowered into one
 //! request, and the gzip Connect frames decode into stream events. Tool
 //! calls are reported once the end-stream trailer arrived.
-#![allow(clippy::result_large_err, reason = "ProviderError is the contract's error type")]
 
 pub mod auth;
 pub mod decoder;

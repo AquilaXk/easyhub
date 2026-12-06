@@ -299,6 +299,7 @@ mod os {
             let mut buffer = vec![0u8; size as usize];
             // The buffer is 8-byte aligned by the allocator for sizes the OS asks for; rows
             // are read unaligned below regardless.
+            // SAFETY: `buffer` has `size` writable bytes matching `&mut size` for `GetExtendedTcpTable`.
             let status = unsafe { GetExtendedTcpTable(buffer.as_mut_ptr().cast(), &mut size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) };
             match status {
                 NO_ERROR => return Ok(buffer),
@@ -317,6 +318,7 @@ mod os {
         if pid == 0 {
             return None;
         }
+        // SAFETY: `OpenProcess` opens a limited-query handle (closed before returning), and `GetProcessTimes` writes to four valid stack `FILETIME`s.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
@@ -339,10 +341,12 @@ mod os {
     pub(super) fn listening_sockets() -> io::Result<Vec<ListeningSocket>> {
         let mut sockets = Vec::new();
         let v4 = table(AF_INET as u32)?;
+        // SAFETY: `table()` succeeded with `NO_ERROR`, guaranteeing `v4` holds a complete `MIB_TCPTABLE_OWNER_PID` starting with `dwNumEntries: u32`.
         let count = unsafe { std::ptr::read_unaligned(v4.as_ptr().cast::<u32>()) } as usize;
         let rows_at = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
         for i in 0..count {
             let row: MIB_TCPROW_OWNER_PID =
+                // SAFETY: `i < count`, so row `i` lies within the `MIB_TCPTABLE_OWNER_PID` buffer returned by `GetExtendedTcpTable`.
                 unsafe { std::ptr::read_unaligned(v4.as_ptr().add(rows_at + i * std::mem::size_of::<MIB_TCPROW_OWNER_PID>()).cast()) };
             sockets.push(ListeningSocket {
                 port: port_of(row.dwLocalPort),
@@ -353,10 +357,12 @@ mod os {
             });
         }
         let v6 = table(AF_INET6 as u32)?;
+        // SAFETY: `table()` succeeded with `NO_ERROR`, guaranteeing `v6` holds a complete `MIB_TCP6TABLE_OWNER_PID` starting with `dwNumEntries: u32`.
         let count = unsafe { std::ptr::read_unaligned(v6.as_ptr().cast::<u32>()) } as usize;
         let rows_at = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
         for i in 0..count {
             let row: MIB_TCP6ROW_OWNER_PID =
+                // SAFETY: `i < count`, so row `i` lies within the `MIB_TCP6TABLE_OWNER_PID` buffer returned by `GetExtendedTcpTable`.
                 unsafe { std::ptr::read_unaligned(v6.as_ptr().add(rows_at + i * std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>()).cast()) };
             let mut groups = [0u16; 8];
             for (g, pair) in groups.iter_mut().zip(row.ucLocalAddr.chunks(2)) {

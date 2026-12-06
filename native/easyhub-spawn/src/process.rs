@@ -198,14 +198,17 @@ pub(crate) struct ProcessControl {
     pub(crate) refuse_release: AtomicBool,
 }
 
+// SAFETY: Win32 job handles are thread-safe kernel objects and all mutable state in `ProcessControl` is synchronized.
 #[cfg(windows)]
 unsafe impl Send for ProcessControl {}
+// SAFETY: Shared references only access synchronized fields and immutable Win32 job handles.
 #[cfg(windows)]
 unsafe impl Sync for ProcessControl {}
 
 #[cfg(windows)]
 impl ProcessControl {
     pub(crate) fn create(contained: bool) -> std::io::Result<Self> {
+        // SAFETY: Null security attributes and null name create a new anonymous job object owned by `ProcessControl`.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
             return Err(std::io::Error::last_os_error());
@@ -213,6 +216,7 @@ impl ProcessControl {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags =
             if contained { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK };
+        // SAFETY: `handle` is a live job handle and `&limits` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
         let configured = unsafe {
             SetInformationJobObject(
                 handle,
@@ -222,6 +226,7 @@ impl ProcessControl {
             )
         };
         if configured == 0 {
+            // SAFETY: `handle` was created above and is closed once on the error return path.
             unsafe { CloseHandle(handle) };
             return Err(std::io::Error::last_os_error());
         }
@@ -241,12 +246,14 @@ impl ProcessControl {
         if *preserve_descendants {
             return false;
         }
+        // SAFETY: `self.handle` is a live job object handle owned by `ProcessControl`.
         unsafe { TerminateJobObject(self.handle, 137) != 0 }
     }
 
     /// Processes currently in the job; None when the query fails.
     pub(crate) fn active_processes(&self) -> Option<u32> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `self.handle` is a live job object handle and `&mut info` matches `size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()`.
         let queried = unsafe {
             QueryInformationJobObject(
                 self.handle,
@@ -277,6 +284,7 @@ impl ProcessControl {
     fn set_limits(&self, flags: u32) -> bool {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `self.handle` is a live job object handle and `&limits` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
         unsafe {
             SetInformationJobObject(
                 self.handle,
@@ -339,6 +347,7 @@ impl ProcessControl {
 #[cfg(windows)]
 impl Drop for ProcessControl {
     fn drop(&mut self) {
+        // SAFETY: `ProcessControl` exclusively owns `self.handle` and closes it once on drop.
         unsafe {
             CloseHandle(self.handle);
         }
@@ -365,6 +374,7 @@ impl ProcessControl {
     /// empty, so it never signals a group id that no longer names ours.
     pub(crate) fn terminate(&self) {
         let group = -(self.pid as i32);
+        // SAFETY: `libc::kill` with negative PGID sends `SIGTERM` to the child's process group with no pointer preconditions.
         unsafe {
             libc::kill(group, libc::SIGTERM);
         }
@@ -372,10 +382,12 @@ impl ProcessControl {
             let deadline = std::time::Instant::now() + TERMINATE_GRACE;
             while std::time::Instant::now() < deadline {
                 thread::sleep(TERMINATE_POLL);
+                // SAFETY: `libc::kill(group, 0)` probes process-group existence with no pointer preconditions.
                 if unsafe { libc::kill(group, 0) } != 0 {
                     return;
                 }
             }
+            // SAFETY: Group remained alive past `TERMINATE_GRACE`; `libc::kill(group, SIGKILL)` takes only scalar arguments.
             unsafe {
                 libc::kill(group, libc::SIGKILL);
             }

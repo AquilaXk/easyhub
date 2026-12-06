@@ -91,7 +91,6 @@ impl ModelBroker {
     ///
     /// [`SendStages::ladder_by_connection`]: easyhub_core_api::domain::provider::SendStages::ladder_by_connection
     /// [`SendStages::reconnecting`]: easyhub_core_api::domain::provider::SendStages::reconnecting
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn send(
         &self,
         adapter: &dyn ProviderAdapter,
@@ -122,7 +121,6 @@ impl ModelBroker {
         result
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn run(
         &self,
         adapter: &dyn ProviderAdapter,
@@ -295,7 +293,6 @@ impl ModelBroker {
 
     /// The account's capacity for attempt `attempt` of `send`: a slot of its lane, queued behind the lane's cooldown and fair
     /// order. Each wait and grant is one log line of the send.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn capacity(&self, send: &SendRequest, attempt: u32, cancel: &CancellationToken) -> Result<crate::admission::Permit, SendError> {
         let mut admission = send.admission.clone();
         if admission.owner.is_empty()
@@ -332,7 +329,6 @@ impl ModelBroker {
         Ok(permit)
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn attempt(
         &self,
         adapter: &dyn ProviderAdapter,
@@ -373,7 +369,6 @@ impl ModelBroker {
     }
 
     /// The provider's re-issue of a spent send ([`ProviderAdapter::recover_spent`]), to its terminal event.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn recovered(
         &self,
         adapter: &dyn ProviderAdapter,
@@ -391,7 +386,6 @@ impl ModelBroker {
     }
 
     /// An opened stream's events into `sink`, to its terminal event; `evented` is set by the first event.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn consume(
         mut stream: Box<dyn easyhub_core_api::domain::provider::ModelStream>,
         sink: &mut dyn AttemptSink,

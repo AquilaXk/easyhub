@@ -2267,7 +2267,6 @@ impl ProviderError {
 // `ProviderError` is the contract's flat classification record (PW §3), built once per failed
 // attempt and read field by field; its size is fixed by the contract, and boxing it would put
 // an allocation and an indirection into every implementer's signature for no gain.
-#[allow(clippy::result_large_err)]
 pub trait WireDecoder: Send {
     /// Retain usage decoded before the transport (rather than the provider) ended the response.
     fn attach_observed_usage(&self, _error: &mut ProviderError) {}
@@ -2286,7 +2285,6 @@ pub trait WireDecoder: Send {
 }
 /// Pure wire translation for one provider family: no I/O, no clock.
 // See `WireDecoder`: the `ProviderError` size is fixed by the contract.
-#[allow(clippy::result_large_err)]
 pub trait WireCodec: Send + Sync {
     fn transport(&self) -> TransportKind;
     /// The wire branch `request` is encoded onto, which decides what images it may carry. A codec that has not declared one is

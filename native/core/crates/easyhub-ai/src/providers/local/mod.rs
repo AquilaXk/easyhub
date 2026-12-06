@@ -1,6 +1,5 @@
 //! `easyhub-local`: the managed llama.cpp server on the Chat Completions wire. llama.cpp chat templates accept one
 //! system message at position zero, so the instructions are merged on the wire copy.
-#![allow(clippy::result_large_err, reason = "ProviderError is the contract's error type")]
 
 pub mod listing;
 

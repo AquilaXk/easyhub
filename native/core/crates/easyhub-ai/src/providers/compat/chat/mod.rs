@@ -133,7 +133,6 @@ impl CompatChatCodec {
         self.config.base_url.as_deref().unwrap_or(self.profile.base_url).trim_end_matches('/')
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn headers(&self, request: &ModelRequest) -> Result<Vec<(String, String)>, ProviderError> {
         let mut headers: Vec<(String, String)> = vec![("content-type".into(), "application/json".into()), ("accept".into(), "application/json".into())];
         // The SDK client merges its default headers with the provider's case-insensitively, the later value winning:

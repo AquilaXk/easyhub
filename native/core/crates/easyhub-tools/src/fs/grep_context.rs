@@ -163,7 +163,6 @@ pub(super) struct Expanded {
 /// `expandGrepAnchorContextOutput`: the rendered text, empty when there is no anchor. `limit` `usize::MAX` is no limit;
 /// `requested` 0 is the automatic window.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn expand(
     io: (&ToolContext, &mut SourceCache),
     matches: Vec<Match<'_>>,

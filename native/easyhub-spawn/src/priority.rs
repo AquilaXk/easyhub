@@ -155,6 +155,7 @@ pub mod inspect {
     /// Raw OS priority value (`GetPriorityClass` on Windows, `getpriority` nice on Unix).
     #[cfg(windows)]
     pub fn priority_raw(pid: u32) -> Option<u32> {
+        // SAFETY: Opens a limited-query handle to `pid`, reads its priority class, and closes the handle before returning.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
@@ -174,6 +175,7 @@ pub mod inspect {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
+            // SAFETY: `getpriority(PRIO_PROCESS, pid)` takes only scalar IDs with no pointer preconditions.
             Some(unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) })
         }
     }
@@ -182,6 +184,7 @@ pub mod inspect {
     /// do not depend on the test runner's own priority.
     pub fn set_normal(pid: u32) -> bool {
         #[cfg(windows)]
+        // SAFETY: Opens a set-information handle to `pid`, sets `NORMAL_PRIORITY_CLASS`, and closes the handle before returning.
         unsafe {
             let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
             if handle.is_null() {
@@ -196,6 +199,7 @@ pub mod inspect {
             if priority_raw(pid) == Some(0) {
                 return true;
             }
+            // SAFETY: `setpriority(PRIO_PROCESS, pid, 0)` takes only scalar arguments.
             unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 0) == 0 }
         }
     }
@@ -204,6 +208,7 @@ pub mod inspect {
     /// tests can verify demotion never raises an already-lower process.
     pub fn lower_to_idle(pid: u32) -> bool {
         #[cfg(windows)]
+        // SAFETY: Opens a set-information handle to `pid`, sets `IDLE_PRIORITY_CLASS`, and closes the handle before returning.
         unsafe {
             let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
             if handle.is_null() {
@@ -214,6 +219,7 @@ pub mod inspect {
             ok
         }
         #[cfg(unix)]
+        // SAFETY: `setpriority(PRIO_PROCESS, pid, 15)` takes only scalar arguments.
         unsafe {
             libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 15) == 0
         }

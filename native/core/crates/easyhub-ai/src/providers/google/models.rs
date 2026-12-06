@@ -69,7 +69,6 @@ pub struct GeminiPage {
     pub next: Option<String>,
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn gemini_page(body: &[u8]) -> Result<GeminiPage, ProviderError> {
     let data: Value = serde_json::from_slice(body).map_err(|e| unreadable(format!("gemini model listing is not JSON: {e}")))?;
     Ok(GeminiPage {
@@ -311,7 +310,6 @@ pub fn publisher_request(publisher: &str, page_token: Option<&str>) -> WireReque
 }
 
 /// A page's `publisherModels[]` and its `nextPageToken` (absent or empty ends the listing).
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn publisher_page(body: &[u8]) -> Result<GeminiPage, ProviderError> {
     let data: Value = serde_json::from_slice(body).map_err(|e| unreadable(format!("vertex model listing is not JSON: {e}")))?;
     Ok(GeminiPage {

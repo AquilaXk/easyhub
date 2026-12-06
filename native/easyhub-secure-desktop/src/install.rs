@@ -124,6 +124,7 @@ fn owner_group_dacl() -> OBJECT_SECURITY_INFORMATION {
 struct ScHandle(SC_HANDLE);
 impl Drop for ScHandle {
     fn drop(&mut self) {
+        // SAFETY: `ScHandle` exclusively owns a valid service or SCM handle.
         unsafe {
             let _ = CloseServiceHandle(self.0);
         }
@@ -146,6 +147,7 @@ pub(crate) fn fail(message: &str) -> i32 {
 fn apply_security(path: &Path, sddl: &str, info: OBJECT_SECURITY_INFORMATION) -> Result<(), String> {
     let descriptor = SecurityDescriptor::from_sddl(sddl).map_err(|e| e.to_string())?;
     let wide_path = wide(&path.to_string_lossy());
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `descriptor` outlives `SetFileSecurityW`.
     unsafe { SetFileSecurityW(PCWSTR(wide_path.as_ptr()), info, descriptor.raw()).ok().map_err(|error| format!("set security on {}: {error}", path.display())) }
 }
 
@@ -164,6 +166,7 @@ fn create_protected_dir(path: &Path, sddl: &str) -> Result<(), String> {
     let descriptor = SecurityDescriptor::from_sddl(sddl).map_err(|e| e.to_string())?;
     let attributes = descriptor.attributes();
     let wide_path = wide(&path.to_string_lossy());
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `descriptor` outlives `attributes` across `CreateDirectoryW`.
     match unsafe { CreateDirectoryW(PCWSTR(wide_path.as_ptr()), Some(&attributes)) } {
         Ok(()) => Ok(()),
         Err(error) if is_win32_error(&error, ERROR_ALREADY_EXISTS.0) => {
@@ -217,6 +220,7 @@ struct PrivateNamespace(HANDLE);
 impl Drop for PrivateNamespace {
     fn drop(&mut self) {
         const PRIVATE_NAMESPACE_FLAG_DESTROY: u32 = 1;
+        // SAFETY: `PrivateNamespace` exclusively owns a valid private namespace handle created by `CreatePrivateNamespaceW`.
         unsafe {
             let _ = ClosePrivateNamespace(self.0, PRIVATE_NAMESPACE_FLAG_DESTROY);
         }
@@ -228,6 +232,7 @@ struct Boundary(HANDLE);
 
 impl Drop for Boundary {
     fn drop(&mut self) {
+        // SAFETY: `Boundary` exclusively owns a valid boundary descriptor allocated by `CreateBoundaryDescriptorW`.
         unsafe { DeleteBoundaryDescriptor(self.0) }
     }
 }
@@ -236,6 +241,7 @@ impl Drop for Boundary {
 pub(crate) fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> Result<[u8; SECURITY_MAX_SID_SIZE as usize], String> {
     let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut size = sid.len() as u32;
+    // SAFETY: `sid` has capacity `SECURITY_MAX_SID_SIZE` and `size` matches its exact byte length.
     unsafe { CreateWellKnownSid(kind, None, Some(PSID(sid.as_mut_ptr().cast())), &mut size) }
         .map_err(|error| format!("build the install lock boundary SID: {error}"))?;
     Ok(sid)
@@ -262,8 +268,10 @@ const INSTALL_LOCK_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 /// another elevated install is running right now.
 fn acquire_install_lock() -> InstallLock {
     let name = wide(INSTALL_LOCK_NAME);
+    // SAFETY: `name` is NUL-terminated UTF-16 passed to `CreateBoundaryDescriptorW`.
     let raw = unsafe { CreateBoundaryDescriptorW(PCWSTR(name.as_ptr()), 0) };
     if raw.is_invalid() {
+        // SAFETY: `GetLastError` reads thread-local Win32 error state set by `CreateBoundaryDescriptorW`.
         return InstallLock::Error(format!("create the install lock boundary (error {})", unsafe { GetLastError() }.0));
     }
     let mut boundary = Boundary(raw);
@@ -271,9 +279,11 @@ fn acquire_install_lock() -> InstallLock {
         (Ok(admins), Ok(high)) => (admins, high),
         (Err(error), _) | (_, Err(error)) => return InstallLock::Error(error),
     };
+    // SAFETY: `boundary` is valid and `admins` holds a well-formed SID produced by `CreateWellKnownSid`.
     if let Err(error) = unsafe { AddSIDToBoundaryDescriptor(&mut boundary.0, PSID(admins.as_mut_ptr().cast())) } {
         return InstallLock::Error(format!("add Administrators to the install lock boundary: {error}"));
     }
+    // SAFETY: `boundary` is valid and `high` holds a well-formed integrity-level SID produced by `CreateWellKnownSid`.
     if let Err(error) = unsafe { AddIntegrityLabelToBoundaryDescriptor(&mut boundary.0, PSID(high.as_mut_ptr().cast())) } {
         return InstallLock::Error(format!("add the High label to the install lock boundary: {error}"));
     }
@@ -282,10 +292,12 @@ fn acquire_install_lock() -> InstallLock {
         Err(error) => return InstallLock::Error(format!("install lock security: {error}")),
     };
     let attributes = descriptor.attributes();
+    // SAFETY: `descriptor` outlives `attributes`, `boundary` is valid, and `name` is NUL-terminated UTF-16.
     let handle = unsafe { CreatePrivateNamespaceW(Some(&attributes), boundary.0.0 as *const _, PCWSTR(name.as_ptr())) };
     if !handle.is_invalid() {
         return InstallLock::Held(PrivateNamespace(handle));
     }
+    // SAFETY: `GetLastError` reads thread-local Win32 error state set by `CreatePrivateNamespaceW`.
     match unsafe { GetLastError() } {
         ERROR_ALREADY_EXISTS => InstallLock::Busy,
         ERROR_ACCESS_DENIED => InstallLock::Denied,
@@ -380,10 +392,12 @@ fn create_protected_file(path: &Path, bytes: &[u8], sddl: &str) -> Result<(), St
     let descriptor = SecurityDescriptor::from_sddl(sddl).map_err(|error| error.to_string())?;
     let attributes = descriptor.attributes();
     let wide_path = wide(&path.to_string_lossy());
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `descriptor` outlives `attributes` across `CreateFileW`.
     let handle =
         unsafe { CreateFileW(PCWSTR(wide_path.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_MODE(0), Some(&attributes), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) }
             .map_err(|error| format!("create {}: {error}", path.display()))?;
     // The File owns (and closes) the handle from here.
+    // SAFETY: `CreateFileW` succeeded and returned an exclusively owned valid file handle transferred immediately to `std::fs::File`.
     let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
     file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|error| format!("write {}: {error}", path.display()))
 }
@@ -406,12 +420,14 @@ fn write_protected_state(state: &InstallState) -> Result<(), String> {
 fn atomic_replace(from: &Path, to: &Path) -> Result<(), String> {
     let wide_from = wide(&from.to_string_lossy());
     let wide_to = wide(&to.to_string_lossy());
+    // SAFETY: Both `wide_from` and `wide_to` are NUL-terminated UTF-16 paths.
     unsafe { MoveFileExW(PCWSTR(wide_from.as_ptr()), PCWSTR(wide_to.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
         .map_err(|error| format!("atomically replace the state file: {error}"))
 }
 
 /// Open the service control manager with `access`.
 fn open_manager(access: u32) -> Result<ScHandle, String> {
+    // SAFETY: Passing null machine/database opens the local active SCM database and wraps the returned handle in `ScHandle`.
     unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
         .map(ScHandle)
         .map_err(|error| if access == SC_MANAGER_CONNECT { format!("open SCM: {error}") } else { format!("open SCM (elevation required): {error}") })
@@ -420,6 +436,7 @@ fn open_manager(access: u32) -> Result<ScHandle, String> {
 /// Open the bridge service with `access`; `None` when it is not registered.
 fn open_service(manager: &ScHandle, access: u32) -> Result<Option<ScHandle>, String> {
     let name = wide(paths::SERVICE_NAME);
+    // SAFETY: `manager` holds a valid SCM handle and `name` is NUL-terminated UTF-16; returned handle is wrapped in `ScHandle`.
     match unsafe { OpenServiceW(manager.0, PCWSTR(name.as_ptr()), access) } {
         Ok(service) => Ok(Some(ScHandle(service))),
         Err(error) if is_win32_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
@@ -461,6 +478,7 @@ fn remove_service() -> Result<(), String> {
         log::event("uninstall", "service already absent");
         return Ok(());
     };
+    // SAFETY: `service` is a valid service handle opened with `DELETE` access.
     delete_after_confirmed_stop(stop_and_wait(&service), || unsafe { DeleteService(service.0) }.map_err(|error| format!("delete service: {error}")))?;
     log::event("uninstall", "service stopped and deleted");
     Ok(())
@@ -829,6 +847,7 @@ fn register_service(sid: &str, bin_path: &str) -> Result<ScHandle, String> {
     let service = match open_service(&manager, SERVICE_ALL_ACCESS)? {
         // Upgrade: re-assert the registration against the protected copy.
         Some(service) => {
+            // SAFETY: `service` is a valid service handle and `bin`/`display` are NUL-terminated UTF-16 strings.
             unsafe {
                 ChangeServiceConfigW(
                     service.0,
@@ -848,6 +867,7 @@ fn register_service(sid: &str, bin_path: &str) -> Result<ScHandle, String> {
             service
         }
         None => ScHandle(
+            // SAFETY: `manager` is a valid SCM handle and `name`/`display`/`bin` are NUL-terminated UTF-16 strings; returned handle is wrapped in `ScHandle`.
             unsafe {
                 CreateServiceW(
                     manager.0,
@@ -871,12 +891,14 @@ fn register_service(sid: &str, bin_path: &str) -> Result<ScHandle, String> {
 
     let sddl = service_sddl(sid).ok_or("invalid user SID for the service security")?;
     let descriptor = SecurityDescriptor::from_sddl(&sddl).map_err(|error| format!("build the service security: {error}"))?;
+    // SAFETY: `service` is a valid service handle and `descriptor` outlives `SetServiceObjectSecurity`.
     unsafe { SetServiceObjectSecurity(service.0, DACL_SECURITY_INFORMATION, descriptor.raw()) }
         .map_err(|error| format!("set the service security: {error}"))?;
 
     set_failure_actions(&service)?;
     write_apps_entry()?;
 
+    // SAFETY: `service` is a valid service handle opened with `SERVICE_ALL_ACCESS`.
     unsafe { StartServiceW(service.0, None) }.map_err(|error| format!("start service: {error}"))?;
     Ok(service)
 }
@@ -961,8 +983,10 @@ fn perform_install(keys: &[String]) -> i32 {
 fn query_process_status(service: &ScHandle) -> Option<SERVICE_STATUS_PROCESS> {
     let mut buffer = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
     let mut needed = 0u32;
+    // SAFETY: `service` is valid and `buffer` has exact size `size_of::<SERVICE_STATUS_PROCESS>()` for `SC_STATUS_PROCESS_INFO`.
     unsafe { QueryServiceStatusEx(service.0, SC_STATUS_PROCESS_INFO, Some(&mut buffer), &mut needed) }.ok()?;
-    Some(unsafe { *(buffer.as_ptr() as *const SERVICE_STATUS_PROCESS) })
+    // SAFETY: `QueryServiceStatusEx` initialized a full `SERVICE_STATUS_PROCESS` struct in `buffer`; read unaligned in case `buffer` is 1-byte aligned.
+    Some(unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const SERVICE_STATUS_PROCESS) })
 }
 
 /// One poll slice, as written in Microsoft Learn "Starting a Service"
@@ -985,6 +1009,7 @@ fn stall_window(wait_hint: u32) -> Duration {
 /// whether the service confirmed it stopped.
 fn stop_and_wait(service: &ScHandle) -> bool {
     let mut status = SERVICE_STATUS::default();
+    // SAFETY: `service` is a valid service handle and `status` is a valid out-pointer.
     let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
 
     let Some(mut info) = query_process_status(service) else {
@@ -1060,9 +1085,11 @@ fn set_failure_actions(service: &ScHandle) -> Result<(), String> {
         cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(),
     };
+    // SAFETY: `service` is a valid service handle and `failure_actions` (referencing live `actions`) matches `SERVICE_CONFIG_FAILURE_ACTIONS`.
     unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&failure_actions as *const SERVICE_FAILURE_ACTIONSW as *const _)) }
         .map_err(|error| format!("set the service failure actions: {error}"))?;
     let non_crash = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: true.into() };
+    // SAFETY: `service` is a valid service handle and `non_crash` matches `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`.
     unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, Some(&non_crash as *const SERVICE_FAILURE_ACTIONS_FLAG as *const _)) }
         .map_err(|error| format!("set the service failure-actions flag: {error}"))
 }
@@ -1096,6 +1123,7 @@ fn apps_entry_values(bin_exe: &str, version: &str) -> Vec<(&'static str, EntryVa
 fn write_apps_entry() -> Result<(), String> {
     let key_name = wide(APPS_ENTRY_KEY);
     let mut key = HKEY::default();
+    // SAFETY: `key_name` is NUL-terminated UTF-16 and `key` receives an opened registry key closed below via `RegCloseKey`.
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -1118,9 +1146,11 @@ fn write_apps_entry() -> Result<(), String> {
             EntryValue::Text(text) => (REG_SZ, wide(text).iter().flat_map(|unit| unit.to_le_bytes()).collect::<Vec<u8>>()),
             EntryValue::Number(number) => (REG_DWORD, number.to_le_bytes().to_vec()),
         };
+        // SAFETY: `key` is a valid writable `HKEY`, `name_wide` is NUL-terminated UTF-16, and `data` matches `kind` (`REG_SZ` UTF-16LE NUL-terminated or `REG_DWORD`).
         let status = unsafe { RegSetValueExW(key, PCWSTR(name_wide.as_ptr()), None, kind, Some(&data)) };
         if status == ERROR_SUCCESS { Ok(()) } else { Err(format!("write the Apps & Features entry's {name} (error {})", status.0)) }
     });
+    // SAFETY: `key` was opened by `RegCreateKeyExW` above and is closed once here.
     unsafe {
         let _ = RegCloseKey(key);
     }
@@ -1130,6 +1160,7 @@ fn write_apps_entry() -> Result<(), String> {
 /// Remove the Apps & Features entry; an absent entry is success.
 fn remove_apps_entry() -> Result<(), String> {
     let key_name = wide(APPS_ENTRY_KEY);
+    // SAFETY: `key_name` is NUL-terminated UTF-16 under `HKEY_LOCAL_MACHINE`.
     let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(key_name.as_ptr())) };
     if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(format!("remove the Apps & Features entry (error {})", status.0)) }
 }
@@ -1137,10 +1168,12 @@ fn remove_apps_entry() -> Result<(), String> {
 /// Whether this process runs with an elevated token.
 fn process_is_elevated() -> Result<bool, String> {
     let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `token` receives an owned handle wrapped in `OwnedHandle`.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(|error| format!("open own token: {error}"))?;
     let token = OwnedHandle::new(token).ok_or("own token handle is invalid")?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0u32;
+    // SAFETY: `token` is a valid `TOKEN_QUERY` handle and `elevation` matches `TokenElevation` (`TOKEN_ELEVATION`).
     unsafe {
         GetTokenInformation(
             token.get(),
@@ -1172,6 +1205,7 @@ fn uninstall_elevated_from_apps() -> i32 {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
+    // SAFETY: `verb`, `file`, and `parameters` are NUL-terminated UTF-16 buffers outliving `ShellExecuteExW`, and `info.cbSize` matches `SHELLEXECUTEINFOW`.
     if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
         if is_win32_error(&error, ERROR_CANCELLED) {
             emit(json!({ "ok": false, "error": "the administrator prompt was declined" }));
@@ -1182,8 +1216,10 @@ fn uninstall_elevated_from_apps() -> i32 {
     let Some(process) = OwnedHandle::new(info.hProcess) else {
         return fail("the elevated uninstall has no process handle");
     };
+    // SAFETY: `process` owns a valid child process handle returned by `ShellExecuteExW`.
     unsafe { WaitForSingleObject(process.get(), INFINITE) };
     let mut code = 0u32;
+    // SAFETY: `process` owns a valid process handle and `code` is a valid out-pointer.
     match unsafe { GetExitCodeProcess(process.get(), &mut code) } {
         Ok(()) => code as i32,
         Err(error) => fail(&format!("read the elevated uninstall's exit code: {error}")),
@@ -1288,12 +1324,14 @@ impl RemovalFs for RealRemovalFs {
         let wide_dir = wide(&dir.to_string_lossy());
         // No "already exists" acceptance: the name is unique, so an existing
         // directory is someone else's and is never reused.
+        // SAFETY: `wide_dir` is NUL-terminated UTF-16 and `descriptor` outlives `attributes` across `CreateDirectoryW`.
         unsafe { CreateDirectoryW(PCWSTR(wide_dir.as_ptr()), Some(&attributes)) }.map_err(|error| error.to_string())
     }
     fn rename(&mut self, from: &Path, to: &Path) -> Result<(), String> {
         let (wide_from, wide_to) = (wide(&from.to_string_lossy()), wide(&to.to_string_lossy()));
         // No MOVEFILE_COPY_ALLOWED: a move to another volume fails instead of
         // copying (and the running image could not be deleted after a copy).
+        // SAFETY: Both `wide_from` and `wide_to` are NUL-terminated UTF-16 paths.
         unsafe { MoveFileExW(PCWSTR(wide_from.as_ptr()), PCWSTR(wide_to.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|error| error.to_string())
     }
     fn remove_tree(&mut self, dir: &Path) -> Result<(), String> {
@@ -1304,6 +1342,7 @@ impl RemovalFs for RealRemovalFs {
     }
     fn delete_at_restart(&mut self, path: &Path) -> Result<(), String> {
         let wide_path = wide(&path.to_string_lossy());
+        // SAFETY: `wide_path` is NUL-terminated UTF-16 and passing null destination with `MOVEFILE_DELAY_UNTIL_REBOOT` schedules deletion.
         unsafe { MoveFileExW(PCWSTR(wide_path.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) }.map_err(|error| error.to_string())
     }
 }
@@ -1381,6 +1420,7 @@ fn is_within(tree: &Path, path: &Path) -> bool {
         path_components.next().is_some_and(|other| {
             let left: Vec<u16> = component.as_os_str().encode_wide().collect();
             let right: Vec<u16> = other.as_os_str().encode_wide().collect();
+            // SAFETY: `left` and `right` are valid UTF-16 slices passed with their lengths by the `windows` crate binding.
             let result = unsafe { CompareStringOrdinal(&left, &right, true) };
             result == CSTR_EQUAL
         })
@@ -1698,6 +1738,7 @@ pub fn start() -> i32 {
 
     let already_running = query_process_status(&service).is_some_and(|s| s.dwCurrentState == SERVICE_RUNNING);
     if !already_running {
+        // SAFETY: `service` is a valid service handle opened with `SERVICE_START` access.
         if let Err(error) = unsafe { StartServiceW(service.0, None) } {
             // ERROR_SERVICE_ALREADY_RUNNING (1056) is success: another caller
             // won the race. Anything else is a real failure.

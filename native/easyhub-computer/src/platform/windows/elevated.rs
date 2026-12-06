@@ -222,6 +222,7 @@ pub fn process_start_ticks(pid: u32) -> Result<Option<i64>, String> {
         Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(None),
         Err(error) => return Err(format!("process identity query failed: {error}")),
     };
+    // SAFETY: `process.0` is an open process handle with `SYNCHRONIZE` access; timeout 0 polls without blocking.
     match unsafe { WaitForSingleObject(process.0, 0) } {
         WAIT_OBJECT_0 => return Ok(None),
         WAIT_TIMEOUT => {}
@@ -662,6 +663,7 @@ fn stop_reason(now: Instant, deadline: Instant, cancel_requested: bool, parent_a
 
 fn parent_alive(parent: Identity) -> bool {
     Process::open(parent.pid, (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).0).is_some_and(|process| {
+        // SAFETY: `process.0` was opened with `PROCESS_SYNCHRONIZE` and is live for this closure.
         let running = unsafe { WaitForSingleObject(process.0, 0) } == WAIT_TIMEOUT;
         live_parent(parent, Identity { pid: parent.pid, created: creation_time(process.0) }, running)
     })
@@ -810,6 +812,7 @@ fn spawn_contained(job: &Process) -> Result<std::process::Child, String> {
                 .spawn()
         })
         .map_err(|error| format!("privileged worker could not start: {error}"))?;
+    // SAFETY: `job.0` is an open job object handle and `child.as_raw_handle()` is the live child process handle.
     if let Err(error) = unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) } {
         let _ = child.kill();
         return Err(if wait_input_stop(&mut child) {
@@ -938,9 +941,11 @@ fn supervise_wait(
 
 fn input_job() -> Result<Process, String> {
     // Process is the local CloseHandle RAII wrapper; it also owns job handles.
+    // SAFETY: Passing `None` security attributes and null name creates an anonymous job object owned by `Process`.
     let job = Process(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|error| format!("privileged_worker_unavailable: {error}"))?);
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job.0` is a valid job handle and `&limits` points to an initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` matching `size_of_val(&limits)`.
     unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &limits as *const _ as *const _, std::mem::size_of_val(&limits) as u32) }
         .map_err(|error| format!("privileged_worker_unavailable: {error}"))?;
     Ok(job)

@@ -89,7 +89,6 @@ impl HttpResponse {
 
     /// The whole body. A fault mid-body is a transport error with `Accepted`
     /// delivery: the caller holds a status and no content.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn read_all(mut self) -> Result<ErrorResponse, ProviderError> {
         let body = drain(&mut self.body).await?;
         Ok(ErrorResponse { status: Some(self.status), headers: self.headers, body })
@@ -97,7 +96,6 @@ impl HttpResponse {
 
     /// [`Self::read_all`] with the connection kept out of the pool until the returned body is dropped
     /// ([`BodyStream::hold_connection`]).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn read_all_held(mut self) -> Result<(ErrorResponse, Box<dyn BodyStream>), ProviderError> {
         self.body.hold_connection();
         let body = drain(&mut self.body).await?;
@@ -107,7 +105,6 @@ impl HttpResponse {
 
 /// The whole of `body`. A fault mid-body is a transport error with `Accepted` delivery: the caller holds a status and no
 /// content.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn drain(stream: &mut Box<dyn BodyStream>) -> Result<Vec<u8>, ProviderError> {
     let mut body = Vec::new();
     // A whole-body read is never a stream of content: a `Unary` body already
@@ -358,7 +355,6 @@ impl ReqwestLink {
         Self { clients: Clients::Routed(clients) }
     }
 
-    #[allow(clippy::result_large_err, reason = "ProviderError is the contract's error type")]
     async fn builder(&self, request: &WireRequest, surface: Surface) -> Result<reqwest::RequestBuilder, ProviderError> {
         if let Some(refused) = restricted_port(&request.url, surface) {
             return Err(refused);
@@ -518,7 +514,6 @@ impl HttpSend for ReqwestLink {
 
 impl ReqwestLink {
     /// Sends `request` and applies the redirect policy to each answer.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn hops(&self, mut request: WireRequest, exchange: Exchange) -> Result<HttpResponse, ProviderError> {
         let Exchange { redirect, surface, writer, .. } = exchange;
         for _ in 0..=MAX_REDIRECTS {
@@ -845,7 +840,6 @@ impl BodyStream for DeadlineBody {
 }
 /// The one place a request meets its [`Exchange`]: the head is bounded for both liveness
 /// classes, and a `Unary` body shares the same total.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn settle(exchange: Exchange, answer: impl std::future::Future<Output = Result<HttpResponse, ProviderError>>) -> Result<HttpResponse, ProviderError> {
     let liveness = exchange.liveness;
     let started = tokio::time::Instant::now();

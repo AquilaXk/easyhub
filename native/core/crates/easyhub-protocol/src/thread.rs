@@ -56,7 +56,7 @@ pub struct TurnError {
     /// `{reason, …typed fields}` exactly as in JSON-RPC error `data` (P §10).
     pub data: JsonValue,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_error: Option<ProviderErrorDetail>,
+    pub provider_error: Option<Box<ProviderErrorDetail>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

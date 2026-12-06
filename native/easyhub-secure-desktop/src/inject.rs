@@ -47,6 +47,7 @@ impl InputSink for SystemInput {
     /// `SendInput` returns the number of events it inserted; zero means the
     /// input was blocked (https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput).
     fn send(&mut self, inputs: &[INPUT]) -> usize {
+        // SAFETY: `inputs` is a valid slice of initialized `INPUT` structs and `size_of::<INPUT>()` matches the element stride.
         unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize }
     }
 
@@ -62,9 +63,13 @@ impl InputSink for SystemInput {
 /// Normalize a virtual-screen pixel coordinate to the 0..65535 absolute range
 /// that `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` uses.
 fn normalize(x: i32, y: i32) -> (i32, i32) {
+    // SAFETY: `GetSystemMetrics` takes only system metric constants and returns integer screen dimensions.
     let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    // SAFETY: `GetSystemMetrics` takes only system metric constants and returns integer screen dimensions.
     let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    // SAFETY: `GetSystemMetrics` takes only system metric constants and returns integer screen dimensions.
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    // SAFETY: `GetSystemMetrics` takes only system metric constants and returns integer screen dimensions.
     let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
     let nx = ((x - origin_x) as i64 * 65535 / (width.max(2) - 1) as i64) as i32;
     let ny = ((y - origin_y) as i64 * 65535 / (height.max(2) - 1) as i64) as i32;

@@ -43,6 +43,7 @@ fn object_name(handle: HANDLE) -> Option<String> {
     // The wire contract bounds a reported name by this buffer's size.
     let mut buffer = [0u16; MAX_DESKTOP_NAME];
     let mut needed = 0u32;
+    // SAFETY: `buffer` is a valid writable UTF-16 array whose exact byte capacity is passed to `GetUserObjectInformationW`.
     unsafe {
         GetUserObjectInformationW(handle, UOI_NAME, Some(buffer.as_mut_ptr() as *mut _), (buffer.len() * std::mem::size_of::<u16>()) as u32, Some(&mut needed))
             .ok()?;
@@ -57,6 +58,7 @@ fn object_name(handle: HANDLE) -> Option<String> {
 /// `Winlogon` desktop, so there is no separate "locked" desktop to report.
 /// Comparing this against the attached desktop detects a UAC / lock transition.
 pub fn input_desktop_name() -> Option<String> {
+    // SAFETY: `OpenInputDesktop` takes only value flags and returns a fresh desktop handle wrapped immediately in `OwnedDesktop`.
     let desktop = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, input_access()).ok()? };
     let owned = OwnedDesktop::new(desktop)?;
     object_name(HANDLE(owned.get().0))
@@ -64,6 +66,7 @@ pub fn input_desktop_name() -> Option<String> {
 
 /// The console session whose desktop receives physical input.
 pub fn active_console_session() -> u32 {
+    // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers and returns a plain session id.
     unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() }
 }
 
@@ -77,6 +80,7 @@ pub fn active_console_session() -> u32 {
 /// desktop. (The same page notes the two flags are swapped on Windows 7 /
 /// Server 2008 R2; the app requires Windows 10 or later.)
 pub fn session_locked(session: u32) -> Option<bool> {
+    // SAFETY: `WTSQuerySessionInformationW` allocates a WTS-owned buffer sized in `bytes`; we verify `bytes >= size_of::<WTSINFOEXW>()` before copying out `WTSINFOEXW`, always free with `WTSFreeMemory`, and read `WTSInfoExLevel1` only when `Level == 1`.
     unsafe {
         let mut buffer = PWSTR::null();
         let mut bytes = 0u32;
@@ -99,6 +103,7 @@ pub fn session_locked(session: u32) -> Option<bool> {
 /// name cannot be read is an attach failure, since the app is always told which
 /// desktop it is looking at.
 pub fn attach_to_input_desktop() -> windows::core::Result<(OwnedDesktop, String)> {
+    // SAFETY: `OpenInputDesktop` returns an owned desktop handle wrapped in `OwnedDesktop` before `SetThreadDesktop` attaches the current thread to it.
     unsafe {
         let desktop = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, input_access())?;
         let owned = OwnedDesktop::new(desktop).ok_or_else(windows::core::Error::from_thread)?;

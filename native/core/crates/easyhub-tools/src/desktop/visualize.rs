@@ -221,7 +221,6 @@ fn owner_meta(value: &Value) -> Option<Value> {
     Some(serde_json::json!({ "code": "visualize_owner", "missing": [], "ownerSessionId": owner }))
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured tool error by value, matching browser_media")]
 fn inline_image_part(value: &Value) -> Result<Option<ToolPart>, ToolError> {
     let Some(image) = value.get("image").and_then(Value::as_object) else { return Ok(None) };
     let mime = image.get("mimeType").and_then(Value::as_str).unwrap_or_default();

@@ -165,7 +165,6 @@ const BARE_CONTENT: &str = "_bareContent";
 
 /// grep-request.mjs `resolveGrepWindow`: an explicit `output_mode` is the grep's mode (`content` is the bare listing,
 /// `content_with_context` and no mode the one with the automatic window, which is this surface's `content`).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn promote_output_mode(mut args: JsonValue) -> Result<JsonValue, ToolError> {
     let Some(map) = args.as_object_mut() else { return Ok(args) };
     let Some(raw) = map.get("output_mode").and_then(JsonValue::as_str).map(|s| easyhub_js::js_trim(s).to_owned()).filter(|s| !s.is_empty()) else {
@@ -209,7 +208,6 @@ impl OrderedGlobs {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn compile_globs(patterns: &[String]) -> Result<OrderedGlobs, ToolError> {
     let mut rules = Vec::with_capacity(patterns.len());
     let mut any_include = false;
@@ -405,7 +403,6 @@ fn record_broad_times(ctx: &ToolContext, wait_ms: u64, run_ms: u64) {
 
 /// A tree listing's walk (`list` with `mode: "tree"`), as `work` given its budget: a broad search, admitted and bounded
 /// as a deep list's inventory is ([`broad_listing`]).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn broad_tree<T, W: Future<Output = Result<T, ToolError>>>(ctx: &ToolContext, work: impl FnOnce(u64) -> W) -> Result<T, ToolError> {
     broad_search(ctx, BROAD_REFUSALS[1], work).await
 }
@@ -449,7 +446,6 @@ pub(super) struct Turn {
     pub ran_ms: u64,
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn require_dir(ctx: &ToolContext, raw: &str, abs: &AbsPath) -> Result<Option<String>, ToolError> {
     match guarded(ctx, "search", ctx.files.stat(ctx.io.interactive, abs.clone())).await? {
         Ok(_) => Ok(None),
@@ -959,7 +955,6 @@ impl PipeDot for String {
 /// `fanoutPrefilterCandidates`, `runCombinedPathFanout`); a cancel ends the call, and so does a refusal at admission: the
 /// search never started, the budget is spent waiting, and another strategy would be a second search on no budget. (Node
 /// swallowed it and ran the per-pattern greps; that is a decided departure, listed in `departures.json`.)
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn declined_on_failure<T>(outcome: Result<T, ToolError>) -> Result<Option<T>, ToolError> {
     match outcome {
         Ok(value) => Ok(Some(value)),
@@ -1169,7 +1164,6 @@ fn has_regex_newline(pattern: &str) -> bool {
 }
 
 /// A root's hits under the names grep shows: a file's path from the cwd, a folder's hits under the folder as given.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn label_hits(ctx: &ToolContext, raw: &str, is_file: bool, hits: Vec<Hit>) -> Result<Vec<(String, Hit)>, ToolError> {
     let abs = resolve_path(&ctx.cwd, raw)?;
     let prefix = grep_display_root(raw, &abs, &ctx.cwd);
@@ -1363,7 +1357,6 @@ impl PageRender<'_> {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn render(
     io: GrepIo<'_>,
     all: &[(String, Hit)],
@@ -1383,7 +1376,6 @@ async fn render(
 
 /// `runAdaptiveContextGrep`: the anchors after the stream's cap, whose total is known only when the stream ended inside
 /// it; warns only when the requested page goes past the cap.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn adaptive_body(
     io: GrepIo<'_>,
     all: &[(String, Hit)],
@@ -1469,7 +1461,6 @@ fn empty_page(out: String, known: bool, totals: Totals) -> String {
 /// last in path order (`orderFileListLines`); in a combined scan, in scan order. A file whose count comes to 0 is not
 /// listed: grep-printer's summary printer (`PathWithMatch`) writes a path only when its first match counts (see
 /// [`count_body`]). The mtimes are read [`STATS_AHEAD`] at a time, in the list's order.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn file_rows<'a>(ctx: &ToolContext, all: &'a [(String, Hit)], shape: Shape) -> Result<Vec<&'a str>, ToolError> {
     use futures::StreamExt as _;
     let mut files: Vec<(&str, &AbsPath, u64)> = Vec::new();
@@ -1580,7 +1571,6 @@ mod count_rows {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 #[cfg(test)]
 pub(super) async fn walk_entries_pruned(
     ctx: &ToolContext,
@@ -1597,7 +1587,6 @@ pub(super) async fn walk_entries_pruned(
 /// read. A caller names only folders whose every entry its `keep` drops: the kept entries are those of the full walk.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments, reason = "the walk request's fields, each a caller's choice")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn walk_descending(
     ctx: &ToolContext,
     root: &AbsPath,
@@ -1625,7 +1614,6 @@ async fn walk_descending(
 }
 /// Files and directories under `root` (nothing ignored or hidden skipped; the kernel trees of a
 /// filesystem root pruned), at most `cap` kept entries.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn walk_inventory(
     ctx: &ToolContext,
     root: &AbsPath,
@@ -1652,7 +1640,6 @@ pub(super) async fn walk_inventory(
 /// args hold `--files`) and takes its turn on the broad-search gate within the search's budget. It is refused or ends past
 /// its budget as a glob's inventory does (`BROAD_REFUSALS`). The walk itself stops at `descent` (`--max-depth`, the
 /// noise folders and, unless hidden, dotted folders listed but not entered), so nothing `keep` would drop is read.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn broad_listing(
     ctx: &ToolContext,
     root: &AbsPath,
@@ -1673,7 +1660,6 @@ pub(super) async fn broad_listing(
     };
     broad_search(ctx, BROAD_REFUSALS[1], |budget| walk_kept(ctx, request, keep, Some(cap), budget)).await
 }
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn walk_kept(ctx: &ToolContext, request: WalkRequest, keep: impl Fn(&DirEntry) -> bool, cap: Option<usize>, budget_ms: u64) -> Result<Walked, ToolError> {
     let mut entries = Vec::new();
     let (complete, capped) = visit_walk(ctx, request, keep, cap, budget_ms, |entry| {
@@ -1684,7 +1670,6 @@ async fn walk_kept(ctx: &ToolContext, request: WalkRequest, keep: impl Fn(&DirEn
     Ok(Walked { entries, complete, capped })
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn visit_walk(
     ctx: &ToolContext,
     request: WalkRequest,
@@ -1749,12 +1734,10 @@ async fn visit_walk(
 /// budget here as no setup is spent), and the work has what the wait left, at least 1 ms
 /// (`searchRemainingMs`), before the search's hard timeout (`requestNative`). A cancel ends the wait, or the work and
 /// its turn with it; the turn is released as the work ends, however it ends.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn broad_search<T, W: Future<Output = Result<T, ToolError>>>(ctx: &ToolContext, kind: &str, work: impl FnOnce(u64) -> W) -> Result<T, ToolError> {
     broad_search_turn(ctx, kind, work).await.map(|(out, _)| out)
 }
 /// As [`broad_search`], with how the turn came and went; `work` is given the budget left, in ms.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn broad_search_turn<T, W: Future<Output = Result<T, ToolError>>>(
     ctx: &ToolContext,
     kind: &str,
@@ -1813,7 +1796,6 @@ fn path_in_noise_dir(path: &Path, root: &Path) -> bool {
 
 /// Visit files under `root` matching any pattern, in walk order.
 #[allow(clippy::too_many_arguments, reason = "the walk scope, budget and visitor are independent inputs")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn visit_glob(
     ctx: &ToolContext,
     root: &AbsPath,
@@ -1857,7 +1839,6 @@ async fn visit_glob(
 }
 
 /// The read tool's inventory, with its own path guard and subsequent ranking.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn glob_files(
     ctx: &ToolContext,
     root: &AbsPath,
@@ -1973,7 +1954,6 @@ fn new_glob_path(path: &AbsPath, seen: Option<&HashSet<AbsPath>>, added: Option<
 }
 
 /// Rank a group transactionally: a refusal must not leak its paths or affect a later group's deduplication.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn rank_glob_group(
     ctx: &ToolContext,
     root: &AbsPath,
@@ -2062,7 +2042,6 @@ impl Tool for GlobTool {
     }
 }
 /// arg-guard.mjs (glob): `sort` is natural or mtime (after a trim) and nothing else.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn glob_sort_is_natural(args: &JsonValue) -> Result<bool, ToolError> {
     match args.get("sort") {
         None => Ok(false),
@@ -2111,7 +2090,6 @@ enum SubdirProbe {
     Fallback,
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn probe_relative_subdir(ctx: &ToolContext, root: &AbsPath, parts: &[String], include_noise: bool) -> Result<SubdirProbe, ToolError> {
     if !include_noise && parts.iter().any(|part| super::list::is_noise(part.as_str())) {
         return Ok(SubdirProbe::Missing);
@@ -2243,7 +2221,6 @@ fn narrowed_negated_relative(relative: &[&String]) -> Option<(Vec<String>, Vec<S
 /// Node `buildGlobPatternGroups`: each pattern with a fixed directory prefix is walked from that prefix, anchored there;
 /// the others from `root`. Each group carries the root Node names it by (`normalizeOutputPath(root)`). The inner `Err` is
 /// the answer for a `root` that is not a directory.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn glob_groups(
     ctx: &ToolContext,
     raw: &str,
@@ -2661,7 +2638,6 @@ impl Default for GrepTool {
     }
 }
 impl GrepTool {
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn run_one_root(
         &self,
         ctx: &ToolContext,
@@ -2801,7 +2777,6 @@ fn scan_request(
 }
 
 impl GrepTool {
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn drain_scan(
         &self,
         ctx: &ToolContext,
@@ -3038,7 +3013,6 @@ fn parse_string_array_path(raw: &str) -> Result<Option<Vec<JsonValue>>, String> 
 
 /// arg-guard.mjs (grep): a null or blank `path`/`root` is absent (the cwd); an array is kept as the scopes and must hold
 /// 1-10 non-empty strings; any other non-string is refused.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn guard_scope_args(args: &mut JsonValue) -> Result<(), ToolError> {
     for key in ["path", "root"] {
         if let Some(JsonValue::String(s)) = args.get(key) {
@@ -3103,7 +3077,6 @@ fn path_list(args: &JsonValue) -> Vec<String> {
 
 impl GrepTool {
     /// One grep call's text, its context renderings fitted to `budget` characters.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn answer(&self, (ctx, sources): GrepIo<'_>, args: JsonValue, budget: usize, fit: Option<usize>, complete: &mut bool) -> Result<String, ToolError> {
         let patterns = arg_strings(&args, "pattern");
         if patterns.is_empty() || patterns.iter().all(|p| p.is_empty()) {
@@ -3169,7 +3142,6 @@ impl GrepTool {
     }
 
     /// One path's answer to its (distinct, capped) patterns.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     #[allow(clippy::too_many_arguments)]
     async fn answer_patterns(
         &self,
@@ -3250,7 +3222,6 @@ impl GrepTool {
     /// One grep of `pattern`, rendered. `fanout`: a section of a several-pattern answer, whose
     /// bare match lines carry their file (Node's combined pass, `disableContentGrouping`). `fit`: the byte cap the text must
     /// come within, by delivering fewer whole results ([`Paged`]).
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     #[allow(clippy::too_many_arguments)]
     async fn search(
         &self,
@@ -3286,7 +3257,6 @@ impl GrepTool {
     /// with the matches it covers, a file row, a count row), and the renderer's own paging notice names the offset of the
     /// first one not delivered. `section`: the page is one section of a compound answer, whose cursor names that offset,
     /// so it is rendered as such a prefix whatever left results behind (the limit, the context budget or the byte cap).
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     #[allow(clippy::too_many_arguments)]
     async fn search_paged(
         &self,
@@ -3310,7 +3280,6 @@ impl GrepTool {
 
     /// The page of hits already collected: rendered as `totals` says (a path's own scan is a stream cut at its window; a
     /// section of the combined scan knows its totals and keeps the scan's order), cut to fit `fit`, with what it delivered.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     #[allow(clippy::too_many_arguments)]
     async fn page(
         (ctx, sources): GrepIo<'_>,
@@ -3404,7 +3373,6 @@ impl GrepTool {
     /// whole results if it alone passes what is left. What is not delivered is named by the compound cursor `section`
     /// (the index in that order) with `offset` (the first undelivered result of that section; later sections start at their
     /// first result): the footer gives the exact call that continues. `None` when the call has a single section.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn fanout_paged(&self, (ctx, sources): GrepIo<'_>, args: &JsonValue, cap: usize, complete: &mut bool) -> Result<Option<String>, ToolError> {
         let (patterns, note) = pattern_list(&arg_strings(args, "pattern"));
         let mode = mode_of(args);
@@ -3557,7 +3525,6 @@ impl GrepTool {
     /// to each pattern they match, when every pattern compiles as a JavaScript regex. It keeps `min(4000, max(400,
     /// (offset + limit + 4) × patterns))` lines (300 per pattern when unlimited); past that, or over a file, a missing
     /// path or a pattern the scan refuses, it declines (`None`). Its sections know their totals.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn combined_patterns(
         &self,
         (ctx, sources): GrepIo<'_>,
@@ -3618,7 +3585,6 @@ impl GrepTool {
     /// grep-pattern-fanout.mjs `fanoutPrefilterCandidates`: before the per-pattern greps, one files-with-matches scan of
     /// every pattern over a folder; when it completes with no file the call is one no-match answer. A file, a missing
     /// path or a scan error leaves the per-pattern greps to answer.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn no_candidate_files(&self, ctx: &ToolContext, args: &JsonValue, patterns: &[String]) -> Result<bool, ToolError> {
         // Sent as a bulk search (grep-pattern-fanout.mjs:76).
         let Some(found) = declined_on_failure(self.collect(ctx, args, &combined_regex(patterns), Mode::Files, Some(1), SearchClass::Bulk).await)? else {
@@ -3634,7 +3600,6 @@ impl GrepTool {
     }
 
     /// Every root's hits (at most `bound` in all, in scan order), labelled and sorted.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn collect(
         &self,
         ctx: &ToolContext,
@@ -3698,7 +3663,6 @@ impl GrepTool {
     /// another and which share one filter set. The scan keeps `min(4000, max(400, (offset + limit + 4) × paths))` hits
     /// (300 per path when unlimited); past that, or when a path cannot be scanned, it declines (`None`) and every path is
     /// searched on its own. Its sections know their totals.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn combined_paths(
         &self,
         (ctx, sources): GrepIo<'_>,
@@ -3723,7 +3687,6 @@ impl GrepTool {
 
     /// The scan of [`Self::combined_paths`]: the single pattern and each path's hits (in scan order, with whether the path is
     /// a file), or `None` when the call is not one the combined scan takes.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn combined_collect(
         &self,
         ctx: &ToolContext,

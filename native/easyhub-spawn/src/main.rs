@@ -55,15 +55,18 @@ struct StartedChild {
 #[cfg(unix)]
 fn close_inherited_file_descriptors() {
     #[cfg(target_os = "linux")]
+    // SAFETY: Called once at single-threaded helper startup to close inherited FDs `>= 3`; `SYS_close_range` takes scalar bounds only.
     unsafe {
         if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) == 0 {
             return;
         }
     }
 
+    // SAFETY: `sysconf(_SC_OPEN_MAX)` reads a scalar POSIX limit with no pointer preconditions.
     let upper = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
     let upper = if upper > 3 { upper } else { 65_536 };
     for fd in 3..upper {
+        // SAFETY: Called once at single-threaded startup before opening any helper FDs; closing unused FDs returns `EBADF` harmlessly.
         unsafe {
             libc::close(fd as libc::c_int);
         }
@@ -87,6 +90,7 @@ const KEPT_WATCH: Duration = Duration::from_secs(60);
 fn adopt_desktop_app_identity() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let app_id: Vec<u16> = "io.easyhub.desktop\0".encode_utf16().collect();
+    // SAFETY: `app_id` is a valid NUL-terminated UTF-16 string alive for the duration of the call.
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr()) };
 }
 
@@ -129,6 +133,7 @@ fn creation_filetime(child: &ChildProcess) -> Option<u64> {
     use windows_sys::Win32::System::Threading::GetProcessTimes;
     let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `child` holds a live process handle and all four `FILETIME` out-pointers are valid and aligned.
     let ok = unsafe { GetProcessTimes(child.as_raw_handle().cast(), &mut created, &mut exited, &mut kernel, &mut user) };
     (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }

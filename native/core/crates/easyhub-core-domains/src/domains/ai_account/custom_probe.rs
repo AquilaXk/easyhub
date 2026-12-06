@@ -82,7 +82,6 @@ enum Stopped {
 /// `withTimeout(run, ms, label)`; the run is dropped when the time is up (its abort). The clock is armed before the
 /// run and wins a tie: a run that bounds itself by the same `ms` (the discovery's own `timeoutMs`) expires with it, and
 /// Node's `setTimeout` armed first fires first.
-#[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
 async fn bounded<T>(run: impl std::future::Future<Output = Result<T, ProviderError>>, limit: Duration, label: &str) -> Result<T, Stopped> {
     tokio::select! {
         biased;

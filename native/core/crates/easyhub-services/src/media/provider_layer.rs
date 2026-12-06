@@ -56,7 +56,6 @@ pub struct LateProbe(Arc<OnceLock<Arc<dyn AccountProbe>>>);
 
 impl LateProbe {
     /// The bound probe; reading it unbound is an error that says so, never an absent check.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
     pub fn bound(&self) -> Result<&Arc<dyn AccountProbe>, AdapterError> {
         self.0.get().ok_or_else(|| AdapterError::plain(PROBE_UNBOUND))
     }

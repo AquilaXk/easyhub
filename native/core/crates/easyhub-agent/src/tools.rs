@@ -751,7 +751,6 @@ fn read_only_io_timeout(name: &str, timeout: Option<Duration>) -> ToolError {
 /// What a read-only I/O call that settled inside the grace after its deadline gives back (`read-only-deadline.mjs:99-107`): a result
 /// with text, that text and the deadline notice (`withReadOnlyIoDeadlineNotice`); a structured result (one with an image or a
 /// document) as it is; an empty result or a failure, the timeout.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured provider/tool/run failure by value without boxing or changing this API")]
 fn graced(outcome: ToolOutcome, name: &str, timeout: Option<Duration>) -> ToolOutcome {
     let mut output = outcome.map_err(|_| read_only_io_timeout(name, timeout))?;
     output.meta.get_or_insert_with(|| serde_json::json!({}))["complete"] = JsonValue::Bool(false);
@@ -1768,7 +1767,6 @@ pub struct Pipeline {
 /// approval wait, `web_fetch` routing, the surface judgement, argument coercion, the tool itself
 /// with the caller's context (its cancel, deadline, approvals and lane tokens) and PostToolUse /
 /// PostToolUseFailure. A refusal is the error whose model text is the refusal.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured provider/tool/run failure by value without boxing or changing this API")]
 pub async fn run_nested(
     pipeline: &Pipeline,
     tools: &dyn easyhub_tools::policy::ToolResolver,

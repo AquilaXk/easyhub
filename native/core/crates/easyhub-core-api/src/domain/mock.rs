@@ -184,7 +184,6 @@ struct MockDecoder {
 
 impl MockDecoder {
     // Same error type as `WireDecoder`; see the allow there.
-    #[allow(clippy::result_large_err)]
     fn line(&mut self, line: &[u8]) -> Result<Option<StreamEvent>, ProviderError> {
         let line = String::from_utf8_lossy(line);
         let event = if let Some(text) = line.strip_prefix("t:") {
@@ -791,10 +790,6 @@ fn file_stat(len: usize) -> FileStat {
 }
 
 impl MockFileService {
-    #[allow(
-        clippy::result_large_err,
-        reason = "The mock returns the canonical by-value FsError contract; boxing this bounded inline error would add allocation and change its API solely for the size heuristic"
-    )]
     fn check(files: &BTreeMap<AbsPath, Vec<u8>>, request: &WriteRequest) -> Result<(), FsError> {
         let current = files.get(&request.path);
         let ok = match &request.precondition {

@@ -99,7 +99,6 @@ fn size_params(options: &Value, body: &mut Map<String, Value>) {
 
 /// `generateImage({ lane, model, prompt, options, references, signal })`.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_image(
     http: &dyn JsonPost,
     auth: &Auth,
@@ -159,7 +158,6 @@ pub async fn generate_image(
 /// Whether a video's pictures guide it as references rather than pin its frames. Pinned frames are a
 /// first, keyframes inside the clip and a last, as many as the model pins; unnamed, one picture is the
 /// first frame and several are references.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn guided(options: &Value, pictures: usize, max_frames: usize) -> Result<bool, AdapterError> {
     match (options.get("referenceMode").and_then(Value::as_str).unwrap_or(""), pictures) {
         (_, 0) => Ok(false),
@@ -180,7 +178,6 @@ fn guided(options: &Value, pictures: usize, max_frames: usize) -> Result<bool, A
 
 /// Where the keyframes between a first and a last frame fall: spread evenly over the clip on the
 /// third-of-a-second grid xAI pins frames to. Two that land on one slot are refused, never moved.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn keyframe_times(count: usize, duration: i64) -> Result<Vec<f64>, AdapterError> {
     let slots: Vec<i64> = (1..=count).map(|at| (duration as f64 * 3.0 * at as f64 / (count + 1) as f64).round() as i64).collect();
     let inside = slots.first().is_none_or(|first| *first > 0) && slots.last().is_none_or(|last| *last < duration * 3);
@@ -196,7 +193,6 @@ fn keyframe_times(count: usize, duration: i64) -> Result<Vec<f64>, AdapterError>
 }
 
 /// The voices a clip's people speak in (`reference_audios`), at most as many as the model takes.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn voice_references(options: &Value, controls: &Value) -> Result<Vec<Value>, AdapterError> {
     let voices: Vec<&str> = options.get("voices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|v| !v.is_empty()).collect();
     let most = controls["maxVoices"].as_u64().unwrap_or(0) as usize;
@@ -208,7 +204,6 @@ fn voice_references(options: &Value, controls: &Value) -> Result<Vec<Value>, Ada
 }
 
 /// Starts a video request and answers its id.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 async fn submit(http: &dyn JsonPost, auth: &Auth, route: &str, body: Value, cancel: &CancellationToken) -> Result<String, AdapterError> {
     let started = http.post(&format!("{}/{route}", auth.base_url), &headers(auth), &body, START_TIMEOUT, cancel).await.map_err(plain)?;
     if !is_ok(&started) {
@@ -221,7 +216,6 @@ async fn submit(http: &dyn JsonPost, auth: &Auth, route: &str, body: Value, canc
 
 /// `generateVideo({ lane, model, prompt, options, references, signal, onProgress })`.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
@@ -298,7 +292,6 @@ pub async fn generate_video(
 /// Edits or extends one video (`options.videoOperation`): an edit keeps the clip's length and changes
 /// what the prompt names; an extension continues it from its last frame by `duration` seconds.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn transform_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
@@ -329,7 +322,6 @@ pub async fn transform_video(
 /// Follows a video request to its end and downloads what it made; `expected` is the length and size
 /// asked for, billed when the answer does not report its own.
 #[allow(clippy::too_many_arguments, reason = "one poll loop's whole input")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 async fn follow(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
@@ -397,7 +389,6 @@ async fn follow(
 
 /// Reads `prompt` aloud in the chosen voice (`options.voice`; none: xAI's default), the language read
 /// from the words: the finished audio file and its type.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn speak(http: &dyn JsonPost, auth: &Auth, prompt: &str, options: &Value, cancel: &CancellationToken) -> Result<(Vec<u8>, String), AdapterError> {
     let mut body = Map::new();
     body.insert("text".into(), json!(prompt));

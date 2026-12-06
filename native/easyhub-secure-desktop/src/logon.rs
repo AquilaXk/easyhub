@@ -146,6 +146,7 @@ impl Drop for Password {
 /// `SecureZeroMemory` equivalent).
 fn secure_zero_u16(buffer: &mut [u16]) {
     for unit in buffer.iter_mut() {
+        // SAFETY: `unit` is a valid, aligned mutable reference within `buffer`.
         unsafe { std::ptr::write_volatile(unit, 0) };
     }
     compiler_fence(Ordering::SeqCst);
@@ -154,6 +155,7 @@ fn secure_zero_u16(buffer: &mut [u16]) {
 /// Overwrite a byte buffer with zeros, not optimized away.
 fn secure_zero_u8(buffer: &mut [u8]) {
     for byte in buffer.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference within `buffer`.
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     compiler_fence(Ordering::SeqCst);
@@ -297,6 +299,7 @@ fn logon_impersonate_run(user: String, password: Password, body: impl FnOnce() -
     let account_w = wide(&account);
     let domain_w = domain.as_deref().map(wide);
     let mut token = HANDLE::default();
+    // SAFETY: `account_w`, optional `domain_w`, and `password` are NUL-terminated UTF-16 buffers alive for `LogonUserW`, and `token` receives an owned handle.
     let logon = unsafe {
         LogonUserW(
             PCWSTR(account_w.as_ptr()),
@@ -316,14 +319,18 @@ fn logon_impersonate_run(user: String, password: Password, body: impl FnOnce() -
         Some(token) => token,
         None => return install::fail("logon returned no token"),
     };
+    // SAFETY: `token` is a valid primary logon token returned by `LogonUserW`.
     let is_member = unsafe { token_is_admin_member(token.get()) };
+    // SAFETY: `token` is a valid logon token handle.
     let elevation = unsafe { token_elevation_type(token.get()) };
     if !admits_full_admin(is_member, elevation) {
         return report_not_admin();
     }
     match run_impersonated(
+        // SAFETY: `token` is a valid primary logon token alive across the `run_impersonated` scope.
         || unsafe { ImpersonateLoggedOnUser(token.get()) }.map_err(|error| error.to_string()),
         || {
+            // SAFETY: Always pairs with `ImpersonateLoggedOnUser` on this dedicated thread via `RevertOnDrop`.
             let _ = unsafe { RevertToSelf() };
         },
         body,
@@ -340,6 +347,9 @@ fn win32_code(error: &Error) -> u32 {
 
 /// Whether a (primary) token is an enabled Administrators member. Duplicates
 /// it to an impersonation token, as `CheckTokenMembership` requires.
+///
+/// # Safety
+/// `primary` must be a valid access token handle with `TOKEN_DUPLICATE` rights.
 unsafe fn token_is_admin_member(primary: HANDLE) -> bool {
     let mut impersonation = HANDLE::default();
     if DuplicateToken(primary, SecurityImpersonation, &mut impersonation).is_err() {
@@ -359,6 +369,9 @@ unsafe fn token_is_admin_member(primary: HANDLE) -> bool {
 }
 
 /// A token's elevation type (`TokenElevationTypeDefault` on any error).
+///
+/// # Safety
+/// `token` must be a valid access token handle with `TOKEN_QUERY` rights.
 unsafe fn token_elevation_type(token: HANDLE) -> TOKEN_ELEVATION_TYPE {
     let mut elevation = TOKEN_ELEVATION_TYPE::default();
     let mut needed = 0u32;
@@ -376,6 +389,7 @@ unsafe fn token_elevation_type(token: HANDLE) -> TOKEN_ELEVATION_TYPE {
 /// administrator: a full or filtered (limited) token means an admin account;
 /// otherwise the real membership of the process token is checked.
 fn current_account_is_admin() -> bool {
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `token` is opened with `TOKEN_QUERY | TOKEN_DUPLICATE` and wrapped in `OwnedHandle`.
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS_MASK(TOKEN_QUERY.0 | TOKEN_DUPLICATE.0), &mut token).is_err() {
@@ -395,6 +409,7 @@ fn current_account_is_admin() -> bool {
 /// The PC's own signed-in account in SAM-compatible form (`COMPUTER\user` or
 /// `DOMAIN\user`), for the no-account-name case.
 fn resolve_own_account() -> Option<String> {
+    // SAFETY: First `GetUserNameExW` sizes the UTF-16 buffer; second writes at most `size` UTF-16 units into `buffer`.
     unsafe {
         let mut size = 0u32;
         // First call fails and reports the required size (including the NUL).

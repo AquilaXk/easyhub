@@ -838,10 +838,6 @@ async fn wait_for_quiet_output(rx: &mut watch::Receiver<(u64, bool)>, baseline_c
 }
 
 impl TerminalTool {
-    #[allow(
-        clippy::result_large_err,
-        reason = "Keep the canonical structured tool error and existing call contract by value without an extra boxing allocation"
-    )]
     async fn run(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         let action = validate(&args).map_err(|m| invalid("action", m))?;
         let thread = &ctx.thread_id;

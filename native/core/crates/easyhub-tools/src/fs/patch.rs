@@ -141,7 +141,6 @@ impl From<ToolError> for Stop {
 type R<T> = Result<T, Stop>;
 
 /// The entry of a patch path: `raw`, against `base`, is admitted for a write before the OS sees it.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn admit_write(ctx: &ToolContext, base: &AbsPath, raw: &str) -> Result<AbsPath, ToolError> {
     let refuse = |text: String| crate::orch::util::refused("write-path-guard", text);
     if url_as_path(raw) {
@@ -150,7 +149,6 @@ async fn admit_write(ctx: &ToolContext, base: &AbsPath, raw: &str) -> Result<Abs
     admit(ctx, base, raw, Access::Write).await?.map_err(refuse)
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn text_err<T>(message: impl Into<String>) -> R<T> {
     Err(Stop::Text(message.into()))
 }
@@ -186,7 +184,6 @@ fn decode_message(reason: &str, display: &str) -> String {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn read_opt(ctx: &ToolContext, abs: &AbsPath) -> R<Option<Vec<u8>>> {
     let read = guarded(ctx, "apply_patch", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await?;
     match read {
@@ -196,7 +193,6 @@ async fn read_opt(ctx: &ToolContext, abs: &AbsPath) -> R<Option<Vec<u8>>> {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn stat_opt(ctx: &ToolContext, abs: &AbsPath) -> R<Result<easyhub_core_api::domain::fs::FileStat, FsError>> {
     Ok(guarded(ctx, "apply_patch", ctx.files.stat(ctx.io.interactive, abs.clone())).await?)
 }
@@ -205,7 +201,6 @@ async fn stat_opt(ctx: &ToolContext, abs: &AbsPath) -> R<Result<easyhub_core_api
 
 /// Repeated plain Update sections on one file merge; a Delete then Add of one path collapses into
 /// the single end state it describes. Anything else on one path is a conflict.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn coalesce(ctx: &ToolContext, base: &AbsPath, sections: Vec<Section>) -> R<Vec<Section>> {
     let mut out: Vec<Section> = Vec::new();
     let mut index: Vec<(String, usize)> = Vec::new();
@@ -327,7 +322,6 @@ struct RenameOp {
 
 /// One section as the change it makes to the disk as it is now; `None` when none of its hunks
 /// does anything. Errors are the bare messages Node's conversion throws.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn convert(ctx: &ToolContext, base: &AbsPath, section: &Section, fuzzy: bool, reject_partial: bool, notices: &mut Notices) -> R<Option<Entry>> {
     let abs = resolve_path(base, &section.path)?;
     let display = section.path.replace('\\', "/");
@@ -344,7 +338,6 @@ fn add_entry(section: &Section, abs: AbsPath, display: &str) -> Entry {
     Entry::created(abs, normalize_output_path(display), section.lines.len(), content.into_bytes())
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn delete_entry(ctx: &ToolContext, base: &AbsPath, abs: AbsPath, display: &str) -> R<Entry> {
     // Only a file that reads as valid UTF-8 text within the snapshot limit has lines to show.
     let bytes = read_present(ctx, &abs, SNAPSHOT_MAX_BYTES, true).await?;
@@ -360,7 +353,6 @@ async fn delete_entry(ctx: &ToolContext, base: &AbsPath, abs: AbsPath, display: 
     Ok(Entry::deleted(abs, normalize_output_path(display), removed, bytes, js, native))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn update_entry(
     ctx: &ToolContext,
     base: &AbsPath,
@@ -402,7 +394,6 @@ async fn update_entry(
 
 /// Node `renameTargetsSamePhysicalFile`: two different spellings whose real paths agree (a junction
 /// alias, or a case-only difference on a case-insensitive disk); both must exist.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn same_physical_file(ctx: &ToolContext, src: &AbsPath, dest: &AbsPath) -> Result<bool, ToolError> {
     if src == dest {
         return Ok(false);
@@ -411,7 +402,6 @@ async fn same_physical_file(ctx: &ToolContext, src: &AbsPath, dest: &AbsPath) ->
     on_lane(ctx, move || matches!((easyhub_workspace::pathguard::canonical(&a), easyhub_workspace::pathguard::canonical(&b)), (Ok(x), Ok(y)) if x == y)).await
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn validate_rename(ctx: &ToolContext, base: &AbsPath, section: &Section, seen_dest: &mut HashSet<String>) -> R<()> {
     let move_path = section.move_path.as_deref().unwrap_or_default();
     let src = resolve_path(base, &section.path)?;
@@ -457,7 +447,6 @@ async fn validate_rename(ctx: &ToolContext, base: &AbsPath, section: &Section, s
 }
 
 /// Checks every rename of the patch against each other and the other sections.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn plan_renames(ctx: &ToolContext, base: &AbsPath, renames: &[&Section], rest: &[&Section]) -> R<()> {
     let mut remaining = HashSet::new();
     for s in rest {
@@ -480,7 +469,6 @@ async fn plan_renames(ctx: &ToolContext, base: &AbsPath, renames: &[&Section], r
 }
 
 /// The rename's new file content, computed from the source as it is now.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn build_rename(ctx: &ToolContext, base: &AbsPath, section: &Section, fuzzy: bool) -> R<RenameOp> {
     let move_path = section.move_path.as_deref().unwrap_or_default();
     let src = resolve_path(base, &section.path)?;
@@ -572,7 +560,6 @@ fn delete_only_keys(targets: &[(AbsPath, bool)]) -> HashSet<String> {
 }
 
 /// The pre-patch state the review sees of a sequence's targets; nothing when no one is reviewing or the run is dry.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn snapshot_units(ctx: &ToolContext, opts: &Options, paths: &[AbsPath], targets: &[(AbsPath, bool)]) -> R<Vec<Snapshot>> {
     if opts.dry || (ctx.review.is_none() && opts.state.is_none()) {
         return Ok(Vec::new());
@@ -603,7 +590,6 @@ impl Tx {
 }
 
 /// Snapshots every path the batch touches and refuses an edit whose bytes cannot be captured.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn begin_tx(ctx: &ToolContext, entries: &[Entry], renames: &[&Section], base: &AbsPath) -> R<Tx> {
     let mut paths: Vec<AbsPath> = Vec::new();
     let mut seen = HashSet::new();
@@ -637,7 +623,6 @@ async fn begin_tx(ctx: &ToolContext, entries: &[Entry], renames: &[&Section], ba
 }
 
 /// Node `withRollback`: undoes the batch and words the outcome, including what could not be undone.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn roll_back(ctx: &ToolContext, tx: &mut Tx, outcome: String) -> R<String> {
     let errors = undo(ctx, tx).await?;
     Ok(if errors.is_empty() { format!("{outcome}\n{ROLLED_BACK}") } else { incomplete(&outcome, &errors) })
@@ -667,7 +652,6 @@ fn detached(ctx: &ToolContext) -> ToolContext {
 
 /// Undoes the batch, whether or not the call was cancelled; the answer lists what could not be undone, including
 /// everything a rollback that could not run at all left in place.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn undo(ctx: &ToolContext, tx: &mut Tx) -> R<Vec<String>> {
     let ctx = &detached(ctx);
     let not_run = |path: &AbsPath| format!("{} — rollback could not run", normalize_output_path(&path.as_path().to_string_lossy()));
@@ -690,7 +674,6 @@ fn incomplete(outcome: &str, errors: &[String]) -> String {
 
 /// A batch outcome: success commits the quarantine, failure rolls the batch back. `dry` runs
 /// change nothing and report as they are.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn finish_batch(ctx: &ToolContext, tx: &mut Tx, outcome: R<String>, dry: bool, notices: &mut Notices) -> R<String> {
     match outcome {
         Ok(text) => {
@@ -724,7 +707,6 @@ async fn finish_batch(ctx: &ToolContext, tx: &mut Tx, outcome: R<String>, dry: b
 
 /// Refuses, before anything is written, a binary or oversized edit target, an Add over an existing file and a JS-written
 /// delete of a missing one.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn check_targets(ctx: &ToolContext, entries: &[Entry]) -> R<()> {
     for e in entries.iter().filter(|e| e.kind == EKind::Modify) {
         if let Some(refusal) = content_edit_refusal(ctx, &e.abs, &e.shown).await? {
@@ -775,7 +757,6 @@ async fn native_partial_report(ctx: &ToolContext, units: &[NativeEntry], native:
 
 /// Writes the renames and entries as one unit, or only checks them when `dry`. The error text is
 /// complete, including its `Error: ` prefix.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn apply_ops(ctx: &ToolContext, base: &AbsPath, renames: &[RenameOp], entries: &[Entry], opts: &Options, tx: &mut Tx) -> R<String> {
     let (fuzzy, dry) = (opts.fuzzy, opts.dry);
     check_targets(ctx, entries).await?;
@@ -843,7 +824,6 @@ async fn apply_ops(ctx: &ToolContext, base: &AbsPath, renames: &[RenameOp], entr
 /// Node `applyV4ARenameSection` past its dry run, for one ordered unit: the destination is
 /// written, the source removed (unless both name one file), and a failure of either puts both
 /// paths back before the unit reports `V4A rename failed`. The writes are not cancellable half-way.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn apply_rename(ctx: &ToolContext, op: &RenameOp) -> R<()> {
     if let Some(parent) = op.dest.as_path().parent().and_then(|p| AbsPath::new(p.to_path_buf()))
         && let Err(e) = guarded(ctx, "apply_patch", ctx.files.create_dir(ctx.io.durability, parent.clone(), true)).await?
@@ -912,7 +892,6 @@ fn plan_writes(renames: &[RenameOp], entries: &[&Entry]) -> WritePlan {
 }
 
 /// Writes the renames and the codec-preserving entries as one unit.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn write_rest(ctx: &ToolContext, renames: &[RenameOp], entries: &[&Entry]) -> R<()> {
     let WritePlan { writes, removes, recased } = plan_writes(renames, entries);
     // Nothing left to publish (the native engine wrote everything): no cancel check can call committed work aborted.
@@ -998,7 +977,6 @@ fn prepare_failed(stop: Stop) -> Stop {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn into_text(r: R<String>) -> Result<String, ToolError> {
     match r {
         Ok(t) => Ok(t),
@@ -1009,7 +987,6 @@ fn into_text(r: R<String>) -> Result<String, ToolError> {
 
 // ---- routes ----
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn run_batch(ctx: &ToolContext, base: &AbsPath, sections: Vec<Section>, opts: &Options, coalesce_sections: bool) -> R<String> {
     let (fuzzy, dry) = (opts.fuzzy, opts.dry);
     let mut notices = Notices::default();
@@ -1064,7 +1041,6 @@ async fn run_batch(ctx: &ToolContext, base: &AbsPath, sections: Vec<Section>, op
         .map(|text| if rename_lines.is_empty() { text } else { format!("{}\n{text}", rename_lines.join("\n")) });
     finish_batch(ctx, &mut tx, outcome, dry, &mut notices).await
 }
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn run_sequence(ctx: &ToolContext, base: &AbsPath, sections: Vec<Section>, opts: &Options, mode: Sequence) -> R<(String, Vec<Section>)> {
     let (fuzzy, dry) = (opts.fuzzy, opts.dry);
     let mut notices = Notices::default();
@@ -1155,7 +1131,6 @@ async fn run_sequence(ctx: &ToolContext, base: &AbsPath, sections: Vec<Section>,
 }
 
 /// A rename as its own sequence unit, through the atomic rename executor, against the disk the earlier units left behind.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn rename_unit(ctx: &ToolContext, base: &AbsPath, unit: &Section, display: &str, opts: &Options) -> R<String> {
     validate_rename(ctx, base, unit, &mut HashSet::new()).await?;
     let op = build_rename(ctx, base, unit, opts.fuzzy).await?;
@@ -1168,7 +1143,6 @@ async fn rename_unit(ctx: &ToolContext, base: &AbsPath, unit: &Section, display:
 /// A sequence unit the call's cancellation stopped: its writes check the token before each rename and published nothing
 /// of it, so it is a failed unit of the report (Node's `apply_patch aborted`), and the report still lists the units
 /// that were applied. Any other stop ends the run.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn aborted_unit(stop: Stop) -> R<String> {
     match stop {
         Stop::Tool(e) if matches!(e.code, ToolErrorCode::Cancelled) => {
@@ -1419,7 +1393,6 @@ fn parse_failed(text: String) -> ToolError {
 
 /// Reads the patch as the format asked for, else as the one it looks like; a counted unified diff whose counts are wrong
 /// falls back to a V4A reading.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn parse_request(patch: &str, requested: &str) -> Result<Parsed, ToolError> {
     if requested == "v4a" || is_v4a(patch) {
         return parse_v4a(patch).map(|s| Parsed::Sections(s, true)).map_err(|e| parse_failed(format!("Error: apply_patch: V4A parse failed — {e}")));
@@ -1600,7 +1573,6 @@ fn engine_name(base: &AbsPath, raw: &str) -> String {
 }
 
 /// Node `rewriteParsedReadRedirects`: a missing target with one relocated twin is re-pointed at it.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn redirect_files(ctx: &ToolContext, base: &AbsPath, mut files: Vec<UFile>) -> Result<Vec<UFile>, ToolError> {
     for file in &mut files {
         let kind = classify(file);
@@ -1624,7 +1596,6 @@ async fn redirect_files(ctx: &ToolContext, base: &AbsPath, mut files: Vec<UFile>
 
 /// The one-operation-per-target rule and Node's pre-validation, then one `Entry` per file. Errors
 /// are complete model-facing texts.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn unified_entries(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, fuzzy: bool) -> R<Vec<Entry>> {
     if files.is_empty() {
         return text_err("Error: patch contained no file sections");
@@ -1708,7 +1679,6 @@ async fn unified_entries(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, f
 }
 
 /// A unified patch as one batch: validated in full, written as one unit.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn run_unified(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options) -> R<String> {
     let mut notices = Notices::default();
     let entries = unified_entries(ctx, base, files, opts.fuzzy).await?;
@@ -1747,7 +1717,6 @@ fn can_fall_back_counted(patch: &str, requested: &str, message: &str) -> bool {
 const HEADERLESS: &str = "Error: apply_patch: a file section header could not be parsed (no target path) — the patch body is not a valid diff. Each section must start with `*** Update File: <path>` / `*** Add File: <path>` / `*** Delete File: <path>` (V4A, wrapped in `*** Begin Patch` / `*** End Patch`), or a `--- a/<path>` + `+++ b/<path>` pair (unified).";
 
 /// A unified patch in the explicit ordered mode: one unit per file, in listed order.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn run_unified_sequence(ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options) -> R<String> {
     let mut notices = Notices::default();
     let count = files.len();
@@ -1809,7 +1778,6 @@ async fn run_unified_sequence(ctx: &ToolContext, base: &AbsPath, files: Vec<UFil
 
 impl ApplyPatchTool {
     /// A genuine unified diff: one batch, or the ordered sequence when asked for.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn call_unified(&self, ctx: &ToolContext, base: &AbsPath, files: Vec<UFile>, opts: &Options, ordered: bool) -> ToolOutcome {
         let files = redirect_files(ctx, base, files).await?;
         let mut touched: Vec<AbsPath> = Vec::new();

@@ -405,7 +405,6 @@ fn request_method(method: &str, writer: Writer) -> Result<String, String> {
 
 /// The decoder of a response's body (undici's `onHeaders`): none for a body that cannot have codings (`HEAD`, 204,
 /// 304) or whose codings leave it as it came. More codings than undici takes fail the fetch, as its `controller.abort`.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn decoding(headers: &[(String, String)], method: &str, status: u16) -> Result<Option<Decoder>, Failure> {
     if method == "HEAD" || matches!(status, 204 | 304) {
         return Ok(None);
@@ -1410,7 +1409,6 @@ impl NodeClient {
         None
     }
     /// The proxy the request goes through, decided before any pooled connection is looked at.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn route(&self, url: &url::Url) -> Result<Option<String>, ProviderError> {
         if self.pinned_addr().is_some() {
             return Ok(None);
@@ -1433,7 +1431,6 @@ impl NodeClient {
         format!("{epoch}|{}|{}://{}:{}", proxy.as_deref().unwrap_or(""), url.scheme(), url.host_str().unwrap_or_default(), origin_port(url))
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn dial(&self, url: &url::Url, proxy: &Option<String>, surface: Surface) -> Result<(Stream, bool), ProviderError> {
         let bare = url.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_owned();
         let tcp_stream = self.connect_tcp(&bare, origin_port(url), proxy, surface).await?;
@@ -1443,7 +1440,6 @@ impl NodeClient {
         self.handshake_tls(bare, tcp_stream, surface).await
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn connect_tcp(&self, host: &str, port: u16, proxy: &Option<String>, surface: Surface) -> Result<Stream, ProviderError> {
         if let Some(addr) = self.pinned_addr() {
             let socket = tcp::connect(addr, &self.tcp).await.map_err(|e| io_error(&e, true, DeliveryState::NotSent, surface))?;
@@ -1464,7 +1460,6 @@ impl NodeClient {
         Err(failure.map_or_else(|| dns_error(true, surface), |e| io_error(&e, true, DeliveryState::NotSent, surface)))
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn handshake_tls(&self, host: String, tcp_stream: Stream, surface: Surface) -> Result<(Stream, bool), ProviderError> {
         let config = match self.pinned_tls() {
             Some(config) => config,
@@ -1494,7 +1489,6 @@ impl NodeClient {
     }
 
     /// An HTTP/2 connection over `io`, pooled under `key`, whose end is logged and removed from the pool by its own task.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn open_h2(
         &self,
         io: Stream,
@@ -1546,7 +1540,6 @@ impl NodeClient {
     /// One request, no redirects. A request the protocol proves unprocessed (above the peer's GOAWAY cutoff, or refused,
     /// before any response header) is sent again on another connection; one that provably did not leave whole on a reused
     /// connection is sent again once; one the server may have executed is not.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn send(&self, request: &WireRequest, writer: Writer, surface: Surface) -> Result<HttpResponse, ProviderError> {
         let url = url::Url::parse(&request.url).map_err(|e| refused(e.to_string(), surface))?;
         check_headers(&request.headers).map_err(|text| refused(text, surface))?;
@@ -1621,7 +1614,6 @@ impl NodeClient {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange_h1(
         &self,
         mut conn: h1::Conn,
@@ -1673,7 +1665,6 @@ impl NodeClient {
     }
 
     #[allow(clippy::too_many_arguments, reason = "one exchange's connection, request and surface")]
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange_h2(
         &self,
         key: &str,

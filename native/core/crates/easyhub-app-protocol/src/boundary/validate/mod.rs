@@ -6,7 +6,6 @@
 // Boxing every refusal would add an allocation and change public validation
 // signatures solely to satisfy a size heuristic. Keep the wire/API representation
 // and limit this design allowance to this validation subtree.
-#![allow(clippy::result_large_err, reason = "Boundary validation returns canonical ErrorData by value without an extra error allocation or public API change")]
 
 use serde_json::Value;
 

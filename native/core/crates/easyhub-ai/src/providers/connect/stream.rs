@@ -24,7 +24,6 @@ pub(crate) type Decoded = Result<(Vec<StreamEvent>, Option<ProviderError>), Prov
 /// read's events. A decoder that fails after events of the same read hands those out and keeps the failure for its next call
 /// (an empty `feed` returns it); asked here at once, the failure follows the events, so neither a deadline on a read that
 /// never comes nor the end of the body can replace or drop it.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub(crate) fn decode_read(decoder: &mut dyn WireDecoder, unit: Option<&[u8]>) -> Decoded {
     let mut events = match unit {
         Some(unit) => decoder.feed(unit),

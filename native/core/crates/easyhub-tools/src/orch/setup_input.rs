@@ -29,7 +29,6 @@ pub fn input_schema() -> Value {
     def["inputSchema"].clone()
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn check_route(action: &str, route: &Map<String, Value>) -> Result<(), ToolError> {
     let has = |field: &str| route.contains_key(field);
     if route.is_empty() {
@@ -109,7 +108,6 @@ fn unknown_action_message(given: &str, names: &[&str]) -> String {
 }
 
 /// Checks `args` against the `setup` contract; `schema` is the tool's input schema.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 pub fn validate(args: &Value, schema: &Value) -> Result<(), ToolError> {
     let table: Map<String, Value> = serde_json::from_str(ACTION_FIELDS).expect("embedded action table");
     let given = args.get("action").and_then(Value::as_str).map(easyhub_js::js_trim).unwrap_or_default();

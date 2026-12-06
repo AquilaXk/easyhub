@@ -1975,7 +1975,7 @@ async fn turn_ends_and_failed_saves_are_reported_to_the_notices() {
         RunOutcome::Failed(TurnError {
             message: "401".into(),
             data: json!({}),
-            provider_error: Some(ProviderErrorDetail { provider: "anthropic".into(), status: Some(401), kind: "auth".into(), delivery: None }),
+            provider_error: Some(Box::new(ProviderErrorDetail { provider: "anthropic".into(), status: Some(401), kind: "auth".into(), delivery: None })),
         }),
         RunOutcome::Failed(TurnError { message: "disk".into(), data: json!({}), provider_error: None }),
         RunOutcome::Interrupted,
@@ -2024,7 +2024,7 @@ async fn a_route_change_during_a_turn_does_not_move_its_notice() {
             RunOutcome::Failed(TurnError {
                 message: "401".into(),
                 data: json!({}),
-                provider_error: Some(ProviderErrorDetail { provider: "ignored".into(), status: Some(401), kind: "auth".into(), delivery: None }),
+                provider_error: Some(Box::new(ProviderErrorDetail { provider: "ignored".into(), status: Some(401), kind: "auth".into(), delivery: None })),
             })
         })
     }));

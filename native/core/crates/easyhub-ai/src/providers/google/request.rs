@@ -72,7 +72,6 @@ fn file_part(filename: Option<&str>, mime_type: &str, data: &str) -> Value {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn media_part(part: &ContentPart) -> Result<Option<Value>, ProviderError> {
     Ok(Some(match part {
         ContentPart::Text(text, _) => json!({ "text": text }),
@@ -98,7 +97,6 @@ fn media_part(part: &ContentPart) -> Result<Option<Value>, ProviderError> {
     }))
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn content_parts(content: &Content) -> Result<Vec<Value>, ProviderError> {
     match content {
         Content::Text(text) if text.is_empty() => Ok(Vec::new()),
@@ -212,7 +210,6 @@ fn metadata_text_parts(message: &Message) -> Option<Vec<Value>> {
     (joined == expected).then_some(out)
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn rebuilt_model_parts(message: &Message, model: &str, traits: &dyn ModelTraits) -> Result<Vec<Value>, ProviderError> {
     let metadata = !foreign_replay(message, model, traits);
     let text_parts = || if metadata { metadata_text_parts(message) } else { None };
@@ -241,7 +238,6 @@ fn rebuilt_model_parts(message: &Message, model: &str, traits: &dyn ModelTraits)
     Ok(parts)
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn model_content(message: &Message, dialect: &Dialect, model: &str, traits: &dyn ModelTraits) -> Result<Option<Value>, ProviderError> {
     let mut parts = match replayed_parts(message, model, traits) {
         Some(parts) => parts,
@@ -279,7 +275,6 @@ fn replayed_calls(parts: &[Value], message: &Message, stamp_ids: bool) -> HashMa
     out
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn tool_result_parts(
     message: &Message,
     names: &HashMap<String, String>,
@@ -319,7 +314,6 @@ fn tool_result_parts(
     Ok(out)
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn contents(request: &ModelRequest, dialect: &Dialect, traits: &dyn ModelTraits) -> Result<Vec<Value>, ProviderError> {
     let family = traits.is_gemini_family(&request.model);
     let messages = crate::providers::own_call_ids::own_call_ids(&request.messages);
@@ -412,7 +406,6 @@ fn param<'a>(options: &'a RequestOptions, key: &str) -> Option<&'a Value> {
     options.model_parameters.as_ref()?.get(key).filter(|v| !v.is_null())
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn thinking_config(request: &ModelRequest, traits: &dyn ModelTraits) -> Result<Option<Value>, ProviderError> {
     let options = &request.options;
     let model = &request.model;
@@ -461,7 +454,6 @@ fn thinking_config(request: &ModelRequest, traits: &dyn ModelTraits) -> Result<O
     Ok((!config.is_empty()).then_some(Value::Object(config)))
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn check_budget_range(model: &str, control: &ThinkingControl, budget: i64) -> Result<(), ProviderError> {
     if let ThinkingControl::Budget(spec) = control
         && budget != -1
@@ -503,7 +495,6 @@ fn tool_config(options: &RequestOptions) -> Option<Value> {
 }
 
 /// The Gemini-shaped request object for `request`.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn build_request(request: &ModelRequest, dialect: &Dialect, traits: &dyn ModelTraits) -> Result<Value, ProviderError> {
     let contents = contents(request, dialect, traits)?;
     if contents.is_empty() {
@@ -544,7 +535,6 @@ pub fn build_request(request: &ModelRequest, dialect: &Dialect, traits: &dyn Mod
     Ok(Value::Object(body))
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn generation_config(request: &ModelRequest, dialect: &Dialect, traits: &dyn ModelTraits) -> Result<Map<String, Value>, ProviderError> {
     let mut generation = Map::new();
     if let Some(thinking) = thinking_config(request, traits)? {

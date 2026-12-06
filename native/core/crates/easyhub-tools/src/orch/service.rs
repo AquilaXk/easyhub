@@ -120,7 +120,6 @@ pub fn media_call_mutates(args: &JsonValue) -> bool {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn reject_unknown_fields(args: &JsonValue, schema: &JsonValue, tool: &str) -> Result<(), easyhub_core_api::domain::tool::ToolError> {
     if schema.get("additionalProperties") != Some(&JsonValue::Bool(false)) {
         return Ok(());

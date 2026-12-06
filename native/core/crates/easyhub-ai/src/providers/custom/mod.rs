@@ -2,7 +2,6 @@
 //! an endpoint, a protocol, optional headers and extra request fields. The
 //! runtime reuses the family codec of the protocol; this module owns the
 //! config rules and the endpoint/header/body layering.
-#![allow(clippy::result_large_err, reason = "ProviderError is the contract's error type")]
 
 use std::sync::Arc;
 

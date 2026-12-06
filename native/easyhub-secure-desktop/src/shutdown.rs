@@ -138,10 +138,12 @@ pub fn released_event_name(token: &str) -> String {
 /// succeeded; a failed disarm drops the job armed, which terminates the
 /// helper ([`BootstrapJob::disarm`]).
 pub fn release_after_confirmation(armed: HANDLE, released: HANDLE, job: BootstrapJob) -> windows::core::Result<Option<BootstrapJob>> {
+    // SAFETY: `armed` is a valid event handle owned by `ServiceEnd` (or test caller) and polled with timeout 0.
     if unsafe { WaitForSingleObject(armed, 0) } != WAIT_OBJECT_0 {
         return Ok(Some(job));
     }
     job.disarm()?;
+    // SAFETY: `released` is a valid event handle owned by `ServiceEnd` (or test caller).
     unsafe { SetEvent(released) }?;
     Ok(None)
 }
@@ -182,11 +184,13 @@ pub fn decode_parent(record: &[u8]) -> Option<(u64, u32)> {
 
 /// Map `bytes` of `section` with `access` and run `f` on the view.
 fn with_view<R>(section: HANDLE, access: u32, bytes: usize, f: impl FnOnce(*mut u8) -> R) -> windows::core::Result<R> {
+    // SAFETY: `section` is a valid file-mapping handle and the mapped view is checked for null before passing to `f` and always unmapped before return.
     let view = unsafe { mapping::MapViewOfFile(section.0, access, 0, 0, bytes) };
     if view.is_null() {
         return Err(windows::core::Error::from_thread());
     }
     let result = f(view as *mut u8);
+    // SAFETY: `view` was non-null and returned by `MapViewOfFile` above.
     unsafe {
         mapping::UnmapViewOfFile(view);
     }
@@ -198,6 +202,7 @@ fn with_view<R>(section: HANDLE, access: u32, bytes: usize, f: impl FnOnce(*mut 
 /// Returns the parent record naming it.
 pub fn duplicate_parent(helper: HANDLE) -> windows::core::Result<[u8; PARENT_RECORD_BYTES]> {
     let mut target = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle, `helper` is a valid target process handle, and `target` is a valid out-pointer.
     unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
@@ -209,6 +214,7 @@ pub fn duplicate_parent(helper: HANDLE) -> windows::core::Result<[u8; PARENT_REC
             DUPLICATE_HANDLE_OPTIONS(0),
         )?;
     }
+    // SAFETY: `GetCurrentProcessId` takes no pointers and returns the current process id.
     Ok(encode_parent(target.0 as usize as u64, unsafe { GetCurrentProcessId() }))
 }
 
@@ -218,6 +224,7 @@ pub fn duplicate_parent(helper: HANDLE) -> windows::core::Result<[u8; PARENT_REC
 /// not closed: this process does not own a handle it could not verify.
 pub fn launching_service(handle: u64, pid: u32) -> windows::core::Result<OwnedHandle> {
     let raw = HANDLE(handle as usize as *mut core::ffi::c_void);
+    // SAFETY: `GetProcessId` validates `raw` against the kernel handle table and returns 0 for any invalid or non-process handle without dereferencing user memory.
     let actual = unsafe { GetProcessId(raw) };
     if actual == 0 {
         return Err(windows::core::Error::new(E_ACCESSDENIED, "the parent handle is not a queryable process handle"));
@@ -248,6 +255,7 @@ fn create_section(name: &str, descriptor: &SecurityDescriptor) -> windows::core:
     let attributes = descriptor.attributes();
     let wname = wide(name);
     let invalid = -1isize as *mut core::ffi::c_void; // INVALID_HANDLE_VALUE: backed by the paging file
+    // SAFETY: `wname` is NUL-terminated UTF-16 and `descriptor` outlives `attributes` across `CreateFileMappingW`.
     let raw = unsafe {
         mapping::CreateFileMappingW(
             invalid,
@@ -258,6 +266,7 @@ fn create_section(name: &str, descriptor: &SecurityDescriptor) -> windows::core:
             PCWSTR(wname.as_ptr()),
         )
     };
+    // SAFETY: `GetLastError` reads thread-local Win32 error state set by `CreateFileMappingW`.
     let already_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let owned = OwnedHandle::new(HANDLE(raw)).ok_or_else(windows::core::Error::from_thread)?;
     if already_existed {
@@ -269,10 +278,12 @@ fn create_section(name: &str, descriptor: &SecurityDescriptor) -> windows::core:
 /// Read the parent record from the section named for `token`.
 fn read_parent(token: &str) -> windows::core::Result<[u8; PARENT_RECORD_BYTES]> {
     let wname = wide(&parent_section_name(token));
+    // SAFETY: `wname` is NUL-terminated UTF-16 passed to `OpenFileMappingW`.
     let raw = unsafe { mapping::OpenFileMappingW(FILE_MAP_READ, 0, PCWSTR(wname.as_ptr())) };
     let section = OwnedHandle::new(HANDLE(raw)).ok_or_else(windows::core::Error::from_thread)?;
     with_view(section.get(), FILE_MAP_READ, PARENT_RECORD_BYTES, |view| {
         let mut record = [0u8; PARENT_RECORD_BYTES];
+        // SAFETY: `view` is a valid read-mapped region of `PARENT_RECORD_BYTES` bytes disjoint from stack array `record`.
         unsafe { std::ptr::copy_nonoverlapping(view, record.as_mut_ptr(), PARENT_RECORD_BYTES) };
         record
     })
@@ -283,7 +294,9 @@ fn read_parent(token: &str) -> windows::core::Result<[u8; PARENT_RECORD_BYTES]> 
 fn create_event(name: &str, descriptor: &SecurityDescriptor, manual_reset: bool) -> windows::core::Result<OwnedHandle> {
     let attributes = descriptor.attributes();
     let wname = wide(name);
+    // SAFETY: `wname` is NUL-terminated UTF-16 and `descriptor` outlives `attributes` across `CreateEventW`.
     let handle = unsafe { CreateEventW(Some(&attributes as *const _), manual_reset, false, PCWSTR(wname.as_ptr())) }?;
+    // SAFETY: `GetLastError` reads thread-local Win32 error state set by `CreateEventW`.
     let already_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let owned = OwnedHandle::new(handle).ok_or_else(windows::core::Error::from_thread)?;
     if already_existed {
@@ -329,6 +342,7 @@ impl ServiceEnd {
     /// between the suspended creation and `ResumeThread`.
     pub fn hand_over_parent(&self, helper: HANDLE) -> windows::core::Result<()> {
         let record = duplicate_parent(helper)?;
+        // SAFETY: `view` is a valid write-mapped region of `PARENT_RECORD_BYTES` bytes disjoint from `record`.
         with_view(self.parent.get(), FILE_MAP_WRITE, PARENT_RECORD_BYTES, |view| unsafe {
             std::ptr::copy_nonoverlapping(record.as_ptr(), view, PARENT_RECORD_BYTES)
         })
@@ -336,6 +350,7 @@ impl ServiceEnd {
 
     /// Tell the helper its session was locked or unlocked.
     pub fn notify_session_state(&self) {
+        // SAFETY: `self.session` is a valid event handle owned by `self`.
         unsafe {
             let _ = SetEvent(self.session.get());
         }
@@ -348,6 +363,7 @@ impl ServiceEnd {
 
     /// Ask the helper to release everything it holds and exit.
     pub fn request_stop(&self) {
+        // SAFETY: `self.stop` is a valid event handle owned by `self`.
         unsafe {
             let _ = SetEvent(self.stop.get());
         }
@@ -364,6 +380,7 @@ impl ServiceEnd {
             let wait = millis(remaining.min(slice));
             if !acked {
                 let handles = [self.ack.get(), process];
+                // SAFETY: `handles` holds valid waitable event and process handles alive for the wait.
                 let result = unsafe { WaitForMultipleObjects(&handles, false, wait) };
                 if result == WAIT_OBJECT_0 {
                     acked = true;
@@ -374,6 +391,7 @@ impl ServiceEnd {
                     // could release). The caller logs it; nothing is left to kill.
                     return (false, true);
                 }
+            // SAFETY: `process` is a valid waitable process handle alive for the wait.
             } else if unsafe { WaitForSingleObject(process, wait) } == WAIT_OBJECT_0 {
                 return (true, true);
             }
@@ -407,6 +425,7 @@ impl HelperEnd {
         let (stop, ack) = shutdown_event_names(token);
         let open = |name: &str, access| -> windows::core::Result<OwnedHandle> {
             let wname = wide(name);
+            // SAFETY: `wname` is a NUL-terminated UTF-16 event name and the returned handle is wrapped in `OwnedHandle`.
             let handle = unsafe { OpenEventW(access, false, PCWSTR(wname.as_ptr())) }?;
             OwnedHandle::new(handle).ok_or_else(windows::core::Error::from_thread)
         };
@@ -427,16 +446,19 @@ impl HelperEnd {
     /// signalled or the service exits first, or the confirmation cannot be
     /// sent.
     pub fn confirm_parent_watch(&self) -> bool {
+        // SAFETY: `self.armed` is a valid event handle owned by `self`.
         if unsafe { SetEvent(self.armed.get()) }.is_err() {
             return false;
         }
         let handles = [self.released.get(), self.stop.get(), self.service.get()];
+        // SAFETY: All three handles are owned by `self` and stay alive for `WaitForMultipleObjects`.
         unsafe { WaitForMultipleObjects(&handles, false, INFINITE) == WAIT_OBJECT_0 }
     }
 
     /// Whether the service relayed a lock / unlock of this session since the
     /// last call (consumes the auto-reset event).
     pub fn session_state_changed(&self) -> bool {
+        // SAFETY: `self.session` is a valid event handle owned by `self`.
         unsafe { WaitForSingleObject(self.session.get(), 0) == WAIT_OBJECT_0 }
     }
 
@@ -454,6 +476,7 @@ impl HelperEnd {
 
     /// Whether the service process has exited (the parent watch fired).
     pub fn service_gone(&self) -> bool {
+        // SAFETY: `self.service` is a valid process handle owned by `self`.
         unsafe { WaitForSingleObject(self.service.get(), 0) == WAIT_OBJECT_0 }
     }
 
@@ -461,12 +484,14 @@ impl HelperEnd {
     /// the service exits.
     pub fn wait_stop(&self, timeout: Duration) -> bool {
         let handles = self.stop_handles();
+        // SAFETY: `handles` holds valid waitable handles owned by `self`.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, millis(timeout)) };
         woke == WAIT_OBJECT_0 || woke.0 == WAIT_OBJECT_0.0 + 1
     }
 
     /// Ask the service to press the secure attention sequence.
     pub fn request_sas(&self) {
+        // SAFETY: `self.sas` is a valid event handle owned by `self`.
         unsafe {
             let _ = SetEvent(self.sas.get());
         }
@@ -475,6 +500,7 @@ impl HelperEnd {
     /// Tell the service every held input has been released and the helper is
     /// exiting. Called only after `release_all`.
     pub fn acknowledge(&self) {
+        // SAFETY: `self.ack` is a valid event handle owned by `self`.
         unsafe {
             let _ = SetEvent(self.ack.get());
         }

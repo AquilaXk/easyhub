@@ -90,8 +90,8 @@ pub enum ErrorData {
     },
     #[serde(rename_all = "camelCase")]
     PreconditionFailed {
-        expected: JsonValue,
-        actual: JsonValue,
+        expected: Box<JsonValue>,
+        actual: Box<JsonValue>,
     },
     #[serde(rename_all = "camelCase")]
     PermissionDenied {

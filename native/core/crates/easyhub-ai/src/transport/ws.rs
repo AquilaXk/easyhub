@@ -71,7 +71,7 @@ pub enum ConnectError {
     /// Nothing reached the server: `NotSent` delivery.
     Transport(TransportFault),
     /// The server answered the upgrade with a non-101 response: `Accepted`.
-    Rejected(Response<Option<Vec<u8>>>),
+    Rejected(Box<Response<Option<Vec<u8>>>>),
     /// The network proxy policy or the proxy refused: nothing reached the server.
     /// code is the failure's code (EASYHUB_PROXY_CONFIG, EPROXY, undici's).
     Proxy { code: String, message: String },
@@ -239,7 +239,6 @@ pub struct WsConnection {
 /// Connects with `SO_KEEPALIVE` set before the first byte and PING keepalive
 /// running from the first frame. Returns the upgrade response so callers can
 /// read its headers.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub async fn connect(request: impl IntoClientRequest, schedule: &KeepaliveSchedule) -> Result<(WsConnection, Response<Option<Vec<u8>>>), ConnectError> {
     connect_via(request, schedule, None).await
 }
@@ -247,7 +246,6 @@ pub async fn connect(request: impl IntoClientRequest, schedule: &KeepaliveSchedu
 /// Opens the socket the upgrade runs on: straight to the server, or, when the
 /// network proxy policy names a proxy for it, through a tunnel. A proxy that
 /// cannot be reached or refuses the tunnel is an error, never a direct connect.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn open_stream(host: &str, port: u16, target: &str, schedule: &KeepaliveSchedule, policy: Option<&NetworkProxy>) -> Result<Conn, ConnectError> {
     if let Some(policy) = policy {
         let route = policy.route_for_url(target).await.map_err(|error| ConnectError::Proxy {
@@ -284,7 +282,6 @@ async fn open_stream(host: &str, port: u16, target: &str, schedule: &KeepaliveSc
 }
 
 /// [`connect`] following the network proxy policy of `policy`.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub async fn connect_via(
     request: impl IntoClientRequest,
     schedule: &KeepaliveSchedule,
@@ -306,7 +303,6 @@ pub async fn connect_via(
 /// the request (url, `Host`, SNI) and everything after the connect are the production path, so a loopback server
 /// receives what the real one would. Compiled for tests and the `test-support` feature only.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub async fn connect_pinned(
     request: tungstenite::handshake::client::Request,
     addr: std::net::SocketAddr,
@@ -375,7 +371,6 @@ const RESPONSE_LIMIT: usize = 1 << 20;
 
 /// Writes the upgrade over `io` and reads the answer: the 101 response, the bytes already behind it, and what the
 /// server accepted of the compression offer. Any other answer is [`ConnectError::Rejected`] with its body.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     request: &tungstenite::handshake::client::Request,
@@ -393,7 +388,7 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
     if status != 101 {
         read_rejected_body(io, &mut rest, &headers).await;
         let response = builder.body(Some(rest)).map_err(|_| ConnectError::Transport(TransportFault::Closed))?;
-        return Err(ConnectError::Rejected(response));
+        return Err(ConnectError::Rejected(Box::new(response)));
     }
     let extension = accepted_extension(&headers, &key)?;
     let response = builder.body(None).map_err(|_| ConnectError::Transport(TransportFault::Closed))?;
@@ -408,7 +403,6 @@ fn io_fault(e: std::io::Error) -> ConnectError {
 }
 
 /// Reads into `buf` until the response head is whole: its status, its headers and its length in `buf`.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn read_head<S: AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8>) -> Result<(u16, ResponseHeaders, usize), ConnectError> {
     loop {
         let mut chunk = [0u8; 8192];
@@ -483,7 +477,6 @@ async fn read_rejected_body<S: AsyncRead + Unpin>(io: &mut S, rest: &mut Vec<u8>
 }
 
 /// What the server accepted of the compression offer, once its 101 answers `key` and names no subprotocol.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn accepted_extension(headers: &ResponseHeaders, key: &str) -> Result<Option<Extension>, ConnectError> {
     let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
     // Node joins repeated header lines with ", " (`_http_incoming.js` `matchKnownFields`), and `ws` reads the joined value.
@@ -508,7 +501,6 @@ fn accepted_extension(headers: &ResponseHeaders, key: &str) -> Result<Option<Ext
 
 /// The upgrade of `request` over an already open `stream`, and the connection that follows. `connector` is the TLS
 /// configuration of the handshake; `None` is tungstenite's default (the native roots).
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn connect_over(
     request: tungstenite::handshake::client::Request,
     stream: Conn,
@@ -535,7 +527,6 @@ async fn connect_over(
 /// request (url, `Host`) and everything after the connect are the production path. Compiled for tests and the
 /// `test-support` feature only.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub async fn connect_redirected(
     request: tungstenite::handshake::client::Request,
     addr: std::net::SocketAddr,
@@ -546,7 +537,6 @@ pub async fn connect_redirected(
 }
 
 /// The upgrade of `request` over the connected `stream`, and the connection that follows.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn upgrade_and_start(
     request: tungstenite::handshake::client::Request,
     mut stream: MaybeTlsStream<Conn>,

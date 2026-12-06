@@ -80,7 +80,6 @@ pub(crate) fn invalid(field: &str, reason: &str, message: impl Into<String>) -> 
 /// `validateBuiltinArgs`): null and a blank string are absent (the cwd); an array is flattened one level with null and
 /// blank entries dropped, and is absent when that left nothing of a non-empty array; any other value, an array included,
 /// is refused with `refusal(<type>)`.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) fn optional_path_arg<'a>(args: &'a JsonValue, key: &str, refusal: impl Fn(&str) -> String) -> Result<Option<&'a str>, ToolError> {
     let blank = |v: &JsonValue| v.is_null() || v.as_str().is_some_and(|s| easyhub_js::js_trim(s).is_empty());
     match args.get(key) {
@@ -135,7 +134,6 @@ pub(crate) fn fs_failure_worded(err: &FsError, shown: &str, text: String) -> Too
 }
 
 /// Runs `fut` until it ends, the call is cancelled, or the deadline passes.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn guarded<F: Future>(ctx: &ToolContext, name: &str, fut: F) -> Result<F::Output, ToolError> {
     let deadline = async {
         match ctx.deadline {
@@ -153,7 +151,6 @@ pub(crate) async fn guarded<F: Future>(ctx: &ToolContext, name: &str, fut: F) ->
 /// A step that changes the disk: the call's cancellation is checked before it starts and never raced against it, so a
 /// step that ran is answered as it ended. The wait is bounded by the deadline only, and a step still running then may
 /// yet publish, so the deadline answers an unknown outcome. A step that should give up part way takes the token itself.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn publish_guarded<F: Future>(ctx: &ToolContext, name: &str, fut: F) -> Result<F::Output, ToolError> {
     if ctx.cancel.is_cancelled() {
         return Err(cancelled());
@@ -193,7 +190,6 @@ pub(crate) fn cancelled_write(left: &[AbsPath]) -> ToolError {
 /// One file write that honours the call's cancellation where it matters: the job checks it immediately before it
 /// publishes, so a cancelled call never replaces the file, while one that arrives after the rename finds the write done
 /// and answers it so.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn write_guarded(
     ctx: &ToolContext,
     name: &str,
@@ -217,7 +213,6 @@ pub(crate) struct WriteLocks {
 /// Node `withBuiltinPathLocks(lockPaths, () => withAdvisoryLocks(lockPaths, …))` of `apply_patch`.
 /// Each target's real location joins the in-process set, the key `edit` holds, so two routes to
 /// one file (a junction and its referent) queue here and never poll the advisory file.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn lock_patch_targets(ctx: &ToolContext, targets: &[AbsPath]) -> Result<WriteLocks, ToolError> {
     let mut keys: Vec<PathBuf> = targets.iter().map(|t| t.as_path().to_path_buf()).collect();
     for target in targets {
@@ -327,12 +322,10 @@ impl FollowCache {
 /// the OS sees it. The spelling given and its resolution are judged as strings against the root, every link on the way
 /// is read with `lstat` (nothing is opened or stat'ed through one), and a write target then proves reachable and meets
 /// Node's `guardRealTarget`. `Ok(Err(text))` is the refusal.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
     admit_with_cache(ctx, base, raw, access, None).await
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn admit_with_cache(
     ctx: &ToolContext,
     base: &AbsPath,
@@ -388,7 +381,6 @@ pub(crate) async fn followable_cached(ctx: &ToolContext, cache: &std::sync::Arc<
 
 /// Node `resolveTargetPath` of the edit adapter: [`admit`] for a write, a refusal rather than malformed arguments (Node's
 /// `_isToolArgShapeFailure` does not count it). A blank spelling is the cwd.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn resolve_write_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
     let refuse = |text: String| crate::orch::util::refused("write-path-guard", text);
     // `urlAsPathMessage`: a URL is no path, and the guards would word it as a trailing-dot or stream refusal.
@@ -584,7 +576,6 @@ pub(super) fn target_refusal(roots: &[String], real: &Path, shown: &str) -> Opti
 
 /// Runs a step of the call as a job on the interactive lane. A busy lane is waited for, in order. A step that did not run
 /// answers the call's cancellation when that is why, else what the lane said.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn on_interactive<R: Send + 'static>(ctx: &ToolContext, work: impl FnOnce() -> R + Send + 'static) -> Result<R, ToolError> {
     let unrun = |said: String| {
         if ctx.cancel.is_cancelled() { cancelled() } else { fail(ToolErrorCode::Io { os_code: None }, format!("Error: the file step did not run: {said}")) }
@@ -607,7 +598,6 @@ const REACHABILITY_DEADLINE: std::time::Duration = std::time::Duration::from_mil
 
 /// Node `assertPathsReachable` of one path: the stat alone is awaited, and only a stat that never answers is refused
 /// (a missing or denied path answered, so the tool words its own error).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn assert_reachable(ctx: &ToolContext, path: &AbsPath) -> Result<(), ToolError> {
     let probe = ctx.files.stat(ctx.io.interactive, path.clone());
     match guarded(ctx, "edit", easyhub_rt::time::timeout(REACHABILITY_DEADLINE, probe)).await? {
@@ -624,7 +614,6 @@ pub(crate) async fn assert_reachable(ctx: &ToolContext, path: &AbsPath) -> Resul
 }
 
 /// [`real_target`] as a job on the interactive lane.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn real_target_on_lane(ctx: &ToolContext, full: &Path) -> Result<Option<PathBuf>, ToolError> {
     let target = full.to_path_buf();
     on_interactive(ctx, move || real_target(&target)).await
@@ -633,7 +622,6 @@ async fn real_target_on_lane(ctx: &ToolContext, full: &Path) -> Result<Option<Pa
 /// The locks `edit` takes: the target and where it really lives, so two routes to one file (a
 /// symlink and its referent) serialize. Once held, the real location is resolved again; a target
 /// that moved while the locks were awaited is refused, as in Node's `withEditTargetLock`.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn lock_edit_target(ctx: &ToolContext, target: &AbsPath) -> Result<WriteLocks, ToolError> {
     let unresolved = || invalid("file_path", "unresolvable", "Error: cannot resolve edit target for locking");
     let real = real_target_on_lane(ctx, target.as_path()).await?.ok_or_else(unresolved)?;
@@ -717,7 +705,6 @@ pub(crate) async fn pull_all<T: Send>(ctx: &ToolContext, source: &mut dyn EventS
 
 /// Resolves a model-supplied path against the root `cwd`, lexically, and refuses what it adds to that root as a share or
 /// a device ([`admit`] is the entry of a path that is then opened: it also reads the links on the way).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) fn resolve_path(cwd: &AbsPath, raw: &str) -> Result<AbsPath, ToolError> {
     let abs = lexical_path(cwd, raw)?;
     match super::path_admit::string_refusal(&super::path_admit::roots_of(cwd.as_path()), &abs.as_path().to_string_lossy(), Access::Read) {
@@ -726,7 +713,6 @@ pub(crate) fn resolve_path(cwd: &AbsPath, raw: &str) -> Result<AbsPath, ToolErro
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) fn lexical_path(cwd: &AbsPath, raw: &str) -> Result<AbsPath, ToolError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

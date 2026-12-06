@@ -68,7 +68,6 @@ impl Default for EditTool {
 
 /// `old_string` / `new_string`, each also accepted as `old_str` / `new_str` when the canonical
 /// key is absent; both present with different values is ambiguous.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn string_args(args: &JsonValue) -> Result<(&str, &str), ToolError> {
     let mut chosen: [Option<&JsonValue>; 2] = [None, None];
     for (slot, (canonical, alias)) in [("old_string", "old_str"), ("new_string", "new_str")].into_iter().enumerate() {
@@ -203,7 +202,6 @@ struct Observed {
     pre: Option<FileVersion>,
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn commit_replacement(
     ctx: &ToolContext,
     state: Option<&ReadState>,
@@ -229,7 +227,6 @@ fn unreadable(full: &str, why: &str) -> ToolError {
     fail(ToolErrorCode::Io { os_code: None }, format!("Error: cannot read {full} ({why})"))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn write_checked(ctx: &ToolContext, abs: &AbsPath, full: &str, content: Vec<u8>, precondition: WritePrecondition) -> Result<(), ToolError> {
     let created = matches!(precondition, WritePrecondition::Absent);
     let request = WriteRequest { path: abs.clone(), content, precondition };
@@ -246,7 +243,6 @@ async fn write_checked(ctx: &ToolContext, abs: &AbsPath, full: &str, content: Ve
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn create(ctx: &ToolContext, state: Option<&ReadState>, abs: &AbsPath, shown: &str, full: &str, new: &str) -> ToolOutcome {
     if let Some(parent) = abs.as_path().parent().and_then(|p| AbsPath::new(p.to_path_buf())) {
         // Node `createEditTarget`: a parent that cannot be made is surfaced by the write.

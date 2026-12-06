@@ -223,12 +223,10 @@ pub(super) fn bridge_error(message: &str) -> ToolError {
 }
 
 /// A successful `browser` result value as tool output: text (default `OK`), then the image.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured tool error and existing call contract by value without an extra boxing allocation")]
 pub fn browser_output(value: &Value) -> ToolOutcome {
     render_browser_output(value, None)
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured tool error by value")]
 pub(super) fn render_browser_output(value: &Value, screenshot: Option<ReplyImage>) -> ToolOutcome {
     let empty = serde_json::Map::new();
     let value = value.as_object().unwrap_or(&empty);

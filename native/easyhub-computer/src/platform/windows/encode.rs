@@ -56,6 +56,7 @@ fn jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, St
     if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
         return Err("wic: frame size does not match its pixels".into());
     }
+    // SAFETY: Caller initializes COM on this thread; `rgba` has been bounds-checked to `width * height * 4` bytes and all WIC/IStream COM interfaces are managed by RAII wrappers.
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(wic)?;
         let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(wic)?;

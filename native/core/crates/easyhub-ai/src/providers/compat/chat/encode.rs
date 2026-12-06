@@ -38,7 +38,6 @@ fn pdf_not_prepared(label: &str) -> ProviderError {
     unsendable(format!("{label}: this endpoint takes no PDF block; the PDF must be converted to text first"))
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn lower_part(part: &ContentPart, cache_control: bool) -> Result<Option<JsonValue>, ProviderError> {
     Ok(match part {
         ContentPart::Text(text, extra) => (!text.is_empty()).then(|| {
@@ -81,7 +80,6 @@ fn lower_part(part: &ContentPart, cache_control: bool) -> Result<Option<JsonValu
     })
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn lower_parts(parts: &[ContentPart], cache_control: bool) -> Result<Vec<JsonValue>, ProviderError> {
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
@@ -98,7 +96,6 @@ fn joined_text(parts: &[JsonValue]) -> String {
 
 /// User parts keep their media. Compatible system parts keep their block
 /// boundaries when multipart or explicitly marked; other roles take text.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn content_value(role: Role, content: &Content, cache_control: bool) -> Result<JsonValue, ProviderError> {
     match content {
         Content::Text(text) => Ok(JsonValue::String(text.to_string())),
@@ -122,7 +119,6 @@ const TOOL_MEDIA_NOTE: &str = "[tool result included media content in the follow
 
 /// A tool result's text, and its media for the user message that follows the
 /// run of tool messages (a tool message carries text only).
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn split_tool_content(content: &Content, omit_file_ids: bool) -> Result<(String, Vec<JsonValue>), ProviderError> {
     match content {
         Content::Text(text) => Ok((text.to_string(), Vec::new())),
@@ -208,7 +204,6 @@ fn attach_reasoning(dialect: &ChatDialect, owner: &ProviderId, source: &Message,
     }
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn lower_messages(dialect: &ChatDialect, owner: &ProviderId, messages: &[Message], cache_control: bool) -> Result<Vec<JsonValue>, ProviderError> {
     let ids = wire_tool_call_ids(messages);
     let wire_id = |id: &str| -> String { ids.get(id).cloned().unwrap_or_else(|| id.to_owned()) };
@@ -303,7 +298,6 @@ fn tools_value(tools: &[ToolDefinition]) -> JsonValue {
 }
 
 /// The request body of one Chat Completions attempt.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn build_body(
     profile: &CompatProfile,
     owner: &ProviderId,
@@ -329,7 +323,6 @@ pub fn build_body(
 /// The text of every message this dialect sends as `system` (a `developer`
 /// message counts unless the dialect keeps the role), as the lowering writes
 /// it. The xAI Responses cache prefix is identified by these.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn system_texts(dialect: &ChatDialect, messages: &[Message]) -> Result<Vec<String>, ProviderError> {
     let mut texts = Vec::new();
     for message in messages.iter().filter(|m| role_name(m.role, dialect) == "system") {

@@ -81,7 +81,6 @@ fn with_usage(mut error: AdapterError, usage: &Value) -> AdapterError {
     error
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn parse_poll_body(poll: &PostReply, label: &str) -> Result<Value, AdapterError> {
     parse_json_body(&poll.body).map_err(|_| {
         let snippet = read_error(poll);
@@ -101,7 +100,6 @@ fn poll_failure(label: &str, status: Option<&str>, said: Option<String>, cost: O
 }
 
 /// Waits for the next poll: a canceled job or a spent budget ends the wait instead.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 async fn next_turn(pacer: &dyn Pacer, deadline: i64, label: &str, cancel: &CancellationToken) -> Result<Duration, AdapterError> {
     if cancel.is_cancelled() {
         return Err(media("canceled".to_owned(), "MEDIA_CANCELED", 499));
@@ -117,7 +115,6 @@ async fn next_turn(pacer: &dyn Pacer, deadline: i64, label: &str, cancel: &Cance
 /// One video on a gateway lane. `controls` is what the model renders: only the settings it names are sent,
 /// and its frames bound the pictures, which are refused before any is read.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the lane's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
@@ -155,7 +152,6 @@ pub async fn generate_video(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the lane's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 async fn openrouter(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
@@ -240,7 +236,6 @@ async fn openrouter(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the lane's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 async fn nano_gpt(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,

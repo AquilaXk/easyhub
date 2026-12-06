@@ -500,7 +500,6 @@ impl WebService {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn web_fetch(&self, args: FetchArgs, ctx: &ToolContext) -> ToolOutcome {
         let urls = &args.urls[..args.urls.len().min(fetch_url_cap())];
         let truncated = if args.urls.len() > urls.len() { args.urls.len() } else { 0 };
@@ -535,7 +534,6 @@ impl WebService {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn web_search(&self, args: &JsonValue, thread: &ThreadId, cancel: &CancellationToken) -> ToolOutcome {
         let input = search_args(args)?;
         // Node fans out on the list as given (`args.keywords.length > 1`) and de-duplicates inside the fan-out, so a list of
@@ -570,7 +568,6 @@ impl WebService {
         self.search_fanned_out(&queries, &one, thread, cancel).await
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn search_fanned_out(&self, queries: &[String], one: &impl Fn(String) -> SearchArgs, thread: &ThreadId, cancel: &CancellationToken) -> ToolOutcome {
         let gate = Semaphore::new(search_fanout());
         let gate = &gate;
@@ -613,7 +610,6 @@ impl WebService {
         Err(error)
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn local_fetch(&self, args: FetchArgs, cancel: &CancellationToken) -> ToolOutcome {
         self.bounded_batch("local_fetch", &args, cancel, |url| async move {
             let parsed = self.loopback.parse_url(&url)?;
@@ -624,7 +620,6 @@ impl WebService {
         .await
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn image_fetch(&self, args: FetchArgs, cancel: &CancellationToken) -> ToolOutcome {
         self.bounded_batch("image_fetch", &args, cancel, |url| async move {
             let parsed = self.public.parse_url(&url)?;
@@ -638,7 +633,6 @@ impl WebService {
     }
 
     /// Sequential URLs under one request deadline. A failed URL does not discard or block other slots.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn bounded_batch<F, Fut>(&self, surface: &str, args: &FetchArgs, cancel: &CancellationToken, each: F) -> ToolOutcome
     where
         F: Fn(String) -> Fut,

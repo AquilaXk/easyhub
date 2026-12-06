@@ -1393,6 +1393,7 @@ async fn drive(
                     parts.reap_turn_shells(&thread, asked_at);
                 }
                 progress_pub.error();
+                let failure = failure.into_inner();
                 let data = if failure.carried_report.is_empty() { Value::Null } else { json!({ "carriedReport": failure.carried_report }) };
                 let data = easyhub_core_session::session::failure_record::with_skipped_fallbacks(data, failure.skipped_fallbacks);
                 // A provider's refusal keeps what `turnFailureRecord` reads off it: kind, status, code, retry advice and

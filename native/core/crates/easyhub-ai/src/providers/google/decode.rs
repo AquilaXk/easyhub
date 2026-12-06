@@ -420,7 +420,6 @@ impl GeminiDecoder {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn line(&mut self, raw: &[u8], out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
         let line = String::from_utf8_lossy(raw);
         let line = line.trim_end_matches('\r');
@@ -446,7 +445,6 @@ impl GeminiDecoder {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn chunk(&mut self, payload: Value, out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
         let chunk = payload;
         if let Some(um) = chunk.get("usageMetadata").and_then(Value::as_object) {
@@ -587,7 +585,6 @@ impl GeminiDecoder {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn conclude(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {
         let mut out = Vec::new();
         // `assertGeminiStreamCompleted` names the consumer's label (`gemini-stream.mjs:237`, `:244`).
@@ -766,7 +763,6 @@ impl GeminiDecoder {
 
     /// The body ended: a `CONTINUATION` finish that carried a token is a long-decode hop, not the turn's end. The hop's usage
     /// is folded in and its token returned for the next request; the decoder keeps the text, calls and parts it gathered.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value")]
     pub(super) fn end_hop(&mut self) -> Result<(Vec<StreamEvent>, Option<String>), ProviderError> {
         if let Some(err) = self.failed.take() {
             return Err(err);
@@ -860,7 +856,6 @@ impl GeminiDecoder {
 
     /// One unary answer of a long decode: its token when it ended `CONTINUATION` (the answer is not concluded), else the
     /// turn's events.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value")]
     pub(super) fn unary_hop(&mut self, payload: Value) -> Result<(Vec<StreamEvent>, Option<String>), ProviderError> {
         self.hop_ask = HopAsk::Reissued;
         let mut out = Vec::new();
@@ -887,7 +882,6 @@ impl GeminiDecoder {
         self.carry_usage(err);
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value")]
     pub(super) fn unary(&mut self, payload: Value) -> Result<Vec<StreamEvent>, ProviderError> {
         self.hop_ask = HopAsk::Reissued;
         let mut out = Vec::new();

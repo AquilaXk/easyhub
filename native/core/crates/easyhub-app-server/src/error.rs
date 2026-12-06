@@ -26,7 +26,7 @@ pub fn error_data(error: &CoreError) -> ErrorData {
         }
         CoreError::PreconditionFailed { precondition } => {
             let (expected, actual) = precondition_values(precondition);
-            ErrorData::PreconditionFailed { expected, actual }
+            ErrorData::PreconditionFailed { expected: Box::new(expected), actual: Box::new(actual) }
         }
         CoreError::PermissionDenied { method, origin } => ErrorData::PermissionDenied { method: method.to_string(), origin: *origin },
         CoreError::CapabilityUnavailable { capability, detail } => {

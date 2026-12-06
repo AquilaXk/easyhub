@@ -117,6 +117,7 @@ pub(super) fn process_snapshot(id: u64) -> serde_json::Value {
     }
 
     fn creation_identity(pid: u32) -> String {
+        // SAFETY: `OpenProcess` with a PID and `PROCESS_QUERY_LIMITED_INFORMATION` has no pointer preconditions and returns null on failure.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
             return String::new();
@@ -125,13 +126,16 @@ pub(super) fn process_snapshot(id: u64) -> serde_json::Value {
         let mut exit = FileTime::default();
         let mut kernel = FileTime::default();
         let mut user = FileTime::default();
+        // SAFETY: `process` is a valid non-null handle owned by this function and all four out-pointers are valid `FileTime` structs.
         let ok = unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
+        // SAFETY: `process` was returned by `OpenProcess` above and is closed exactly once here.
         unsafe {
             CloseHandle(process);
         }
         if ok == 0 { String::new() } else { ((u64::from(creation.high) << 32) | u64::from(creation.low)).to_string() }
     }
 
+    // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes scalar flags and returns `INVALID_HANDLE_VALUE` on failure.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return serde_json::json!({ "id": id, "error": "process snapshot failed" });
@@ -149,6 +153,7 @@ pub(super) fn process_snapshot(id: u64) -> serde_json::Value {
         szExeFile: [0; 260],
     };
     let mut rows = Vec::new();
+    // SAFETY: `snapshot` is a valid Toolhelp handle and `entry.dwSize` is initialized to `size_of::<ProcessEntry32W>()`.
     let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
     while ok != 0 {
         if entry.th32ProcessID > 0 {
@@ -158,8 +163,10 @@ pub(super) fn process_snapshot(id: u64) -> serde_json::Value {
                 "identity": creation_identity(entry.th32ProcessID),
             }));
         }
+        // SAFETY: `snapshot` remains valid and `entry` retains its initialized `dwSize`.
         ok = unsafe { Process32NextW(snapshot, &mut entry) };
     }
+    // SAFETY: `snapshot` was returned by `CreateToolhelp32Snapshot` and is closed once here.
     unsafe {
         CloseHandle(snapshot);
     }

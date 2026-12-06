@@ -64,6 +64,7 @@ pub struct PipeIo(pub HANDLE);
 impl Read for PipeIo {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut read = 0u32;
+        // SAFETY: `self.0` is a live blocking client pipe handle and `buf`/`read` are valid writable buffers for the synchronous `ReadFile` call.
         match unsafe { ReadFile(self.0, Some(buf), Some(&mut read), None) } {
             Ok(()) => Ok(read as usize),
             // A peer that closed the pipe reads as end-of-stream, not an error.
@@ -76,6 +77,7 @@ impl Read for PipeIo {
 impl Write for PipeIo {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut written = 0u32;
+        // SAFETY: `self.0` is a live blocking client pipe handle and `buf`/`written` remain valid for the synchronous `WriteFile` call.
         unsafe { WriteFile(self.0, Some(buf), Some(&mut written), None) }.map_err(to_io)?;
         Ok(written as usize)
     }
@@ -154,6 +156,7 @@ pub struct ServerPipe {
 }
 
 fn manual_reset_event() -> io::Result<OwnedHandle> {
+    // SAFETY: `CreateEventW` with null name and default security allocates an owned event handle wrapped immediately in `OwnedHandle`.
     let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(to_io)?;
     OwnedHandle::new(handle).ok_or_else(io::Error::last_os_error)
 }
@@ -171,6 +174,7 @@ impl ServerPipe {
         if first_instance {
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
+        // SAFETY: `wname` is a NUL-terminated UTF-16 pipe name and `descriptor` outlives `attributes` for the duration of `CreateNamedPipeW`.
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wname.as_ptr()),
@@ -203,6 +207,7 @@ impl ServerPipe {
     /// creation and this call reports `ERROR_PIPE_CONNECTED` (success).
     pub fn accept(&mut self, stops: &[HANDLE]) -> io::Result<Accept> {
         let mut overlapped = OVERLAPPED { hEvent: self.io_event.get(), ..Default::default() };
+        // SAFETY: `self.pipe` is an overlapped server pipe and `overlapped` remains pinned on the stack until reaped via `GetOverlappedResult` (or cancelled and reaped below).
         match unsafe { ConnectNamedPipe(self.pipe.get(), Some(&mut overlapped)) } {
             Ok(()) => return Ok(Accept::Connected),
             Err(error) if is_win32_error(&error, ERROR_PIPE_CONNECTED) => return Ok(Accept::Connected),
@@ -211,14 +216,17 @@ impl ServerPipe {
         }
         let mut handles = vec![self.io_event.get()];
         handles.extend_from_slice(stops);
+        // SAFETY: `handles` contains valid waitable event/process handles alive for the wait.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
         let mut transferred = 0u32;
         if woke == WAIT_OBJECT_0 {
+            // SAFETY: `overlapped` was submitted on `self.pipe` and its event has just signalled.
             unsafe { GetOverlappedResult(self.pipe.get(), &overlapped, &mut transferred, false) }.map_err(to_io)?;
             return Ok(Accept::Connected);
         }
         // Stop (or a failed wait): cancel the pending connect and reap it before
         // `overlapped` goes out of scope.
+        // SAFETY: `CancelIoEx` + blocking `GetOverlappedResult` reaps the pending connect so the kernel no longer references `overlapped` before stack return.
         unsafe {
             let _ = CancelIoEx(self.pipe.get(), Some(&overlapped));
             let _ = GetOverlappedResult(self.pipe.get(), &overlapped, &mut transferred, true);
@@ -231,6 +239,7 @@ impl ServerPipe {
     pub fn disconnect(&mut self) {
         self.cancel_write();
         self.outbox.clear();
+        // SAFETY: `self.pipe` is a valid server pipe handle owned by `self` and any in-flight write has already been cancelled.
         unsafe {
             let _ = DisconnectNamedPipe(self.pipe.get());
         }
@@ -243,6 +252,7 @@ impl ServerPipe {
     fn cancel_write(&mut self) {
         if let Some(in_flight) = self.in_flight.take() {
             let mut transferred = 0u32;
+            // SAFETY: `in_flight.overlapped` and `in_flight.frame` stay alive until `CancelIoEx` + blocking `GetOverlappedResult` finish reaping the pending write.
             unsafe {
                 let _ = CancelIoEx(self.pipe.get(), Some(&*in_flight.overlapped));
                 let _ = GetOverlappedResult(self.pipe.get(), &*in_flight.overlapped, &mut transferred, true);
@@ -253,6 +263,7 @@ impl ServerPipe {
     /// Whether the client end is still open.
     pub fn peer_connected(&self) -> bool {
         let mut available = 0u32;
+        // SAFETY: `self.pipe` is a valid pipe handle and `available` is a valid out-pointer.
         unsafe { PeekNamedPipe(self.pipe.get(), None, 0, None, Some(&mut available), None) }.is_ok()
     }
 
@@ -264,6 +275,7 @@ impl ServerPipe {
     /// the helper free to keep capturing and monitoring the desktop.
     pub fn read_available(&mut self, buf: &mut [u8]) -> Option<usize> {
         let mut available = 0u32;
+        // SAFETY: `self.pipe` is a valid pipe handle and `available` is a valid out-pointer.
         if unsafe { PeekNamedPipe(self.pipe.get(), None, 0, None, Some(&mut available), None) }.is_err() {
             return None;
         }
@@ -272,6 +284,7 @@ impl ServerPipe {
         }
         let want = (available as usize).min(buf.len());
         let mut overlapped = OVERLAPPED { hEvent: self.io_event.get(), ..Default::default() };
+        // SAFETY: `buf[..want]` and `overlapped` stay alive until the blocking `GetOverlappedResult` call immediately below completes.
         match unsafe { ReadFile(self.pipe.get(), Some(&mut buf[..want]), None, Some(&mut overlapped)) } {
             Ok(()) => {}
             Err(error) if is_win32_error(&error, ERROR_IO_PENDING) => {}
@@ -279,6 +292,7 @@ impl ServerPipe {
         }
         let mut read = 0u32;
         // The bytes are already buffered, so this completes without the peer.
+        // SAFETY: `overlapped` was just submitted on `self.pipe` and `read` is a valid out-pointer; blocking completion ensures the kernel drops references to `buf` and `overlapped` before return.
         unsafe { GetOverlappedResult(self.pipe.get(), &overlapped, &mut read, true) }.ok()?;
         Some(read as usize)
     }
@@ -303,6 +317,7 @@ impl ServerPipe {
         loop {
             if let Some(in_flight) = self.in_flight.as_mut() {
                 let mut transferred = 0u32;
+                // SAFETY: `in_flight.overlapped` is boxed at a stable heap address for an active write on `self.pipe`.
                 match unsafe { GetOverlappedResult(self.pipe.get(), &*in_flight.overlapped, &mut transferred, false) } {
                     Ok(()) => {
                         in_flight.written += transferred as usize;
@@ -342,6 +357,7 @@ impl ServerPipe {
     fn start_write(&mut self, frame: Vec<u8>, written: usize, queued: Instant) -> Result<(), SendError> {
         let mut in_flight = InFlight { overlapped: Box::new(OVERLAPPED { hEvent: self.write_event.get(), ..Default::default() }), frame, written, queued };
         let pointer: *mut OVERLAPPED = &mut *in_flight.overlapped;
+        // SAFETY: Both `in_flight.overlapped` (heap-boxed) and `in_flight.frame` (heap-allocated Vec) stay pinned in `self.in_flight` until `pump` reaps completion or `cancel_write`/`Drop` cancels and reaps the I/O.
         match unsafe { WriteFile(self.pipe.get(), Some(&in_flight.frame[written..]), None, Some(pointer)) } {
             Ok(()) => {}
             Err(error) if is_win32_error(&error, ERROR_IO_PENDING) => {}
@@ -378,6 +394,7 @@ impl Write for ServerPipe {
 /// the DACL, the client's session and SID, and the secret — not the pid.
 pub fn client_pid(server: &OwnedHandle) -> Option<u32> {
     let mut pid = 0u32;
+    // SAFETY: `server` holds a valid connected server pipe handle and `pid` is a valid out-pointer.
     unsafe { GetNamedPipeClientProcessId(server.get(), &mut pid) }.ok()?;
     Some(pid)
 }
@@ -386,6 +403,7 @@ pub fn client_pid(server: &OwnedHandle) -> Option<u32> {
 /// client that is not in the console session it serves.
 pub fn client_session_id(server: &OwnedHandle) -> Option<u32> {
     let mut session = 0u32;
+    // SAFETY: `server` holds a valid connected server pipe handle and `session` is a valid out-pointer.
     unsafe { GetNamedPipeClientSessionId(server.get(), &mut session) }.ok()?;
     Some(session)
 }
@@ -399,6 +417,7 @@ pub fn client_session_id(server: &OwnedHandle) -> Option<u32> {
 /// whose server is not SYSTEM is closed without a byte being sent.
 pub fn connect(name: &str) -> io::Result<OwnedHandle> {
     let wname = wide(name);
+    // SAFETY: `wname` is a NUL-terminated UTF-16 pipe path and the returned handle is wrapped in `OwnedHandle`.
     let handle = unsafe {
         CreateFileW(PCWSTR(wname.as_ptr()), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
     }
@@ -406,6 +425,7 @@ pub fn connect(name: &str) -> io::Result<OwnedHandle> {
     let owned = OwnedHandle::new(handle).ok_or_else(io::Error::last_os_error)?;
 
     let mut pid = 0u32;
+    // SAFETY: `owned` is a valid client pipe handle and `pid` is a valid out-pointer.
     unsafe { GetNamedPipeServerProcessId(owned.get(), &mut pid) }.map_err(to_io)?;
     match process_user_sid(pid) {
         Some(sid) if is_system_sid(&sid) => Ok(owned),

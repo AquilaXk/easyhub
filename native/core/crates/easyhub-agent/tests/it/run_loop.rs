@@ -2281,7 +2281,7 @@ async fn websocket_connection_limit_and_handshake_share_one_budget_in_agent_and_
         } else {
             let h = Harness::with_adapter(provider);
             let failure = h.run(config(), vec![], vec![AgentMessage::user("go")]).run().await.expect_err("one spent budget");
-            let AgentError::Provider(error) = failure.error else { panic!("a provider failure") };
+            let AgentError::Provider(error) = failure.into_inner().error else { panic!("a provider failure") };
             assert!(h.waiter.0.lock().unwrap().is_empty(), "no second retry ladder in the agent");
             *error
         };
@@ -3293,7 +3293,7 @@ async fn abort_during_a_tool_cancels_its_token_and_keeps_finished_results() {
     assert_eq!(dumped[1], "assistant[echo#c1,hang#c2]:");
     // c2 never answered: the interruption closes it as Cancelled
     let closed = easyhub_agent::interrupt::finalize_interrupted_turn(easyhub_agent::interrupt::Interrupted {
-        transcript: failure.transcript,
+        transcript: failure.into_inner().transcript,
         current_user_text: "go".into(),
         response_started: true,
         partial_assistant: String::new(),
@@ -5986,7 +5986,7 @@ async fn websocket_close_1000_uses_owner_retraction_without_refilling_the_send_b
             assert!(route.asked.lock().unwrap().is_empty());
         } else {
             let failure = result.expect_err("a refused text reset or spent outer budget ends replay");
-            let AgentError::Provider(error) = failure.error else { panic!("the close must surface") };
+            let AgentError::Provider(error) = failure.into_inner().error else { panic!("the close must surface") };
             assert_eq!(error.transport, Some(TransportFault::WsClose { code: Some(1000) }));
         }
         let upgrades = dial.wire().iter().filter(|event| matches!(event, Wire::Upgrade { .. })).count();

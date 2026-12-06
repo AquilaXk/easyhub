@@ -407,7 +407,6 @@ pub(super) fn run_limits_ms(args: &Args, hard_cap: u64, env: &dyn Fn(&str) -> Op
 }
 
 /// `shellCwdError` and `effectiveShellCwd`: the requested directory against the session cwd.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn resolve_cwd(ctx: &ToolContext, requested: Option<String>) -> Result<AbsPath, ToolError> {
     let Some(requested) = requested.filter(|c| !easyhub_js::js_trim(c).is_empty()) else {
         return Ok(ctx.cwd.clone());
@@ -695,7 +694,6 @@ async fn compaction_of(runtime: &ExecRuntime, ctx: &ToolContext, command: &str, 
 }
 
 /// Result of a finished foreground command (`renderCompletedResult`).
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 #[allow(clippy::too_many_arguments, reason = "Preserve the existing process ownership and result-rendering boundary and its explicit call arguments.")]
 async fn completed(
     runtime: &Arc<ExecRuntime>,
@@ -769,7 +767,6 @@ async fn completed(
     render_foreground_result(output, command, &warning_block, timeout_ms, &ctx.cancel, tee_tail.as_deref())
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn render_foreground_result(
     output: ForegroundOutput,
     command: &str,
@@ -857,7 +854,6 @@ fn render_foreground_result(
 }
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
@@ -887,7 +883,6 @@ impl Tool for ShellTool {
 impl ShellTool {
     /// The call, its misuse guards reading the command as POSIX syntax when `posix` and a bash resolves (`requestedShellType`: a call a foreign
     /// CLI's `bash` name makes asks for the POSIX shell) and as the default shell's otherwise.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn call_as(&self, ctx: &ToolContext, args: JsonValue, posix: bool) -> ToolOutcome {
         // Whatever the outcome or classification, a finished command is a turn boundary for the
         // review of the folder it ran in (`tool-exec.mjs`); the folder is the raw `cwd` argument
@@ -1352,7 +1347,6 @@ struct PreparedCommand {
 }
 
 impl ShellTool {
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn prepare_command(&self, ctx: &ToolContext, args: &Args, posix: bool) -> Result<PreparedCommand, ToolError> {
         let runtime = &self.runtime;
         let background_enabled = self.background_enabled;
@@ -1491,7 +1485,6 @@ fn feed_script(
 }
 
 impl ShellTool {
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     pub(super) async fn run(&self, ctx: &ToolContext, args: JsonValue, posix: bool, env: &(dyn Fn(&str) -> Option<String> + Sync)) -> ToolOutcome {
         let args = guard_shell_args(args).map_err(|text| failed(ToolErrorCode::InvalidArgs { field: "arguments".into(), reason: text.clone() }, text))?;
         let args: Args = serde_json::from_value(args).map_err(|e| {

@@ -548,6 +548,7 @@ pub fn ecdsa_p256_verify(public_key: &[u8; CONTROLLER_KEY_BYTES], message: &[u8]
     blob.extend_from_slice(&32u32.to_le_bytes());
     blob.extend_from_slice(&public_key[1..]);
     let digest = Sha256::digest(message);
+    // SAFETY: `blob` is a valid `BCRYPT_ECCKEY_BLOB` + 64-byte P-256 public point, `digest` is 32 bytes, `signature` was checked to be 64 bytes, and `key` is destroyed before returning.
     unsafe {
         let mut key = BCRYPT_KEY_HANDLE(std::ptr::null_mut());
         if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0).is_err() {

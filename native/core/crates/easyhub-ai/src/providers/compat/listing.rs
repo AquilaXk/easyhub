@@ -149,7 +149,6 @@ pub(crate) fn compat_rows_of(lookup: &ListingLookup, provider: &str, infos: &[Co
 
 /// `res.json()` of a model list's answer: a body that is not JSON is a request error, worded as the `SyntaxError`
 /// Node throws, not an empty list.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub(crate) fn json_answer(body: &[u8]) -> Result<Value, ProviderError> {
     serde_json::from_slice(body).map_err(|error| {
         let text = String::from_utf8_lossy(body);
@@ -164,7 +163,6 @@ pub(crate) fn json_answer(body: &[u8]) -> Result<Value, ProviderError> {
 impl CompatAdapter {
     /// `GET url` with the credential, and the route identity it carried; the console config reloads a rejected
     /// token once, as a send does.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn get_json(&self, mut url: String, reload_on_401: bool) -> Result<(Value, easyhub_core_api::domain::provider::RosterIdentity), ProviderError> {
         let profile = self.codec.profile();
         let (mut key, base) = self.routed_key().await?;
@@ -189,7 +187,6 @@ impl CompatAdapter {
     }
 
     /// The `data` array of `GET {base}/models`, or a bare array; anything else lists nothing.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn roster_items(&self) -> Result<(Vec<Value>, easyhub_core_api::domain::provider::RosterIdentity), ProviderError> {
         let (body, key) = self.get_json(format!("{}/models", self.codec.base_url()), false).await?;
         Ok((
@@ -230,7 +227,6 @@ impl CompatAdapter {
         compat_rows_of(&self.lookup, self.codec.profile().id, infos, publish_names)
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn compat_listing(&self, rules: &ListingRules, decorate: Option<(&[&str], bool)>) -> Result<ListedRoster, ProviderError> {
         let (fetched, key, cause) = match self.roster_items().await {
             Ok((items, key)) => (parse_models(&Value::Array(items)).into_iter().filter(|info| self.lists(rules, info)).collect(), key, None),
@@ -274,7 +270,6 @@ impl CompatAdapter {
     }
 
     /// Muse Code: the roster alone, enriched, named and given its default ladder.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn roster_listing(
         &self,
         rules: &ListingRules,
@@ -323,7 +318,6 @@ impl CompatAdapter {
     /// console is read; the configured models it enables are listed at once as a partial roster, whose rest (the same config
     /// over the catalog) completes it once the catalog is there. A config that enables none of its own is the catalog's
     /// roster: the load already started is awaited before the listing answers.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn console_listing(&self, url: &str, provider_key: &'static str) -> Result<ListedRoster, ProviderError> {
         let provider = self.codec.profile().id;
         let mut console = std::pin::pin!(self.get_json(url.to_owned(), true));
@@ -371,7 +365,6 @@ impl CompatAdapter {
 }
 
 /// The console config's entry for the provider.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn console_entry(config: &Value, provider_key: &str) -> Result<Map<String, Value>, ProviderError> {
     match config.get("providers").and_then(|p| p.get(provider_key)) {
         Some(Value::Object(entry)) => Ok(entry.clone()),
@@ -397,7 +390,6 @@ type ConsoleRoster = (Vec<ModelRecord>, HashMap<String, Wire>, bool);
 /// model starts from the row its `modelID` (else its key) names in the catalog of the entry's `canonical` (else the
 /// provider's own), and rides on its own package, else the entry's, else the one models.dev states for the provider (the
 /// one fact a cold catalog cannot give, so none then).
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 fn console_roster(provider: &'static str, lookup: &ListingLookup, entry: &Map<String, Value>, provider_key: &str) -> Result<ConsoleRoster, ProviderError> {
     let based = lookup.models_dev_resident();
     let configured = entry.get("models").and_then(Value::as_object).filter(|models| !models.is_empty());
@@ -619,7 +611,6 @@ fn console_record(id: &str, model: &Map<String, Value>, provider_package: Option
 
 impl CompatAdapter {
     /// One listing: its rows, whether the provider stated them whole, why not, and the route identity.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn list_keyed(&self) -> Result<ListedRoster, ProviderError> {
         let rules = self.codec.profile().listing;
         let listed = match rules.shape {

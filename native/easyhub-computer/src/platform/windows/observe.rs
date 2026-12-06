@@ -111,6 +111,8 @@ fn key_process(desktop: &impl Lookup) -> u32 {
     desktop.pid_thread(desktop.foreground()).0
 }
 
+/// # Safety
+/// Invoked by Win32 as a `WH_MOUSE_LL` `HOOKPROC`; when `code >= 0`, `data` points to a valid `MSLLHOOKSTRUCT`.
 unsafe extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(source) = SOURCE.get() {
@@ -139,6 +141,8 @@ unsafe extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> 
     CallNextHookEx(None, code, message, data)
 }
 
+/// # Safety
+/// Invoked by Win32 as a `WH_KEYBOARD_LL` `HOOKPROC`; when `code >= 0`, `data` points to a valid `KBDLLHOOKSTRUCT`.
 unsafe extern "system" fn on_key(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(source) = SOURCE.get() {
@@ -244,6 +248,9 @@ impl Hooks {
     }
 
     /// RemoveHooks.
+    ///
+    /// # Safety
+    /// Must run on the thread that installed `self.mouse` and `self.keyboard`.
     unsafe fn remove(&mut self, shared: &Shared) {
         shared.set_ready(false);
         for hook in [self.mouse.take(), self.keyboard.take()].into_iter().flatten() {
@@ -253,6 +260,9 @@ impl Hooks {
 
     /// InstallHooks: input between removal and installation is unaccounted,
     /// so every reinstall opens a gap that only a confirmed quiet closes.
+    ///
+    /// # Safety
+    /// Must run on the dedicated hook thread whose message loop pumps low-level hooks.
     unsafe fn install(&mut self, shared: &Shared, initial: bool) {
         self.remove(shared);
         let module = GetModuleHandleW(None).ok().map(|module| module.into());
@@ -271,6 +281,9 @@ impl Hooks {
 
 /// PublishSnapshot's judgement: the system clock against the last accounted
 /// event, after hook callbacks still pending as sent messages were delivered.
+///
+/// # Safety
+/// Must run on the dedicated hook thread with an initialized Win32 message queue.
 unsafe fn account(shared: &Shared) {
     let mut tick = input_tick();
     let matches = shared.with_ledger(|ledger| ledger.gap() || tick == Some(ledger.latest_tick()));
@@ -316,6 +329,9 @@ fn confirm_quiet(shared: &Shared, clock: &Instant) {
 
 /// Run: the hook thread. It serves the hooks, answers drains, and while a gap
 /// is open or a hook is missing, works on a timer to get the observation back.
+///
+/// # Safety
+/// Must be called once as the entry point of the dedicated Win32 hook thread.
 unsafe fn run(shared: &Shared, hub: &Hub, started: std::sync::mpsc::Sender<()>) {
     let mut message = MSG::default();
     // The thread needs its queue before a reader may post to it.

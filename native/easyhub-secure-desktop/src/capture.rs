@@ -40,6 +40,7 @@ pub struct Frame {
 
 /// Origin and size of the virtual screen in physical pixels.
 pub fn virtual_screen_rect() -> (i32, i32, u32, u32) {
+    // SAFETY: `GetSystemMetrics` takes only system metric constants and returns integer screen dimensions.
     unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -58,6 +59,8 @@ struct GdiCapture {
 }
 
 impl GdiCapture {
+    /// # Safety
+    /// Caller must invoke on a thread attached to a valid desktop with positive `width` and `height`.
     unsafe fn open(width: i32, height: i32) -> io::Result<Self> {
         let display = wide("DISPLAY");
         let screen_dc = CreateDCW(PCWSTR(display.as_ptr()), PCWSTR::null(), PCWSTR::null(), None);
@@ -82,6 +85,7 @@ impl GdiCapture {
 
 impl Drop for GdiCapture {
     fn drop(&mut self) {
+        // SAFETY: All GDI handles were created together in `GdiCapture::open`; restoring `previous` before deleting `bitmap`, `mem_dc`, and `screen_dc` satisfies GDI teardown rules.
         unsafe {
             SelectObject(self.mem_dc, self.previous);
             let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
@@ -94,6 +98,7 @@ impl Drop for GdiCapture {
 /// Capture the whole virtual screen (all monitors) from the thread's current
 /// desktop. Must be called with the thread attached to the input desktop.
 pub fn capture_virtual_screen() -> io::Result<Frame> {
+    // SAFETY: `width`/`height` are clamped to `>= 1`, `GdiCapture` owns and releases all GDI handles on drop, and `pixels` is sized to `width * 4 * height` matching the 32-bit BGRA `BITMAPINFO` passed to `GetDIBits`.
     unsafe {
         let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);

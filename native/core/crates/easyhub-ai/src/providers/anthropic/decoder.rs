@@ -591,7 +591,6 @@ impl AnthropicDecoder {
         out.push(StreamEvent::Completed { pricing_model: None, request_ms: None, stop: stop_reason(self.stop.as_deref()) });
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn on_event(&mut self, event: &Value, name: &str, out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         if name == "error" || kind == "error" || event.get("error").is_some_and(crate::providers::js_value::truthy) {
@@ -947,7 +946,6 @@ impl AnthropicDecoder {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn message_delta(&mut self, event: &Value, out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
         let delta = event.get("delta");
         let stop = delta.and_then(|d| d.get("stop_reason")).and_then(Value::as_str).filter(|s| !s.is_empty());

@@ -1,5 +1,3 @@
-#![allow(clippy::result_large_err, reason = "the frozen provider error type is returned unboxed")]
-
 // Private names for existing callback/result shapes; representations are unchanged.
 type SettingLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
 
@@ -1832,7 +1830,6 @@ mod idle_tests {
     }
 
     /// One model submission through the driver, read through the adapter's stream.
-    #[allow(clippy::result_large_err, reason = "a test helper")]
     async fn open(adapter: &OpenAiAdapter, script: Arc<Script>, identity: &SendIdentity) -> Result<ResponsesStream, ProviderError> {
         let call = adapter.model_call(&request(identity), false);
         let (response, attempt) = ModelDriver::new(script).send(&call, wire(), openai_http_response(false, 60_000.0)).await?;

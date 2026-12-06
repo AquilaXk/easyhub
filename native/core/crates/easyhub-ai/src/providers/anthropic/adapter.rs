@@ -330,7 +330,6 @@ impl Secret {
 }
 
 impl Credentials {
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn current(&self) -> Result<Secret, ProviderError> {
         match self {
             Self::ApiKey(source) => source.key().await.map(Secret::key),
@@ -341,7 +340,6 @@ impl Credentials {
 
     /// The secret to replay with after the server rejected `rejected`, if
     /// there is a different one.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn after_rejection(&self, rejected: &Secret) -> Result<Option<Secret>, ProviderError> {
         match self {
             Self::ApiKey(source) => {
@@ -751,7 +749,6 @@ mod idle_tests {
     }
 
     /// One model submission through the driver, read through the adapter's stream.
-    #[allow(clippy::result_large_err, reason = "a test helper")]
     async fn open(script: Arc<Script>, call: &ModelCall, identity: &SendIdentity) -> Result<AnthropicStream, ProviderError> {
         let (response, attempt) = ModelDriver::new(script).send(call, wire(), MODEL_STREAM).await?;
         let decoder = shared();
@@ -1637,7 +1634,6 @@ impl AnthropicAdapter {
     }
 
     /// The request as `prepareAnthropicImages` leaves it: the lowered body with its images fitted.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn plain(&self, request: &ModelRequest) -> Result<Plain, ProviderError> {
         let mut plain = self.codec.encode_plain(request)?;
         if let Some(engine) = &self.engine {
@@ -1663,7 +1659,6 @@ impl AnthropicAdapter {
 
     /// The cache layout of a body, read on the bulk CPU lane as compression is: hashing a long transcript (about 26 ms for a
     /// 2.3 MB body in a debug build) never runs on the async caller. Dropping the attempt cancels the wait or the job.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn manifest_of(&self, layout: Layout) -> Result<WireManifest, ProviderError> {
         let failure = |cause: &dyn std::fmt::Display| {
             let mut err = ProviderError::new(ErrorKind::Unknown, DeliveryState::NotSent);
@@ -1718,7 +1713,6 @@ impl AnthropicAdapter {
     /// Compression is a bulk-CPU lane job and never skipped for load: this
     /// waits for lane room. Dropping the attempt cancels the wait, or the
     /// queued job, so a cancelled request compresses nothing.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn gzip(&self, body: &[u8]) -> Result<Vec<u8>, ProviderError> {
         let raw = body.to_vec();
         if let Some(compress) = &self.compressor {
@@ -1741,7 +1735,6 @@ impl AnthropicAdapter {
     /// One model POST of `wire` with the credential: an attempt of the driver (and the plain re-send after a refused gzip
     /// body is another), whose handle the response's boundaries are reported on, bound to the permit its write was admitted
     /// under ([`Self::dispatch`]).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn post(&self, call: &ModelCall, wire: &WireRequest, admit: &Admit<'_>) -> Result<(HttpResponse, AttemptHandle, Tail), ProviderError> {
         let (response, attempt, tail) = self.fetch_routed(Route::Model(call), self.request_with(wire, admit.secret), Some(admit)).await?;
         Ok((response, attempt.expect("a model route begins an attempt"), tail))
@@ -1774,7 +1767,6 @@ impl AnthropicAdapter {
     /// `EASYHUB_ANTHROPIC_REQ_GZIP=0` turned compression off; a compression failure sends the body plain. A 400/415 to
     /// the compressed body is drained and the same request sent once plain; when that plain send succeeds,
     /// compression is off for the rest of the process.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn fetch(&self, request: WireRequest) -> Result<HttpResponse, ProviderError> {
         self.fetch_routed(Route::Aux, request, None).await.map(|(response, ..)| response)
     }
@@ -1782,7 +1774,6 @@ impl AnthropicAdapter {
     /// One request of [`Self::fetch`]'s rule, on `route`: a model request is an attempt of the driver (the plain re-send of a
     /// refused gzip body is another), a request that is not one begins none. Each write is admitted by `admit` on its own
     /// ([`Self::dispatch`]): the compressed body after the compression's wait, the plain re-send again at its own moment.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn fetch_routed(
         &self,
         route: Route<'_>,
@@ -1829,7 +1820,6 @@ impl AnthropicAdapter {
     /// admitted here, after every wait that can delay it (compression, lanes, credential refresh are all behind the
     /// caller), immediately before the write; the response comes back bound to that permit. A refusal is the write's error:
     /// nothing is sent. A transport failure settles the permit empty.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn dispatch(
         &self,
         route: Route<'_>,
@@ -1969,7 +1959,6 @@ impl AnthropicAdapter {
 
     /// `issueNonStreamingFallback` (anthropic-api-recovery.mjs:41-64): the request once more without streaming, under
     /// the non-streaming timeout, its whole response as the turn's events.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn non_streaming(
         &self,
         request: &ModelRequest,
@@ -2011,7 +2000,6 @@ impl AnthropicAdapter {
     /// `admit.manifest`, on the credential `admit.secret`, now. Only [`Self::dispatch`] calls it, immediately before the
     /// write, so a replay on another body, credential or moment is judged again. `None`: no owner, or a body with no
     /// transcript marker. A refusal is the write's error: nothing is sent.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn admit(&self, admit: &Admit<'_>) -> Result<Tail, ProviderError> {
         let Some(manifest) = admit.manifest.filter(|m| m.tail.is_some()) else { return Ok(None) };
         let Some(gate) = admit.request.options.tail_gate.clone() else { return Ok(None) };
@@ -2079,7 +2067,6 @@ impl AnthropicAdapter {
     }
 
     /// One `GET /v1/models`: no retry, no credential replay, no cache.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn fetch_listing(&self) -> Result<Vec<u8>, ProviderError> {
         let flavor = self.codec.flavor();
         let secret = self.credentials.current().await?;
@@ -2107,7 +2094,6 @@ impl AnthropicAdapter {
 
     /// The listed models with everything the route's normalizer derives
     /// (family, tier, `latest`, release date, thinking types).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn list_rows(&self) -> Result<Vec<AnthropicModel>, ProviderError> {
         let body = self.fetch_listing().await?;
         parse_listing(&body, self.codec.flavor(), &self.codec.config().caps).map_err(|e| {

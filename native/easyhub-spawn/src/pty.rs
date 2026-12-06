@@ -54,6 +54,7 @@ impl Root {
     #[cfg(unix)]
     pub(crate) fn is_running_unreaped(pid: u32) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // SAFETY: `siginfo_t` is a C POD struct valid when zeroed; `waitid(WEXITED | WNOHANG | WNOWAIT)` inspects the caller-owned unreaped `pid` without reaping it.
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             let queried = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0;
@@ -74,7 +75,9 @@ impl Root {
     pub(crate) fn wait_without_reaping(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         loop {
+            // SAFETY: `siginfo_t` is a C POD struct where all-zero bits are valid.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `self.pid()` is our unreaped child process and `&mut info` is a valid aligned `siginfo_t` out-pointer.
             if unsafe { libc::waitid(libc::P_PID, self.pid() as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) } == 0 {
                 return true;
             }
@@ -128,7 +131,9 @@ mod windows {
         console: Mutex<Option<HPCON>>,
     }
 
+    // SAFETY: `HPCON` is an opaque Win32 pseudo-console handle guarded by `Mutex`.
     unsafe impl Send for Pty {}
+    // SAFETY: Every operation on `HPCON` acquires `self.console` mutex.
     unsafe impl Sync for Pty {}
 
     impl Pty {
@@ -139,6 +144,7 @@ mod windows {
         pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
             match *self.console() {
                 Some(console) => {
+                    // SAFETY: `console` is a live `HPCON` protected by `self.console` mutex until `close()` takes it.
                     let hr = unsafe { ResizePseudoConsole(console, coord(size)) };
                     if hr < 0 {
                         return Err(io::Error::from_raw_os_error(hr & 0xffff));
@@ -155,6 +161,7 @@ mod windows {
             // output to be read, and a `resize` must not wait behind it.
             let console = self.console().take();
             if let Some(console) = console {
+                // SAFETY: `console` was exclusively taken from `self.console` and is closed once here.
                 unsafe { ClosePseudoConsole(console) };
             }
         }
@@ -173,6 +180,7 @@ mod windows {
     fn pipe() -> io::Result<(HANDLE, HANDLE)> {
         let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
         // node-pty's pipes hold 128 KiB each way (`conpty.cc` `createDataServerPipe`); the default is one page.
+        // SAFETY: `&mut read` and `&mut write` are valid aligned `HANDLE` out-pointers and null security attributes use defaults.
         if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 128 * 1024) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -187,6 +195,7 @@ mod windows {
         containment: &Containment,
         abandoned: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<PtyParts> {
+        // SAFETY: Each Win32 pipe and ConPTY handle created here is either closed on error or transferred into an RAII owner (`Pty`, `File`).
         unsafe {
             let (in_read, in_write) = pipe()?;
             let (out_read, out_write) = match pipe() {
@@ -252,6 +261,7 @@ mod unix {
     impl Pty {
         pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
             let ws = winsize(size);
+            // SAFETY: `self.master` is a live PTY master FD and `&ws` points to an initialized `libc::winsize` for `TIOCSWINSZ`.
             if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -277,11 +287,15 @@ mod unix {
         let (mut master, mut slave) = (-1, -1);
         // Apple's openpty takes `*mut` for termios and winsize, Linux's `*const`; `*mut` coerces to both.
         let mut ws = winsize(size);
+        // SAFETY: `&mut master`, `&mut slave`, and `&mut ws` are valid aligned pointers; optional name and termios pointers are null.
         if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `openpty` succeeded and returned newly opened master and slave FDs exclusively owned here.
         let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: `openpty` succeeded and returned a newly opened slave FD exclusively owned here.
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        // SAFETY: `master` is a live FD and `F_SETFD` with `FD_CLOEXEC` takes only scalar arguments.
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         let mut cmd = launch.command(cwd, env);
         cmd.stdin(Stdio::from(slave.try_clone()?));

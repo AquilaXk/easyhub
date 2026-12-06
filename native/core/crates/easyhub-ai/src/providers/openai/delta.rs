@@ -566,8 +566,7 @@ fn strip_request_prefix<'a>(current: &'a [Value], previous: &[Sent]) -> Option<&
 /// `_stripResponseItemsFromHead`: the tail after the previous response's own
 /// items, which must all lead it in order; `Err` carries the mismatch reason
 /// and its diagnostics.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-fn strip_response_items<'a>(tail: &'a [Value], outputs: &[ResponseItem]) -> Result<&'a [Value], (String, OutputMismatch)> {
+fn strip_response_items<'a>(tail: &'a [Value], outputs: &[ResponseItem]) -> Result<&'a [Value], (String, Box<OutputMismatch>)> {
     let mut cursor = 0;
     for output in outputs {
         if cursor < tail.len() && output.matches(&tail[cursor]) {
@@ -587,7 +586,7 @@ fn strip_response_items<'a>(tail: &'a [Value], outputs: &[ResponseItem]) -> Resu
             actual_hash: diagnostic_hash(actual),
             actual_replayed_input_item_count: tail.len(),
         };
-        return Err((format!("response_output_mismatch:{}", output.kind), mismatch));
+        return Err((format!("response_output_mismatch:{}", output.kind), Box::new(mismatch)));
     }
     Ok(&tail[cursor..])
 }
@@ -631,7 +630,7 @@ pub fn compute_with(delta: bool, instructions_with_previous_response: bool, chai
     };
     let outputs = chain.response_items.as_deref().unwrap_or(&[]);
     match strip_response_items(after_previous, outputs) {
-        Err((reason, mismatch)) => Framed { output_mismatch: Some(mismatch), ..full(body, &reason) },
+        Err((reason, mismatch)) => Framed { output_mismatch: Some(*mismatch), ..full(body, &reason) },
         Ok(tail) => Framed {
             mode: Mode::Delta,
             reason: None,

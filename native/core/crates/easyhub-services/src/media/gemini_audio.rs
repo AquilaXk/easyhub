@@ -36,7 +36,6 @@ fn is_music(model: &str) -> bool {
 }
 
 /// Speaks or composes `prompt` with `model`; a speech model takes `options.voice`.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_audio(
     http: &dyn JsonPost,
     key: &str,

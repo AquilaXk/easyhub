@@ -1136,7 +1136,7 @@ async fn a_streamed_read_the_batch_answers_unrun_keeps_the_batch_s_answer() {
             let failure = task.await.unwrap().expect_err("aborted");
             assert!(matches!(failure.error, AgentError::Aborted));
             easyhub_agent::interrupt::finalize_interrupted_turn(easyhub_agent::interrupt::Interrupted {
-                transcript: failure.transcript,
+                transcript: failure.into_inner().transcript,
                 current_user_text: "go".into(),
                 response_started: true,
                 partial_assistant: String::new(),
@@ -1302,7 +1302,7 @@ async fn a_history_that_shrank_since_the_last_send_is_traced_and_refused_before_
     assert!(breaks.is_empty(), "the first send has nothing to compare with");
     let guard = ended.unwrap_or_else(|f| panic!("{}", f.error)).carry.prefix_guard;
     let (ended, breaks, sent) = guarded("m", vec![], vec![system("rules"), AgentMessage::user("one")], guard, reply()).await;
-    assert!(matches!(ended.err().map(|f| f.error), Some(AgentError::PrefixMutation(_))));
+    assert!(matches!(ended.err().map(|f| f.into_inner().error), Some(AgentError::PrefixMutation(_))));
     assert_eq!(sent, 0);
     assert_eq!((breaks[0]["classification"].as_str(), breaks[0]["reason"].as_str()), (Some("unexpected"), Some("history_shrink")));
 }

@@ -129,6 +129,7 @@ fn stop_wait_hint() -> u32 {
 pub fn run() -> i32 {
     let mut name = wide(paths::SERVICE_NAME);
     let table = [SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_mut_ptr()), lpServiceProc: Some(service_main) }, SERVICE_TABLE_ENTRYW::default()];
+    // SAFETY: `table` is NUL-terminated by `SERVICE_TABLE_ENTRYW::default()` and `name` outlives `StartServiceCtrlDispatcherW`.
     match unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } {
         Ok(()) => 0,
         Err(error) => {
@@ -169,6 +170,7 @@ fn report_status(state: SERVICE_STATUS_CURRENT_STATE, controls: u32, wait_hint: 
         dwCheckPoint: checkpoint,
         dwWaitHint: wait_hint,
     };
+    // SAFETY: `handle` is the valid `SERVICE_STATUS_HANDLE` registered in `service_main` and `status` is a valid `SERVICE_STATUS`.
     unsafe {
         let _ = SetServiceStatus(handle, &status);
     }
@@ -177,12 +179,15 @@ fn report_status(state: SERVICE_STATUS_CURRENT_STATE, controls: u32, wait_hint: 
 fn wake() {
     let raw = WAKE_EVENT.load(Ordering::SeqCst);
     if raw != 0 {
+        // SAFETY: `WAKE_EVENT` stores the valid event handle created in `service_main` for the service's lifetime.
         unsafe {
             let _ = SetEvent(HANDLE(raw as *mut core::ffi::c_void));
         }
     }
 }
 
+/// # Safety
+/// Invoked by the Windows Service Control Manager following the `LPHANDLER_FUNCTION_EX` ABI contract.
 unsafe extern "system" fn control_handler(control: u32, event_type: u32, _event_data: *mut core::ffi::c_void, _context: *mut core::ffi::c_void) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
@@ -208,6 +213,8 @@ unsafe extern "system" fn control_handler(control: u32, event_type: u32, _event_
     0 // NO_ERROR
 }
 
+/// # Safety
+/// Invoked by the Windows Service Control Manager following the `LPSERVICE_MAIN_FUNCTIONW` ABI contract.
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let name = wide(paths::SERVICE_NAME);
     let handle = match RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(control_handler), None) {
@@ -285,6 +292,7 @@ fn session_allowed(active: u32, installing_sid: &str) -> bool {
 
 fn process_alive(process: &OwnedHandle) -> bool {
     let mut code = 0u32;
+    // SAFETY: `process` owns a valid process handle and `code` is a valid out-pointer.
     unsafe { GetExitCodeProcess(process.get(), &mut code).is_ok() && code == STILL_ACTIVE }
 }
 
@@ -310,6 +318,7 @@ fn launch_helper(session: u32) -> Result<Helper, String> {
 
 fn exit_code(process: &OwnedHandle) -> Option<u32> {
     let mut code = 0u32;
+    // SAFETY: `process` owns a valid process handle and `code` is a valid out-pointer.
     unsafe { GetExitCodeProcess(process.get(), &mut code) }.ok().map(|()| code)
 }
 
@@ -340,6 +349,7 @@ pub fn software_sas_generation() -> Result<Option<u32>, String> {
     let value = wide(SOFTWARE_SAS_POLICY_VALUE);
     let mut data = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `key` and `value` are NUL-terminated UTF-16 strings; `data` and `size` match `RRF_RT_REG_DWORD` (4 bytes).
     let status = unsafe {
         registry::RegGetValueW(
             hkey_local_machine(),
@@ -361,6 +371,7 @@ pub fn software_sas_generation() -> Result<Option<u32>, String> {
 fn set_software_sas_generation(data: u32) -> Result<(), String> {
     let key = wide(SOFTWARE_SAS_POLICY_KEY);
     let value = wide(SOFTWARE_SAS_POLICY_VALUE);
+    // SAFETY: `key` and `value` are NUL-terminated UTF-16 strings and `data` is a 4-byte `REG_DWORD`.
     let status = unsafe {
         registry::RegSetKeyValueW(
             hkey_local_machine(),
@@ -377,6 +388,7 @@ fn set_software_sas_generation(data: u32) -> Result<(), String> {
 fn delete_software_sas_generation() -> Result<(), String> {
     let key = wide(SOFTWARE_SAS_POLICY_KEY);
     let value = wide(SOFTWARE_SAS_POLICY_VALUE);
+    // SAFETY: `key` and `value` are NUL-terminated UTF-16 strings passed to `RegDeleteKeyValueW` under `HKEY_LOCAL_MACHINE`.
     let status = unsafe { registry::RegDeleteKeyValueW(hkey_local_machine(), PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr())) };
     if status == 0 || status == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(format!("removing {SOFTWARE_SAS_POLICY_VALUE} failed ({status})")) }
 }
@@ -390,6 +402,7 @@ fn delete_software_sas_generation() -> Result<(), String> {
 /// only (`LOAD_LIBRARY_SEARCH_SYSTEM32`) and released afterwards.
 fn send_sas_in_session(session: u32) -> Result<(), String> {
     let token = launch::session_token(session, TokenImpersonation).map_err(|error| format!("session token: {error}"))?;
+    // SAFETY: `sas.dll` is loaded strictly from System32, `SendSAS` has documented signature `VOID WINAPI SendSAS(BOOL)`, `SetThreadToken` is paired with `RevertToSelf`, and `module` is freed before return.
     unsafe {
         let module = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(|error| format!("sas.dll unavailable: {error}"))?;
         let result = match GetProcAddress(module, s!("SendSAS")) {
@@ -509,6 +522,7 @@ fn stop_helper(helper: Helper, reason: &str) {
         (true, true) => log::event("service", &format!("helper in session {session} released input and exited ({reason})")),
         (false, true) => log::event("service", &format!("helper in session {session} exited without acknowledging ({reason})")),
         (_, false) => {
+            // SAFETY: `helper.process` is a valid process handle owned by `helper`.
             unsafe {
                 let _ = TerminateProcess(helper.process.get(), 0);
             }
@@ -541,6 +555,7 @@ fn monitor_loop(event: HANDLE, installing_sid: Option<&str>) -> Option<u32> {
     let mut failure = None;
 
     while !STOP.load(Ordering::SeqCst) {
+        // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers and returns a plain session id.
         let active = unsafe { WTSGetActiveConsoleSessionId() };
         let has_session = active != NO_ACTIVE_SESSION && active != 0;
         let allowed = has_session && installing_sid.is_some_and(|sid| session_allowed(active, sid));
@@ -585,6 +600,7 @@ fn monitor_loop(event: HANDLE, installing_sid: Option<&str>) -> Option<u32> {
         if let Some(running) = helper.as_ref() {
             handles.push(if running.bootstrap.is_some() { running.channel.armed_handle() } else { running.channel.sas_handle() });
         }
+        // SAFETY: `handles` holds valid waitable event handles alive for the wait duration.
         let woke = unsafe { WaitForMultipleObjects(&handles, false, POLL_INTERVAL.as_millis() as u32) };
         if LOCK_CHANGED.swap(false, Ordering::SeqCst) {
             if let Some(running) = helper.as_ref() {

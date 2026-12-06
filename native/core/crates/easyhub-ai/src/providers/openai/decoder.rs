@@ -6,7 +6,6 @@
 
 // `ProviderError` is the frozen `WireDecoder` error type; the helpers below
 // return it unboxed so it reaches the trait methods without conversion.
-#![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
 use std::collections::HashSet;

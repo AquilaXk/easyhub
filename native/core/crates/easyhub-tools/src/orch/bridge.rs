@@ -290,7 +290,6 @@ fn fits(page: &Page<'_>) -> bool {
 /// `load_tool` as the session runs it: off the bridge, the catalog's load; on it, the page, and
 /// when the page carried MCP instruction text, the record that the session was told it (only the
 /// servers of the entries that made the page).
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 pub async fn load(catalog: &dyn CatalogView, thread: &ThreadId, args: &Value) -> Result<String, ToolError> {
     catalog.refresh(thread).await;
     // A name the catalog does not hold yet may belong to a server still in its handshake: wait for that connect before
@@ -329,7 +328,6 @@ fn invalid_continuation() -> ToolError {
 }
 
 /// The `names` argument, once the call is known to hold nothing else.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn names_argument(args: &Value) -> Result<Value, ToolError> {
     let Some(object) = args.as_object() else {
         return Err(bridge_error("INVALID_ARGUMENTS", format!("load_tool requires an arguments object.{SYNTAX_HINT}")));
@@ -343,7 +341,6 @@ fn names_argument(args: &Value) -> Result<Value, ToolError> {
 }
 
 /// The continuation token `names` carries, which must stand alone.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn continuation_in(raw: &Value) -> Result<Option<Continuation>, ToolError> {
     let strings: Vec<&str> = match raw {
         Value::String(s) => vec![s.as_str()],
@@ -375,7 +372,6 @@ struct Selection {
 
 /// A continuation names its tools again; a request names them by exact name, alias, MCP server
 /// or, failing those, keyword.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn select_targets(
     catalog: &dyn CatalogView,
     thread: &ThreadId,
@@ -508,7 +504,6 @@ pub fn describe_inline(docs: &[ToolDoc]) -> Option<(String, Vec<String>)> {
 }
 
 /// `load_tool`: describes tools by exact name (or keyword), paging long definitions.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 pub fn describe(catalog: &dyn CatalogView, thread: &ThreadId, args: &Value) -> Result<String, ToolError> {
     let raw = names_argument(args)?;
     let continuation = continuation_in(&raw)?;
@@ -518,7 +513,6 @@ pub fn describe(catalog: &dyn CatalogView, thread: &ThreadId, args: &Value) -> R
 }
 
 /// The page of definitions that fits the budget, split inside a document when one alone does not.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn page_of(
     catalog: &dyn CatalogView,
     thread: &ThreadId,
@@ -750,7 +744,6 @@ impl CallTool {
     /// `resolveExecutionToolCall`: the target a wire call stands for and its arguments. A
     /// malformed call, or one naming no tool of this session, is answered with the bridge error
     /// and never executed.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     fn project_call(&self, thread: &ThreadId, args: &JsonValue) -> Result<(String, JsonValue), ToolError> {
         let Some(object) = args.as_object() else {
             return Err(bridge_error("INVALID_ARGUMENTS", "call_tool requires {name, arguments}."));

@@ -232,14 +232,13 @@ impl ModelProxyService {
 
     /// `admitPayload`: a payload past one call's bound is refused as too large, one that would take the data held past the
     /// in-flight bound as busy. The check and the claim of the share are one step.
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
-    fn admit(&self, chars: usize) -> Result<Held<'_>, w::ProxyFailure> {
+    fn admit(&self, chars: usize) -> Result<Held<'_>, Box<w::ProxyFailure>> {
         if chars > self.bounds.max_request {
-            return Err(request_too_large());
+            return Err(Box::new(request_too_large()));
         }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if *held + chars > self.bounds.max_inflight {
-            return Err(busy());
+            return Err(Box::new(busy()));
         }
         *held += chars;
         Ok(Held { service: self, chars })
@@ -258,7 +257,7 @@ impl ModelProxyService {
     ) -> w::ProxyAnswer {
         let _held = match self.admit(chars) {
             Ok(held) => held,
-            Err(failure) => return w::ProxyAnswer::Failed { failure },
+            Err(failure) => return w::ProxyAnswer::Failed { failure: *failure },
         };
         self.runs.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), cancel.clone());
         let ran = self.runner.run(call, allowed, events, &cancel).await;
@@ -270,7 +269,7 @@ impl ModelProxyService {
                 if cancel.is_cancelled() && self.closing.load(Ordering::SeqCst) {
                     failure.message = APP_CLOSING.into();
                 }
-                w::ProxyAnswer::Failed { failure }
+                w::ProxyAnswer::Failed { failure: *failure }
             }
         }
     }

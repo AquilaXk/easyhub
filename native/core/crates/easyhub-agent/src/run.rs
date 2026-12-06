@@ -417,8 +417,13 @@ impl std::error::Error for AgentError {}
 
 /// A run that ended with an error: the transcript as it stands and every
 /// answer the turn went on past, for whoever reports the failure.
+/// Boxed so `Result<RunOutput, RunFailure>` carries a single pointer in `Err`.
 #[derive(Debug)]
-pub struct RunFailure {
+pub struct RunFailure(Box<RunFailureFields>);
+
+/// Fields of [`RunFailure`].
+#[derive(Debug)]
+pub struct RunFailureFields {
     pub error: AgentError,
     pub carried_report: String,
     pub transcript: Vec<AgentMessage>,
@@ -427,6 +432,26 @@ pub struct RunFailure {
     pub provider: String,
     /// Fallbacks skipped before the failure surfaced.
     pub skipped_fallbacks: Vec<easyhub_protocol::SkippedFallback>,
+}
+
+impl RunFailure {
+    pub fn into_inner(self) -> RunFailureFields {
+        *self.0
+    }
+}
+
+impl std::ops::Deref for RunFailure {
+    type Target = RunFailureFields;
+
+    fn deref(&self) -> &RunFailureFields {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RunFailure {
+    fn deref_mut(&mut self) -> &mut RunFailureFields {
+        &mut self.0
+    }
 }
 
 /// The ask result: the terminal response plus the loop's aggregate usage.
@@ -833,7 +858,6 @@ impl Run {
     }
 
     /// The loop. Completion, cancellation and terminal failures end it.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured provider/tool/run failure by value without boxing or changing this API")]
     pub async fn run(mut self) -> Result<RunOutput, RunFailure> {
         // An explicit request asks for a current answer: the account pool re-measures quota it recorded as exhausted
         // instead of refusing from the old reading, once per loop entry and not per provider round.
@@ -842,14 +866,14 @@ impl Run {
         self.emit(RunEvent::TurnEffort(seeded));
         match self.drive_boxed().await {
             Ok(()) => Ok(self.finish()),
-            Err(error) => Err(RunFailure {
+            Err(error) => Err(RunFailure(Box::new(RunFailureFields {
                 error,
                 carried_report: self.no_tool.ended_report(),
                 provider: self.provider.id().as_str().to_owned(),
                 transcript: self.messages,
                 carry: self.carry,
                 skipped_fallbacks: self.skipped_fallbacks,
-            }),
+            }))),
         }
     }
 

@@ -286,7 +286,6 @@ fn mark_latest(rows: &mut [Map<String, Value>]) {
 
 impl GrokListing {
     /// One credential read for both catalogs: two concurrent refreshes would rotate the same refresh token twice.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn header(&self) -> Result<(String, String), ProviderError> {
         self.credential.header().await?.ok_or_else(|| malformed("has no credential to list models with"))
     }
@@ -299,7 +298,6 @@ impl GrokListing {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn list_with(&self, header: (String, String)) -> Result<Vec<ModelRecord>, ProviderError> {
         let bearer = vec![header];
         let mut proxy_headers = bearer.clone();

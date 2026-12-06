@@ -1366,17 +1366,16 @@ impl ProxyRunner {
     /// `modelProxy/run`: one call of a server core, on this PC's provider of the same name. `allowed` is the
     /// list the asking host may use (`ModelProxyRunParams::allowed_providers`); a provider outside it is neither
     /// named in the config answer nor reachable by any call.
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
     pub async fn run(
         &self,
         call: w::ProxyCall,
         allowed: Option<&[String]>,
         events: &dyn ProxyEvents,
         cancel: &CancellationToken,
-    ) -> Result<w::ProxyAnswer, w::ProxyFailure> {
+    ) -> Result<w::ProxyAnswer, Box<w::ProxyFailure>> {
         // A call given up reads nothing of this PC's (`signal.throwIfAborted()`, model-proxy-host.ts `execute`).
         if cancel.is_cancelled() {
-            return Err(cancelled_failure());
+            return Err(Box::new(cancelled_failure()));
         }
         // "Restricted to the provider the daemon named": checked before the provider is looked up (host.ts:713).
         if let w::ProxyCall::QuotaUsable { provider, .. }
@@ -1387,11 +1386,11 @@ impl ProxyRunner {
             && !provider.is_empty()
             && !allows(allowed, provider)
         {
-            return Err(not_allowed(provider));
+            return Err(Box::new(not_allowed(provider)));
         }
         match call {
             w::ProxyCall::ProviderConfig => {
-                let (mut providers, ready) = self.config.public().await.map_err(plain_failure)?;
+                let (mut providers, ready) = self.config.public().await.map_err(|e| Box::new(plain_failure(e)))?;
                 // `publicProviderConfig`: a provider the server may not use is not even named to it.
                 providers.retain(|(name, _)| allows(allowed, name));
                 Ok(w::ProxyAnswer::ProviderConfig { providers, ready: Some(ready) })
@@ -1399,16 +1398,16 @@ impl ProxyRunner {
             w::ProxyCall::QuotaUsable { provider, model } => {
                 self.adapter(&provider).await?;
                 if cancel.is_cancelled() {
-                    return Err(cancelled_failure());
+                    return Err(Box::new(cancelled_failure()));
                 }
-                Ok(w::ProxyAnswer::Usable { usable: self.quota.usable(&provider, &model).await.map_err(plain_failure)? })
+                Ok(w::ProxyAnswer::Usable { usable: self.quota.usable(&provider, &model).await.map_err(|e| Box::new(plain_failure(e)))? })
             }
             w::ProxyCall::ResolveWireRoute { provider, model, context } => {
                 let adapter = self.adapter(&provider).await?;
                 if cancel.is_cancelled() {
-                    return Err(cancelled_failure());
+                    return Err(Box::new(cancelled_failure()));
                 }
-                let route = self.wire.route(adapter.as_ref(), &model, context).await.map_err(|e| failure_out(&e, w::ProxyOutcome::Provider))?;
+                let route = self.wire.route(adapter.as_ref(), &model, context).await.map_err(|e| Box::new(failure_out(&e, w::ProxyOutcome::Provider)))?;
                 Ok(w::ProxyAnswer::Route { route })
             }
             w::ProxyCall::ListModels { provider, refresh } => self.models_answer(&provider, refresh).await,
@@ -1417,19 +1416,18 @@ impl ProxyRunner {
             // A session's transcript: each POST is judged by its owner, asked over the call's own link.
             w::ProxyCall::SessionSend { provider, request } => {
                 let Some(owner) = events.owner() else {
-                    return Err(refusal(
+                    return Err(Box::new(refusal(
                         "MODEL_PROXY_SESSION_UNSUPPORTED",
                         "The app on your PC is too old to send this request; update the app on your PC.".to_owned(),
                         p::ErrorKind::InvalidRequest,
-                    ));
+                    )));
                 };
                 self.send(&provider, request, Some(owner), events, cancel).await
             }
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
-    async fn models_answer(&self, provider: &str, refresh: bool) -> Result<w::ProxyAnswer, w::ProxyFailure> {
+    async fn models_answer(&self, provider: &str, refresh: bool) -> Result<w::ProxyAnswer, Box<w::ProxyFailure>> {
         let adapter = self.adapter(provider).await?;
         if refresh {
             self.catalog.refresh().await;
@@ -1457,7 +1455,6 @@ impl ProxyRunner {
 
     /// One send of the server's `request` on this PC's provider `provider`, with every attempt's events. `owner`: the
     /// session that owns the request's transcript judges each POST (no owner: nothing judges it).
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
     async fn send(
         &self,
         provider: &str,
@@ -1465,11 +1462,11 @@ impl ProxyRunner {
         owner: Option<Arc<OwnerLink>>,
         events: &dyn ProxyEvents,
         cancel: &CancellationToken,
-    ) -> Result<w::ProxyAnswer, w::ProxyFailure> {
+    ) -> Result<w::ProxyAnswer, Box<w::ProxyFailure>> {
         let provider = provider.to_owned();
         let adapter = self.adapter(&provider).await?;
         let forked = request.options.forked_transport_scope;
-        let mut request = request_in(*request).map_err(|e| refusal("MODEL_PROXY_REQUEST_INVALID", e.0, p::ErrorKind::InvalidRequest))?;
+        let mut request = request_in(*request).map_err(|e| Box::new(refusal("MODEL_PROXY_REQUEST_INVALID", e.0, p::ErrorKind::InvalidRequest)))?;
         // The owner's book is the one that judges: the generation and the purpose are the owner's, never stamped here.
         request.options.tail_gate = owner.map(|owner| TailGateHandle(Arc::new(RemoteGate(owner))));
         // A request the server forked from a session gets a scope allocated here (`forkTransportScope(sessionId || name,
@@ -1493,24 +1490,22 @@ impl ProxyRunner {
         sink.flush_excluded();
         match sent {
             Ok(attempts) => Ok(w::ProxyAnswer::Sent { attempts }),
-            Err(SendError::Provider(e)) => Err(failure_out(&e, w::ProxyOutcome::Provider)),
-            Err(SendError::Exhausted(e)) => Err(failure_out(&e, w::ProxyOutcome::Exhausted)),
-            Err(SendError::Fallback { model, last }) => Err(failure_out(&last, w::ProxyOutcome::Fallback { model })),
+            Err(SendError::Provider(e)) => Err(Box::new(failure_out(&e, w::ProxyOutcome::Provider))),
+            Err(SendError::Exhausted(e)) => Err(Box::new(failure_out(&e, w::ProxyOutcome::Exhausted))),
+            Err(SendError::Fallback { model, last }) => Err(Box::new(failure_out(&last, w::ProxyOutcome::Fallback { model }))),
             Err(SendError::Admission(e)) => {
                 let mut error = p::ProviderError::new(p::ErrorKind::Transient, p::DeliveryState::NotSent);
                 error.message = e.to_string();
-                Err(failure_out(&error, w::ProxyOutcome::Admission))
+                Err(Box::new(failure_out(&error, w::ProxyOutcome::Admission)))
             }
-            Err(SendError::Cancelled) => Err(cancelled_failure()),
+            Err(SendError::Cancelled) => Err(Box::new(cancelled_failure())),
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
-    async fn adapter(&self, name: &str) -> Result<Arc<dyn p::ProviderAdapter>, w::ProxyFailure> {
-        self.providers
-            .adapter(name)
-            .await
-            .ok_or_else(|| refusal("MODEL_PROXY_PROVIDER_UNAVAILABLE", format!("Provider \"{name}\" is not enabled on this PC."), p::ErrorKind::InvalidRequest))
+    async fn adapter(&self, name: &str) -> Result<Arc<dyn p::ProviderAdapter>, Box<w::ProxyFailure>> {
+        self.providers.adapter(name).await.ok_or_else(|| {
+            Box::new(refusal("MODEL_PROXY_PROVIDER_UNAVAILABLE", format!("Provider \"{name}\" is not enabled on this PC."), p::ErrorKind::InvalidRequest))
+        })
     }
 }
 
@@ -1543,7 +1538,6 @@ fn execution_error(error: ProxyError) -> SendError {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
 async fn session_exchange(
     transport: &dyn ModelProxyTransport,
     call: Value,
@@ -1589,7 +1583,6 @@ async fn session_exchange(
 /// A request with a `tail_gate` goes as a session send: the PC asks before each POST and this end
 /// judges it on the session's book; the PC sends only what was admitted, and a refusal is the
 /// call's failure. Any other request goes out unjudged.
-#[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
 pub async fn remote_send(
     transport: &dyn ModelProxyTransport,
     attachments: &dyn AttachmentReader,
@@ -1671,7 +1664,6 @@ impl ProxyListing {
         self.budgets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(model).copied()
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
     async fn ask(&self, refresh: bool) -> Result<p::ListedRoster, p::ProviderError> {
         let call = serde_json::to_value(w::ProxyCall::ListModels { provider: self.provider.clone(), refresh })
             .map_err(|e| transient(&e.to_string(), p::DeliveryState::NotSent))?;
@@ -1706,7 +1698,6 @@ impl ProxyListing {
 
 /// One call of the PC that streams nothing (a listing, a wire route): its answer, or its failure as the provider error it
 /// stands for.
-#[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
 pub(super) async fn ask_pc(transport: &dyn ModelProxyTransport, call: Value) -> Result<Value, p::ProviderError> {
     let mut ignore = |_: Value| {};
     transport.execute(call, &mut ignore, &CancellationToken::new()).await.map_err(|e| match execution_error(e) {

@@ -146,7 +146,6 @@ fn row_under(root: &std::path::Path, entry: DirEntry, ordinal: usize) -> Row {
 /// noise directory, the directory itself listed), as a broad search: it takes its turn on the broad-search gate. `None`
 /// when the request was refused or ran past its budget, or the inventory was cut at the row cap: Node's own walk then
 /// answers.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn native_rows(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>) -> Result<Option<Rows>, ToolError> {
     let Walk { depth, hidden, include_noise, kind, .. } = *walk;
     let root = abs.as_path();
@@ -255,7 +254,6 @@ struct Walk<'a> {
 
 /// `collectListRows`: the native inventory when it can serve a deep list, else a depth-first walk of the folder, cut at
 /// 50,000 rows or 20 s.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn collect_rows(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>) -> Result<Rows, ToolError> {
     let Walk { raw, depth, hidden, include_noise, kind } = *walk;
     if depth > 1
@@ -443,7 +441,6 @@ async fn meta_suffix(
 /// `coerceIntegerString`): null is absent; a number must be a finite integer; a numeric string (`-?\d+(\.\d+)?`, trimmed,
 /// integral) is its number; a negative value, a fraction and any other type are refused, with the guard's wording
 /// (`head_limit` is worded `limit`, the name the model sees).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn guarded_int(args: &JsonValue, key: &str) -> Result<Option<u64>, ToolError> {
     let Some(raw) = args.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
     let coerced = match raw {
@@ -496,7 +493,6 @@ fn not_a_directory(abs: &AbsPath) -> ToolError {
 }
 
 /// Reads every row's metadata, [`STATS_AHEAD`] at a time; whether any row had none.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn stat_rows(ctx: &ToolContext, rows: &mut [Row]) -> Result<bool, ToolError> {
     use futures::StreamExt as _;
     guarded(ctx, "list", async {
@@ -912,7 +908,6 @@ impl NameMatch {
 /// Node `statPathsForMtime(candidates, …, 64, { deadlineMs: FIND_STAT_DEADLINE_MS })`: 64 stats at a time, each bounded by
 /// the metadata deadline; one that fails or does not answer in time is listed with `-`, or left out when a size, type or
 /// date filter needs its metadata. Returns the rows, how many had no metadata, and whether the answer is cache-safe.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn stat_candidates(ctx: &ToolContext, entries: Vec<DirEntry>, filter: &FindFilter, cache_safe: bool) -> Result<(Vec<FoundRow>, usize, bool), ToolError> {
     use futures::StreamExt as _;
     guarded(ctx, "list", async {
@@ -1012,14 +1007,12 @@ fn invalid_window(field: &str, value: &JsonValue) -> ToolError {
 }
 
 /// The `offset` argument: a non-negative integer, 0 when absent.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn page_offset(args: &JsonValue) -> Result<usize, ToolError> {
     Ok(guarded_int(args, "offset")?.map_or(0, |n| n as usize))
 }
 
 /// The `head_limit` argument: `limit` is its short spelling, and `head_limit` wins when it is given (a null counts as not
 /// given: `dropUndefinedArgs` removes it first).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn head_limit(args: &JsonValue) -> Result<Option<u64>, ToolError> {
     let spelling = if args.get("head_limit").is_some_and(|v| !v.is_null()) { "head_limit" } else { "limit" };
     guarded_int(args, spelling)
@@ -1048,7 +1041,6 @@ fn ranked_page<T>(rows: &mut [T], offset: usize, limit: usize, mut compare: impl
 /// inventory under the static base (`--files --directories --no-ignore`, the noise-tree excludes, `--iglob` of the rest),
 /// filtered by the name (a glob when it holds a wildcard, else a case-insensitive substring), the type, the size and the
 /// modified window, sorted (newest first unless `sort` says otherwise) and paged.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn find_files(ctx: &ToolContext, args: &JsonValue) -> ToolOutcome {
     let raw = super::common::optional_path_arg(args, "path", |got| format!("Error: list arg \"path\" must be string (got {got})"))?.unwrap_or(".");
     let mut input = raw.to_owned();
@@ -1165,7 +1157,6 @@ fn tree_level(mut entries: Vec<DirEntry>, prefix: String) -> TreeLevel {
 
 /// The tree's branch lines, the readdir warnings and the count of noise entries left out, gathered depth-first until
 /// `gather_cap` lines are in (no stop when `limit` is 0).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn walk_tree(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>, limit: u64, gather_cap: usize) -> Result<(Vec<String>, Vec<String>, usize), ToolError> {
     let Walk { raw, depth, hidden, include_noise, .. } = *walk;
     let root = match guarded(ctx, "list", ctx.files.list_dir(ctx.io.interactive, abs.clone())).await? {
@@ -1204,7 +1195,6 @@ async fn walk_tree(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>, limit: u64
 
 /// `executeTreeTool`: `mode: "tree"`, the folder as indented branch lines, directories first, to `depth` (default 3, at most
 /// 6), paged by `offset` and `head_limit` (default 200).
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn tree_list(ctx: &ToolContext, args: &JsonValue) -> ToolOutcome {
     let raw = super::common::optional_path_arg(args, "path", |got| format!("Error: list arg \"path\" must be string (got {got})"))?.unwrap_or(".");
     let depth = clamped_depth(args, 3, 6);

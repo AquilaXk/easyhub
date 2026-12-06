@@ -28,7 +28,6 @@ fn invalid_file() -> ToolError {
 }
 
 /// `result.image`: a jpeg or png within the image limit.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured tool error by value, as the other browser reply mappings do")]
 pub fn image_part(image: &Map<String, Value>) -> Result<Option<ToolPart>, ToolError> {
     let mime = image.get("mimeType").and_then(Value::as_str).unwrap_or_default();
     let data = image.get("data").and_then(Value::as_str).unwrap_or_default();
@@ -53,7 +52,6 @@ fn screenshot_image(mime: String, bytes: Vec<u8>) -> ToolPart {
     ToolPart::Image { mime, data: ImageData::Bytes(bytes), width: None, height: None }
 }
 
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured tool error by value")]
 pub(super) fn screenshot_part(image: ReplyImage) -> Result<Option<ToolPart>, ToolError> {
     if image.bytes.is_empty() || image.mime_type.is_empty() {
         return Ok(None);
@@ -89,7 +87,6 @@ fn retract_attached(text: &mut String, name: &str) {
 
 /// `result.file`: an attached download as the part its kind is, appended to `parts`; a binary one adds only its note and takes the
 /// reply's "Attached" sentence back in `text`, so the text never says more than was done.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured tool error by value, as the other browser reply mappings do")]
 pub fn file_parts(file: &Map<String, Value>, text: &mut String, parts: &mut Vec<ToolPart>) -> Result<(), ToolError> {
     let mime = file.get("mimeType").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("application/octet-stream");
     let name = file.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or("download");

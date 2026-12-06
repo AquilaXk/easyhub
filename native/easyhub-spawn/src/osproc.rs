@@ -36,6 +36,7 @@ impl OsSignals {
             Signal::Term => libc::SIGTERM,
             Signal::Kill => libc::SIGKILL,
         };
+        // SAFETY: `kill` takes scalar process/group ID and signal number; ESRCH/EPERM are handled via `last_os_error`.
         let sent = unsafe { libc::kill(target, raw) } == 0;
         // `groupAlive` / `isAlive`: a refusal means something is there, only ESRCH means nothing is.
         sent || (signal == Signal::Probe && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
@@ -87,6 +88,7 @@ fn signal_checked(target: &Identity, signal: libc::c_int) -> Signalled {
     if let Err(unseen) = still_seen(target) {
         return unseen;
     }
+    // SAFETY: `still_seen` just revalidated `target.pid`'s identity; `libc::kill` takes only scalar arguments.
     if unsafe { libc::kill(target.pid as libc::pid_t, signal) } == 0 { Signalled::Sent } else { undelivered(&io::Error::last_os_error()) }
 }
 
@@ -180,10 +182,12 @@ mod sys {
     }
 
     fn pidfd_open(pid: u32) -> Result<OwnedFd, i32> {
+        // SAFETY: `SYS_pidfd_open` takes scalar `pid` and flags `0` and returns a new FD or `-1`.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
         }
+        // SAFETY: `fd >= 0` is a newly created file descriptor exclusively owned by this function.
         Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
     }
 
@@ -204,6 +208,7 @@ mod sys {
             return unseen;
         }
         // A recycled numeric PID cannot redirect this signal after the check.
+        // SAFETY: `fd` is a live pidfd owned by this scope and `siginfo` is explicitly null as permitted by `pidfd_send_signal`.
         if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) } == 0 {
             Signalled::Sent
         } else {
@@ -233,6 +238,7 @@ mod sys {
     impl Drop for Cancel {
         fn drop(&mut self) {
             let one = 1u64.to_ne_bytes();
+            // SAFETY: `self.0` is a live `eventfd` and `one` is an 8-byte aligned buffer matching `one.len()`.
             unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
         }
     }
@@ -243,10 +249,12 @@ mod sys {
         if pidfd_supported() != Some(true) {
             return false;
         }
+        // SAFETY: `eventfd(0, EFD_CLOEXEC)` takes only scalar flags and returns a new FD or `-1`.
         let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
         if raw < 0 {
             return false;
         }
+        // SAFETY: `raw >= 0` is a newly created file descriptor exclusively owned by this `Arc<OwnedFd>`.
         let cancel = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
         let (done, finished) = tokio::sync::oneshot::channel();
         let waiter_fd = Arc::clone(&cancel);
@@ -282,6 +290,7 @@ mod sys {
             open.push(fd);
         }
         loop {
+            // SAFETY: `fds` is a valid mutable slice of `pollfd` structs of length `fds.len()` and all referenced FDs stay alive in `open`/`cancel`.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
             if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -376,6 +385,7 @@ mod sys {
     }
 
     pub(super) fn table() -> io::Result<Table> {
+        // SAFETY: Passing null buffer and size 0 to `proc_listallpids` queries the current process count.
         let wanted = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
         if wanted <= 0 {
             return Err(io::Error::last_os_error());
@@ -383,6 +393,7 @@ mod sys {
         // Room for processes that started since the count.
         let mut pids = vec![0 as libc::pid_t; wanted as usize + 64];
         let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: `pids` has `bytes` writable bytes matching the size argument passed to `proc_listallpids`.
         let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
         if got <= 0 {
             return Err(io::Error::last_os_error());

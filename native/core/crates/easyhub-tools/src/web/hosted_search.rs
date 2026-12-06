@@ -182,7 +182,7 @@ pub struct AcpSearchError {
     pub kind: AcpSearchErrorKind,
     pub message: String,
     /// Usage reported before failure or cancellation, if any.
-    pub usage: Option<Usage>,
+    pub usage: Option<Box<Usage>>,
     pub input_excludes_cache: bool,
 }
 
@@ -216,7 +216,7 @@ impl AcpSearchError {
     }
 
     pub fn with_usage(mut self, usage: Option<Usage>, input_excludes_cache: bool) -> Self {
-        self.usage = usage;
+        self.usage = usage.map(Box::new);
         self.input_excludes_cache = input_excludes_cache;
         self
     }

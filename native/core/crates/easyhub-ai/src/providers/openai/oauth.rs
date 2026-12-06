@@ -6,8 +6,6 @@
 //! replaces the stored pair if the file still holds the pair it read, so
 //! another process's newer login is never overwritten.
 
-#![allow(clippy::result_large_err, reason = "the frozen provider error type is returned unboxed")]
-
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;

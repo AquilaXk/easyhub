@@ -107,7 +107,6 @@ pub fn gemini_image_request_body(prompt: &str, options: &Value, references: &[Im
 /// Last non-thought inline image among a candidate's parts, with non-thought text kept as
 /// `revised_prompt`. A safety finish reason or text-only refusal surfaces as such and is never
 /// retried.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub(super) fn pick_gemini_image_part_with_finish(
     parts: &[Value],
     label: &str,
@@ -143,7 +142,6 @@ pub(super) fn pick_gemini_image_part_with_finish(
 }
 
 /// Last non-thought inline image among a candidate's parts.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub fn pick_gemini_image_part(parts: &[Value], label: &str, failure: Option<String>, usage: Option<Value>) -> Result<GeneratedImage, AdapterError> {
     pick_gemini_image_part_with_finish(parts, label, failure, None, usage)
 }
@@ -151,7 +149,6 @@ pub fn pick_gemini_image_part(parts: &[Value], label: &str, failure: Option<Stri
 /// `generateImage({ model, prompt, options, references, signal })`; `key` is the Gemini API key. A
 /// picture grounded in Google Search comes with the search suggestions Google requires to be shown
 /// beside it (`searchEntryPoint.renderedContent`).
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_image(
     http: &dyn JsonPost,
     key: &str,

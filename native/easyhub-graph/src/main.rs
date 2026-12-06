@@ -53,6 +53,7 @@ use easyhub_graph::MAX_FILE_BYTES;
 fn adopt_desktop_app_identity() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let app_id: Vec<u16> = "io.easyhub.desktop\0".encode_utf16().collect();
+    // SAFETY: `app_id` is a valid, NUL-terminated UTF-16 buffer alive for the duration of the call.
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr()) };
 }
 

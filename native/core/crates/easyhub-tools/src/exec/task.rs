@@ -104,32 +104,26 @@ impl TaskTool {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn ok(text: String) -> ToolOutcome {
     Ok(ToolOutput { parts: vec![ToolPart::Text(text)], ..ToolOutput::default() })
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn refused(code: ToolErrorCode, text: String) -> ToolOutcome {
     Err(ToolError::new(code, text))
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn invalid(field: &str, text: String) -> ToolOutcome {
     refused(ToolErrorCode::InvalidArgs { field: field.into(), reason: text.clone() }, text)
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn not_found(id: &str) -> ToolOutcome {
     refused(ToolErrorCode::NotFound { target: id.into() }, format!("Error: task not found: {id}"))
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn unavailable(text: String) -> ToolOutcome {
     refused(ToolErrorCode::Unavailable { capability: "task".into(), reason: text.clone() }, text)
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn list(runtime: &ExecRuntime, tables: &[Arc<dyn AgentTasks>], ctx: &ToolContext) -> ToolOutcome {
     let jobs = runtime.list(&ctx.thread_id);
     let agent_rows: Vec<(&str, AgentTaskRow)> =
@@ -179,7 +173,6 @@ async fn list(runtime: &ExecRuntime, tables: &[Arc<dyn AgentTasks>], ctx: &ToolC
 
 /// `executeTaskTool` for a task this runtime does not hold (task-tool.mjs:411-444): the record the runtime that ran it kept
 /// answers for it. Nothing can wait on or control a process after a restart, so a wait reads what is kept.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn kept_task(runtime: &ExecRuntime, ctx: &ToolContext, id: &str, cancelling: bool, tail: bool) -> ToolOutcome {
     let Some(kept) = runtime.kept(&ctx.thread_id, id, &ctx.cancel).await else {
         return not_found(id);
@@ -235,14 +228,13 @@ fn ceiling_note(surface: SurfaceKind) -> &'static str {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn hold_wait(
     runtime: &ExecRuntime,
     ctx: &ToolContext,
     task_id: &str,
     settled: impl std::future::Future,
     timeout: Option<f64>,
-) -> Result<WaitEnd, ToolOutcome> {
+) -> Result<WaitEnd, ToolError> {
     let default = if ctx.surface == SurfaceKind::Agent { WAIT_DEFAULT_AGENT_MS } else { WAIT_DEFAULT_MS };
     let ceiling = Duration::from_millis(wait_ceiling_ms(timeout, default));
     // A caller that must have the answer sooner gets it when the ceiling would come then.
@@ -253,7 +245,7 @@ async fn hold_wait(
         biased;
         _ = settled => {}
         () = ctx.cancel.cancelled() => {
-            return Err(refused(ToolErrorCode::Cancelled, "Error: wait cancelled".into()));
+            return Err(ToolError::new(ToolErrorCode::Cancelled, "Error: wait cancelled"));
         }
         () = easyhub_rt::time::sleep(ceiling) => {}
         reason = wait.released() => end.wake = Some(reason),
@@ -261,7 +253,6 @@ async fn hold_wait(
     Ok(end)
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn task_completion(text: String, id: &str, status: &str) -> ToolOutcome {
     Ok(ToolOutput {
         parts: vec![ToolPart::Text(text)],
@@ -270,12 +261,11 @@ fn task_completion(text: String, id: &str, status: &str) -> ToolOutcome {
     })
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn read_or_wait(runtime: &ExecRuntime, ctx: &ToolContext, job: Arc<Job>, waiting: bool, timeout: Option<f64>, tail: bool) -> ToolOutcome {
     let end = if waiting && job.status() == JobStatus::Running {
         match hold_wait(runtime, ctx, &job.id, job.settled(), timeout).await {
             Ok(end) => end,
-            Err(outcome) => return outcome,
+            Err(error) => return Err(error),
         }
     } else {
         WaitEnd::default()
@@ -316,7 +306,6 @@ async fn read_or_wait(runtime: &ExecRuntime, ctx: &ToolContext, job: Arc<Job>, w
 
 /// `executeTaskTool` for a task of the agent tool (`task-tool.mjs:466-514`, the non-shell branches): a read shows it, a wait ends
 /// as a shell wait does (the task is over, the ceiling, the turn cancelled, new user input, or a queued notification), a cancel stops it.
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn agent_task(
     runtime: &ExecRuntime,
     tasks: &dyn AgentTasks,
@@ -337,7 +326,7 @@ async fn agent_task(
     let end = if waiting && view.status == "running" {
         match hold_wait(runtime, ctx, id, tasks.settled(id), timeout).await {
             Ok(end) => end,
-            Err(outcome) => return outcome,
+            Err(error) => return Err(error),
         }
     } else {
         WaitEnd::default()
@@ -417,7 +406,6 @@ async fn cancel_outcome(runtime: &ExecRuntime, processes: &dyn ProcessManager, j
     CancelOutcome::Cancelled
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 async fn cancel(runtime: &ExecRuntime, ctx: &ToolContext, job: Arc<Job>) -> ToolOutcome {
     let id = job.id.clone();
     match cancel_job(runtime, &*ctx.processes, &job).await {
@@ -570,7 +558,6 @@ fn guard_task_args(args: JsonValue) -> Result<JsonValue, String> {
 
 impl TaskTool {
     /// `executeTaskTool`: the handler behind the argument guard.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     pub async fn execute(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         // `executeTaskTool` lowercases the action but, unlike the guard, does not trim it.
         let action = args.get("action").and_then(JsonValue::as_str).map(str::to_lowercase).unwrap_or_default();

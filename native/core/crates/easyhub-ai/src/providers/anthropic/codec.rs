@@ -264,7 +264,6 @@ impl WireCodec for AnthropicCodec {
 /// builds it for the provider `vertex-ai` with beta headers off (no fast mode, no server-side fallback), and whether the
 /// body defers a tool (the one request feature whose beta Vertex takes under its own name). `model` is the Vertex model
 /// id, which the catalog is asked about.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub(crate) fn vertex_body(
     caps: &super::caps::CapsLookup,
     request: &ModelRequest,
@@ -369,7 +368,6 @@ impl AnthropicCodec {
     }
 
     /// The full request, unthreaded: what Node's request builder makes and a cache warm sends.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub(super) fn encode_plain(&self, request: &ModelRequest) -> Result<Plain, ProviderError> {
         // A gateway's capabilities are read from the Claude id its slug stands for; the wire names the slug.
         let capability = self.config.capability_model.as_ref().and_then(|map| map(&request.model));

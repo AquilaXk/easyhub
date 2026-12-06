@@ -210,7 +210,6 @@ impl SessionTool {
         Self { spec: spec_from_def(include_str!("defs/session.json"), false, &[]), port, facts }
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn control(&self, ctx: &ToolContext, args: &Value, action: &str, target: &str) -> ToolOutcome {
         check_control_arguments(args, action, target)?;
         let caller = self.port.caller(&ctx.thread_id).await;
@@ -258,7 +257,6 @@ impl SessionTool {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn check_control_arguments(args: &Value, action: &str, target: &str) -> Result<(), ToolError> {
     if matches!(action, "read" | "send" | "cancel" | "delete") && target.is_empty() {
         return Err(invalid("session_id", format!("session: session_id is required for action={action}")));
@@ -276,7 +274,6 @@ fn check_control_arguments(args: &Value, action: &str, target: &str) -> Result<(
     Ok(())
 }
 
-#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
 fn validate_session_input(args: &Value, schema: &Value) -> Result<(), ToolError> {
     let Some(object) = args.as_object() else {
         return Err(invalid("session", "session must be an object"));
@@ -326,7 +323,6 @@ impl Tool for SessionTool {
         &self.spec
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         validate_session_input(&args, &self.spec.input_schema)?;
         let thread = &ctx.thread_id;
@@ -368,7 +364,6 @@ impl Tool for SessionTool {
 }
 
 impl SessionTool {
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn suggest(&self, ctx: &ToolContext, args: &Value) -> ToolOutcome {
         let thread = &ctx.thread_id;
         let caller = self.port.caller(thread).await;
@@ -379,7 +374,6 @@ impl SessionTool {
         text(pretty(&Suggested { action: "suggest", receipt: &receipt }))
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn act_on_current_session(&self, ctx: &ToolContext, args: &Value, action: &str) -> ToolOutcome {
         let thread = &ctx.thread_id;
         let session_id = thread.as_str();

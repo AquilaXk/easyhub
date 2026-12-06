@@ -317,7 +317,12 @@ pub fn provider_turn_error(error: &ProviderError, provider: &str, data: Value) -
         // An adapter's transport error has no text of its own: the wire error says what the kind, the delivery and the fault say.
         message: provider_error_text(error, "turn"),
         data,
-        provider_error: Some(ProviderErrorDetail { provider: provider.to_owned(), status: error.status, kind: descriptor.kind, delivery: Some(delivery) }),
+        provider_error: Some(Box::new(ProviderErrorDetail {
+            provider: provider.to_owned(),
+            status: error.status,
+            kind: descriptor.kind,
+            delivery: Some(delivery),
+        })),
     }
 }
 
@@ -325,7 +330,7 @@ pub fn provider_turn_error(error: &ProviderError, provider: &str, data: Value) -
 /// authentication failure, so the transcript shows the same notice.
 pub fn auth_turn_error(message: String, provider: &str, data: Value) -> TurnError {
     let detail = ProviderErrorDetail { provider: provider.to_owned(), status: None, kind: "auth".to_owned(), delivery: None };
-    TurnError { message, data, provider_error: Some(detail) }
+    TurnError { message, data, provider_error: Some(Box::new(detail)) }
 }
 
 /// The `TurnError` of a turn on `provider` that failed while the account's quota shows the window of `model` exhausted:
@@ -334,7 +339,7 @@ pub fn quota_turn_error(message: String, provider: &str, model: &str, reset_at: 
     let proof = QuotaProof { provider: Some(provider.to_owned()), model: Some(model.to_owned()), reset_at };
     let facts = ProviderFacts { quota_exhausted: Some(proof), ..ProviderFacts::default() };
     let detail = ProviderErrorDetail { provider: provider.to_owned(), status: None, kind: "quota_exhausted".to_owned(), delivery: None };
-    TurnError { message, data: facts.into_data(data), provider_error: Some(detail) }
+    TurnError { message, data: facts.into_data(data), provider_error: Some(Box::new(detail)) }
 }
 
 /// `toolErrorDisplay`'s no-prefix cases (`tool-result-text.mjs:121-128`).
@@ -646,7 +651,7 @@ mod tests {
     fn a_task_rate_limit_failure_names_the_provider_and_keeps_its_message() {
         let body = r#"Gemini REST streamGenerateContent 429: { "error": { "code": 429, "message": "Your project has exceeded its monthly spending cap. Please go to AI Studio at https://ai.studio/spend to manage it.", "status": "RESOURCE_EXHAUSTED" } }"#;
         let detail = ProviderErrorDetail { provider: "my-gateway".into(), status: Some(429), kind: "quota_exhausted".into(), delivery: None };
-        let error = TurnError { message: body.into(), data: Value::Null, provider_error: Some(detail) };
+        let error = TurnError { message: body.into(), data: Value::Null, provider_error: Some(Box::new(detail)) };
         let text = task_failure_text(&error, &Route { provider: "", model: "" });
         assert!(text.starts_with("my-gateway quota/rate limit hit: Your project has exceeded its monthly spending cap."), "{text}");
         let handed = present_error_text(&ErrorView::message(text.clone()), &PresentOptions { surface: "agent".into(), ..PresentOptions::default() });
@@ -658,7 +663,7 @@ mod tests {
         let route = Route { provider: "", model: "" };
         let failed = |kind: &str, message: &str| {
             let detail = ProviderErrorDetail { provider: "my-gateway".into(), status: Some(402), kind: kind.into(), delivery: None };
-            task_failure_text(&TurnError { message: message.into(), data: Value::Null, provider_error: Some(detail) }, &route)
+            task_failure_text(&TurnError { message: message.into(), data: Value::Null, provider_error: Some(Box::new(detail)) }, &route)
         };
         assert_eq!(failed("billing", "402 insufficient credits, quota exceeded"), "Out of credits or at spend limit.");
         let chain = "429 rate limit\nEvery model in the fallback chain failed — A: Provider is rate-limited.; B: Out of credits or at spend limit.";

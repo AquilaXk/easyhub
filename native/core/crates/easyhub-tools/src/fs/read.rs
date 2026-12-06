@@ -216,7 +216,6 @@ fn bad_read(field: &str, reason: &str, text: String) -> ToolError {
     invalid(field, reason, format!("Error: {text}"))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn parse_target(args: &JsonValue, index: usize, target: &JsonValue, (default_offset, default_limit): (i64, i64)) -> Result<BEntry, ToolError> {
     let shape = || bad_read("file_path", "target", format!("read target {} must be a path string or {{file_path, offset?, limit?, tail?, pages?}}", index + 1));
     let (path, offset, limit, tail, entry_pages) = match target {
@@ -289,7 +288,6 @@ fn cap_distinct_files(entries: &mut Vec<BEntry>, cwd: &AbsPath) -> Vec<String> {
     skipped
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn parse_public(args: &JsonValue, cwd: &AbsPath) -> Result<Public, ToolError> {
     let Some(raw) = args.get("file_path") else {
         return Err(invalid("file_path", "required", "Error: read requires \"path\" (or alias file_path)."));
@@ -380,7 +378,6 @@ impl ReadTool {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn apply_public_coordinate(ctx: &ToolContext, e: &mut BEntry) -> Result<(), ToolError> {
     let path = normalize_read_path(&e.path);
     if let Some((file, start, end)) = line_coordinate(ctx, &path).await? {
@@ -396,7 +393,6 @@ async fn apply_public_coordinate(ctx: &ToolContext, e: &mut BEntry) -> Result<()
     Ok(())
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn legacy_batch_entry(ctx: &ToolContext, map: &read_legacy::Obj, item: &JsonValue, object: bool, injected: bool) -> Result<BEntry, ToolError> {
     let pick = |k: &str| -> Option<&JsonValue> { if object { item.get(k) } else { map.get(k) }.filter(|v| !v.is_null()) };
     let (raw_path, alias) = match item {
@@ -592,12 +588,10 @@ fn refused_partial(reject_partial: Option<&JsonValue>, results: &[Resolved]) -> 
     (reject_partial == Some(&JsonValue::Bool(true)) && is_rejected(results)).then(|| incomplete_text_output(rejected(results)))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn text_output(text: String) -> ToolOutcome {
     Ok(ToolOutput { parts: vec![ToolPart::Text(text)], ..ToolOutput::default() })
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError and exact filesystem-tool error contract")]
 fn incomplete_text_output(text: String) -> ToolOutcome {
     Ok(ToolOutput { parts: vec![ToolPart::Text(text)], meta: Some(serde_json::json!({ "complete": false })), ..ToolOutput::default() })
 }
@@ -670,7 +664,6 @@ fn limit_arg(v: Option<f64>, default: u64) -> u64 {
 
 /// The calls that name the executor's own `path`: Node's `guardRead`, then `executeReadToolBody`.
 impl ReadTool {
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn call_legacy(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         let kind = read_legacy::describe_type(&args);
         let JsonValue::Object(mut map) = args else {
@@ -712,7 +705,6 @@ impl ReadTool {
     /// `executeBatchRead` over a `path` array. Region objects (`batchEntriesFromArgs` /
     /// `objectBatchEntry`) carry their own options and are merged and coalesced; a string, or an
     /// object met after a string, takes the call's.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn legacy_batch(&self, ctx: &ToolContext, map: &read_legacy::Obj, items: &[JsonValue], injected: bool) -> ToolOutcome {
         let object = matches!(items.first(), Some(JsonValue::Object(_)));
         let mut entries = Vec::with_capacity(items.len());
@@ -768,7 +760,6 @@ impl ReadTool {
         inside
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn split_joined_path_scopes(&self, ctx: &ToolContext, map: &mut read_legacy::Obj) -> Result<(), ToolError> {
         const LIMIT: usize = 10;
         let refuse = |text: String| invalid("path", "joined", text);
@@ -808,7 +799,6 @@ impl ReadTool {
     }
     /// `executeHeadTool` / `executeTailTool` / `executeWcTool` / `executeSummaryTool` /
     /// `executeHexTool` over a file read whole: the numbered text a mode answers with.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn glance_text(
         &self,
         ctx: &ToolContext,
@@ -897,7 +887,6 @@ impl ReadTool {
     /// The glance modes over a file past the buffered cap (`read-mode-tool.mjs`, `read-streaming.mjs`):
     /// head reads from the front, tail from a window at the end, count and summary by passes over the
     /// file; none holds the file. A UTF-16 file is refused.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn glance_large(
         &self,
         ctx: &ToolContext,
@@ -933,7 +922,6 @@ impl ReadTool {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn count_file_lines(ctx: &ToolContext, abs: &AbsPath, shown: &str, size: u64) -> Result<u64, ToolError> {
         let (mut pos, mut lines, mut last) = (0_u64, 0_u64, None);
         while pos < size {
@@ -948,7 +936,6 @@ impl ReadTool {
         Ok(lines + u64::from(last.is_some_and(|b| b != b'\n')))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn large_head(
         ctx: &ToolContext,
         (abs, shown): (&AbsPath, &str),
@@ -981,7 +968,6 @@ impl ReadTool {
         Ok(out)
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn file_symbols(ctx: &ToolContext, (abs, shown): (&AbsPath, &str), size: u64, limit: usize) -> Result<Vec<String>, ToolError> {
         let (mut reader, mut symbols, mut pos, mut line_no) = (read_legacy::LineReader::default(), Vec::new(), 0_u64, 0_u64);
         'file: while pos < size {
@@ -1091,7 +1077,6 @@ fn survey_parts(results: &[Resolved], capped: bool, partial: bool) -> Vec<ToolPa
 }
 
 /// len bytes of a file from offset.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn read_range(ctx: &ToolContext, abs: &AbsPath, shown: &str, offset: u64, len: u64) -> Result<Vec<u8>, ToolError> {
     match guarded(ctx, "read", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange { offset, max_len: Some(len) })).await? {
         Ok(b) => Ok(b.bytes),
@@ -1106,7 +1091,6 @@ fn read_failure(err: &FsError, abs: &AbsPath, shown: &str) -> ToolError {
     fs_failure_worded(err, shown, format!("Error: {message}"))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn read_target(ctx: &ToolContext, raw: &str) -> Result<Result<AbsPath, String>, ToolError> {
     if url_as_path(raw) {
         return Ok(Err(URL_AS_PATH.to_owned()));
@@ -1115,7 +1099,6 @@ pub(super) async fn read_target(ctx: &ToolContext, raw: &str) -> Result<Result<A
 }
 
 /// [`read_target`] sharing a per-walk [`super::common::FollowCache`] so repeated ancestor directories are stat'd once per walk.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn read_target_cached(
     ctx: &ToolContext,
     cache: &std::sync::Arc<super::common::FollowCache>,
@@ -1129,7 +1112,6 @@ pub(super) async fn read_target_cached(
 
 /// `raw` resolved against the cwd once the spelling given, its resolution and every link on the way meet the read guards;
 /// the refusal text otherwise. Every tool that opens a path it was handed passes through here before the OS sees it.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) async fn guarded_target(ctx: &ToolContext, raw: &str) -> Result<Result<AbsPath, String>, ToolError> {
     super::common::admit(ctx, &ctx.cwd, raw, super::common::Access::Read).await
 }
@@ -1146,7 +1128,6 @@ fn js_tail(v: &JsonValue) -> Option<u64> {
 
 /// Admit and stat `raw`; if the exact spelling is absent and non-ASCII, try NFC and NFD
 /// alternatives through the same path guard before reporting `NotFound`.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn resolve_stat(ctx: &ToolContext, raw: &str) -> Result<Result<(AbsPath, Result<easyhub_core_api::domain::fs::FileStat, FsError>), String>, ToolError> {
     use unicode_normalization::UnicodeNormalization;
     let abs = match read_target(ctx, raw).await? {
@@ -1174,7 +1155,6 @@ async fn resolve_stat(ctx: &ToolContext, raw: &str) -> Result<Result<(AbsPath, R
     Ok(Ok((abs, stat)))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the filesystem-tool error contract")]
 async fn exists(ctx: &ToolContext, raw: &str) -> Result<bool, ToolError> {
     if raw.trim().is_empty() {
         return Ok(false);
@@ -1183,7 +1163,6 @@ async fn exists(ctx: &ToolContext, raw: &str) -> Result<bool, ToolError> {
     Ok(stat.is_ok())
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the filesystem-tool error contract")]
 async fn path_is_absent(ctx: &ToolContext, raw: &str) -> Result<bool, ToolError> {
     let Ok((_, stat)) = resolve_stat(ctx, raw).await? else { return Ok(false) };
     Ok(stat.is_err_and(|e| {
@@ -1192,7 +1171,6 @@ async fn path_is_absent(ctx: &ToolContext, raw: &str) -> Result<bool, ToolError>
     }))
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the filesystem-tool error contract")]
 async fn expand_glob(ctx: &ToolContext, raw: &str) -> Result<bool, ToolError> {
     let raw = normalize_read_path(raw);
     if !has_glob_magic(&raw) {
@@ -1208,7 +1186,6 @@ fn windows_colon_coordinate(path: &str) -> bool {
 /// `resolveExistingPathLineCoordinate` / `normaliseReadLineWindowArgs`: `file.rs:12-20` names
 /// `file.rs` and its lines (start, then the end when it is not before the start) when only
 /// `file.rs` exists. An inverted range is refused.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn line_coordinate(ctx: &ToolContext, raw: &str) -> Result<Option<(String, u64, Option<u64>)>, ToolError> {
     static HASH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static COLON: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -1258,7 +1235,6 @@ enum Plan {
 
 impl ReadTool {
     /// One top-level file read: the answer, and what it taught the session.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn single(&self, ctx: &ToolContext, e: &Entry, pages: Option<&JsonValue>, mode: Mode) -> ToolOutcome {
         let body = self.read_one(ctx, e, pages, mode).await?;
         // An image read's empty, corrupt and over-cap answers are Node's `isError` results; in a
@@ -1279,7 +1255,6 @@ impl ReadTool {
     }
 
     /// The URL refusal, the window-beats-mode rule, a `path:line` coordinate, and the glance modes.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn plan(&self, ctx: &ToolContext, be: &BEntry) -> Result<Plan, ToolError> {
         if url_as_path(&be.path) {
             return Ok(Plan::Text(URL_AS_PATH.to_owned()));
@@ -1326,7 +1301,6 @@ impl ReadTool {
     }
 
     /// One top-level read of `be`, or the survey of a glob that names no real file.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn run_top(&self, ctx: &ToolContext, be: BEntry, base: u64) -> ToolOutcome {
         if expand_glob(ctx, &be.path).await? {
             match self.survey(ctx, &be, base, SURVEY_BUDGET, true).await? {
@@ -1349,7 +1323,6 @@ impl ReadTool {
         self.run_plan(ctx, &be, base, mode).await
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn run_plan(&self, ctx: &ToolContext, be: &BEntry, base: u64, mode: Mode) -> ToolOutcome {
         match self.plan(ctx, be).await? {
             // A refused path (none, a URL) is an `Error:` answer, a failed call to Node's caller (classifyResultKind).
@@ -1370,7 +1343,6 @@ impl ReadTool {
     /// `readGlobSurvey`: a magic path that names nothing becomes the batch of its newest matches,
     /// each read as the call asked (its mode, `n`, `full` and offset; the limit tightened).
     /// `None` when it matches nothing, so the raw pattern gets the single-read answer.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn survey(&self, ctx: &ToolContext, be: &BEntry, base: u64, cap: usize, record: bool) -> Result<Option<Survey>, ToolError> {
         let (root, pattern) = split_glob(&normalize_read_path(&be.path));
         let root = match read_target(ctx, &root).await? {
@@ -1559,7 +1531,6 @@ impl ReadTool {
 
     /// One batch entry through the child `read`: a failure is pasted into the aggregate as that
     /// entry's text, never aborting the batch. `defer` is an object batch, which records later.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn child(
         &self,
         ctx: &ToolContext,
@@ -1598,7 +1569,6 @@ impl ReadTool {
         self.child_plan(ctx, be, base, Mode::Child { max_output }).await
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn child_plan(&self, ctx: &ToolContext, be: &BEntry, base: u64, mode: Mode) -> Result<(CBody, Option<Observed>), ToolError> {
         let pasted = |err: ToolError| match err.code {
             ToolErrorCode::Cancelled | ToolErrorCode::DeadlineExceeded { .. } => Err(err),
@@ -1627,7 +1597,6 @@ impl ReadTool {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn child_read(&self, ctx: &ToolContext, e: &Entry, pages: Option<&JsonValue>, mode: Mode) -> Result<(CBody, Option<Observed>), ToolError> {
         match self.read_one(ctx, e, pages, mode).await {
             Ok(body) => {
@@ -1645,7 +1614,6 @@ impl ReadTool {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn read_one(&self, ctx: &ToolContext, e: &Entry, pages: Option<&JsonValue>, mode: Mode) -> Result<Body, ToolError> {
         let raw = e.path.trim();
         let (abs, stat) = match resolve_stat(ctx, raw).await? {
@@ -1783,7 +1751,6 @@ impl ReadTool {
         Ok(Body::numbered(numbered, observe(meta), mode))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn image_or_signature(
         &self,
         ctx: &ToolContext,
@@ -1839,7 +1806,6 @@ impl ReadTool {
         Ok((signature, None))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the filesystem-tool error contract")]
     #[allow(clippy::too_many_arguments)]
     async fn large_tail(
         &self,
@@ -1882,7 +1848,6 @@ impl ReadTool {
     /// UTF-16 body is refused (it is decoded whole), a binary one previewed, any other streamed from disk a megabyte at
     /// a time.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn read_huge(
         &self,
         ctx: &ToolContext,
@@ -1924,7 +1889,6 @@ impl ReadTool {
         Ok(Body::numbered(numbered, observe(meta), mode))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn collect_huge_window(ctx: &ToolContext, abs: &AbsPath, shown: &str, size: u64, e: &Entry, mode: Mode) -> Result<(String, WindowFacts), ToolError> {
         let mut c = Collector::new(size, e.offset, e.limit, mode.max_output(), e.base);
         let (mut pos, mut pending, mut pending_len) = (0_u64, Vec::<u8>::new(), 0_usize);
@@ -1961,7 +1925,6 @@ impl ReadTool {
     }
 
     /// One extension-pool call over `abs`, with access approved for only that path.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     fn ext_stream(
         &self,
         ctx: &ToolContext,
@@ -1979,7 +1942,6 @@ impl ReadTool {
         Ok(pool.call(call))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError contract")]
     async fn ext_call(&self, ctx: &ToolContext, method: &str, params: JsonValue, abs: &AbsPath) -> Result<Result<JsonValue, ExtError>, ToolError> {
         let mut stream = match self.ext_stream(ctx, method, params, abs)? {
             Ok(s) => s,
@@ -1995,7 +1957,6 @@ impl ReadTool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn document(
         &self,
         ctx: &ToolContext,
@@ -2021,7 +1982,6 @@ impl ReadTool {
 
     /// `extractOoxmlText` within the read's output budget (`READ_MAX_OUTPUT_BYTES`), run by the extension host: the
     /// document's text, or its failure as `Error:` text.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn ooxml_text(&self, ctx: &ToolContext, abs: &AbsPath) -> Result<Body, ToolError> {
         let params = serde_json::json!({ "path": fwd(abs.as_path()), "maxOutputBytes": output_max_bytes() });
         Ok(Body::text(match self.ext_call(ctx, "ooxml.text", params, abs).await? {
@@ -2030,7 +1990,6 @@ impl ReadTool {
         }))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn pdf(&self, ctx: &ToolContext, abs: &AbsPath, bytes: &[u8], size: u64, pages: Option<&JsonValue>, text_only: bool) -> Result<Body, ToolError> {
         let range = match parse_pages_arg(pages) {
             Ok(range) => range,
@@ -2090,7 +2049,6 @@ impl ReadTool {
 
     /// `readPdfPageRange`: the range's header, then each page in order, a page with a text layer as its text and one
     /// without as `scannedPageBodies` gives it. The text is capped at the read's output budget; images pass uncounted.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn pdf_page_range(
         &self,
         ctx: &ToolContext,
@@ -2135,7 +2093,6 @@ impl ReadTool {
     /// `scannedPageBodies`: each page without a text layer as its page image for a model that reads images
     /// (`pageMode: 'image'`), as the OCR engine's text for one that does not (`'ocr'`), or as a note in a batch
     /// (`textOnly`); a render or a recognition that fails leaves every such page a note.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn scanned_page_bodies(&self, ctx: &ToolContext, abs: &AbsPath, scanned: &[u64], text_only: bool) -> Result<HashMap<u64, Scanned>, ToolError> {
         let mut bodies = HashMap::new();
         if scanned.is_empty() {
@@ -2179,7 +2136,6 @@ impl ReadTool {
 
     /// `renderPdfPageImages`: the pages' images, `PDF_RENDER_BATCH` pages a `pdf.render` call; each image is its byte
     /// count's share of the call's chunks, in `images` order.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn render_pdf_pages(&self, ctx: &ToolContext, abs: &AbsPath, pages: &[u64]) -> Result<Result<Vec<(u64, ToolPart)>, ExtError>, ToolError> {
         let mut out = Vec::new();
         for batch in pages.chunks(PDF_RENDER_BATCH) {
@@ -2235,7 +2191,6 @@ impl ReadTool {
         Ok(Ok(out))
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn notebook(&self, ctx: &ToolContext, e: &Entry, abs: &AbsPath, size: u64, text_only: bool) -> Result<Body, ToolError> {
         let failed = |text: String| Ok(Body { error: true, ..Body::text(text) });
         if e.ranged && !e.injected {
@@ -2332,14 +2287,12 @@ impl ReadTool {
 
     /// `readImageAsContent`: the resized image behind its metadata line; without a resizer, the
     /// original under the inline-view cap.
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn image_body(&self, ctx: &ToolContext, display: &str, bytes: Vec<u8>, mime: &'static str) -> Result<Body, ToolError> {
         let body = self.image_content(ctx, display, bytes, mime).await?;
         // Every answer of an image read, its refusals too, is a structured result to a batch.
         Ok(Body { rich: true, ..body })
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
     async fn image_content(&self, ctx: &ToolContext, display: &str, bytes: Vec<u8>, mime: &'static str) -> Result<Body, ToolError> {
         if bytes.is_empty() {
             return Ok(Body::text(format!("Error: image \"{display}\" is empty (0 bytes).")));

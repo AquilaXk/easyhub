@@ -74,6 +74,7 @@ impl KeyboardWorld for Live {
             let focus = wid(info.hwndFocus);
             let (mut current, mut depth) = (focus, 0u32);
             while current != top && current != 0 && depth < 64 {
+                // SAFETY: `GetParent` accepts any HWND value and returns an error/null if the handle has no parent or is stale.
                 current = wid(unsafe { GetParent(hwnd(current)) }.unwrap_or_default());
                 depth += 1;
             }

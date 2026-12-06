@@ -370,7 +370,7 @@ impl HostedSearchSender for ProviderSearchSender {
                 })
             }
             Err(error) if error.kind == AcpSearchErrorKind::Cancelled || cancel.is_cancelled() => {
-                let _ = accounting.finish(Outcome::Cancelled { reported: error.usage.as_ref().map(Facts::from), model: None }).await;
+                let _ = accounting.finish(Outcome::Cancelled { reported: error.usage.as_deref().map(Facts::from), model: None }).await;
                 let message = if error.message.is_empty() { "This operation was aborted".to_owned() } else { error.message };
                 Err(plain(message))
             }
@@ -384,7 +384,7 @@ impl HostedSearchSender for ProviderSearchSender {
                 };
                 let mut failure = ProviderError::new(kind, DeliveryState::NotSent);
                 failure.message = error.message.clone();
-                failure.partial_usage = error.usage.map(Box::new);
+                failure.partial_usage = error.usage;
                 let _ = accounting.finish(Outcome::Failed(&failure)).await;
                 Err(HostedSearchError { message: error.message, capacity: error.kind == AcpSearchErrorKind::Capacity, unavailable: false })
             }

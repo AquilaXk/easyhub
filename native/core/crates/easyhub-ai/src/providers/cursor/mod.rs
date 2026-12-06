@@ -11,7 +11,6 @@
 //! reads and writes, refused interactions) and sends the protocol's
 //! application heartbeat; the heartbeat is the run's liveness toward Cursor,
 //! never a judgement about the server.
-#![allow(clippy::result_large_err, reason = "ProviderError is the contract's error type")]
 
 pub mod answer;
 pub mod auth;

@@ -244,7 +244,7 @@ type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>
 #[derive(Debug)]
 pub struct CommandFailure {
     pub error: ToolError,
-    pub timing: Option<CommandTiming>,
+    pub timing: Option<Box<CommandTiming>>,
     /// The host connection was lost after a request of the command was handed to it: the command may have run. Set from the typed
     /// [`HostCallError::ConnectionLost`], never from the error's text.
     pub connection_lost: bool,
@@ -253,7 +253,7 @@ pub struct CommandFailure {
 /// [`CommandFailure`] before the secret guard has worded the error.
 struct Failed {
     error: RunError,
-    timing: Option<CommandTiming>,
+    timing: Option<Box<CommandTiming>>,
 }
 
 impl From<RunError> for Failed {
@@ -438,7 +438,6 @@ impl Inner {
         self.ports.mirror.forget(page_id);
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn run_command(
         self: &Arc<Self>,
         thread: &ThreadId,
@@ -472,7 +471,6 @@ impl Inner {
 
     /// The command holds its lane: the session's takeover guard begins (a person who took the session over refuses it, and one who
     /// takes it over meanwhile stops it), and its timing row is kept.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn in_lane(self: &Arc<Self>, thread: &ThreadId, turn: u64, prepared: Prepared, ctx: RunContext, enqueued: Instant) -> Result<ToolReply, Failed> {
         let timer = Arc::new(CommandTimer::start(enqueued.elapsed().as_secs_f64() * 1000.0));
         let guard = self.ports.takeover.begin(thread.as_str()).map_err(RunError::Failed)?;
@@ -485,12 +483,13 @@ impl Inner {
                 reply.timing = Some(timing);
                 Ok(reply)
             }
-            Scoped::Done(Err(error)) => Err(Failed { error, timing: Some(timing) }),
-            Scoped::Cancelled | Scoped::DeadlineExceeded => Err(Failed { error: RunError::Failed(TakeoverGuard::STOPPED.to_owned()), timing: Some(timing) }),
+            Scoped::Done(Err(error)) => Err(Failed { error, timing: Some(Box::new(timing)) }),
+            Scoped::Cancelled | Scoped::DeadlineExceeded => {
+                Err(Failed { error: RunError::Failed(TakeoverGuard::STOPPED.to_owned()), timing: Some(Box::new(timing)) })
+            }
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn execute(
         self: &Arc<Self>,
         thread: &ThreadId,
@@ -522,7 +521,6 @@ impl Inner {
         Box::pin(self.execute_resolved(thread, turn, prepared, ctx, timer))
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn execute_resolved(
         self: &Arc<Self>,
         thread: &ThreadId,
@@ -608,7 +606,6 @@ impl Inner {
     }
 
     /// The page a command works on, opened or adopted when the action needs one, held by a lease until the command is done.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn resolve_page(
         &self,
         session: &str,
@@ -639,7 +636,6 @@ impl Inner {
     }
 
     /// The session's own actions: the tab list, closing a background tab, hiding the panel, and the downloads.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn tabless(&self, action: Action, command: &Value, session: &str, tab: &str, ctx: &RunContext) -> Result<ToolReply, RunError> {
         let cancel = ctx.cancel.token();
         match action {
@@ -712,7 +708,6 @@ impl Inner {
     }
 
     /// `downloads`: the session's recorded downloads, optionally after waiting for the newest (or the named) one to finish.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     async fn downloads_reply(&self, command: &Value, session: &str, ctx: &RunContext) -> Result<ToolReply, RunError> {
         let mut selected = command.get("downloadId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
         throw_if_cancelled(&ctx.cancel)?;
@@ -785,7 +780,6 @@ impl Inner {
 }
 
 /// What the agent may tell the user about an `open`: shown, or pending because the conversation is not on screen.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
 fn placement_line(facts: &PageFacts, placement: Option<BrowserPlacement>) -> Result<String, RunError> {
     let title = if facts.title.is_empty() { "(untitled)" } else { facts.title.as_str() };
     let address = if facts.url.is_empty() { "about:blank" } else { facts.url.as_str() };
@@ -944,7 +938,6 @@ impl BrowserEngine {
     /// One Browser Use command of `thread`. `input` is the tool's arguments without `action`, with the runtime-set fields the
     /// runtime adds (`unattended_run`, `unattended_agent`, `session_life`, `mail_link`). The command belongs to the session's
     /// running turn (`TurnEvents` ends it).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub async fn run(&self, thread: &ThreadId, action: &str, input: &Map<String, Value>, cancel: &CancellationToken) -> Result<ToolReply, CommandFailure> {
         let inner = &self.inner;
         let turn = locked(&inner.tasks).current(thread.as_str());

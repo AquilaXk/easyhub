@@ -512,7 +512,6 @@ struct StoredKey {
 }
 
 impl FileKey {
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn read(&self) -> Result<String, ProviderError> {
         match self.file.credential::<StoredKey>().await {
             Ok(Some(stored)) => {
@@ -614,7 +613,6 @@ enum CustomCredential {
 
 impl CustomKey {
     /// The header of a key as it was read; a key that cannot be read is none, or the missing variable's error.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn header_of(&self, read: Result<String, ProviderError>) -> Result<Option<(String, String)>, ProviderError> {
         match read {
             Ok(key) => {
@@ -807,12 +805,10 @@ fn custom_model_wires(cfg: &Value, protocol: &Protocol, served: &[Wire]) -> Resu
 struct OpenCodeKey(OpenCodeGoAuth);
 
 impl OpenCodeKey {
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn token(&self, force: bool) -> Result<String, ProviderError> {
         Self::token_of(self.0.ensure_fresh(force).await)
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn token_of(renewed: Result<OpenCodeGoCredentials, RefreshError>) -> Result<String, ProviderError> {
         renewed.map(|credentials| credentials.access_token).map_err(ProviderError::from)
     }

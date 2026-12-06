@@ -55,7 +55,6 @@ impl Inner {
     /// Asks the person about a step that asks (a submit, a post, an upload, or one the operator listed), and binds what they
     /// approved to what is dispatched: the document, the URL, the command and an upload's files and receiving frame must be the
     /// same after the answer. Answers the binding of an upload; every other approved step needs none.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn approve(
         &self,
         thread: &ThreadId,

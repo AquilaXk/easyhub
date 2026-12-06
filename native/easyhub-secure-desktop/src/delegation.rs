@@ -87,6 +87,7 @@ pub fn request_stop() {
     let name = wide(DELEGATION_PIPE_NAME);
     // A best-effort self-connect to break `ConnectNamedPipe`; the loop then
     // sees `stopping()` and returns. Errors are ignored (nothing to wake).
+    // SAFETY: `name` is a NUL-terminated UTF-16 pipe path; any returned handle is immediately wrapped in `OwnedHandle` and dropped.
     if let Ok(handle) =
         unsafe { CreateFileW(PCWSTR(name.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }
     {
@@ -253,11 +254,13 @@ pub fn serve(installing_sid: &str) {
             }
         };
         // Block until a client connects or `request_stop` self-connects.
+        // SAFETY: `pipe` is a valid blocking server pipe handle created above.
         let connected = unsafe { ConnectNamedPipe(pipe.get(), None) };
         if let Err(error) = connected {
             // ERROR_PIPE_CONNECTED (535) means a client beat us to it: still connected.
             const ERROR_PIPE_CONNECTED: i32 = 0x217;
             if error.code().0 & 0xFFFF != ERROR_PIPE_CONNECTED {
+                // SAFETY: `pipe` is a valid server pipe handle owned by this loop iteration.
                 unsafe {
                     let _ = DisconnectNamedPipe(pipe.get());
                 }
@@ -265,12 +268,14 @@ pub fn serve(installing_sid: &str) {
             }
         }
         if stopping() {
+            // SAFETY: `pipe` is a valid server pipe handle owned by this loop iteration.
             unsafe {
                 let _ = DisconnectNamedPipe(pipe.get());
             }
             break;
         }
         serve_connection(&pipe, installing_sid);
+        // SAFETY: `pipe` is a valid server pipe handle owned by this loop iteration.
         unsafe {
             let _ = DisconnectNamedPipe(pipe.get());
         }
@@ -284,6 +289,7 @@ fn create_pipe(sddl: &str) -> Result<OwnedHandle, String> {
     let descriptor = SecurityDescriptor::from_sddl(sddl).map_err(|error| error.to_string())?;
     let attributes = descriptor.attributes();
     let name = wide(DELEGATION_PIPE_NAME);
+    // SAFETY: `name` is NUL-terminated UTF-16 and `descriptor` outlives `attributes` across `CreateNamedPipeW`.
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -346,6 +352,7 @@ fn evaluate(pipe: &OwnedHandle, installing_sid: &str, request: &Request) -> Repl
 
     let caller_sid = client_user_sid(pipe.get());
     let caller_session = ipc::client_session_id(pipe);
+    // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers and returns a plain session id.
     let serviced_session = unsafe { WTSGetActiveConsoleSessionId() };
     let signer_ok = signer.as_ref().map(|policy| verify_caller_image(pipe, policy)).unwrap_or(false);
 
@@ -402,6 +409,7 @@ fn verify_caller_image(pipe: &OwnedHandle, policy: &signature::SignerPolicy) -> 
     let Some(pid) = ipc::client_pid(pipe) else {
         return false;
     };
+    // SAFETY: `OpenProcess` opens `pid` with query-only access and the returned handle is wrapped immediately in `OwnedHandle`.
     let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(handle) => match OwnedHandle::new(handle) {
             Some(process) => process,
@@ -413,6 +421,7 @@ fn verify_caller_image(pipe: &OwnedHandle, policy: &signature::SignerPolicy) -> 
     // terminator, the longest image path `QueryFullProcessImageNameW` can return.
     let mut buffer = vec![0u16; 32 * 1024];
     let mut size = buffer.len() as u32;
+    // SAFETY: `process` is a valid query handle and `buffer` has `size` writable UTF-16 elements.
     if unsafe { QueryFullProcessImageNameW(process.get(), PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size) }.is_err() {
         return false;
     }
@@ -436,6 +445,7 @@ fn notify_enrollment(session: u32) {
     let mut title = wide("EasyHub 원격 접근");
     let mut message = wide("새 휴대폰이 이 PC의 원격 접근 권한에 등록되었습니다.");
     let mut response = MESSAGEBOX_RESULT::default();
+    // SAFETY: `title` and `message` are NUL-terminated UTF-16 buffers whose exact byte lengths are passed alongside a valid `response` out-pointer.
     let result = unsafe {
         WTSSendMessageW(
             None, // WTS_CURRENT_SERVER_HANDLE
@@ -500,6 +510,7 @@ fn wait_for_bytes(pipe: &OwnedHandle, need: usize, deadline: Instant) -> io::Res
 /// (client closed) is an error.
 fn peek_available(pipe: HANDLE) -> io::Result<u32> {
     let mut available = 0u32;
+    // SAFETY: `pipe` is a valid server pipe handle and `available` is a valid out-pointer.
     unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) }.map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error.to_string()))?;
     Ok(available)
 }

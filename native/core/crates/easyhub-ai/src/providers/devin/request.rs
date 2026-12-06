@@ -628,7 +628,6 @@ fn tool_definitions(request: &ModelRequest, params: &ChatParams<'_>) -> Vec<Tool
 }
 
 /// The `GetChatMessageRequest` for one turn.
-#[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 pub fn build_chat_request(request: &ModelRequest, params: &ChatParams<'_>) -> Result<ChatRequest, ProviderError> {
     let all = crate::providers::own_call_ids::own_call_ids(&request.messages);
     let start = all.iter().take_while(|m| m.role == Role::System).count();

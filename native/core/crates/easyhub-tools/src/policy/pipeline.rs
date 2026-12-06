@@ -289,12 +289,10 @@ impl ToolPolicy {
 
     /// Runs the pipeline for one call. `Ok` carries the call as it will run
     /// (a hook or the card may have rewritten it); `Err` is the denial.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     pub async fn authorize(&self, rq: AuthorizeRequest<'_>) -> Result<Authorized, ToolError> {
         self.authorize_resolving(rq, None).await.map(|(call, _)| call)
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     pub async fn authorize_with_accounts(
         &self,
         rq: AuthorizeRequest<'_>,
@@ -303,7 +301,6 @@ impl ToolPolicy {
         self.authorize_resolving(rq, Some(accounts)).await
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn authorize_resolving(
         &self,
         rq: AuthorizeRequest<'_>,
@@ -409,7 +406,6 @@ impl ToolPolicy {
         Ok((Authorized { name: call_name, args: call_args, allow_not_saved }, bound.map(|bound| bound.binding)))
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn run_hook(&self, rq: &AuthorizeRequest<'_>) -> Result<Option<HookDecision>, ToolError> {
         let Some(hook) = &self.hook else {
             return Ok(None);
@@ -424,7 +420,6 @@ impl ToolPolicy {
     /// A connector tool a bot's own session runs, and the bot set to
     /// `needs_approval`, asks again here unless the outbound card already
     /// approved this very call.
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn connector_approval(
         &self,
         rq: &AuthorizeRequest<'_>,
@@ -452,7 +447,6 @@ impl ToolPolicy {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn ask(&self, rq: &AuthorizeRequest<'_>, spec: AskSpec<'_>) -> Result<Answer, ToolError> {
         // A schedule or webhook run never asks: saving it was the user's grant.
         if rq.facts.run.is_some_and(|run| run.is_granted()) {
@@ -498,7 +492,6 @@ impl ToolPolicy {
         Ok(Answer { remember, edited_args })
     }
 
-    #[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
     async fn answer_for_run(&self, spec: &AskSpec<'_>) -> Result<Answer, ToolError> {
         let forbidden = matches!(
             spec.request,

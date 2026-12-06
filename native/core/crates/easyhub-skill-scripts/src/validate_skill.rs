@@ -94,24 +94,24 @@ fn is_file<P: ReadProof>(proof: &P, path: &str) -> bool {
 }
 
 /// Resolves, reads and parses `SKILL.md`; a failure is the finished validation result.
-fn load_skill_document<P: ReadProof>(proof: &P, input: Option<&str>) -> Result<(String, easyhub_mcp::skills::SkillDocument), Validation> {
+fn load_skill_document<P: ReadProof>(proof: &P, input: Option<&str>) -> Result<(String, easyhub_mcp::skills::SkillDocument), Box<Validation>> {
     let Some(input) = input.filter(|input| !input.is_empty()) else {
-        return Err(Validation::failed("A skill directory path is required.".to_owned()));
+        return Err(Box::new(Validation::failed("A skill directory path is required.".to_owned())));
     };
     let skill_dir = nodepath::resolve_host(&[input]);
     let skill_file = nodepath::resolve_host(&[&skill_dir, "SKILL.md"]);
     if !is_dir(proof, &skill_dir) {
-        return Err(Validation::failed(format!("Skill directory not found: {skill_dir}")));
+        return Err(Box::new(Validation::failed(format!("Skill directory not found: {skill_dir}"))));
     }
     if !is_file(proof, &skill_file) {
-        return Err(Validation::failed(format!("SKILL.md not found: {skill_file}")));
+        return Err(Box::new(Validation::failed(format!("SKILL.md not found: {skill_file}"))));
     }
     let bytes = easyhub_fsio::read(proof, Path::new(&skill_file))
-        .map_err(|error| Validation::failed(format!("Could not read SKILL.md: {}", node_fs_message(&error, "open", &skill_file))))?;
+        .map_err(|error| Box::new(Validation::failed(format!("Could not read SKILL.md: {}", node_fs_message(&error, "open", &skill_file)))))?;
     let source = String::from_utf8_lossy(&bytes);
     match parse_document(&source) {
         Ok(parsed) => Ok((skill_dir, parsed)),
-        Err(error) => Err(Validation::failed(error.to_string())),
+        Err(error) => Err(Box::new(Validation::failed(error.to_string()))),
     }
 }
 
@@ -140,7 +140,7 @@ fn check_referenced_resources<P: ReadProof>(proof: &P, skill_dir: &str, body: &s
 pub fn validate_skill_directory<P: ReadProof>(proof: &P, input: Option<&str>) -> Validation {
     let (skill_dir, parsed) = match load_skill_document(proof, input) {
         Ok(loaded) => loaded,
-        Err(failure) => return failure,
+        Err(failure) => return *failure,
     };
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();

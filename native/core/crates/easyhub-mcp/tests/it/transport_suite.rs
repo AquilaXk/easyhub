@@ -159,7 +159,6 @@ async fn websocket_carries_messages_with_the_mcp_subprotocol_and_headers() {
     let record = Arc::clone(&seen);
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        #[allow(clippy::result_large_err, reason = "the signature tokio-tungstenite's handshake callback requires")]
         let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                         mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
             let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);

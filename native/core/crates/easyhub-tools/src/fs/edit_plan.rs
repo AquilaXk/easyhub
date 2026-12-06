@@ -145,7 +145,6 @@ fn restore_typographic(span: &str, old: &str, new: &str) -> String {
 /// replacement keeping the file's typography in unchanged prefix/suffix and quote style in the
 /// changed middle. Refuses ambiguous multi-matches when `replace_all` is off; with `replace_all`
 /// every span must be identical, so no occurrence is silently skipped.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn typographic_rematch(content: &str, old: &str, new: &str, replace_all: bool) -> Result<Option<(String, String)>, ToolError> {
     let units: Vec<u16> = content.encode_utf16().collect();
     let folded: Vec<u16> = units.iter().copied().map(fold_unit).collect();
@@ -207,7 +206,6 @@ fn typographic_rematch(content: &str, old: &str, new: &str, replace_all: bool) -
 }
 
 /// The replacement, `old_string`, and whether typographic normalization matched.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) fn dialect(
     content: &str,
     preserve_trailing_blanks: bool,
@@ -378,7 +376,6 @@ fn plan_eol(content: &str, old: &str, new: &str) -> Plan {
 /// `occupation` is a same-anchor batch member's `editOccurrence`: when `skip + expected`
 /// occurrences remain, the occurrence after `skip` earlier-written matches is consumed; any other
 /// count falls through to strict ambiguity/not-found handling.
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(super) fn apply(
     content: &str,
     old: &str,
@@ -414,7 +411,6 @@ pub(super) fn apply(
     apply_tiered(content, &plan.old, new, replace_all, absorb)
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn apply_exact(content: &str, plan: &Plan, replace_all: bool, absorb: bool) -> Result<(String, usize), ToolError> {
     let n = plan.positions.len();
     if n == 0 {
@@ -455,7 +451,6 @@ enum Miss {
     Many(usize),
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 fn apply_tiered(content: &str, old: &str, new: &str, replace_all: bool, absorb: bool) -> Result<(String, usize, bool), ToolError> {
     let (spans, tier) = match locate(content, old, replace_all) {
         Ok(found) => found,

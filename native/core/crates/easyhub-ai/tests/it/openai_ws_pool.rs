@@ -202,7 +202,7 @@ impl WsDial for Dial {
                 Box::new(Socket { sent: self.sent.clone(), frames: frames.into(), silent: true, link: Arc::new(Alive) }),
                 Response::builder().status(101).body(None).unwrap(),
             )),
-            Dialed::Rejected(status) => Err(ConnectError::Rejected(Response::builder().status(status).body(Some(b"{}".to_vec())).unwrap())),
+            Dialed::Rejected(status) => Err(ConnectError::Rejected(Box::new(Response::builder().status(status).body(Some(b"{}".to_vec())).unwrap()))),
         }
     }
 }

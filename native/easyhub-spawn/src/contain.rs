@@ -99,12 +99,15 @@ mod imp {
         next_key: AtomicUsize,
     }
 
+    // SAFETY: Win32 I/O completion port handles are thread-safe kernel objects and all other fields use `Mutex` or atomics.
     unsafe impl Send for Port {}
+    // SAFETY: Shared access synchronizes `watchers` via `Mutex`, `next_key` via `AtomicUsize`, and `handle` is an immutable kernel handle.
     unsafe impl Sync for Port {}
 
     fn port() -> Option<&'static Port> {
         static PORT: OnceLock<Option<Port>> = OnceLock::new();
         PORT.get_or_init(|| {
+            // SAFETY: Passing `INVALID_HANDLE_VALUE` and null creates a new standalone I/O completion port.
             let handle = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
             if handle.is_null() {
                 return None;
@@ -117,6 +120,7 @@ mod imp {
                         let mut message = 0u32;
                         let mut key = 0usize;
                         let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
+                        // SAFETY: `port.handle` is a `'static` completion port and all three out-pointers are valid stack locals.
                         let ok = unsafe { GetQueuedCompletionStatus(port.handle, &mut message, &mut key, &mut overlapped, INFINITE) };
                         if ok == 0 && overlapped.is_null() {
                             return;
@@ -141,6 +145,7 @@ mod imp {
         let notify = Arc::new(Notify::new());
         port.watchers.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::downgrade(&notify));
         let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: key as *mut std::ffi::c_void, CompletionPort: port.handle };
+        // SAFETY: `job` and `port.handle` are valid handles and `&association` matches `size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>()`.
         let set = unsafe {
             SetInformationJobObject(
                 job,
@@ -207,12 +212,15 @@ mod imp {
         unverified_kill: AtomicBool,
     }
 
+    // SAFETY: `job` is synchronized by `RwLock`, `terminating` by `Mutex`, `unverified_kill` is atomic, and Win32 job handles are thread-safe.
     unsafe impl Send for Containment {}
+    // SAFETY: All interior state uses synchronized primitives (`RwLock`, `Mutex`, `AtomicBool`) around thread-safe Win32 job handles.
     unsafe impl Sync for Containment {}
 
     impl Containment {
         pub(crate) fn create(breakaway_ok: bool, no_child_processes: bool) -> io::Result<Self> {
             let breakaway_ok = breakaway_ok && !no_child_processes;
+            // SAFETY: Null security attributes and null name create a new anonymous job object owned by `Containment`.
             let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if job.is_null() {
                 return Err(io::Error::last_os_error());
@@ -222,6 +230,7 @@ mod imp {
             if no_child_processes {
                 limits.BasicLimitInformation.ActiveProcessLimit = 1;
             }
+            // SAFETY: `job` is a live job handle and `&limits` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
             let set = unsafe {
                 SetInformationJobObject(
                     job,
@@ -232,6 +241,7 @@ mod imp {
             };
             if set == 0 {
                 let error = io::Error::last_os_error();
+                // SAFETY: `job` was created above and is closed once on the error return path.
                 unsafe { CloseHandle(job) };
                 return Err(error);
             }
@@ -388,6 +398,7 @@ mod imp {
             if let (Some((key, _)), Some(port)) = (&self.watch, port()) {
                 port.watchers.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
             }
+            // SAFETY: Caller took exclusive ownership of `job` from `self.job` and closes it once here.
             unsafe { CloseHandle(job) };
         }
 
@@ -482,6 +493,7 @@ mod imp {
                 let mut freeze = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
                 freeze.BasicLimitInformation.LimitFlags = job_limit_flags(false, true);
                 freeze.BasicLimitInformation.ActiveProcessLimit = 1;
+                // SAFETY: `*job` is guarded live by the read lock and `&freeze` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
                 let frozen = unsafe {
                     SetInformationJobObject(
                         *job,
@@ -499,6 +511,7 @@ mod imp {
                     terminating.retain(|member| !member.exited());
                     terminating.extend(live.into_iter().filter(|member| !member.exited()).map(Arc::new));
                 }
+                // SAFETY: `*job` is a live job handle held under the read lock.
                 unsafe { TerminateJobObject(*job, KILL_EXIT_CODE) };
                 if let Some((_, notify)) = &self.watch {
                     notify.notify_waiters();
@@ -565,6 +578,7 @@ mod imp {
     /// Processes of `job` still running; `None` when the job could not be asked.
     fn active_of(job: HANDLE) -> Option<u32> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `job` is a live job handle and `&mut info` matches `size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()`.
         let ok = unsafe {
             QueryInformationJobObject(
                 job,

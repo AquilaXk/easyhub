@@ -708,7 +708,6 @@ impl CursorUsage {
 
     /// `callCursorUnary`: one empty-bodied unary POST; a status of 400 or more is the failure, a
     /// redirect is an answer.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn call(&self, token: &str, path: &str) -> Result<Vec<u8>, ProviderError> {
         let request = WireRequest {
             transport: TransportKind::Http2,
@@ -726,7 +725,6 @@ impl CursorUsage {
         Ok(body.body)
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn call_plan_info(&self, token: &str) -> Result<Vec<u8>, ProviderError> {
         let mut headers = rpc_headers(token, &self.version.get(), true);
         if let Some((_, value)) = headers.iter_mut().find(|(k, _)| k == "content-type") {

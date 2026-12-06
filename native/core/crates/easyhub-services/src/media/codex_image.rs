@@ -215,7 +215,6 @@ fn images_body(engine: &str, prompt: &str, options: &Value, (count, output): (u6
 }
 
 /// Every image an Images answer carries, in its order.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn images_answer(body: &str, engine: &str, output: &Output, label: &'static str) -> Result<CodexImage, AdapterError> {
     let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let usage = images_usage(json.get("usage").unwrap_or(&Value::Null));
@@ -235,7 +234,6 @@ fn images_answer(body: &str, engine: &str, output: &Output, label: &'static str)
     Ok(CodexImage { images, mime, revised_prompt: None, actual_model: Some(engine.to_owned()), usage })
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 #[allow(clippy::too_many_arguments, reason = "one images request's whole input")]
 async fn via_images_endpoint(
     http: &dyn JsonPost,
@@ -302,7 +300,6 @@ fn collect_image(event: &Value, state: &mut StreamState) {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 #[allow(clippy::too_many_arguments, reason = "one hosted-tool request's whole input")]
 async fn via_responses(
     http: &dyn JsonPost,
@@ -400,7 +397,6 @@ async fn via_responses(
 
 /// `generateImage({ model, prompt, options, references, signal })`: `engine` draws the image, under the
 /// orchestrator `model` when the hosted tool is the route.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 #[allow(clippy::too_many_arguments, reason = "one generation's whole input")]
 pub async fn generate_image(
     http: &dyn JsonPost,
@@ -428,7 +424,6 @@ pub async fn generate_image(
 }
 
 /// The `openai` lane: `engine` draws on the public Images API under the key.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_api_image(
     http: &dyn JsonPost,
     auth: &Auth,
@@ -457,7 +452,6 @@ fn unsupported(message: &str) -> AdapterError {
 
 /// How many images and what output a request asks of the engines `who` runs; a setting they cannot
 /// honour is refused before any request.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn requested(options: &Value, who: &str) -> Result<(u64, Output), AdapterError> {
     if ["resolution", "aspectRatio"].iter().any(|key| truthy(options.get(*key)) && options[*key] != "auto") {
         return Err(unsupported(&format!("{who} takes an output size, not an aspect ratio or a resolution.")));

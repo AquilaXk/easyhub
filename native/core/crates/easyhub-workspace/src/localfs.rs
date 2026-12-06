@@ -253,7 +253,6 @@ struct Resolved {
 /// leaf symlink is written through) and `..`, names in the case the file system stores. A parent
 /// that does not exist is kept as given, so the write fails with `NotFound` before it touches
 /// anything.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn resolve_write(path: &Path) -> Result<Resolved, FsError> {
     let full = canonical_lock_target(path);
     let (Some(dir), Some(leaf)) = (full.parent(), full.file_name()) else {
@@ -311,7 +310,6 @@ fn entry_kind(file_type: fs::FileType) -> EntryKind {
 }
 
 /// Runs `job` on `lane`; dropping the future cancels a job that has not started.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 async fn on<L, R, F>(lane: L, job: F) -> Result<R, FsError>
 where
     L: LaneToken,
@@ -326,7 +324,6 @@ where
 }
 
 /// [`on`] for a read: a lane that holds its far bound of jobs is waited for, in order, where a write is refused.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 async fn on_read<R, F>(lane: InteractiveIo, job: F) -> Result<R, FsError>
 where
     R: Send + 'static,
@@ -352,7 +349,6 @@ enum Expect {
     },
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn current_content(path: &Path) -> Result<Option<Vec<u8>>, FsError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -384,7 +380,6 @@ fn checked_handle(target: &Path, file: &File, expected: StatVersion) -> bool {
         && checked_name(target, expected)
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn evaluate_edit(target: &Path, stat: &FileStat, expected: &[u8]) -> Result<Expect, FsError> {
     let (meta, version) =
         stat_leaf_with_version(target).map_err(|e| if e.kind() == io::ErrorKind::NotFound { changed_edit(target) } else { io_error(&e, target) })?;
@@ -420,7 +415,6 @@ fn evaluate_edit(target: &Path, stat: &FileStat, expected: &[u8]) -> Result<Expe
 }
 
 /// Checks the caller's compare-and-set condition and returns what must still hold at the rename.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn evaluate(target: &Path, precondition: &WritePrecondition) -> Result<Expect, FsError> {
     if let WritePrecondition::FileEquals { stat, bytes } = precondition {
         return evaluate_edit(target, stat, bytes);
@@ -617,7 +611,6 @@ struct PreImage {
     mode: Option<u32>,
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn pre_image(target: &Path) -> Result<PreImage, FsError> {
     match fs::metadata(target) {
         Ok(meta) if meta.is_file() => {
@@ -5162,7 +5155,6 @@ mod tests {
 
 /// `fs.stat` of `path` (links followed). The change time, inode and device are `fileVersion`'s own
 /// reading (`stat_version`), so the two never disagree.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn stat_path(path: &Path) -> Result<FileStat, FsError> {
     let (meta, version) = stat_with_version(path).map_err(|e| io_error(&e, path))?;
     Ok(stat_from_version(&meta, &version))
@@ -5183,7 +5175,6 @@ fn stat_from_version(meta: &fs::Metadata, version: &StatVersion) -> FileStat {
     }
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn list_entries(path: &Path) -> Result<Vec<DirEntry>, FsError> {
     if fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
         return Err(plain(FsErrorKind::NotADirectory, path));
@@ -5203,7 +5194,6 @@ fn order_entries(entries: &mut [DirEntry]) {
     entries.sort_unstable_by(|a, b| a.path.as_path().cmp(b.path.as_path()));
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn open_read(path: &Path) -> Result<File, FsError> {
     let meta = fs::metadata(path).map_err(|e| io_error(&e, path))?;
     if meta.is_dir() {
@@ -5231,7 +5221,6 @@ fn fsync_wanted() -> bool {
     !matches!(std::env::var("EASYHUB_ATOMIC_FSYNC").map(|v| v.to_lowercase()).as_deref(), Ok("0" | "false" | "no" | "off"))
 }
 /// One single-file write at its resolved path.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn write_resolved(locks: &Arc<PathLocks>, resolved: &Resolved, request: &WriteRequest, cancel: Option<&CancellationToken>) -> Result<FileStat, FsError> {
     let _held = locks.acquire([resolved.key.clone()]);
     let target = resolved.path.as_path();
@@ -5241,7 +5230,6 @@ fn write_resolved(locks: &Arc<PathLocks>, resolved: &Resolved, request: &WriteRe
 }
 /// The multi-file write: every precondition first, then the files one by one; a failure, or a cancel seen before a
 /// file is published, restores the files already replaced.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cancel: Option<&CancellationToken>) -> Result<Vec<FileStat>, FsError> {
     let resolved = requests.iter().map(|r| resolve_write(r.path.as_path())).collect::<Result<Vec<Resolved>, FsError>>()?;
     let targets: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
@@ -5290,7 +5278,6 @@ fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cance
     targets.iter().map(|t| stat_path(t)).collect()
 }
 /// Node: `atomicWrite`. The caller holds the write lock of `target`.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn atomic_write(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&CancellationToken>) -> Result<(), FsError> {
     let existing = match expect {
         Expect::EditVersion { version, original } => {
@@ -5320,7 +5307,6 @@ fn atomic_write(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&
     }
     publish_temp(target, &tmp, expect, cancel, fsync)
 }
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn write_temp(target: &Path, tmp: &Path, content: &[u8], existing: Option<&fs::Metadata>, fsync: bool) -> Result<(), FsError> {
     let written = (|| -> Result<(), (FsStep, io::Error)> {
         let open_step = || FsStep::Open { path: AbsPath::new(tmp).expect("a resolved target is absolute") };
@@ -5335,7 +5321,6 @@ fn write_temp(target: &Path, tmp: &Path, content: &[u8], existing: Option<&fs::M
     })();
     written.map_err(|(step, e)| io_error(&e, target).at(step))
 }
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn publish_temp(target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&CancellationToken>, fsync: bool) -> Result<(), FsError> {
     let attempts = if cfg!(windows) { RENAME_BACKOFFS_MS.len() + 1 } else { 1 };
     // The final attempt has no backoff; Unix takes only that first, non-retried attempt.
@@ -5390,7 +5375,6 @@ fn publish_temp(target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&Canc
 }
 #[async_trait]
 impl FileService for LocalFileService {
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn stat(&self, lane: InteractiveIo, path: AbsPath) -> Result<FileStat, FsError> {
         on_read(lane, move || {
             let p = path.as_path();
@@ -5399,7 +5383,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn stat_for_locator(&self, lane: InteractiveIo, path: AbsPath) -> Result<LocatorStat, FsError> {
         on_read(lane, move || {
             let p = path.as_path();
@@ -5413,7 +5396,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn lstat_for_locator(&self, lane: InteractiveIo, path: AbsPath) -> Result<LocatorStat, FsError> {
         on_read(lane, move || {
             let p = path.as_path();
@@ -5423,7 +5405,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn read(&self, lane: InteractiveIo, path: AbsPath, range: ReadRange) -> Result<FileBytes, FsError> {
         on_read(lane, move || {
             let p = path.as_path();
@@ -5434,7 +5415,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn read_versioned(&self, lane: InteractiveIo, path: AbsPath, offset: u64, max_len: u64) -> Result<(FileStat, FileBytes), FsError> {
         on_read(lane, move || {
             let p = path.as_path();
@@ -5450,7 +5430,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn list_dir(&self, lane: InteractiveIo, path: AbsPath) -> Result<Vec<DirEntry>, FsError> {
         on_read(lane, move || {
             let mut entries = list_entries(path.as_path())?;
@@ -5460,7 +5439,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn list_dir_for_ranking(&self, lane: InteractiveIo, path: AbsPath, cap: usize) -> Result<(Vec<DirEntry>, bool), FsError> {
         on_read(lane, move || {
             let mut entries = list_entries(path.as_path())?;
@@ -5473,31 +5451,26 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn write(&self, lane: DurabilityIo, request: WriteRequest) -> Result<FileStat, FsError> {
         let locks = self.locks.clone();
         on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, None)).await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn write_cancellable(&self, lane: DurabilityIo, request: WriteRequest, cancel: CancellationToken) -> Result<FileStat, FsError> {
         let locks = self.locks.clone();
         on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, Some(&cancel))).await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn write_batch(&self, lane: DurabilityIo, requests: Vec<WriteRequest>) -> Result<Vec<FileStat>, FsError> {
         let locks = self.locks.clone();
         on(lane, move || write_batch_resolved(&locks, &requests, None)).await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn write_batch_cancellable(&self, lane: DurabilityIo, requests: Vec<WriteRequest>, cancel: CancellationToken) -> Result<Vec<FileStat>, FsError> {
         let locks = self.locks.clone();
         on(lane, move || write_batch_resolved(&locks, &requests, Some(&cancel))).await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn create_dir(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
         on(lane, move || {
             let p = path.as_path();
@@ -5507,7 +5480,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn rename(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
         on(lane, move || {
             let (f, t) = (from.as_path(), to.as_path());
@@ -5526,7 +5498,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn copy(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
         on(lane, move || {
             let (f, t) = (from.as_path(), to.as_path());
@@ -5541,7 +5512,6 @@ impl FileService for LocalFileService {
         .await?
     }
 
-    #[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
     async fn remove(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
         on(lane, move || {
             let p = path.as_path();
@@ -5640,7 +5610,6 @@ impl Served<SearchMatch> {
     }
 }
 /// A walk request's walk, its entries listed through `dirs` ([`tree`]).
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn walking(request: &WalkRequest, dirs: Box<dyn tree::Dirs>) -> Result<Walking, FsError> {
     let root = request.root.as_path();
     let mut builder = WalkBuilder::new(root);
@@ -5658,7 +5627,6 @@ fn walking(request: &WalkRequest, dirs: Box<dyn tree::Dirs>) -> Result<Walking, 
 }
 /// A text search's walk, its entries listed through `dirs` ([`tree`]): siblings in name order, depth first, so the
 /// files come in `PathBuf` order, the order Node's server answers in, each searched as the walk reaches it.
-#[allow(clippy::result_large_err, reason = "preserve the canonical FileService FsError payload and public error contract")]
 fn text_listing(request: &SearchRequest, dirs: Box<dyn tree::Dirs>) -> Result<Walked, FsError> {
     let root = request.root.as_path();
     // The excludes are overrides; the includes only choose among the files the ignore rules let through. A whitelist

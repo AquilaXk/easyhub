@@ -51,7 +51,7 @@ pub(crate) struct Proc {
 /// the async runtime the child's pipes register with.
 pub(crate) fn spawn_command(program: &Path, args: &[OsString], envs: &[(&str, &str)], rt: &Handle) -> std::io::Result<Proc> {
     let _entered = rt.enter();
-    spawn_contained(worker_command(program, args, envs, Stdio::piped())).map_err(|(error, _child)| error)
+    spawn_contained(worker_command(program, args, envs, Stdio::piped())).map_err(|boxed| boxed.0)
 }
 
 /// Spawns the shared render browser under containment with stdout discarded (`Stdio::null()`): only
@@ -59,19 +59,18 @@ pub(crate) fn spawn_command(program: &Path, args: &[OsString], envs: &[(&str, &s
 /// never fill and deadlock the browser.
 pub(crate) fn spawn_browser_command(program: &Path, args: &[OsString], envs: &[(&str, &str)], rt: &Handle) -> std::io::Result<Proc> {
     let _entered = rt.enter();
-    spawn_contained(worker_command(program, args, envs, Stdio::null())).map_err(|(error, _child)| error)
+    spawn_contained(worker_command(program, args, envs, Stdio::null())).map_err(|boxed| boxed.0)
 }
 
 /// Creates `command` and puts it under containment. The child of a failed attach (created suspended, never resumed) is
 /// ended and handed back with the error.
-#[allow(clippy::result_large_err, reason = "Return the owned child with containment failures so cleanup is preserved without an extra allocation")]
-fn spawn_contained(mut command: Command) -> Result<Proc, (std::io::Error, Option<Child>)> {
-    let mut child = command.spawn().map_err(|error| (error, None))?;
+fn spawn_contained(mut command: Command) -> Result<Proc, Box<(std::io::Error, Option<Child>)>> {
+    let mut child = command.spawn().map_err(|error| Box::new((error, None)))?;
     match Containment::attach(&child) {
         Ok(containment) => Ok(Proc { child, containment }),
         Err(error) => {
             let _ = child.start_kill();
-            Err((error, Some(child)))
+            Err(Box::new((error, Some(child))))
         }
     }
 }
@@ -385,7 +384,7 @@ mod tests {
         crate::containment::FAIL_NEXT_ATTACH.with(|fail| fail.set(true));
         let (error, child) = match spawn_contained(starts_a_grandchild()) {
             Ok(_) => panic!("a worker that could not be contained was started"),
-            Err(failed) => failed,
+            Err(failed) => *failed,
         };
         assert!(error.to_string().contains("attach failed"), "{error}");
         let mut child = child.expect("the child was created");

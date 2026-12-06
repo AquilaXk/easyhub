@@ -350,6 +350,7 @@ impl SavedLoginReads for Reads {
                         pending.push(node.clone());
                     }
                 }
+                // SAFETY: `walker` and `node` are live UIA COM interfaces on the MTA thread.
                 child = step(unsafe { walker.GetNextSiblingElement(&node) })?;
             }
         }
@@ -384,6 +385,7 @@ impl SavedLoginReads for Reads {
                 break;
             }
             // Length only: a password field reads back masked.
+            // SAFETY: `pattern` is a live `IUIAutomationValuePattern` COM interface.
             if unsafe { pattern.CurrentValue() }.is_ok_and(|actual| actual.len() == length) {
                 return Ok(true);
             }

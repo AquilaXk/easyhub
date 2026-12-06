@@ -609,7 +609,6 @@ struct KeyEngines {
 }
 
 impl KeyEngines {
-    #[allow(clippy::result_large_err, reason = "preserve canonical ProviderError/CoreError payloads and the established domain error contract without boxing")]
     async fn engine(&self, account: &str) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
         if account == "default" {
             return Ok(self.primary.clone());

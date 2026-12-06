@@ -33,12 +33,15 @@ pub(crate) const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
 /// An open process of a job: its pid names it until the handle closes.
 pub(crate) struct Member(HANDLE);
 
+// SAFETY: A Windows process `HANDLE` is an opaque kernel object handle safe to send and share across threads; operations on it are thread-safe in Win32.
 unsafe impl Send for Member {}
+// SAFETY: Shared references only call thread-safe Win32 wait/query functions on the immutable handle.
 unsafe impl Sync for Member {}
 
 impl Member {
     /// Whether it has signalled its exit.
     pub(crate) fn exited(&self) -> bool {
+        // SAFETY: `self.0` is a live process handle opened with `PROCESS_SYNCHRONIZE`; timeout 0 polls without blocking.
         (unsafe { WaitForSingleObject(self.0, 0) }) == WAIT_OBJECT_0
     }
 
@@ -48,6 +51,7 @@ impl Member {
     fn may_be_exiting_host(&self) -> bool {
         let mut path = [0u16; 1024];
         let mut len = path.len() as u32;
+        // SAFETY: `self.0` is an open process handle with `PROCESS_QUERY_LIMITED_INFORMATION`, `path` holds `len` writable `u16`s, and `&mut len` is valid.
         if unsafe { QueryFullProcessImageNameW(self.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) } == 0 {
             return true;
         }
@@ -58,6 +62,7 @@ impl Member {
 
 impl Drop for Member {
     fn drop(&mut self) {
+        // SAFETY: `Member` exclusively owns the Win32 handle returned by `OpenProcess` and closes it once on drop.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -67,6 +72,7 @@ fn list_pids(job: HANDLE) -> Option<Vec<usize>> {
     loop {
         // The list's header (two u32s) takes one usize on 64-bit, then one usize per process.
         let mut buffer = vec![0usize; 1 + room];
+        // SAFETY: `job` is a valid job object handle and `buffer` has `buffer.len() * size_of::<usize>()` writable bytes, aligned for `JOBOBJECT_BASIC_PROCESS_ID_LIST`.
         let ok = unsafe {
             QueryInformationJobObject(
                 job,
@@ -77,6 +83,7 @@ fn list_pids(job: HANDLE) -> Option<Vec<usize>> {
             )
         };
         let error = io::Error::last_os_error();
+        // SAFETY: `buffer` is `usize`-aligned and at least `size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()` bytes long, initialized by zeroing and `QueryInformationJobObject`.
         let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
         if ok != 0 && list.NumberOfProcessIdsInList == list.NumberOfAssignedProcesses {
             return Some(buffer[1..1 + list.NumberOfProcessIdsInList as usize].to_vec());
@@ -94,6 +101,7 @@ fn members(job: HANDLE) -> Option<Vec<Member>> {
     let ids = list_pids(job)?;
     let mut members = Vec::with_capacity(ids.len());
     for pid in ids {
+        // SAFETY: `OpenProcess` takes scalar flags and a PID and returns null on failure.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid as u32) };
         if handle.is_null() {
             // A pid that names nothing any more ended between the list and the open.
@@ -104,6 +112,7 @@ fn members(job: HANDLE) -> Option<Vec<Member>> {
         }
         let member = Member(handle);
         let mut inside = 0;
+        // SAFETY: `handle` and `job` are valid handles and `&mut inside` is a valid out-pointer.
         if unsafe { IsProcessInJob(handle, job, &mut inside) } == 0 {
             return None;
         }
@@ -126,6 +135,7 @@ pub(crate) fn snapshot_members(job: HANDLE) -> (Vec<Member>, bool) {
     let mut complete = true;
     let mut members = Vec::with_capacity(ids.len());
     for pid in ids {
+        // SAFETY: `OpenProcess` takes scalar flags and a PID and returns null on failure.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid as u32) };
         if handle.is_null() {
             if io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32) {
@@ -135,6 +145,7 @@ pub(crate) fn snapshot_members(job: HANDLE) -> (Vec<Member>, bool) {
         }
         let member = Member(handle);
         let mut inside = 0;
+        // SAFETY: `handle` and `job` are valid handles and `&mut inside` is a valid out-pointer.
         if unsafe { IsProcessInJob(handle, job, &mut inside) } == 0 {
             complete = false;
             continue;
@@ -181,6 +192,7 @@ pub(crate) fn wait_all<M: std::borrow::Borrow<Member>>(members: &[M], deadline: 
             return;
         }
         let ms = left.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: `handles` contains between 1 and `MAXIMUM_WAIT_OBJECTS` live `SYNCHRONIZE` handles borrowed from `members`.
         unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 1, ms) };
     }
 }

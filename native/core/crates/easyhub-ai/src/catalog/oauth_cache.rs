@@ -506,7 +506,6 @@ impl OauthModelCache {
     /// One fetch of the roster, coalesced per route and sampled identity key: callers that ask while one is in flight share
     /// its answer instead of starting another (`refreshCodexCatalog`). `sampled` is the key the caller read the roster
     /// under; a caller with none fetches alone.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn refresh(
         &self,
         listing: Arc<dyn easyhub_core_api::domain::provider::ModelListing>,
@@ -536,7 +535,6 @@ impl OauthModelCache {
         flight.await
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn fetch(
         &self,
         listing: Arc<dyn easyhub_core_api::domain::provider::ModelListing>,

@@ -1047,10 +1047,6 @@ impl BrowserApprovals {
     }
 
     /// Raises the card and settles what its answer stores.
-    #[allow(
-        clippy::result_large_err,
-        reason = "Keep the canonical structured tool error and existing call contract by value without an extra boxing allocation"
-    )]
     async fn raise(
         &self,
         thread: &ThreadId,

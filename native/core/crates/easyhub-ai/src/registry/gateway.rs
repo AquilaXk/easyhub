@@ -1445,7 +1445,6 @@ impl GatewayAdapter {
     /// `sendWireRoute`: the session's pin when it names this provider and model and the model is still offered on
     /// it, else a fresh resolution (a send carrying tools counts as an agent/tool request). With the route, the
     /// rerouted pin it stands on, if any; `None` for a fixed wire.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn route_of(&self, request: &ModelRequest) -> Result<(Wire, Option<Value>, Option<WireRoute>), ProviderError> {
         let routing = match self.pick {
             WirePick::Fixed(wire) => {
@@ -1497,7 +1496,6 @@ impl GatewayAdapter {
     }
 
     /// One attempt on `wire`, with the send's own headers.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn attempt_on(
         &self,
         wire: Wire,

@@ -100,6 +100,7 @@ mod platform {
 
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
+            // SAFETY: `OwnedHandle` exclusively owns a valid Win32 handle and closes it once on drop.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -140,14 +141,17 @@ mod platform {
 
     fn open_volume(volume: u16) -> Option<OwnedHandle> {
         let path = ['\\' as u16, '\\' as u16, '.' as u16, '\\' as u16, volume, ':' as u16, 0];
+        // SAFETY: `path` is a NUL-terminated UTF-16 device path alive for the duration of `CreateFileW`.
         let handle =
             unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null(), OPEN_EXISTING, 0, null_mut()) };
         (handle != INVALID_HANDLE_VALUE).then_some(OwnedHandle(handle))
     }
 
     fn query_journal(handle: HANDLE) -> Option<USN_JOURNAL_DATA_V0> {
+        // SAFETY: `USN_JOURNAL_DATA_V0` is a plain C POD struct where all-zero bits are valid.
         let mut journal: USN_JOURNAL_DATA_V0 = unsafe { zeroed() };
         let mut returned = 0u32;
+        // SAFETY: `handle` is an open volume handle, `&mut journal` holds `size_of::<USN_JOURNAL_DATA_V0>()` writable bytes, and `&mut returned` is a valid `u32` out-pointer.
         let ok = unsafe {
             DeviceIoControl(
                 handle,
@@ -165,6 +169,7 @@ mod platform {
 
     fn volume_serial(handle: HANDLE) -> Option<u32> {
         let mut serial = 0u32;
+        // SAFETY: `handle` is an open volume handle, optional string buffers are null with length 0, and `&mut serial` is a valid `u32` out-pointer.
         let ok = unsafe { GetVolumeInformationByHandleW(handle, null_mut(), 0, &mut serial, null_mut(), null_mut(), null_mut(), 0) };
         (ok != 0).then_some(serial)
     }
@@ -174,12 +179,15 @@ mod platform {
     fn collect_usn_records(output: &[u8], changed: &mut HashSet<u64>, parents: &mut HashSet<u64>) -> Option<()> {
         let mut offset = size_of::<i64>();
         while offset + 8 <= output.len() {
+            // SAFETY: Loop guard guarantees `offset + 8 <= output.len()`, so 4 bytes at `offset` are in bounds for unaligned `u32` read.
             let record_length = unsafe { std::ptr::read_unaligned(output.as_ptr().add(offset) as *const u32) } as usize;
             if record_length == 0 || offset + record_length > output.len() {
                 return None;
             }
+            // SAFETY: Loop guard guarantees `offset + 8 <= output.len()`, so 2 bytes at `offset + 4` are in bounds for unaligned `u16` read.
             let major = unsafe { std::ptr::read_unaligned(output.as_ptr().add(offset + 4) as *const u16) };
             if major == 2 && record_length >= size_of::<USN_RECORD_V2>() {
+                // SAFETY: `offset + record_length <= output.len()` and `record_length >= size_of::<USN_RECORD_V2>()`, so the full POD `USN_RECORD_V2` lies in bounds.
                 let record = unsafe { std::ptr::read_unaligned(output.as_ptr().add(offset) as *const USN_RECORD_V2) };
                 changed.insert(record.FileReferenceNumber);
                 parents.insert(record.ParentFileReferenceNumber);
@@ -204,6 +212,7 @@ mod platform {
                 UsnJournalID: journal_id,
             };
             let mut returned = 0u32;
+            // SAFETY: `handle` is an open volume handle, `&input` and `output` match their byte-length arguments, and `&mut returned` is a valid `u32` out-pointer.
             let mut call = |code| unsafe {
                 DeviceIoControl(
                     handle,
@@ -223,6 +232,7 @@ mod platform {
             if ok == 0 || returned < size_of::<i64>() as u32 {
                 return None;
             }
+            // SAFETY: `returned >= size_of::<i64>()` and `output.len() == 1 MiB`, so the leading `i64` next-USN is in bounds.
             let next = unsafe { std::ptr::read_unaligned(output.as_ptr() as *const i64) };
             collect_usn_records(&output[..returned as usize], &mut changed, &mut parents)?;
             if next <= cursor {
@@ -243,7 +253,9 @@ mod platform {
     }
 
     pub fn file_identity(file: &File) -> Option<FileIdentity> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C POD struct where all-zero bits are valid.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `file` is a live open `File` handle and `&mut info` is a valid aligned out-pointer.
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
         (ok != 0).then(|| identity_of(&info))
     }
@@ -259,6 +271,7 @@ mod platform {
 
     pub fn path_identity(path: &Path) -> Option<FileIdentity> {
         let wide = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer alive for the duration of `CreateFileW`.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -271,7 +284,9 @@ mod platform {
             )
         };
         let handle = (handle != INVALID_HANDLE_VALUE).then_some(OwnedHandle(handle))?;
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C POD struct where all-zero bits are valid.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `handle` is a valid open handle owned by `OwnedHandle` and `&mut info` is a valid aligned out-pointer.
         let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) };
         (ok != 0).then(|| identity_of(&info))
     }
@@ -285,6 +300,7 @@ mod platform {
                 Type: FileIdType,
                 Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: file_id as i64 },
             };
+            // SAFETY: `volume.0` is an open volume handle and `&descriptor` has `dwSize` initialized to `size_of::<FILE_ID_DESCRIPTOR>()`.
             let handle = unsafe {
                 OpenFileById(
                     volume.0,
@@ -299,11 +315,13 @@ mod platform {
                 continue;
             }
             let handle = OwnedHandle(handle);
+            // SAFETY: `handle.0` is valid; passing a null buffer with length 0 queries the required UTF-16 length.
             let required = unsafe { GetFinalPathNameByHandleW(handle.0, null_mut(), 0, FILE_NAME_NORMALIZED) };
             if required == 0 {
                 continue;
             }
             let mut buffer = vec![0u16; required as usize + 1];
+            // SAFETY: `handle.0` is valid and `buffer` has `buffer.len()` writable `u16` elements matching the length argument.
             let written = unsafe { GetFinalPathNameByHandleW(handle.0, buffer.as_mut_ptr(), buffer.len() as u32, FILE_NAME_NORMALIZED) };
             if written == 0 || written as usize >= buffer.len() {
                 continue;

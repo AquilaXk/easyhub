@@ -188,7 +188,6 @@ impl ModelDriver {
 
     /// One model submission: its own attempt (the handle returned reports the response's boundaries), governed from connect to the last body byte. The `exchange`'s own liveness is
     /// folded into the attempt's phase windows, not left running underneath them.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     pub async fn send(&self, call: &ModelCall, request: WireRequest, exchange: Exchange) -> Result<(HttpResponse, AttemptHandle), ProviderError> {
         let attempt = call.begin_on(&*self.transport);
         let exchange = Exchange { liveness: Liveness::cancel_only(), ..exchange };

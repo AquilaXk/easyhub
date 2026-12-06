@@ -1,8 +1,6 @@
 //! `WireCodec` for the Responses wire: one codec per route and transport.
 //! Pure: credentials, clock and ids come through the config's `WireContext`.
 
-#![allow(clippy::result_large_err, reason = "the frozen provider error type is returned unboxed")]
-
 use easyhub_core_api::domain::keepalive::TransportKind;
 use easyhub_core_api::domain::provider::ErrorResponse;
 use easyhub_core_api::domain::provider::ModelRequest;

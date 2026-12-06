@@ -233,7 +233,6 @@ impl PageCtx {
 
     /// One sign-in question to the host about this page. The hooks add to a command that already ran, so a host that cannot answer
     /// them (a failure of its own) says nothing; a command the caller cancelled, or a person who took the page, still ends it.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn sign_in(
         &self,
         op: BrowserSignInOp,
@@ -259,7 +258,6 @@ impl PageCtx {
 
     /// Before a click, fill or type is sent (`linkedSignIn.beforeAction`): the host notes which field of a provider's sign-in the agent is
     /// about to name, from the command's own `ref`, `target`, `text` and `fields`.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn before_action(&self, action: Action, command: &Value) -> Result<(), RunError> {
         if !matches!(action, Action::Click | Action::Fill | Action::Type) {
             return Ok(());
@@ -273,7 +271,6 @@ impl PageCtx {
     /// After the action: a page that asks for a sign-in a saved login fits is signed in by the host once per site and turn, and its
     /// note leads a fresh observation that replaces the reply (`autoSignIn.afterCommand`); the identity a provider flow last used
     /// is a line ahead of the reply (`linkedSignIn.replyLine`). An `open` answers with its placement, the note and the line.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn after_command(
         &self,
         action: Action,
@@ -455,7 +452,6 @@ impl PageCtx {
 
     /// The reply of a command that observed the page (`snapshotResult`): the page settled, its postcondition verified, a snapshot
     /// taken and put into words, and the screenshot the command asked for bound to it.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn snapshot_reply(&self, command: &Value, options: &ReplyOptions) -> Result<ToolReply, RunError> {
         let action = text_of(command.get("action"));
         let blocked = |facts: &PageFacts| facts.pending_dialog.as_ref().map(|dialog| blocking_dialog_reply(dialog, true, &|text: &str| self.redact(text)));
@@ -526,7 +522,6 @@ impl PageCtx {
     }
 
     /// The screenshot of the command, bound to the snapshot just taken; coordinate actions are then expressed in it.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn attach_shot(&self, command: &Value, reply: &mut ToolReply) -> Result<(), RunError> {
         let params = observe::screenshot_params(&self.page_id, command, self.background)?;
         let full_page = params.full_page == Some(true);
@@ -548,7 +543,6 @@ impl PageCtx {
     }
 
     /// What follows a gesture: the settled snapshot reply, or, for a step of a sequence, only whether the page settled.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn settled(&self, command: &Value, options: &ReplyOptions) -> Result<ToolReply, RunError> {
         if command.get("internalStep") != Some(&Value::Bool(true)) {
             return self.snapshot_reply(command, options).await;
@@ -563,7 +557,6 @@ impl PageCtx {
     }
 
     /// The reply of an action that is not an observation: its own lead, the recovery notes when it asked for them, the settled page.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn gesture_reply(
         &self,
         output: ActionOutput,
@@ -590,7 +583,6 @@ impl PageCtx {
     }
 
     /// One step of a sequence: the dialog's answer when the page is blocked, else the action.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn dispatch(
         &self,
         action: Action,
@@ -642,7 +634,6 @@ impl PageCtx {
     }
 
     /// The action itself, on a page no dialog blocks for it.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn act(
         &self,
         action: Action,
@@ -898,7 +889,6 @@ impl PageCtx {
         })
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn snapshot_action(&self, command: &Value) -> Result<ToolReply, RunError> {
         let plan = observe::plan_snapshot(command)?;
         let precondition = self.page_precondition();
@@ -930,7 +920,6 @@ impl PageCtx {
     }
 
     /// `locate`: a semantic snapshot (the command's query cleared) and, on top of it, the visual candidates for the query.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn locate_action(&self, command: &Value) -> Result<ToolReply, RunError> {
         let mut observing = command.clone();
         if let Some(fields) = observing.as_object_mut() {
@@ -958,7 +947,6 @@ impl PageCtx {
 
     /// `network`: the recorded requests, or one request's detail. The detail reads bodies from the page, so the request is copied
     /// out of the ledger first (the mirror lends its ledgers only synchronously).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn network_action(&self, command: &Value) -> Result<ToolReply, RunError> {
         let precondition = self.page_precondition();
         let call = self.observe_call(Some(&precondition));
@@ -971,7 +959,6 @@ impl PageCtx {
         Ok(diagnostics::network_detail(&call, &request, command, now).await?)
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn navigate_action(&self, action: Action, command: &Value, options: &ReplyOptions) -> Result<ToolReply, RunError> {
         self.invalidate();
         match self.moved(action, command).await? {
@@ -1000,7 +987,6 @@ impl PageCtx {
         })
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn evaluate_action(
         &self,
         command: &Value,

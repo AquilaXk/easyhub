@@ -48,6 +48,7 @@ impl OwnedHandle {
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
+        // SAFETY: `OwnedHandle` exclusively owns a valid non-sentinel Win32 handle validated at construction.
         unsafe {
             let _ = CloseHandle(self.0);
         }
@@ -69,6 +70,7 @@ impl OwnedDesktop {
 
 impl Drop for OwnedDesktop {
     fn drop(&mut self) {
+        // SAFETY: `OwnedDesktop` exclusively owns a valid non-sentinel desktop handle validated at construction.
         unsafe {
             let _ = CloseDesktop(self.0);
         }
@@ -87,6 +89,7 @@ impl SecurityDescriptor {
     pub fn from_sddl(sddl: &str) -> windows::core::Result<Self> {
         let wide_sddl = wide(sddl);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `wide_sddl` is a NUL-terminated UTF-16 string and `descriptor` receives a `LocalAlloc`-backed buffer owned by `SecurityDescriptor`.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 windows::core::PCWSTR(wide_sddl.as_ptr()),
@@ -119,6 +122,7 @@ impl SecurityDescriptor {
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
         if !self.descriptor.0.is_null() {
+            // SAFETY: `self.descriptor` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` and is freed exactly once here via `LocalFree`.
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(self.descriptor.0)));
             }
@@ -129,6 +133,9 @@ impl Drop for SecurityDescriptor {
 /// The string SID of the user a token belongs to. Shared by every SID lookup
 /// below so the `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW`
 /// dance lives in one place.
+///
+/// # Safety
+/// `token` must be a valid Win32 access token handle opened with at least `TOKEN_QUERY`.
 unsafe fn token_user_sid(token: HANDLE) -> windows::core::Result<String> {
     let mut needed = 0u32;
     // First call sizes the buffer; it is expected to fail with
@@ -152,6 +159,7 @@ unsafe fn token_user_sid(token: HANDLE) -> windows::core::Result<String> {
 /// elevated install this is still the consenting user, not SYSTEM, because
 /// elevation raises integrity without changing the token's user.
 pub fn current_user_sid() -> windows::core::Result<String> {
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle and `OpenProcessToken` returns a `TOKEN_QUERY` handle wrapped in `OwnedHandle`.
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
@@ -166,6 +174,7 @@ pub fn current_user_sid() -> windows::core::Result<String> {
 /// signed in. Requires `SeTcbPrivilege`, which the SYSTEM service and helper
 /// hold; callers running as a plain user get `None`.
 pub fn session_user_sid(session_id: u32) -> Option<String> {
+    // SAFETY: `WTSQueryUserToken` populates an owned primary token handle that is wrapped in `OwnedHandle` and valid for `token_user_sid`.
     unsafe {
         let mut raw = HANDLE::default();
         WTSQueryUserToken(session_id, &mut raw).ok()?;
@@ -178,6 +187,7 @@ pub fn session_user_sid(session_id: u32) -> Option<String> {
 /// impersonating the client. Always reverts to self before returning, even on
 /// error, so the helper thread never keeps the client's identity.
 pub fn client_user_sid(pipe: HANDLE) -> Option<String> {
+    // SAFETY: `pipe` is a connected server pipe handle; `ImpersonateNamedPipeClient` is paired unconditionally with `RevertToSelf` before returning, and the opened thread token is wrapped in `OwnedHandle`.
     unsafe {
         ImpersonateNamedPipeClient(pipe).ok()?;
         let result = (|| -> windows::core::Result<String> {
@@ -194,6 +204,7 @@ pub fn client_user_sid(pipe: HANDLE) -> Option<String> {
 /// The SID of the user a process runs as, by pid. Used by the client to confirm
 /// the pipe server process is SYSTEM before trusting it with the secret.
 pub fn process_user_sid(pid: u32) -> Option<String> {
+    // SAFETY: Both `OpenProcess` and `OpenProcessToken` handles are validated and wrapped in `OwnedHandle` before calling `token_user_sid`.
     unsafe {
         let process = OwnedHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?)?;
         let mut raw = HANDLE::default();

@@ -82,7 +82,9 @@ pub(crate) struct WinProcess {
     handle: HANDLE,
 }
 
+// SAFETY: A Win32 process `HANDLE` is a thread-safe kernel object handle owned exclusively by `WinProcess`.
 unsafe impl Send for WinProcess {}
+// SAFETY: Shared references only invoke thread-safe Win32 process APIs on the immutable handle.
 unsafe impl Sync for WinProcess {}
 
 impl WinProcess {
@@ -91,6 +93,7 @@ impl WinProcess {
     }
 
     pub(crate) fn terminate(&self, code: u32) -> io::Result<()> {
+        // SAFETY: `self.handle` is a live process handle owned by `WinProcess` until drop.
         if unsafe { TerminateProcess(self.handle, code) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -107,6 +110,7 @@ impl WinProcess {
     }
 
     fn wait_for(&self, milliseconds: u32) -> io::Result<Option<ExitStatus>> {
+        // SAFETY: `self.handle` is a live process handle with wait/query rights and `&mut code` is a valid `u32` out-pointer.
         unsafe {
             match WaitForSingleObject(self.handle, milliseconds) {
                 WAIT_OBJECT_0 => {}
@@ -130,6 +134,7 @@ impl AsRawHandle for WinProcess {
 
 impl Drop for WinProcess {
     fn drop(&mut self) {
+        // SAFETY: `WinProcess` exclusively owns `self.handle` and closes it once on drop.
         unsafe { CloseHandle(self.handle) };
     }
 }
@@ -213,6 +218,7 @@ unsafe extern "system" {
 fn system_directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
     let mut buffer = vec![0u16; 260];
     loop {
+        // SAFETY: `get` is `GetSystemDirectoryW` or `GetWindowsDirectoryW`; `buffer` has `buffer.len()` writable `u16` elements.
         let length = unsafe { get(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
         match length {
             0 => return None,
@@ -269,7 +275,9 @@ struct Inheritable(HANDLE);
 impl Inheritable {
     fn of(source: BorrowedHandle<'_>) -> io::Result<Self> {
         let mut duplicate: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process with no preconditions.
         let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `source` is a valid borrowed handle and `&mut duplicate` is a valid aligned out-pointer.
         let ok = unsafe { DuplicateHandle(process, source.as_raw_handle().cast(), process, &mut duplicate, 0, 1, DUPLICATE_SAME_ACCESS) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -280,6 +288,7 @@ impl Inheritable {
 
 impl Drop for Inheritable {
     fn drop(&mut self) {
+        // SAFETY: `Inheritable` exclusively owns `self.0` returned by `DuplicateHandle` and closes it once on drop.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -292,8 +301,10 @@ struct AttributeList {
 impl AttributeList {
     fn new(count: u32) -> io::Result<Self> {
         let mut size = 0usize;
+        // SAFETY: Passing null list pointer queries the required byte size into `&mut size`.
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size) };
         let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        // SAFETY: `storage` is `usize`-aligned and at least `size` bytes wide for `InitializeProcThreadAttributeList`.
         if unsafe { InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut size) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -306,6 +317,7 @@ impl AttributeList {
 
     /// `value` must stay where it is until the process is created.
     fn set(&mut self, attribute: u32, value: *const std::ffi::c_void, size: usize) -> io::Result<()> {
+        // SAFETY: `self.raw()` is an initialized proc-thread attribute list and caller keeps `value` pinned through `CreateProcessW`.
         let ok = unsafe { UpdateProcThreadAttribute(self.raw(), 0, attribute as usize, value, size, std::ptr::null_mut(), std::ptr::null()) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -316,6 +328,7 @@ impl AttributeList {
 
 impl Drop for AttributeList {
     fn drop(&mut self) {
+        // SAFETY: `self.raw()` was initialized by `InitializeProcThreadAttributeList` and is deleted once here.
         unsafe { DeleteProcThreadAttributeList(self.raw()) };
     }
 }
@@ -421,6 +434,7 @@ pub(crate) fn spawn_observed_until(
         (Stdio::Handles { .. }, None) => unreachable!("handles carry a handle list"),
     }
 
+    // SAFETY: `STARTUPINFOEXW` is a plain Win32 POD struct where all-zero bits are valid.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = list.raw();
@@ -437,8 +451,10 @@ pub(crate) fn spawn_observed_until(
     let mut command_line = wide(spec.command_line);
     let environment = spec.env.map(environment_block);
     let directory = spec.cwd.map(wide);
+    // SAFETY: `PROCESS_INFORMATION` is a plain Win32 POD struct where all-zero bits are valid.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let suspended = if at_creation { 0 } else { CREATE_SUSPENDED };
+    // SAFETY: All wide buffers (`application`, `command_line`, `environment`, `directory`), `list`, and `handle_list`/`job_list` live across `CreateProcessW`.
     let created = unsafe {
         CreateProcessW(
             application.as_ptr(),
@@ -461,18 +477,21 @@ pub(crate) fn spawn_observed_until(
     let started = if at_creation {
         observe(Stage::Joined);
         Ok(())
+    // SAFETY: `job` is a live job handle and `info.hProcess` is the newly created suspended child handle.
     } else if unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         observe(Stage::Joined);
         if abandoned() {
             Err(io::Error::new(io::ErrorKind::Interrupted, "spawn abandoned"))
+        // SAFETY: `info.hThread` is the suspended primary thread handle returned by `CreateProcessW`.
         } else if unsafe { ResumeThread(info.hThread) } == u32::MAX {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
         }
     };
+    // SAFETY: `info.hThread` was returned by `CreateProcessW` and is closed once here.
     unsafe { CloseHandle(info.hThread) };
     if let Err(error) = started {
         // Ended and waited for before the error is answered: the suspended child then holds nothing of this process's.

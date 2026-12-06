@@ -35,6 +35,9 @@ use crate::security::{AceClass, PathKind, ace_controls_access, classify_ace_type
 use crate::winutil::wide;
 
 /// Convert a raw `PSID` to its string form, or `None` if it is null/invalid.
+///
+/// # Safety
+/// `sid` must either be null or point to a valid Windows SID structure alive for the duration of the call.
 unsafe fn sid_to_string(sid: PSID) -> Option<String> {
     if sid.0.is_null() {
         return None;
@@ -53,6 +56,7 @@ fn verify_element(path: &Path) -> Result<(), String> {
 
     // Reject symlinks/junctions: a reparse point could redirect the path to
     // user-controlled storage after this check would otherwise pass.
+    // SAFETY: `wide_path` is a NUL-terminated UTF-16 path passed to `GetFileAttributesW`.
     let attributes = unsafe { GetFileAttributesW(PCWSTR(wide_path.as_ptr())) };
     if attributes == INVALID_FILE_ATTRIBUTES {
         return Err(format!("cannot read attributes of {}", path.display()));
@@ -64,6 +68,7 @@ fn verify_element(path: &Path) -> Result<(), String> {
     // the modify policy is selected by the element's real kind.
     let kind = if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 { PathKind::Directory } else { PathKind::File };
 
+    // SAFETY: `wide_path` is NUL-terminated; `owner` and `dacl` borrow from `descriptor`, which stays alive until after both `sid_to_string` and `verify_dacl` finish and is freed once via `LocalFree`.
     unsafe {
         let mut owner = PSID(std::ptr::null_mut());
         let mut dacl: *mut ACL = std::ptr::null_mut();

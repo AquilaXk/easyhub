@@ -233,7 +233,6 @@ impl GoogleAdapter {
     }
 
     /// A request built for one account must not run under another's.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn check_identity(&self, authorization: &Authorization) -> Result<(), ProviderError> {
         if authorization.identity == self.identity {
             return Ok(());
@@ -314,13 +313,11 @@ impl GoogleAdapter {
 
     /// One authorized model submission of `request`, with the single credential-recovery resend of a 401: each submission is
     /// its own attempt, with a fresh identity and the whole window, whatever came before it.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn dispatch(&self, request: &ModelRequest, wire: &WireRequest) -> Result<(HttpResponse, AttemptHandle), ProviderError> {
         self.dispatch_on(&self.driver, request, wire, false).await
     }
 
     /// The Gemini API key is read once for both cache selection and model dispatch. Other routes keep their own auth.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn dispatch_with_key(
         &self,
         request: &ModelRequest,
@@ -337,7 +334,6 @@ impl GoogleAdapter {
         self.send_authorized(&self.driver, request, wire, &authorization, recovery).await
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn dispatch_on(
         &self,
         driver: &ModelDriver,
@@ -359,7 +355,6 @@ impl GoogleAdapter {
     }
 
     /// The request with `authorization` as one attempt of the driver.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn send_authorized(
         &self,
         driver: &ModelDriver,
@@ -380,7 +375,6 @@ impl GoogleAdapter {
 
     /// One listing fetch: no credential recovery and no resend. Node's listing
     /// calls take whatever credential is current and report what comes back.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn fetch_listing(&self, wire: &WireRequest) -> Result<Vec<u8>, ProviderError> {
         let authorization = self.auth.authorize().await?;
         self.check_identity(&authorization)?;
@@ -396,7 +390,6 @@ impl GoogleAdapter {
 
     /// Every `publisherModels[]` row of one publisher, following `nextPageToken`, appending each completed page
     /// into `items` and incrementing `pages` so a mid-listing timeout or repeated token keeps what already arrived.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn publisher_models(&self, publisher: &str, items: &mut Vec<Value>, pages: &mut usize) -> Result<PublisherEnd, ProviderError> {
         let mut token: Option<String> = None;
         let mut seen: HashSet<String> = HashSet::new();
@@ -928,7 +921,6 @@ struct Hop {
 
 impl Continuation {
     /// The next hop, from `start`, the decoder after the hop that ended with `token`.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn begin(&mut self, token: String, start: GeminiDecoder) -> Result<(), ProviderError> {
         use easyhub_core_api::domain::retry::{RetryClass, RetryState};
         if self.sent >= MAX_CONTINUATION_HOPS {
@@ -986,7 +978,6 @@ impl Continuation {
         super::error::classify(&rejected, &super::error::ErrorDialect::gemini(label), std::time::SystemTime::now())
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn send(&self) -> Result<(Box<dyn BodyStream>, AttemptHandle), ProviderError> {
         let wire = self.hop_wire();
         let (response, attempt) = self.driver.send(&self.call, GoogleAdapter::authorized(&wire, &self.authorization), MODEL_STREAM_FETCH).await?;
@@ -1022,7 +1013,6 @@ enum HopStep {
 
 impl GoogleAdapter {
     /// The long decode of a direct Gemini send whose first hop went out as `wire` (the streamed request) on `key`.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     fn continuation(&self, request: &Arc<ModelRequest>, wire: WireRequest, key: &str) -> Result<Continuation, ProviderError> {
         Ok(Continuation {
             driver: self.driver.clone(),
@@ -1072,7 +1062,6 @@ impl GoogleAdapter {
     }
 
     /// The key the request is sent with, for the families that read one per send (`_getApiKey()`).
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn current_key(&self) -> Result<Option<String>, ProviderError> {
         match &self.reload {
             Some(source) => Ok(Some(source.key().await?)),
@@ -1081,7 +1070,6 @@ impl GoogleAdapter {
     }
 
     /// The HTTP request of a Claude send: the API-key route's Messages body, its images fitted first.
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn claude_fitted(&self, request: &ModelRequest, model: &VertexModel, global: bool) -> Result<WireRequest, ProviderError> {
         let wire = self.codec.claude_wire(request, model, global)?;
         match &self.images {
@@ -1090,7 +1078,6 @@ impl GoogleAdapter {
         }
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange_maas(&self, request: &Arc<ModelRequest>, model: &VertexModel) -> Result<Exchanged, ProviderError> {
         self.auth.authorize().await?;
         request.options.send_identity.raise_stage("requesting");
@@ -1102,7 +1089,6 @@ impl GoogleAdapter {
         Ok(Exchanged { response, queue: VecDeque::new(), global, attempt, cached: None, wire: None })
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange_claude(&self, request: &Arc<ModelRequest>, model: &VertexModel) -> Result<Exchanged, ProviderError> {
         let (mut response, mut attempt) = self.dispatch(request, &self.claude_fitted(request, model, false).await?).await?;
         let global = response.status == 404 && self.codec.falls_back_to_global(request);
@@ -1112,7 +1098,6 @@ impl GoogleAdapter {
         Ok(Exchanged { response, queue: VecDeque::new(), global, attempt, cached: None, wire: None })
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn exchange(&self, request: &Arc<ModelRequest>, key: Option<&str>) -> Result<Exchanged, ProviderError> {
         if let Some(model) = self.codec.maas_model(&request.model) {
             return self.exchange_maas(request, &model).await;
@@ -1164,7 +1149,6 @@ impl GoogleAdapter {
         Ok(Exchanged { response, queue, global, attempt, cached, wire: Some(wire) })
     }
 
-    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
     async fn attempt_served(&self, mut request: Arc<ModelRequest>) -> Result<GoogleStream, ProviderError> {
         let mut key = self.current_key().await?;
         let mut sent = self.exchange(&request, key.as_deref()).await?;

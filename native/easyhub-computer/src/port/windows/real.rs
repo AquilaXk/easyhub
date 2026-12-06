@@ -360,6 +360,7 @@ pub(crate) fn read_message(window: Wid, read: ReadMessage<'_>) -> Result<usize, 
     if sent.0 != 0 {
         return Ok(result);
     }
+    // SAFETY: `GetLastError` reads the calling thread's last Win32 error code with no pointer preconditions.
     Err(refusal(unsafe { GetLastError() }.0))
 }
 

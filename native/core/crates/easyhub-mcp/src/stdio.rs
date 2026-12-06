@@ -102,13 +102,14 @@ fn start(
     if let Some(cwd) = cwd {
         process.current_dir(cwd);
     }
-    spawn_contained(process, &shown, stderr).map_err(|(error, _child)| error)
+    spawn_contained(process, &shown, stderr).map_err(|boxed| boxed.0)
 }
+
+type SpawnContainedError = Box<(TransportError, Option<Child>)>;
 
 /// Creates `process` with piped stdio and puts it under containment. A tree that cannot be contained is not started: the
 /// server would outlive its kill. The child of a failed attach (never resumed) is ended and handed back with the error.
-#[allow(clippy::result_large_err, reason = "Preserve child ownership on attach failure without a new allocation in the cleanup path")]
-fn spawn_contained(mut process: Command, shown: &str, stderr: std::process::Stdio) -> Result<(Child, Containment), (TransportError, Option<Child>)> {
+fn spawn_contained(mut process: Command, shown: &str, stderr: std::process::Stdio) -> Result<(Child, Containment), SpawnContainedError> {
     process.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr).kill_on_drop(true);
     // The leader of a session of its own, and so of its process group, which the core's warden ends with the core.
     // SAFETY: enter_session is async-signal-safe.
@@ -121,12 +122,12 @@ fn spawn_contained(mut process: Command, shown: &str, stderr: std::process::Stdi
     process.creation_flags(0x0800_0000 | 0x0000_0004);
     let spawn_error =
         |source: std::io::Error| TransportError::Spawn { file: shown.to_owned(), code: crate::uv_error::error_code(&source).unwrap_or("UNKNOWN"), source };
-    let mut child = process.spawn().map_err(|source| (spawn_error(source), None))?;
+    let mut child = process.spawn().map_err(|source| Box::new((spawn_error(source), None)))?;
     match Containment::attach(&child) {
         Ok(containment) => Ok((child, containment)),
         Err(source) => {
             let _ = child.start_kill();
-            Err((spawn_error(source), Some(child)))
+            Err(Box::new((spawn_error(source), Some(child))))
         }
     }
 }
@@ -1191,7 +1192,7 @@ mod tests {
         FAIL_NEXT_ATTACH.with(|fail| fail.set(true));
         let (error, child) = match spawn_contained(starts_a_grandchild(), "grandchild", std::process::Stdio::piped()) {
             Ok(_) => panic!("a child that could not be contained was started"),
-            Err(failed) => failed,
+            Err(failed) => *failed,
         };
         assert!(matches!(error, TransportError::Spawn { .. }), "{error:?}");
         let mut child = child.expect("the child was created");

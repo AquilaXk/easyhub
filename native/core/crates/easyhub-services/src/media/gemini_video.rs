@@ -63,7 +63,6 @@ fn key_headers(key: &str) -> Vec<(String, String)> {
 /// Omni's task for its pictures. None is text-to-video and one is the first frame; references keep
 /// their subjects without fixing a frame. Two pictures as a first and a last frame, or several left
 /// unnamed, carry no task: the model reads their roles from the prompt, as Omni advises.
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 fn omni_task(mode: &str, pictures: usize) -> Result<Option<&'static str>, AdapterError> {
     match (mode, pictures) {
         (_, 0) => Ok(Some("text_to_video")),
@@ -84,7 +83,6 @@ fn clip_part(clip: &MediaClip) -> Value {
     json!({ "type": "video", "data": base64::engine::general_purpose::STANDARD.encode(&clip.bytes), "mime_type": clip.mime })
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the call")]
 async fn via_omni(
     http: &dyn JsonPost,
@@ -182,7 +180,6 @@ async fn via_omni(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 async fn via_veo(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
@@ -309,7 +306,6 @@ async fn via_veo(
 /// `generateVideo({ model, prompt, options, references, signal, onProgress })`; `key` is the
 /// Gemini API key.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
-#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,

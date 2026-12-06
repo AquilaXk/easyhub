@@ -49,7 +49,6 @@ fn typed_prompt(input_body: &Value) -> Option<Value> {
 }
 
 /// The turn's input row as it is sent, and whether it is a retried turn's own message. A refusal is the turn's outcome.
-#[allow(clippy::result_large_err, reason = "the refusal is the turn's outcome, returned by value once per turn")]
 pub(super) async fn carry_turn(carry: Carry<'_>) -> Result<(Value, bool), RunOutcome> {
     let Carry {
         parts,
