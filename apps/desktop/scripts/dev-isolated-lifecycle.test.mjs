@@ -444,6 +444,42 @@ test('Linux /proc creation time parses comm with parens, rejects zombies, and wi
   assert.equal(getProcessCreationTimeMs(9999, { platform: 'linux', readText }), null, 'zombie process is not live');
   assert.equal(getProcessCreationTimeMs(8888, { platform: 'linux', readText }), null, 'missing process returns null');
 
+  const darwinPs = {
+    '/darwin/ps/4321': 'S+   Sun Dec  6 09:09:05 2026    \n',
+    '/darwin/ps/9999': 'Z+   Sun Dec  6 09:09:05 2026\n',
+    '/darwin/ps/7777': '   \n',
+    '/darwin/ps/6666': 'S+   not-a-date\n',
+  };
+  const readDarwin = (path) => {
+    if (!(path in darwinPs)) throw new Error('ps exited 1');
+    return darwinPs[path];
+  };
+  assert.equal(
+    getProcessCreationTimeMs(4321, { platform: 'darwin', readText: readDarwin }),
+    Date.UTC(2026, 11, 6, 9, 9, 5),
+    'macOS ps lstart parses UTC creation time including single-digit day padding'
+  );
+  assert.equal(
+    getProcessCreationTimeMs(9999, { platform: 'darwin', readText: readDarwin }),
+    null,
+    'macOS zombie process is not live'
+  );
+  assert.equal(
+    getProcessCreationTimeMs(7777, { platform: 'darwin', readText: readDarwin }),
+    null,
+    'empty ps output returns null'
+  );
+  assert.equal(
+    getProcessCreationTimeMs(6666, { platform: 'darwin', readText: readDarwin }),
+    null,
+    'unparseable ps lstart returns null'
+  );
+  assert.equal(
+    getProcessCreationTimeMs(8888, { platform: 'darwin', readText: readDarwin }),
+    null,
+    'missing macOS process returns null'
+  );
+
   const root = await tempRoot(t);
   const lockFile = join(root, 'locks', 'linux-fallback.lock');
   await mkdir(join(root, 'locks'), { recursive: true });

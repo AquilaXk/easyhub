@@ -396,6 +396,7 @@ impl SourceCache {
         // Even an all-three-byte UTF-8 prefix this long can't fit the largest context budget. A giant line
         // remains oversized without storing its remainder; a line that can be delivered is never clipped.
         let line_cap = super::common::grep_max_bytes().max(512).saturating_add(1).saturating_mul(3);
+        let cache = super::common::FollowCache::new(&ctx.cwd);
         for (path, mut windows) in files {
             if ctx.cancel.is_cancelled() {
                 return Err(super::common::cancelled());
@@ -405,11 +406,13 @@ impl SourceCache {
             }
             merge_windows(&mut windows);
             let entry = self.0.entry(path.clone()).or_insert_with(|| Some(Source::default()));
+            let cache = std::sync::Arc::clone(&cache);
             if let Some(source) = entry
                 && !source
                     .fill(&windows, line_cap, |offset, max_len| {
+                        let cache = std::sync::Arc::clone(&cache);
                         Box::pin(async move {
-                            if !super::common::followable(ctx, path).await {
+                            if !super::common::followable_cached(ctx, &cache, path).await {
                                 return Ok(None);
                             }
                             Ok(guarded(ctx, "grep", ctx.files.read_versioned(ctx.io.interactive, path.clone(), offset, max_len)).await?.ok())

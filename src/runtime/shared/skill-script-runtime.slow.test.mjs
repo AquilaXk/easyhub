@@ -206,12 +206,15 @@ test('the launcher directory goes first on PATH of the given env only, without d
     const win = { ...skillScriptRuntime(), platform: 'win32' };
     const dir = skillLauncherDir(win, dataDir);
     const env = { Path: 'C:\\Windows;C:\\Tools' };
-    assert.equal(withSkillLauncherPath(env, { runtime: win, dataDir }), env);
+    // Avoid creating Windows backslash paths on a POSIX host CWD; host-platform launcher creation is tested above.
+    const winEnsure = process.platform === 'win32' ? ensureSkillLauncherDir : skillLauncherDir;
+    const posixEnsure = process.platform === 'win32' ? skillLauncherDir : ensureSkillLauncherDir;
+    assert.equal(withSkillLauncherPath(env, { runtime: win, dataDir, ensure: winEnsure }), env);
     assert.deepEqual(env, { Path: `${dir};C:\\Windows;C:\\Tools` });
-    withSkillLauncherPath(env, { runtime: win, dataDir });
+    withSkillLauncherPath(env, { runtime: win, dataDir, ensure: winEnsure });
     assert.equal(env.Path, `${dir};C:\\Windows;C:\\Tools`);
     const posix = { ...skillScriptRuntime(), platform: 'linux' };
-    const posixEnv = withSkillLauncherPath({}, { runtime: posix, dataDir });
+    const posixEnv = withSkillLauncherPath({}, { runtime: posix, dataDir, ensure: posixEnsure });
     assert.equal(posixEnv.PATH, skillLauncherDir(posix, dataDir));
   } finally {
     rmSync(dataDir, { recursive: true, force: true });

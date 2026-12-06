@@ -166,9 +166,21 @@ export async function startCaptureCore(
   const provider = await providerModule.startProvider();
   let child: CoreProcess | null = null;
   let link: { close(): Promise<void> } | null = null;
+  let coreEnv: NodeJS.ProcessEnv | null = null;
   const closeAll = async (): Promise<void> => {
     await link?.close().catch(() => {});
     await provider.close().catch(() => {});
+  };
+  const stopLaunchedCore = async (): Promise<void> => {
+    if (!child || !coreEnv) return;
+    await requestCoreStop({
+      child,
+      bin,
+      runtimeRoot: profile.runtime,
+      env: coreEnv,
+      timeoutMs: STOP_TIMEOUT_MS,
+      ...(dependencies.spawnImpl ? { spawnImpl: dependencies.spawnImpl } : {}),
+    });
   };
   try {
     const agent = captureAgentConfig(
@@ -178,6 +190,7 @@ export async function startCaptureCore(
     );
     writeFileSync(profile.config, JSON.stringify({ agent }, null, 2));
     const env = captureCoreEnvironment(profile, baseEnv);
+    coreEnv = env;
     const resolveEndpoint = (dependencies.resolveCore ?? resolveLocalCore)({
       runtimeRoot: profile.runtime,
       bin,
@@ -218,6 +231,7 @@ export async function startCaptureCore(
     };
   } catch (error) {
     await closeAll();
+    await stopLaunchedCore().catch(() => {});
     throw error;
   }
 }

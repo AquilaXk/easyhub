@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
@@ -159,6 +159,56 @@ test('startCaptureCore closes the provider when the core does not come up', asyn
     };
     await assert.rejects(startCaptureCore({ userData }, dependencies), /core did not serve/);
     assert.deepEqual(events, ['provider closed']);
+  } finally {
+    rmSync(userData, { recursive: true, force: true });
+  }
+});
+
+test('startCaptureCore stops a launched core when openLink fails after launch', async () => {
+  const userData = scratch();
+  try {
+    const events = [];
+    const { dependencies } = fakeDependencies(events);
+    const launched = Object.assign(new EventEmitter(), {
+      pid: 4242,
+      exitCode: null,
+      signalCode: null,
+      kill() {
+        events.push('child killed');
+        this.exitCode = 0;
+        queueMicrotask(() => this.emit('exit', 0, null));
+        return true;
+      },
+    });
+    dependencies.resolveCore = (options) => async () => {
+      writeFileSync(join(options.runtimeRoot, 'daemon.json'), JSON.stringify({ pid: launched.pid }));
+      options.onLaunched?.(launched);
+      return { url: 'ws://127.0.0.1:9/rpc', token: 'tok' };
+    };
+    dependencies.spawnImpl = (_bin, args) => {
+      events.push(`spawn ${args.join(' ')}`);
+      const stopChild = Object.assign(new EventEmitter(), {
+        stderr: new EventEmitter(),
+        kill() {
+          return true;
+        },
+      });
+      queueMicrotask(() => {
+        launched.exitCode = 0;
+        launched.emit('exit', 0, null);
+        stopChild.emit('exit', 0, null);
+      });
+      return stopChild;
+    };
+    dependencies.openLink = async () => {
+      throw new Error('versionRefused');
+    };
+    await assert.rejects(startCaptureCore({ userData }, dependencies), /versionRefused/);
+    assert.ok(events.includes('provider closed'), 'provider is closed on handshake failure');
+    assert.ok(
+      events.some((event) => event.startsWith('spawn ctl stop ')),
+      `launched core is stopped instead of leaked on handshake failure (saw: ${JSON.stringify(events)})`
+    );
   } finally {
     rmSync(userData, { recursive: true, force: true });
   }

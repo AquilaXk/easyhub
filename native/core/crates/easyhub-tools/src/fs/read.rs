@@ -1114,6 +1114,19 @@ pub(super) async fn read_target(ctx: &ToolContext, raw: &str) -> Result<Result<A
     guarded_target(ctx, raw).await
 }
 
+/// [`read_target`] sharing a per-walk [`super::common::FollowCache`] so repeated ancestor directories are stat'd once per walk.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+pub(super) async fn read_target_cached(
+    ctx: &ToolContext,
+    cache: &std::sync::Arc<super::common::FollowCache>,
+    raw: &str,
+) -> Result<Result<AbsPath, String>, ToolError> {
+    if url_as_path(raw) {
+        return Ok(Err(URL_AS_PATH.to_owned()));
+    }
+    super::common::admit_with_cache(ctx, &ctx.cwd, raw, super::common::Access::Read, Some(std::sync::Arc::clone(cache))).await
+}
+
 /// `raw` resolved against the cwd once the spelling given, its resolution and every link on the way meet the read guards;
 /// the refusal text otherwise. Every tool that opens a path it was handed passes through here before the OS sees it.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]

@@ -1882,7 +1882,7 @@ pub(crate) async fn glob_files(
         let mut stamped = futures::stream::iter(entries.into_iter().map(|e| {
             let cache = std::sync::Arc::clone(&cache);
             async move {
-                let allowed = !guard_read_targets || super::read::read_target(ctx, &fwd(e.path.as_path())).await?.is_ok();
+                let allowed = !guard_read_targets || super::read::read_target_cached(ctx, &cache, &fwd(e.path.as_path())).await?.is_ok();
                 let m = if allowed { mtime_millis(ctx, &cache, &e.path).await } else { None };
                 Ok::<_, ToolError>((e.path, m))
             }

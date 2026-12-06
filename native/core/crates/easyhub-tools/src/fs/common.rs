@@ -333,7 +333,7 @@ pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: 
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-async fn admit_with_cache(
+pub(super) async fn admit_with_cache(
     ctx: &ToolContext,
     base: &AbsPath,
     raw: &str,
@@ -424,7 +424,6 @@ fn refused_link_target(roots: &[String], path: &Path, refusal: &str, shown: &str
 /// to a remote host or hang on a device, whatever the spelling of the link. Only a link is resolved, and with the OS's
 /// own resolver as Node's `fsPromises.realpath` does: a file on a mapped drive is then the share it lives on. The
 /// refusal names the link and its target.
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
 fn symlink_target_refusal(roots: &[String], full: &Path, shown: &str) -> Option<String> {
     symlink_target_refusal_cached(roots, full, shown, None)
 }
@@ -457,7 +456,6 @@ fn resolve_link_hop(
     Ok(full.strip_prefix(link_path).ok().map(|tail| target.join(tail)))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
 fn symlink_target_refusal_with(
     roots: &[String],
     full: &Path,

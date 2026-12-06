@@ -237,8 +237,11 @@ export function ensureSkillLauncherDir(runtime = skillScriptRuntime(), dataDir =
  * workers keep their PATH. The directory holds nothing but the launchers, so
  * no existing command is shadowed.
  */
-export function withSkillLauncherPath(env, { runtime = skillScriptRuntime(), dataDir = resolvePluginData() } = {}) {
-  const dir = ensureSkillLauncherDir(runtime, dataDir);
+export function withSkillLauncherPath(
+  env,
+  { runtime = skillScriptRuntime(), dataDir = resolvePluginData(), ensure = ensureSkillLauncherDir } = {}
+) {
+  const dir = ensure(runtime, dataDir);
   const delimiter = runtime.platform === 'win32' ? ';' : ':';
   // Windows env keys are case-insensitive and usually spelled `Path`.
   const key =

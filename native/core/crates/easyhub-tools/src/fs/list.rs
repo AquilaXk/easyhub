@@ -296,6 +296,7 @@ async fn collect_rows(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>) -> Resu
         return Ok(out);
     }
     // One level of the walk per stack entry: its entries still to visit, each followed by what lies below it.
+    let cache = super::common::FollowCache::new(&ctx.cwd);
     let mut stack = vec![root.into_iter()];
     while let Some(level) = stack.last_mut() {
         let Some(entry) = level.next() else {
@@ -316,7 +317,7 @@ async fn collect_rows(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>) -> Resu
             }
         }
         if let Some(dir) = below
-            && super::common::followable(ctx, &dir).await
+            && super::common::followable_cached(ctx, &cache, &dir).await
         {
             match guarded(ctx, "list", ctx.files.list_dir(ctx.io.interactive, dir.clone())).await? {
                 Ok(children) => stack.push(visible_counting(children, hidden, include_noise, &mut out.noise).into_iter()),
@@ -373,8 +374,15 @@ async fn row_stat(ctx: &ToolContext, path: &AbsPath) -> Option<LocatorStat> {
     ctx.files.lstat_for_locator(ctx.io.interactive, path.clone()).await.ok()
 }
 
-async fn line_count(ctx: &ToolContext, path: &AbsPath, len: u64) -> Option<u64> {
-    if len > LINE_COUNT_MAX_BYTES || !super::common::followable(ctx, path).await {
+async fn line_count(ctx: &ToolContext, cache: Option<&std::sync::Arc<super::common::FollowCache>>, path: &AbsPath, len: u64) -> Option<u64> {
+    if len > LINE_COUNT_MAX_BYTES {
+        return None;
+    }
+    let allowed = match cache {
+        Some(cache) => super::common::followable_cached(ctx, cache, path).await,
+        None => super::common::followable(ctx, path).await,
+    };
+    if !allowed {
         return None;
     }
     let bytes = ctx.files.read(ctx.io.interactive, path.clone(), ReadRange::default()).await.ok()?.bytes;
@@ -405,7 +413,13 @@ impl Metadata {
     }
 }
 
-async fn meta_suffix(ctx: &ToolContext, path: &AbsPath, known: Option<LocatorStat>, meta: Metadata) -> String {
+async fn meta_suffix(
+    ctx: &ToolContext,
+    cache: Option<&std::sync::Arc<super::common::FollowCache>>,
+    path: &AbsPath,
+    known: Option<LocatorStat>,
+    meta: Metadata,
+) -> String {
     if meta == Metadata::None {
         return String::new();
     }
@@ -418,7 +432,7 @@ async fn meta_suffix(ctx: &ToolContext, path: &AbsPath, known: Option<LocatorSta
     };
     let mtime = stat.modified.map(iso_utc).unwrap_or_else(|| "?".to_owned());
     let lines = if meta == Metadata::Full && stat.kind == EntryKind::File {
-        line_count(ctx, path, stat.len).await.map(|n| format!("\t{n}")).unwrap_or_default()
+        line_count(ctx, cache, path, stat.len).await.map(|n| format!("\t{n}")).unwrap_or_default()
     } else {
         String::new()
     };
@@ -567,7 +581,7 @@ impl ListTool {
             if stat.kind != EntryKind::File {
                 return Err(not_a_directory(&abs));
             }
-            let suffix = meta_suffix(ctx, &abs, Some(stat), meta).await;
+            let suffix = meta_suffix(ctx, None, &abs, Some(stat), meta).await;
             let root_cwd = ctx.cwd.as_path().parent().is_none();
             let shown = if root_cwd { fwd(abs.as_path()) } else { display_path(abs.as_path(), &ctx.cwd) };
             return Ok(text_output(format!("{shown}\tfile{suffix}")));
@@ -610,10 +624,14 @@ impl ListTool {
         } else {
             use futures::StreamExt as _;
             let items: Vec<_> = page.iter().map(|row| (row.name.clone(), row.kind, row.path.clone(), row.stat)).collect();
+            let cache = super::common::FollowCache::new(&ctx.cwd);
             let rendered = guarded(ctx, "list", async move {
-                futures::stream::iter(items.into_iter().map(|(name, kind, path, stat)| async move {
-                    let suffix = meta_suffix(ctx, &path, stat, meta).await;
-                    format!("{name}\t{}{suffix}", type_name(kind))
+                futures::stream::iter(items.into_iter().map(|(name, kind, path, stat)| {
+                    let cache = std::sync::Arc::clone(&cache);
+                    async move {
+                        let suffix = meta_suffix(ctx, Some(&cache), &path, stat, meta).await;
+                        format!("{name}\t{}{suffix}", type_name(kind))
+                    }
                 }))
                 .buffered(STATS_AHEAD)
                 .collect::<Vec<_>>()

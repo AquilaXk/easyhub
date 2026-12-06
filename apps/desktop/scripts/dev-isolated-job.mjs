@@ -88,6 +88,7 @@ function getDarwinProcessCreationTimeMs(pid, readText) {
         ? readText(`/darwin/ps/${pid}`)
         : execFileSync('/bin/ps', ['-o', 'stat=,lstart=', '-p', String(pid)], {
             encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
             env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
             timeout: 5_000,
           })

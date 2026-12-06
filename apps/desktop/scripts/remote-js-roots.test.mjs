@@ -292,6 +292,7 @@ test('the trim keeps the roots and what they reach, resolving nested copies, for
     'node_modules/b',
     'node_modules/b/node_modules/c',
   ]);
+  assert.deepEqual(linux.lock.packages['node_modules/a'].optionalDependencies, { 'a-linux-x64': '1' });
   assert.deepEqual(linux.manifest.dependencies, { a: '^1' });
   assert.deepEqual(linux.lock.packages[''].dependencies, { a: '^1' });
   assert.deepEqual(linux.manifest.overrides, { a: '^1' });
@@ -299,6 +300,27 @@ test('the trim keeps the roots and what they reach, resolving nested copies, for
   const mac = trimManifest({ manifest, lock, roots: ['a'], target: { os: 'darwin', cpu: 'arm64' } });
   assert.ok(mac.lock.packages['node_modules/a-darwin-arm64']);
   assert.equal(mac.lock.packages['node_modules/a-linux-x64'], undefined);
+  assert.deepEqual(mac.lock.packages['node_modules/a'].optionalDependencies, { 'a-darwin-arm64': '1' });
+
+  // A nested inapplicable copy of `opt` must not strip an applicable top-level copy of `opt` from another package.
+  const mixedLock = {
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'x', dependencies: { a: '^1' } },
+      'node_modules/a': { version: '1.0.0', dependencies: { b: '^1' }, optionalDependencies: { opt: '1' } },
+      'node_modules/b': { version: '1.0.0', optionalDependencies: { opt: '2' } },
+      'node_modules/opt': { version: '1.0.0', os: ['linux'], cpu: ['x64'] },
+      'node_modules/b/node_modules/opt': { version: '2.0.0', os: ['darwin'], cpu: ['arm64'] },
+    },
+  };
+  const mixed = trimManifest({
+    manifest: { dependencies: { a: '^1' } },
+    lock: mixedLock,
+    roots: ['a'],
+    target: { os: 'linux', cpu: 'x64' },
+  });
+  assert.deepEqual(mixed.lock.packages['node_modules/a'].optionalDependencies, { opt: '1' });
+  assert.equal(mixed.lock.packages['node_modules/b'].optionalDependencies, undefined);
 });
 
 test('a reached package that is not a dependency, or not locked, stops the stage', () => {

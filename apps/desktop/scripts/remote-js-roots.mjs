@@ -106,7 +106,7 @@ export function trimManifest({ manifest, lock, roots, target }) {
       throw new Error(`${name} is reached from the remote entry points but is not in package-lock.json`);
     dependencies[name] = wanted;
   }
-  const { keep, inapplicable } = lockClosure(lock, Object.keys(dependencies), target);
+  const { keep, inapplicable, lookup } = lockClosure(lock, Object.keys(dependencies), target);
   const packages = { '': { ...lock.packages[''], dependencies } };
   delete packages[''].devDependencies;
   delete packages[''].optionalDependencies;
@@ -115,7 +115,10 @@ export function trimManifest({ manifest, lock, roots, target }) {
     const entry = lock.packages[path];
     if (entry.optionalDependencies && inapplicable.size > 0) {
       const keptOptional = Object.fromEntries(
-        Object.entries(entry.optionalDependencies).filter(([name]) => !inapplicable.has(name))
+        Object.entries(entry.optionalDependencies).filter(([name]) => {
+          const found = lookup(path, name);
+          return !found || keep.has(found);
+        })
       );
       const next = { ...entry };
       if (Object.keys(keptOptional).length > 0) next.optionalDependencies = keptOptional;
@@ -170,7 +173,7 @@ function lockClosure(lock, roots, target) {
     }
   };
   for (const name of roots) visit(`node_modules/${name}`);
-  return { keep, inapplicable };
+  return { keep, inapplicable, lookup };
 }
 
 const dependencyGroups = (manifest) => [
