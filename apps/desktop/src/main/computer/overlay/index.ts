@@ -43,7 +43,7 @@ export function createComputerUseOverlay(
   // GNOME Wayland: a client window cannot refuse focus, so no Electron window may exist while an agent drives.
   const gnome = Boolean(seams.indicator) || usesGnomeHelper();
   const indicator = seams.indicator ?? (gnome ? createGnomeIndicator(locale) : null);
-  const cursorOverlay = gnome ? { dispose(): void {} } : createComputerUseCursorOverlay(source);
+  const cursorOverlay = gnome ? { dispose(): void {} } : createComputerUseCursorOverlay(source, locale);
   let disposed = false;
   let latestSnapshot: ComputerUseSnapshot = source.snapshot();
   let latestPresentation = computerUseOverlayPresentation(latestSnapshot, locale);

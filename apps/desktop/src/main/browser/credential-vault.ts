@@ -134,7 +134,8 @@ export function secureOrigin(value: string): string {
 /** A login's masked display label: the first and last visible character with
  *  the rest hidden, the host kept on an email. The agent never sees more. */
 export function maskedCredentialLabel(username: string, locale?: string): string {
-  const savedAccount = (): string => (locale ? translateNativeUi(locale, 'Saved account') : nativeT('Saved account'));
+  const savedAccount = (): string =>
+    typeof locale === 'string' && locale ? translateNativeUi(locale, 'Saved account') : nativeT('Saved account');
   const value = username.trim();
   if (!value) return savedAccount();
   const at = value.lastIndexOf('@');

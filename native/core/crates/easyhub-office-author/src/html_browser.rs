@@ -142,6 +142,41 @@ mod tests {
     fn the_layout_deadline_is_ninety_seconds() {
         assert_eq!(LAYOUT_TIMEOUT, Duration::from_secs(90));
     }
+
+    #[tokio::test]
+    async fn a_stalled_devtools_socket_times_out_during_launch_and_releases_hold() {
+        use std::sync::atomic::AtomicBool;
+
+        struct StalledEndpoint {
+            url: String,
+            released: Arc<AtomicBool>,
+        }
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        #[async_trait::async_trait]
+        impl BrowserEndpoint for StalledEndpoint {
+            async fn lease(&self) -> Result<(String, BrowserHold), String> {
+                Ok((self.url.clone(), Box::new(DropFlag(self.released.clone()))))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let released = Arc::new(AtomicBool::new(false));
+        let endpoint = StalledEndpoint { url: format!("ws://{addr}/devtools/browser/stalled"), released: released.clone() };
+        let error = HtmlBrowser::launch_with_timeout(&endpoint, Duration::from_millis(100)).await.err().expect("stalled socket must time out");
+        assert_eq!(error, "Timed out after 100 ms while connecting to the render browser");
+        assert!(released.load(Ordering::Acquire), "browser lease hold must drop on connect timeout");
+        server.abort();
+    }
 }
 
 impl AuthorLanes {
@@ -211,6 +246,10 @@ impl HtmlBrowser {
     /// glyph advances not snapped to hinted widths (`--font-render-hinting=none`, so a line breaks where the Word and
     /// PowerPoint render breaks it): the shared render browser is started with that flag (easyhub-exthost `browser.rs`).
     pub async fn launch(endpoint: &dyn BrowserEndpoint) -> Result<Arc<Self>, String> {
+        Self::launch_with_timeout(endpoint, CONNECT_TIMEOUT).await
+    }
+
+    async fn launch_with_timeout(endpoint: &dyn BrowserEndpoint, connect_timeout: Duration) -> Result<Arc<Self>, String> {
         let (url, hold) = endpoint.lease().await?;
         let setup = async {
             let cdp = Arc::new(Cdp::connect(&url).await?);
@@ -218,9 +257,9 @@ impl HtmlBrowser {
             let context_id = context.get("browserContextId").and_then(Value::as_str).unwrap_or_default().to_string();
             Ok::<_, String>((cdp, context_id))
         };
-        let (cdp, context_id) = easyhub_rt::time::timeout(CONNECT_TIMEOUT, setup)
+        let (cdp, context_id) = easyhub_rt::time::timeout(connect_timeout, setup)
             .await
-            .map_err(|_| format!("Timed out after {} ms while connecting to the render browser", CONNECT_TIMEOUT.as_millis()))??;
+            .map_err(|_| format!("Timed out after {} ms while connecting to the render browser", connect_timeout.as_millis()))??;
         Ok(Arc::new(Self { cdp, context_id, hold: Mutex::new(Some(hold)) }))
     }
 

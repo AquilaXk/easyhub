@@ -269,7 +269,7 @@ mod tests {
     async fn a_browser_that_writes_large_stdout_does_not_deadlock() {
         let config = RenderBrowserConfig {
             command: Some((crate::pool::tests::fake_binary("ext_fake_browser"), vec!["noisy-stdout".into()])),
-            profile_root: std::env::temp_dir().join("easyhub-exthost-noisy-stdout-tests"),
+            profile_root: std::env::temp_dir().join("easyhub-exthost-idle-tests"),
             no_sandbox: false,
         };
         let launches = Arc::new(AtomicU64::new(0));

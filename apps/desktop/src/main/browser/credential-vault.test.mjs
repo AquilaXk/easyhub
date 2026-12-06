@@ -647,4 +647,9 @@ test('maskedCredentialLabel localizes empty and short-username fallbacks across 
   assert.equal(maskedCredentialLabel('', 'ja'), '保存済みアカウント');
   assert.equal(maskedCredentialLabel('a', 'zh-CN'), '已保存的账号');
   assert.equal(maskedCredentialLabel('a@example.com', 'ja'), 'a•••@example.com');
+  assert.deepEqual(['', 'ab', 'a@example.com'].map(maskedCredentialLabel), [
+    maskedCredentialLabel(''),
+    maskedCredentialLabel('ab'),
+    'a•••@example.com',
+  ]);
 });

@@ -23,7 +23,10 @@ class WindowFixture extends EventEmitter {
             this.finishScript = resolve;
           });
         if (this.isDestroyed()) throw new Error('fixture renderer is closed');
-        if (script.includes('window.easyhubAgentCursor(')) this.rendered = true;
+        if (script.includes('window.easyhubAgentCursor(')) {
+          this.rendered = true;
+          this.lastCursorScript = script;
+        }
         return { handler: true, ring: true, opacity: 1 };
       },
     });
@@ -374,6 +377,26 @@ test('failure before renderer loading releases the allocated window and permits 
     assert.equal(windows.length, start + 2);
   } finally {
     fault = '';
+    overlay.dispose();
+    coordinator.reset();
+  }
+});
+
+test('cursor overlay propagates its locale into localized mode labels', async () => {
+  fault = '';
+  const start = windows.length;
+  const overlay = createComputerUseCursorOverlay(coordinator, 'ko');
+  try {
+    begin('ko-fg', 'foreground');
+    begin('ko-bg', 'background');
+    assert.equal(await prepareCursorFeedback('ko-fg'), 'ready');
+    assert.equal(await prepareCursorFeedback('ko-bg'), 'ready');
+    show('ko-fg', 'hwnd:0xABC', 'foreground');
+    show('ko-bg', 'hwnd:0xDEF', 'background');
+    await settle();
+    assert.match(windows[start].lastCursorScript ?? '', /"context":"포그라운드"/);
+    assert.match(windows[start + 1].lastCursorScript ?? '', /"context":"백그라운드"/);
+  } finally {
     overlay.dispose();
     coordinator.reset();
   }

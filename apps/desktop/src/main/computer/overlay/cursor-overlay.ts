@@ -23,7 +23,8 @@ export interface ComputerUseCursorOverlay {
 
 /** `source` is the presence the arrows follow: the core-driven mirror, or (the default) the in-process coordinator. */
 export function createComputerUseCursorOverlay(
-  source: ComputerPresenceSource = computerUseCoordinator
+  source: ComputerPresenceSource = computerUseCoordinator,
+  locale = 'en'
 ): ComputerUseCursorOverlay {
   const surfaces = new Map<string, CursorSurface>();
   let visibleCursorEvents = new Map<string, number>();
@@ -83,7 +84,7 @@ export function createComputerUseCursorOverlay(
         .filter((activity) => present.has(activity.sessionId) && !released.has(activity.sessionId))
         .map((activity) => [activity.sessionId, activity.mode])
     );
-    const cursors = tail.update(computerUseCursorPresentations(latestSnapshot), presentationBlocked(), modes);
+    const cursors = tail.update(computerUseCursorPresentations(latestSnapshot, locale), presentationBlocked(), modes);
     visibleCursorEvents = new Map(cursors.map((cursor) => [cursor.sessionId, cursor.eventId]));
     watchHeldPointers(cursors);
     const desired = new Set(cursors.map((cursor) => cursor.sessionId));
