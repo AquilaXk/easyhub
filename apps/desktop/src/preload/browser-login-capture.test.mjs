@@ -18,6 +18,7 @@ function setupDom(html, options = {}) {
     send: (signal) => signals.push(signal),
     now: () => nowMs,
     settleDelayMs: options.settleDelayMs ?? 30,
+    ...(options.dedupeWindowMs !== undefined ? { dedupeWindowMs: options.dedupeWindowMs } : {}),
   });
   return {
     dom,
@@ -251,5 +252,100 @@ test('captures SPA div login button click inside the login container when no <fo
     ]);
   } finally {
     cleanup();
+  }
+});
+
+test('clears lastSubmit on pagehide and automatically when the dedupe window expires', async () => {
+  const { dom, signals, cleanup } = setupDom(
+    `
+    <form id="f">
+      <input name="email" type="email" value="alice@example.com" />
+      <input name="password" type="password" value="ephemeral-secret" />
+      <button type="submit">Sign in</button>
+    </form>
+  `,
+    { dedupeWindowMs: 25, settleDelayMs: 200 }
+  );
+  try {
+    const form = dom.window.document.getElementById('f');
+    const fireSubmit = () => form.dispatchEvent(new dom.window.Event('submit', { bubbles: true }));
+
+    fireSubmit();
+    fireSubmit();
+    assert.equal(signals.length, 1, 'duplicate submit within window is coalesced');
+
+    // pagehide clears lastSubmit immediately even if the clock has not moved.
+    dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+    fireSubmit();
+    assert.equal(signals.length, 2, 'submit after pagehide is not deduped against cleared secret');
+
+    // Dedupe timer clears lastSubmit after window expiry even with a frozen clock.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    fireSubmit();
+    assert.equal(signals.length, 3, 'submit after dedupe timer expiry is not deduped against cleared secret');
+  } finally {
+    cleanup();
+  }
+});
+
+test('cancels pending SPA settle when clicking an auxiliary control before the modal closes', async () => {
+  const { dom, signals, cleanup } = setupDom(
+    `
+    <div id="modal">
+      <form id="f">
+        <input name="email" type="email" value="alice@example.com" />
+        <input name="password" type="password" value="pw-123" />
+        <button id="cancel" type="button">Cancel</button>
+        <button type="submit">Sign in</button>
+      </form>
+    </div>
+  `,
+    { settleDelayMs: 25 }
+  );
+  try {
+    const doc = dom.window.document;
+    doc.getElementById('f').dispatchEvent(new dom.window.Event('submit', { bubbles: true }));
+    assert.equal(signals.length, 1);
+
+    // User cancels/closes the modal after a failed or slow submit -> settle must be cancelled.
+    doc.getElementById('cancel').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('modal').remove();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(signals, [{ kind: 'submit', username: 'alice@example.com', password: 'pw-123' }]);
+  } finally {
+    cleanup();
+  }
+});
+
+test('prefers visible username inputs over hidden inputs and ignores hidden inputs when no password field is present', () => {
+  const both = setupDom(`
+    <form id="f">
+      <input type="hidden" name="user_id" autocomplete="username" value="internal-hidden-id" />
+      <input type="text" value="visible-user@example.com" />
+      <input type="password" value="pw-visible" />
+    </form>
+  `);
+  try {
+    both.dom.window.document.getElementById('f').dispatchEvent(new both.dom.window.Event('submit', { bubbles: true }));
+    assert.deepEqual(both.signals, [
+      { kind: 'submit', username: 'visible-user@example.com', password: 'pw-visible' },
+    ]);
+  } finally {
+    both.cleanup();
+  }
+
+  const hiddenOnlyStep1 = setupDom(`
+    <form id="f1">
+      <input type="hidden" name="username" autocomplete="username" value="hidden-step1" />
+      <button type="submit">Continue</button>
+    </form>
+  `);
+  try {
+    hiddenOnlyStep1.dom.window.document
+      .getElementById('f1')
+      .dispatchEvent(new hiddenOnlyStep1.dom.window.Event('submit', { bubbles: true }));
+    assert.deepEqual(hiddenOnlyStep1.signals, []);
+  } finally {
+    hiddenOnlyStep1.cleanup();
   }
 });

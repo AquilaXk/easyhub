@@ -36,8 +36,24 @@ function fakeVault() {
     seal: (text) => Buffer.from(text, 'utf8'),
     unseal: (buf) => buf.toString('utf8'),
   });
+  const inFlight = new Set();
+  const origMatchLogin = vault.matchLogin.bind(vault);
+  vault.matchLogin = (...args) => {
+    const promise = origMatchLogin(...args);
+    inFlight.add(promise);
+    void promise.finally(() => inFlight.delete(promise));
+    return promise;
+  };
+  async function waitPromotions() {
+    while (inFlight.size > 0) {
+      await Promise.allSettled([...inFlight]);
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+  }
   return {
     vault,
+    waitPromotions,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -45,10 +61,11 @@ function fakeVault() {
 function fakeGuest(url, session = {}) {
   const emitter = new EventEmitter();
   let currentUrl = url;
+  let frameUrlOverride;
   let destroyed = false;
   const mainFrame = {
     get url() {
-      return currentUrl;
+      return frameUrlOverride !== undefined ? frameUrlOverride : currentUrl;
     },
   };
   return {
@@ -58,6 +75,12 @@ function fakeGuest(url, session = {}) {
     once: (event, listener) => emitter.once(event, listener),
     getURL: () => currentUrl,
     isDestroyed: () => destroyed,
+    setFrameUrl(nextFrameUrl) {
+      frameUrlOverride = nextFrameUrl;
+    },
+    setUrlWithoutNavigate(nextUrl) {
+      currentUrl = nextUrl;
+    },
     navigate(nextUrl, status = 200) {
       currentUrl = nextUrl;
       emitter.emit('did-navigate', {}, nextUrl, status);
@@ -76,10 +99,8 @@ function fakeGuest(url, session = {}) {
   };
 }
 
-const flush = () => new Promise((resolve) => setTimeout(resolve, 15));
-
 test('offers to save a new HTTPS sign-in after navigation and seals it to the vault on accept', async () => {
-  const { vault, cleanup } = fakeVault();
+  const { vault, waitPromotions, cleanup } = fakeVault();
   try {
     const prompts = createBrowserPasswordSavePrompts({ vault });
     const guest = fakeGuest('https://app.example.com/login');
@@ -93,7 +114,7 @@ test('offers to save a new HTTPS sign-in after navigation and seals it to the va
     assert.equal(prompts.pending(guest), undefined, 'not offered before navigation commits');
 
     guest.navigate('https://app.example.com/dashboard', 200);
-    await flush();
+    await waitPromotions();
 
     const offered = prompts.pending(guest);
     assert.ok(offered, 'prompt offered after successful navigation');
@@ -118,7 +139,7 @@ test('offers to save a new HTTPS sign-in after navigation and seals it to the va
 });
 
 test('skips prompt when vault already holds the exact same password and offers update when password changed', async () => {
-  const { vault, cleanup } = fakeVault();
+  const { vault, waitPromotions, cleanup } = fakeVault();
   try {
     await vault.upsert({
       origin: 'https://app.example.com',
@@ -137,7 +158,7 @@ test('skips prompt when vault already holds the exact same password and offers u
       password: 'old-password',
     });
     guest.navigate('https://app.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(guest), undefined);
 
     // Changed password -> update prompt.
@@ -147,7 +168,7 @@ test('skips prompt when vault already holds the exact same password and offers u
       password: 'new-password',
     });
     guest.navigate('https://app.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     const offered = prompts.pending(guest);
     assert.ok(offered);
     assert.equal(offered.update, true);
@@ -161,7 +182,7 @@ test('skips prompt when vault already holds the exact same password and offers u
 });
 
 test('supports two-step sign-in, SPA in-page navigation, and SPA modal settle', async () => {
-  const { vault, cleanup } = fakeVault();
+  const { vault, waitPromotions, cleanup } = fakeVault();
   try {
     const prompts = createBrowserPasswordSavePrompts({ vault });
     const guest = fakeGuest('https://accounts.example.com/step1');
@@ -171,7 +192,7 @@ test('supports two-step sign-in, SPA in-page navigation, and SPA modal settle', 
     guest.navigate('https://accounts.example.com/step2', 200);
     prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: '', password: 'step2-secret' });
     guest.navigateInPage('https://accounts.example.com/inbox', true);
-    await flush();
+    await waitPromotions();
 
     const first = prompts.pending(guest);
     assert.ok(first);
@@ -181,7 +202,7 @@ test('supports two-step sign-in, SPA in-page navigation, and SPA modal settle', 
     // SPA modal login without URL change (settled signal).
     prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'modal@example.com', password: 'modal-secret' });
     prompts.capture(guest, guest.mainFrame, { kind: 'settled' });
-    await flush();
+    await waitPromotions();
     const second = prompts.pending(guest);
     assert.ok(second);
     assert.equal(second.username, 'modal@example.com');
@@ -191,7 +212,7 @@ test('supports two-step sign-in, SPA in-page navigation, and SPA modal settle', 
 });
 
 test('drops candidate on HTTP 4xx/5xx, non-HTTPS, subframe, agent-driven page, or Never for this site', async () => {
-  const { vault, cleanup } = fakeVault();
+  const { vault, waitPromotions, cleanup } = fakeVault();
   try {
     let agentDriven = false;
     const prompts = createBrowserPasswordSavePrompts({
@@ -204,7 +225,7 @@ test('drops candidate on HTTP 4xx/5xx, non-HTTPS, subframe, agent-driven page, o
     prompts.watch(g1);
     prompts.capture(g1, g1.mainFrame, { kind: 'submit', username: 'a', password: 'bad' });
     g1.navigate('https://app.example.com/login', 401);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g1), undefined);
 
     // Non-HTTPS -> ignored.
@@ -212,34 +233,34 @@ test('drops candidate on HTTP 4xx/5xx, non-HTTPS, subframe, agent-driven page, o
     prompts.watch(httpGuest);
     prompts.capture(httpGuest, httpGuest.mainFrame, { kind: 'submit', username: 'a', password: 'p' });
     httpGuest.navigate('http://insecure.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(httpGuest), undefined);
 
     // Cross-origin subframe -> rejected.
     prompts.capture(g1, { url: 'https://evil.example.com/iframe' }, { kind: 'submit', username: 'a', password: 'p' });
     g1.navigate('https://app.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g1), undefined);
 
     // Agent-controlled page -> ignored.
     agentDriven = true;
     prompts.capture(g1, g1.mainFrame, { kind: 'submit', username: 'a', password: 'p' });
     g1.navigate('https://app.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g1), undefined);
     agentDriven = false;
 
     // Never for this site -> suppresses future prompts for that origin only.
     prompts.capture(g1, g1.mainFrame, { kind: 'submit', username: 'a', password: 'p' });
     g1.navigate('https://app.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     const offered = prompts.pending(g1);
     assert.ok(offered);
     assert.equal(await prompts.answer(g1, offered.id, false, 'site'), true);
 
     prompts.capture(g1, g1.mainFrame, { kind: 'submit', username: 'a', password: 'p2' });
     g1.navigate('https://app.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g1), undefined, 'origin is muted after Never for this site');
 
     // Other origin still prompts.
@@ -247,7 +268,7 @@ test('drops candidate on HTTP 4xx/5xx, non-HTTPS, subframe, agent-driven page, o
     prompts.watch(g2);
     prompts.capture(g2, g2.mainFrame, { kind: 'submit', username: 'b', password: 'p3' });
     g2.navigate('https://other.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.ok(prompts.pending(g2));
 
     // Navigating away to a different origin clears active prompt.
@@ -283,7 +304,7 @@ test('fail-closed validation rejects malformed/oversized signals and non-partiti
 });
 
 test('drops staged login on unrelated cross-site navigation, error query redirect, or network failure, and preserves prompt across same-site SSO subdomain redirects', async () => {
-  const { vault, cleanup } = fakeVault();
+  const { vault, waitPromotions, cleanup } = fakeVault();
   try {
     const prompts = createBrowserPasswordSavePrompts({ vault });
 
@@ -292,7 +313,7 @@ test('drops staged login on unrelated cross-site navigation, error query redirec
     prompts.watch(g1);
     prompts.capture(g1, g1.mainFrame, { kind: 'submit', username: 'alice', password: 'pw1' });
     g1.navigate('https://news.other.org/', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g1), undefined, 'must not prompt on unrelated site');
 
     // Redirect back to the same login path with an error query param drops staged candidate.
@@ -300,7 +321,7 @@ test('drops staged login on unrelated cross-site navigation, error query redirec
     prompts.watch(g2);
     prompts.capture(g2, g2.mainFrame, { kind: 'submit', username: 'alice', password: 'wrong' });
     g2.navigate('https://bank.example.com/login?error=invalid_credentials', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g2), undefined, 'must not prompt on login error redirect');
 
     // Main-frame network load failure drops staged candidate.
@@ -309,7 +330,7 @@ test('drops staged login on unrelated cross-site navigation, error query redirec
     prompts.capture(g3, g3.mainFrame, { kind: 'submit', username: 'alice', password: 'pw3' });
     g3.failLoad(-106, true);
     g3.navigate('https://bank.example.com/home', 200);
-    await flush();
+    await waitPromotions();
     assert.equal(prompts.pending(g3), undefined, 'must not prompt after main-frame load failure');
 
     // Same-site subdomain SSO (accounts.example.com -> app.example.com -> app.example.com/inbox) keeps the prompt alive.
@@ -317,7 +338,7 @@ test('drops staged login on unrelated cross-site navigation, error query redirec
     prompts.watch(g4);
     prompts.capture(g4, g4.mainFrame, { kind: 'submit', username: 'sso@example.com', password: 'sso-password' });
     g4.navigate('https://app.example.com/dashboard', 200);
-    await flush();
+    await waitPromotions();
     const ssoPrompt = prompts.pending(g4);
     assert.ok(ssoPrompt, 'same-site SSO redirect promotes prompt');
     assert.equal(ssoPrompt.origin, 'https://accounts.example.com');
@@ -329,6 +350,98 @@ test('drops staged login on unrelated cross-site navigation, error query redirec
     // Leaving to an unrelated origin dismisses the prompt.
     g4.navigate('https://unrelated.org/', 200);
     assert.equal(prompts.pending(g4), undefined);
+  } finally {
+    cleanup();
+  }
+});
+
+test('invalidates in-flight promote() on cross-origin navigation, error responses, load failure, or URL drift before matchLogin resolves', async () => {
+  const cases = [
+    {
+      name: 'cross-origin did-navigate',
+      interrupt: (guest) => guest.navigate('https://evil.other.org/', 200),
+      expectedOffered: false,
+    },
+    {
+      name: 'same-origin HTTP 401 did-navigate',
+      interrupt: (guest) => guest.navigate('https://bank.example.com/login', 401),
+      expectedOffered: false,
+    },
+    {
+      name: 'non-HTTPS did-navigate',
+      interrupt: (guest) => guest.navigate('http://bank.example.com/home', 200),
+      expectedOffered: false,
+    },
+    {
+      name: 'error query return did-navigate',
+      interrupt: (guest) => guest.navigate('https://bank.example.com/login?error=denied', 200),
+      expectedOffered: false,
+    },
+    {
+      name: 'main-frame did-fail-load',
+      interrupt: (guest) => guest.failLoad(-106, true),
+      expectedOffered: false,
+    },
+    {
+      name: 'guest.getURL() origin drift without did-navigate',
+      interrupt: (guest) => guest.setUrlWithoutNavigate('https://drifted.other.net/'),
+      expectedOffered: false,
+    },
+    {
+      name: 'benign same-origin did-navigate',
+      interrupt: (guest) => guest.navigate('https://bank.example.com/settings', 200),
+      expectedOffered: true,
+    },
+  ];
+
+  for (const scenario of cases) {
+    let releaseMatch;
+    const matchCalled = new Promise((resolve) => {
+      releaseMatch = resolve;
+    });
+    const deferred = Promise.withResolvers();
+    const prompts = createBrowserPasswordSavePrompts({
+      vault: {
+        isWritable: () => true,
+        matchLogin: () => {
+          releaseMatch();
+          return deferred.promise;
+        },
+        upsert: async () => {},
+      },
+    });
+    const guest = fakeGuest('https://bank.example.com/login');
+    prompts.watch(guest);
+    prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'alice', password: 'pw' });
+    guest.navigate('https://bank.example.com/dashboard', 200);
+    await matchCalled;
+
+    scenario.interrupt(guest);
+    deferred.resolve('missing');
+    await deferred.promise;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    if (scenario.expectedOffered) {
+      assert.ok(prompts.pending(guest), `${scenario.name}: prompt should still be offered`);
+    } else {
+      assert.equal(prompts.pending(guest), undefined, `${scenario.name}: stale prompt must be dropped`);
+    }
+  }
+});
+
+test('rejects capture signals when senderFrame.url is empty instead of falling back to guest.getURL()', async () => {
+  const { vault, waitPromotions, cleanup } = fakeVault();
+  try {
+    const prompts = createBrowserPasswordSavePrompts({ vault });
+    const guest = fakeGuest('https://bank.example.com/login');
+    prompts.watch(guest);
+    guest.setFrameUrl('');
+
+    prompts.capture(guest, guest.mainFrame, { kind: 'submit', username: 'alice', password: 'secret' });
+    guest.navigate('https://bank.example.com/dashboard', 200);
+    await waitPromotions();
+    assert.equal(prompts.pending(guest), undefined, 'empty senderFrame.url must fail closed');
   } finally {
     cleanup();
   }

@@ -16,8 +16,11 @@ import {
 } from './credential-vault-file';
 import { parseTotpSecret, totpCode } from './totp';
 import { noticeSecretStorageFailure, noticingSafeStorage } from './secret-storage-notice';
+import { secureOrigin } from './secure-origin';
 import { nativeT } from '../native-i18n';
 import { translateNativeUi } from '../../shared/native-ui';
+
+export { secureOrigin };
 
 export const VAULT_FILE_NAME = 'browser-password-vault.bin';
 
@@ -118,17 +121,6 @@ interface StoredVaultLogin {
  *  save and Chrome's last use of it. 0 when none is known. */
 function recency(login: StoredVaultLogin): number {
   return Math.max(login.lastUsedAt ?? 0, login.savedAt ?? 0, login.chromeUsedAt ?? 0);
-}
-
-/** `scheme://host[:port]` of an HTTPS URL with no credentials; '' otherwise. */
-export function secureOrigin(value: string): string {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' || url.username || url.password) return '';
-    return url.origin;
-  } catch {
-    return '';
-  }
 }
 
 /** A login's masked display label: the first and last visible character with

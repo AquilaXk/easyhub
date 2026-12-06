@@ -10,8 +10,9 @@ import {
   MAX_LOGIN_USERNAME_CHARS,
   type BrowserPageLoginSignal,
 } from '../../preload/browser-login-capture';
-import { type CredentialVault, secureOrigin } from './credential-vault';
+import type { CredentialVault } from './credential-vault';
 import { registrableHost } from './linked-sign-in';
+import { secureOrigin } from './secure-origin';
 
 // WHY: drop staged sign-in candidates if no navigation or SPA settle completes within a minute.
 const STAGED_SUBMISSION_TTL_MS = 60_000;
@@ -84,6 +85,17 @@ interface PendingSaveEntry extends BrowserPasswordSavePrompt {
   landedOrigin: string;
 }
 
+interface InFlightPromotion {
+  origin: string;
+  landedOrigin: string;
+  fromUrl: string;
+  gen: number;
+}
+
+function isAllowedPromptOrigin(destOrigin: string, origin: string, landedOrigin: string): boolean {
+  return Boolean(destOrigin) && (destOrigin === origin || destOrigin === landedOrigin);
+}
+
 /** Fail-closed validation of a guest preload login signal. */
 export function parseBrowserLoginSignal(raw: unknown): BrowserPageLoginSignal | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -123,6 +135,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
   const staged = new WeakMap<PasswordSaveGuest, StagedSubmission>();
   const rememberedUsernames = new WeakMap<PasswordSaveGuest, RememberedUsername>();
   const pendingMap = new WeakMap<PasswordSaveGuest, PendingSaveEntry>();
+  const inFlight = new WeakMap<PasswordSaveGuest, InFlightPromotion>();
   const generations = new WeakMap<PasswordSaveGuest, number>();
   const neverOrigins = new Set<string>();
   let serial = 0;
@@ -145,6 +158,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
   const clearGuest = (guest: PasswordSaveGuest): void => {
     bumpGeneration(guest);
     staged.delete(guest);
+    inFlight.delete(guest);
     rememberedUsernames.delete(guest);
     pendingMap.delete(guest);
   };
@@ -166,16 +180,27 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     if (now() - entry.submittedAt > STAGED_SUBMISSION_TTL_MS) return;
     if (guest.isDestroyed() || options.isAgentControlled?.(guest)) return;
     if (neverOrigins.has(entry.origin) || !options.vault.isWritable()) return;
+    const targetLandedOrigin = landedOrigin || entry.origin;
     const gen = bumpGeneration(guest);
+    inFlight.set(guest, {
+      origin: entry.origin,
+      landedOrigin: targetLandedOrigin,
+      fromUrl: entry.fromUrl,
+      gen,
+    });
     let match: 'same' | 'different' | 'missing';
     try {
       match = await options.vault.matchLogin(entry.origin, entry.username, entry.password);
     } catch (error) {
       options.onError?.(error);
       return;
+    } finally {
+      if (inFlight.get(guest)?.gen === gen) inFlight.delete(guest);
     }
     if (generations.get(guest) !== gen || guest.isDestroyed()) return;
     if (neverOrigins.has(entry.origin) || options.isAgentControlled?.(guest)) return;
+    const currentOrigin = secureOrigin(guest.getURL());
+    if (!isAllowedPromptOrigin(currentOrigin, entry.origin, targetLandedOrigin)) return;
     if (match === 'same') return;
     pendingMap.set(guest, {
       id: `save_password_${++serial}`,
@@ -183,7 +208,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
       username: entry.username,
       password: entry.password,
       update: match === 'different',
-      landedOrigin: landedOrigin || entry.origin,
+      landedOrigin: targetLandedOrigin,
     });
   }
 
@@ -194,9 +219,9 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     rawPayload: unknown
   ): void {
     if (guest.isDestroyed() || options.isAgentControlled?.(guest)) return;
-    // Strictly require main-frame origin; cross-origin subframes cannot spoof the page's site.
-    if (!senderFrame || (guest.mainFrame && senderFrame !== guest.mainFrame)) return;
-    const frameUrl = typeof senderFrame.url === 'string' && senderFrame.url ? senderFrame.url : guest.getURL();
+    // Strictly require main-frame origin; cross-origin subframes or empty frame URLs cannot spoof the page's site.
+    if (!senderFrame || !guest.mainFrame || senderFrame !== guest.mainFrame) return;
+    const frameUrl = typeof senderFrame.url === 'string' ? senderFrame.url : '';
     const origin = secureOrigin(frameUrl);
     if (!origin || neverOrigins.has(origin) || !options.vault.isWritable()) return;
     const signal = parseBrowserLoginSignal(rawPayload);
@@ -209,6 +234,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
         const username = signal.username || rememberedUsernameFor(guest, origin);
         if (!username) return;
         rememberedUsernames.delete(guest);
+        inFlight.delete(guest);
         bumpGeneration(guest);
         staged.set(guest, {
           origin,
@@ -234,8 +260,19 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     guest.on('did-navigate', (_event: unknown, url: string, httpResponseCode: number) => {
       const destOrigin = secureOrigin(url);
       const active = pendingMap.get(guest);
-      if (active && (!destOrigin || (destOrigin !== active.origin && destOrigin !== active.landedOrigin))) {
+      if (active && !isAllowedPromptOrigin(destOrigin, active.origin, active.landedOrigin)) {
         pendingMap.delete(guest);
+      }
+      const activePromotion = inFlight.get(guest);
+      if (
+        activePromotion &&
+        ((typeof httpResponseCode === 'number' && httpResponseCode >= 400) ||
+          !isAllowedPromptOrigin(destOrigin, activePromotion.origin, activePromotion.landedOrigin) ||
+          !sameSite(activePromotion.origin, destOrigin) ||
+          isErrorReturnUrl(activePromotion.fromUrl, url))
+      ) {
+        inFlight.delete(guest);
+        bumpGeneration(guest);
       }
       const candidate = staged.get(guest);
       if (!candidate) return;
@@ -252,9 +289,19 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     });
     guest.on('did-navigate-in-page', (_event: unknown, url: string, isMainFrame: boolean) => {
       if (!isMainFrame) return;
+      const destOrigin = secureOrigin(url);
+      const activePromotion = inFlight.get(guest);
+      if (
+        activePromotion &&
+        (!isAllowedPromptOrigin(destOrigin, activePromotion.origin, activePromotion.landedOrigin) ||
+          !sameSite(activePromotion.origin, destOrigin) ||
+          isErrorReturnUrl(activePromotion.fromUrl, url))
+      ) {
+        inFlight.delete(guest);
+        bumpGeneration(guest);
+      }
       const candidate = staged.get(guest);
       if (!candidate || url === candidate.fromUrl) return;
-      const destOrigin = secureOrigin(url);
       if (!destOrigin || !sameSite(candidate.origin, destOrigin) || isErrorReturnUrl(candidate.fromUrl, url)) {
         staged.delete(guest);
         return;
@@ -266,6 +313,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
       (_event: unknown, errorCode: number, _errorDescription: string, _validatedURL: string, isMainFrame: boolean) => {
         if (isMainFrame && errorCode !== CHROMIUM_ERR_ABORTED) {
           staged.delete(guest);
+          if (inFlight.delete(guest)) bumpGeneration(guest);
         }
       }
     );

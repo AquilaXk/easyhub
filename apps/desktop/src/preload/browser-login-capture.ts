@@ -111,13 +111,16 @@ function selectPassword(inputs: readonly HTMLInputElement[]): { element: HTMLInp
   return null;
 }
 
-function scoreUsernameField(element: HTMLInputElement, passwordElement: HTMLInputElement | null): number {
+function scoreUsernameField(
+  element: HTMLInputElement,
+  passwordElement: HTMLInputElement | null,
+  visible: boolean = isVisibleInput(element)
+): number {
   const type = inputType(element);
   const tokens = autocompleteTokens(element);
-  const visible = isVisibleInput(element);
   if (!visible) {
-    // Allow a hidden username field only when explicitly marked as a username/email carrier (2-step logins).
-    if (type !== 'hidden') return -1;
+    // Allow a hidden username field only as a step-2 carrier alongside a password field.
+    if (!passwordElement || type !== 'hidden') return -1;
     const identity = `${element.name || ''} ${element.id || ''}`;
     if (!tokens.includes('username') && !tokens.includes('email') && !/(?:user|email|login|account)/i.test(identity)) {
       return -1;
@@ -151,15 +154,21 @@ function selectUsername(
   passwordElement: HTMLInputElement | null,
   minScore = 0
 ): string {
-  let best: { value: string; score: number } | null = null;
+  let bestVisible: { value: string; score: number } | null = null;
+  let bestHidden: { value: string; score: number } | null = null;
   for (const element of inputs) {
     const value = cleanUsername(element.value);
     if (!value) continue;
-    const score = scoreUsernameField(element, passwordElement);
+    const visible = isVisibleInput(element);
+    const score = scoreUsernameField(element, passwordElement, visible);
     if (score < minScore) continue;
-    if (!best || score > best.score) best = { value, score };
+    if (visible) {
+      if (!bestVisible || score > bestVisible.score) bestVisible = { value, score };
+    } else if (!bestHidden || score > bestHidden.score) {
+      bestHidden = { value, score };
+    }
   }
-  return best?.value ?? '';
+  return bestVisible?.value ?? bestHidden?.value ?? '';
 }
 
 // WHY: exclude obvious non-submit controls (modal close, cancel, show-password toggles, forgot-password) from capture.
@@ -211,16 +220,11 @@ function formHasExplicitSubmit(form: Element): boolean {
   return false;
 }
 
-function findSubmitControl(target: EventTarget | null): Element | null {
+const CLICKABLE_CONTROL_SELECTOR = 'button, input[type="submit"], input[type="button"], [role="button"]';
+
+function closestControl(target: EventTarget | null): Element | null {
   if (!isElementNode(target) || typeof target.closest !== 'function') return null;
-  const control = target.closest('button, input[type="submit"], input[type="button"], [role="button"]');
-  if (!control) return null;
-  if (isAuxiliaryControl(control)) return null;
-  const form = (control as HTMLButtonElement).form ?? control.closest('form');
-  if (form && !isExplicitSubmitControl(control) && formHasExplicitSubmit(form)) {
-    return null;
-  }
-  return control;
+  return target.closest(CLICKABLE_CONTROL_SELECTOR);
 }
 
 function findSpaScope(control: Element, doc: Document): Element | null {
@@ -241,6 +245,7 @@ export interface BrowserLoginCaptureOptions {
   send(signal: BrowserPageLoginSignal): void;
   now?: () => number;
   settleDelayMs?: number;
+  dedupeWindowMs?: number;
 }
 
 /** Installs passive capture-phase listeners to detect sign-in submissions. */
@@ -248,9 +253,19 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
   const { document, window, send } = options;
   const now = options.now ?? (() => Date.now());
   const settleDelayMs = options.settleDelayMs ?? SPA_SETTLE_DELAY_MS;
+  const dedupeWindowMs = options.dedupeWindowMs ?? SUBMIT_DEDUPE_MS;
   let lastSubmit: { username: string; password: string; at: number } | null = null;
+  let lastSubmitTimer: ReturnType<typeof setTimeout> | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let watchedPassword: HTMLInputElement | null = null;
+
+  const clearLastSubmit = (): void => {
+    if (lastSubmitTimer !== null) {
+      clearTimeout(lastSubmitTimer);
+      lastSubmitTimer = null;
+    }
+    lastSubmit = null;
+  };
 
   const clearSettle = (): void => {
     if (settleTimer !== null) {
@@ -284,15 +299,23 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
         selectUsername(formInputs, pickedPassword.element) ||
         (strictScope ? '' : selectUsername(docInputs, pickedPassword.element));
       const timestamp = now();
+      if (lastSubmit && timestamp - lastSubmit.at > dedupeWindowMs) {
+        clearLastSubmit();
+      }
       if (
         lastSubmit &&
         lastSubmit.username === username &&
         lastSubmit.password === pickedPassword.password &&
-        timestamp - lastSubmit.at <= SUBMIT_DEDUPE_MS
+        timestamp - lastSubmit.at <= dedupeWindowMs
       ) {
         return;
       }
+      clearLastSubmit();
       lastSubmit = { username, password: pickedPassword.password, at: timestamp };
+      lastSubmitTimer = setTimeout(() => {
+        lastSubmitTimer = null;
+        lastSubmit = null;
+      }, dedupeWindowMs);
       send({ kind: 'submit', username, password: pickedPassword.password });
       scheduleSettle(pickedPassword.element);
       return;
@@ -328,9 +351,16 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
   };
 
   const onClick = (event: Event): void => {
-    const control = findSubmitControl(event.target);
+    const control = closestControl(event.target);
     if (!control) return;
+    if (isAuxiliaryControl(control)) {
+      clearSettle();
+      return;
+    }
     const form = (control as HTMLButtonElement).form ?? control.closest('form');
+    if (form && !isExplicitSubmitControl(control) && formHasExplicitSubmit(form)) {
+      return;
+    }
     if (form) {
       inspect(form, true);
       return;
@@ -341,6 +371,7 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
 
   const onPageHide = (): void => {
     clearSettle();
+    clearLastSubmit();
   };
 
   document.addEventListener('submit', onSubmit, true);
@@ -350,6 +381,7 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
 
   return () => {
     clearSettle();
+    clearLastSubmit();
     document.removeEventListener('submit', onSubmit, true);
     document.removeEventListener('keydown', onKeyDown, true);
     document.removeEventListener('click', onClick, true);
