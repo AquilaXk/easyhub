@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -18,7 +18,7 @@ import { programContents, runtimeEntry, writePackage, writeReadyRuntime } from '
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const rootManifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-const scratch = () => mkdtempSync(join(tmpdir(), 'easyhub-npm-test-'));
+const scratch = () => realpathSync(mkdtempSync(join(tmpdir(), 'easyhub-npm-test-')));
 const sep = (path) => path.split('\\').join('/');
 
 test('a machine runs the program of its own platform; Windows on Arm also the x64 one, nothing else falls back', () => {
@@ -191,10 +191,15 @@ function hostKey(t) {
   return candidate;
 }
 
-/** An installed package of 1.0.0 whose runtime for this host is in the cache of `data`, its `easyhub` a copy of node. */
+/** An installed package of 1.0.0 whose runtime for this host is in the cache of `data`, its `easyhub` running node. */
 function installWithRuntime(dir, candidate) {
-  // `easyhub -p <script>` runs the script.
-  const contents = { ...programContents(candidate.platform), [programFile('easyhub', candidate.platform)]: readFileSync(process.execPath) };
+  // `easyhub -p <script>` runs the script. On Unix, invoke `process.execPath` via a tiny exec shim rather than copying
+  // the binary out of its prefix (Homebrew's node dynamically links `@rpath/libnode.*.dylib` relative to its install).
+  const easyhub =
+    candidate.platform === 'win32'
+      ? readFileSync(process.execPath)
+      : Buffer.from(`#!/bin/sh\nexec "${process.execPath.replaceAll('"', '\\"')}" "$@"\n`, 'utf8');
+  const contents = { ...programContents(candidate.platform), [programFile('easyhub', candidate.platform)]: easyhub };
   const entry = runtimeEntry({ key: candidate.key, version: '1.0.0', contents });
   const packageRoot = writePackage(join(dir, 'node_modules', 'easyhub'), { version: '1.0.0', targets: { [candidate.key]: entry } });
   const data = join(dir, 'data');

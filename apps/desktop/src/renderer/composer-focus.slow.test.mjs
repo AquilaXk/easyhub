@@ -122,12 +122,12 @@ test('composer focus waits for touch typing and pre-focuses keyboard surfaces', 
       try {
         // The platform IME starts with Process (229), then replaces its active
         // composition. Use Chromium's native IME pipeline, not fabricated input.
+        // Omit nativeVirtualKeyCode: 229 is Windows VK_PROCESSKEY, not a macOS Carbon keycode.
         await cdp.send('Input.dispatchKeyEvent', {
           type: 'keyDown',
           key: 'Process',
           code: 'KeyG',
           windowsVirtualKeyCode: 229,
-          nativeVirtualKeyCode: 229,
         });
         assert.equal(await activeId(page), 'composer');
         for (const text of ['ㅎ', '하', '한']) {
@@ -143,7 +143,6 @@ test('composer focus waits for touch typing and pre-focuses keyboard surfaces', 
           key: 'Process',
           code: 'KeyG',
           windowsVirtualKeyCode: 229,
-          nativeVirtualKeyCode: 229,
         });
         assert.equal(await page.$eval('#composer', (node) => node.value), '한');
         assert.equal(await page.$eval('#draft', (node) => node.textContent), '한');

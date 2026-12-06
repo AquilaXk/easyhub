@@ -16,7 +16,7 @@ import re
 import sys
 import unittest
 
-ROOT = os.getcwd()
+ROOT = os.path.realpath(os.getcwd())
 HOLDER = re.compile(r"^(setUpClass|setUpModule|tearDownClass|tearDownModule) \((.+)\)$")
 
 
@@ -25,7 +25,7 @@ def relative(module_name):
     path = getattr(module, "__file__", None)
     if not path:
         return None
-    return os.path.relpath(path, ROOT).replace(os.sep, "/")
+    return os.path.relpath(os.path.realpath(path), ROOT).replace(os.sep, "/")
 
 
 class EvidenceResult(unittest.TextTestResult):

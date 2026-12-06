@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -23,7 +23,13 @@ async function packagedFuses(t) {
   const config = await getConfig(desktopDir, null, null);
   await validateConfiguration(config, new DebugLogger(false));
   const fuses = await PlatformPackager.prototype.generateFuseConfig.call(null, config.electronFuses);
-  const binary = await readFile(electronBinary());
+  // On macOS Electron stores its fuse wire in Electron Framework rather than the Contents/MacOS/Electron stub.
+  const executable = electronBinary();
+  const fuseCarrier =
+    process.platform === 'darwin'
+      ? resolve(dirname(executable), '../Frameworks/Electron Framework.framework/Versions/A/Electron Framework')
+      : executable;
+  const binary = await readFile(fuseCarrier);
   const start = binary.indexOf(SENTINEL);
   assert.ok(start >= 0, 'the Electron binary carries a fuse wire');
   const wireLength = binary[start + SENTINEL.length + 1];

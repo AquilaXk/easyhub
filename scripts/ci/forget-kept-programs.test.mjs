@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -24,7 +24,7 @@ const PROGRAMS = [
 
 /** A checkout with a manifest and its target folder. */
 function kept(t) {
-  const root = mkdtempSync(join(tmpdir(), 'kept-target-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'kept-target-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const target = join(root, 'target');
   const manifest = join(root, 'Cargo.toml');

@@ -135,8 +135,14 @@ export function useReadingAnchor({
       const reading = logicalScrollOffset(instance);
       let target = reading;
       if (landing || hold.start === null) {
+        // When an eviction shrinks the spacer during commit, the browser clamps element.scrollTop down
+        // to scrollHeight - clientHeight before layout effects run; that clamp is not user motion.
+        // Require scrollHeight > 0 so layout-less jsdom fixtures (where scrollHeight stays 0) keep domTop.
+        const domMax =
+          element && element.scrollHeight > 0 ? Math.max(0, element.scrollHeight - element.clientHeight) : null;
+        const baseline = domTop.current !== null && domMax !== null ? Math.min(domTop.current, domMax) : domTop.current;
         const userDelta =
-          hold.capturedStart !== undefined && shown !== null && domTop.current !== null ? shown - domTop.current : 0;
+          hold.capturedStart !== undefined && shown !== null && baseline !== null ? shown - baseline : 0;
         target = start - hold.offset + userDelta;
       } else if (Math.abs(start - hold.start) >= 0.5) {
         target = reading + (start - hold.start);

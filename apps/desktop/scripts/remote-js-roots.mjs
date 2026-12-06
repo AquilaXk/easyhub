@@ -110,7 +110,21 @@ export function trimManifest({ manifest, lock, roots, target }) {
   const packages = { '': { ...lock.packages[''], dependencies } };
   delete packages[''].devDependencies;
   delete packages[''].optionalDependencies;
-  for (const path of Object.keys(lock.packages)) if (keep.has(path)) packages[path] = lock.packages[path];
+  for (const path of Object.keys(lock.packages)) {
+    if (!keep.has(path)) continue;
+    const entry = lock.packages[path];
+    if (entry.optionalDependencies && inapplicable.size > 0) {
+      const keptOptional = Object.fromEntries(
+        Object.entries(entry.optionalDependencies).filter(([name]) => !inapplicable.has(name))
+      );
+      const next = { ...entry };
+      if (Object.keys(keptOptional).length > 0) next.optionalDependencies = keptOptional;
+      else delete next.optionalDependencies;
+      packages[path] = next;
+    } else {
+      packages[path] = entry;
+    }
+  }
   const trimmed = {
     ...manifest,
     dependencies,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,11 +18,21 @@ test('the pptxgenjs authoring entry and the skill scripts pass on the trimmed bu
     ? resolve(process.env.EASYHUB_BUILD_SCRATCH, `trimmed-${process.pid}`)
     : makeTempDirSync('trimmed-bundle');
   const payloadDir = join(work, 'payload');
+  // On Unix, stage a tiny exec shim pointing at `process.execPath` instead of copying the binary out of its prefix
+  // (Homebrew's node dynamically links `@rpath/libnode.*.dylib` relative to its install).
+  const nodeSource =
+    process.platform === 'win32'
+      ? process.execPath
+      : (() => {
+          const shim = join(work, 'node-shim');
+          writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath.replaceAll('"', '\\"')}" "$@"\n`, { mode: 0o755 });
+          return shim;
+        })();
   await buildJsPayload({
     key,
     payloadDir,
     cacheDir: join(work, 'cache'),
-    fetchNode: async () => ({ node: process.execPath, license: join(repoRoot, 'LICENSE'), version: process.version }),
+    fetchNode: async () => ({ node: nodeSource, license: join(repoRoot, 'LICENSE'), version: process.version }),
     listPackageFiles: packedFiles,
   });
   const modules = join(payloadDir, 'js', 'pkg', 'node_modules');

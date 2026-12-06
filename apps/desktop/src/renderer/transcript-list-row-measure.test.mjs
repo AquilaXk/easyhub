@@ -445,3 +445,115 @@ test('a pure tail append while scrolled up does not flush deferred resizes or sn
   });
   assert.equal(nativeTop, 270, 'prepend adds only the +100px geometry shift on top of the live 170px native scrollTop');
 });
+
+test('browser scrollTop clamping after a shrinking eviction is not treated as upward user scroll', async (t) => {
+  const { root, document, window } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement'] });
+  window.requestAnimationFrame = () => 0;
+  window.cancelAnimationFrame = () => {};
+  const { useReadingAnchor } = await import('./transcript-list-reading-anchor.ts');
+  const { useMountedRowMeasurement } = await import('./transcript-list-row-measure.ts');
+  const viewport = document.createElement('div');
+  const spacer = document.createElement('div');
+  viewport.append(spacer);
+  document.body.append(viewport);
+  let nativeTop = 700;
+  let scrollHeight = 1000;
+  const clientHeight = 200;
+  const writes = [];
+  Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => clientHeight });
+  Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+  Object.defineProperty(viewport, 'scrollTop', {
+    configurable: true,
+    get: () => nativeTop,
+    set: (value) => {
+      writes.push(value);
+      nativeTop = value;
+    },
+  });
+  let rowsList = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'].map((id) => ({
+    _tag: 'AssistantPart',
+    key: id,
+    item: { id },
+  }));
+  const measurementsFor = (list) =>
+    list.map((row, index) => ({ key: row.key, index, start: index * 100, end: index * 100 + 100, size: 100 }));
+  const core = {
+    options: { anchorTo: 'start', getItemKey: (index) => rowsList[index]?.key },
+    scrollOffset: 700,
+    scrollAdjustments: 0,
+    _intendedScrollOffset: null,
+    itemSizeCache: new Map(),
+    measurementsCache: measurementsFor(rowsList),
+    getTotalSize: () => rowsList.length * 100,
+    notify() {},
+    resizeItem() {},
+  };
+  let setRows;
+  function Harness() {
+    const [rows, set] = React.useState(rowsList);
+    setRows = set;
+    const virtualizerRef = useRef(core);
+    const viewportRef = useRef(viewport);
+    const spacerRef = useRef(spacer);
+    const domTop = useRef(700);
+    const scrollInset = useRef(0);
+    const markProgrammaticScrollRef = useRef(undefined);
+    const noteScrollOffset = useRef(() => {});
+    const indexForPendingKey = (key, hint) => {
+      if (rows[hint]?.key === key) return hint;
+      return rows.findIndex((row) => row.key === key);
+    };
+    const deviation = useRef({
+      amount: () => 0,
+      hold: () => false,
+      landAtEdge() {},
+      landForTouch() {},
+      landNow: () => true,
+      drop() {},
+      cancel() {},
+    }).current;
+    const anchor = useReadingAnchor({
+      rows,
+      virtualizer: core,
+      virtualizerRef,
+      viewport: viewportRef,
+      spacer: spacerRef,
+      domTop,
+      scrollInset,
+      markProgrammaticScrollRef,
+      maxScrollTop: () => Math.max(0, rows.length * 100 - clientHeight),
+      noteScrollOffset,
+      flushDeferredResizes() {},
+      indexForPendingKey,
+      deviation,
+      syncDockInset() {},
+    });
+    useMountedRowMeasurement({
+      rows,
+      spacer: spacerRef,
+      virtualizerRef,
+      baseResizeItem: useRef(() => {}),
+      pendingResizes: useRef(new Map()),
+      indexForPendingKey,
+      laidOutRows: anchor.laidOutRows,
+      pendingAnchor: anchor.pendingAnchor,
+      anchorHold: anchor.anchorHold,
+      restoreReadingAnchor: anchor.restoreReadingAnchor,
+    });
+    return null;
+  }
+  await act(async () => root.render(React.createElement(Harness)));
+  writes.length = 0;
+
+  // Evict 3 rows from the top: total height drops 1000 -> 700, so max scrollTop drops 800 -> 500.
+  // During commit, the browser clamps scrollTop from 700 down to 500 before layout effects run.
+  // The anchor row 'h' (index 7 -> 4, start 700 -> 400, offset 0) must land at 400, not 200 (400 + (500 - 700)).
+  scrollHeight = 700;
+  nativeTop = 500;
+  await act(async () => {
+    rowsList = rowsList.slice(3);
+    core.measurementsCache = measurementsFor(rowsList);
+    setRows(rowsList);
+  });
+  assert.equal(nativeTop, 400, 'anchor lands at its shifted start without subtracting the browser clamp');
+});

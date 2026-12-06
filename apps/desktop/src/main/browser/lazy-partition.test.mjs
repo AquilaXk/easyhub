@@ -132,6 +132,10 @@ test('createBrowserHostFoundation defers persist:easyhub-browser partition until
       mainFrame: {},
     },
   };
+  const previousHome = process.env.HOME;
+  const previousLocalAppData = process.env.LOCALAPPDATA;
+  process.env.HOME = userData;
+  process.env.LOCALAPPDATA = userData;
   const foundation = createBrowserHostFoundation(fakeWindow, { remoteSession: false });
 
   try {
@@ -150,6 +154,10 @@ test('createBrowserHostFoundation defers persist:easyhub-browser partition until
     assert.equal(first, second);
     assert.deepEqual(fromPartitionCalls, [BROWSER_PARTITION]);
   } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previousLocalAppData;
     foundation.stopSessionAutosave();
     await foundation.cookieJar.dispose();
     foundation.partition.dispose();

@@ -471,9 +471,10 @@ test("the island's branch tab is as tall as its rows, and a search keeps its fie
   assert.equal(narrowed.rows, 1);
   assert.equal(narrowed.searchTop, opened.searchTop, 'the search field stays put');
 
-  await page.keyboard.down('Control');
-  await page.keyboard.press('a');
-  await page.keyboard.up('Control');
+  const selectAllModifier = process.platform === 'darwin' ? 'Meta' : 'Control';
+  await page.keyboard.down(selectAllModifier);
+  await page.keyboard.press('a', process.platform === 'darwin' ? { commands: ['SelectAll'] } : undefined);
+  await page.keyboard.up(selectAllModifier);
   await page.keyboard.press('Backspace');
   const cleared = await page.evaluate(() => window.islandState());
   assert.equal(cleared.rows, 3);

@@ -79,22 +79,24 @@ const at = (...parts) => new Date(...parts).getTime();
 // Every branch, in English and Korean: today's clock, Yesterday, this year's
 // month and day, an earlier year's full date; New Year's Day still calls the
 // day before "Yesterday", and two days back crosses into the previous year.
+const numericDate = (language, ms) =>
+  new Date(ms).toLocaleDateString(language, { year: 'numeric', month: 'numeric', day: 'numeric' });
 const TIME_LABELS = {
   en: {
     today: /^2:08\sPM$/u,
     yesterday: 'Yesterday',
     thisYear: 'Oct 17',
-    pastYear: '10/17/2025',
+    pastYear: numericDate('en', at(2025, 9, 17, 9, 0)),
     newYearsEve: 'Yesterday',
-    lastYear: '12/30/2025',
+    lastYear: numericDate('en', at(2025, 11, 30, 23, 0)),
   },
   ko: {
     today: /^오후 2:08$/u,
     yesterday: '어제',
     thisYear: '10월 17일',
-    pastYear: '2025. 10. 17.',
+    pastYear: numericDate('ko', at(2025, 9, 17, 9, 0)),
     newYearsEve: '어제',
-    lastYear: '2025. 12. 30.',
+    lastYear: numericDate('ko', at(2025, 11, 30, 23, 0)),
   },
 };
 

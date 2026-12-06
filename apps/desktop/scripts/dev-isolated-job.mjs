@@ -1,6 +1,7 @@
 // OS-level process unit containment and event-driven owner-exit watching.
 // Windows: Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE + WaitForSingleObject.async via koffi.
 // Non-Windows: refuses explicitly rather than half-working without an OS process unit or handle wait.
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -80,11 +81,35 @@ function getLinuxProcessCreationTimeMs(pid, readText) {
   }
 }
 
-/** Returns the exact process creation time in Unix epoch milliseconds (Win32 GetProcessTimes or Linux /proc/<pid>/stat,
- *  no shell spawn), or null when the PID does not exist or cannot be queried. */
+function getDarwinProcessCreationTimeMs(pid, readText) {
+  try {
+    const line = (
+      readText
+        ? readText(`/darwin/ps/${pid}`)
+        : execFileSync('/bin/ps', ['-o', 'stat=,lstart=', '-p', String(pid)], {
+            encoding: 'utf8',
+            env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+            timeout: 5_000,
+          })
+    ).trim();
+    if (!line) return null;
+    const match = /^(\S+)\s+(.+)$/.exec(line);
+    if (!match) return null;
+    const [, stat, lstart] = match;
+    if (stat.includes('Z')) return null;
+    const ms = Date.parse(`${lstart} UTC`);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Returns the exact process creation time in Unix epoch milliseconds (Win32 GetProcessTimes, Linux /proc/<pid>/stat,
+ *  or macOS /bin/ps without shell spawn), or null when the PID does not exist or cannot be queried. */
 export function getProcessCreationTimeMs(pid, { platform = process.platform, readText } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (platform === 'linux') return getLinuxProcessCreationTimeMs(pid, readText);
+  if (platform === 'darwin') return getDarwinProcessCreationTimeMs(pid, readText);
   if (platform !== 'win32') return null;
   const api = loadWin32();
   const hProc = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
