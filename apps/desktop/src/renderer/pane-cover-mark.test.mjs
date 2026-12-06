@@ -28,14 +28,19 @@ test('empty workspace and secondary watermarks stay at compact emblem scale with
   const studioCss = read('./desktop/19-studio.css');
   const workspace = ruleBody(transcriptCss, '.welcome-logo');
   const secondary = ruleBody(transcriptCss, '.thread-welcome-task .welcome-logo');
+  const studio = ruleBody(transcriptCss, '.studio-blank .welcome-logo');
 
   const workspaceWidth = px(workspace, 'width');
   const workspaceHeight = px(workspace, 'height');
   const secondaryWidth = px(secondary, 'width');
   const secondaryHeight = px(secondary, 'height');
+  const studioWidth = px(studio, 'width');
+  const studioHeight = px(studio, 'height');
 
   assert.equal(workspaceWidth, workspaceHeight, 'empty workspace watermark box stays square');
   assert.equal(secondaryWidth, secondaryHeight, 'secondary empty surface watermark box stays square');
+  assert.equal(studioWidth, secondaryWidth, 'Studio blank watermark matches New Task watermark width');
+  assert.equal(studioHeight, secondaryHeight, 'Studio blank watermark matches New Task watermark height');
   assert.ok(secondaryWidth > 40 && secondaryWidth <= 72, 'secondary watermark stays compact above the 40px boot mark');
   assert.ok(
     workspaceWidth > secondaryWidth && workspaceWidth <= 96,
@@ -46,5 +51,10 @@ test('empty workspace and secondary watermarks stay at compact emblem scale with
   const handoffMatch = studioCss.match(/@keyframes\s+desktop-boot-brand-in\s*\{[\s\S]*?\bto\s*\{([^}]*)\}/);
   const handoffOpacity = handoffMatch?.[1]?.match(/(?:^|[\s;])opacity:\s*([0-9.]+)/)?.[1];
   assert.ok(logoOpacity, 'missing .welcome-logo opacity');
-  assert.equal(handoffOpacity, logoOpacity, 'boot brand handoff ends at the watermark opacity without a jump');
+  assert.ok(handoffOpacity, 'missing desktop-boot-brand-in target opacity');
+  assert.equal(
+    Number(handoffOpacity),
+    Number(logoOpacity),
+    'boot brand handoff ends at the watermark opacity without a jump'
+  );
 });
