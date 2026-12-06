@@ -1,4 +1,4 @@
-import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { agentIdOfHomeSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import { splitAskUser, toolCallsOf } from './ask-user-record';
 import { turnOf } from './conversation-turn-index';
 import { carriedFold, carriedLatest } from './list-carry';
@@ -11,7 +11,7 @@ import {
   type RoutineTrigger,
   isRoutineQuietReply,
   normalizeRoutineTrigger,
-} from '../shared/core-src/runtime/shared/routine-trigger.mjs';
+} from '../shared/desktop-runtime/runtime/shared/routine-trigger.mjs';
 
 export type AgentChatSide = 'agent' | 'user' | 'aside' | 'hidden';
 export interface AgentChatPlace {

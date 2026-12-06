@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import {
   type ConnectorCatalogEntry,
   GMAIL_APP_PASSWORD,
-} from '../../shared/core-src/runtime/shared/connector-catalog.mjs';
+} from '../../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import {
   announceConnectorsChanged,
   connectCatalogConnector,

@@ -1,7 +1,7 @@
 import { errorMessage } from '../shared/common';
 import { screen } from 'electron';
 
-import { getLinuxComputerReadiness } from '../../../shared/core-src/runtime/computer-bridge/linux-readiness.mjs';
+import { getLinuxComputerReadiness } from '../../../shared/desktop-runtime/runtime/computer-bridge/linux-readiness.mjs';
 import { usesGnomeHelper } from '../host/gnome-helper';
 import type { ComputerPresenceSource } from '../presence/mirror';
 import { computerUseCoordinator, type ComputerUseSnapshot } from '../session/coordinator';

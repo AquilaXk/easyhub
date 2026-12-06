@@ -1,4 +1,4 @@
-import { routineLoginRequiredSite } from '../shared/core-src/runtime/agent/orchestrator/session/routine-result.mjs';
+import { routineLoginRequiredSite } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/routine-result.mjs';
 import { requestBrowserImport, requestBrowserPage, revealBrowserPane } from './browser-page-request';
 import { t } from './i18n';
 

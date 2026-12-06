@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { agentHomeSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import {
   cachedAgentAvatarImages,
   forgetAgentAvatarImages,

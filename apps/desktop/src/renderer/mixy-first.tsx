@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { MIXY_AGENT_ID } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import { MIXY_AVATAR } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { MIXY_AGENT_ID } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
+import { MIXY_AVATAR } from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 import type { DesktopApi, DesktopCapability } from '../shared/contract';
 import { t } from './i18n';
 import {

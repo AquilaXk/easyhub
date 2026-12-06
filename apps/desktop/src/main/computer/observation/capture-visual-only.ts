@@ -1,4 +1,4 @@
-import { computerErrorCode } from '../../../shared/core-src/runtime/computer-bridge/error-code.mjs';
+import { computerErrorCode } from '../../../shared/desktop-runtime/runtime/computer-bridge/error-code.mjs';
 import { createVisualOnlyCapabilityStore, shouldRecordVisualOnlyCapabilityMiss } from '../input/capability-policy';
 import type { ComputerCommand } from '../shared/types';
 import type { CaptureMode } from './capture-target';

@@ -26,7 +26,7 @@ registerHooks({
 
 const { CredentialVault } = await import('./credential-vault.ts');
 const { clearDesktopNotice, registerDesktopNoticeSink } = await import(
-  '../../shared/core-src/runtime/shared/desktop-notice-host.mjs'
+  '../../shared/desktop-runtime/runtime/shared/desktop-notice-host.mjs'
 );
 
 function vaultDirectory(t) {

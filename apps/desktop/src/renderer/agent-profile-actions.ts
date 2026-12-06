@@ -3,8 +3,8 @@
 import {
   MIXY_AGENT_ID,
   agentHomeSessionId,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import { roomSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
+import { roomSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { DesktopApi } from '../shared/contract';
 import { confirmAction, promptAction } from './app-confirm';
 import { publishMixyStatus } from './mixy-identity';

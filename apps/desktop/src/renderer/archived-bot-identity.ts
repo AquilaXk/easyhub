@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { type AgentAvatarValue, agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { type AgentAvatarValue, agentAvatar } from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 
 export interface ArchivedBotIdentity {
   name: string;

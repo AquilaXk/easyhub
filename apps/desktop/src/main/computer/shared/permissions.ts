@@ -1,4 +1,4 @@
-import type { LinuxComputerReadiness } from '../../../shared/core-src/runtime/computer-bridge/linux-readiness.mjs';
+import type { LinuxComputerReadiness } from '../../../shared/desktop-runtime/runtime/computer-bridge/linux-readiness.mjs';
 
 // macOS gates pixels behind Screen Recording and input plus the accessibility tree behind Accessibility; Windows needs no grant.
 export interface ComputerPermissions {

@@ -9,7 +9,7 @@ import {
   canonicalRouteProvider,
   routeChain,
   routeIdentity,
-} from '../shared/core-src/runtime/shared/model-route-chain.mjs';
+} from '../shared/desktop-runtime/runtime/shared/model-route-chain.mjs';
 import './route-chain-editor.css';
 
 // The shared route helpers are untyped (.mjs): a model option or selection is read as the route record they take.

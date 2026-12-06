@@ -62,7 +62,7 @@ import { useSidebarReferences } from './sidebar-reference-cache';
 import { showErrorToast } from './desktop-toasts';
 import { MixyEmptyState, useMixyFirstPane } from './mixy-first';
 import { isAgentChatSession } from './agent-chat-mode';
-import { agentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { agentHomeSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import { agentPoolStore } from './agent-activity-model';
 import type { AgentActivityNode } from './agent-activity-model';
 

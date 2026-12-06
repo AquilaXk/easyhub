@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import {
   agentHomeSessionId,
   MIXY_AGENT_ID,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import type { DesktopApi } from '../shared/contract';
 import {
   DESKTOP_PET_MAX_LAYERS,

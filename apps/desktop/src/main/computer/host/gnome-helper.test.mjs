@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { checkLinuxComputerReadiness } from '../../../shared/core-src/runtime/computer-bridge/linux-readiness.mjs';
+import { checkLinuxComputerReadiness } from '../../../shared/desktop-runtime/runtime/computer-bridge/linux-readiness.mjs';
 import {
   gnomeShellScreenshot,
   gnomeShellSourceId,

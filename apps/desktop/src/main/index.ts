@@ -134,7 +134,7 @@ import { createVisualizePublisher } from './protocol/visualize-publish';
 import type { VisualizeHostEvent } from '../shared/visualize';
 import { createBootTimeline } from './boot-timeline';
 import { reportDefaultsSeparation } from './protocol/defaults-separation';
-import { ensurePrivateRuntimeRoot, resolveRuntimeRoot } from '../shared/core-src/runtime/shared/runtime-root.mjs';
+import { ensurePrivateRuntimeRoot, resolveRuntimeRoot } from '../shared/desktop-runtime/runtime/shared/runtime-root.mjs';
 import { createBrowserHost } from './browser/host';
 import { BROWSER_PARTITION, type BrowserHost } from './browser/host-types';
 import { claimResources } from './host/claim-resources';

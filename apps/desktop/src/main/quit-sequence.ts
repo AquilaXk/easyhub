@@ -1,4 +1,4 @@
-import { IN_TREE_DAEMON_STOP_GRACE_MS } from '../shared/core-src/standalone/daemon-stop-budget.mjs';
+import { IN_TREE_DAEMON_STOP_GRACE_MS } from '../shared/desktop-runtime/standalone/daemon-stop-budget.mjs';
 import { flushEditorBackups } from './editor-backup-flush';
 
 /** A healthy daemon shutdown (PostgreSQL stop included) measures ~0.6 s. The daemon arms its forced PostgreSQL stop at

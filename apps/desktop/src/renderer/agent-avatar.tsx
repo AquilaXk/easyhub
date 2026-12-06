@@ -14,7 +14,7 @@ import {
   defaultAgentAvatar,
   mascotLook,
   mascotParts,
-} from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+} from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 import { type AvatarMotionState, useAvatarMotion, useReducedMotion } from './avatar-motion';
 import { cachedAgentAvatarImages, forgetAgentAvatarImages } from './agent-avatar-image-cache';
 import { t } from './i18n';

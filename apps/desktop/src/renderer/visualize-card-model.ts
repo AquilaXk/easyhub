@@ -10,7 +10,7 @@ import {
 import {
   VISUALIZE_OWNER_META_CODE,
   visualizeOwnerMetaSessionId,
-} from '../shared/core-src/runtime/visualize-bridge/tool-meta.mjs';
+} from '../shared/desktop-runtime/runtime/visualize-bridge/tool-meta.mjs';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { isRemoteHostRenderer } from './remote-ui-projection';

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { listenOnFetchSafePort } from '../../../shared/core-src/runtime/shared/fetch-safe-listen.mjs';
+import { listenOnFetchSafePort } from '../../../shared/desktop-runtime/runtime/shared/fetch-safe-listen.mjs';
 import { createBridgeDiscovery } from '../../bridge/discovery-file';
 import { createBridgeServerState, type BridgeServerHost } from './bridge-server-contract';
 import { abortSessionOnCore } from './bridge-command-dispatch';

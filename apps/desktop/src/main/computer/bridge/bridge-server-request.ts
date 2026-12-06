@@ -3,7 +3,7 @@
  *  caller's abort. */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { bridgeDiscoveryPublicIdentity } from '../../bridge/discovery-ownership';
-import { MAX_COMPUTER_REQUEST_BYTES } from '../../../shared/core-src/runtime/computer-bridge/limits.mjs';
+import { MAX_COMPUTER_REQUEST_BYTES } from '../../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 import type { ComputerBridgeRunResult } from '../../../../../../packages/protocol/src/index.ts';
 import type { BridgeServerHost, BridgeServerState } from './bridge-server-contract';
 import { runOnCore, sessionKeyOf } from './bridge-command-dispatch';

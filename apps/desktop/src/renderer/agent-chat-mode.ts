@@ -2,9 +2,9 @@ import { useSyncExternalStore } from 'react';
 import {
   agentIdOfHomeSession,
   isAgentHomeSessionId,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import { loadArchivedBotIdentities } from './archived-bot-identity';
-import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { DesktopSessionSummary } from '../shared/contract';
 
 let flagged: ReadonlySet<string> = new Set();

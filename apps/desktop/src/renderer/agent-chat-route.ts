@@ -1,8 +1,8 @@
 import {
   MIXY_AGENT_ID,
   agentIdOfHomeSession,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import { roomMemberOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
+import { roomMemberOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { DesktopApi, DesktopModelSelection } from '../shared/contract';
 import { record } from './record-utils';
 import { invalidateSidebarReferenceForMutation } from './sidebar-reference-cache';

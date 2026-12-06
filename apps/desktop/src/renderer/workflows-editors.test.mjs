@@ -141,7 +141,7 @@ for (const capability of ['setAgentRoute', 'setModelRoute']) {
 // A missing tier on a saved Fast slot is ordinary Fast, not a request to
 // inherit the model's remembered parameters.
 test('a slot-2-only speed edit sends slot 1 unchanged and shows both speeds as saved', async (t) => {
-  const { routeChain } = await import('../shared/core-src/runtime/shared/model-route-chain.mjs');
+  const { routeChain } = await import('../shared/desktop-runtime/runtime/shared/model-route-chain.mjs');
   const PRIMARY = { provider: 'openai-oauth', model: 'gpt-5', effort: 'high', fast: true };
   const SLOT2 = { provider: 'anthropic-oauth', model: 'claude-opus-4-5', effort: 'high', fast: false };
   const LOADED = { ...PRIMARY, fallbacks: [SLOT2] };

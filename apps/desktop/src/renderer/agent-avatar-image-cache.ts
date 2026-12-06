@@ -1,7 +1,7 @@
 // A custom avatar's images, one entry per agent: its file names are content
 // hashes, so the entry for the current files never goes stale, and a changed
 // avatar or a deleted agent releases the older data URLs.
-import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { agentIdOfHomeSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import { registerIdleReclaim } from './idle-reclaim';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import { estimateRetainedChars } from './renderer-value-weight';

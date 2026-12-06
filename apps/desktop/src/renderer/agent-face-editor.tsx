@@ -3,7 +3,7 @@ import {
   AGENT_AVATAR_STATES,
   type AgentAvatarState,
   type AgentAvatarValue,
-} from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+} from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 import {
   AgentAvatarPicker,
   AgentImageAvatar,

@@ -2,7 +2,7 @@
 // model, the numbered decision rows and the action/scope wording
 // (ApprovalCard.tsx renders them).
 import type { ToolApprovalDecision } from '../shared/contract';
-import { connectorById } from '../shared/core-src/runtime/shared/connector-catalog.mjs';
+import { connectorById } from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import { loginSiteLabel } from '../shared/login-site';
 import { approveClickDecision, permissionAllowDecision, permissionChoices } from '../shared/approval-enter-rule';
 import type { Approval } from './desktop-types';

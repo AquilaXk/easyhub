@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { type AgentAvatarValue, normalizeAgentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { type AgentAvatarValue, normalizeAgentAvatar } from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 import type { DesktopApi } from '../shared/contract';
 import { invalidateSidebarReferenceForMutation } from './sidebar-reference-cache';
 

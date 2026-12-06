@@ -1,8 +1,8 @@
 import {
   agentIdOfHomeSession,
   isAgentHomeSessionId,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
+import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { SessionSidePanelView } from './session-side-surface-policy';
 import type { WorkbenchSideViewGroup } from './workbench-side-view-layout';
 

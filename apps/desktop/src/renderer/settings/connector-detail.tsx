@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, Plug } from 'lucide-react';
 import { useState } from 'react';
-import type { ConnectorCatalogEntry } from '../../shared/core-src/runtime/shared/connector-catalog.mjs';
+import type { ConnectorCatalogEntry } from '../../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import {
   announceConnectorsChanged,
   appPasswordAccount,

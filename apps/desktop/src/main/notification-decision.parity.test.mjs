@@ -8,7 +8,7 @@
 import test from 'node:test';
 
 import { assertCase, loadCases } from '../../../../scripts/parity/cases.mjs';
-import { recordRunOwner } from '../shared/core-src/runtime/shared/held-request-host.mjs';
+import { recordRunOwner } from '../shared/desktop-runtime/runtime/shared/held-request-host.mjs';
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   NEW_PHONE_NOTIFICATION_PREFERENCES,

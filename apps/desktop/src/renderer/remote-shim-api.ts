@@ -15,7 +15,7 @@ import { browserProfile, newBrowserId } from './remote-browser-identity';
 import { LEGACY_HOST_FALLBACKS, REMOTE_BROWSER_FALLBACKS } from './remote-browser-fallbacks';
 import { recoverableCreation } from './recoverable-creation';
 import type { SendAttempt, SendLink } from './remote-shim-call-watch';
-import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import {
   REMOTE_VISUALIZE_LANE,
   VISUALIZE_PANELS_EVENT,

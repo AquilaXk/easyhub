@@ -13,7 +13,7 @@ import { assertComputerWorkerCapacity, MAX_COMPUTER_WORKERS } from './worker-cap
 import { WINDOW_ARRIVALS_SESSION_ID } from '../shared/common';
 import type { PowerShellResponse } from '../shared/types';
 import { computerActionHas } from '../../../shared/core-src/runtime/computer-bridge/actions.mjs';
-import { MAX_COMPUTER_INTERNAL_REQUEST_BYTES } from '../../../shared/core-src/runtime/computer-bridge/limits.mjs';
+import { MAX_COMPUTER_INTERNAL_REQUEST_BYTES } from '../../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 
 export { settleElevatedLedger } from './elevated-requests';
 

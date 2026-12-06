@@ -1,6 +1,6 @@
 /** Fitting a capture to the budget the core asked for and encoding it. Pure: the image is any object shaped like Electron's
  *  NativeImage, so nothing here loads Electron. */
-import { computerCaptureSize } from '../../../shared/core-src/runtime/computer-bridge/capture-size.mjs';
+import { computerCaptureSize } from '../../../shared/desktop-runtime/runtime/computer-bridge/capture-size.mjs';
 
 export interface Size {
   width: number;

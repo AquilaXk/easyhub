@@ -57,11 +57,11 @@ listed and no longer exists. `node scripts/regress-clients.mjs --list-mobile-imp
 - `apps/desktop/src/shared/contract-workspace.ts`
 - `apps/desktop/src/shared/contract-worktree.ts`
 - `apps/desktop/src/shared/contract.ts`
-- `apps/desktop/src/shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs`
-- `apps/desktop/src/shared/core-src/runtime/agent/orchestrator/session/routine-result.mjs`
+- `apps/desktop/src/shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs`
+- `apps/desktop/src/shared/desktop-runtime/runtime/agent/orchestrator/session/routine-result.mjs`
 - `apps/desktop/src/shared/core-src/runtime/github/contract.mjs`
-- `apps/desktop/src/shared/core-src/runtime/shared/routine-trigger.mjs`
-- `apps/desktop/src/shared/core-src/runtime/shared/transcript-metadata.mjs`
+- `apps/desktop/src/shared/desktop-runtime/runtime/shared/routine-trigger.mjs`
+- `apps/desktop/src/shared/desktop-runtime/runtime/shared/transcript-metadata.mjs`
 - `apps/desktop/src/shared/desktop-notice.ts`
 - `apps/desktop/src/shared/desktop-pet.ts`
 - `apps/desktop/src/shared/file-downloads.ts`

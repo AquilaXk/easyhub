@@ -1,5 +1,5 @@
 import { computerActionsWith } from '../shared/core-src/runtime/computer-bridge/actions.mjs';
-import { MAX_COMPUTER_FOREGROUND_TEXT_CHARS } from '../shared/core-src/runtime/computer-bridge/limits.mjs';
+import { MAX_COMPUTER_FOREGROUND_TEXT_CHARS } from '../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 
 /** Capture settle delay a command waits before it observes again, in ms. */
 export const DEFAULT_CAPTURE_AFTER_DELAY_MS = 150;

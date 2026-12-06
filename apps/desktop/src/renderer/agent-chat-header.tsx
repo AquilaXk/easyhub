@@ -4,7 +4,7 @@
 import {
   MIXY_AGENT_ID,
   agentIdOfHomeSession,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import { RoomAvatar, RoomMemberFace, useRoomContacts } from './agent-room-parts';
 import { useAgentRoom } from './agent-room-store';
 import { t } from './i18n';

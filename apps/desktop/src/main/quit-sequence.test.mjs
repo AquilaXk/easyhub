@@ -5,7 +5,7 @@ import { DESKTOP_IPC } from '../shared/contract-ipc.ts';
 import {
   IN_TREE_DAEMON_STOP_GRACE_MS,
   PG_FORCED_STOP_AT_MS,
-} from '../shared/core-src/standalone/daemon-stop-budget.mjs';
+} from '../shared/desktop-runtime/standalone/daemon-stop-budget.mjs';
 import { backupWindow } from './test-support/editor-backup-window.mjs';
 import { createDesktopQuitSequence, DESKTOP_DAEMON_STOP_TIMEOUT_MS, stopCoreForQuit } from './quit-sequence.ts';
 

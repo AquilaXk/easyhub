@@ -11,7 +11,7 @@ import { readFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { join } from 'node:path';
 
-import { resolveRuntimeRoot } from '../shared/core-src/runtime/shared/runtime-root.mjs';
+import { resolveRuntimeRoot } from '../shared/desktop-runtime/runtime/shared/runtime-root.mjs';
 
 export interface DaemonDiscovery {
   /** The WebSocket listener; null while the core does not serve (no `rpc`). */

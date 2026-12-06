@@ -1,6 +1,6 @@
 import { Link } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
-import { connectorAppPasswordOnly, connectorById } from '../shared/core-src/runtime/shared/connector-catalog.mjs';
+import { connectorAppPasswordOnly, connectorById } from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import {
   appPasswordAccount,
   cancelConnectorLogin,

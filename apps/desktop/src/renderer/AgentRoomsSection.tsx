@@ -6,7 +6,7 @@ import { type FormEvent, useId, useMemo, useRef, useState } from 'react';
 import {
   ROOM_MAX_MEMBERS,
   ROOM_MIN_MEMBERS,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { DesktopSessionSummary } from '../shared/contract';
 import { agentChatTimeLabel } from './agent-chat-summary';
 import { RoomAvatar, RoomMemberFace, type RoomMemberLabel, useRoomContacts } from './agent-room-parts';

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type { DesktopSessionSummary, SessionSnapshot } from '../shared/contract';
-import { isAgentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { isAgentHomeSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import { sessionSummaryTitle } from '../shared/session-title.mjs';
 import { t } from './i18n';
 import { forgetHomeSessionAvatarImages } from './agent-avatar-image-cache';

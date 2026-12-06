@@ -7,7 +7,7 @@ import {
   gmailAddress,
   gmailAppPasswordServerInput,
   type ConnectorCatalogEntry,
-} from '../shared/core-src/runtime/shared/connector-catalog.mjs';
+} from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import type { DesktopCapability } from '../shared/contract';
 import { isSshConnectionWindow } from './desktop-connection';
 import { errorMessage } from './editor-pane-session-errors';

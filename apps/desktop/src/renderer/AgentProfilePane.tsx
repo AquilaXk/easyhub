@@ -4,7 +4,7 @@ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   MIXY_AGENT_ID,
   agentIdOfHomeSession,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import {
   type AgentAvatarValue,
   agentAvatar,
@@ -13,7 +13,7 @@ import {
   MIXY_AVATAR,
   defaultAgentAvatar,
   mascotLook,
-} from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+} from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 import type { DesktopApi, DesktopModelOption, DesktopModelSelection } from '../shared/contract';
 import { effortAutoField } from './route-auto-effort';
 import {

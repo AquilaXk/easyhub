@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { assertSafeComputerInput } from '../input/guards.ts';
-import { MAX_COMPUTER_FOREGROUND_TEXT_CHARS as maximum } from '../../../shared/core-src/runtime/computer-bridge/limits.mjs';
+import { MAX_COMPUTER_FOREGROUND_TEXT_CHARS as maximum } from '../../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 import { powershellHostProgram } from './program.ts';
 
 test('foreground typing is bounded before dispatch without reducing background values', () => {

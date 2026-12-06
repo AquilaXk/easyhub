@@ -13,7 +13,7 @@ const PAGE = `
   import { flushSync } from 'react-dom';
   import { createRoot } from 'react-dom/client';
   import { workspaceMobileTabPill } from './WorkspaceTabStrip.tsx';
-  import { agentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+  import { agentHomeSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
   window.easyhubDesktop = new Proxy({
     sections: {
       core: async () => false,

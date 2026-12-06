@@ -3,7 +3,7 @@
 // pane's panel (SessionRailCard) from the conversation.
 import { Fragment, type ReactNode, useRef } from 'react';
 import type { DesktopProjectSummary, DesktopSessionWorkspace } from '../shared/contract';
-import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { ComposerIslandFlash } from './ComposerIsland';
 import { useSessionJobs } from './ComposerIsland';
 import { useSessionDiffOpeners, useTurnReviewBar } from './ComposerDock';

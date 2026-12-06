@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { app, nativeImage, webContents, type WebContents } from 'electron';
-import { BROWSER_ACTIONS } from '../../shared/core-src/runtime/browser-bridge/browser-action-contract.mjs';
+import { BROWSER_ACTIONS } from '../../shared/desktop-runtime/runtime/browser-bridge/browser-action-contract.mjs';
 import { createPolling } from '../host-harness-poll';
 import { type CoreHarness, type CoreHarnessSuite, HARNESS_SESSION, progress } from './test-support/core-harness';
 import type { BrowserCommandTiming } from './timing';

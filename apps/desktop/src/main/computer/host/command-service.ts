@@ -12,7 +12,7 @@ import type { CommandEndpoint } from './command-fence';
 import {
   MAX_COMPUTER_RESPONSE_BYTES,
   validateComputerReply,
-} from '../../../shared/core-src/runtime/computer-bridge/limits.mjs';
+} from '../../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 
 /** How often idle session workers are reclaimed while the service runs. */
 const REAP_INTERVAL_MS = 60_000;

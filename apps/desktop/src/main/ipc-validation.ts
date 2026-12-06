@@ -99,7 +99,7 @@ import {
   type DesktopPetState,
   type DesktopPetTheme,
 } from '../shared/desktop-pet';
-import { HEARTBEAT_INTERVAL_CHOICES } from '../shared/core-src/runtime/shared/heartbeat-interval.mjs';
+import { HEARTBEAT_INTERVAL_CHOICES } from '../shared/desktop-runtime/runtime/shared/heartbeat-interval.mjs';
 import {
   MAX_PROMPT_LENGTH,
   optionalPlainRecord,

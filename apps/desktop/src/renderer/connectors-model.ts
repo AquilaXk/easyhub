@@ -1,4 +1,4 @@
-import { CONNECTOR_CATALOG, type ConnectorCatalogEntry } from '../shared/core-src/runtime/shared/connector-catalog.mjs';
+import { CONNECTOR_CATALOG, type ConnectorCatalogEntry } from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 
 type Row = Record<string, unknown>;
 

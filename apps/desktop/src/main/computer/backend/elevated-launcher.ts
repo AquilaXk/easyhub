@@ -3,7 +3,7 @@ import type { spawn } from 'node:child_process';
 import { computerNativeBinary, computerNativeEnvironment } from './native-host';
 import type { PowerShellResponse } from '../shared/types';
 import type { ProcessIdentity } from './inactive-ledger-registry';
-import { MAX_COMPUTER_INTERNAL_REQUEST_BYTES } from '../../../shared/core-src/runtime/computer-bridge/limits.mjs';
+import { MAX_COMPUTER_INTERNAL_REQUEST_BYTES } from '../../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 
 export async function runElevatedRequest(options: {
   request: Record<string, unknown>;

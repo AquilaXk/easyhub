@@ -1,4 +1,4 @@
-import { transcriptTurnKeys, turnKeysTakenOver } from '../shared/core-src/runtime/shared/transcript-turn-keys.mjs';
+import { transcriptTurnKeys, turnKeysTakenOver } from '../shared/desktop-runtime/runtime/shared/transcript-turn-keys.mjs';
 
 export { transcriptTurnKeys, turnKeysTakenOver };
 

@@ -7,7 +7,7 @@ import {
   type SessionSnapshot,
 } from '../shared/contract';
 import { isSessionId, requiredSessionId, requiredSessionIds } from './desktop-state';
-import { registerDesktopNoticeSink } from '../shared/core-src/runtime/shared/desktop-notice-host.mjs';
+import { registerDesktopNoticeSink } from '../shared/desktop-runtime/runtime/shared/desktop-notice-host.mjs';
 import { reportTranscriptRead } from '../shared/transcript-read-diagnostics';
 import type { DesktopService } from './desktop-service-contract';
 import { requiredTranscriptHistoryRequest, requiredTranscriptItemLimit } from './ipc-validation';

@@ -1,5 +1,5 @@
 import type { WebContents } from 'electron';
-import { validateBrowserToolArgs } from '../../shared/core-src/runtime/browser-bridge/action-schema.mjs';
+import { validateBrowserToolArgs } from '../../shared/desktop-runtime/runtime/browser-bridge/action-schema.mjs';
 import { bridgeDiscoveryDirectory } from '../bridge/discovery-file';
 import { BrowserBridgeServer } from './bridge-server';
 import type { BrowserCommand } from './host-types';

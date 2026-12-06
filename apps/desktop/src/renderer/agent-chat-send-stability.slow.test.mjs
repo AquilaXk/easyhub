@@ -20,7 +20,7 @@ const HARNESS = `
   import { useConversationSteering } from './use-conversation-steering';
   import { useConversationComposerActions } from './conversation-support';
   import { useConversationOptimisticPromptRelease } from './use-conversation-optimistic-prompts';
-  import { defaultAgentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+  import { defaultAgentAvatar } from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 
   const SESSION = 'sess_home_fixture';
   const BOT = { id: 'fixture', name: 'Fixture', avatar: defaultAgentAvatar('fixture') };

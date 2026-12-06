@@ -30,7 +30,7 @@ import { join } from 'node:path';
 import { computerNativeBinary, computerNativeEnvironment } from '../computer-helper-binary';
 import { SCREEN_COMMAND_TIMEOUT_MS } from './screen-timeouts';
 import type { ScreenDesktopIdentity } from './screen-input-router';
-import { createComputerLineDecoder } from '../../shared/core-src/runtime/computer-bridge/limits.mjs';
+import { createComputerLineDecoder } from '../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
 
 const START_TIMEOUT_MS = 30_000;
 const STOP_TIMEOUT_MS = 4_000;

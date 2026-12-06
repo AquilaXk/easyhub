@@ -1,4 +1,4 @@
-import { CONNECTOR_CATALOG } from '../shared/core-src/runtime/shared/connector-catalog.mjs';
+import { CONNECTOR_CATALOG } from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import { connectorAccountRows } from './connectors-model';
 
 export interface GoogleOwnKey {

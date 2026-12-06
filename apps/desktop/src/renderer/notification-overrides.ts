@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from 'react';
-import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { agentIdOfHomeSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import {
   roomIdOfSession,
   roomMemberOfSession,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type {
   ConversationNotificationOverride,
   ConversationNotificationSetting,

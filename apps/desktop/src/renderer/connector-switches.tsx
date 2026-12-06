@@ -1,6 +1,6 @@
 import { ChevronRight, Plug } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import { connectorById } from '../shared/core-src/runtime/shared/connector-catalog.mjs';
+import { connectorById } from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import type { DesktopApi } from '../shared/contract';
 import { openConnectorsTab } from './connector-connect';
 import { ConnectorIcon } from './connector-icon';

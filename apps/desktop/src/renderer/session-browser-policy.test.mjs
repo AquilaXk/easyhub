@@ -8,11 +8,11 @@ import {
   surfaceRevealTarget,
   surfaceSessionName,
 } from './session-browser-policy.ts';
-import { agentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { agentHomeSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 import {
   roomMemberSessionId,
   roomSessionId,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 
 const home = agentHomeSessionId('watcher');
 const member = roomMemberSessionId('abc123', 'watcher');

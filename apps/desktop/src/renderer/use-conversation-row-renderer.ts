@@ -1,12 +1,12 @@
 import { createElement, Fragment, type ReactNode, useCallback, useContext, useMemo, useRef } from 'react';
 import { effortAutoKey } from './route-auto-effort';
 import { greetingSuggestions } from '../shared/greeting-suggestions';
-import { stripAgentMessageEnvelope } from '../shared/core-src/runtime/shared/agent-message-envelope.mjs';
+import { stripAgentMessageEnvelope } from '../shared/desktop-runtime/runtime/shared/agent-message-envelope.mjs';
 import {
   MIXY_AGENT_ID,
   agentIdOfHomeSession,
-} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+} from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
+import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import {
   agentChatPlace,
   agentReplyUnfinished,

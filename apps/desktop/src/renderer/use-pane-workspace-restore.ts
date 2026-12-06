@@ -16,7 +16,7 @@ import { reportRendererFailure } from './RendererRecovery';
 import { sectionStoreFor } from './section-store';
 import type { DesktopSessionSummary } from '../shared/contract';
 import { isPartialCatalog } from '../shared/session-catalog';
-import { isAgentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { isAgentHomeSessionId } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-home.mjs';
 
 /** Session ids a persisted tab may address at startup. The session catalog is
  *  authoritative: a pool row never revives a Lead tab (stale rows outlive a

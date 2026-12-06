@@ -10,7 +10,7 @@ const loader = { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.s
 const HARNESS = `
   import { createRoot } from 'react-dom/client';
   import { AgentTypingRow } from './agent-chat-row';
-  import { defaultAgentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+  import { defaultAgentAvatar } from '../shared/desktop-runtime/runtime/shared/agent-avatar.mjs';
 
   const member = (name) => ({ id: name ? 'bot' : '', name, avatar: defaultAgentAvatar('bot') });
   // Longer than one line on either width (it would wrap to two or three lines if the name could wrap).

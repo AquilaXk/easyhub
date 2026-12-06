@@ -1,6 +1,6 @@
 import { Blocks, ChevronDown, ChevronRight, Plus } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
-import type { ConnectorCatalogEntry } from '../../shared/core-src/runtime/shared/connector-catalog.mjs';
+import type { ConnectorCatalogEntry } from '../../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import { subscribeSetupChanges } from '../setup-change-refresh';
 import {
   announceConnectorsChanged,

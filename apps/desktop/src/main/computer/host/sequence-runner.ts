@@ -6,7 +6,7 @@ import { assertSafeComputerInput } from '../input/guards';
 import { classifyComputerSequenceObservation, executeComputerSequenceSteps } from '../input/sequence';
 import type { createCaptureEngine } from '../observation/capture';
 import { frameMetadataOf } from './command-replies';
-import { computerErrorCode } from '../../../shared/core-src/runtime/computer-bridge/error-code.mjs';
+import { computerErrorCode } from '../../../shared/desktop-runtime/runtime/computer-bridge/error-code.mjs';
 
 type CaptureEngine = ReturnType<typeof createCaptureEngine>;
 
