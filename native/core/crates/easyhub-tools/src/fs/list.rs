@@ -898,13 +898,17 @@ impl NameMatch {
 async fn stat_candidates(ctx: &ToolContext, entries: Vec<DirEntry>, filter: &FindFilter, cache_safe: bool) -> Result<(Vec<FoundRow>, usize, bool), ToolError> {
     use futures::StreamExt as _;
     guarded(ctx, "list", async {
-        let mut stats = futures::stream::iter(entries.into_iter().map(|entry| async move {
-            // An entry the guard refuses to follow is left out, as one that cannot be read is.
-            if !super::common::followable(ctx, &entry.path).await {
-                return (entry, None);
+        let cache = super::common::FollowCache::new(&ctx.cwd);
+        let mut stats = futures::stream::iter(entries.into_iter().map(|entry| {
+            let cache = std::sync::Arc::clone(&cache);
+            async move {
+                // An entry the guard refuses to follow is left out, as one that cannot be read is.
+                if !super::common::followable_cached(ctx, &cache, &entry.path).await {
+                    return (entry, None);
+                }
+                let stat = easyhub_rt::time::timeout(FIND_STAT_DEADLINE, ctx.files.stat_for_locator(ctx.io.interactive, entry.path.clone())).await;
+                (entry, Some(stat.ok().and_then(Result::ok)))
             }
-            let stat = easyhub_rt::time::timeout(FIND_STAT_DEADLINE, ctx.files.stat_for_locator(ctx.io.interactive, entry.path.clone())).await;
-            (entry, Some(stat.ok().and_then(Result::ok)))
         }))
         .buffered(STATS_AHEAD);
         let mut rows = Vec::new();
@@ -1153,6 +1157,7 @@ async fn walk_tree(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>, limit: u64
     let mut body: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut noise = 0usize;
+    let cache = super::common::FollowCache::new(&ctx.cwd);
     let mut stack = vec![tree_level(visible_counting(root, hidden, include_noise, &mut noise), String::new())];
     while let Some(level) = stack.last_mut() {
         let Some(entry) = level.entries.get(level.next).cloned() else {
@@ -1168,7 +1173,7 @@ async fn walk_tree(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>, limit: u64
         if limit != 0 && body.len() >= gather_cap {
             break;
         }
-        if is_dir && stack.len() < depth && super::common::followable(ctx, &entry.path).await {
+        if is_dir && stack.len() < depth && super::common::followable_cached(ctx, &cache, &entry.path).await {
             let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
             match guarded(ctx, "list", ctx.files.list_dir(ctx.io.interactive, entry.path.clone())).await? {
                 Ok(children) => stack.push(tree_level(visible_counting(children, hidden, include_noise, &mut noise), child_prefix)),

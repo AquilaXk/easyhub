@@ -280,23 +280,88 @@ fn guard_real_target(roots: &[String], full: &Path) -> Option<String> {
     })
 }
 
+// WHY: cap per-walk ancestor cache memory on unusually wide directory trees while covering typical workspace counts.
+const MAX_CACHED_ANCESTORS: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AncestorState {
+    Clean,
+    Missing,
+}
+
+/// Bounded per-walk cache of verified ancestor directories and resolved root forms, so large globs
+/// and directory walks stat each parent directory once instead of once per walked entry.
+/// Scoped to a single tool invocation so directory swaps between calls are never served stale.
+pub(crate) struct FollowCache {
+    roots: Vec<String>,
+    lane_roots: std::sync::OnceLock<Vec<String>>,
+    ancestors: std::sync::Mutex<std::collections::HashMap<PathBuf, AncestorState>>,
+}
+
+impl FollowCache {
+    pub(crate) fn new(base: &AbsPath) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            roots: super::path_admit::roots_of(base.as_path()),
+            lane_roots: std::sync::OnceLock::new(),
+            ancestors: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn get(&self, path: &Path) -> Option<AncestorState> {
+        self.ancestors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(path).copied()
+    }
+
+    fn insert(&self, path: &Path, state: AncestorState) {
+        let mut map = self.ancestors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() < MAX_CACHED_ANCESTORS || map.contains_key(path) {
+            map.insert(path.to_path_buf(), state);
+        }
+    }
+
+    fn lane_roots(&self, root: &Path) -> &[String] {
+        self.lane_roots.get_or_init(|| super::path_admit::lane_roots(root)).as_slice()
+    }
+}
+
 /// The one entry of every file tool's path: `raw`, resolved against `base` (the root the call runs in), is judged before
 /// the OS sees it. The spelling given and its resolution are judged as strings against the root, every link on the way
 /// is read with `lstat` (nothing is opened or stat'ed through one), and a write target then proves reachable and meets
 /// Node's `guardRealTarget`. `Ok(Err(text))` is the refusal.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
-    let roots = super::path_admit::roots_of(base.as_path());
+    admit_with_cache(ctx, base, raw, access, None).await
+}
+
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn admit_with_cache(
+    ctx: &ToolContext,
+    base: &AbsPath,
+    raw: &str,
+    access: Access,
+    cache: Option<std::sync::Arc<FollowCache>>,
+) -> Result<Result<AbsPath, String>, ToolError> {
+    let owned_roots;
+    let roots: &[String] = match cache.as_deref() {
+        Some(cache) => &cache.roots,
+        None => {
+            owned_roots = super::path_admit::roots_of(base.as_path());
+            &owned_roots
+        }
+    };
     let spelled = if access == Access::Write { super::normalize_input_path(raw) } else { raw.to_owned() };
-    if let Some(text) = super::path_admit::string_refusal(&roots, &spelled, access) {
+    if let Some(text) = super::path_admit::string_refusal(roots, &spelled, access) {
         return Ok(Err(text));
     }
     let abs = lexical_path(base, raw)?;
-    if let Some(text) = super::path_admit::string_refusal(&roots, &abs.as_path().to_string_lossy(), access) {
+    if let Some(text) = super::path_admit::string_refusal(roots, &abs.as_path().to_string_lossy(), access) {
         return Ok(Err(text));
     }
     let (full, root, shown) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf(), raw.to_owned());
-    let linked = on_interactive(ctx, move || symlink_target_refusal(&super::path_admit::lane_roots(&root), &full, &shown)).await?;
+    let linked = on_interactive(ctx, move || match cache.as_deref() {
+        Some(cache) => symlink_target_refusal_cached(cache.lane_roots(&root), &full, &shown, Some(cache)),
+        None => symlink_target_refusal(&super::path_admit::lane_roots(&root), &full, &shown),
+    })
+    .await?;
     if let Some(text) = linked {
         return Ok(Err(if access == Access::Write { text.replacen("Error: cannot read ", "Error: cannot write ", 1) } else { text }));
     }
@@ -314,6 +379,11 @@ pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: 
 /// the same judgement as [`admit`], and a refused one is left out as an entry that cannot be read is.
 pub(crate) async fn followable(ctx: &ToolContext, path: &AbsPath) -> bool {
     matches!(admit(ctx, &ctx.cwd, &path.as_path().to_string_lossy(), Access::Read).await, Ok(Ok(_)))
+}
+
+/// [`followable`] sharing a per-walk [`FollowCache`] so repeated ancestor directories are stat'd once per walk.
+pub(crate) async fn followable_cached(ctx: &ToolContext, cache: &std::sync::Arc<FollowCache>, path: &AbsPath) -> bool {
+    matches!(admit_with_cache(ctx, &ctx.cwd, &path.as_path().to_string_lossy(), Access::Read, Some(std::sync::Arc::clone(cache))).await, Ok(Ok(_)))
 }
 
 /// Node `resolveTargetPath` of the edit adapter: [`admit`] for a write, a refusal rather than malformed arguments (Node's
@@ -356,34 +426,122 @@ fn refused_link_target(roots: &[String], path: &Path, refusal: &str, shown: &str
 /// refusal names the link and its target.
 #[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
 fn symlink_target_refusal(roots: &[String], full: &Path, shown: &str) -> Option<String> {
+    symlink_target_refusal_cached(roots, full, shown, None)
+}
+
+#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
+fn symlink_target_refusal_cached(roots: &[String], full: &Path, shown: &str, cache: Option<&FollowCache>) -> Option<String> {
+    symlink_target_refusal_with(roots, full, shown, cache, |path| std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink()))
+}
+
+#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
+fn resolve_link_hop(
+    roots: &[String],
+    link_path: &Path,
+    full: &Path,
+    shown: &str,
+    judge: &impl Fn(&str) -> Option<&'static str>,
+) -> Result<Option<PathBuf>, String> {
+    let Ok(target) = std::fs::read_link(link_path) else {
+        return Err(format!("Error: cannot verify symbolic link for read: {shown}"));
+    };
+    let spelling = link_spelling(&target);
+    if let Some(refusal) = judge(&spelling) {
+        return Err(refused_link_target(roots, Path::new(&spelling), refusal, shown).unwrap_or_else(|| format!("Error: {refusal}: {shown}")));
+    }
+    let target = link_path.parent().unwrap_or(link_path).join(if cfg!(windows) { PathBuf::from(spelling) } else { target });
+    let target = easyhub_workspace::pathguard::lexical(&target);
+    if let Some(refusal) = judge(&fwd(&target)) {
+        return Err(refused_link_target(roots, &target, refusal, shown).unwrap_or_else(|| format!("Error: {refusal}: {shown}")));
+    }
+    Ok(full.strip_prefix(link_path).ok().map(|tail| target.join(tail)))
+}
+
+#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
+fn symlink_target_refusal_with(
+    roots: &[String],
+    full: &Path,
+    shown: &str,
+    cache: Option<&FollowCache>,
+    mut is_symlink: impl FnMut(&Path) -> std::io::Result<bool>,
+) -> Option<String> {
     let judge = |text: &str| super::path_admit::judge(roots, text, Access::Read);
     // Inspect ancestors before the leaf; probing through a refused directory link already crosses it.
     let mut full = full.to_path_buf();
     let mut followed = false;
     for _ in 0..40 {
         let mut next_link = None;
-        let ancestors: Vec<_> = full.ancestors().collect();
-        for path in ancestors.into_iter().rev() {
-            // Skip Windows' bare drive prefix (`C:`); `C:\` is the first actual ancestor.
-            if cfg!(windows) && !path.has_root() {
-                continue;
+        let cached_parent = if !followed { cache.and_then(|c| full.parent().and_then(|parent| c.get(parent))) } else { None };
+        match cached_parent {
+            Some(AncestorState::Missing) => {
+                // Every existing ancestor above parent was already verified non-symlink, and parent itself is NotFound.
             }
-            let Ok(meta) = std::fs::symlink_metadata(path) else { break };
-            if meta.file_type().is_symlink() {
-                let Ok(target) = std::fs::read_link(path) else {
-                    return Some(format!("Error: cannot verify symbolic link for read: {shown}"));
-                };
-                let spelling = link_spelling(&target);
-                if let Some(refusal) = judge(&spelling) {
-                    return refused_link_target(roots, Path::new(&spelling), refusal, shown);
+            Some(AncestorState::Clean) => {
+                // Parent and all its ancestors are verified non-symlinks; only the leaf needs lstat.
+                if let Ok(true) = is_symlink(&full) {
+                    match resolve_link_hop(roots, &full, &full, shown, &judge) {
+                        Ok(Some(next)) => next_link = Some(next),
+                        Ok(None) => return None,
+                        Err(refusal) => return Some(refusal),
+                    }
                 }
-                let target = path.parent().unwrap_or(path).join(if cfg!(windows) { PathBuf::from(spelling) } else { target });
-                let target = easyhub_workspace::pathguard::lexical(&target);
-                if let Some(refusal) = judge(&fwd(&target)) {
-                    return refused_link_target(roots, &target, refusal, shown);
+            }
+            None => {
+                let ancestors: Vec<_> = full.ancestors().collect();
+                let ancestors_clean = !followed;
+                for path in ancestors.into_iter().rev() {
+                    // Skip Windows' bare drive prefix (`C:`); `C:\` is the first actual ancestor.
+                    if cfg!(windows) && !path.has_root() {
+                        continue;
+                    }
+                    let is_leaf = path == full.as_path();
+                    if !is_leaf
+                        && ancestors_clean
+                        && let Some(c) = cache
+                    {
+                        match c.get(path) {
+                            Some(AncestorState::Clean) => continue,
+                            Some(AncestorState::Missing) => {
+                                if let Some(parent) = full.parent() {
+                                    c.insert(parent, AncestorState::Missing);
+                                }
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                    match is_symlink(path) {
+                        Ok(true) => {
+                            match resolve_link_hop(roots, path, &full, shown, &judge) {
+                                Ok(Some(next)) => next_link = Some(next),
+                                Ok(None) => return None,
+                                Err(refusal) => return Some(refusal),
+                            }
+                            break;
+                        }
+                        Ok(false) => {
+                            if !is_leaf
+                                && ancestors_clean
+                                && let Some(c) = cache
+                            {
+                                c.insert(path, AncestorState::Clean);
+                            }
+                        }
+                        Err(err) => {
+                            if !is_leaf
+                                && ancestors_clean
+                                && err.kind() == std::io::ErrorKind::NotFound
+                                && let Some(c) = cache
+                            {
+                                c.insert(path, AncestorState::Missing);
+                                if let Some(parent) = full.parent() {
+                                    c.insert(parent, AncestorState::Missing);
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
-                next_link = Some(target.join(full.strip_prefix(path).ok()?));
-                break;
             }
         }
         match next_link {
@@ -803,5 +961,132 @@ pub(crate) fn arg_strings(args: &JsonValue, key: &str) -> Vec<String> {
         Some(JsonValue::String(s)) => vec![s.clone()],
         Some(JsonValue::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn follow_cache_stats_each_verified_ancestor_directory_once_across_walked_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let nested_a = root.join("a/b/c");
+        let nested_b = root.join("a/b/d");
+        std::fs::create_dir_all(&nested_a).unwrap();
+        std::fs::create_dir_all(&nested_b).unwrap();
+        for i in 0..20 {
+            std::fs::write(nested_a.join(format!("f{i}.txt")), b"ok").unwrap();
+        }
+        std::fs::write(nested_b.join("g0.txt"), b"ok").unwrap();
+
+        let base = AbsPath::new(root.clone()).unwrap();
+        let cache = FollowCache::new(&base);
+        let roots = cache.lane_roots(&root).to_vec();
+        let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+        let mut stat = |path: &Path| {
+            *counts.entry(path.to_path_buf()).or_default() += 1;
+            std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink())
+        };
+
+        for i in 0..20 {
+            let file = nested_a.join(format!("f{i}.txt"));
+            assert_eq!(symlink_target_refusal_with(&roots, &file, "f.txt", Some(&cache), &mut stat), None);
+        }
+        let sibling = nested_b.join("g0.txt");
+        assert_eq!(symlink_target_refusal_with(&roots, &sibling, "g0.txt", Some(&cache), &mut stat), None);
+
+        // Shared ancestor directories are lstat'd once; each leaf file is still lstat'd once.
+        assert_eq!(counts.get(&root), Some(&1));
+        assert_eq!(counts.get(&root.join("a")), Some(&1));
+        assert_eq!(counts.get(&root.join("a/b")), Some(&1));
+        assert_eq!(counts.get(&nested_a), Some(&1));
+        assert_eq!(counts.get(&nested_b), Some(&1));
+        assert_eq!(counts.get(&nested_a.join("f0.txt")), Some(&1));
+        assert_eq!(counts.get(&nested_a.join("f19.txt")), Some(&1));
+        assert_eq!(counts.get(&sibling), Some(&1));
+    }
+
+    #[test]
+    fn follow_cache_short_circuits_missing_ancestor_trees_without_caching_non_not_found_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let base = AbsPath::new(root.clone()).unwrap();
+        let cache = FollowCache::new(&base);
+        let roots = cache.lane_roots(&root).to_vec();
+        let missing_parent = root.join("absent/deep/dir");
+
+        let total_stats = std::cell::Cell::new(0usize);
+        let mut stat = |path: &Path| {
+            total_stats.set(total_stats.get() + 1);
+            std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink())
+        };
+        assert_eq!(symlink_target_refusal_with(&roots, &missing_parent.join("0.txt"), "0.txt", Some(&cache), &mut stat), None);
+        let after_first = total_stats.get();
+        assert!(after_first > 0);
+        for i in 1..25 {
+            assert_eq!(symlink_target_refusal_with(&roots, &missing_parent.join(format!("{i}.txt")), "x.txt", Some(&cache), &mut stat), None);
+        }
+        assert_eq!(total_stats.get(), after_first, "entries under a cached NotFound ancestor need zero additional lstat calls");
+
+        // A transient PermissionDenied error on an ancestor must not be cached as Missing.
+        let denied_dir = root.join("denied/sub");
+        let mut denied_probes = 0usize;
+        for i in 0..2 {
+            let mut probe = |path: &Path| {
+                if path == root.join("denied") {
+                    denied_probes += 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink())
+            };
+            assert_eq!(symlink_target_refusal_with(&roots, &denied_dir.join(format!("{i}.txt")), "d.txt", Some(&cache), &mut probe), None);
+        }
+        assert_eq!(denied_probes, 2, "PermissionDenied ancestor must be re-probed, never cached as Missing");
+    }
+
+    #[test]
+    fn follow_cache_respects_ancestor_entry_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let base = AbsPath::new(root.clone()).unwrap();
+        let cache = FollowCache::new(&base);
+        for i in 0..(MAX_CACHED_ANCESTORS + 32) {
+            cache.insert(&root.join(format!("dir-{i}")), AncestorState::Clean);
+        }
+        assert_eq!(cache.ancestors.lock().unwrap().len(), MAX_CACHED_ANCESTORS);
+        assert_eq!(cache.get(&root.join(format!("dir-{}", MAX_CACHED_ANCESTORS + 1))), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_cache_still_refuses_symlink_leaf_in_cached_parent_and_symlink_ancestor_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let clean_dir = root.join("clean");
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        std::fs::write(clean_dir.join("safe.txt"), b"ok").unwrap();
+        let bad_leaf = clean_dir.join("evil-leaf");
+        std::os::unix::fs::symlink("/dev/zero", &bad_leaf).unwrap();
+        let bad_dir = root.join("evil-dir");
+        std::os::unix::fs::symlink("/dev", &bad_dir).unwrap();
+
+        let base = AbsPath::new(root.clone()).unwrap();
+        let cache = FollowCache::new(&base);
+        let roots = cache.lane_roots(&root).to_vec();
+
+        // Warm the cache on clean_dir via safe.txt.
+        assert_eq!(symlink_target_refusal_cached(&roots, &clean_dir.join("safe.txt"), "clean/safe.txt", Some(&cache)), None);
+        assert_eq!(cache.get(&clean_dir), Some(AncestorState::Clean));
+        // A symlink leaf inside the cached Clean parent must still be refused.
+        let leaf_refusal = symlink_target_refusal_cached(&roots, &bad_leaf, "clean/evil-leaf", Some(&cache));
+        assert!(leaf_refusal.is_some(), "symlink leaf inside cached parent must still be refused");
+        // A symlink ancestor directory must never be cached as Clean and must still be refused.
+        let dir_refusal = symlink_target_refusal_cached(&roots, &bad_dir.join("zero"), "evil-dir/zero", Some(&cache));
+        assert!(dir_refusal.is_some(), "symlink ancestor directory must still be refused");
+        assert_eq!(cache.get(&bad_dir), None, "symlink ancestor must never enter the Clean cache");
     }
 }

@@ -248,8 +248,8 @@ fn compile_globs(patterns: &[String]) -> Result<OrderedGlobs, ToolError> {
 }
 
 /// The mtime in ms (0 when the file service has none); `None` when the stat failed.
-async fn mtime_millis(ctx: &ToolContext, path: &AbsPath) -> Option<u128> {
-    if !super::common::followable(ctx, path).await {
+async fn mtime_millis(ctx: &ToolContext, cache: &std::sync::Arc<super::common::FollowCache>, path: &AbsPath) -> Option<u128> {
+    if !super::common::followable_cached(ctx, cache, path).await {
         return None;
     }
     let stat = ctx.files.stat(ctx.io.interactive, path.clone()).await.ok()?;
@@ -257,8 +257,8 @@ async fn mtime_millis(ctx: &ToolContext, path: &AbsPath) -> Option<u128> {
 }
 
 /// The mtime of an entry the walk found; the outer `None` is an entry the guard refuses to follow.
-async fn locator_mtime(ctx: &ToolContext, path: &AbsPath) -> Option<Option<u128>> {
-    if !super::common::followable(ctx, path).await {
+async fn locator_mtime(ctx: &ToolContext, cache: &std::sync::Arc<super::common::FollowCache>, path: &AbsPath) -> Option<Option<u128>> {
+    if !super::common::followable_cached(ctx, cache, path).await {
         return None;
     }
     let stat = ctx.files.stat_for_locator(ctx.io.interactive, path.clone()).await.ok();
@@ -700,6 +700,7 @@ async fn expand_absolute_glob(ctx: &ToolContext, pattern: &str, limit: usize) ->
         return None;
     }
     let root = if cfg!(windows) { raw[..root_len].replace('/', "\\") } else { raw[..root_len].to_owned() };
+    let cache = super::common::FollowCache::new(&ctx.cwd);
     let mut current = vec![super::read::guarded_target(ctx, &root).await.ok()?.ok()?];
     for segment in segments {
         if Instant::now() >= stop {
@@ -715,7 +716,7 @@ async fn expand_absolute_glob(ctx: &ToolContext, pattern: &str, limit: usize) ->
             if next.len() >= EXPAND_CANDIDATE_CAP || Instant::now() >= stop {
                 break;
             }
-            if !super::common::followable(ctx, dir).await {
+            if !super::common::followable_cached(ctx, &cache, dir).await {
                 continue;
             }
             let Ok(entries) = ctx.files.list_dir(ctx.io.interactive, dir.clone()).await else { continue };
@@ -740,7 +741,7 @@ async fn expand_absolute_glob(ctx: &ToolContext, pattern: &str, limit: usize) ->
         if found.len() >= limit || Instant::now() >= stop {
             break;
         }
-        if super::common::followable(ctx, &candidate).await
+        if super::common::followable_cached(ctx, &cache, &candidate).await
             && let Ok(stat) = ctx.files.stat(ctx.io.interactive, candidate.clone()).await
             && matches!(stat.kind, EntryKind::File | EntryKind::Dir)
         {
@@ -1485,7 +1486,14 @@ async fn file_rows<'a>(ctx: &ToolContext, all: &'a [(String, Hit)], shape: Shape
     let code_units = |a: &str, b: &str| a.encode_utf16().cmp(b.encode_utf16());
     let mut statted = Vec::new();
     let mut unstatted = Vec::new();
-    let stamps: Vec<_> = files.into_iter().map(|(label, path, _)| async move { (label, mtime_millis(ctx, path).await) }).collect();
+    let cache = super::common::FollowCache::new(&ctx.cwd);
+    let stamps: Vec<_> = files
+        .into_iter()
+        .map(|(label, path, _)| {
+            let cache = std::sync::Arc::clone(&cache);
+            async move { (label, mtime_millis(ctx, &cache, path).await) }
+        })
+        .collect();
     let mut stamped = futures::stream::iter(stamps).buffered(STATS_AHEAD);
     while let Some((label, stamp)) = stamped.next().await {
         if ctx.cancel.is_cancelled() {
@@ -1870,10 +1878,14 @@ pub(crate) async fn glob_files(
         use futures::StreamExt as _;
         let mut out = Vec::with_capacity(entries.len());
         let followed_link = entries.iter().any(|e| e.kind == EntryKind::Symlink);
-        let mut stamped = futures::stream::iter(entries.into_iter().map(|e| async move {
-            let allowed = !guard_read_targets || super::read::read_target(ctx, &fwd(e.path.as_path())).await?.is_ok();
-            let m = if allowed { mtime_millis(ctx, &e.path).await } else { None };
-            Ok::<_, ToolError>((e.path, m))
+        let cache = super::common::FollowCache::new(&ctx.cwd);
+        let mut stamped = futures::stream::iter(entries.into_iter().map(|e| {
+            let cache = std::sync::Arc::clone(&cache);
+            async move {
+                let allowed = !guard_read_targets || super::read::read_target(ctx, &fwd(e.path.as_path())).await?.is_ok();
+                let m = if allowed { mtime_millis(ctx, &cache, &e.path).await } else { None };
+                Ok::<_, ToolError>((e.path, m))
+            }
         }))
         .buffered(STATS_AHEAD);
         while let Some(row) = stamped.next().await {
@@ -2016,9 +2028,13 @@ async fn rank_glob_group(
         let capped = walk_cap || merged_cap;
         let mut missing_stat = false;
         {
-            let mut stamped = futures::stream::iter(entries.into_iter().enumerate().map(|(number, path)| async move {
-                let mtime = locator_mtime(ctx, &path).await;
-                (number, path, mtime)
+            let cache = super::common::FollowCache::new(&ctx.cwd);
+            let mut stamped = futures::stream::iter(entries.into_iter().enumerate().map(|(number, path)| {
+                let cache = std::sync::Arc::clone(&cache);
+                async move {
+                    let mtime = locator_mtime(ctx, &cache, &path).await;
+                    (number, path, mtime)
+                }
             }))
             .buffer_unordered(STATS_AHEAD);
             while let Some((number, path, mtime)) = stamped.next().await {
