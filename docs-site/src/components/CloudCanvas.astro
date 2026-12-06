@@ -1,0 +1,247 @@
+---
+// Adapted from opencodex (https://github.com/lidge-jun/opencodex), MIT License.
+// Animated WebGL2 ocean caustic shimmer for the hero and closing panel.
+// Renders subtle sunlit (light) or moonlit (dark) shallow-water light ripples
+// over the Okinawa sea backdrop without obscuring crystal-clear transparency.
+// Without WebGL2 the host keeps its CSS fallback, so the section still reads.
+// Under reduced motion one still frame is drawn and re-drawn on theme change.
+interface Props {
+	class?: string;
+	/** `sky` paints a standalone ocean gradient; `overlay` draws only translucent
+	 *  shallow-water caustics over whatever photo sits behind the canvas. */
+	variant?: 'sky' | 'overlay';
+}
+const { class: className, variant = 'sky' } = Astro.props;
+---
+
+<div class:list={['lp-cloud', `lp-cloud-${variant}`, className]} data-cloud={variant} aria-hidden="true"></div>
+
+<script>
+	const FRAG = `#version 300 es
+precision highp float;
+out vec4 fragColor;
+uniform vec2 uRes;
+uniform float uTime;
+uniform float uTheme;
+const float TAU = 6.28318530718;
+const vec3 SEA_L = vec3(0.08, 0.54, 0.64);
+const vec3 SEA_D = vec3(0.03, 0.14, 0.24);
+const vec3 CAUSTIC_L = vec3(0.84, 0.99, 1.0);
+const vec3 TINT_L = vec3(0.18, 0.86, 0.93);
+const vec3 CAUSTIC_D = vec3(0.44, 0.93, 0.97);
+const vec3 TINT_D = vec3(0.06, 0.44, 0.56);
+const mat2 SPIN = mat2(0.80, 0.60, -0.60, 0.80);
+
+vec2 hash22(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.xx + q.yz) * q.zy) * 2.0 - 1.0;
+}
+
+float cellular(vec2 x, float phase) {
+  vec2 cell = floor(x);
+  vec2 f = fract(x);
+  float inv = 0.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 site = 0.5 + 0.5 * sin(phase + TAU * hash22(cell + g));
+      vec2 r = g + site - f;
+      float d2 = dot(r, r);
+      float d4 = d2 * d2;
+      float d8 = d4 * d4;
+      inv += 1.0 / max(d8 * d8, 1e-12);
+    }
+  }
+  return 1.0 - pow(inv, -0.125);
+}
+
+void main() {
+  vec2 px = gl_FragCoord.xy;
+  float h = px.y / uRes.y;
+  // Keep caustics active through the visible turquoise shallows (above the
+  // desktop preview stage in the hero and across the closing CTA lagoon),
+  // then fade smoothly out before the deep ocean behind the headline.
+  float waterMask = (1.0 - smoothstep(0.46, 0.80, h)) * smoothstep(0.0, 0.04, h);
+#ifdef OVERLAY
+  if (waterMask <= 0.001) { fragColor = vec4(0.0); return; }
+#endif
+  float t = uTime;
+  float unit = max(uRes.x, uRes.y);
+  // Centered perspective-foreshortened coordinates matching elevated shoreline view.
+  float depthScale = 1.0 + h * 1.35;
+  vec2 uv = vec2((px.x - 0.5 * uRes.x) / unit, (px.y / unit) * 2.4) * depthScale;
+  vec2 q1 = uv * 7.5 + vec2(t * 0.08, -t * 0.05);
+  vec2 q2 = SPIN * (uv * 11.2) + vec2(-t * 0.06, t * 0.04);
+
+  // Voronoi cell ridges approximate refracted sunlight caustics on coral sand.
+  float r1 = 1.0 - cellular(q1, t * 0.55);
+  float r2 = 1.0 - cellular(q2, -t * 0.42 + 1.9);
+  float web = smoothstep(0.28, 0.58, r1) * 0.62 + smoothstep(0.30, 0.60, r2) * 0.38;
+  float glint = pow(clamp(web, 0.0, 1.0), 1.9);
+  float softGlow = smoothstep(0.18, 0.55, web) * 0.25;
+
+  vec3 highlight = mix(CAUSTIC_L, CAUSTIC_D, uTheme);
+  vec3 tint = mix(TINT_L, TINT_D, uTheme);
+  vec3 col = mix(tint, highlight, smoothstep(0.15, 0.85, glint));
+  float strength = (glint * 0.85 + softGlow) * waterMask;
+#ifdef OVERLAY
+  float a = clamp(strength * mix(0.24, 0.20, uTheme), 0.0, 0.30);
+  fragColor = vec4(col * a, a);
+#else
+  vec3 base = mix(SEA_L, SEA_D, uTheme);
+  fragColor = vec4(mix(base, col, clamp(strength * 0.5, 0.0, 0.6)), 1.0);
+#endif
+}`;
+
+	const VERT = `#version 300 es
+in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+	// WHY: half-resolution keeps fragment fill cheap while keeping caustic lines crisp.
+	const RES_SCALE = 0.5;
+	const STILL_TIME = 12;
+	const FRAME_MS = 1000 / 60;
+
+	const root = document.documentElement;
+	const readTheme = () => (root.dataset.theme === 'light' ? 0 : 1);
+	const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+
+	const mount = (host: HTMLElement) => {
+		const overlay = host.dataset.cloud === 'overlay';
+		const canvas = document.createElement('canvas');
+		const gl = canvas.getContext('webgl2', {
+			alpha: overlay,
+			antialias: false,
+			depth: false,
+			stencil: false,
+			premultipliedAlpha: overlay,
+			powerPreference: 'low-power',
+		});
+		if (!gl) return;
+
+		const compile = (type: number, src: string) => {
+			const sh = gl.createShader(type);
+			if (!sh) return null;
+			gl.shaderSource(sh, src);
+			gl.compileShader(sh);
+			if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+				gl.deleteShader(sh);
+				return null;
+			}
+			return sh;
+		};
+		const vs = compile(gl.VERTEX_SHADER, VERT);
+		const fs = compile(
+			gl.FRAGMENT_SHADER,
+			overlay ? FRAG.replace('precision highp float;', '#define OVERLAY\nprecision highp float;') : FRAG,
+		);
+		const program = gl.createProgram();
+		if (!vs || !fs || !program) return;
+		gl.attachShader(program, vs);
+		gl.attachShader(program, fs);
+		gl.linkProgram(program);
+		gl.deleteShader(vs);
+		gl.deleteShader(fs);
+		if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+		gl.useProgram(program);
+
+		const buffer = gl.createBuffer();
+		gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+		gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+		const aPos = gl.getAttribLocation(program, 'aPos');
+		gl.enableVertexAttribArray(aPos);
+		gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+		const uRes = gl.getUniformLocation(program, 'uRes');
+		const uTime = gl.getUniformLocation(program, 'uTime');
+		const uTheme = gl.getUniformLocation(program, 'uTheme');
+
+		host.appendChild(canvas);
+		host.dataset.cloudReady = '';
+
+		let targetTheme = readTheme();
+		let theme = targetTheme;
+		let tAccum = 0;
+		let raf = 0;
+		let last = 0;
+		let visible = true;
+
+		const draw = (time: number) => {
+			gl.uniform1f(uTime, time);
+			gl.uniform1f(uTheme, theme);
+			gl.drawArrays(gl.TRIANGLES, 0, 3);
+		};
+		const renderStill = () => {
+			theme = targetTheme;
+			draw(STILL_TIME);
+		};
+
+		let lastW = 0;
+		let lastH = 0;
+		const resize = () => {
+			const rect = host.getBoundingClientRect();
+			const w = Math.max(1, Math.round(rect.width * RES_SCALE));
+			const h = Math.max(1, Math.round(rect.height * RES_SCALE));
+			if (w === lastW && h === lastH) return;
+			lastW = w;
+			lastH = h;
+			canvas.width = w;
+			canvas.height = h;
+			gl.viewport(0, 0, w, h);
+			gl.uniform2f(uRes, w, h);
+			draw(reduce.matches ? STILL_TIME : tAccum);
+		};
+
+		const loop = () => {
+			raf = requestAnimationFrame(loop);
+			const now = performance.now();
+			const dt = now - last;
+			if (dt < FRAME_MS - 1) return;
+			last = now - (dt % FRAME_MS);
+			tAccum += Math.min(dt, 50) * 0.001;
+			const k = 1 - Math.pow(1 - 0.08, dt / FRAME_MS);
+			theme += (targetTheme - theme) * k;
+			draw(tAccum);
+		};
+		const stop = () => {
+			if (raf) cancelAnimationFrame(raf);
+			raf = 0;
+		};
+		const start = () => {
+			if (raf || !visible || document.hidden || reduce.matches) return;
+			last = performance.now();
+			loop();
+		};
+
+		resize();
+		new ResizeObserver(() => requestAnimationFrame(resize)).observe(host);
+		new IntersectionObserver(
+			(entries) => {
+				visible = entries[0]?.isIntersecting ?? true;
+				if (visible) start();
+				else stop();
+			},
+			{ rootMargin: '160px' },
+		).observe(host);
+		document.addEventListener('visibilitychange', () => (document.hidden ? stop() : start()));
+		new MutationObserver(() => {
+			targetTheme = readTheme();
+			if (reduce.matches) renderStill();
+			else if (root.dataset.themeVt !== undefined) {
+				theme = targetTheme;
+				draw(tAccum);
+			}
+		}).observe(root, { attributeFilter: ['data-theme'] });
+		reduce.addEventListener('change', () => {
+			if (reduce.matches) {
+				stop();
+				renderStill();
+			} else start();
+		});
+
+		if (reduce.matches) renderStill();
+		else start();
+	};
+
+	document.querySelectorAll<HTMLElement>('[data-cloud]').forEach(mount);
+</script>

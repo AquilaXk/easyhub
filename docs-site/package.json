@@ -8,10 +8,19 @@
     "start": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "astro": "astro"
+    "astro": "astro",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.41.7",
-    "astro": "^7.3.3"
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "astro": "^7.3.3",
+    "sharp": "^0.35.4",
+    "simple-icons": "^16.28.0",
+    "wanted-sans": "1.0.3"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

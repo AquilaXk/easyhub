@@ -1,0 +1,1152 @@
+---
+// Adapted from opencodex (https://github.com/lidge-jun/opencodex), MIT License.
+// Custom Starlight header: docking floating glass bar with desktop dropdown nav,
+// gliding highlights, GitHub star burst, one-click circular View Transition theme
+// toggle, and a full-screen mobile splash menu.
+import { Icon } from '@astrojs/starlight/components';
+import Search from '@astrojs/starlight/components/Search.astro';
+import SiteTitle from '@astrojs/starlight/components/SiteTitle.astro';
+import { GITHUB_URL, getStarCount, formatStarCount } from '../data/github-stars';
+
+const isSplash = Astro.locals.starlightRoute.entry.data.template === 'splash';
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+
+type NavLink = { label: string; href: string };
+type NavGroup = { label: string; links: NavLink[]; more?: NavLink };
+
+// Lucide outline paths (24x24, stroke), keyed by doc slug relative to base.
+const ICONS: Record<string, string> = {
+	'getting-started/': 'M13 2 3 14h9l-1 8 10-12h-9l1-8Z',
+	'guides/auto-reasoning-effort/': 'M12 2a7 7 0 0 0-4 12.7V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.3A7 7 0 0 0 12 2ZM9 21h6',
+	'guides/context-efficiency/': 'M3 3v18h18M7 15l4-4 3 3 5-6',
+	'guides/context-inspection/': 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm10 2-4.35-4.35',
+	'guides/code-tidy/': 'm15 4-1 1 4 4 1-1a2.83 2.83 0 1 0-4-4ZM11 8 3 16v5h5l8-8',
+	'guides/git-github-integration/': 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM18 9a9 9 0 0 1-9 9',
+	'guides/language-servers/': 'M16 18l6-6-6-6M8 6l-6 6 6 6',
+	'remote/remote-transport/': 'M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01',
+	'remote/remote-webrtc/': 'm16 13 5.22 3.48a.5.5 0 0 0 .78-.42V7.94a.5.5 0 0 0-.76-.43L16 10.5M4 6h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z',
+	'remote/remote-screen/': 'M2 4h20v12H2Zm6 16h8m-4-4v4',
+	'remote/ssh-remote/': 'M4 17l6-6-6-6M12 19h8',
+	'computer-use/computer-use-reliability/': 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z',
+	'computer-use/computer-use-execution-policy/': 'M12 3l8 4v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Zm-2 9 2 2 4-4',
+	'computer-use/computer-use-user-wait/': 'M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z',
+	'reference/development/': 'M20 7h-9M14 17H5M17 20a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM7 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
+	'reference/testing/': 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
+};
+const iconFor = (href: string) => ICONS[href.slice(base.length)] ?? ICONS['guides/language-servers/'];
+
+const starCount = await getStarCount();
+const githubAccessibleName =
+	starCount === null
+		? 'GitHub'
+		: `GitHub, ${starCount.toLocaleString('en')} stars`;
+
+const startLink: NavLink = {
+	label: 'Get Started',
+	href: `${base}getting-started/`,
+};
+
+const groups: NavGroup[] = [
+	{
+		label: 'Guides',
+		links: [
+			{ label: 'Auto reasoning effort', href: `${base}guides/auto-reasoning-effort/` },
+			{ label: 'Context efficiency', href: `${base}guides/context-efficiency/` },
+			{ label: 'Context inspection', href: `${base}guides/context-inspection/` },
+			{ label: 'Code tidy', href: `${base}guides/code-tidy/` },
+			{ label: 'Git & GitHub', href: `${base}guides/git-github-integration/` },
+			{ label: 'Dynamic language servers', href: `${base}guides/language-servers/` },
+		],
+		more: {
+			label: 'Explore all docs',
+			href: `${base}#docs-map`,
+		},
+	},
+	{
+		label: 'Remote',
+		links: [
+			{ label: 'Direct transport', href: `${base}remote/remote-transport/` },
+			{ label: 'Live view over WebRTC', href: `${base}remote/remote-webrtc/` },
+			{ label: 'Whole-PC screen source', href: `${base}remote/remote-screen/` },
+			{ label: 'SSH servers', href: `${base}remote/ssh-remote/` },
+		],
+	},
+	{
+		label: 'Computer Use',
+		links: [
+			{ label: 'Reliability & authorization', href: `${base}computer-use/computer-use-reliability/` },
+			{ label: 'Execution boundaries', href: `${base}computer-use/computer-use-execution-policy/` },
+			{ label: 'User wait & quiet resume', href: `${base}computer-use/computer-use-user-wait/` },
+		],
+	},
+	{
+		label: 'Reference',
+		links: [
+			{ label: 'Development & config', href: `${base}reference/development/` },
+			{ label: 'Testing', href: `${base}reference/testing/` },
+		],
+	},
+];
+---
+
+<div class="header" data-splash={isSplash ? '' : undefined}>
+	<div class="title-wrapper sl-flex">
+		<SiteTitle />
+	</div>
+	<nav class="glass-nav print:hidden" aria-label="Main navigation">
+		<span class="nav-top-hl" aria-hidden="true"></span>
+		<ul>
+			<li class="nav-item">
+				<a class="nav-link" href={startLink.href}>{startLink.label}</a>
+			</li>
+			{
+				groups.map((group, i) => (
+					<li class="nav-item">
+						<button type="button" class="nav-link" aria-haspopup="true" aria-expanded="false" aria-controls={`nav-drop-${i}`}>
+							{group.label}
+							<svg viewBox="0 0 16 16" width="10" height="10" fill="none" aria-hidden="true">
+								<path d="M3.5 6l4.5 4.5L12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+							</svg>
+						</button>
+						<div class="nav-drop" id={`nav-drop-${i}`}>
+							<div class="nav-panel">
+								<span class="nav-hl" aria-hidden="true"></span>
+								<p class="nav-drop-head" aria-hidden="true">{group.label}</p>
+								<ul>
+									{group.links.map((link) => (
+										<li>
+											<a href={link.href}>
+												<span class="nav-tile" aria-hidden="true">
+													<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={iconFor(link.href)} /></svg>
+												</span>
+												<span class="nav-row-label">{link.label}</span>
+												<svg class="nav-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+											</a>
+										</li>
+									))}
+								</ul>
+								{group.more && (
+									<a class="nav-more" href={group.more.href}>
+										<span>{group.more.label}</span>
+										<svg class="nav-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+									</a>
+								)}
+							</div>
+						</div>
+					</li>
+				))
+			}
+		</ul>
+	</nav>
+	<div class="sl-flex print:hidden search-wrapper">
+		<Search />
+	</div>
+	<a
+		class="github-link print:hidden"
+		href={GITHUB_URL}
+		rel="me"
+		aria-label={githubAccessibleName}
+	>
+		<span class="gh-main" aria-hidden="true">
+			<span class="gh-mark">
+				<Icon name="github" />
+				<span class="gh-burst">{Array.from({ length: 7 }, (_, i) => <span style={`--k:${i}`}></span>)}</span>
+			</span>
+			<span class="gh-label">Star</span>
+		</span>
+		{starCount !== null && <span class="gh-count" data-gh-stars={starCount} aria-hidden="true">{formatStarCount(starCount)}</span>}
+	</a>
+	<div class="sl-hidden md:sl-flex print:hidden right-group">
+		<div class="sl-flex header-preferences">
+			<button
+				type="button"
+				class="preference-control theme-cycle"
+				data-theme-value="auto"
+				data-auto-label="Auto"
+				data-light-label="Light"
+				data-dark-label="Dark"
+				data-theme-name="Theme"
+				data-cycle-hint="Click to use the next theme"
+				aria-label="Theme: Auto. Click to use the next theme"
+				title="Theme: Auto"
+			>
+				<span class="preference-icon" data-theme-icon="auto"><Icon name="laptop" /></span>
+				<span class="preference-icon" data-theme-icon="light" hidden><Icon name="sun" /></span>
+				<span class="preference-icon" data-theme-icon="dark" hidden><Icon name="moon" /></span>
+				<span data-theme-label>Auto</span>
+			</button>
+		</div>
+	</div>
+	{isSplash && (
+		<div class="lp-menu print:hidden">
+			<button
+				type="button"
+				class="lp-menu-btn"
+				aria-haspopup="true"
+				aria-expanded="false"
+				aria-controls="lp-menu-panel"
+				aria-label="Menu"
+			>
+				<span class="burger" aria-hidden="true"><span></span><span></span></span>
+			</button>
+			<div class="lp-menu-panel" id="lp-menu-panel">
+				<a class="lp-menu-contrib" href={startLink.href} style="--i:0">
+					{startLink.label}
+					<span aria-hidden="true">→</span>
+				</a>
+				{groups.map((group, i) => (
+					<details class="lp-menu-group" style={`--i:${i + 1}`}>
+						<summary>
+							<span>{group.label}</span>
+							<svg viewBox="0 0 16 16" width="18" height="18" fill="none" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+						</summary>
+						<div class="lp-menu-region">
+							<ul>
+								{group.links.map((link) => (
+									<li>
+										<a href={link.href}>
+											<span class="nav-tile" aria-hidden="true">
+												<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={iconFor(link.href)} /></svg>
+											</span>
+											{link.label}
+										</a>
+									</li>
+								))}
+							</ul>
+							{group.more && (
+								<a class="lp-menu-more" href={group.more.href}>{group.more.label} <span aria-hidden="true">→</span></a>
+							)}
+						</div>
+					</details>
+				))}
+				<div class="lp-menu-theme" style={`--i:${groups.length + 1}`}>
+					<button
+						type="button"
+						class="preference-control theme-cycle"
+						data-theme-value="auto"
+						data-auto-label="Auto"
+						data-light-label="Light"
+						data-dark-label="Dark"
+						data-theme-name="Theme"
+						data-cycle-hint="Click to use the next theme"
+						aria-label="Theme: Auto. Click to use the next theme"
+						title="Theme: Auto"
+					>
+						<span class="preference-icon" data-theme-icon="auto"><Icon name="laptop" /></span>
+						<span class="preference-icon" data-theme-icon="light" hidden><Icon name="sun" /></span>
+						<span class="preference-icon" data-theme-icon="dark" hidden><Icon name="moon" /></span>
+						<span data-theme-label>Auto</span>
+					</button>
+				</div>
+			</div>
+		</div>
+	)}
+</div>
+
+<style>
+	.header {
+		display: flex;
+		gap: clamp(0.25rem, 0.55vw, 0.625rem);
+		justify-content: space-between;
+		align-items: center;
+		height: 100%;
+		border-radius: var(--eh-radius-pill, 999px);
+		border: 1px solid var(--sl-color-hairline-light);
+		background-color: var(--eh-glass-rail, canvas);
+		backdrop-filter: var(--eh-glass-blur, blur(22px));
+		-webkit-backdrop-filter: var(--eh-glass-blur, blur(22px));
+		box-shadow: 0 4px 24px rgb(0 0 0 / 0.07);
+		padding-inline: clamp(0.5rem, 0.8vw, 0.875rem);
+	}
+
+	.title-wrapper {
+		overflow: clip;
+		padding: 0.25rem;
+		margin: -0.25rem;
+		flex-shrink: 0;
+	}
+
+	.title-wrapper :global(.site-title) {
+		min-height: 44px;
+		gap: 0.5rem;
+		flex-shrink: 0;
+	}
+	.title-wrapper :global(.site-title img) {
+		height: 1.5rem;
+		width: auto;
+	}
+	:global(.sl-skip-link:focus) { min-height: 44px; }
+
+	@media (min-width: 50rem) and (max-width: 89.99rem) {
+		.header { gap: 0.5rem; }
+		.title-wrapper { flex-shrink: 0; }
+		.search-wrapper :global(button[data-open-modal]) {
+			width: 44px;
+			min-width: 44px;
+			min-height: 44px;
+			padding: 0;
+			justify-content: center;
+		}
+		.search-wrapper :global(button[data-open-modal] > span),
+		.search-wrapper :global(button[data-open-modal] > kbd) { display: none; }
+	}
+
+	.search-wrapper,
+	.github-link,
+	.right-group,
+	.lp-menu {
+		flex-shrink: 0;
+	}
+
+	/* GitHub star button: [mark + Star | count] with sparkle burst on hover */
+	.github-link {
+		display: inline-flex;
+		align-items: stretch;
+		min-height: 2.25rem;
+		border-radius: 0.75rem;
+		color: var(--sl-color-white);
+		font-size: 0.8125rem;
+		font-weight: 500;
+		text-decoration: none;
+		white-space: nowrap;
+		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sl-color-white) 14%, transparent);
+		transition: box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.25s;
+	}
+	.github-link:hover {
+		background-color: color-mix(in srgb, var(--sl-color-white) 5%, transparent);
+		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sl-color-white) 24%, transparent);
+	}
+	.gh-main {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4375rem;
+		padding-inline: 0.625rem 0.6875rem;
+	}
+	.gh-mark { position: relative; display: inline-flex; }
+	.gh-mark :global(svg) { width: 1rem; height: 1rem; flex-shrink: 0; transition: transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1); }
+	.github-link:hover .gh-mark :global(svg) { transform: rotate(-12deg) scale(1.12); }
+	.gh-count {
+		display: inline-flex;
+		align-items: center;
+		padding-inline: 0.625rem;
+		border-inline-start: 1px solid color-mix(in srgb, var(--sl-color-white) 14%, transparent);
+		color: color-mix(in srgb, var(--sl-color-white) 72%, transparent);
+		font-variant-numeric: tabular-nums;
+		min-width: 4.5ch;
+		justify-content: center;
+		transition: color 0.25s;
+	}
+	.github-link:hover .gh-count { color: var(--sl-color-white); }
+	.gh-burst { position: absolute; inset: 50% auto auto 50%; pointer-events: none; }
+	.gh-burst > span {
+		--a: calc(var(--k) * 51.43deg - 90deg);
+		position: absolute;
+		width: 0.375rem;
+		height: 0.375rem;
+		margin: -0.1875rem 0 0 -0.1875rem;
+		background: #fbbf24;
+		clip-path: polygon(50% 0, 61% 38%, 100% 50%, 61% 62%, 50% 100%, 39% 62%, 0 50%, 39% 38%);
+		opacity: 0;
+	}
+	@media (prefers-reduced-motion: no-preference) {
+		.github-link:hover .gh-burst > span {
+			animation: gh-burst 0.7s cubic-bezier(0.22, 1, 0.36, 1) calc(var(--k) * 18ms) both;
+		}
+	}
+	@keyframes gh-burst {
+		0% { opacity: 0; transform: rotate(var(--a)) translateX(0) scale(0.4); }
+		25% { opacity: 1; }
+		100% { opacity: 0; transform: rotate(var(--a)) translateX(1.35rem) scale(1) rotate(90deg); }
+	}
+	@media (max-width: 49.99rem) {
+		.gh-label { display: none; }
+		.gh-main { padding-inline: 0.625rem; }
+	}
+	.github-link:focus-visible,
+	.lp-menu-btn:focus-visible {
+		outline: 2px solid var(--sl-color-accent);
+		outline-offset: 2px;
+	}
+
+	@media (max-width: 49.99rem) {
+		.header { gap: 0.25rem; padding-inline: 0.5rem; }
+		.title-wrapper { flex: 1; min-width: 0; flex-shrink: 1; }
+		.title-wrapper :global(.site-title) { gap: 0.375rem; font-size: 1rem; }
+		.title-wrapper :global(.site-title img) { height: 1.25rem; width: auto; max-width: 112px; }
+		.search-wrapper :global(button[data-open-modal]) {
+			min-width: 44px;
+			min-height: 44px;
+			justify-content: center;
+		}
+		.lp-menu-btn { width: 44px; height: 44px; }
+		:global([data-has-sidebar]) .header {
+			padding-inline-end: calc(44px + 0.875rem);
+		}
+		:global(starlight-menu-button button) {
+			width: 44px;
+			height: 44px;
+			align-items: center;
+			justify-content: center;
+			/* COUPLING: site-theme.css adds 0.5rem top padding on header.header. */
+			top: calc(0.5rem + (var(--sl-nav-height) - 0.5rem - 44px) / 2);
+		}
+	}
+
+	.right-group {
+		gap: clamp(0.25rem, 0.45vw, 0.5rem);
+		align-items: center;
+	}
+	.header-preferences {
+		gap: 0.0625rem;
+		align-items: center;
+	}
+	.right-group::before {
+		content: '';
+		height: 2rem;
+		border-inline-end: 1px solid var(--sl-color-gray-5);
+	}
+
+	.preference-control {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
+		min-height: 44px;
+		padding: 0.375rem clamp(0.45rem, 0.65vw, 0.75rem);
+		border: 0;
+		border-radius: var(--eh-radius-pill, 999px);
+		background: transparent;
+		color: var(--sl-color-gray-2);
+		font: inherit;
+		font-size: clamp(0.75rem, 0.85vw, var(--sl-text-sm));
+		font-weight: 500;
+		line-height: 1;
+		white-space: nowrap;
+		cursor: pointer;
+		transition: background-color 0.12s, color 0.12s;
+	}
+	.preference-control:hover,
+	.preference-control[aria-expanded='true'] {
+		background-color: var(--eh-hover, rgba(128, 128, 128, 0.1));
+		color: var(--sl-color-white);
+	}
+	.preference-control:focus:not(:focus-visible) {
+		outline: none;
+		box-shadow: none;
+	}
+	.preference-control:focus-visible {
+		outline: 2px solid color-mix(in srgb, var(--sl-color-accent) 55%, transparent);
+		outline-offset: 2px;
+	}
+	.preference-icon {
+		display: inline-flex;
+		font-size: 0.9rem;
+	}
+	.preference-icon[hidden] {
+		display: none;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.preference-control { transition: none; }
+	}
+
+	/* ---- desktop dropdown nav ---- */
+	.glass-nav { display: none; }
+
+	@media (min-width: 50rem) {
+		.search-wrapper :global(button[data-open-modal]) {
+			width: auto;
+			padding-inline: clamp(0.5rem, 0.7vw, 0.75rem);
+			gap: clamp(0.25rem, 0.45vw, 0.5rem);
+			font-size: clamp(0.75rem, 0.85vw, var(--sl-text-sm));
+		}
+	}
+
+	@media (min-width: 72rem) {
+		.gh-main { padding-inline: 0.5rem 0.5625rem; }
+		.gh-count { padding-inline: 0.4375rem; min-width: 4ch; }
+		.glass-nav { display: block; position: relative; }
+		.glass-nav > ul {
+			display: flex;
+			align-items: center;
+			gap: 0.125rem;
+			list-style: none;
+			margin: 0;
+			padding: 0;
+			position: relative;
+			z-index: 1;
+		}
+		.nav-item { position: relative; }
+		.nav-link {
+			display: inline-flex;
+			align-items: center;
+			gap: 0.25rem;
+			height: 2.25rem;
+			padding: 0 0.55rem;
+			border: 0;
+			border-radius: 0.75rem;
+			background: transparent;
+			color: color-mix(in srgb, var(--sl-color-white) 80%, transparent);
+			font: inherit;
+			font-size: clamp(0.78rem, 0.85vw, 0.84rem);
+			font-weight: 500;
+			line-height: 1;
+			text-decoration: none;
+			cursor: pointer;
+			white-space: nowrap;
+			transition: color 0.2s;
+		}
+		.nav-link svg { width: 14px; height: 14px; opacity: 0.5; transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+		.nav-item:hover .nav-link,
+		.nav-item:focus-within .nav-link { color: var(--sl-color-white); }
+		.nav-item:hover:not([data-nav-dismissed]) .nav-link svg,
+		.nav-item:focus-within:not([data-nav-dismissed]) .nav-link svg,
+		.nav-link[aria-expanded='true'] svg { transform: rotate(180deg); }
+
+		.nav-drop {
+			position: absolute;
+			top: 100%;
+			left: 0;
+			padding-top: 0.5rem;
+			opacity: 0;
+			visibility: hidden;
+			translate: 0 -4px;
+			transition:
+				opacity 0.15s cubic-bezier(0.55, 0, 1, 0.45) 0.12s,
+				translate 0.15s cubic-bezier(0.55, 0, 1, 0.45) 0.12s,
+				visibility 0s linear 0.27s;
+			z-index: var(--sl-z-index-navbar);
+		}
+		.nav-item:hover:not([data-nav-dismissed]) .nav-drop,
+		.nav-item:focus-within:not([data-nav-dismissed]) .nav-drop,
+		.nav-item:has(> .nav-link[aria-expanded='true']) .nav-drop {
+			opacity: 1;
+			visibility: visible;
+			translate: 0 0;
+			transition:
+				opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+				translate 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+				visibility 0s;
+		}
+		.nav-panel {
+			position: relative;
+			width: 19rem;
+			max-height: max(0px, calc(100dvh - var(--sl-nav-height) - 1.5rem));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 0.5rem;
+			border: 1px solid color-mix(in srgb, var(--sl-color-white) 9%, transparent);
+			border-radius: 1rem;
+			background-color: var(--eh-glass-panel, canvas);
+			backdrop-filter: blur(24px) saturate(1.4);
+			-webkit-backdrop-filter: blur(24px) saturate(1.4);
+			box-shadow:
+				0 1px 0 0 color-mix(in srgb, var(--sl-color-white) 6%, transparent) inset,
+				0 24px 48px -20px rgba(16, 42, 67, 0.35);
+		}
+		.nav-drop-head {
+			margin: 0;
+			padding: 0.5rem 0.625rem 0.625rem;
+			color: var(--sl-color-gray-3);
+			font-size: 0.6875rem;
+			font-weight: 600;
+			letter-spacing: 0.08em;
+			text-transform: uppercase;
+		}
+		.nav-panel ul {
+			display: grid;
+			gap: 0.125rem;
+			list-style: none;
+			margin: 0;
+			padding: 0;
+		}
+		.nav-panel a {
+			display: flex;
+			align-items: center;
+			gap: 0.75rem;
+			padding: 0.4375rem 0.625rem 0.4375rem 0.4375rem;
+			border-radius: 0.75rem;
+			color: var(--sl-color-white);
+			font-size: var(--sl-text-sm);
+			font-weight: 500;
+			line-height: 1.25rem;
+			text-decoration: none;
+			transition: background-color 0.2s;
+		}
+		.nav-hl {
+			position: absolute;
+			top: 0;
+			left: 0;
+			z-index: 0;
+			width: var(--hl-w, 0);
+			height: var(--hl-h, 0);
+			border-radius: 0.75rem;
+			pointer-events: none;
+			opacity: 0;
+			transform: translate(var(--hl-x, 0), var(--hl-y, 0));
+			background: linear-gradient(180deg, color-mix(in srgb, var(--sl-color-white) 9%, transparent), color-mix(in srgb, var(--sl-color-white) 4%, transparent));
+			box-shadow:
+				inset 0 0 0 1px color-mix(in srgb, var(--sl-color-white) 9%, transparent),
+				inset 0 1px 0 color-mix(in srgb, var(--sl-color-white) 10%, transparent);
+			transition:
+				transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+				width 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+				height 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+				opacity 0.2s ease;
+		}
+		.nav-hl[data-snap] { transition: opacity 0.2s ease; }
+		.nav-hl[data-on] { opacity: 1; }
+		.nav-panel ul,
+		.nav-panel .nav-drop-head,
+		.nav-more { position: relative; z-index: 1; }
+		.nav-panel a:focus-visible { outline: 2px solid var(--cl-ring, #3b82f6); outline-offset: -2px; }
+		.nav-more {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			margin: 0.375rem 0 0;
+			padding: 0.625rem 0.625rem 0.5rem;
+			border-top: 1px solid color-mix(in srgb, var(--sl-color-white) 8%, transparent);
+			border-radius: 0 0 0.75rem 0.75rem;
+			color: var(--sl-color-gray-3);
+			font-size: 0.8125rem;
+			font-weight: 500;
+			text-decoration: none;
+			transition: color 0.2s;
+		}
+		.nav-more:hover,
+		.nav-more:focus-visible { color: var(--sl-color-white); }
+		.nav-more .nav-arrow { opacity: 1; translate: 0 0; }
+		.nav-more:hover .nav-arrow { translate: 3px 0; }
+
+		.nav-top-hl {
+			position: absolute;
+			top: 0;
+			left: 0;
+			width: var(--hl-w, 0);
+			height: var(--hl-h, 0);
+			border-radius: 0.75rem;
+			pointer-events: none;
+			opacity: 0;
+			transform: translate(var(--hl-x, 0), var(--hl-y, 0));
+			background: color-mix(in srgb, var(--sl-color-white) 7%, transparent);
+			transition:
+				transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+				width 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+				opacity 0.2s ease;
+		}
+		.nav-top-hl[data-snap] { transition: opacity 0.2s ease; }
+		.nav-top-hl[data-on] { opacity: 1; }
+		.nav-row-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+		.nav-arrow {
+			flex: none;
+			width: 0.875rem;
+			height: 0.875rem;
+			color: var(--sl-color-gray-3);
+			opacity: 0;
+			translate: -4px 0;
+			transition: opacity 0.25s cubic-bezier(0.22, 1, 0.36, 1), translate 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+		}
+		.nav-panel a:hover .nav-arrow,
+		.nav-panel a:focus-visible .nav-arrow { opacity: 1; translate: 0 0; }
+	}
+
+	.nav-tile {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		width: 2.125rem;
+		height: 2.125rem;
+		border-radius: 0.625rem;
+		color: var(--sl-color-white);
+		background: color-mix(in srgb, var(--sl-color-white) 6%, transparent);
+		box-shadow:
+			inset 0 0 0 1px color-mix(in srgb, var(--sl-color-white) 10%, transparent),
+			inset 0 1px 0 0 color-mix(in srgb, var(--sl-color-white) 8%, transparent);
+		transition:
+			background-color 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+			color 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+			box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+	.nav-tile svg { width: 1rem; height: 1rem; stroke-width: 1.7; }
+	a:hover > .nav-tile,
+	a:focus-visible > .nav-tile {
+		background: var(--sl-color-white);
+		color: var(--sl-color-black);
+		box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.35);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.nav-link svg,
+		.nav-drop,
+		.nav-hl,
+		.nav-top-hl,
+		.nav-tile,
+		.nav-arrow {
+			transition: none !important;
+		}
+	}
+
+	/* ---- mobile splash menu ---- */
+	.lp-menu { display: none; }
+	@media (max-width: 71.99rem) {
+		.lp-menu { display: block; }
+	}
+	.lp-menu-btn {
+		position: relative;
+		z-index: 2;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2.25rem;
+		height: 2.25rem;
+		min-width: 44px;
+		min-height: 44px;
+		border: 0;
+		border-radius: 0.75rem;
+		background: transparent;
+		color: var(--sl-color-white);
+		cursor: pointer;
+		transition: background-color 0.15s;
+	}
+	.lp-menu-btn:hover { background-color: color-mix(in srgb, var(--sl-color-white) 8%, transparent); }
+	.burger { position: relative; display: block; width: 1rem; height: 10px; }
+	.burger > span {
+		position: absolute;
+		left: 0;
+		width: 100%;
+		height: 2px;
+		border-radius: 999px;
+		background: currentColor;
+		transition: top 0.3s cubic-bezier(0.22, 1, 0.36, 1), transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+	.burger > span:first-child { top: 0; }
+	.burger > span:last-child { top: calc(100% - 2px); }
+	.lp-menu-btn[aria-expanded='true'] .burger > span:first-child { top: 4px; transform: rotate(45deg); }
+	.lp-menu-btn[aria-expanded='true'] .burger > span:last-child { top: 4px; transform: rotate(-45deg); }
+
+	.lp-menu-panel {
+		position: fixed;
+		inset: 0;
+		z-index: -1;
+		overflow-y: auto;
+		padding: calc(var(--sl-nav-height) + 1rem) 1.25rem 2rem;
+		background-color: var(--sl-color-black);
+		opacity: 0;
+		visibility: hidden;
+		translate: 0 -12px;
+		transition:
+			opacity 0.25s cubic-bezier(0.55, 0, 1, 0.45),
+			translate 0.25s cubic-bezier(0.55, 0, 1, 0.45),
+			visibility 0s linear 0.25s;
+	}
+	.lp-menu:has(> .lp-menu-btn[aria-expanded='true']) .lp-menu-panel {
+		opacity: 1;
+		visibility: visible;
+		translate: 0 0;
+		transition:
+			opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+			translate 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+			visibility 0s;
+	}
+	.lp-menu-group,
+	.lp-menu-contrib,
+	.lp-menu-theme {
+		border-bottom: 1px solid var(--sl-color-gray-5);
+		opacity: 0;
+		translate: 0 14px;
+		transition: opacity 0.15s, translate 0s 0.15s;
+	}
+	.lp-menu-theme {
+		padding-block: 0.75rem;
+		border-bottom: 0;
+	}
+	@media (min-width: 50rem) {
+		.lp-menu-theme { display: none; }
+	}
+	.lp-menu:has(> .lp-menu-btn[aria-expanded='true']) :is(.lp-menu-group, .lp-menu-contrib, .lp-menu-theme) {
+		opacity: 1;
+		translate: 0 0;
+		transition:
+			opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1) calc(0.08s + var(--i) * 0.05s),
+			translate 0.4s cubic-bezier(0.22, 1, 0.36, 1) calc(0.08s + var(--i) * 0.05s);
+	}
+	.lp-menu-group > summary,
+	.lp-menu-contrib {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		min-height: 44px;
+		padding: 1rem 0;
+		color: var(--sl-color-white);
+		font-size: 1.5rem;
+		font-weight: 500;
+		letter-spacing: -0.02em;
+		text-decoration: none;
+		list-style: none;
+		cursor: pointer;
+	}
+	.lp-menu-group > summary::-webkit-details-marker { display: none; }
+	.lp-menu-group > summary svg { color: var(--sl-color-gray-3); transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1); }
+	.lp-menu-group[open] > summary svg { transform: rotate(180deg); }
+	.lp-menu-contrib > span { color: var(--sl-color-gray-3); font-size: 1rem; }
+	.lp-menu-region {
+		display: grid;
+		grid-template-rows: 0fr;
+		transition: grid-template-rows 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+	.lp-menu-group[open] .lp-menu-region { grid-template-rows: 1fr; }
+	.lp-menu-region > ul { min-height: 0; overflow: hidden; list-style: none; margin: 0; padding: 0 0 0.75rem; }
+	.lp-menu-region a {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		min-height: 44px;
+		padding: 0.5rem;
+		margin-inline: -0.5rem;
+		border-radius: 0.5rem;
+		color: var(--sl-color-white);
+		font-size: var(--sl-text-sm);
+		font-weight: 500;
+		text-decoration: none;
+		transition: background-color 0.15s;
+	}
+	.lp-menu-region .lp-menu-more {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		min-height: 44px;
+		margin-bottom: 0.75rem;
+		color: var(--sl-color-gray-3);
+		font-size: var(--sl-text-sm);
+		font-weight: 500;
+		text-decoration: none;
+	}
+	.lp-menu-region a:hover,
+	.lp-menu-region a:focus-visible { background-color: color-mix(in srgb, var(--sl-color-white) 5%, transparent); }
+	@media (prefers-reduced-motion: reduce) {
+		.lp-menu-panel,
+		.lp-menu-group,
+		.lp-menu-group > summary svg,
+		.lp-menu-contrib,
+		.lp-menu-theme,
+		.lp-menu-region,
+		.burger > span { transition: none !important; translate: none !important; }
+	}
+</style>
+
+<script>
+	const buttons = Array.from(
+		document.querySelectorAll<HTMLButtonElement>('.glass-nav .nav-link[aria-haspopup], .lp-menu-btn'),
+	);
+	const navItems = Array.from(document.querySelectorAll<HTMLElement>('.glass-nav .nav-item'));
+	const closeAll = (except?: HTMLButtonElement) => {
+		for (const b of buttons) if (b !== except) b.setAttribute('aria-expanded', 'false');
+	};
+	for (const item of navItems) {
+		item.addEventListener('pointerleave', () => delete item.dataset.navDismissed);
+		item.addEventListener('focusout', (e) => {
+			if (!(e.relatedTarget instanceof Node) || !item.contains(e.relatedTarget)) {
+				delete item.dataset.navDismissed;
+			}
+		});
+	}
+	for (const btn of buttons) {
+		const navItem = btn.closest<HTMLElement>('.nav-item');
+		btn.addEventListener('click', () => {
+			if (navItem) delete navItem.dataset.navDismissed;
+			const open = btn.getAttribute('aria-expanded') === 'true';
+			closeAll(btn);
+			btn.setAttribute('aria-expanded', String(!open));
+		});
+		if (navItem) {
+			const panel = navItem.querySelector<HTMLElement>('.nav-panel');
+			const links = Array.from(panel?.querySelectorAll<HTMLAnchorElement>('a') ?? []);
+			const focusPanelLink = (target: HTMLAnchorElement | undefined) => {
+				if (!target || !panel) return;
+				const drop = navItem.querySelector<HTMLElement>('.nav-drop');
+				const attemptFocus = (tries = 0) => {
+					if (!drop || getComputedStyle(drop).visibility === 'visible') {
+						target.focus();
+						return;
+					}
+					if (tries < 20) requestAnimationFrame(() => attemptFocus(tries + 1));
+				};
+				attemptFocus();
+			};
+			btn.addEventListener('keydown', (e) => {
+				if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+				e.preventDefault();
+				delete navItem.dataset.navDismissed;
+				closeAll(btn);
+				btn.setAttribute('aria-expanded', 'true');
+				focusPanelLink(links[e.key === 'ArrowDown' ? 0 : links.length - 1]);
+			});
+			panel?.addEventListener('keydown', (e) => {
+				if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) || links.length === 0) return;
+				e.preventDefault();
+				const idx = links.indexOf(document.activeElement as HTMLAnchorElement);
+				const next =
+					e.key === 'Home' ? 0 :
+					e.key === 'End' ? links.length - 1 :
+					e.key === 'ArrowDown' ? (idx + 1) % links.length :
+					(idx - 1 + links.length) % links.length;
+				links[next]?.focus();
+			});
+		}
+	}
+	document.addEventListener('click', (e) => {
+		if (!(e.target instanceof Element) || !e.target.closest('.glass-nav, .lp-menu')) closeAll();
+	});
+
+	const menuBtn = document.querySelector<HTMLButtonElement>('.lp-menu-btn');
+	document.addEventListener('keydown', (e) => {
+		if (e.key !== 'Escape') return;
+		const active = document.activeElement;
+		const activeNavItem = active instanceof Element ? active.closest<HTMLElement>('.glass-nav .nav-item') : null;
+		const activeNavTrigger = activeNavItem?.querySelector<HTMLButtonElement>(':scope > .nav-link[aria-haspopup]');
+		const restoreMobileFocus = menuBtn?.getAttribute('aria-expanded') === 'true'
+			&& menuBtn.parentElement?.contains(active);
+		closeAll();
+		if (activeNavItem && activeNavTrigger) {
+			activeNavItem.dataset.navDismissed = '';
+			activeNavTrigger.focus();
+			return;
+		}
+		if (restoreMobileFocus) menuBtn?.focus();
+	});
+	if (menuBtn) {
+		menuBtn.parentElement?.addEventListener('focusout', (e) => {
+			// Only close when keyboard focus explicitly moves to a node outside .lp-menu;
+			// clicking empty space inside #lp-menu-panel sets relatedTarget to null.
+			if (menuBtn.getAttribute('aria-expanded') === 'true'
+				&& e.relatedTarget instanceof Node
+				&& !menuBtn.parentElement?.contains(e.relatedTarget)) {
+				closeAll();
+			}
+		});
+		new MutationObserver(() => {
+			document.documentElement.style.overflow =
+				menuBtn.getAttribute('aria-expanded') === 'true' ? 'hidden' : '';
+		}).observe(menuBtn, { attributeFilter: ['aria-expanded'] });
+		document.querySelector('.lp-menu-panel')?.addEventListener('click', (e) => {
+			if (e.target instanceof Element && e.target.closest('a')) closeAll();
+		});
+		matchMedia('(min-width: 72rem)').addEventListener('change', (e) => {
+			if (e.matches) closeAll();
+		});
+	}
+
+	// Docking nav: transparent inside the landing hero, then floats down as glass.
+	const root = document.documentElement;
+	const heroCard = document.querySelector<HTMLElement>('.lp-hero-field');
+	if (document.querySelector('.header[data-splash]') && heroCard) {
+		root.dataset.navSplash = '';
+		new IntersectionObserver(
+			(entries) => {
+				const docked = !(entries[0]?.isIntersecting ?? true);
+				if (docked) root.dataset.navDocked = '';
+				else delete root.dataset.navDocked;
+			},
+			{ threshold: 0, rootMargin: '-96px 0px 0px 0px' },
+		).observe(heroCard);
+	}
+
+	// Theme cycle (Auto -> Light -> Dark) with circular View Transition reveal.
+	type Theme = 'auto' | 'light' | 'dark';
+	const themeOrder: Theme[] = ['auto', 'light', 'dark'];
+	const storageKey = 'starlight-theme';
+	const preferredTheme = () =>
+		window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+	const loadTheme = (): Theme => {
+		try {
+			const stored = localStorage.getItem(storageKey);
+			return stored === 'light' || stored === 'dark' ? stored : 'auto';
+		} catch {
+			return 'auto';
+		}
+	};
+	const saveTheme = (theme: Theme) => {
+		try {
+			localStorage.setItem(storageKey, theme === 'auto' ? '' : theme);
+		} catch {
+			// Ignore blocked storage; theme still applies to the current document.
+		}
+	};
+	const themeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.theme-cycle'));
+	const syncThemeButtons = (theme: Theme) => {
+		for (const button of themeButtons) {
+			const label = button.dataset[`${theme}Label`] ?? theme;
+			button.dataset.themeValue = theme;
+			const labelEl = button.querySelector<HTMLElement>('[data-theme-label]');
+			if (labelEl) labelEl.textContent = label;
+			for (const icon of button.querySelectorAll<HTMLElement>('[data-theme-icon]')) {
+				icon.hidden = icon.dataset.themeIcon !== theme;
+			}
+			const themeName = button.dataset.themeName ?? 'Theme';
+			button.title = `${themeName}: ${label}`;
+			button.setAttribute('aria-label', `${themeName}: ${label}. ${button.dataset.cycleHint ?? ''}`.trim());
+		}
+	};
+	const syncStarlightSelects = (theme: Theme) => {
+		for (const select of document.querySelectorAll<HTMLSelectElement>('starlight-theme-select select')) {
+			if (select.value !== theme) select.value = theme;
+		}
+	};
+	const applyTheme = (theme: Theme) => {
+		document.documentElement.dataset.theme = theme === 'auto' ? preferredTheme() : theme;
+		saveTheme(theme);
+		syncThemeButtons(theme);
+		syncStarlightSelects(theme);
+	};
+
+	// WHY: 520ms matches the circular clip-path reveal timing in site-theme.css.
+	const THEME_VT_MS = 520;
+	const switchTheme = (button: HTMLButtonElement, apply: () => void, from: { x: number; y: number } | null) => {
+		const isWebKit = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|OPR/.test(navigator.userAgent);
+		const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (typeof document.startViewTransition !== 'function' || isWebKit || reduce) {
+			apply();
+			return;
+		}
+		const rect = button.getBoundingClientRect();
+		const x = from?.x ?? rect.left + rect.width / 2;
+		const y = from?.y ?? rect.top + rect.height / 2;
+		const vw = window.visualViewport?.width ?? innerWidth;
+		const vh = window.visualViewport?.height ?? innerHeight;
+		const radius = Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y));
+		root.dataset.themeVt = '';
+		root.style.setProperty('--theme-vt-duration', `${THEME_VT_MS}ms`);
+		const transition = document.startViewTransition(apply);
+		transition.finished.finally(() => {
+			delete root.dataset.themeVt;
+			root.style.removeProperty('--theme-vt-duration');
+		});
+		transition.ready.then(() => {
+			root.animate(
+				{ clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] },
+				{ duration: THEME_VT_MS, easing: 'ease-in-out', fill: 'forwards', pseudoElement: '::view-transition-new(root)' },
+			);
+		});
+	};
+
+	applyTheme(loadTheme());
+	for (const button of themeButtons) {
+		let origin: { x: number; y: number } | null = null;
+		button.addEventListener('pointerdown', (e) => {
+			if (e.isPrimary) origin = { x: e.clientX, y: e.clientY };
+		});
+		button.addEventListener('click', () => {
+			const current = (button.dataset.themeValue as Theme | undefined) ?? 'auto';
+			const next = themeOrder[(themeOrder.indexOf(current) + 1) % themeOrder.length] ?? 'auto';
+			const from = origin;
+			origin = null;
+			const resolved = next === 'auto' ? preferredTheme() : next;
+			if (resolved === document.documentElement.dataset.theme) {
+				applyTheme(next);
+				return;
+			}
+			switchTheme(button, () => applyTheme(next), from);
+		});
+	}
+	window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+		if (loadTheme() !== 'auto') return;
+		applyTheme('auto');
+	});
+	window.addEventListener('storage', (e) => {
+		if (e.key === storageKey) applyTheme(loadTheme());
+	});
+	// Keep header buttons synced when Starlight's mobile sidebar <ThemeSelect> updates the theme.
+	new MutationObserver(() => {
+		const stored = loadTheme();
+		syncThemeButtons(stored);
+	}).observe(root, { attributeFilter: ['data-theme'] });
+	for (const select of document.querySelectorAll<HTMLSelectElement>('starlight-theme-select select')) {
+		select.addEventListener('change', () => {
+			syncThemeButtons(loadTheme());
+		});
+	}
+
+	// Sliding highlights inside top nav and dropdown panels.
+	const glide = (container: HTMLElement, hl: HTMLElement, items: HTMLElement[]) => {
+		let activeItem: HTMLElement | null = null;
+		const place = (item: HTMLElement, snap: boolean) => {
+			activeItem = item;
+			const c = container.getBoundingClientRect();
+			const r = item.getBoundingClientRect();
+			if (snap) hl.setAttribute('data-snap', '');
+			hl.style.setProperty('--hl-x', `${r.left - c.left - container.clientLeft + container.scrollLeft}px`);
+			hl.style.setProperty('--hl-y', `${r.top - c.top - container.clientTop + container.scrollTop}px`);
+			hl.style.setProperty('--hl-w', `${r.width}px`);
+			hl.style.setProperty('--hl-h', `${r.height}px`);
+			if (snap) {
+				hl.getBoundingClientRect();
+				hl.removeAttribute('data-snap');
+			}
+			hl.setAttribute('data-on', '');
+		};
+		for (const item of items) {
+			item.addEventListener('pointerenter', () => place(item, !hl.hasAttribute('data-on')));
+			item.addEventListener('focus', () => place(item, !hl.hasAttribute('data-on')));
+		}
+		container.addEventListener('scroll', () => {
+			if (activeItem && hl.hasAttribute('data-on')) place(activeItem, true);
+		}, { passive: true });
+		const off = () => {
+			activeItem = null;
+			hl.removeAttribute('data-on');
+		};
+		container.addEventListener('pointerleave', off);
+		container.addEventListener('focusout', (e) => {
+			if (!container.contains(e.relatedTarget as Node | null)) off();
+		});
+	};
+	for (const panel of document.querySelectorAll<HTMLElement>('.nav-panel')) {
+		const hl = panel.querySelector<HTMLElement>('.nav-hl');
+		if (hl) glide(panel, hl, Array.from(panel.querySelectorAll<HTMLElement>('ul a')));
+	}
+	const topNav = document.querySelector<HTMLElement>('.glass-nav');
+	const topHl = topNav?.querySelector<HTMLElement>('.nav-top-hl');
+	if (topNav && topHl) glide(topNav, topHl, Array.from(topNav.querySelectorAll<HTMLElement>(':scope > ul > li > .nav-link')));
+
+	// Star count speeds in once per session with subtle horizontal motion blur.
+	const ghCount = document.querySelector<HTMLElement>('.github-link [data-gh-stars]');
+	const ghTotal = Number(ghCount?.dataset.ghStars);
+	const seen = (() => {
+		try { return sessionStorage.getItem('eh-gh-count') === '1'; } catch { return true; }
+	})();
+	const remember = () => {
+		try { sessionStorage.setItem('eh-gh-count', '1'); return true; } catch { return false; }
+	};
+	const starMotionPreference = matchMedia('(prefers-reduced-motion: reduce)');
+	if (ghCount && ghTotal > 0 && !seen && !starMotionPreference.matches && remember()) {
+		const final = ghCount.textContent ?? '';
+		const trim = (n: number) => String(n).replace(/\.0$/, '');
+		const format = (n: number) =>
+			n < 1000 ? String(n)
+			: n < 100_000 ? `${trim(Math.floor(n / 100) / 10)}k`
+			: n < 1_000_000 ? `${Math.floor(n / 1000)}k`
+			: `${trim(Math.floor(n / 100_000) / 10)}m`;
+		const DURATION = 1400;
+		const start = performance.now();
+		let frame = 0;
+		starMotionPreference.addEventListener('change', () => {
+			if (!starMotionPreference.matches) return;
+			cancelAnimationFrame(frame);
+			ghCount.textContent = final;
+			ghCount.style.filter = '';
+			ghCount.style.transform = '';
+		}, { once: true });
+		const step = (now: number) => {
+			const t = Math.min(1, (now - start) / DURATION);
+			const eased = 1 - Math.pow(1 - t, 4);
+			const speed = 4 * Math.pow(1 - t, 3);
+			ghCount.textContent = t === 1 ? final : format(Math.round(ghTotal * eased));
+			ghCount.style.filter = t === 1 ? '' : `blur(${Math.min(2.5, speed * 2.5).toFixed(2)}px)`;
+			ghCount.style.transform = t === 1 ? '' : `scaleX(${(1 + speed * 0.06).toFixed(3)})`;
+			if (t < 1) frame = requestAnimationFrame(step);
+		};
+		frame = requestAnimationFrame(step);
+	}
+</script>
