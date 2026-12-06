@@ -19,10 +19,12 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let now = LIVE.fetch_add(l.size(), Ordering::Relaxed) + l.size();
         PEAK.fetch_max(now, Ordering::Relaxed);
+        // SAFETY: delegates directly to `System::alloc` with the caller-validated `Layout`.
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+        // SAFETY: delegates directly to `System::dealloc` with the pointer/layout pair from `alloc`.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
@@ -32,6 +34,7 @@ unsafe impl GlobalAlloc for Counting {
         } else {
             LIVE.fetch_sub(l.size() - new, Ordering::Relaxed);
         }
+        // SAFETY: delegates directly to `System::realloc` with the caller-validated pointer, layout, and new size.
         unsafe { System.realloc(p, l, new) }
     }
 }

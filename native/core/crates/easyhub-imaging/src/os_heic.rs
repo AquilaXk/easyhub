@@ -86,6 +86,7 @@ pub(crate) mod wic {
     impl Com {
         fn enter() -> Self {
             // S_OK and S_FALSE both count a successful initialization; RPC_E_CHANGED_MODE leaves COM usable as it is.
+            // SAFETY: `CoInitializeEx` is paired with `CoUninitialize` in `Drop` only when it returns a success HRESULT.
             Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
         }
     }
@@ -93,6 +94,7 @@ pub(crate) mod wic {
     impl Drop for Com {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: `self.0` is true only when `CoInitializeEx` succeeded on this thread, balancing the COM refcount.
                 unsafe { CoUninitialize() };
             }
         }

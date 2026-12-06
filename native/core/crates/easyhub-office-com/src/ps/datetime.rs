@@ -137,7 +137,9 @@ pub fn local_ticks_to_utc_ticks(ticks: i64) -> Result<i64, String> {
     if id == TIME_ZONE_ID_INVALID {
         return Err("The machine's time zone could not be read.".to_string());
     }
+    // SAFETY: `SYSTEMTIME` is plain data initialized by `TzSpecificLocalTimeToSystemTimeEx` via valid local pointers `&zone`, `&local`, and `&mut universal`.
     let mut universal: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: `zone`, `local`, and `universal` are valid, aligned local structs for the duration of the FFI call.
     let converted = unsafe { TzSpecificLocalTimeToSystemTimeEx(&zone, &local, &mut universal) };
     if converted == 0 && civil.year < 1601 {
         // Before the first year Windows has time zone rules for, .NET's `ToUniversalTime` applies the zone's base offset

@@ -426,15 +426,19 @@ mod windows_dialog {
 
     /// The centre of the console window, else of the foreground window, else of the primary work area.
     fn owner_center() -> (i32, i32) {
+        // SAFETY: Win32 query taking no pointers; returns a handle or null HWND.
         let mut hwnd = unsafe { GetConsoleWindow() };
         if hwnd.is_invalid() {
+            // SAFETY: Win32 query taking no pointers; returns a handle or null HWND.
             hwnd = unsafe { GetForegroundWindow() };
         }
         let mut rect = RECT::default();
+        // SAFETY: `hwnd` was checked non-invalid and `&mut rect` is a valid out-pointer.
         if !hwnd.is_invalid() && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
             return ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         }
         let mut area = RECT::default();
+        // SAFETY: `SPI_GETWORKAREA` expects a `*mut RECT` out-pointer; `&mut area` is valid and aligned.
         let _ = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut area as *mut RECT).cast::<c_void>()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
         (area.left + (area.right - area.left) / 2, area.top + (area.bottom - area.top) / 2)
     }
@@ -442,10 +446,12 @@ mod windows_dialog {
     /// The invisible 1x1 topmost window the dialog is owned by (no taskbar button, fully transparent).
     fn owner_window() -> Option<HWND> {
         let (left, top) = owner_center();
+        // SAFETY: class name is a static UTF-16 literal and all optional handles/pointers are `None`/`null`.
         let hwnd = unsafe {
             CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), PCWSTR::null(), WS_POPUP, left, top, 1, 1, None, None, None, None)
         }
         .ok()?;
+        // SAFETY: `hwnd` was just created on this thread and remains valid until `DestroyWindow` in `pick`.
         unsafe {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -460,46 +466,60 @@ mod windows_dialog {
 
     /// Runs the dialog on this (fresh) thread: `Ok(None)` is a cancel, `Err` a dialog that could not be shown.
     pub fn pick(title: &str, initial: &str) -> Result<Option<String>, windows::core::Error> {
+        // SAFETY: initializes COM STA on this dedicated thread; balanced by `CoUninitialize` below when `initialised` is true.
         let initialised = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
         let owner = owner_window();
         // The dialog objects are dropped inside `show`, before the apartment is left.
         let result = show(title, initial, owner);
         if let Some(hwnd) = owner {
+            // SAFETY: `hwnd` was created by `owner_window` on this thread and has not been destroyed yet.
             let _ = unsafe { DestroyWindow(hwnd) };
         }
         if initialised {
+            // SAFETY: `CoInitializeEx` succeeded on this thread and all COM objects from `show` have been dropped.
             unsafe { CoUninitialize() };
         }
         result
     }
 
     fn show(title: &str, initial: &str, owner: Option<HWND>) -> Result<Option<String>, windows::core::Error> {
+        // SAFETY: COM was initialized on this thread in `pick`; `FileOpenDialog` is a standard Windows shell CLSID.
         let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }?;
+        let wide_title = (!title.is_empty()).then(|| wide(title));
+        // SAFETY: `dialog` is a live COM interface on this STA thread and `wide_title` is NUL-terminated for the call.
         unsafe {
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
-            if !title.is_empty() {
-                dialog.SetTitle(PCWSTR(wide(title).as_ptr()))?;
+            if let Some(wide_title) = &wide_title {
+                dialog.SetTitle(PCWSTR(wide_title.as_ptr()))?;
             }
         }
         // The initial folder is a convenience only: the picker is shown without it when it does not exist or cannot be
         // set.
         if !initial.is_empty() && easyhub_fsio::is_dir(&Unlaned, PathBuf::from(initial)) {
             let wide_initial = wide(initial);
+            // SAFETY: `wide_initial` is NUL-terminated UTF-16 and COM is initialized on this thread.
             let item = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide_initial.as_ptr()), None::<&IBindCtx>) };
             if let Ok(item) = item {
+                // SAFETY: `dialog` and `item` are live COM interfaces on this STA thread.
                 let _ = unsafe { dialog.SetDefaultFolder(&item) };
+                // SAFETY: `dialog` and `item` are live COM interfaces on this STA thread.
                 let _ = unsafe { dialog.SetFolder(&item) };
             }
         }
+        // SAFETY: `dialog` is live and `owner` is either `None` or a live HWND created on this thread.
         match unsafe { dialog.Show(owner) } {
             Ok(()) => {}
             Err(error) if error.code() == CANCELLED => return Ok(None),
             Err(error) => return Err(error),
         }
+        // SAFETY: `dialog.Show` succeeded, so `GetResult` returns the selected `IShellItem`.
         let item = unsafe { dialog.GetResult() }?;
+        // SAFETY: `item` is a live `IShellItem`; `GetDisplayName` allocates a CoTaskMem-owned UTF-16 buffer freed below.
         let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }?;
+        // SAFETY: `name` is a valid NUL-terminated UTF-16 string returned by `GetDisplayName` and not yet freed.
         let path = unsafe { name.to_string() }.unwrap_or_default();
+        // SAFETY: `name.0` was allocated by `IShellItem::GetDisplayName` via COM task memory and is freed once here.
         unsafe { CoTaskMemFree(Some(name.0 as *const c_void)) };
         let path = easyhub_js::js_trim(&path);
         Ok((!path.is_empty()).then(|| path.to_owned()))

@@ -38,7 +38,7 @@ pub(crate) fn rename_atomic_replace(src: &Path, dst: &Path) -> io::Result<()> {
     const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
     }
 
@@ -54,6 +54,7 @@ pub(crate) fn rename_atomic_replace(src: &Path, dst: &Path) -> io::Result<()> {
     if native_atomic_fsync_enabled() {
         flags |= MOVEFILE_WRITE_THROUGH;
     }
+    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers valid for the duration of `MoveFileExW`.
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }

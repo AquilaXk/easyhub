@@ -9,10 +9,19 @@
 # other work is the Windows version resource, which only the original's executable links.
 [package]
 name = "easyhub-spawn"
-version = "0.1.12"
-edition = "2021"
+version = "0.1.0"
+edition = "2024"
 publish = false
 build = "build.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
 
 [lib]
 name = "easyhub_spawn"

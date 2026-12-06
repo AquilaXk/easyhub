@@ -61,6 +61,7 @@ pub fn available_bytes(path: &Path) -> Option<i64> {
 fn free_space(path: &Path) -> Option<i64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `libc::statvfs` is a plain C struct where an all-zero bit pattern is valid prior to `statvfs` initializing it.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is NUL-terminated and `stat` is a valid out-pointer.
     (unsafe { libc::statvfs(c.as_ptr(), &mut stat) } == 0).then(|| (stat.f_bavail as i64).saturating_mul(stat.f_frsize as i64))

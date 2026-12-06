@@ -114,13 +114,13 @@ pub(crate) fn build_norm_view(s: &str, tier: EditTier) -> NormView {
                 });
             }
             EditTier::Crlf => {
-                if c == '\r' {
-                    if let Some(&(j, '\n')) = it.peek() {
-                        it.next();
-                        chars.push('\n');
-                        spans.push((i, j + 1));
-                        continue;
-                    }
+                if c == '\r'
+                    && let Some(&(j, '\n')) = it.peek()
+                {
+                    it.next();
+                    chars.push('\n');
+                    spans.push((i, j + 1));
+                    continue;
                 }
                 chars.push(c);
                 spans.push((i, i + c.len_utf8()));

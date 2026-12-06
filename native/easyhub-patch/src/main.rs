@@ -119,7 +119,8 @@ const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 /// installed engine falls back instead of corrupting bytes. `#[used]` keeps it
 /// in EVERY artifact of this source, whatever the linker garbage-collects.
 #[used]
-#[no_mangle]
+// SAFETY: symbol name is unique to this binary and intentionally exported so release checks can detect the contract marker.
+#[unsafe(no_mangle)]
 pub static EASYHUB_PATCH_ENGINE_CONTRACT: [u8; 31] = *b"easyhub-patch-engine-contract:3";
 
 pub const ENGINE_CONTRACT_MARKER: &str = "easyhub-patch-engine-contract:3";

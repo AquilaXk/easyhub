@@ -405,10 +405,10 @@ fn render_fuzzy_candidate(source: &[u8], lines: &[SourceLine], idx: usize, parts
                 replaced_cursor = 0;
             }
             HunkTag::Delete => {
-                if let Some(src) = lines.get(idx + old_offset) {
-                    if let Some(eol) = source_line_eol(source, src) {
-                        replaced_eols.push(eol);
-                    }
+                if let Some(src) = lines.get(idx + old_offset)
+                    && let Some(eol) = source_line_eol(source, src)
+                {
+                    replaced_eols.push(eol);
                 }
                 old_offset += 1;
             }
@@ -608,10 +608,11 @@ pub(crate) fn insertion_line_ending_at(source: &[u8], byte_offset: usize) -> &'s
     if byte_offset >= 2 && source[byte_offset - 1] == b'\n' && source[byte_offset - 2] == b'\r' {
         return "\r\n";
     }
-    if let Some(next_lf) = memchr_lf(source, byte_offset) {
-        if next_lf > 0 && source[next_lf - 1] == b'\r' {
-            return "\r\n";
-        }
+    if let Some(next_lf) = memchr_lf(source, byte_offset)
+        && next_lf > 0
+        && source[next_lf - 1] == b'\r'
+    {
+        return "\r\n";
     }
     "\n"
 }

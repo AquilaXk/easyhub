@@ -634,6 +634,7 @@ mod fifo_tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("AGENTS.md");
         let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path in a temporary directory; `mkfifo` creates the FIFO with mode 0600.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_instruction_file(&LiveFiles, &fifo, Some(dir.path())), "");
     }

@@ -969,9 +969,11 @@ impl Tree {
         if job.is_null() {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: `INVALID_HANDLE_VALUE` with null existing port creates a new completion port owned by `Tree`.
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
         if port.is_null() {
             let error = std::io::Error::last_os_error();
+            // SAFETY: `job` was created by `CreateJobObjectW` above and is closed once on this error path.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
             return Err(error);
         }

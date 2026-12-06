@@ -46,14 +46,17 @@ fn grow(bytes: usize) {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         grow(l.size());
+        // SAFETY: delegates directly to `System::alloc` with the caller-validated `Layout`.
         unsafe { System.alloc(l) }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         grow(l.size());
+        // SAFETY: delegates directly to `System::alloc_zeroed` with the caller-validated `Layout`.
         unsafe { System.alloc_zeroed(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+        // SAFETY: delegates directly to `System::dealloc` with the pointer/layout pair from `alloc`.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
@@ -62,6 +65,7 @@ unsafe impl GlobalAlloc for Counting {
         } else {
             LIVE.fetch_sub(l.size() - new, Ordering::Relaxed);
         }
+        // SAFETY: delegates directly to `System::realloc` with the caller-validated pointer, layout, and new size.
         unsafe { System.realloc(p, l, new) }
     }
 }

@@ -473,7 +473,7 @@ unsafe fn interface_value(raw: *mut c_void, is_dispatch: bool) -> Value {
 pub fn from_variant(variant: &Variant) -> Result<Value, ComError> {
     let byref = variant.vt & VT_BYREF != 0;
     let vt = variant.vt & !VT_BYREF;
-    // SAFETY (all reads below): the union member read is the one `vt` names, and a by-reference pointer is the pointer
+    // SAFETY: the union member read is the one `vt` names, and a by-reference pointer is the pointer
     // to a value of that type the owner of the VARIANT supplied.
     unsafe {
         if vt & VT_ARRAY != 0 {

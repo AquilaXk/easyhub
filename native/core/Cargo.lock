@@ -3785,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-patch"
-version = "0.7.34"
+version = "0.1.0"
 dependencies = [
  "memchr",
  "sha2 0.10.9",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-spawn"
-version = "0.1.12"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
