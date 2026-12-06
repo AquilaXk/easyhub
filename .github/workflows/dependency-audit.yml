@@ -79,6 +79,19 @@ jobs:
           apps/mobile --omit=dev
           DIRECTORIES
           exit "$status"
+      - name: lockfile-lint (registry host, HTTPS, and integrity)
+        if: ${{ !cancelled() }}
+        env:
+          LOCKFILE_LINT_VERSION: "5.1.1"
+        run: |
+          status=0
+          for lock in package-lock.json apps/desktop/package-lock.json apps/relay/package-lock.json apps/mobile/package-lock.json; do
+            echo "::group::lockfile-lint ${lock}"
+            npx --yes "lockfile-lint@${LOCKFILE_LINT_VERSION}" --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity \
+              || { echo "::error file=${lock}::lockfile-lint failed for ${lock}"; status=1; }
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   # Every tracked Cargo.lock, so a new crate is audited without touching this
   # file. No toolchain build of the workspace: only cargo-audit is installed
