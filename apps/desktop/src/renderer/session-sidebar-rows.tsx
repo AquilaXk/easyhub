@@ -443,7 +443,6 @@ const SessionRow = React.memo(function SessionRow({
   }, []);
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: draggable row container; its keyboard-operable controls are the nested buttons
-    // biome-ignore lint/a11y/useKeyWithClickEvents: the row click is a pointer shortcut; the title button inside is the keyboard path
     <div
       className={`session-row ${active ? 'selected' : ''} ${working ? 'working' : ''} ${editing ? 'editing' : ''} ${confirmingDelete ? 'confirming-delete' : ''}`}
       data-session-id={session.id}
@@ -479,6 +478,12 @@ const SessionRow = React.memo(function SessionRow({
         finishPaneDrag();
       }}
       onClick={activateFromClick}
+      onKeyDown={(event) => {
+        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault();
+          activateFromClick();
+        }
+      }}
       onContextMenu={(event) => {
         finalizeOpen();
         if (!onOpenMenu || editing || deleting) return;

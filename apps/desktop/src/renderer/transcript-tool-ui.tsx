@@ -781,13 +781,22 @@ function renderToolActivityHeader({
   const metaLine = presentation.hasDetails ? toolActivityMetaLine(presentation) : '';
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the stretched sibling button is the keyboard path; this click only widens the target.
-    // biome-ignore lint/a11y/useKeyWithClickEvents: same as above.
     <div
       className="tool-header tool-activity-item-header"
       title={[presentation.title, presentation.subject, presentation.resultLabel, metaLine].filter(Boolean).join(' · ')}
       data-disclosure={presentation.hasDetails ? 'true' : 'false'}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={presentation.hasDetails ? onToggle : undefined}
+      onKeyDown={
+        presentation.hasDetails
+          ? (event) => {
+              if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+                event.preventDefault();
+                onToggle();
+              }
+            }
+          : undefined
+      }
     >
       {presentation.hasDetails && (
         <button

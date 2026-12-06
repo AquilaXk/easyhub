@@ -743,11 +743,23 @@ export function MarkdownLink({
     const explain =
       link.missingReason && isRemoteHostRenderer() ? () => showDesktopToast(link.missingReason, 'error') : undefined;
     return link.missing ? (
-      // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: the tap only repeats the tooltip for touch surfaces; the text itself is no control.
+      // biome-ignore lint/a11y/noStaticElementInteractions: on touch surfaces a tap repeats the tooltip; keyboard activation is wired when explain is active.
       <span
         className={`${mentionClass} markdown-path-missing`}
         title={link.missingReason || undefined}
+        role={explain ? 'button' : undefined}
+        tabIndex={explain ? 0 : undefined}
         onClick={explain}
+        onKeyDown={
+          explain
+            ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  explain();
+                }
+              }
+            : undefined
+        }
       >
         {children}
       </span>

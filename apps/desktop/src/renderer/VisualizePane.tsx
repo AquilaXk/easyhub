@@ -906,12 +906,22 @@ function VisualizePaneCell({
   const touchZoom = live && !commenting && !showSource && pane.kind === 'image';
   useImagePaneTouch(paneContent, touchZoom, zoom);
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: a pointer shortcut; the name chip is the keyboard path
+    // biome-ignore lint/a11y/noStaticElementInteractions: a pointer shortcut; the name chip is the keyboard path
     <div
       className={`visualize-pane-cell${solo === index ? ' is-solo' : ''}${clickToSolo ? ' is-zoomable' : ''}`}
       data-visualize-pane={index}
       title={split ? visualizePaneTitle(shown, pane) : undefined}
       onClick={clickToSolo ? () => showSolo(index) : undefined}
+      onKeyDown={
+        clickToSolo
+          ? (event) => {
+              if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+                event.preventDefault();
+                showSolo(index);
+              }
+            }
+          : undefined
+      }
     >
       {split ? (
         <button

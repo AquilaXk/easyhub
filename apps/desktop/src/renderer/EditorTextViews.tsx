@@ -79,20 +79,31 @@ export function EditorMarkdownPreview({
   const directory = documentDirectory(relPath);
   // `#anchor` links scroll inside the preview (never navigate the renderer);
   // relative file links keep going through MarkdownLink → onOpenFile.
-  const followAnchor = (event: MouseEvent<HTMLDivElement>) => {
-    const link = event.target instanceof Element ? event.target.closest('a') : null;
+  const scrollAnchor = (container: HTMLDivElement, targetNode: EventTarget | null): boolean => {
+    const link = targetNode instanceof Element ? targetNode.closest('a') : null;
     const href = link?.getAttribute('href') ?? '';
-    if (!link || !href.startsWith('#') || event.button !== 0) return;
-    event.preventDefault();
-    const target = headingForAnchor(readHeadings(event.currentTarget, true), href.slice(1));
+    if (!link || !href.startsWith('#')) return false;
+    const target = headingForAnchor(readHeadings(container, true), href.slice(1));
     if (target) scrollToHeading(target);
+    return true;
+  };
+  const followAnchor = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    if (scrollAnchor(event.currentTarget, event.target)) event.preventDefault();
   };
   return (
     <MarkdownProjectContext.Provider value={projectPath}>
       <MarkdownDocumentDirContext.Provider value={directory}>
         <MarkdownOpenFileContext.Provider value={onOpenFile ?? null}>
-          {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: delegated handler for the rendered anchors, which are real focusable links with their own keyboard activation. */}
-          <div className="editor-text-view editor-markdown-preview markdown" onClick={followAnchor}>
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: delegated handler for the rendered anchors, which are real focusable links with their own keyboard activation. */}
+          <div
+            className="editor-text-view editor-markdown-preview markdown"
+            onClick={followAnchor}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return;
+              if (scrollAnchor(event.currentTarget, event.target)) event.preventDefault();
+            }}
+          >
             <MarkdownBody text={text} copyControl={CopyControl} />
           </div>
         </MarkdownOpenFileContext.Provider>

@@ -26,7 +26,7 @@ published bench log.
 The judge made 825 decisions in the Auto run: 591 `medium`, 127 `high`, 105
 `low`, 2 `xhigh`. This is a single pass, so one or two tasks either way is
 within run-to-run variance; the fixed-`xhigh` run also had web search off. Raw
-records and method: [Bench log](https://github.com/AquilaXk/easyhub/tree/main/benchmarks/terminal-bench-2.1).
+records and method: [Bench log](https://github.com/AquilaXk/easyhub/blob/main/benchmarks/terminal-bench-2.1/README.md#bench-log).
 
 ## How a decision is made
 

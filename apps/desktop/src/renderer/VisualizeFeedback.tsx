@@ -1018,12 +1018,18 @@ export function VisualizeCommentLayer({
   return (
     <>
       {confirmBar}
-      {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: a pointer surface over the pane; keyboard users pin through the Elements list and move targets with Alt+↑/↓ */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: a pointer surface over the pane; keyboard users pin through the Elements list and move targets with Alt+↑/↓ */}
       <div
         ref={attachLayer}
         className={`visualize-region-layer${comment ? ' is-commenting' : ''}`}
         style={capturing ? { visibility: 'hidden' } : undefined}
         onClick={onClick}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape' && draft) {
+            event.preventDefault();
+            close();
+          }
+        }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

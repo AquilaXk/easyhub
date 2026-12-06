@@ -511,7 +511,12 @@ test('Ctrl+Z / Ctrl+Y in the grid step the model history and redraw the table', 
   };
   try {
     const before = rowCount();
-    await act(async () => host.querySelector('.editor-table-add-row').click());
+    const addRowControl = host.querySelector('.editor-table-add-row');
+    assert.equal(addRowControl.getAttribute('role'), 'button');
+    assert.equal(addRowControl.getAttribute('tabindex'), '0');
+    await act(async () =>
+      addRowControl.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    );
     assert.equal(model.value, 'name,qty\napple,1\n,\n');
     assert.equal(rowCount(), before + 1);
     const undo = await press({ key: 'z', ctrlKey: true });

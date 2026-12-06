@@ -33,6 +33,14 @@ export function AppConversationPaneSurface(props: {
           .querySelector<HTMLTextAreaElement>('form.composer textarea')
           ?.focus({ preventScroll: true });
       }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+        event.preventDefault();
+        if (!focused) focusPane();
+        event.currentTarget
+          .querySelector<HTMLTextAreaElement>('form.composer textarea')
+          ?.focus({ preventScroll: true });
+      }}
     >
       <div className="pane-surface-body">
         <div className="pane-chat-surface">

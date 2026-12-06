@@ -131,12 +131,18 @@ export function StudioDetailPrompt({
           </button>
         </span>
       </div>
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pointer shortcut that expands the prompt; the full text remains readable without it */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: pointer shortcut that expands the prompt; keyboard users use the Show all / Show less button above */}
       <p
         ref={promptNode}
         className="studio-detail-prompt"
         data-open={promptOpen ? 'true' : undefined}
         onClick={onTogglePrompt}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onTogglePrompt();
+          }
+        }}
       >
         {asset.prompt}
       </p>
@@ -172,16 +178,20 @@ export function StudioSearchSuggestions({ html }: { html: string }) {
       live = false;
     };
   }, [html]);
+  const openSuggestionLink = (event: { nativeEvent: Event; preventDefault(): void }) => {
+    const link = event.nativeEvent.composedPath().find((target) => target instanceof HTMLAnchorElement);
+    if (!(link instanceof HTMLAnchorElement)) return;
+    event.preventDefault();
+    if (link.protocol === 'https:') void window.easyhubDesktop?.openExternal?.(link.href).catch(() => undefined);
+  };
   return (
-    // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: the chips are links in the shadow root (Enter on one clicks it); this only routes their click to the browser
+    // biome-ignore lint/a11y/noStaticElementInteractions: the chips are links in the shadow root; this routes their pointer or keyboard activation to the browser
     <div
       ref={host}
       className="studio-detail-suggestions"
-      onClick={(event) => {
-        const link = event.nativeEvent.composedPath().find((target) => target instanceof HTMLAnchorElement);
-        if (!(link instanceof HTMLAnchorElement)) return;
-        event.preventDefault();
-        if (link.protocol === 'https:') void window.easyhubDesktop?.openExternal?.(link.href).catch(() => undefined);
+      onClick={openSuggestionLink}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') openSuggestionLink(event);
       }}
     />
   );

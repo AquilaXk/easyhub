@@ -6,6 +6,11 @@ All live phone↔PC traffic travels over an always-on WebRTC data channel when
 one works. That covers RPCs, state sync, file transfer and media, and the JPEG
 view.
 
+EasyHub ships no default relay. Pairing needs one you run (`apps/relay`): set `EASYHUB_RELAY_URL` to its `wss://`
+address before starting EasyHub, and build the phone app with `EASYHUB_MOBILE_RELAY_ORIGIN` (the Android updater reads
+`relay_origin` from `strings.xml`). Without it a pairing view answers "No relay is configured" and the phone app asks
+for the QR code instead of a typed code.
+
 The relay (`apps/relay`) keeps these jobs:
 
 - pairing;

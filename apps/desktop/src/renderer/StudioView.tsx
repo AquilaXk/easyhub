@@ -682,7 +682,7 @@ function StudioPaneSurface({
 
   return (
     <StudioSlotsProvider hub={dragHub} workMenu={workMenu} openFile={onOpenFile}>
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: a click on empty surface focuses the prompt, which the keyboard reaches directly */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: a click on empty surface focuses the prompt, which the keyboard reaches directly */}
       <div
         className="studio-root stable-surface-preserved"
         ref={studioRootRef}
@@ -692,6 +692,12 @@ function StudioPaneSurface({
         {...studioDropHandlers(setDropping, dragHub)}
         onClick={(event) => {
           if (active && shouldFocusSurfaceInput(event)) {
+            promptRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        onKeyDown={(event) => {
+          if (active && event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
             promptRef.current?.focus({ preventScroll: true });
           }
         }}

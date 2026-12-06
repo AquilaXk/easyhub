@@ -156,7 +156,9 @@ export function StudioDetailViewer({
       aria-label={t('Generated media detail')}
       tabIndex={-1}
       data-zoomed={zoomed ? 'true' : undefined}
-      onClick={onClose}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
       onKeyDown={(event) => {
         // A modal viewer: Tab goes round its own controls instead of out to the page under it.
         if (event.key !== 'Tab' || event.defaultPrevented || !dialog.current) return;
@@ -177,9 +179,7 @@ export function StudioDetailViewer({
         }
       }}
     >
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: the click only stops propagation to the backdrop */}
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: the click only stops propagation to the backdrop */}
-      <div className="studio-detail-card" onClick={(event) => event.stopPropagation()}>
+      <div className="studio-detail-card">
         <div className="studio-detail-view">
           <StudioDetailStage
             asset={asset}

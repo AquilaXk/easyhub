@@ -4,9 +4,7 @@
 - Keep the push Release Gate on `main` green after the first release, so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
 - Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
 - Resolve SonarCloud `new_coverage=0.0%` on the Quality Gate (upload coverage reports in `.github/workflows/sonarcloud.yml` or adjust the Quality Gate condition in SonarCloud).
-- Sync docs and assets: replace stale `docs-site/src/assets/desktop.png` (55,255B) with the refreshed `docs/assets/desktop.png`, reconcile drifted docs (`auto-reasoning-effort.md`, `context-efficiency.md`, `development.md`, `remote-transport.md`) and missing `docs/office-testing.md`, fix inaccurate signed/notarized claims in `README.md:81-83`, `docs/testing.md:276`, and `docs-site/src/content/docs/reference/testing.md:278`, and check whether the `README.md:17` demo video matches the EasyHub brand.
 - Compile-verify `EasyHubDownloadHandler` in `apps/mobile/ios/App/App/EasyHubNativeBridge.swift` in Xcode once Apple signing is set up.
-- Resolve 13 renderer keyboard-accessibility issues (`typescript:S1082`).
 - Cache Rust builds in CI (for example a separated cargo target cache or external sccache) for `core-build`, `core-tests`, and `easyhubd` legs; `release-gate.yml` `core-build` currently skips saving cache when `inputs.gate == 'release'` and `easyhubd-build.yml` has no compiled `target` cache (macOS `core-build` takes ~50 minutes).
 - Decide on a self-hosted macOS runner (this Mac, workspace on the external SSD) for the release's macOS jobs; hosted macOS queued up to 104 minutes per Deploy.
 - Give the darwin-x64 lanes a new runner before GitHub retires `macos-15-intel` (`release.yml:781,796`, `build-runtime.yml:109`, and `smoke-runtime.yml:51`).

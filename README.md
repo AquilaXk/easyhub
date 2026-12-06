@@ -14,7 +14,13 @@
   <a href="#installation"><b>Download ↓</b></a>
 </p>
 
-https://github.com/user-attachments/assets/af515dc9-b0fb-4b6a-aaa1-1d82db792ed0
+<p align="center">
+  <img
+    src="https://raw.githubusercontent.com/AquilaXk/easyhub/main/docs/assets/desktop.png"
+    alt="EasyHub desktop"
+    width="900"
+  >
+</p>
 
 <p align="center">
   <a href="https://github.com/AquilaXk/easyhub/releases/latest/download/easyhub-desktop-win-x64.exe"><img src="https://raw.githubusercontent.com/AquilaXk/easyhub/main/docs/assets/download-windows.svg" alt="Download for Windows" height="48"></a>
@@ -79,8 +85,10 @@ Then sign in with a ChatGPT, Claude, Grok, or Muse Code account, or paste an API
 five-step tutorial walks you through the rest.
 
 > [!NOTE]
-> The Windows installer and app are code-signed, and the Mac app is signed and
-> notarized. If SmartScreen still appears, choose **More info → Run anyway**.
+> Desktop installers are currently packaged unsigned and unnotarized until
+> code-signing certificates are configured. On Windows SmartScreen, choose
+> **More info → Run anyway**. On macOS Gatekeeper, right-click the app and
+> choose **Open** (or allow it in **System Settings → Privacy & Security**).
 
 <details>
 <summary>Supported providers</summary>

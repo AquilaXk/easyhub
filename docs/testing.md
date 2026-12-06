@@ -272,8 +272,8 @@ It runs the same `deploy.yml`, `release.yml` and called workflows a release runs
 asking for more access than its caller, a version bump that misses a lock file the gate checks) fails it the way it would fail a
 release. What it runs: the plan (without the default-branch requirement), the native version commit and its full gate, the Linux
 tools warm-up, the release commit, and in `release.yml` the identity and source checks, the full gate of the release commit and
-its prepared-runtime join, easyhubd, the server bundles signed with the Developer ID, the npm package and its installs, the five
-desktop packages (Windows signed through Artifact Signing, macOS signed and notarized) uploaded to a draft, the Linux
+its prepared-runtime join, easyhubd, the server bundles (signed with the Developer ID when signing secrets are configured, otherwise unsigned), the npm package and its installs, the five
+desktop packages (Windows signed through Artifact Signing and macOS signed and notarized when signing secrets are configured, otherwise packaged unsigned) uploaded to a draft, the Linux
 verification, `push-release-refs` up to its ancestry check, `publish` up to the verification of the complete draft and the release
 notes, `npm publish --dry-run` after the registry lookup of the version (`publish-npm.mjs dry-run`), the relay staging, and the
 signed Android APK. Signing keys reach the same GitHub-hosted runners a release uses.

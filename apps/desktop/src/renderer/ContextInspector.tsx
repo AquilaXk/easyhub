@@ -443,7 +443,6 @@ export function ContextInspector({
         {/* The map is one image for assistive tech — the per-block hover copy is
             a pointer affordance, so the native title is gone (it would double
             up with the bubble) and the note rides the label. */}
-        {/* biome-ignore lint/a11y/useKeyWithClickEvents: the block map click is a pointer affordance; the same categories are reachable from the keyboard-operable nav list */}
         <div
           className="context-block-map"
           role="img"
@@ -457,6 +456,12 @@ export function ContextInspector({
           onClick={(event) => {
             const key = cellKey(event.target);
             if (key && key !== 'free' && key !== 'host' && key !== 'used') selectCategory(key);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              setHovered('');
+              setBubble(null);
+            }
           }}
         >
           {map.cells.map((key: string, index: number) => (

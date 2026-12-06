@@ -167,7 +167,6 @@ function MediaFigure({
       </figcaption>
       <div className="transcript-artifact-actions">{actions}</div>
       {expanded && video && (
-        // biome-ignore lint/a11y/useKeyWithClickEvents: a backdrop press closes the dialog; Escape (native dialog) and the close button are the keyboard routes.
         <dialog
           ref={dialog}
           className="transcript-artifact-preview"
@@ -175,6 +174,9 @@ function MediaFigure({
           onClose={() => setExpanded(false)}
           onClick={(event) => {
             if (event.target === event.currentTarget) dialog.current?.close();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') dialog.current?.close();
           }}
         >
           <button

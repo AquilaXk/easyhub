@@ -624,7 +624,13 @@ test('Studio detail keeps an expanded prompt until another asset opens', async (
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
     await act(async () => host.querySelectorAll('.studio-tile-open')[0].click());
-    await act(async () => host.querySelector('.studio-detail-prompt').click());
+    await act(async () => host.querySelector('.studio-detail-card').click());
+    assert.ok(host.querySelector('.studio-detail'), 'clicking inside the detail card does not close the backdrop');
+    await act(async () =>
+      host
+        .querySelector('.studio-detail-prompt')
+        .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    );
     assert.equal(promptOpen(), true);
 
     // A broken display rendition re-runs the preview read for the SAME asset;

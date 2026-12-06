@@ -213,8 +213,20 @@ function buildGridColumns({
         if (row !== GHOST_ROW) return row[index] ?? '';
         if (index !== 0) return null;
         return (
-          // biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: the keyboard path is Enter on the ghost row (onCellKeyDown), which adds the row; this span is only the pointer target.
-          <span className="editor-table-add-row" onClick={() => addRow()}>
+          // biome-ignore lint/a11y/useSemanticElements: kept as a span (not a button bar) inside the grid's ghost cell; keyboard activation mirrors Enter on the ghost row.
+          <span
+            className="editor-table-add-row"
+            role="button"
+            tabIndex={0}
+            onClick={() => addRow()}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                event.stopPropagation();
+                addRow();
+              }
+            }}
+          >
             + {t('Add row')}
           </span>
         );
