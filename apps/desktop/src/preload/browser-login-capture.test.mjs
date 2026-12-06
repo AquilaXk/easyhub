@@ -185,3 +185,71 @@ test('ignores one-time-code passwords, mismatched confirmation passwords, and ov
     oversized.cleanup();
   }
 });
+
+test('ignores modal close/cancel/show-password buttons, unrelated forms, and unrelated search Enter presses', async () => {
+  const { dom, signals, cleanup } = setupDom(
+    `
+    <header>
+      <input id="search" type="search" value="query" />
+      <button id="cookie" type="button">Accept cookies</button>
+    </header>
+    <form id="other-form">
+      <input id="q" type="text" value="hello" />
+      <button id="other-submit" type="submit">Search</button>
+    </form>
+    <div id="modal">
+      <button id="close" type="button" aria-label="Close">×</button>
+      <button id="cancel" type="button">Cancel</button>
+      <form id="login-form">
+        <input name="email" type="email" value="alice@example.com" />
+        <input name="password" type="password" value="s3cr3t!" />
+        <button id="toggle" type="button" aria-label="Show password">Show</button>
+        <button id="submit" type="submit">Sign in</button>
+      </form>
+    </div>
+  `,
+    { settleDelayMs: 25 }
+  );
+  try {
+    const doc = dom.window.document;
+    // Clicking show-password toggle, cancel, close, or cookie banner must not capture.
+    doc.getElementById('toggle').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('cancel').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('cookie').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('close').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    // Submitting an unrelated form or pressing Enter in search must not capture the login form.
+    doc.getElementById('other-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true }));
+    doc.getElementById('search').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    // Even if the modal is then closed/removed, no settled signal fires.
+    doc.getElementById('modal').remove();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(signals, []);
+  } finally {
+    cleanup();
+  }
+});
+
+test('captures SPA div login button click inside the login container when no <form> exists', async () => {
+  const { dom, signals, cleanup } = setupDom(
+    `
+    <div id="card">
+      <input name="username" type="email" value="spa@example.com" />
+      <input type="password" value="spa-secret" />
+      <button id="go" type="button">Sign in</button>
+    </div>
+  `,
+    { settleDelayMs: 25 }
+  );
+  try {
+    dom.window.document.getElementById('go').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    assert.deepEqual(signals, [{ kind: 'submit', username: 'spa@example.com', password: 'spa-secret' }]);
+    dom.window.document.getElementById('card').remove();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(signals, [
+      { kind: 'submit', username: 'spa@example.com', password: 'spa-secret' },
+      { kind: 'settled' },
+    ]);
+  } finally {
+    cleanup();
+  }
+});

@@ -143,30 +143,96 @@ function scoreUsernameField(element: HTMLInputElement, passwordElement: HTMLInpu
   return score;
 }
 
-function selectUsername(inputs: readonly HTMLInputElement[], passwordElement: HTMLInputElement | null): string {
+// WHY: step-1 capture without a password field requires positive username/email metadata (not any generic text box).
+const MIN_STEP1_USERNAME_SCORE = 50;
+
+function selectUsername(
+  inputs: readonly HTMLInputElement[],
+  passwordElement: HTMLInputElement | null,
+  minScore = 0
+): string {
   let best: { value: string; score: number } | null = null;
   for (const element of inputs) {
     const value = cleanUsername(element.value);
     if (!value) continue;
     const score = scoreUsernameField(element, passwordElement);
-    if (score < 0) continue;
+    if (score < minScore) continue;
     if (!best || score > best.score) best = { value, score };
   }
   return best?.value ?? '';
 }
 
+// WHY: exclude obvious non-submit controls (modal close, cancel, show-password toggles, forgot-password) from capture.
+const NON_SUBMIT_CONTROL_RE =
+  /(?:^|[\s_-])(?:cancel|close|dismiss|back|show|hide|reveal|toggle|clear|forgot|help|reset|cookie|privacy|reject|decline|skip|visibility|eye)(?:$|[\s_-])/i;
+const CLOSE_GLYPH_RE = /^[×✕✖✗x←]$/i;
+
 function isElementNode(target: EventTarget | null): target is Element {
   return Boolean(target && typeof target === 'object' && (target as { nodeType?: unknown }).nodeType === 1);
+}
+
+function isExplicitSubmitControl(control: Element): boolean {
+  if (control.tagName === 'INPUT') {
+    return String((control as HTMLInputElement).type || '').toLowerCase() === 'submit';
+  }
+  if (control.tagName === 'BUTTON') {
+    const rawType = (control.getAttribute('type') || '').trim().toLowerCase();
+    return rawType === '' || rawType === 'submit';
+  }
+  return false;
+}
+
+function isAuxiliaryControl(control: Element): boolean {
+  if (control.tagName === 'BUTTON' && String((control as HTMLButtonElement).type || '').toLowerCase() === 'reset') {
+    return true;
+  }
+  if (control.hasAttribute('aria-pressed') || control.hasAttribute('aria-expanded')) return true;
+  if (isExplicitSubmitControl(control)) return false;
+  const label = [
+    control.getAttribute('aria-label'),
+    control.getAttribute('title'),
+    control.textContent,
+    control.getAttribute('name'),
+    control.id,
+  ]
+    .map((part) => String(part || '').trim())
+    .filter(Boolean)
+    .join(' ');
+  if (CLOSE_GLYPH_RE.test(String(control.textContent || '').trim())) return true;
+  return NON_SUBMIT_CONTROL_RE.test(label);
+}
+
+function formHasExplicitSubmit(form: Element): boolean {
+  const buttons = form.querySelectorAll('button, input[type="submit"]');
+  for (let i = 0; i < buttons.length; i++) {
+    const el = buttons[i];
+    if (isExplicitSubmitControl(el) && !(el as HTMLButtonElement).disabled) return true;
+  }
+  return false;
 }
 
 function findSubmitControl(target: EventTarget | null): Element | null {
   if (!isElementNode(target) || typeof target.closest !== 'function') return null;
   const control = target.closest('button, input[type="submit"], input[type="button"], [role="button"]');
   if (!control) return null;
-  if (control.tagName === 'BUTTON' && String((control as HTMLButtonElement).type || '').toLowerCase() === 'reset') {
+  if (isAuxiliaryControl(control)) return null;
+  const form = (control as HTMLButtonElement).form ?? control.closest('form');
+  if (form && !isExplicitSubmitControl(control) && formHasExplicitSubmit(form)) {
     return null;
   }
   return control;
+}
+
+function findSpaScope(control: Element, doc: Document): Element | null {
+  // Never treat a click in a navigation/header/footer landmark as submitting an unrelated login form.
+  const landmark = control.closest('nav, header, footer, [role="navigation"], [role="banner"]');
+  let node: Element | null = control.parentElement;
+  while (node && node !== doc.documentElement) {
+    if (landmark && node === landmark.parentElement) return null;
+    if (node.querySelector('input')) return node;
+    node = node.parentElement;
+  }
+  return null;
 }
 
 export interface BrowserLoginCaptureOptions {
@@ -208,13 +274,15 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
     }, settleDelayMs);
   };
 
-  const inspect = (scopeRoot: Document | Element | null): void => {
+  const inspect = (scopeRoot: Document | Element | null, strictScope: boolean): void => {
     const scopedInputs = scopeRoot ? collectInputs(scopeRoot) : [];
-    const docInputs = scopeRoot === document ? scopedInputs : collectInputs(document);
-    const pickedPassword = selectPassword(scopedInputs) ?? selectPassword(docInputs);
+    const docInputs = strictScope || scopeRoot === document ? scopedInputs : collectInputs(document);
+    const pickedPassword = selectPassword(scopedInputs) ?? (strictScope ? null : selectPassword(docInputs));
     if (pickedPassword) {
       const formInputs = pickedPassword.element.form ? collectInputs(pickedPassword.element.form) : scopedInputs;
-      const username = selectUsername(formInputs, pickedPassword.element) || selectUsername(docInputs, pickedPassword.element);
+      const username =
+        selectUsername(formInputs, pickedPassword.element) ||
+        (strictScope ? '' : selectUsername(docInputs, pickedPassword.element));
       const timestamp = now();
       if (
         lastSubmit &&
@@ -230,13 +298,17 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
       return;
     }
     // Step 1 of a two-step login: remember the entered username/email when no password field is shown yet.
-    const username = selectUsername(scopedInputs.length ? scopedInputs : docInputs, null);
+    const username = selectUsername(
+      scopedInputs.length ? scopedInputs : strictScope ? [] : docInputs,
+      null,
+      MIN_STEP1_USERNAME_SCORE
+    );
     if (username) send({ kind: 'username', username });
   };
 
   const onSubmit = (event: Event): void => {
-    const form = isElementNode(event.target) ? event.target : document;
-    inspect(form);
+    const form = isElementNode(event.target) ? event.target : null;
+    inspect(form ?? document, Boolean(form));
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
@@ -244,14 +316,27 @@ export function installBrowserLoginCapture(options: BrowserLoginCaptureOptions):
     const target = event.target;
     if (!isElementNode(target) || target.tagName !== 'INPUT') return;
     const input = target as HTMLInputElement;
-    inspect(input.form ?? document);
+    if (input.form) {
+      inspect(input.form, true);
+      return;
+    }
+    const isPassword = inputType(input) === 'password' && !autocompleteTokens(input).includes('one-time-code');
+    const isUsername = scoreUsernameField(input, null) >= MIN_STEP1_USERNAME_SCORE;
+    if (!isPassword && !isUsername) return;
+    const spaScope = findSpaScope(input, document);
+    inspect(spaScope ?? document, Boolean(spaScope));
   };
 
   const onClick = (event: Event): void => {
     const control = findSubmitControl(event.target);
     if (!control) return;
     const form = (control as HTMLButtonElement).form ?? control.closest('form');
-    inspect(form ?? document);
+    if (form) {
+      inspect(form, true);
+      return;
+    }
+    const spaScope = findSpaScope(control, document);
+    if (spaScope) inspect(spaScope, true);
   };
 
   const onPageHide = (): void => {

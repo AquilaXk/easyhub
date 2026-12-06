@@ -66,6 +66,9 @@ function fakeGuest(url, session = {}) {
       if (isMainFrame) currentUrl = nextUrl;
       emitter.emit('did-navigate-in-page', {}, nextUrl, isMainFrame);
     },
+    failLoad(errorCode, isMainFrame = true) {
+      emitter.emit('did-fail-load', {}, errorCode, 'ERR_FAILED', currentUrl, isMainFrame);
+    },
     destroy() {
       destroyed = true;
       emitter.emit('destroyed');
@@ -277,4 +280,56 @@ test('fail-closed validation rejects malformed/oversized signals and non-partiti
   assert.equal(received.length, 1);
   assert.equal(received[0][0], browserSender);
   uninstall();
+});
+
+test('drops staged login on unrelated cross-site navigation, error query redirect, or network failure, and preserves prompt across same-site SSO subdomain redirects', async () => {
+  const { vault, cleanup } = fakeVault();
+  try {
+    const prompts = createBrowserPasswordSavePrompts({ vault });
+
+    // Unrelated cross-site navigation drops staged candidate instead of prompting on the new site.
+    const g1 = fakeGuest('https://bank.example.com/login');
+    prompts.watch(g1);
+    prompts.capture(g1, g1.mainFrame, { kind: 'submit', username: 'alice', password: 'pw1' });
+    g1.navigate('https://news.other.org/', 200);
+    await flush();
+    assert.equal(prompts.pending(g1), undefined, 'must not prompt on unrelated site');
+
+    // Redirect back to the same login path with an error query param drops staged candidate.
+    const g2 = fakeGuest('https://bank.example.com/login');
+    prompts.watch(g2);
+    prompts.capture(g2, g2.mainFrame, { kind: 'submit', username: 'alice', password: 'wrong' });
+    g2.navigate('https://bank.example.com/login?error=invalid_credentials', 200);
+    await flush();
+    assert.equal(prompts.pending(g2), undefined, 'must not prompt on login error redirect');
+
+    // Main-frame network load failure drops staged candidate.
+    const g3 = fakeGuest('https://bank.example.com/login');
+    prompts.watch(g3);
+    prompts.capture(g3, g3.mainFrame, { kind: 'submit', username: 'alice', password: 'pw3' });
+    g3.failLoad(-106, true);
+    g3.navigate('https://bank.example.com/home', 200);
+    await flush();
+    assert.equal(prompts.pending(g3), undefined, 'must not prompt after main-frame load failure');
+
+    // Same-site subdomain SSO (accounts.example.com -> app.example.com -> app.example.com/inbox) keeps the prompt alive.
+    const g4 = fakeGuest('https://accounts.example.com/signin');
+    prompts.watch(g4);
+    prompts.capture(g4, g4.mainFrame, { kind: 'submit', username: 'sso@example.com', password: 'sso-password' });
+    g4.navigate('https://app.example.com/dashboard', 200);
+    await flush();
+    const ssoPrompt = prompts.pending(g4);
+    assert.ok(ssoPrompt, 'same-site SSO redirect promotes prompt');
+    assert.equal(ssoPrompt.origin, 'https://accounts.example.com');
+
+    // Subsequent navigation within the landed origin keeps the prompt visible.
+    g4.navigate('https://app.example.com/inbox', 200);
+    assert.equal(prompts.pending(g4)?.id, ssoPrompt.id, 'prompt survives same-origin follow-up on landed app');
+
+    // Leaving to an unrelated origin dismisses the prompt.
+    g4.navigate('https://unrelated.org/', 200);
+    assert.equal(prompts.pending(g4), undefined);
+  } finally {
+    cleanup();
+  }
 });

@@ -11,6 +11,7 @@ import {
   type BrowserPageLoginSignal,
 } from '../../preload/browser-login-capture';
 import { type CredentialVault, secureOrigin } from './credential-vault';
+import { registrableHost } from './linked-sign-in';
 
 // WHY: drop staged sign-in candidates if no navigation or SPA settle completes within a minute.
 const STAGED_SUBMISSION_TTL_MS = 60_000;
@@ -20,6 +21,35 @@ const STEP1_USERNAME_TTL_MS = 5 * 60_000;
 const MAX_NEVER_ORIGINS = 500;
 // WHY: reject control characters that cannot belong to a valid login identifier.
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+// WHY: Chromium net::ERR_ABORTED (-3) fires normally when a redirect cancels an earlier navigation.
+const CHROMIUM_ERR_ABORTED = -3;
+// WHY: reject obvious failed-login redirects back to the same path with an error query parameter.
+const ERROR_QUERY_KEY_RE = /^(?:error|err|failed|fail|invalid|denied|login_error|auth_error|error_code)$/i;
+
+function sameSite(originA: string, originB: string): boolean {
+  if (originA === originB) return true;
+  try {
+    const hostA = registrableHost(new URL(originA).hostname);
+    const hostB = registrableHost(new URL(originB).hostname);
+    return Boolean(hostA) && hostA === hostB;
+  } catch {
+    return false;
+  }
+}
+
+function isErrorReturnUrl(fromUrl: string, toUrl: string): boolean {
+  try {
+    const from = new URL(fromUrl);
+    const to = new URL(toUrl);
+    if (from.origin !== to.origin || from.pathname !== to.pathname) return false;
+    for (const [key, value] of to.searchParams) {
+      if (ERROR_QUERY_KEY_RE.test(key) && value !== '0' && value.toLowerCase() !== 'false') return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 /** What the renderer sees for a pending save-password prompt: never the password. */
 export interface BrowserPasswordSavePrompt {
@@ -51,6 +81,7 @@ interface RememberedUsername {
 
 interface PendingSaveEntry extends BrowserPasswordSavePrompt {
   password: string;
+  landedOrigin: string;
 }
 
 /** Fail-closed validation of a guest preload login signal. */
@@ -128,7 +159,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
     return entry.username;
   };
 
-  async function promote(guest: PasswordSaveGuest): Promise<void> {
+  async function promote(guest: PasswordSaveGuest, landedOrigin?: string): Promise<void> {
     const entry = staged.get(guest);
     if (!entry) return;
     staged.delete(guest);
@@ -152,6 +183,7 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
       username: entry.username,
       password: entry.password,
       update: match === 'different',
+      landedOrigin: landedOrigin || entry.origin,
     });
   }
 
@@ -200,24 +232,43 @@ export function createBrowserPasswordSavePrompts(options: BrowserPasswordSaveOpt
   /** Watches one browser guest's navigations and teardown to promote or drop candidates. */
   function watch(guest: PasswordSaveGuest): void {
     guest.on('did-navigate', (_event: unknown, url: string, httpResponseCode: number) => {
+      const destOrigin = secureOrigin(url);
       const active = pendingMap.get(guest);
-      if (active && secureOrigin(url) !== active.origin) {
+      if (active && (!destOrigin || (destOrigin !== active.origin && destOrigin !== active.landedOrigin))) {
         pendingMap.delete(guest);
       }
       const candidate = staged.get(guest);
       if (!candidate) return;
-      if (typeof httpResponseCode === 'number' && httpResponseCode >= 400) {
+      if (
+        (typeof httpResponseCode === 'number' && httpResponseCode >= 400) ||
+        !destOrigin ||
+        !sameSite(candidate.origin, destOrigin) ||
+        isErrorReturnUrl(candidate.fromUrl, url)
+      ) {
         staged.delete(guest);
         return;
       }
-      void promote(guest);
+      void promote(guest, destOrigin);
     });
     guest.on('did-navigate-in-page', (_event: unknown, url: string, isMainFrame: boolean) => {
       if (!isMainFrame) return;
       const candidate = staged.get(guest);
       if (!candidate || url === candidate.fromUrl) return;
-      void promote(guest);
+      const destOrigin = secureOrigin(url);
+      if (!destOrigin || !sameSite(candidate.origin, destOrigin) || isErrorReturnUrl(candidate.fromUrl, url)) {
+        staged.delete(guest);
+        return;
+      }
+      void promote(guest, destOrigin);
     });
+    guest.on(
+      'did-fail-load',
+      (_event: unknown, errorCode: number, _errorDescription: string, _validatedURL: string, isMainFrame: boolean) => {
+        if (isMainFrame && errorCode !== CHROMIUM_ERR_ABORTED) {
+          staged.delete(guest);
+        }
+      }
+    );
     guest.once('destroyed', () => clearGuest(guest));
   }
 
