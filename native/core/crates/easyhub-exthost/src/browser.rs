@@ -22,7 +22,7 @@ use crate::owner;
 use crate::owner::Kill;
 use crate::process::Proc;
 use crate::process::ProcOps;
-use crate::process::spawn_command;
+use crate::process::spawn_browser_command;
 
 const ENDPOINT_PREFIX: &str = "DevTools listening on ";
 
@@ -262,6 +262,31 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         let error = asked.await.unwrap().unwrap_err();
         assert_eq!(error.to_string(), "Timed out after 30000 ms while waiting for the WS endpoint URL to appear in stdout!");
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_writes_large_stdout_does_not_deadlock() {
+        let config = RenderBrowserConfig {
+            command: Some((crate::pool::tests::fake_binary("ext_fake_browser"), vec!["noisy-stdout".into()])),
+            profile_root: std::env::temp_dir().join("easyhub-exthost-noisy-stdout-tests"),
+            no_sandbox: false,
+        };
+        let launches = Arc::new(AtomicU64::new(0));
+        let browser = start_with_idle(
+            config,
+            easyhub_rt::testing::tokens().spawn_io,
+            Handle::current(),
+            launches.clone(),
+            ChildExits::watch().unwrap(),
+            IDLE,
+            Arc::new(SystemIdleClock { origin: tokio::time::Instant::now() }),
+        );
+        let ws = easyhub_rt::time::timeout(Duration::from_secs(10), browser.endpoint())
+            .await
+            .expect("stdout is discarded so large stdout writes never block endpoint startup")
+            .expect("endpoint published");
+        assert!(ws.starts_with("ws://"));
         browser.shutdown().await;
     }
 
@@ -706,7 +731,7 @@ fn spawn_browser(config: &RenderBrowserConfig, launch: u64, rt: &Handle) -> Resu
     let profile = config.profile_root.join(format!("render-browser-{}-{launch}", std::process::id()));
     std::fs::create_dir_all(&profile).map_err(|e| format!("render browser profile: {e}"))?;
     args.extend(browser_args(&profile, config.no_sandbox));
-    let proc = spawn_command(&program, &args, &[], rt).map_err(|e| {
+    let proc = spawn_browser_command(&program, &args, &[], rt).map_err(|e| {
         let _ = std::fs::remove_dir_all(&profile);
         format!("render browser launch failed: {e}")
     })?;

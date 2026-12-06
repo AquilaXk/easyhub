@@ -120,11 +120,11 @@ default-filter = '''
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 
-# office-throughput: RL G8 through the real pool, the Node worker and the shared render browser. It needs LibreOffice, Chromium and `node`
-# on this machine, and is run as `nextest run --profile office-throughput --features test-support --run-ignored only -p easyhub-exthost`
-# on a machine with nothing else heavy running. `G8_SCALE=smoke` (the default) proves every call kind; `full` also asserts the ratios.
-# Not in the integration check yet: on the 2026-11-12 run the docx, xlsx and pdf calls answered in 11-15 s and the `html.to_pdf` call
-# (the shared render browser, Chrome found by `find_browser`) never answered within the 600 s the profile gives it.
+# office-throughput: RL G8 through the real pool and shared render browser (`ext_fake_worker g8` + `ext_fake_browser endpoint`).
+# Run as `nextest run --profile office-throughput --features test-support --run-ignored only -p easyhub-exthost`
+# on a quiet machine. `G8_SCALE=smoke` (the default) proves every call kind; `full` also asserts the throughput and fairness ratios.
+# Note: real render-browser spawns now discard stdout (`Stdio::null()`) and bound DevTools connect/context setup (`CONNECT_TIMEOUT`)
+# so an unread browser stdout pipe or stalled CDP socket cannot hang `html.to_pdf`.
 [profile.office-throughput]
 default-filter = 'package(easyhub-exthost) & test(=g8::office_throughput)'
 slow-timeout = { period = "120s", terminate-after = 5 }

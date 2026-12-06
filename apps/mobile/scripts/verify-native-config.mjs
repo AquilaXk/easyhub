@@ -116,6 +116,10 @@ check(
   nativeHost.includes('isMainFrame') && nativeHost.includes('OriginPolicy.isBundled(origin)'),
   'android main-frame / bundled-only setAllowedOrigins'
 );
+check(
+  !nativeHost.includes('"takePendingAction"') && !read(`${javaDir}EasyHubPushStore.java`).includes('takeAction('),
+  'android retires cross-host takePendingAction'
+);
 const webViewClientJava = read(`${javaDir}EasyHubWebViewClient.java`);
 check(
   mainActivity.includes('EasyHubWebViewClient') && webViewClientJava.includes('shouldOverrideUrlLoading'),
@@ -278,6 +282,10 @@ check(
 check(
   swiftBridge.includes('decidePolicyFor') && viewController.includes('EasyHubNavigationDelegate'),
   'ios navigation guard'
+);
+check(
+  !swiftBridge.includes('"takePendingAction"') && !swiftBridge.includes('func takePendingAction'),
+  'ios retires cross-host takePendingAction'
 );
 const policyCases = JSON.parse(read('test-vectors/origin-policy.json'));
 check(policyCases.allowed.length > 0 && policyCases.origin.length > 0, 'origin policy cases');

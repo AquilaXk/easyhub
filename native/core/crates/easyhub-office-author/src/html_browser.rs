@@ -33,6 +33,9 @@ use crate::page::Page;
 /// The deadline of a route's layout work.
 pub const LAYOUT_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long DevTools handshake and browser-context creation may take once an endpoint is leased.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a browser context is given to go away.
 const TEARDOWN: Duration = Duration::from_secs(2);
 
@@ -209,9 +212,15 @@ impl HtmlBrowser {
     /// PowerPoint render breaks it): the shared render browser is started with that flag (easyhub-exthost `browser.rs`).
     pub async fn launch(endpoint: &dyn BrowserEndpoint) -> Result<Arc<Self>, String> {
         let (url, hold) = endpoint.lease().await?;
-        let cdp = Arc::new(Cdp::connect(&url).await?);
-        let context = cdp.send("Target.createBrowserContext", json!({ "disposeOnDetach": true }), None).await?;
-        let context_id = context.get("browserContextId").and_then(Value::as_str).unwrap_or_default().to_string();
+        let setup = async {
+            let cdp = Arc::new(Cdp::connect(&url).await?);
+            let context = cdp.send("Target.createBrowserContext", json!({ "disposeOnDetach": true }), None).await?;
+            let context_id = context.get("browserContextId").and_then(Value::as_str).unwrap_or_default().to_string();
+            Ok::<_, String>((cdp, context_id))
+        };
+        let (cdp, context_id) = easyhub_rt::time::timeout(CONNECT_TIMEOUT, setup)
+            .await
+            .map_err(|_| format!("Timed out after {} ms while connecting to the render browser", CONNECT_TIMEOUT.as_millis()))??;
         Ok(Arc::new(Self { cdp, context_id, hold: Mutex::new(Some(hold)) }))
     }
 

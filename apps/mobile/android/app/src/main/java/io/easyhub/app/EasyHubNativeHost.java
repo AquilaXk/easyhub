@@ -304,9 +304,6 @@ public final class EasyHubNativeHost implements WebViewCompat.WebMessageListener
         case "ackPendingAction":
           EasyHubPushStore.ackAction(activity, args.optString("id", ""));
           return "true";
-        case "takePendingAction":
-          JSONObject action = EasyHubPushStore.takeAction(activity);
-          return action == null ? "null" : action.toString();
         case "getAppUpdate":
           return updater.get(args.optBoolean("check", false)).toString();
         case "startAppUpdate":

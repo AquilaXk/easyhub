@@ -1,7 +1,8 @@
 import { EASYHUB_MARK_INK_VIEWBOX, EASYHUB_MARK_PATH } from '../../../shared/easyhub-mark-path';
+import { translateNativeUi } from '../../../shared/native-ui';
 import { overlayStyles } from './content-styles';
 import { loadOverlayFont } from './font-asset';
-import { overlayTitles } from './model';
+import { overlayStopLabel, overlayTitles } from './model';
 
 export const OVERLAY_WIDTH = 285;
 export const OVERLAY_HEIGHT = 74;
@@ -25,13 +26,13 @@ const OVERLAY_FONT = loadOverlayFont('pretendard/dist/web/static/woff2-subset/Pr
 
 /** The wording the page starts with and the script re-renders, in one place. */
 function overlayLabels(locale: string, kind: OverlayKind) {
-  const ko = locale.toLowerCase().startsWith('ko');
+  const t = (key: string) => translateNativeUi(locale, key);
   return {
     title: kind === 'remote' ? overlayTitles(locale).remote : overlayTitles(locale).working,
-    stop: ko ? '중단' : 'Stop',
-    resume: ko ? '재개' : 'Resume',
-    stopping: ko ? '중단 중' : 'Stopping',
-    failed: ko ? '실패' : 'Failed',
+    stop: overlayStopLabel(locale),
+    resume: t('Resume'),
+    stopping: t('Stopping'),
+    failed: t('Failed'),
   };
 }
 

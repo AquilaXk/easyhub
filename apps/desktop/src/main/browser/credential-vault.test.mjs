@@ -638,3 +638,13 @@ test('a prefilled identifier still outranks every recency', async (t) => {
     [true, true]
   );
 });
+
+test('maskedCredentialLabel localizes empty and short-username fallbacks across supported locales', () => {
+  assert.equal(maskedCredentialLabel('', 'en'), 'Saved account');
+  assert.equal(maskedCredentialLabel('ab', 'en'), 'Saved account');
+  assert.equal(maskedCredentialLabel('', 'ko'), '저장된 계정');
+  assert.equal(maskedCredentialLabel('ab', 'ko-KR'), '저장된 계정');
+  assert.equal(maskedCredentialLabel('', 'ja'), '保存済みアカウント');
+  assert.equal(maskedCredentialLabel('a', 'zh-CN'), '已保存的账号');
+  assert.equal(maskedCredentialLabel('a@example.com', 'ja'), 'a•••@example.com');
+});

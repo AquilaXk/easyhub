@@ -124,13 +124,4 @@ final class EasyHubPushStore {
   static synchronized void ackAction(Context context, String id) {
     save(context, PendingActionQueue.ack(load(context), id));
   }
-
-  /** Legacy (pre-ack web clients): oldest parked action, removed; null when none. */
-  static synchronized JSONObject takeAction(Context context) {
-    List<Map<String, String>> queue = PendingActionQueue.prune(load(context), System.currentTimeMillis());
-    if (queue.isEmpty()) return null;
-    Map<String, String> first = queue.get(0);
-    save(context, PendingActionQueue.ack(queue, first.get("id")));
-    return new JSONObject(first);
-  }
 }

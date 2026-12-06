@@ -1,5 +1,7 @@
 import type { ComputerUseActivity, ComputerUseCursor, ComputerUseSnapshot } from '../session/coordinator';
 import type { ComputerOverlayControlError } from './controls';
+import { translateNativeUi } from '../../../shared/native-ui';
+import { uiLanguageForLocale } from '../../../shared/ui-language';
 
 export interface ComputerUseOverlayPresentation {
   visible: boolean;
@@ -58,17 +60,22 @@ function visibleTarget(target: string): string {
 
 /** The pill's titles per state; the page starts with `working` and falls back to it. */
 export function overlayTitles(locale: string) {
-  const ko = locale.toLowerCase().startsWith('ko');
+  const t = (key: string) => translateNativeUi(locale, key);
+  const language = uiLanguageForLocale(locale) || 'en';
   return {
-    shortcutUnavailable: ko
-      ? 'Ctrl+Alt+Esc 단축키를 사용할 수 없습니다. 중단 버튼을 누르세요'
-      : 'The Ctrl+Alt+Esc shortcut is unavailable; use the Stop button',
-    working: ko ? '컴퓨터 사용 중' : 'Computer in use',
-    attention: ko ? '확인 필요' : 'Check',
-    paused: ko ? '대기 중' : 'Waiting',
+    shortcutUnavailable: t('The Ctrl+Alt+Esc shortcut is unavailable; use the Stop button'),
+    working: t('Computer in use'),
+    attention: language === 'en' ? 'Check' : t('Needs you'),
+    paused: t('Waiting'),
     // The remote-screen pill: a paired phone views or controls the whole PC.
-    remote: ko ? '원격 조작 중' : 'Remote control',
+    remote: t('Remote control'),
   };
+}
+
+/** The overlay pill's Stop action label (Korean uses 중단 rather than 중지 for interrupting live control). */
+export function overlayStopLabel(locale: string): string {
+  const t = (key: string) => translateNativeUi(locale, key);
+  return uiLanguageForLocale(locale) === 'ko' ? t('Abort') : t('Stop');
 }
 
 export function computerUseOverlayPresentation(
@@ -123,8 +130,12 @@ export function computerUseOverlayPresentation(
   };
 }
 
-export function computerUseCursorPresentations(snapshot: ComputerUseSnapshot): ComputerUseCursorPresentation[] {
+export function computerUseCursorPresentations(
+  snapshot: ComputerUseSnapshot,
+  locale = 'en'
+): ComputerUseCursorPresentation[] {
   if (snapshot.userControlActive) return [];
+  const t = (key: string) => translateNativeUi(locale, key);
   const activityOrder = new Map(snapshot.activities.map((activity, index) => [activity.sessionId, index + 1]));
   const activityBySession = new Map(snapshot.activities.map((activity) => [activity.sessionId, activity]));
   return snapshot.cursors.flatMap((cursor) => {
@@ -133,7 +144,7 @@ export function computerUseCursorPresentations(snapshot: ComputerUseSnapshot): C
     const ordinal = activityOrder.get(cursor.sessionId) || 1;
     const target = visibleTarget(activity.target);
     const multipleSessions = snapshot.activities.length > 1;
-    const modeLabel = cursor.mode === 'foreground' ? 'Foreground' : 'Background';
+    const modeLabel = cursor.mode === 'foreground' ? t('Foreground') : t('Background');
     const ordinalPrefix = multipleSessions ? `${ordinal} · ` : '';
     return [
       {

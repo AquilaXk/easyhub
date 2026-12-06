@@ -77,7 +77,7 @@ export const STRINGS = {
     updateFailedText: "Couldn't download EasyHub {v}. Check your network connection and try again.",
     updateRetry: 'Try again',
     updateBrowser: 'Get in browser',
-    notLink: "That's not a EasyHub QR code.",
+    notLink: "That's not an EasyHub QR code.",
     installQr: 'That QR code is for installing the app. Enter the code shown on your PC.',
     preparing: 'Preparing the QR scanner… try again in a moment.',
     scanFailed: "Couldn't scan the QR code. Connect with a code instead.",

@@ -423,8 +423,6 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
             let args = body?["args"] as? [String: Any]
             ackPendingAction(id: args?["id"] as? String ?? "")
             replyHandler(true, nil)
-        case "takePendingAction":
-            replyHandler(takePendingAction() ?? NSNull(), nil)
         case "openHostPicker":
             openHostPicker()
             replyHandler(true, nil)
@@ -533,15 +531,6 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
 
     private func ackPendingAction(id: String) {
         UserDefaults.standard.set(loadQueue().filter { $0["id"] != id }, forKey: Self.pendingKey)
-    }
-
-    /// Legacy (pre-ack web clients): oldest parked action, removed.
-    private func takePendingAction() -> [String: String]? {
-        var queue = loadQueue()
-        guard !queue.isEmpty else { return nil }
-        let first = queue.removeFirst()
-        UserDefaults.standard.set(queue, forKey: Self.pendingKey)
-        return first
     }
 
     // MARK: - UNUserNotificationCenterDelegate

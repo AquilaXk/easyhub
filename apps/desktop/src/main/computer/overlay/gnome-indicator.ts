@@ -1,6 +1,6 @@
 /** On GNOME Wayland a client window cannot opt out of keyboard focus, so the shell extension draws the pill; it hides the pill unless refreshed. */
 import { gnomeSetIndicator, type GnomeIndicatorSpec } from '../host/gnome-helper';
-import type { ComputerUseOverlayPresentation } from './model';
+import { overlayStopLabel, type ComputerUseOverlayPresentation } from './model';
 
 export const INDICATOR_REFRESH_MS = 5000;
 
@@ -29,7 +29,7 @@ const realDeps: GnomeIndicatorDeps = {
 
 export function indicatorSpec(presentation: ComputerUseOverlayPresentation, locale: string): GnomeIndicatorSpec {
   if (!presentation.visible) return { visible: false };
-  const stop = locale.toLowerCase().startsWith('ko') ? '중단' : 'Stop';
+  const stop = overlayStopLabel(locale);
   return {
     visible: true,
     title: presentation.title,

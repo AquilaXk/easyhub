@@ -978,7 +978,7 @@ impl Actor {
         match reply {
             Reply::DrainAck { ack } if draining => {
                 if let Some(failure) = ack.failure {
-                    tracing::warn!(target: "code_graph", message = %failure.message, "the code graph helper could not flush every staged write");
+                    tracing::warn!(target: "code_graph", error = %failure.message, "the code graph helper could not flush every staged write");
                 }
             }
             _ => self.fail_generation(TransportError::Malformed(format!("reply {id} answers no request"))),

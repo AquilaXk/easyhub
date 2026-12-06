@@ -166,3 +166,16 @@ test('the pill carries the desktop face inline, and its policy admits no other f
   assert.equal(face[1], readFileSync(shipped).toString('base64'));
   assert.match(html, /:root \{[^}]*font-family:"EasyHub Overlay"/);
 });
+
+test('the overlay localizes titles and controls beyond English and Korean', (t) => {
+  for (const [locale, working, stop, resume] of [
+    ['ja', 'コンピューターを使用中', '停止', '再開'],
+    ['zh-CN', '正在使用电脑', '停止', '继续'],
+    ['de', 'Computer in Verwendung', 'Stopp', 'Fortsetzen'],
+  ]) {
+    const f = fixture(t, locale);
+    assert.equal(f.title(), working);
+    assert.equal(f.stop.getAttribute('aria-label'), stop);
+    assert.equal(f.document.getElementById('resume').getAttribute('aria-label'), resume);
+  }
+});

@@ -16,6 +16,8 @@ import {
 } from './credential-vault-file';
 import { parseTotpSecret, totpCode } from './totp';
 import { noticeSecretStorageFailure, noticingSafeStorage } from './secret-storage-notice';
+import { nativeT } from '../native-i18n';
+import { translateNativeUi } from '../../shared/native-ui';
 
 export const VAULT_FILE_NAME = 'browser-password-vault.bin';
 
@@ -131,16 +133,17 @@ export function secureOrigin(value: string): string {
 
 /** A login's masked display label: the first and last visible character with
  *  the rest hidden, the host kept on an email. The agent never sees more. */
-export function maskedCredentialLabel(username: string): string {
+export function maskedCredentialLabel(username: string, locale?: string): string {
+  const savedAccount = (): string => (locale ? translateNativeUi(locale, 'Saved account') : nativeT('Saved account'));
   const value = username.trim();
-  if (!value) return '저장된 계정';
+  if (!value) return savedAccount();
   const at = value.lastIndexOf('@');
   if (at > 0 && at < value.length - 1) {
     const local = value.slice(0, at);
     const masked = local.length < 3 ? `${local[0] || ''}•••` : `${local[0]}•••${local.at(-1)}`;
     return `${masked}@${value.slice(at + 1)}`;
   }
-  if (value.length < 3) return '저장된 계정';
+  if (value.length < 3) return savedAccount();
   return `${value[0]}•••${value.at(-1)}`;
 }
 

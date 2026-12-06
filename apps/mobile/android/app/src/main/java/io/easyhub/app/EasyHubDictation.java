@@ -195,8 +195,7 @@ final class EasyHubDictation {
           .put("mimeType", "audio/mp4")
           .toString();
     } finally {
-      //noinspection ResultOfMethodCallIgnored
-      out.delete();
+      if (!out.delete()) out.deleteOnExit();
     }
   }
 

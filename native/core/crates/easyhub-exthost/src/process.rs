@@ -51,7 +51,15 @@ pub(crate) struct Proc {
 /// the async runtime the child's pipes register with.
 pub(crate) fn spawn_command(program: &Path, args: &[OsString], envs: &[(&str, &str)], rt: &Handle) -> std::io::Result<Proc> {
     let _entered = rt.enter();
-    spawn_contained(worker_command(program, args, envs)).map_err(|(error, _child)| error)
+    spawn_contained(worker_command(program, args, envs, Stdio::piped())).map_err(|(error, _child)| error)
+}
+
+/// Spawns the shared render browser under containment with stdout discarded (`Stdio::null()`): only
+/// stderr (DevTools endpoint) and stdin (lifetime hold) are watched, so an unread stdout pipe can
+/// never fill and deadlock the browser.
+pub(crate) fn spawn_browser_command(program: &Path, args: &[OsString], envs: &[(&str, &str)], rt: &Handle) -> std::io::Result<Proc> {
+    let _entered = rt.enter();
+    spawn_contained(worker_command(program, args, envs, Stdio::null())).map_err(|(error, _child)| error)
 }
 
 /// Creates `command` and puts it under containment. The child of a failed attach (created suspended, never resumed) is
@@ -72,14 +80,14 @@ fn spawn_contained(mut command: Command) -> Result<Proc, (std::io::Error, Option
 /// (`system-proxy.mjs:461`), so no worker it starts ever sees it.
 const SYSTEM_PROXY_HANDOFF: &str = "EASYHUB_SYSTEM_PROXY_HANDOFF";
 
-fn worker_command(program: &Path, args: &[OsString], envs: &[(&str, &str)]) -> Command {
+fn worker_command(program: &Path, args: &[OsString], envs: &[(&str, &str)], stdout: Stdio) -> Command {
     let mut command = Command::new(program);
     command
         .args(args)
         .env_remove(SYSTEM_PROXY_HANDOFF)
         .envs(envs.iter().copied())
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -325,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_worker_does_not_inherit_the_launchers_system_proxy_decision() {
-        let command = worker_command(Path::new("node"), &[], &[("OTHER", "1")]);
+        let command = worker_command(Path::new("node"), &[], &[("OTHER", "1")], Stdio::piped());
         let envs: Vec<_> = command.as_std().get_envs().collect();
         assert!(envs.contains(&(std::ffi::OsStr::new(SYSTEM_PROXY_HANDOFF), None)), "removed from the child");
         assert!(envs.contains(&(std::ffi::OsStr::new("OTHER"), Some(std::ffi::OsStr::new("1")))), "the given env stays");
@@ -338,7 +346,7 @@ mod tests {
         #[cfg(unix)]
         let (program, args) = ("sh", ["-c", "sleep 100 & echo ready; wait"]);
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        worker_command(Path::new(program), &args, &[])
+        worker_command(Path::new(program), &args, &[], Stdio::piped())
     }
 
     /// A worker that starts a grandchild at its first instruction is ended, grandchild included, when its containment

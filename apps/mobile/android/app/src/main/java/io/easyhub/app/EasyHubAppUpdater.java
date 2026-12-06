@@ -53,14 +53,14 @@ import org.json.JSONObject;
  * needs-permission, installing, failed (+ error network|verify|storage|install).
  */
 final class EasyHubAppUpdater {
-  private static final String PREFS = "easyhub_app_update";
-  private static final String LAST_CHECK = "last_check";
-  private static final String AVAILABLE = "available";
-  private static final String TARGET = "target";
-  private static final String DOWNLOAD_ID = "download_id";
-  private static final String DISMISSED = "dismissed_version";
-  private static final String AUTO = "auto_download";
-  private static final String AUTO_BLOCKED = "auto_blocked_version";
+  private static final String PREFS_NAME = "easyhub_app_update";
+  private static final String PREF_LAST_CHECK = "last_check";
+  private static final String PREF_AVAILABLE = "available";
+  private static final String PREF_TARGET = "target";
+  private static final String PREF_DOWNLOAD_ID = "download_id";
+  private static final String PREF_DISMISSED = "dismissed_version";
+  private static final String PREF_AUTO = "auto_download";
+  private static final String PREF_AUTO_BLOCKED = "auto_blocked_version";
 
   private static final String RELEASES_API = "https://api.github.com/repos/AquilaXk/easyhub/releases?per_page=20";
   private static final String DOWNLOAD_PREFIX = "https://github.com/AquilaXk/easyhub/releases/download/";
@@ -71,7 +71,7 @@ final class EasyHubAppUpdater {
   // 60/h anonymous limit is only touched when that is newer than the installed
   // app, or as a once-an-hour fallback if the relay is down or none is named.
   private static final String RELAY_LATEST_PATH = "/app/latest.json";
-  private static final String GITHUB_CHECK = "github_check";
+  private static final String PREF_GITHUB_CHECK = "github_check";
   private static final long CHECK_INTERVAL_MS = 10L * 60 * 1000;
   private static final long GITHUB_FALLBACK_MS = 60L * 60 * 1000;
   // Progress reaches the web app at most ~4 times a second.
@@ -139,7 +139,7 @@ final class EasyHubAppUpdater {
   private boolean foreground = false;
   private boolean auto = false; // the current download was started automatically
   private final Handler handler = new Handler(Looper.getMainLooper());
-  private final Runnable tick = this::tick;
+  private final Runnable tickTask = this::tick;
   // The last finished lookup: when, and "network" if it failed (cleared by a success).
   private String lastCheckError = null;
   private long lastCheckAt = 0;
@@ -150,22 +150,22 @@ final class EasyHubAppUpdater {
     this.onChange = onChange;
     this.installed = installedVersionName();
     SharedPreferences prefs = prefs();
-    available = Release.fromJson(prefs.getString(AVAILABLE, ""));
+    available = Release.fromJson(prefs.getString(PREF_AVAILABLE, ""));
     if (available != null && compareVersions(available.version, installed) <= 0) {
       available = null;
-      prefs.edit().remove(AVAILABLE).apply();
+      prefs.edit().remove(PREF_AVAILABLE).apply();
     }
-    target = Release.fromJson(prefs.getString(TARGET, ""));
-    downloadId = prefs.getLong(DOWNLOAD_ID, -1);
+    target = Release.fromJson(prefs.getString(PREF_TARGET, ""));
+    downloadId = prefs.getLong(PREF_DOWNLOAD_ID, -1);
     // The update was installed (or a newer build sideloaded): nothing to resume.
     if (target != null && (downloadId < 0 || compareVersions(target.version, installed) <= 0)) dropDownload();
     if (target != null) {
-      auto = prefs.getBoolean(AUTO, false);
+      auto = prefs.getBoolean(PREF_AUTO, false);
       status = "downloading";
       total = target.size;
     } else if (available != null) {
       status = "available";
-    } else if (prefs.getLong(LAST_CHECK, 0) > 0) {
+    } else if (prefs.getLong(PREF_LAST_CHECK, 0) > 0) {
       status = "up-to-date";
     }
     active = this;
@@ -184,7 +184,7 @@ final class EasyHubAppUpdater {
     synchronized (this) {
       closed = true;
       foreground = false;
-      handler.removeCallbacks(tick);
+      handler.removeCallbacks(tickTask);
     }
   }
 
@@ -198,7 +198,7 @@ final class EasyHubAppUpdater {
             || "failed".equals(status)
             || "checking".equals(status);
     long now = System.currentTimeMillis();
-    long last = prefs().getLong(LAST_CHECK, 0);
+    long last = prefs().getLong(PREF_LAST_CHECK, 0);
     if (idle && (check || now < last || now - last >= CHECK_INTERVAL_MS)) beginLookup(check);
     return state();
   }
@@ -235,9 +235,9 @@ final class EasyHubAppUpdater {
     total = target.size;
     prefs()
         .edit()
-        .putString(TARGET, target.toJson().toString())
-        .putLong(DOWNLOAD_ID, downloadId)
-        .putBoolean(AUTO, automatic)
+        .putString(PREF_TARGET, target.toJson().toString())
+        .putLong(PREF_DOWNLOAD_ID, downloadId)
+        .putBoolean(PREF_AUTO, automatic)
         .apply();
     status = "downloading";
     error = null;
@@ -247,7 +247,7 @@ final class EasyHubAppUpdater {
 
   /** Never auto-download this version again (explicit cancel, or its auto-download failed verification). */
   private void blockAuto(String version) {
-    prefs().edit().putString(AUTO_BLOCKED, version).apply();
+    prefs().edit().putString(PREF_AUTO_BLOCKED, version).apply();
   }
 
   synchronized JSONObject cancel() throws JSONException {
@@ -301,7 +301,7 @@ final class EasyHubAppUpdater {
 
   synchronized JSONObject dismiss(String version) throws JSONException {
     if (!version.isEmpty()) {
-      prefs().edit().putString(DISMISSED, version).apply();
+      prefs().edit().putString(PREF_DISMISSED, version).apply();
       changed();
     }
     return state();
@@ -332,19 +332,19 @@ final class EasyHubAppUpdater {
     } catch (JSONException e) {
       // state() only fails on a JSON key problem; nothing to report.
     }
-    handler.postDelayed(tick, nextCheckDelay(prefs().getLong(LAST_CHECK, 0), System.currentTimeMillis()));
+    handler.postDelayed(tickTask, nextCheckDelay(prefs().getLong(PREF_LAST_CHECK, 0), System.currentTimeMillis()));
   }
 
   /** The activity left the foreground: stop the timer. */
   synchronized void onPause() {
     foreground = false;
-    handler.removeCallbacks(tick);
+    handler.removeCallbacks(tickTask);
   }
 
   /** Back from the unknown-sources settings or from the system installer; also the foreground check. */
   synchronized void onResume() {
     foreground = true;
-    handler.removeCallbacks(tick);
+    handler.removeCallbacks(tickTask);
     tick();
     if ("needs-permission".equals(status)) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.getPackageManager().canRequestPackageInstalls()) {
@@ -366,7 +366,7 @@ final class EasyHubAppUpdater {
     Release shown = target != null ? target : available;
     if (shown != null) {
       json.put("version", shown.version);
-      if (shown.version.equals(prefs().getString(DISMISSED, ""))) json.put("dismissed", true);
+      if (shown.version.equals(prefs().getString(PREF_DISMISSED, ""))) json.put("dismissed", true);
     }
     if (target != null) {
       if (auto) json.put("auto", true);
@@ -390,7 +390,7 @@ final class EasyHubAppUpdater {
   }
 
   private SharedPreferences prefs() {
-    return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
   }
 
   private DownloadManager downloads() {
@@ -416,7 +416,7 @@ final class EasyHubAppUpdater {
     }
     if (!LOOKUP_RUNNING.compareAndSet(false, true)) return;
     // The attempt counts from now: a restart mid-lookup must not fire another.
-    prefs().edit().putLong(LAST_CHECK, System.currentTimeMillis()).commit();
+    prefs().edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).commit();
     WORK.execute(
         () -> {
           Release found = null;
@@ -451,10 +451,10 @@ final class EasyHubAppUpdater {
     lastCheckAt = System.currentTimeMillis();
     boolean same = found == null ? available == null : available != null && available.version.equals(found.version);
     available = found;
-    if (found == null) prefs().edit().remove(AVAILABLE).apply();
+    if (found == null) prefs().edit().remove(PREF_AVAILABLE).apply();
     else {
       try {
-        prefs().edit().putString(AVAILABLE, found.toJson().toString()).apply();
+        prefs().edit().putString(PREF_AVAILABLE, found.toJson().toString()).apply();
       } catch (JSONException e) {
         // Not persisted: the next lookup finds it again.
       }
@@ -468,7 +468,7 @@ final class EasyHubAppUpdater {
       changed();
     }
     // Download by itself; the user still taps Install. `dismissed` only hides the toast.
-    if (found != null && "available".equals(status) && !found.version.equals(prefs().getString(AUTO_BLOCKED, ""))) {
+    if (found != null && "available".equals(status) && !found.version.equals(prefs().getString(PREF_AUTO_BLOCKED, ""))) {
       try {
         startDownload(true);
       } catch (JSONException e) {
@@ -490,7 +490,7 @@ final class EasyHubAppUpdater {
     } catch (Exception e) {
       // Unreachable, 404 (old relay or no release known), any non-200 or a bad body.
     }
-    switch (planLookup(relayVersion, installed, System.currentTimeMillis(), prefs().getLong(GITHUB_CHECK, 0))) {
+    switch (planLookup(relayVersion, installed, System.currentTimeMillis(), prefs().getLong(PREF_GITHUB_CHECK, 0))) {
       case PLAN_GITHUB:
         return githubLookup();
       case PLAN_UP_TO_DATE:
@@ -567,7 +567,7 @@ final class EasyHubAppUpdater {
   }
 
   private Release githubLookup() throws Exception {
-    prefs().edit().putLong(GITHUB_CHECK, System.currentTimeMillis()).commit();
+    prefs().edit().putLong(PREF_GITHUB_CHECK, System.currentTimeMillis()).commit();
     HttpURLConnection connection = (HttpURLConnection) new URL(RELEASES_API).openConnection();
     try {
       connection.setConnectTimeout(10_000);
@@ -674,7 +674,7 @@ final class EasyHubAppUpdater {
     pollGeneration++;
     received = 0;
     total = 0;
-    prefs().edit().remove(TARGET).remove(DOWNLOAD_ID).remove(AUTO).apply();
+    prefs().edit().remove(PREF_TARGET).remove(PREF_DOWNLOAD_ID).remove(PREF_AUTO).apply();
     cleanup(null);
   }
 
@@ -684,7 +684,9 @@ final class EasyHubAppUpdater {
     File[] files = dir == null ? null : dir.listFiles();
     if (files == null) return;
     for (File file : files) {
-      if (keepVersion == null || !file.getName().equals(fileName(keepVersion))) file.delete();
+      if ((keepVersion == null || !file.getName().equals(fileName(keepVersion))) && !file.delete()) {
+        file.deleteOnExit();
+      }
     }
   }
 

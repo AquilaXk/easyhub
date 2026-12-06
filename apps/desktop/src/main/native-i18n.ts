@@ -8,7 +8,8 @@ let generation = 0;
 /** Dialogs also work when the renderer has crashed: never query a broken
  * renderer while displaying a recovery prompt. Refresh only at document load. */
 export function nativeT(key: string): string {
-  return translateNativeUi(language || app.getLocale(), key);
+  const fallbackLocale = typeof app?.getLocale === 'function' ? app.getLocale() : 'en';
+  return translateNativeUi(language || fallbackLocale, key);
 }
 
 export async function refreshNativeUiLanguage(window: BrowserWindow): Promise<void> {

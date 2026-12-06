@@ -2,6 +2,7 @@
 //! the second the pid file of the two modes that record one; the flags the pool appends after them are ignored.
 //!
 //! - `endpoint`: prints its DevTools endpoint on stderr and lives until its stdin closes.
+//! - `noisy-stdout`: writes 256 KiB to stdout before printing its DevTools endpoint on stderr.
 //! - `silent`: lives and never prints an endpoint; records its pid in the pid file, then idles until killed.
 //! - `stderr-closed`: records its pid, closes its stderr without printing an endpoint, then idles until killed.
 
@@ -14,6 +15,12 @@ fn main() {
     let mode = args.next().unwrap_or_default();
     match mode.as_str() {
         "endpoint" => endpoint(),
+        "noisy-stdout" => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&vec![b'x'; 256 * 1024]);
+            let _ = out.flush();
+            endpoint();
+        }
         "silent" => {
             say("some startup noise, and no endpoint line\n");
             record_pid(args.next());

@@ -150,7 +150,7 @@ impl SkillsWatch {
                 Ok(()) => kept.push((id, path, recursive)),
                 Err(error) => {
                     complete = false;
-                    tracing::debug!(root = %path.display(), message = %error.message, "skills root not watched");
+                    tracing::debug!(root = %path.display(), error = %error.message, "skills root not watched");
                 }
             }
         }
