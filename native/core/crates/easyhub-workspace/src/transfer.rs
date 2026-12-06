@@ -491,6 +491,12 @@ pub trait IdleClock: Send + Sync {
         let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         (wall, Instant::now())
     }
+
+    /// Monotonic instant and epoch millisecond sampled together, so a delay counted from `epoch_ms`
+    /// anchors to the matching `Instant` without drifting if the clock moves before `sleep_until`.
+    fn snapshot(&self) -> (Instant, i64) {
+        (self.now(), self.epoch_ms())
+    }
 }
 
 /// `wall`, the wall clock read at the real monotonic instant `real`, placed on a clock that stood at `now` then, in whole milliseconds.
@@ -507,6 +513,12 @@ pub struct SystemClock;
 impl IdleClock for SystemClock {
     fn now(&self) -> Instant {
         tokio::time::Instant::now().into_std()
+    }
+
+    fn snapshot(&self) -> (Instant, i64) {
+        let now = self.now();
+        let (wall, real) = self.readings();
+        (now, placed_ms(wall, now, real))
     }
 }
 
@@ -816,14 +828,28 @@ impl Transfers {
     /// table's own cleanup. A read moves the deadline but does not wake the scheduler: its timer fires at the old one, finds the
     /// current deadline later under the table's lock, and sleeps on. Run it once on the daemon's runtime.
     pub async fn run_lease_ends(&self, timer: &dyn IdleTimer) {
-        run_deadlines(&self.lease_changed, |ms| timer.sleep_until(self.clock.now() + std::time::Duration::from_millis(ms)), || self.end_due_leases()).await;
+        run_deadlines(&self.lease_changed, |deadline| timer.sleep_until(deadline), || self.end_due_leases_until()).await;
+    }
+
+    /// Publishes the end of every phone transfer whose deadline has come (the time sampled after the table's lock is taken) and
+    /// answers the monotonic instant of the earliest deadline left among the transfers not yet ended.
+    fn end_due_leases_until(&self) -> Option<Instant> {
+        let reads = self.reads.lock().expect("transfer reads");
+        let (at, now) = self.clock.snapshot();
+        let after = Self::end_due_leases_at(&reads, now)?;
+        Some(at + std::time::Duration::from_millis(after))
     }
 
     /// Publishes the end of every phone transfer whose deadline has come (the time sampled after the table's lock is taken) and
     /// answers the delay to the earliest deadline left among the transfers not yet ended.
+    #[cfg(test)]
     fn end_due_leases(&self) -> Option<u64> {
         let reads = self.reads.lock().expect("transfer reads");
         let now = self.now_ms();
+        Self::end_due_leases_at(&reads, now)
+    }
+
+    fn end_due_leases_at(reads: &HashMap<String, Read>, now: i64) -> Option<u64> {
         let mut next: Option<u64> = None;
         for read in reads.values() {
             let Some(times) = read.lease else { continue };
@@ -2200,6 +2226,8 @@ mod tests {
         /// The epoch time at elapsed 0.
         start_ms: i64,
         elapsed_ms: tokio::sync::watch::Sender<u64>,
+        /// Milliseconds the clock moves by right after its next `snapshot`: models an `advance` between `end_due_leases_until` and `sleep_until`.
+        after_next_snapshot: std::sync::atomic::AtomicU64,
         /// The waits begun on this timer, so a test knows a scheduler is asleep before it moves the clock.
         sleeps: tokio::sync::watch::Sender<usize>,
         observed: tokio::sync::watch::Sender<u64>,
@@ -2249,6 +2277,7 @@ mod tests {
                 base: Instant::now(),
                 start_ms,
                 elapsed_ms: tokio::sync::watch::Sender::new(0),
+                after_next_snapshot: std::sync::atomic::AtomicU64::new(0),
                 sleeps: tokio::sync::watch::Sender::new(0),
                 observed: tokio::sync::watch::Sender::new(0),
             })
@@ -2267,6 +2296,14 @@ mod tests {
         }
         fn epoch_ms(&self) -> i64 {
             self.start_ms + i64::try_from(*self.elapsed_ms.borrow()).unwrap()
+        }
+        fn snapshot(&self) -> (Instant, i64) {
+            let elapsed = *self.elapsed_ms.borrow();
+            let moved_by = self.after_next_snapshot.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if moved_by > 0 {
+                self.advance(moved_by);
+            }
+            (self.base + std::time::Duration::from_millis(elapsed), self.start_ms + i64::try_from(elapsed).unwrap())
         }
     }
 
@@ -2515,6 +2552,25 @@ mod tests {
 
     async fn ends_within_seconds(lease: &MediaLease) -> bool {
         tokio::time::timeout(std::time::Duration::from_secs(5), lease.ended.cancelled()).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_moves_before_the_lease_wait_begins_does_not_move_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = Manual::new();
+        let t = Arc::new(Transfers::with_clock(manual.clone(), UPLOAD_IDLE));
+        let leased = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let lease = t.media_lease("phone", &leased.media.asset_id).unwrap();
+        let mut scheduler = Box::pin(t.run_lease_ends(&*manual));
+        assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked on the idle deadline");
+        let half = LEASE_IDLE_MS as u64 / 2;
+        manual.after_next_snapshot.store(half, std::sync::atomic::Ordering::SeqCst);
+        t.lease_changed.notify_one();
+        assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked again");
+        assert_eq!(manual.elapsed(), half, "the clock moved between snapshot and sleep_until");
+        manual.advance(LEASE_IDLE_MS as u64 - half);
+        assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked with nothing left");
+        assert!(lease.ended.is_cancelled(), "the wait ended at the deadline snapshot anchored to");
     }
 
     #[tokio::test(flavor = "multi_thread")]

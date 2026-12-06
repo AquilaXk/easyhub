@@ -313,16 +313,16 @@ impl ProjectFileLeases {
     /// leaves the table and its terminal event is published) and sleeps to the earliest deadline left; a mint wakes it. Run it once,
     /// on the daemon's runtime.
     pub async fn run_expiry(&self) {
-        run_deadlines(&self.changed, |ms| self.sleeper.sleep(ms), || self.end_due()).await;
+        run_deadlines(&self.changed, |(from, ms)| self.sleeper.sleep_from(from, ms), || self.end_due()).await;
     }
 
     /// Ends every lease whose deadline has come, under the table's lock and with the time sampled after taking it (a timer that runs
-    /// late changes nothing: the commit's own check stays authoritative), and answers the delay to the earliest deadline left.
-    fn end_due(&self) -> Option<u64> {
+    /// late changes nothing: the commit's own check stays authoritative), and answers `(now, delay)` to the earliest deadline left.
+    fn end_due(&self) -> Option<(u64, u64)> {
         let mut leases = self.leases();
         let now = (self.now)();
         leases.retain(|(_, lease)| lease.expires_at > now);
-        leases.iter().map(|(_, lease)| lease.expires_at - now).min()
+        leases.iter().map(|(_, lease)| lease.expires_at - now).min().map(|after| (now, after))
     }
 
     /// `leaseMediaFile` over `openAuthorizedFile`: opens `rel` of `root` for `device` (a path outside the folder, through a link
@@ -661,6 +661,9 @@ mod tests {
     /// counts the waits begun, so a test knows the scheduler is asleep before it moves the clock.
     struct Manual {
         now: AtomicU64,
+        /// Milliseconds the clock moves by right after its next read: a test's `advance` that lands between the scheduler's read
+        /// and its call to `sleep_from`.
+        after_next_read: AtomicU64,
         moved: tokio::sync::watch::Sender<u64>,
         sleeps: tokio::sync::watch::Sender<usize>,
         observed: tokio::sync::watch::Sender<u64>,
@@ -670,6 +673,7 @@ mod tests {
         fn new(start: u64) -> Arc<Self> {
             Arc::new(Self {
                 now: AtomicU64::new(start),
+                after_next_read: AtomicU64::new(0),
                 moved: tokio::sync::watch::Sender::new(start),
                 sleeps: tokio::sync::watch::Sender::new(0),
                 observed: tokio::sync::watch::Sender::new(0),
@@ -678,7 +682,14 @@ mod tests {
 
         fn clock(self: &Arc<Self>) -> Arc<dyn Fn() -> u64 + Send + Sync> {
             let me = self.clone();
-            Arc::new(move || me.now.load(Ordering::SeqCst))
+            Arc::new(move || {
+                let now = me.now.load(Ordering::SeqCst);
+                let moved_by = me.after_next_read.swap(0, Ordering::SeqCst);
+                if moved_by > 0 {
+                    me.advance(moved_by);
+                }
+                now
+            })
         }
 
         fn advance(&self, ms: u64) {
@@ -723,7 +734,12 @@ mod tests {
 
     impl Sleeper for Manual {
         fn sleep(&self, ms: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-            let target = self.now.load(Ordering::SeqCst) + ms;
+            self.sleep_from(self.now.load(Ordering::SeqCst), ms)
+        }
+
+        fn sleep_from(&self, from: u64, ms: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            // The delay was counted from the scheduler's own read (`from`), not from whatever other callers read since.
+            let target = from.saturating_add(ms);
             let mut moved = self.moved.subscribe();
             let observed = self.observed.clone();
             self.sleeps.send_modify(|s| *s += 1);
@@ -774,6 +790,30 @@ mod tests {
         manual.advance(LEASE_TTL_MS);
         drop(held);
         assert_eq!(writing.join().unwrap(), (false, false), "judged at the time it held the lock, not the time it began to wait");
+    }
+
+    /// The scheduler counts its delay from the time it read, and its wait ends at that deadline even when the clock moves and another
+    /// caller reads it before the wait begins (a machine slow between the two, or a test's `advance` + `mint` just after a wake-up).
+    #[tokio::test]
+    async fn a_clock_that_moves_before_the_wait_begins_does_not_move_the_deadline() {
+        let (_dir, root) = project();
+        std::fs::write(root.join("a.mp4"), b"0123456789").unwrap();
+        let manual = Manual::new(1_000);
+        let clock = manual.clock();
+        let leases = ProjectFileLeases::with_clock_and_sleeper(lanes(), clock.clone(), manual.clone());
+        let id = leases.mint(&root, "a.mp4", "video/mp4", "phone-1").unwrap();
+        let ended = leases.open(&id, "phone-1").await.unwrap().lease().unwrap().ended;
+        let mut scheduler = Box::pin(leases.run_expiry());
+        assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked on the deadline");
+        // Woken, it reads the clock (1000) for a delay of an hour, and the clock moves half an hour before its wait begins;
+        // another caller reading the clock afterward must not clobber the scheduler's anchor.
+        manual.after_next_read.store(LEASE_TTL_MS / 2, Ordering::SeqCst);
+        leases.changed.notify_one();
+        assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked again");
+        assert_eq!(clock(), 1_000 + LEASE_TTL_MS / 2, "the clock moved between the read and the wait");
+        manual.advance(LEASE_TTL_MS / 2);
+        assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked with nothing left");
+        assert!(ended.is_cancelled() && leases.is_empty(), "the wait ended at the deadline its delay was counted to");
     }
 
     /// The owner's scheduler ends an untouched lease at its stored deadline, with no stream asking: the entry leaves the table and

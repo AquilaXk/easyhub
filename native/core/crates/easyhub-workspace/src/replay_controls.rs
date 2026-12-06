@@ -89,6 +89,11 @@ impl IdleClock for FileClock {
     fn epoch_ms(&self) -> i64 {
         self.read()
     }
+
+    fn snapshot(&self) -> (Instant, i64) {
+        let now = self.read();
+        (self.origin + Duration::from_millis(u64::try_from(now - self.start).unwrap_or(0)), now)
+    }
 }
 
 impl IdleTimer for FileClock {

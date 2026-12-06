@@ -51,6 +51,12 @@ impl Drop for EndOnDrop {
 /// Sleeps a number of milliseconds on its owner's clock; tests substitute one that moves with their clock.
 pub trait Sleeper: Send + Sync {
     fn sleep(&self, ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Sleeps until `from + ms`, anchored to the clock reading `from` from which `ms` was counted, so a clock that moves between
+    /// the scheduler's read and the wait starting cannot push the deadline past `from + ms`.
+    fn sleep_from(&self, _from: u64, ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.sleep(ms)
+    }
 }
 
 /// The daemon's sleep.
@@ -63,19 +69,19 @@ impl Sleeper for TokioSleeper {
 }
 
 /// An earliest-deadline scheduler for one owner, with no timer per stream: `end_due` ends what is due under the owner's lock (and
-/// samples the time after taking it) and answers the delay in milliseconds to the earliest deadline left, `None` when nothing is
-/// scheduled. The loop sleeps that long, or until `changed` says a deadline was added or moved earlier, and asks again: a timer that
-/// fires for a deadline that has since moved (a download's idle renewal) finds nothing due and sleeps to the new one. The wake is
-/// subscribed before `end_due` looks, so an addition made meanwhile is not lost.
-pub async fn run_deadlines<F: Future<Output = ()>>(changed: &Notify, sleep: impl Fn(u64) -> F, mut end_due: impl FnMut() -> Option<u64>) {
+/// samples the time after taking it) and answers the next wait target, `None` when nothing is scheduled. The loop sleeps to that
+/// target, or until `changed` says a deadline was added or moved earlier, and asks again: a timer that fires for a deadline that
+/// has since moved (a download's idle renewal) finds nothing due and sleeps to the new one. The wake is subscribed before `end_due`
+/// looks, so an addition made meanwhile is not lost.
+pub async fn run_deadlines<T, F: Future<Output = ()>>(changed: &Notify, sleep: impl Fn(T) -> F, mut end_due: impl FnMut() -> Option<T>) {
     loop {
         let woken = changed.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
         match end_due() {
-            Some(after) => {
+            Some(next) => {
                 tokio::select! {
-                    () = sleep(after) => {}
+                    () = sleep(next) => {}
                     () = &mut woken => {}
                 }
             }
