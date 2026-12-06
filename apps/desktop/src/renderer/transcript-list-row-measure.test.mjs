@@ -557,3 +557,149 @@ test('browser scrollTop clamping after a shrinking eviction is not treated as up
   });
   assert.equal(nativeTop, 400, 'anchor lands at its shifted start without subtracting the browser clamp');
 });
+
+test('held touch/wheel deviation keeps domMax clamping in logical coordinates on landing and eviction', async (t) => {
+  const { root, document, window } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement'] });
+  window.requestAnimationFrame = () => 0;
+  window.cancelAnimationFrame = () => {};
+  const { useReadingAnchor } = await import('./transcript-list-reading-anchor.ts');
+  const { useMountedRowMeasurement } = await import('./transcript-list-row-measure.ts');
+  const viewport = document.createElement('div');
+  const spacer = document.createElement('div');
+  viewport.append(spacer);
+  document.body.append(viewport);
+  let nativeTop = 500;
+  let heldDeviation = 400;
+  // Positive deviation sets negative marginBottom, so native scrollHeight - clientHeight is smaller than logical domTop.
+  let scrollHeight = 800;
+  const clientHeight = 200;
+  const heldTargets = [];
+  Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => clientHeight });
+  Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+  Object.defineProperty(viewport, 'scrollTop', {
+    configurable: true,
+    get: () => nativeTop,
+    set: (value) => {
+      nativeTop = value;
+    },
+  });
+  let rowsList = Array.from({ length: 14 }, (_, i) => ({
+    _tag: 'AssistantPart',
+    key: `r${i}`,
+    item: { id: `r${i}` },
+  }));
+  const measurementsFor = (list) =>
+    list.map((row, index) => ({ key: row.key, index, start: index * 100, end: index * 100 + 100, size: 100 }));
+  const core = {
+    options: { anchorTo: 'start', getItemKey: (index) => rowsList[index]?.key },
+    scrollOffset: nativeTop + heldDeviation,
+    scrollAdjustments: 0,
+    _intendedScrollOffset: null,
+    itemSizeCache: new Map(),
+    measurementsCache: measurementsFor(rowsList),
+    getTotalSize: () => rowsList.length * 100,
+    notify() {},
+    resizeItem() {},
+  };
+  let setRows;
+  let domTopRef;
+  function Harness() {
+    const [rows, set] = React.useState(rowsList);
+    setRows = set;
+    const virtualizerRef = useRef(core);
+    const viewportRef = useRef(viewport);
+    const spacerRef = useRef(spacer);
+    const domTop = useRef(nativeTop + heldDeviation);
+    domTopRef = domTop;
+    const scrollInset = useRef(0);
+    const markProgrammaticScrollRef = useRef(undefined);
+    const noteScrollOffset = useRef(() => {});
+    const indexForPendingKey = (key, hint) => {
+      if (rows[hint]?.key === key) return hint;
+      return rows.findIndex((row) => row.key === key);
+    };
+    const deviation = useRef({
+      amount: () => heldDeviation,
+      hold: (target) => {
+        heldTargets.push(target);
+        heldDeviation = target - nativeTop;
+        return true;
+      },
+      landAtEdge() {},
+      landForTouch() {},
+      landNow: () => true,
+      drop() {},
+      cancel() {},
+    }).current;
+    const anchor = useReadingAnchor({
+      rows,
+      virtualizer: core,
+      virtualizerRef,
+      viewport: viewportRef,
+      spacer: spacerRef,
+      domTop,
+      scrollInset,
+      markProgrammaticScrollRef,
+      maxScrollTop: () => Math.max(0, rows.length * 100 - clientHeight),
+      noteScrollOffset,
+      flushDeferredResizes() {},
+      indexForPendingKey,
+      deviation,
+      syncDockInset() {},
+    });
+    useMountedRowMeasurement({
+      rows,
+      spacer: spacerRef,
+      virtualizerRef,
+      baseResizeItem: useRef(() => {}),
+      pendingResizes: useRef(new Map()),
+      indexForPendingKey,
+      laidOutRows: anchor.laidOutRows,
+      pendingAnchor: anchor.pendingAnchor,
+      anchorHold: anchor.anchorHold,
+      restoreReadingAnchor: anchor.restoreReadingAnchor,
+    });
+    return null;
+  }
+  await act(async () => root.render(React.createElement(Harness)));
+  heldTargets.length = 0;
+
+  // Case 1: Positive deviation (+400), nativeTop=500, logical domTop=900, native domMax=600 (< domTop).
+  // Prepending 2 rows shifts anchor 'r9' from 900 -> 1100; user did not scroll, so target must be 1100, not 1400.
+  await act(async () => {
+    rowsList = [
+      { _tag: 'AssistantPart', key: 'pre0', item: { id: 'pre0' } },
+      { _tag: 'AssistantPart', key: 'pre1', item: { id: 'pre1' } },
+      ...rowsList,
+    ];
+    core.measurementsCache = measurementsFor(rowsList);
+    setRows(rowsList);
+  });
+  assert.equal(heldTargets.at(-1), 1100, 'positive deviation must not clamp logical domTop against native domMax');
+
+  // Case 2: Positive deviation (+600) with genuine user native scroll (-80px) during prepend.
+  // nativeTop drops 500 -> 420 while logical domTop was 1100; prepending 1 row shifts anchor 1100 -> 1200,
+  // so target must reflect the -80px user scroll -> 1120.
+  nativeTop = 420;
+  await act(async () => {
+    rowsList = [{ _tag: 'AssistantPart', key: 'pre2', item: { id: 'pre2' } }, ...rowsList];
+    core.measurementsCache = measurementsFor(rowsList);
+    setRows(rowsList);
+  });
+  assert.equal(heldTargets.at(-1), 1120, 'real native scroll delta during held positive deviation is preserved');
+
+  // Case 3: Negative deviation (-200) with eviction shrinking native domMax from 1000 down to 700.
+  // nativeTop=900 (logical=700) is clamped by browser to nativeTop=700 (logical=500).
+  // Evicting 3 rows shifts anchor from 700 -> 400; browser clamp must not subtract another -200px (200).
+  heldDeviation = -200;
+  domTopRef.current = 700;
+  core.scrollOffset = 700;
+  scrollHeight = 900; // domMax = 700, logicalMax = 500
+  nativeTop = 700;
+  await act(async () => {
+    rowsList = rowsList.slice(3);
+    core.measurementsCache = measurementsFor(rowsList);
+    setRows(rowsList);
+  });
+  assert.equal(heldTargets.at(-1), 400, 'browser clamp under negative deviation is not treated as upward user scroll');
+});
