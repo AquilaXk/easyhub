@@ -28,6 +28,10 @@ pub const DRAWING_MAIN_NS: &str = "http://schemas.openxmlformats.org/drawingml/2
 pub const OFFICE_RELATIONSHIP_BASE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 pub const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n";
+// WHY: bounds XML tag nesting depth in OOXML fragment scanners against deeply nested hostile payloads.
+pub const MAX_XML_NESTING_DEPTH: usize = 1_024;
+// WHY: prevents unbounded dynamic search patterns from bloating the process-global compiled regex cache.
+const MAX_CACHED_PATTERN_BYTES: usize = 4_096;
 
 /// `OOXML_REQUIRED[format]`: the parts a package of that format must hold.
 pub fn ooxml_required(format: &str) -> Option<[&'static str; 2]> {
@@ -40,6 +44,9 @@ pub fn ooxml_required(format: &str) -> Option<[&'static str; 2]> {
 }
 
 pub fn compiled(source: &str, flags: &str) -> Arc<JsRegex> {
+    if source.len() > MAX_CACHED_PATTERN_BYTES {
+        return Arc::new(JsRegex::new_static(source, flags));
+    }
     const COMPILED_LIMIT: usize = 1_024;
     static CACHE: LazyLock<Mutex<HashMap<String, Arc<JsRegex>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = format!("{flags}/{source}");
@@ -461,6 +468,9 @@ pub fn top_level_elements(fragment: &str, accepted: &[&str]) -> Vec<Element> {
             }
         }
         if !self_closing {
+            if stack.len() >= MAX_XML_NESTING_DEPTH {
+                return Vec::new();
+            }
             stack.push(name.to_owned());
         }
     }
@@ -498,6 +508,9 @@ pub fn container_inner(xml: &str, tag: &str, from: usize) -> Option<Container> {
             return Some(Container { start: open_end, end, inner: xml[open_end..end].to_owned() });
         }
         if found.get(1) != Some("/") {
+            if depth >= MAX_XML_NESTING_DEPTH {
+                return None;
+            }
             depth += 1;
         }
     }
@@ -506,7 +519,8 @@ pub fn container_inner(xml: &str, tag: &str, from: usize) -> Option<Container> {
 
 /// `setXmlAttribute(attributes, name, value)`: the attribute rewritten where it is, appended where it is not.
 pub fn set_xml_attribute(attributes: &str, name: &str, value: &str) -> String {
-    let pattern = compiled(&format!(r#"\b{name}="[^"]*""#), "i");
+    let escaped = tag_pattern(name);
+    let pattern = compiled(&format!(r#"\b{escaped}="[^"]*""#), "i");
     match pattern.find(attributes) {
         Some(range) => format!("{}{name}=\"{value}\"{}", &attributes[..range.start], &attributes[range.end..]),
         None => format!("{attributes} {name}=\"{value}\""),
@@ -578,7 +592,8 @@ pub fn upsert_ordered_child(xml: &str, order: &[&str], tag: &str, element: &str)
 
 /// `xmlAttribute(attributes, name)`: the attribute's value, `""` when it is absent.
 pub fn xml_attribute(attributes: &str, name: &str) -> String {
-    let pattern = compiled(&format!(r#"\b{name}="([^"]*)""#), "i");
+    let escaped = tag_pattern(name);
+    let pattern = compiled(&format!(r#"\b{escaped}="([^"]*)""#), "i");
     pattern.captures(attributes).and_then(|found| found.get(1).map(str::to_owned)).unwrap_or_default()
 }
 
@@ -730,5 +745,21 @@ mod tests {
         let trailing = "<w:sectPr><w:pgSz/></w:sectPr>  ";
         assert_eq!(found.find(trailing).map(|range| range.start), Some(0));
         assert!(found.find(xml).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_xml_fails_closed_at_depth_limit() {
+        let depth = MAX_XML_NESTING_DEPTH + 10;
+        let open = "<w:p>".repeat(depth);
+        let close = "</w:p>".repeat(depth);
+        let hostile = format!("{open}text{close}");
+        assert!(top_level_elements(&hostile, &["w:p"]).is_empty());
+        assert!(container_inner(&hostile, "w:p", 0).is_none());
+    }
+
+    #[test]
+    fn attribute_helpers_escape_regex_metacharacters_in_names() {
+        assert_eq!(xml_attribute(r#" a="1""#, "a[unclosed"), "");
+        assert_eq!(set_xml_attribute(r#" a="1""#, "a[unclosed", "2"), r#" a="1" a[unclosed="2""#);
     }
 }

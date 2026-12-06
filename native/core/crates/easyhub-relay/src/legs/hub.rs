@@ -535,7 +535,9 @@ pub(super) fn signal_desktop_gone(shared: &PhoneShared, throttle: bool) {
     }
     *gone_at = Some(now);
     drop(gone_at);
-    shared.socket.send_text(Bytes::from_static(policy::DESKTOP_GONE_NOTICE.as_bytes()), None);
+    if shared.socket.buffered_amount() <= policy::PHONE_QUEUE_LIMIT_BYTES {
+        shared.socket.send_text(Bytes::from_static(policy::DESKTOP_GONE_NOTICE.as_bytes()), None);
+    }
 }
 
 /// The payload of one phone frame on its way up the desktop leg.
@@ -1020,7 +1022,7 @@ impl PhoneHandle {
         };
         let limit = if is_binary { path.binary } else { path.text };
         if let Oversize::Refused { announce } = check_oversize(data.len(), limit, announced) {
-            if announce {
+            if announce && self.shared.socket.buffered_amount() <= policy::PHONE_QUEUE_LIMIT_BYTES {
                 self.shared.socket.send_text(Bytes::from(policy::phone_oversize_notice(data.len(), limit)), None);
             }
             return true;
@@ -1030,7 +1032,9 @@ impl PhoneHandle {
         } else {
             let text = js::decode_utf8(data);
             if envelope::is_phone_ping(&text) {
-                self.shared.socket.send_text(Bytes::from_static(envelope::PHONE_PONG.as_bytes()), None);
+                if self.shared.socket.buffered_amount() <= policy::PHONE_QUEUE_LIMIT_BYTES {
+                    self.shared.socket.send_text(Bytes::from_static(envelope::PHONE_PONG.as_bytes()), None);
+                }
                 return true;
             }
             Some(text)
@@ -1081,13 +1085,15 @@ impl PhoneHandle {
         let path = undeclared_path(&self.client_id, self.hub.config.max_frame_bytes);
         let limit = if is_binary { path.binary } else { path.text };
         if let Oversize::Refused { announce } = check_oversize(data.len(), limit, announced) {
-            if announce {
+            if announce && self.shared.socket.buffered_amount() <= policy::PHONE_QUEUE_LIMIT_BYTES {
                 self.shared.socket.send_text(Bytes::from(policy::phone_oversize_notice(data.len(), limit)), None);
             }
             return;
         }
         if !is_binary && envelope::is_phone_ping(&js::decode_utf8(data)) {
-            self.shared.socket.send_text(Bytes::from_static(envelope::PHONE_PONG.as_bytes()), None);
+            if self.shared.socket.buffered_amount() <= policy::PHONE_QUEUE_LIMIT_BYTES {
+                self.shared.socket.send_text(Bytes::from_static(envelope::PHONE_PONG.as_bytes()), None);
+            }
             return;
         }
         signal_desktop_gone(&self.shared, true);

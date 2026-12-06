@@ -21,7 +21,10 @@ use tokio::sync::watch;
 
 pub use codec::{FrameError, ReceiverError};
 pub use handshake::{HandshakeRequest, Refusal};
-pub use socket::{FlushCallback, Gate, Holder, RawTap, ReadyState, SendError, Transport, WebSocket, WsEvent, WsEvents};
+pub use socket::{
+    DEFAULT_MAX_OUTBOUND_BYTES, DEFAULT_MAX_OUTBOUND_FRAMES, FlushCallback, Gate, Holder, RawTap, ReadyState, SendError, Transport, WebSocket, WsEvent,
+    WsEvents,
+};
 
 /// `CLOSE_TIMEOUT` of `ws`: how long `close` waits for the peer's close frame before it destroys the connection.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,11 +39,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct ServerOptions {
     pub max_payload: u64,
     pub close_timeout: Duration,
+    pub max_outbound_bytes: usize,
+    pub max_outbound_frames: usize,
 }
 
 impl ServerOptions {
     pub fn new(max_payload: u64) -> Self {
-        Self { max_payload, close_timeout: CLOSE_TIMEOUT }
+        Self { max_payload, close_timeout: CLOSE_TIMEOUT, max_outbound_bytes: DEFAULT_MAX_OUTBOUND_BYTES, max_outbound_frames: DEFAULT_MAX_OUTBOUND_FRAMES }
     }
 }
 
@@ -94,7 +99,13 @@ impl WebSocketServer {
         }
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
-        let config = socket::SocketConfig { max_payload: self.options.max_payload, close_timeout: self.options.close_timeout, auto_pong: true };
+        let config = socket::SocketConfig {
+            max_payload: self.options.max_payload,
+            close_timeout: self.options.close_timeout,
+            auto_pong: true,
+            max_outbound_bytes: self.options.max_outbound_bytes,
+            max_outbound_frames: self.options.max_outbound_frames,
+        };
         let on_close = Box::new(move || {
             let mut clients = lock(&shared.clients);
             clients.remove(&id);

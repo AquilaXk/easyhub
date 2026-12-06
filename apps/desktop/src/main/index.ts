@@ -283,11 +283,13 @@ function noteQuitCause(cause: string): void {
 // With no window to close, a start check ends the app by creating this file in its profile.
 if (desktopWindowHeldHidden) {
   const quitRequest = join(desktopUserData, 'quit-request');
-  setInterval(() => {
+  const quitPoll = setInterval(() => {
     if (!existsSync(quitRequest)) return;
+    clearInterval(quitPoll);
     noteQuitCause('quit-request-file');
     app.quit();
   }, 250);
+  quitPoll.unref();
 }
 app.setName(desktopBrand.name);
 app.setPath('userData', desktopUserData);

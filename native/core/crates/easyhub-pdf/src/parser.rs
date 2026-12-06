@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::error::{Guard, PdfError, Result};
 use crate::lexer::{KnownCommands, Lexer, is_white_space};
 use crate::object::{Dict, Obj, Ref};
-use crate::stream::{ByteStream, Cipher, FilterSpec, PdfStream};
+use crate::stream::{ByteStream, Cipher, FilterSpec, MAX_FILTER_CHAIN_LEN, PdfStream};
 use crate::xref::Xref;
 
 pub struct Parser<'x> {
@@ -345,6 +345,9 @@ impl<'x> Parser<'x> {
                 chain.push(FilterSpec { name: name.to_string(), params: self.resolve_params(&params)? });
             }
             Obj::Array(items) => {
+                if items.len() > MAX_FILTER_CHAIN_LEN {
+                    return Err(PdfError::ResourceLimit(format!("stream filter chain longer than {MAX_FILTER_CHAIN_LEN}")));
+                }
                 for (i, item) in items.iter().enumerate() {
                     self.guard.tick()?;
                     let item = self.fetch_if_ref(item.clone())?;

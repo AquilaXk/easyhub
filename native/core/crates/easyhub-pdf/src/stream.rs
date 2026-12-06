@@ -5,11 +5,15 @@
 //! file is encrypted, the cipher of its object. Decoding goes through the [`StreamFilters`] and [`Decryptor`]
 //! traits, so this crate does not depend on the codec crate.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::error::{Guard, PdfError, Result};
 use crate::object::{Dict, Obj};
+
+// WHY: bounds PDF /Filter chains against CPU and memory amplification from repeated filter arrays.
+pub const MAX_FILTER_CHAIN_LEN: usize = 32;
 
 /// pdf.js's `Stream`: bytes with a window and a position. `pos` is public because pdf.js moves it freely.
 #[derive(Clone)]
@@ -205,20 +209,26 @@ impl PdfStream {
     /// `NullStream` does. Fatal errors (cancel, budget) propagate.
     pub fn decode(&self, filters: &dyn StreamFilters, guard: &Guard) -> Result<Vec<u8>> {
         guard.check_now()?;
+        if self.chain.len() > MAX_FILTER_CHAIN_LEN {
+            return Err(PdfError::ResourceLimit(format!("stream filter chain longer than {MAX_FILTER_CHAIN_LEN}")));
+        }
         let max_output = guard.budget().max_bytes;
         let raw = self.raw();
         if self.chain.is_empty() && !self.decrypt_first {
             check_limit(raw.len(), max_output)?;
+            return Ok(raw.to_vec());
         }
-        let mut bytes = match &self.cipher {
-            Some(c) if self.decrypt_first => c.decryptor.decrypt_stream(c.num, c.generation, raw, None, self.embedded_file)?,
-            _ => raw.to_vec(),
+        let mut bytes: Cow<'_, [u8]> = match &self.cipher {
+            Some(c) if self.decrypt_first => {
+                let decrypted = c.decryptor.decrypt_stream(c.num, c.generation, raw, None, self.embedded_file)?;
+                check_limit(decrypted.len(), max_output)?;
+                Cow::Owned(decrypted)
+            }
+            _ => Cow::Borrowed(raw),
         };
-        if self.decrypt_first || self.chain.is_empty() {
-            check_limit(bytes.len(), max_output)?;
-        }
         if self.chain.is_empty() {
-            return Ok(bytes);
+            check_limit(bytes.len(), max_output)?;
+            return Ok(bytes.into_owned());
         }
         if raw.is_empty() {
             tracing::warn!("Empty \"{}\" stream.", self.chain[0].name);
@@ -232,26 +242,28 @@ impl PdfStream {
                     continue;
                 };
                 let name = spec.params.as_ref().and_then(|p| p.get_raw("Name")).and_then(Obj::as_name).unwrap_or("Identity");
-                bytes = match c.decryptor.decrypt_stream(c.num, c.generation, &bytes, Some(name), self.embedded_file) {
-                    Ok(bytes) => bytes,
+                let decrypted = match c.decryptor.decrypt_stream(c.num, c.generation, &bytes, Some(name), self.embedded_file) {
+                    Ok(out) => out,
                     Err(e) if e.is_fatal() => return Err(e),
                     Err(e) => {
                         tracing::warn!("Invalid stream: \"{e}\"");
                         return Ok(Vec::new());
                     }
                 };
-                check_limit(bytes.len(), max_output)?;
+                check_limit(decrypted.len(), max_output)?;
+                bytes = Cow::Owned(decrypted);
                 continue;
             }
             let length = if i == 0 { Some(raw.len()) } else { None };
             match filters.decode(&spec.name, &bytes, spec.params.as_deref(), length, max_output) {
                 Ok(Some(out)) => {
-                    if out.len() > max_output {
-                        return Err(PdfError::ResourceLimit(format!("decoded stream longer than {max_output} bytes")));
-                    }
-                    bytes = out;
+                    check_limit(out.len(), max_output)?;
+                    bytes = Cow::Owned(out);
                 }
-                Ok(None) => tracing::warn!("Filter \"{}\" is not supported.", spec.name),
+                Ok(None) => {
+                    tracing::warn!("Filter \"{}\" is not supported.", spec.name);
+                    check_limit(bytes.len(), max_output)?;
+                }
                 Err(e) if e.is_fatal() => return Err(e),
                 Err(e) => {
                     tracing::warn!("Invalid stream: \"{e}\"");
@@ -261,10 +273,48 @@ impl PdfStream {
             check_limit(bytes.len(), max_output)?;
         }
         check_limit(bytes.len(), max_output)?;
-        Ok(bytes)
+        Ok(bytes.into_owned())
     }
 }
 
 fn check_limit(length: usize, limit: usize) -> Result<()> {
     if length > limit { Err(PdfError::ResourceLimit(format!("decoded stream longer than {limit} bytes"))) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec_glue::CodecFilters;
+    use crate::error::Budget;
+
+    #[test]
+    fn excessive_filter_chain_is_rejected_fail_closed() {
+        let chain = vec![FilterSpec { name: "FlateDecode".to_owned(), params: None }; MAX_FILTER_CHAIN_LEN + 1];
+        let raw = ByteStream::from_vec(b"abc".to_vec());
+        let stream = PdfStream::new(Arc::new(Dict::new()), &raw, chain, None, false, false);
+        let guard = Guard::new(None, Budget::default());
+        let err = stream.decode(&CodecFilters, &guard).expect_err("chain above limit must fail");
+        assert!(matches!(err, PdfError::ResourceLimit(_)), "expected ResourceLimit, got {err:?}");
+    }
+
+    #[test]
+    fn oversized_raw_stream_with_unsupported_filter_is_rejected_without_bypassing_budget() {
+        let chain = vec![FilterSpec { name: "UnknownFutureFilter".to_owned(), params: None }];
+        let raw = ByteStream::from_vec(vec![b'x'; 256]);
+        let stream = PdfStream::new(Arc::new(Dict::new()), &raw, chain, None, false, false);
+        let guard = Guard::new(None, Budget { max_bytes: 64, ..Budget::default() });
+        let err = stream.decode(&CodecFilters, &guard).expect_err("oversized passthrough stream must fail");
+        assert!(matches!(err, PdfError::ResourceLimit(_)), "expected ResourceLimit, got {err:?}");
+    }
+
+    #[test]
+    fn shrinking_filter_whose_raw_exceeds_budget_still_decodes_when_output_fits() {
+        let chain = vec![FilterSpec { name: "ASCIIHexDecode".to_owned(), params: None }];
+        // 16 hex chars decode to 8 bytes; raw (16) > max_bytes (10) >= decoded (8).
+        let raw = ByteStream::from_vec(b"4142434445464748".to_vec());
+        let stream = PdfStream::new(Arc::new(Dict::new()), &raw, chain, None, false, false);
+        let guard = Guard::new(None, Budget { max_bytes: 10, ..Budget::default() });
+        let out = stream.decode(&CodecFilters, &guard).expect("decoded output fits budget");
+        assert_eq!(out, b"ABCDEFGH");
+    }
 }

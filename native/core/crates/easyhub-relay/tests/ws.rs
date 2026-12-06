@@ -166,7 +166,7 @@ async fn rust_target(max_payload: u64, close_timeout_ms: u64) -> Target {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     let log: Log = Arc::default();
-    let server = Arc::new(WebSocketServer::new(ServerOptions { max_payload, close_timeout: Duration::from_millis(close_timeout_ms) }));
+    let server = Arc::new(WebSocketServer::new(ServerOptions { close_timeout: Duration::from_millis(close_timeout_ms), ..ServerOptions::new(max_payload) }));
     let served = Arc::clone(&log);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -563,7 +563,7 @@ async fn a_hold_standing_when_the_close_frame_is_parsed_does_not_stop_the_close(
 
 #[tokio::test]
 async fn a_malformed_frame_on_a_closing_socket_ends_the_connection_and_frees_its_slot() {
-    let session = open_session(ServerOptions { max_payload: 1024, close_timeout: Duration::from_millis(300) }, upgrade(), |_| {}).await;
+    let session = open_session(ServerOptions { close_timeout: Duration::from_millis(300), ..ServerOptions::new(1024) }, upgrade(), |_| {}).await;
     let Session { mut client, ws, mut events, server, answer } = session;
     assert!(answer.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     assert!(answer.contains(&format!("Sec-WebSocket-Accept: {SAMPLE_ACCEPT}\r\n")));
@@ -981,4 +981,102 @@ async fn a_standard_websocket_client_exchanges_text_binary_ping_and_close_with_t
             "Close(Some(CloseFrame { code: Normal, reason: Utf8Bytes(b\"done\") }))".to_owned(),
         ]
     );
+}
+
+#[tokio::test]
+async fn outbound_byte_ceiling_destroys_stalled_socket_and_fails_overflow_send() {
+    let options = ServerOptions { max_outbound_bytes: 2 * 1024 * 1024, ..ServerOptions::new(1024) };
+    let session = open_session(options, upgrade(), |_| {}).await;
+    let Session { client: _stalled_client, ws, mut events, server: _server, .. } = session;
+    let reader = tokio::spawn(async move {
+        let mut last = None;
+        while let Some(ev) = events.next().await {
+            last = Some(ev);
+        }
+        last
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Queue 1 MiB frames against a non-reading peer until the 2 MiB ceiling trips.
+    let mut overflow_tx = Some(tx);
+    for i in 0..8 {
+        let cb: Option<easyhub_relay::ws::FlushCallback> = if i == 7 {
+            let tx = overflow_tx.take().expect("once");
+            Some(Box::new(move |res| {
+                let _ = tx.send(res);
+            }))
+        } else {
+            None
+        };
+        ws.send_text("a".repeat(1024 * 1024), cb);
+    }
+    let result = timeout(Duration::from_secs(5), rx).await.expect("overflow callback ran").expect("channel");
+    assert!(result.is_err(), "overflow send must fail closed");
+    let last = timeout(Duration::from_secs(5), reader).await.expect("reader finished").expect("join");
+    assert!(matches!(last, Some(WsEvent::Close { code: 1006, .. })), "stalled socket closes with 1006, got {last:?}");
+}
+
+#[tokio::test]
+async fn outbound_frame_ceiling_destroys_stalled_socket_and_fails_overflow_send() {
+    let options = ServerOptions { max_outbound_frames: 4, ..ServerOptions::new(1024) };
+    let session = open_session(options, upgrade(), |_| {}).await;
+    let Session { client: _stalled_client, ws, mut events, server: _server, .. } = session;
+    let reader = tokio::spawn(async move {
+        let mut last = None;
+        while let Some(ev) = events.next().await {
+            last = Some(ev);
+        }
+        last
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Fill kernel buffer with 1 MiB frames first so subsequent frames stay queued in the socket.
+    for _ in 0..4 {
+        ws.send_text("b".repeat(1024 * 1024), None);
+    }
+    ws.send_text(
+        "overflow",
+        Some(Box::new(move |res| {
+            let _ = tx.send(res);
+        })),
+    );
+    let result = timeout(Duration::from_secs(5), rx).await.expect("overflow callback ran").expect("channel");
+    assert!(result.is_err(), "frame-count overflow send must fail closed");
+    let last = timeout(Duration::from_secs(5), reader).await.expect("reader finished").expect("join");
+    assert!(matches!(last, Some(WsEvent::Close { code: 1006, .. })), "stalled socket closes with 1006, got {last:?}");
+}
+
+#[tokio::test]
+async fn stalled_peer_ping_flood_does_not_grow_outbound_queue_unboundedly() {
+    let session = open_session(ServerOptions::new(1024), upgrade(), |_| {}).await;
+    let Session { mut client, ws, mut events, server: _server, .. } = session;
+    // Saturate the transport write buffer so auto-pongs queue in memory.
+    for _ in 0..16 {
+        ws.send_text("z".repeat(1024 * 1024), None);
+    }
+    let baseline = ws.buffered_amount();
+    let ping_count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&ping_count);
+    let reader = tokio::spawn(async move {
+        while let Some(ev) = events.next().await {
+            if matches!(ev, WsEvent::Ping(_)) {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    // Send 200 masked 100-byte Ping frames without reading any server output.
+    let ping = frame(0x89, &[b'p'; 100], true);
+    let mut batch = Vec::with_capacity(ping.len() * 200);
+    for _ in 0..200 {
+        batch.extend_from_slice(&ping);
+    }
+    client.write_all(&batch).await.expect("write pings");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ping_count.load(Ordering::SeqCst) < 200 {
+        assert!(Instant::now() < deadline, "all pings should be processed");
+        sleep(Duration::from_millis(20)).await;
+    }
+    // Auto-pongs are capped at 64 frames (~102 bytes each), well under 200 * 102 bytes.
+    let growth = ws.buffered_amount().saturating_sub(baseline);
+    assert!(growth <= 64 * 102, "auto-pong backlog must stay bounded, grew by {growth} bytes");
+    ws.terminate();
+    let _ = timeout(Duration::from_secs(5), reader).await;
 }

@@ -23,11 +23,46 @@ use super::codec::{FrameError, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT, R
 const READ_CHUNK: usize = 64 * 1024;
 /// A frame up to this size is written as one buffer (header and payload), as a corked pair of writes leaves it.
 const COALESCE_LIMIT: usize = 64 * 1024;
+// WHY: hard outbound byte ceiling per socket above relay MAX_INFLIGHT_BYTES (128 MiB) + MAX_WS_PAYLOAD_BYTES (68 MiB) to stop slow-reader OOM.
+pub const DEFAULT_MAX_OUTBOUND_BYTES: usize = 256 * 1024 * 1024;
+// WHY: hard outbound queued frame ceiling per socket so tiny-frame floods cannot grow the writer queue unboundedly.
+pub const DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
+// WHY: caps queued automatic Pong responses per RFC 6455 §5.5.2 when a peer floods Ping frames without draining writes.
+const MAX_PENDING_AUTO_PONGS: usize = 64;
 
 const HOLD_PAUSE: u8 = 1;
 const HOLD_UPLINK: u8 = 2;
 const HOLD_INGRESS: u8 = 4;
 const HOLD_START: u8 = 8;
+
+fn try_reserve_count(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn try_reserve_bytes(counter: &AtomicUsize, add: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = current.checked_add(add) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -191,6 +226,7 @@ enum Out {
         head_len: usize,
         payload: Bytes,
         on_flushed: Option<FlushCallback>,
+        is_auto_pong: bool,
     },
     /// `socket.end()`: close the write side once everything before it was written.
     End,
@@ -210,6 +246,10 @@ struct Core {
 struct Inner {
     ready: AtomicU8,
     buffered: AtomicUsize,
+    queued_frames: AtomicUsize,
+    pending_auto_pongs: AtomicUsize,
+    max_outbound_bytes: usize,
+    max_outbound_frames: usize,
     gate: Gate,
     out: mpsc::UnboundedSender<Out>,
     destroy: watch::Sender<bool>,
@@ -258,21 +298,36 @@ impl Inner {
         Self::fail_later(callback, SendError::NotOpen(self.ready()));
     }
 
-    fn enqueue(&self, opcode: u8, payload: Bytes, on_flushed: Option<FlushCallback>) {
+    fn enqueue(&self, opcode: u8, payload: Bytes, on_flushed: Option<FlushCallback>, is_auto_pong: bool) -> bool {
         let (head, head_len) = frame_header(opcode, true, payload.len());
         let size = head_len + payload.len();
-        self.buffered.fetch_add(size, Ordering::SeqCst);
-        if let Err(mpsc::error::SendError(item)) = self.out.send(Out::Frame { head, head_len, payload, on_flushed }) {
+        if !try_reserve_count(&self.queued_frames, self.max_outbound_frames) {
+            self.set_ready(ReadyState::Closing);
+            self.destroy();
+            Self::fail_later(on_flushed, SendError::Destroyed);
+            return false;
+        }
+        if !try_reserve_bytes(&self.buffered, size, self.max_outbound_bytes) {
+            self.queued_frames.fetch_sub(1, Ordering::SeqCst);
+            self.set_ready(ReadyState::Closing);
+            self.destroy();
+            Self::fail_later(on_flushed, SendError::Destroyed);
+            return false;
+        }
+        if let Err(mpsc::error::SendError(item)) = self.out.send(Out::Frame { head, head_len, payload, on_flushed, is_auto_pong }) {
+            self.queued_frames.fetch_sub(1, Ordering::SeqCst);
             self.buffered.fetch_sub(size, Ordering::SeqCst);
             if let Out::Frame { on_flushed, .. } = item {
                 Self::fail_later(on_flushed, SendError::Destroyed);
             }
+            return false;
         }
+        true
     }
 
     fn send_frame(&self, opcode: u8, payload: Bytes, callback: Option<FlushCallback>) {
         if self.ready() == ReadyState::Open {
-            self.enqueue(opcode, payload, callback);
+            self.enqueue(opcode, payload, callback, false);
         } else {
             self.send_after_close(payload.len(), callback);
         }
@@ -286,7 +341,7 @@ impl Inner {
         if data.len() > 125 {
             return Err(FrameError::ControlTooLong);
         }
-        self.enqueue(opcode, data, callback);
+        self.enqueue(opcode, data, callback, false);
         Ok(())
     }
 
@@ -323,6 +378,7 @@ impl Inner {
                     socket.end();
                 }
             })),
+            false,
         );
         self.set_ready(ReadyState::Closing);
         let socket = Arc::clone(self);
@@ -359,8 +415,12 @@ impl Inner {
                 self.emit(WsEvent::Message { data, is_binary: binary });
             }
             ReceiverEvent::Ping(data) => {
-                if self.auto_pong {
-                    self.send_frame(OP_PONG, data.clone(), None);
+                if self.auto_pong
+                    && self.ready() == ReadyState::Open
+                    && try_reserve_count(&self.pending_auto_pongs, MAX_PENDING_AUTO_PONGS)
+                    && !self.enqueue(OP_PONG, data.clone(), None, true)
+                {
+                    self.pending_auto_pongs.fetch_sub(1, Ordering::SeqCst);
                 }
                 self.emit(WsEvent::Ping(data));
             }
@@ -439,13 +499,17 @@ async fn run_writer<W: AsyncWrite + Unpin>(mut write: W, mut queue: mpsc::Unboun
                 }
                 break;
             }
-            Out::Frame { head, head_len, payload, on_flushed } => {
+            Out::Frame { head, head_len, payload, on_flushed, is_auto_pong } => {
                 let size = head_len + payload.len();
                 let written = tokio::select! {
                     result = write_frame(&mut write, &head[..head_len], &payload) => result.is_ok(),
                     () = wait_true(&mut destroyed) => false,
                 };
+                inner.queued_frames.fetch_sub(1, Ordering::SeqCst);
                 inner.buffered.fetch_sub(size, Ordering::SeqCst);
+                if is_auto_pong {
+                    inner.pending_auto_pongs.fetch_sub(1, Ordering::SeqCst);
+                }
                 if let Some(callback) = on_flushed {
                     callback(if written { Ok(()) } else { Err(SendError::Destroyed) });
                 }
@@ -459,8 +523,12 @@ async fn run_writer<W: AsyncWrite + Unpin>(mut write: W, mut queue: mpsc::Unboun
     // Whatever is still queued fails, as writes to a destroyed stream do.
     queue.close();
     while let Ok(item) = queue.try_recv() {
-        if let Out::Frame { head_len, payload, on_flushed, .. } = item {
+        if let Out::Frame { head_len, payload, on_flushed, is_auto_pong, .. } = item {
+            inner.queued_frames.fetch_sub(1, Ordering::SeqCst);
             inner.buffered.fetch_sub(head_len + payload.len(), Ordering::SeqCst);
+            if is_auto_pong {
+                inner.pending_auto_pongs.fetch_sub(1, Ordering::SeqCst);
+            }
             if let Some(callback) = on_flushed {
                 callback(Err(SendError::Destroyed));
             }
@@ -565,6 +633,8 @@ pub(super) struct SocketConfig {
     pub max_payload: u64,
     pub close_timeout: Duration,
     pub auto_pong: bool,
+    pub max_outbound_bytes: usize,
+    pub max_outbound_frames: usize,
 }
 
 /// Start the tasks of a connection whose 101 answer was written. `head` is what the HTTP layer had read past the request.
@@ -578,6 +648,10 @@ pub(super) fn spawn<S: Transport>(io: S, head: Bytes, config: &SocketConfig, on_
     let inner = Arc::new(Inner {
         ready: AtomicU8::new(ReadyState::Open as u8),
         buffered: AtomicUsize::new(0),
+        queued_frames: AtomicUsize::new(0),
+        pending_auto_pongs: AtomicUsize::new(0),
+        max_outbound_bytes: config.max_outbound_bytes,
+        max_outbound_frames: config.max_outbound_frames,
         // Reading starts when the owner first takes an event, so a tap installed right after the upgrade sees every byte.
         gate: Gate::new(HOLD_START),
         out,
