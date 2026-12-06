@@ -354,6 +354,7 @@ mod tests {
         assert_eq!(parsed.framing, Framing::Length(4));
         assert_eq!(parsed.head_len, "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n".len());
         assert_eq!(head("POST /p HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n").framing, Framing::Chunked);
+        assert_eq!(head("POST /p HTTP/1.1\r\nTransfer-Encoding: \tChunked \r\n\r\n").framing, Framing::Chunked);
         assert_eq!(head("GET / HTTP/1.1\r\n\r\n").framing, Framing::None);
     }
 
@@ -383,9 +384,12 @@ mod tests {
             "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: \x0bchunked\r\n\r\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: \r\n\r\n",
             "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n",
             "GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n",
             "GET / HTTP/2.0\r\n\r\n",

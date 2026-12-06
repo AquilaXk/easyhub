@@ -31,6 +31,8 @@ const MAX_LANGUAGES: usize = 16;
 /// Pinned lowercase hex SHA-256 digests of `.traineddata.gz` archives fetched from the default CDN.
 /// Languages without a pinned digest are refused fail-closed when `lang_path` is `None`.
 pub const LANGUAGE_SHA256: &[(&str, &str)] = &[];
+// WHY: default CDN root for pinned `@tesseract.js-data` language archives when no custom `lang_path` is supplied.
+const DEFAULT_LANGUAGE_CDN_BASE: &str = "https://cdn.jsdelivr.net/npm/@tesseract.js-data";
 
 /// How a release asset is packed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +106,7 @@ async fn download_with_limits(url: &str, timeout: Duration, max_bytes: u64) -> R
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| format_reqwest_error(url, &error))? {
-        if (body.len() + chunk.len()) as u64 > max_bytes {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
             return Err(format!("OCR download from {url} exceeds the size limit ({max_bytes} bytes)"));
         }
         body.extend_from_slice(&chunk);
@@ -252,15 +254,18 @@ fn publish_unpacked<P: WriteProof>(proof: &P, stage: &Path, publish: &Path, prog
     result
 }
 
-/// The languages of `languages` (`eng+kor`), each once.
-fn language_names(languages: &str) -> Vec<&str> {
-    let mut names: Vec<&str> = Vec::new();
+/// The languages of `languages` (`eng+kor`), each once, failing closed as soon as distinct names exceed `max_languages`.
+fn language_names_bounded(languages: &str, max_languages: usize) -> Result<Vec<&str>, String> {
+    let mut names: Vec<&str> = Vec::with_capacity(max_languages.min(16));
     for name in languages.split('+') {
         if !names.contains(&name) {
+            if names.len() >= max_languages {
+                return Err(format!("Too many OCR languages requested (> {max_languages})"));
+            }
             names.push(name);
         }
     }
-    names
+    Ok(names)
 }
 
 /// A language name is what the engine names its data files by: letters, digits and underscores.
@@ -272,33 +277,59 @@ fn is_url(base: &str) -> bool {
     base.starts_with("http://") || base.starts_with("https://")
 }
 
-/// The decompressed data of one language: from the CDN (or the URL `lang_path` names) or from a local folder.
-async fn fetch_language(lanes: &LaneTokens, name: &str, lang_path: Option<&str>, cancel: &CancellationToken) -> Result<Vec<u8>, String> {
-    fetch_language_with_pins(lanes, name, lang_path, LANGUAGE_SHA256, MAX_UNPACKED_BYTES, cancel).await
+struct LanguageFetchConfig<'a> {
+    cdn_base: &'a str,
+    pins: &'a [(&'a str, &'a str)],
+    max_download: u64,
+    max_unpacked: u64,
 }
 
-async fn fetch_language_with_pins(
+/// The decompressed data of one language: from the CDN (or the URL `lang_path` names) or from a local folder.
+async fn fetch_language(lanes: &LaneTokens, name: &str, lang_path: Option<&str>, cancel: &CancellationToken) -> Result<Vec<u8>, String> {
+    let config =
+        LanguageFetchConfig { cdn_base: DEFAULT_LANGUAGE_CDN_BASE, pins: LANGUAGE_SHA256, max_download: MAX_DOWNLOAD_BYTES, max_unpacked: MAX_UNPACKED_BYTES };
+    fetch_language_with_config(lanes, name, lang_path, &config, cancel).await
+}
+
+async fn fetch_language_with_config(
     lanes: &LaneTokens,
     name: &str,
     lang_path: Option<&str>,
-    pins: &[(&str, &str)],
-    max_unpacked: u64,
+    config: &LanguageFetchConfig<'_>,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, String> {
-    let pinned_sha = pins.iter().find_map(|(lang, sha)| (*lang == name).then_some(*sha));
-    if lang_path.is_none() && pinned_sha.is_none() {
-        return Err(format!("OCR language '{name}' has no pinned SHA-256 checksum for CDN download"));
-    }
+    let expected_sha = if lang_path.is_none() {
+        let Some(sha) = config.pins.iter().find_map(|(lang, sha)| (*lang == name).then_some(*sha)) else {
+            return Err(format!("OCR language '{name}' has no pinned SHA-256 checksum for CDN download"));
+        };
+        Some(sha.to_ascii_lowercase())
+    } else {
+        None
+    };
     let file = format!("{name}.traineddata.gz");
+    let max_download = config.max_download;
+    let max_unpacked = config.max_unpacked;
     let data = match lang_path {
         Some(base) if !is_url(base) => {
             let path = Path::new(base).join(&file);
-            lane_job(lanes.durability_io, cancel, move |lane| easyhub_fsio::read(lane, &path)).await?.map_err(|error| error.to_string())?
+            let lang_name = name.to_owned();
+            lane_job(lanes.durability_io, cancel, move |lane| -> Result<Vec<u8>, String> {
+                let mut bytes = Vec::new();
+                easyhub_fsio::File::open(lane, &path)
+                    .and_then(|file| file.take(max_download.saturating_add(1)).read_to_end(&mut bytes))
+                    .map_err(|error| error.to_string())?;
+                if bytes.len() as u64 > max_download {
+                    return Err(format!("OCR language '{lang_name}' file exceeds size limit ({max_download} bytes)"));
+                }
+                Ok(bytes)
+            })
+            .await??
         }
-        Some(base) => download(&format!("{}/{file}", base.trim_end_matches('/'))).await?,
-        None => download(&format!("https://cdn.jsdelivr.net/npm/@tesseract.js-data/{name}/4.0.0_best_int/{file}")).await?,
+        Some(base) => download_with_limits(&format!("{}/{file}", base.trim_end_matches('/')), DOWNLOAD_TIMEOUT, max_download).await?,
+        None => {
+            download_with_limits(&format!("{}/{name}/4.0.0_best_int/{file}", config.cdn_base.trim_end_matches('/')), DOWNLOAD_TIMEOUT, max_download).await?
+        }
     };
-    let expected_sha = pinned_sha.map(str::to_ascii_lowercase);
     let lang_name = name.to_owned();
     lane_job(lanes.cpu_bulk, cancel, move |_| {
         if let Some(expected) = expected_sha {
@@ -349,10 +380,7 @@ pub async fn ensure_languages(
     lang_path: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let names = language_names(languages);
-    if names.len() > MAX_LANGUAGES {
-        return Err(format!("Too many OCR languages requested ({} > {MAX_LANGUAGES})", names.len()));
-    }
+    let names = language_names_bounded(languages, MAX_LANGUAGES)?;
     let folder = cache_path.to_path_buf();
     lane_job(lanes.durability_io, cancel, move |lane| easyhub_fsio::create_dir_all(lane, &folder)).await?.map_err(|error| error.to_string())?;
     let mut downloads = tokio::task::JoinSet::new();
@@ -464,29 +492,56 @@ mod tests {
         assert!(err.to_ascii_lowercase().contains("timed out"), "{err}");
         server.abort();
 
-        // 2. Unpinned default CDN language download fails closed without network access.
+        // 2. Default CDN path (lang_path == None): unpinned fails closed, SHA-256 mismatch fails closed, match succeeds, oversized gzip fails closed.
         let lanes = easyhub_rt::testing::tokens();
         let cancel = CancellationToken::new();
-        let err = fetch_language_with_pins(&lanes, "eng", None, &[], 1024, &cancel).await.unwrap_err();
+        let gz_bytes = gzip(b"traineddata");
+        let good_sha = hex(&Sha256::digest(&gz_bytes));
+        let bad_sha = "0".repeat(64);
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cdn");
+        let cdn_addr = cdn_listener.local_addr().expect("cdn addr");
+        let cdn_payload = gz_bytes.clone();
+        let cdn_server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = cdn_listener.accept().await else { break };
+                let body = cdn_payload.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 512];
+                    let _ = socket.read(&mut req).await;
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        let cdn_base = format!("http://{cdn_addr}");
+        let unpinned = LanguageFetchConfig { cdn_base: &cdn_base, pins: &[], max_download: 4096, max_unpacked: 1024 };
+        let err = fetch_language_with_config(&lanes, "eng", None, &unpinned, &cancel).await.unwrap_err();
         assert!(err.contains("no pinned SHA-256"), "{err}");
+        let bad_pin = LanguageFetchConfig { cdn_base: &cdn_base, pins: &[("eng", bad_sha.as_str())], max_download: 4096, max_unpacked: 1024 };
+        let err = fetch_language_with_config(&lanes, "eng", None, &bad_pin, &cancel).await.unwrap_err();
+        assert!(err.contains("does not match its pinned checksum"), "{err}");
+        let good_pin = LanguageFetchConfig { cdn_base: &cdn_base, pins: &[("eng", good_sha.as_str())], max_download: 4096, max_unpacked: 1024 };
+        let ok = fetch_language_with_config(&lanes, "eng", None, &good_pin, &cancel).await.expect("pinned CDN match");
+        assert_eq!(ok, b"traineddata");
+        let tiny_unpacked = LanguageFetchConfig { max_unpacked: 4, ..good_pin };
+        let err = fetch_language_with_config(&lanes, "eng", None, &tiny_unpacked, &cancel).await.unwrap_err();
+        assert!(err.contains("unpacked size exceeds limit"), "{err}");
+        cdn_server.abort();
 
-        // 3. Pinned SHA-256 mismatch fails closed, matching SHA-256 succeeds, oversized gzip fails closed.
+        // 3. Custom local lang_path is not blocked by CDN pins, and local file read is still size-bounded.
         let dir = PathBuf::from(easyhub_testkit::target_tmpdir!()).join("ocr-install-bounds");
         if easyhub_testkit::exists(&dir) {
             easyhub_testkit::remove_dir_all(&dir);
         }
         easyhub_testkit::create_dir_all(&dir);
-        let gz_bytes = gzip(b"traineddata");
-        let good_sha = hex(&Sha256::digest(&gz_bytes));
         easyhub_testkit::write(&dir.join("eng.traineddata.gz"), &gz_bytes);
         let dir_str = dir.to_string_lossy().into_owned();
-        let bad_sha = "0".repeat(64);
-        let err = fetch_language_with_pins(&lanes, "eng", Some(&dir_str), &[("eng", bad_sha.as_str())], 1024, &cancel).await.unwrap_err();
-        assert!(err.contains("does not match its pinned checksum"), "{err}");
-        let ok = fetch_language_with_pins(&lanes, "eng", Some(&dir_str), &[("eng", good_sha.as_str())], 1024, &cancel).await.expect("pinned match");
+        let ok = fetch_language_with_config(&lanes, "eng", Some(&dir_str), &bad_pin, &cancel).await.expect("custom local lang_path bypasses CDN pin");
         assert_eq!(ok, b"traineddata");
-        let err = fetch_language_with_pins(&lanes, "eng", Some(&dir_str), &[("eng", good_sha.as_str())], 4, &cancel).await.unwrap_err();
-        assert!(err.contains("unpacked size exceeds limit"), "{err}");
+        let tiny_download = LanguageFetchConfig { max_download: 4, ..unpinned };
+        let err = fetch_language_with_config(&lanes, "eng", Some(&dir_str), &tiny_download, &cancel).await.unwrap_err();
+        assert!(err.contains("exceeds size limit"), "{err}");
 
         // 4. Language count cap rejects > MAX_LANGUAGES.
         let too_many = (0..=MAX_LANGUAGES).map(|i| format!("l{i}")).collect::<Vec<_>>().join("+");

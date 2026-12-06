@@ -59,6 +59,9 @@ fn octal_checked(block: &[u8], start: usize, len: usize) -> Result<usize, Extrac
     if trimmed.is_empty() {
         return Ok(0);
     }
+    if !trimmed.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(ExtractError::Other(format!("invalid octal field in tar header: {trimmed:?}")));
+    }
     usize::from_str_radix(trimmed, 8).map_err(|_| ExtractError::Other(format!("invalid octal field in tar header: {trimmed:?}")))
 }
 
@@ -71,6 +74,8 @@ pub fn parse_ustar(buffer: &[u8]) -> Vec<TarEntry> {
 /// entry count cap, and total payload byte cap.
 pub fn parse_ustar_checked(buffer: &[u8], max_entries: usize, max_bytes: u64) -> Result<Vec<TarEntry>, ExtractError> {
     let mut entries = Vec::new();
+    let mut headers_seen: usize = 0;
+    let max_headers = max_entries.saturating_mul(3);
     let mut total_bytes: u64 = 0;
     let mut offset: usize = 0;
     let mut long_name = String::new();
@@ -78,6 +83,10 @@ pub fn parse_ustar_checked(buffer: &[u8], max_entries: usize, max_bytes: u64) ->
         let header = &buffer[offset..offset + TAR_BLOCK];
         if header.iter().all(|b| *b == 0) {
             break;
+        }
+        headers_seen += 1;
+        if headers_seen > max_headers {
+            return Err(ExtractError::Other(format!("archive exceeds tar header limit ({max_headers})")));
         }
         let name = field(header, 0, 100);
         let mode = octal_checked(header, 100, 8)? as u32;
@@ -393,10 +402,19 @@ mod tests {
 
     #[test]
     fn adversarial_ustar_gzip_and_zip_bounds_fail_closed() {
-        // Invalid octal size fails closed instead of silently becoming 0.
+        // Invalid or signed octal size fails closed instead of silently becoming 0 or accepting '+'.
         let mut bad_octal = tar_header("a.txt", 4, b'0');
         bad_octal[124..135].copy_from_slice(b"not_octal!!");
         assert!(parse_ustar_checked(&bad_octal, 16, 4096).is_err());
+
+        let mut signed_octal = tar_header("a.txt", 4, b'0');
+        signed_octal[124..135].copy_from_slice(b"        +10");
+        assert!(parse_ustar_checked(&signed_octal, 16, 4096).is_err());
+
+        // PAX/metadata header flood cannot bypass entry limits.
+        let pax_flood =
+            tar(&[("p1", b"", b'x'), ("p2", b"", b'x'), ("p3", b"", b'x'), ("p4", b"", b'x'), ("p5", b"", b'x'), ("p6", b"", b'x'), ("p7", b"", b'x')]);
+        assert!(parse_ustar_checked(&pax_flood, 2, 4096).is_err());
 
         // Truncated payload (declared size > buffer) fails closed.
         let truncated = tar_header("a.txt", 2048, b'0');

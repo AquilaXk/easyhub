@@ -514,6 +514,16 @@ mod tests {
         let err = Package::load_with_limits(&bomb, true, 10, 4 * 1024, 1024 * 1024).unwrap_err();
         assert!(err.contains("uncompressed size limit"), "{err}");
 
+        // Forged zip headers claiming uncompressed size 16 while the deflate stream expands to 64 KiB
+        // must still fail closed via the streaming take(entry_cap + 1) cap.
+        let mut forged = bomb.clone();
+        assert_eq!(&forged[0..4], b"PK\x03\x04");
+        forged[22..26].copy_from_slice(&16u32.to_le_bytes());
+        let cd = forged.windows(4).position(|w| w == b"PK\x01\x02").expect("central directory header");
+        forged[cd + 24..cd + 28].copy_from_slice(&16u32.to_le_bytes());
+        let err = Package::load_with_limits(&forged, true, 10, 4 * 1024, 1024 * 1024).unwrap_err();
+        assert!(err.contains("uncompressed size"), "{err}");
+
         // Multiple entries within per-entry cap whose sum exceeds total cap.
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..4 {

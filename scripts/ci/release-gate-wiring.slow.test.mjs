@@ -1569,6 +1569,7 @@ test('the core inputs cover every path outside native/core that a tracked core s
       '#[path = "../../../../../vendor/d.rs"] mod d;\nconst E: &[u8] = easyhub_testkit::fixture_bytes!("../../../../LICENSE");\n' +
       'fn f() { let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap(); }\n' +
       'fn g() { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..").join("docs").join("g.md"); }\n' +
+      'fn h() { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("../../../docs/h.md"); }\n' +
       `fn redos() { let _ = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../docs/r.md")${' '.repeat(20_000)}; }`,
     // every form an include path takes: concat! of the manifest directory, across lines, cfg_attr(path), a run-time concat!
     [`${crate}/src/catalog.rs`]:
@@ -1595,7 +1596,8 @@ test('the core inputs cover every path outside native/core that a tracked core s
     /reads LICENSE/,
     /tests\/b\.rs:5 reaches the repository root/,
     /tests\/b\.rs:6 reads docs\/g\.md/,
-    /tests\/b\.rs:7 reads docs\/r\.md/,
+    /tests\/b\.rs:7 reads docs\/h\.md/,
+    /tests\/b\.rs:8 reads docs\/r\.md/,
     /catalog\.rs:1 reads apps\/web\/catalog\.json/,
     /catalog\.rs:2 reads apps\/web\/split\.json/,
     /catalog\.rs:8 reads apps\/web\/win\.rs/,
@@ -1610,7 +1612,7 @@ test('the core inputs cover every path outside native/core that a tracked core s
       problems.some((problem) => wanted.test(problem)),
       `${wanted} in ${problems.join('; ')}`
     );
-  assert.ok(!problems.some((problem) => /comment\.txt|string\.txt/.test(problem)), problems.join('; '));
+  assert.ok(!problems.some((problem) => /comment\.txt|string\.txt|native\/docs\/h\.md/.test(problem)), problems.join('; '));
   // the daemon's embedded catalogs are a core input
   assert.ok(isCoreInput('apps/desktop/src/shared/native-ui-catalogs.json'));
   // and a reach to the repository root is accepted only with what it reads reviewed, inside the declared set

@@ -119,6 +119,7 @@ const REPO_LITERAL =
 function consumeJoinLiterals(line, start) {
   const parts = [];
   let pos = start;
+  let end = start;
   while (pos < line.length) {
     while (pos < line.length && /\s/.test(line[pos])) pos += 1;
     if (line[pos] === ')') {
@@ -130,8 +131,9 @@ function consumeJoinLiterals(line, start) {
     if (!step) break;
     parts.push(step[1]);
     pos = JOIN_CALL.lastIndex;
+    end = pos;
   }
-  return parts;
+  return { parts, end };
 }
 
 const crateDirOf = (file, manifests) => {
@@ -313,12 +315,14 @@ export function reachesOf(file, text, crate) {
       }
     }
     if (!joinsManifest || /include(?:_str|_bytes)?!|#\[path|fixture(?:_bytes|_const)?!|concat!/.test(line)) return;
+    let consumedUntil = 0;
     for (const match of line.matchAll(DOTDOT)) {
-      if (!inCode(match)) continue;
+      if (match.index < consumedUntil || !inCode(match)) continue;
       const ups = match[1].split('/').filter((part) => part === '..').length;
       let path = posix.normalize(posix.join(crate, match[1]));
-      for (const literalPart of consumeJoinLiterals(line, match.index + match[0].length))
-        path = posix.normalize(posix.join(path, literalPart));
+      const joined = consumeJoinLiterals(line, match.index + match[0].length);
+      consumedUntil = joined.end;
+      for (const literalPart of joined.parts) path = posix.normalize(posix.join(path, literalPart));
       const ownBase = /CARGO_MANIFEST_DIR|manifest_dir|crate_dir/.test(line) || file.endsWith('/build.rs');
       if (path === '.' || path === '..' || path.startsWith('../')) reaches.push({ ...at, review: 'root' });
       else if (outside(path) || ownBase || ups < 2) reaches.push({ ...at, path });

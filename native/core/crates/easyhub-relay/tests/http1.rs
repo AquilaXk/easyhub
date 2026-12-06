@@ -627,6 +627,40 @@ async fn an_upgrade_request_is_handed_over_with_the_bytes_that_followed_its_head
 }
 
 #[tokio::test]
+async fn initial_headers_timeout_refuses_partial_head_with_408_and_does_not_shorten_keep_alive() {
+    let limits = Limits {
+        headers_timeout: Duration::from_millis(80),
+        keep_alive_timeout: Duration::from_millis(400),
+        keep_alive_buffer: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    let server = Server::start(0, None, Arc::new(EchoHandler::default()), limits).await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+
+    // Partial head before initial_deadline must still return 408 Request Timeout.
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial.write_all(b"GET /hello HTTP/1.1\r\nHost: h").await.unwrap();
+    let mut reply = Vec::new();
+    timeout(Duration::from_secs(2), partial.read_to_end(&mut reply)).await.expect("408 in time").unwrap();
+    let reply_text = latin1_text(&reply);
+    assert!(reply_text.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{reply_text}");
+
+    // After serving request #1 (served > 0), keep-alive idles beyond headers_timeout (80ms) and serves request #2.
+    let mut keep = TcpStream::connect(addr).await.unwrap();
+    keep.write_all(b"GET /hello HTTP/1.1\r\nHost: h\r\n\r\n").await.unwrap();
+    let mut buf = [0u8; 512];
+    let n1 = timeout(Duration::from_secs(2), keep.read(&mut buf)).await.expect("resp 1").unwrap();
+    assert!(latin1_text(&buf[..n1]).contains("hello"), "{}", latin1_text(&buf[..n1]));
+    sleep(Duration::from_millis(160)).await;
+    keep.write_all(b"GET /hello HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut second = Vec::new();
+    timeout(Duration::from_secs(2), keep.read_to_end(&mut second)).await.expect("resp 2").unwrap();
+    let second_text = latin1_text(&second);
+    assert!(second_text.starts_with("HTTP/1.1 200 OK\r\n") && second_text.contains("hello"), "{second_text}");
+    server.terminate_connections();
+}
+
+#[tokio::test]
 async fn the_request_headers_are_reported_lower_cased_with_repeats_joined_or_listed() {
     let (server, addr) = echo_server().await;
     let text =

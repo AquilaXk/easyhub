@@ -44,6 +44,8 @@ const MAX_OUTPUT_BYTES: usize = 5 * 1024 * 1024;
 /// tens of megabytes.
 const MIN_BINARY_BYTES: u64 = 1024 * 1024;
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+// WHY: prevents stalled OOXML validator downloads from hanging indefinitely without cancellation.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often a wait looks at the abort flag.
 const ABORT_POLL: Duration = Duration::from_millis(50);
@@ -506,7 +508,7 @@ fn on_runtime<T: Send, F: Future<Output = T> + Send>(future: F) -> Result<T> {
 
 /// Loopback hosts are reached directly, whatever proxy the environment names.
 fn client_for(url: &str) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().timeout(DOWNLOAD_TIMEOUT);
     let local = reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")))
@@ -531,7 +533,7 @@ async fn fetch_archive(url: &str, cancel: Option<&AtomicBool>) -> Result<Vec<u8>
     loop {
         let chunk = until_cancelled(Box::pin(response.chunk()), cancel).await?;
         let Some(chunk) = chunk.map_err(|error| ValidatorError(error.to_string()))? else { break };
-        if (archive.len() + chunk.len()) as u64 > MAX_ARCHIVE_BYTES {
+        if (archive.len() as u64).saturating_add(chunk.len() as u64) > MAX_ARCHIVE_BYTES {
             return fail("OOXML validator archive exceeds the download size limit");
         }
         archive.extend_from_slice(&chunk);
@@ -563,7 +565,7 @@ fn archive_entry_with_limits(archive: &[u8], wanted: &str, max_entries: usize, m
     let limited_gz = flate2::read::GzDecoder::new(archive).take(max_unpacked_archive.saturating_add(1));
     let mut tar = tar::Archive::new(limited_gz);
     let mut seen = 0usize;
-    {
+    let found: Result<Option<(Vec<u8>, u64)>> = (|| {
         let entries = tar.entries().map_err(|error| ValidatorError(error.to_string()))?;
         for entry in entries {
             seen += 1;
@@ -574,7 +576,8 @@ fn archive_entry_with_limits(archive: &[u8], wanted: &str, max_entries: usize, m
             if entry.path_bytes().as_ref() != wanted.as_bytes() {
                 continue;
             }
-            if entry.size() > max_binary_bytes {
+            let declared = entry.size();
+            if declared > max_binary_bytes {
                 return fail("OOXML validator binary exceeds unpacked size limit");
             }
             let mut body = Vec::new();
@@ -582,13 +585,18 @@ fn archive_entry_with_limits(archive: &[u8], wanted: &str, max_entries: usize, m
             if body.len() as u64 > max_binary_bytes {
                 return fail("OOXML validator binary exceeds unpacked size limit");
             }
-            return Ok(body);
+            return Ok(Some((body, declared)));
         }
-    }
+        Ok(None)
+    })();
     if tar.into_inner().limit() == 0 {
         return fail("OOXML validator archive exceeds unpacked size limit");
     }
-    fail(format!("OOXML validator archive is missing {wanted}"))
+    match found? {
+        Some((body, declared)) if body.len() as u64 == declared => Ok(body),
+        Some(_) => fail(format!("OOXML validator archive entry {wanted} is truncated")),
+        None => fail(format!("OOXML validator archive is missing {wanted}")),
+    }
 }
 
 // ---- The cache ---------------------------------------------------------------------------------------------------------
@@ -804,11 +812,20 @@ mod archive_bounds_tests {
     }
 
     #[test]
-    fn archive_entry_fails_closed_on_binary_size_and_entry_count() {
+    fn archive_entry_fails_closed_on_binary_size_archive_overflow_and_entry_count() {
         let payload = vec![b'x'; 4096];
         let oversized = tar_gz(&[("package/validator", &payload)]);
         let err = archive_entry_with_limits(&oversized, "package/validator", 16, 1024 * 1024, 1024).unwrap_err();
         assert!(err.0.contains("unpacked size limit"), "{err}");
+
+        // Archive cap hit mid-entry must fail closed instead of returning a truncated binary.
+        let err = archive_entry_with_limits(&oversized, "package/validator", 16, 2048, 8192).unwrap_err();
+        assert!(err.0.contains("archive exceeds unpacked size limit"), "{err}");
+
+        // Archive cap hit on a filler entry before wanted must report unpacked size limit.
+        let with_filler = tar_gz(&[("package/filler", &payload), ("package/validator", b"ok")]);
+        let err = archive_entry_with_limits(&with_filler, "package/validator", 16, 2048, 8192).unwrap_err();
+        assert!(err.0.contains("archive exceeds unpacked size limit"), "{err}");
 
         let many = tar_gz(&[("a", b"1"), ("b", b"2"), ("c", b"3"), ("package/validator", b"ok")]);
         let err = archive_entry_with_limits(&many, "package/validator", 2, 1024 * 1024, 1024).unwrap_err();
