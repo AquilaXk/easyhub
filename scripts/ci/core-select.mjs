@@ -326,8 +326,7 @@ const OWN_MACS = { macos_gate: 'easyhub-m4-build', macos_side: 'easyhub-m4-build
 // core-real's systems, with the target of the shipped easyhubd the release's call boots (release.yml `easyhubd`).
 const REAL = {
   linux: { runner: 'ubuntu-22.04', unix: true, target: 'x86_64-unknown-linux-gnu' },
-  // Always hosted: on easyhub-m4-build2 it could take the runner before release.yml's aarch64 easyhubd leg and deadlock
-  // waiting for its artifact.
+  // Always hosted: release macOS lanes (release.yml, server-cores-build.yml, mobile-ios.yml) run on GitHub-hosted runners.
   macos: { runner: 'macos-15', unix: true, target: 'aarch64-apple-darwin' },
   windows: { runner: 'windows-2022', unix: false, target: 'x86_64-pc-windows-msvc' },
 };

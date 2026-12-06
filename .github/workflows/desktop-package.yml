@@ -375,7 +375,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - name: Prepare macOS PATH and keychain search list
+      - name: Prepare macOS PATH
         if: inputs.platform == 'darwin'
         shell: bash
         run: |
@@ -383,25 +383,6 @@ jobs:
           # Added before setup-node so setup-node's architecture-matched Node stays ahead of Homebrew's arm64 node.
           if [ -d /opt/homebrew/bin ]; then
             echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          fi
-          root_certs=""
-          if [ -d "$ELECTRON_BUILDER_CACHE" ]; then
-            root_certs="$(cd "$ELECTRON_BUILDER_CACHE" && pwd -P)/electron-builder-root-certs.keychain"
-            if [ -e "$root_certs" ]; then
-              security delete-keychain "$root_certs" 2>/dev/null || true
-              rm -f "$root_certs"
-            fi
-          fi
-          keep=()
-          while IFS= read -r line; do
-            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
-            [ -n "$kc" ] || continue
-            [ -n "$root_certs" ] && [ "$kc" = "$root_certs" ] && continue
-            [ -e "$kc" ] || continue
-            keep+=("$kc")
-          done < <(security list-keychains -d user)
-          if [ "${#keep[@]}" -gt 0 ]; then
-            security list-keychains -d user -s "${keep[@]}"
           fi
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -687,48 +668,19 @@ jobs:
           unset MAC_CERTIFICATE_P12_BASE64 MAC_CERTIFICATE_PASSWORD APPLE_API_KEY_P8
           echo "signed=$signed" >> "$GITHUB_OUTPUT"
           npx --no-install electron-builder --${INPUT_TARGET} --${INPUT_ARCH} --publish never
-      - name: Clean up macOS signing material and keychain search list
+      - name: Clean up macOS signing material
         if: always() && inputs.platform == 'darwin'
         shell: bash
         run: |
           set -euo pipefail
           tmp_dir="$RUNNER_TEMP/app-builder-tmp"
-          tmp_real=""
           if [ -d "$tmp_dir" ]; then
-            tmp_real="$(cd "$tmp_dir" && pwd -P)"
             while IFS= read -r -d '' kc; do
               security delete-keychain "$kc" 2>/dev/null || true
             done < <(find "$tmp_dir" -type f \( -name '*.keychain' -o -name '*.keychain-db' \) -print0)
             rm -rf "$tmp_dir"
           fi
           rm -f "$RUNNER_TEMP"/AuthKey_*.p8
-          root_certs=""
-          if [ -d "$ELECTRON_BUILDER_CACHE" ]; then
-            root_certs="$(cd "$ELECTRON_BUILDER_CACHE" && pwd -P)/electron-builder-root-certs.keychain"
-            if [ -e "$root_certs" ]; then
-              security delete-keychain "$root_certs" 2>/dev/null || true
-              rm -f "$root_certs"
-            fi
-          fi
-          keep=()
-          while IFS= read -r line; do
-            kc="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
-            [ -n "$kc" ] || continue
-            [ -n "$root_certs" ] && [ "$kc" = "$root_certs" ] && continue
-            case "$kc" in
-              "$tmp_dir"/*) continue ;;
-            esac
-            if [ -n "$tmp_real" ]; then
-              case "$kc" in
-                "$tmp_real"/*) continue ;;
-              esac
-            fi
-            [ -e "$kc" ] || continue
-            keep+=("$kc")
-          done < <(security list-keychains -d user)
-          if [ "${#keep[@]}" -gt 0 ]; then
-            security list-keychains -d user -s "${keep[@]}"
-          fi
       # The package the release ships, for linux-desktop-verify to launch, update
       # and run in distro containers (packages_prebuilt) instead of building a
       # second, different package from the same commit.
