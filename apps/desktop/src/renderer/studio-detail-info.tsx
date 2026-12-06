@@ -138,7 +138,7 @@ export function StudioDetailPrompt({
         data-open={promptOpen ? 'true' : undefined}
         onClick={onTogglePrompt}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
+          if (!event.repeat && (event.key === 'Enter' || event.key === ' ')) {
             event.preventDefault();
             onTogglePrompt();
           }
@@ -191,7 +191,7 @@ export function StudioSearchSuggestions({ html }: { html: string }) {
       className="studio-detail-suggestions"
       onClick={openSuggestionLink}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') openSuggestionLink(event);
+        if (!event.repeat && event.key === 'Enter') openSuggestionLink(event);
       }}
     />
   );

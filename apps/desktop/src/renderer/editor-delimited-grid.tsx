@@ -220,7 +220,7 @@ function buildGridColumns({
             tabIndex={0}
             onClick={() => addRow()}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
+              if (!event.repeat && (event.key === 'Enter' || event.key === ' ')) {
                 event.preventDefault();
                 event.stopPropagation();
                 addRow();

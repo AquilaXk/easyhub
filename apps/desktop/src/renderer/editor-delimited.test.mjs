@@ -514,9 +514,7 @@ test('Ctrl+Z / Ctrl+Y in the grid step the model history and redraw the table', 
     const addRowControl = host.querySelector('.editor-table-add-row');
     assert.equal(addRowControl.getAttribute('role'), 'button');
     assert.equal(addRowControl.getAttribute('tabindex'), '0');
-    await act(async () =>
-      addRowControl.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
-    );
+    await act(async () => addRowControl.click());
     assert.equal(model.value, 'name,qty\napple,1\n,\n');
     assert.equal(rowCount(), before + 1);
     const undo = await press({ key: 'z', ctrlKey: true });
@@ -529,6 +527,19 @@ test('Ctrl+Z / Ctrl+Y in the grid step the model history and redraw the table', 
     assert.equal(model.value, 'name,qty\napple,1\n,\n', 'Ctrl+Shift+Z is redo, with nothing left to redo');
     await press({ key: 'z', metaKey: true });
     assert.equal(model.value, 'name,qty\napple,1\n');
+    await act(async () =>
+      host
+        .querySelector('.editor-table-add-row')
+        .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))
+    );
+    assert.equal(rowCount(), before, 'repeated Enter on Add row does not spam rows');
+    await act(async () =>
+      host
+        .querySelector('.editor-table-add-row')
+        .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    );
+    assert.equal(model.value, 'name,qty\napple,1\n,\n');
+    assert.equal(rowCount(), before + 1);
   } finally {
     await act(async () => root.unmount());
   }

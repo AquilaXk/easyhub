@@ -753,7 +753,7 @@ export function MarkdownLink({
         onKeyDown={
           explain
             ? (event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
+                if (!event.repeat && (event.key === 'Enter' || event.key === ' ')) {
                   event.preventDefault();
                   explain();
                 }
