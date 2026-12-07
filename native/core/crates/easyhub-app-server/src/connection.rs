@@ -84,6 +84,8 @@ pub(crate) struct Connection {
     pub(crate) sink: Arc<dyn ConnectionSink>,
     /// Cancelled when the connection closes: queued work is dropped, running work is told.
     pub(crate) cancel: CancellationToken,
+    /// Attenuation-only session permission ceiling; `None` inherits the connection's base permissions.
+    session_attenuation: Mutex<Option<easyhub_protocol::PermissionSet>>,
     /// The order this connection's `host/state/set` requests arrived in, kept while their blob references are expanded.
     pub(crate) state_order: Arc<crate::arrival_order::ArrivalOrder>,
     pub(crate) browser_dialog_order: Arc<crate::arrival_order::ArrivalOrder>,
@@ -140,6 +142,7 @@ impl Connection {
             replay_socket: NEXT_REPLAY_SOCKET.fetch_add(1, Ordering::Relaxed),
             sink,
             cancel: CancellationToken::new(),
+            session_attenuation: Mutex::new(None),
             state_order: Default::default(),
             browser_dialog_order: Default::default(),
             session: OnceLock::new(),
@@ -152,6 +155,36 @@ impl Connection {
 
     pub(crate) fn session(&self) -> Option<&Session> {
         self.session.get()
+    }
+
+    /// Computes effective permissions as `base & session_attenuation` (fail-closed when `base` is `None`).
+    pub(crate) fn attenuated_permissions(&self, base: Option<easyhub_protocol::PermissionSet>) -> Option<easyhub_protocol::PermissionSet> {
+        let base = base?;
+        let atten = *lock(&self.session_attenuation);
+        Some(match atten {
+            Some(narrow) => base.intersection(narrow),
+            None => base,
+        })
+    }
+
+    /// Attenuation-only narrowing for this connection's session. Rejects widening or requesting
+    /// permissions outside the current effective ceiling without mutating state.
+    pub(crate) fn attenuate_permissions(
+        &self,
+        base: Option<easyhub_protocol::PermissionSet>,
+        requested: easyhub_protocol::PermissionSet,
+    ) -> Result<easyhub_protocol::PermissionSet, easyhub_protocol::PermissionEscalationError> {
+        let mut guard = lock(&self.session_attenuation);
+        let current = match base {
+            Some(base) => match *guard {
+                Some(narrow) => base.intersection(narrow),
+                None => base,
+            },
+            None => easyhub_protocol::PermissionSet::EMPTY,
+        };
+        let narrowed = current.attenuate(requested)?;
+        *guard = Some(narrowed);
+        Ok(narrowed)
     }
 
     /// The initialize latch: the first caller wins.

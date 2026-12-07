@@ -216,6 +216,10 @@ pub type ConnectionLog = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub type WindowOf = Arc<dyn Fn(ConnectionId) -> Option<WindowScope> + Send + Sync>;
 
+/// Resolves the live base semantic [`easyhub_protocol::PermissionSet`] for a registered connection.
+/// Returning `None` fails closed and denies all non-handshake RPCs for that connection.
+pub type PermissionsOf = Arc<dyn Fn(ConnectionId) -> Option<easyhub_protocol::PermissionSet> + Send + Sync>;
+
 /// The server: shared by every connection.
 #[derive(Clone)]
 pub struct AppServer {
@@ -234,6 +238,7 @@ impl AppServer {
                 outgoing,
                 origin_of,
                 window_of: OnceLock::new(),
+                permissions_of: OnceLock::new(),
                 connection_log: OnceLock::new(),
                 config,
                 queues: KeyedQueues::new(),
@@ -255,6 +260,24 @@ impl AppServer {
     /// The second call is refused and hands its argument back.
     pub fn set_window_of(&self, window_of: WindowOf) -> Result<(), WindowOf> {
         self.shared.window_of.set(window_of)
+    }
+
+    /// Installs the per-connection semantic permission resolver; set once before accepting connections.
+    /// When installed, returning `None` fails closed and denies all non-handshake RPCs.
+    pub fn set_permissions_of(&self, permissions_of: PermissionsOf) -> Result<(), PermissionsOf> {
+        self.shared.permissions_of.set(permissions_of)
+    }
+
+    /// Attenuation-only narrowing of a live connection's session permissions.
+    pub fn attenuate_connection(
+        &self,
+        id: ConnectionId,
+        requested: easyhub_protocol::PermissionSet,
+    ) -> Result<easyhub_protocol::PermissionSet, easyhub_protocol::PermissionEscalationError> {
+        let Some(conn) = self.shared.outgoing.connection(id) else {
+            return easyhub_protocol::PermissionSet::EMPTY.attenuate(requested);
+        };
+        conn.attenuate_permissions(self.shared.base_permissions(id), requested)
     }
 
     /// Where the connection open/close lines go (the daemon log); set once. A server without it logs nothing.
@@ -345,6 +368,19 @@ impl ConnectionHandle {
     pub fn opted_out(&self, method: &str) -> bool {
         self.conn.session().is_some_and(|session| session.opt_out_notification_methods.contains(method))
     }
+
+    /// Effective semantic permissions currently held by this connection (base & session attenuation).
+    pub fn effective_permissions(&self) -> Option<easyhub_protocol::PermissionSet> {
+        self.shared.effective_permissions(&self.conn)
+    }
+
+    /// Attenuation-only narrowing of this connection's session permissions.
+    pub fn attenuate_permissions(
+        &self,
+        requested: easyhub_protocol::PermissionSet,
+    ) -> Result<easyhub_protocol::PermissionSet, easyhub_protocol::PermissionEscalationError> {
+        self.conn.attenuate_permissions(self.shared.base_permissions(self.conn.id), requested)
+    }
 }
 
 impl Drop for ConnectionHandle {
@@ -366,6 +402,8 @@ pub(crate) struct Shared {
     origin_of: OriginOf,
     /// Set once by the composition; a server without it has no window connections.
     window_of: OnceLock<WindowOf>,
+    /// Set once by the composition; absent defaults to full permissions for local/legacy compatibility.
+    permissions_of: OnceLock<PermissionsOf>,
     connection_log: OnceLock<ConnectionLog>,
     config: ServerConfig,
     lifecycle: watch::Receiver<CoreState>,
@@ -480,6 +518,11 @@ impl Shared {
             self.reject_core(conn, &id, &denied);
             return Inbound::Continue;
         }
+        if !self.authorize_request(conn, spec.method, request.params.as_ref()) {
+            let denied = CoreError::PermissionDenied { method: spec.method.into(), origin };
+            self.reject_core(conn, &id, &denied);
+            return Inbound::Continue;
+        }
         if let Err(error) = self.lifecycle_gate(spec) {
             self.reject_core(conn, &id, &error);
             return Inbound::Continue;
@@ -574,6 +617,39 @@ impl Shared {
     /// The desktop window `id` is the socket of.
     fn window(&self, id: ConnectionId) -> Option<WindowScope> {
         self.window_of.get().and_then(|window_of| window_of(id))
+    }
+
+    fn base_permissions(&self, id: ConnectionId) -> Option<easyhub_protocol::PermissionSet> {
+        match self.permissions_of.get() {
+            Some(resolver) => resolver(id),
+            None => Some(easyhub_protocol::PermissionSet::ALL),
+        }
+    }
+
+    fn effective_permissions(&self, conn: &Connection) -> Option<easyhub_protocol::PermissionSet> {
+        conn.attenuated_permissions(self.base_permissions(conn.id))
+    }
+
+    fn authorize_request(&self, conn: &Connection, method: &str, params: Option<&Value>) -> bool {
+        let requirement = crate::permissions::required_method_permission(method, params);
+        if matches!(requirement, crate::permissions::MethodPermission::Handshake | crate::permissions::MethodPermission::AlwaysAllowed) {
+            return true;
+        }
+        let Some(granted) = self.effective_permissions(conn) else {
+            return false;
+        };
+        crate::permissions::is_authorized(granted, requirement)
+    }
+
+    fn authorize_notification(&self, conn: &Connection, method: &str) -> bool {
+        let requirement = crate::permissions::required_notification_permission(method);
+        if matches!(requirement, crate::permissions::MethodPermission::Handshake | crate::permissions::MethodPermission::AlwaysAllowed) {
+            return true;
+        }
+        let Some(granted) = self.effective_permissions(conn) else {
+            return false;
+        };
+        crate::permissions::is_authorized(granted, requirement)
     }
 
     /// The context of a call `conn` makes: its origin, its window and whether it is the host claimant.
@@ -1169,6 +1245,15 @@ impl Shared {
         let Some(origin) = (self.origin_of)(conn.id) else {
             return;
         };
+        if !self.effective_permissions(conn).is_some_and(|perms| perms.contains(easyhub_protocol::DaemonPermission::WorkspaceWrite)) {
+            let denied = CoreError::PermissionDenied { method: method.as_str().into(), origin };
+            let error = match crate::relay_answer::RelayAnswer::stored(Some(origin)) {
+                Some(answer) => answer.error(denied),
+                None => denied,
+            };
+            let _ = conn.sink.send_control(error_notification_frame(&error_data(&error)));
+            return;
+        }
         let client = &session.client;
         let decision = Decision {
             request,
@@ -1212,6 +1297,9 @@ impl Shared {
             return Inbound::Continue;
         };
         if spec.method == "initialized" {
+            return Inbound::Continue;
+        }
+        if !self.authorize_notification(conn, spec.method) {
             return Inbound::Continue;
         }
         // A paired phone does not claim an agent terminal reveal: it is shown on a desktop window only.

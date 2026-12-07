@@ -228,3 +228,117 @@ async fn a_phone_is_a_relay_connection_and_methods_outside_that_origin_are_refus
     let listed: Value = serde_json::from_str(&phone.recv().await).unwrap();
     assert!(listed.get("result").is_some(), "{listed}");
 }
+
+/// End-to-end P0-2 test: `AccessPolicyStore` + `DeviceRegistry` + `AppServer::set_permissions_of`
+/// enforces least-privilege semantic scopes over the real relay transport, blocks out-of-scope
+/// methods and privilege escalation, and reflects live credential revocation immediately.
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_relay_device_from_one_time_invite_is_enforced_fail_closed_end_to_end() {
+    use easyhub_remote::access::{AccessError, AccessPolicyStore, CredentialKind, DaemonPermission, MintInviteRequest, PermissionSet, PrincipalKind};
+
+    easyhub_rt::testing::tokens();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let policy = Arc::new(AccessPolicyStore::new(&path));
+    let ro_perms: PermissionSet = [DaemonPermission::WorkspaceRead].into_iter().collect();
+
+    // Mint a one-time expiring invite for a read-only device and redeem it under CRED.
+    let (_invite, token) = {
+        let policy = Arc::clone(&policy);
+        on_lane(move |lane| {
+            policy
+                .mint_invite(
+                    lane,
+                    PermissionSet::ALL,
+                    MintInviteRequest {
+                        principal_id: None,
+                        principal_kind: PrincipalKind::Device,
+                        label: "ReadOnly Phone".into(),
+                        permissions: ro_perms,
+                        ttl_ms: 60_000,
+                    },
+                    10_000,
+                )
+                .unwrap()
+        })
+    };
+    {
+        let policy = Arc::clone(&policy);
+        let token_once = token.clone();
+        on_lane(move |lane| {
+            policy.redeem_invite(lane, &token_once, 11_000, CredentialKind::PairedDevice, Some(CRED.to_owned()), None).unwrap();
+            // Second redemption of the same one-time token fails closed.
+            assert_eq!(
+                policy.redeem_invite(lane, &token_once, 11_001, CredentialKind::PairedDevice, Some("second".into()), None).unwrap_err(),
+                AccessError::InviteAlreadyUsed
+            );
+        });
+    }
+
+    let core = Arc::new(MockCore::new(&["terminal", "project"], MockLimits::default()));
+    let hub = ConnectionHub::new(Limits::default()).unwrap();
+    let origins = hub.clone();
+    let devices = Arc::new(DeviceRegistry::default());
+    let server = AppServer::new(core, Outgoing::new(), Arc::new(move |id| origins.origin_of(id)), server_config()).unwrap();
+
+    let policy_for_server = Arc::clone(&policy);
+    let hub_for_perms = hub.clone();
+    let devices_for_perms = Arc::clone(&devices);
+    server
+        .set_permissions_of(Arc::new(move |id| {
+            let origin = hub_for_perms.origin_of(id)?;
+            let cred = devices_for_perms.describe(id.0).map(|d| d.credential).filter(|c| !c.is_empty());
+            policy_for_server.resolve_cached_connection_permissions(origin, cred.as_deref(), 12_000)
+        }))
+        .ok()
+        .unwrap();
+
+    let accept: Accept = {
+        let server = server.clone();
+        Arc::new(move |accepted| {
+            tokio::spawn(drive(server.clone(), accepted));
+        })
+    };
+    let identity = {
+        let path = path.clone();
+        on_lane(move |lane| load_or_create_e2ee_identity(lane, &path).unwrap())
+    };
+    let relay = driven_relay(json!([])).await;
+    let runtime = runtime_with(path, relay.port, Arc::new(LocalDialer::new(hub, accept, devices.clone())), devices);
+    runtime.start(true).await.unwrap();
+    runtime.watch_connected().wait_for(|up| *up).await.expect("the runtime ended");
+    let mut phone = relay.pair_phone(&identity, "p1", CRED).await;
+
+    phone.send(
+        &json!({
+            "id": 0, "method": "initialize",
+            "params": { "clientInfo": { "name": "phone", "version": VERSION, "kind": "phone" }, "capabilities": {} },
+        })
+        .to_string(),
+    );
+    let initialized: Value = serde_json::from_str(&phone.recv().await).unwrap();
+    assert!(initialized.get("result").is_some(), "{initialized}");
+
+    // workspace.read is allowed (thread/list succeeds).
+    phone.send(&json!({ "id": 1, "method": "thread/list", "params": {} }).to_string());
+    let listed: Value = serde_json::from_str(&phone.recv().await).unwrap();
+    assert!(listed.get("result").is_some(), "workspace.read must allow thread/list: {listed}");
+
+    // workspace.write (thread/start) and hub.execute (terminal/ensure) are DENIED even though Origin::Relay normally allows them!
+    phone.send(&json!({ "id": 2, "method": "thread/start", "params": { "opId": "op-deny-1" } }).to_string());
+    let denied_write: Value = serde_json::from_str(&phone.recv().await).unwrap();
+    assert_eq!(denied_write["error"]["data"], json!({ "reason": "permissionDenied", "method": "thread/start", "origin": "relay" }));
+
+    phone.send(&json!({ "id": 3, "method": "terminal/ensure", "params": { "options": {} } }).to_string());
+    let denied_exec: Value = serde_json::from_str(&phone.recv().await).unwrap();
+    assert_eq!(denied_exec["error"]["data"], json!({ "reason": "permissionDenied", "method": "terminal/ensure", "origin": "relay" }));
+
+    // Live credential revocation immediately blocks even previously allowed workspace.read calls!
+    {
+        let policy = Arc::clone(&policy);
+        on_lane(move |lane| policy.revoke_credential(lane, CRED).unwrap());
+    }
+    phone.send(&json!({ "id": 4, "method": "thread/list", "params": {} }).to_string());
+    let revoked_read: Value = serde_json::from_str(&phone.recv().await).unwrap();
+    assert_eq!(revoked_read["error"]["data"], json!({ "reason": "permissionDenied", "method": "thread/list", "origin": "relay" }));
+}

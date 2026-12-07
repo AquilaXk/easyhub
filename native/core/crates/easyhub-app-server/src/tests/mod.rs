@@ -12,6 +12,7 @@ mod host;
 mod lane_pushes;
 mod lane_rules;
 mod model_proxy_calls;
+mod permissions;
 mod phone_stop;
 mod queues;
 mod relay_answer;
