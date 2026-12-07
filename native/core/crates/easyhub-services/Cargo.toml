@@ -70,6 +70,7 @@ indexmap = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
@@ -93,8 +94,6 @@ easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
 easyhub-testkit = { workspace = true }
 memchr = "2"
 tempfile = { workspace = true }
-# The relay fixture of the webhook tunnel tests: a WebSocket server that sees the leg's request.
-tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 # The real process manager the tidy tests spawn under, as easyhub-scm's tests do.
 easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

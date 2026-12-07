@@ -139,6 +139,10 @@ impl SessionSeams for HostSeams {
         self.parts.todos.todo_view(thread, header)
     }
 
+    fn durable_context_source(&self, thread: &ThreadId, _header: &Header) -> Option<Arc<dyn easyhub_agent::durable_context::DurableContextSource>> {
+        Some(self.parts.todos.durable_context_source(thread))
+    }
+
     fn post_tool_dispatch(&self) -> Arc<dyn PostToolDispatch> {
         self.parts.post_tool.clone()
     }

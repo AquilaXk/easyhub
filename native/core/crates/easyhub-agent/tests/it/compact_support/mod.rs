@@ -72,6 +72,7 @@ fn source_of(name: &str) -> Option<Source> {
         "goal-closeout" => Source::GoalCloseout,
         "schedule-result" => Source::ScheduleResult,
         "context-ack" => Source::ContextAck,
+        "durable-context" => Source::DurableContext,
         other => panic!("unmapped meta.source {other:?}"),
     })
 }
@@ -166,6 +167,7 @@ fn source_name(source: Source) -> &'static str {
         Source::GoalCloseout => "goal-closeout",
         Source::ScheduleResult => "schedule-result",
         Source::ContextAck => "context-ack",
+        Source::DurableContext => "durable-context",
         other => panic!("unmapped source {other:?}"),
     }
 }

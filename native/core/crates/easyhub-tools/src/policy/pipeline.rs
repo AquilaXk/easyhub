@@ -159,6 +159,8 @@ pub struct AuthorizeRequest<'a> {
     pub tools: &'a dyn ToolResolver,
     pub approvals: &'a dyn ApprovalGate,
     pub cancel: &'a CancellationToken,
+    /// Recent user instructions filtered from transcript for pre-approval review.
+    pub user_messages: &'a [String],
 }
 
 /// The call as it will run.
@@ -429,7 +431,7 @@ impl ToolPolicy {
         let Some(reviewer) = &self.reviewer else {
             return Ok(None);
         };
-        let review_req = ReviewRequest { tool_name: call_name.to_owned(), args: call_args.clone(), user_messages: Vec::new() };
+        let review_req = ReviewRequest { tool_name: call_name.to_owned(), args: call_args.clone(), user_messages: rq.user_messages.to_vec() };
         let review_verdict = tokio::select! {
             () = rq.cancel.cancelled() => return Err(cancelled()),
             v = reviewer.review_call(&review_req) => v.enforce_policy(),
@@ -846,6 +848,7 @@ mod tests {
                     tools: &self.tools,
                     approvals: &self.gate,
                     cancel: &self.cancel,
+                    user_messages: &[],
                 })
                 .await
         }
@@ -903,6 +906,7 @@ mod tests {
                     tools: &recorder,
                     approvals: &h.gate,
                     cancel: &h.cancel,
+                    user_messages: &[],
                 })
                 .await
                 .expect("runs");
@@ -1422,5 +1426,124 @@ mod tests {
             h.run(&allow_policy, &run_facts, "shell", json!({"cmd": "ls"})).await.expect("explicit allow passes");
         }
         assert!(h.asks().is_empty(), "non-interactive runs must never display approval cards");
+    }
+
+    #[tokio::test]
+    async fn wired_typesafe_and_http_reviewer_threads_user_messages_and_fails_closed_when_non_interactive() {
+        use super::super::reviewer::build_pre_approval_reviewer_from_json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ts_server = MockServer::start().await;
+        let llm_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/evaluate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "jev-v1",
+                "answers": { "risky_tool_call": { "type": "noul", "noul": 0.1 } }
+            })))
+            .mount(&ts_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "{\"outcome\":\"allow\",\"risk\":\"low\",\"authorization\":\"explicit\",\"reason\":\"matches user intent\"}"
+                    }
+                }]
+            })))
+            .mount(&llm_server)
+            .await;
+
+        let cfg = json!({
+            "enabled": true,
+            "allowInsecureLoopback": true,
+            "typesafe": {
+                "endpointUrl": format!("{}/v1/evaluate", ts_server.uri()),
+                "apiKey": "ts-secret",
+                "model": "jev-v1",
+                "threshold": 0.5,
+                "timeoutMs": 3000
+            },
+            "isolated": {
+                "endpointUrl": format!("{}/v1/chat/completions", llm_server.uri()),
+                "apiKey": "llm-secret",
+                "model": "rev-model",
+                "timeoutMs": 3000
+            }
+        });
+        let reviewer = build_pre_approval_reviewer_from_json(Some(&cfg), &|_| None).expect("valid composite config").expect("enabled reviewer");
+        let h = Harness::new(Tools::default().with("shell", None));
+        let policy = h.policy(None).with_reviewer(reviewer);
+        let lead = SessionFacts { agent_id: "lead".into(), connector_agent_id: "lead".into(), life: Some("life".into()), ..SessionFacts::default() };
+
+        policy
+            .authorize(AuthorizeRequest {
+                call_id: &ToolCallId::from("call-rev-1"),
+                thread_id: &ThreadId::from("thread-rev-1"),
+                name: "shell",
+                args: json!({"cmd": "ls -la"}),
+                cwd: Path::new("work"),
+                facts: &lead,
+                surface: &SessionSurface::default(),
+                schema_name: None,
+                settings: PolicySettings::default(),
+                account: None,
+                session_grants: &h.grants,
+                tools: &h.tools,
+                approvals: &h.gate,
+                cancel: &h.cancel,
+                user_messages: &["Check files in current directory".to_owned()],
+            })
+            .await
+            .expect("composite reviewer allows matching tool");
+
+        let llm_reqs = llm_server.received_requests().await.expect("requests");
+        assert_eq!(llm_reqs.len(), 1);
+        let llm_body: Value = serde_json::from_slice(&llm_reqs[0].body).unwrap();
+        assert!(llm_body["messages"][1]["content"].as_str().unwrap().contains("Check files in current directory"));
+
+        // Non-interactive scheduled run with failing TypeSafe server (500 -> Ask) MUST fail closed!
+        let down_ts = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/evaluate")).respond_with(ResponseTemplate::new(500)).mount(&down_ts).await;
+        let down_cfg = json!({
+            "enabled": true,
+            "allowInsecureLoopback": true,
+            "typesafe": {
+                "endpointUrl": format!("{}/v1/evaluate", down_ts.uri()),
+                "apiKey": "ts-secret",
+                "model": "jev-v1",
+                "timeoutMs": 1000
+            }
+        });
+        let down_reviewer = build_pre_approval_reviewer_from_json(Some(&down_cfg), &|_| None).unwrap().unwrap();
+        let down_policy = h.policy(None).with_reviewer(down_reviewer);
+        let sched = SessionFacts { run: Some(RunKind::Schedule), ..bot() };
+        let err = down_policy
+            .authorize(AuthorizeRequest {
+                call_id: &ToolCallId::from("call-rev-2"),
+                thread_id: &ThreadId::from("thread-rev-2"),
+                name: "shell",
+                args: json!({"cmd": "ls"}),
+                cwd: Path::new("work"),
+                facts: &sched,
+                surface: &SessionSurface::default(),
+                schema_name: None,
+                settings: PolicySettings::default(),
+                account: None,
+                session_grants: &h.grants,
+                tools: &h.tools,
+                approvals: &h.gate,
+                cancel: &h.cancel,
+                user_messages: &["Scheduled job".to_owned()],
+            })
+            .await
+            .expect_err("non-interactive schedule run must fail closed on TypeSafe 500 -> Ask");
+        assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+        assert!(err.message_for_model.contains("interactive approval unavailable in non-interactive run"), "{}", err.message_for_model);
     }
 }

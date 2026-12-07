@@ -278,6 +278,7 @@ async fn a_routed_call_is_judged_under_its_schema_name() {
         schema_name: schema.map(str::to_owned),
         cwd: None,
         connector_account: None,
+        user_messages: Vec::new(),
     };
     let surface = SessionSurface { schema_allowed: Some(vec!["web_fetch".into()]), ..SessionSurface::default() };
     let r = rig(Connectors::default(), surface, false);

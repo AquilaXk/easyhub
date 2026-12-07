@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use easyhub_ai::catalog::ProviderReadiness;
 use easyhub_core_config::config::{Config, ConfigError};
 use easyhub_rt::{CancellationToken, DurabilityIo};
+use easyhub_services::channels::outbound::{InboundEventSink, OutboundChannelManager, OutboundChannelsConfig, manager::outbound_channels_enabled};
 use easyhub_services::channels::ports::{WebhookPatch, WebhookSettings};
-use easyhub_services::channels::{AgentRuntime, ChannelSettings, PublicBase};
+use easyhub_services::channels::{AgentRuntime, ChannelSettings, OutboundServices, PublicBase};
 use easyhub_services::webhooks::handler::{WebhookConfig, WebhookService};
 use easyhub_services::webhooks::lifecycle::{TunnelStarter, WebhookServer};
 use easyhub_services::webhooks::relay::{hook_public_base, resolve_relay_url};
@@ -81,16 +82,24 @@ fn settings_of(webhook: &Map<String, Value>) -> WebhookSettings {
     WebhookSettings { enabled, port, domain }
 }
 
+pub type ChannelEnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// The `channels` section of the live config (`readSection('channels')`).
 pub struct ConfigChannelSettings {
     config: Config,
+    env: Option<ChannelEnvLookup>,
     /// The pipeline this built, so a reload can hand it the new `events` section.
     pipeline: Mutex<Option<Arc<EventPipeline>>>,
 }
 
 impl ConfigChannelSettings {
     pub fn new(config: Config) -> Self {
-        Self { config, pipeline: Mutex::new(None) }
+        Self { config, env: None, pipeline: Mutex::new(None) }
+    }
+
+    pub fn with_env(mut self, env: ChannelEnvLookup) -> Self {
+        self.env = Some(env);
+        self
     }
 
     fn channels(&self) -> Map<String, Value> {
@@ -177,6 +186,40 @@ impl ChannelSettings for ConfigChannelSettings {
         if let Some(pipeline) = pipeline {
             pipeline.reload(self.channels().get("events").unwrap_or(&Value::Null));
         }
+    }
+
+    async fn has_outbound_enabled(&self) -> bool {
+        let channels = self.config.get("channels");
+        match &self.env {
+            Some(env) => outbound_channels_enabled(channels.as_ref(), &**env),
+            None => outbound_channels_enabled(channels.as_ref(), &|_| None),
+        }
+    }
+}
+
+/// Daemon host implementation bridging `Config` + `OutboundChannelManager` + `InboundEventSink`.
+pub struct HostOutboundServices {
+    config: Config,
+    env: ChannelEnvLookup,
+    manager: Arc<OutboundChannelManager>,
+    sink: Arc<dyn InboundEventSink>,
+}
+
+impl HostOutboundServices {
+    pub fn new(config: Config, env: ChannelEnvLookup, manager: Arc<OutboundChannelManager>, sink: Arc<dyn InboundEventSink>) -> Self {
+        Self { config, env, manager, sink }
+    }
+}
+
+#[async_trait]
+impl OutboundServices for HostOutboundServices {
+    async fn sync(&self, _reload: bool) -> Result<(), String> {
+        let cfg = OutboundChannelsConfig::from_channels_section(self.config.get("channels").as_ref(), &*self.env);
+        self.manager.sync(&cfg, Some(self.sink.clone())).await
+    }
+
+    async fn stop(&self) {
+        self.manager.stop().await;
     }
 }
 

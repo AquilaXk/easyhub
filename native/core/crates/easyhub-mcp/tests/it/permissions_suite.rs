@@ -304,6 +304,7 @@ async fn call(policy: &easyhub_tools::policy::ToolPolicy, cwd: &Path, name: &str
             tools: &NoTools,
             approvals: &gate,
             cancel: &tokio_util::sync::CancellationToken::new(),
+            user_messages: &[],
         })
         .await
         .map(drop)

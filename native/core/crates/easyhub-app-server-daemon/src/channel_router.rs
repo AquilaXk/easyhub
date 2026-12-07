@@ -16,8 +16,10 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use easyhub_core::run_host::compose_parts::LateDirectory;
+use easyhub_core_config::config::Config;
 use easyhub_js::JsRegex;
 use easyhub_protocol::ThreadId;
+use easyhub_services::channels::outbound::{InboundChannelEvent, InboundEventSink};
 
 use crate::event_pipeline::EventSink;
 
@@ -192,6 +194,57 @@ impl EventSink for ChannelEventSink {
 
 impl std::error::Error for RouteError {}
 
+/// Dispatches verified outbound-channel inbound events into a configured `ThreadId` via
+/// [`ChannelSessionRouter`] / `DirectorySessions`. Drops unconfigured targets cleanly without
+/// crashing the inbound channel worker.
+pub struct InboundChannelRouterSink {
+    config: Config,
+    sessions: Arc<dyn ChannelSessions>,
+}
+
+impl InboundChannelRouterSink {
+    pub fn new(config: Config, sessions: Arc<dyn ChannelSessions>) -> Self {
+        Self { config, sessions }
+    }
+
+    pub fn over_directory(config: Config, directory: Arc<LateDirectory>) -> Arc<Self> {
+        Arc::new(Self::new(config, Arc::new(DirectorySessions(directory))))
+    }
+
+    fn target_session_id(&self, channel: &str) -> Option<ThreadId> {
+        let channels = self.config.get("channels")?;
+        let outbound = channels.get("outbound")?.as_object()?;
+        let per_channel =
+            outbound.get(channel).and_then(|c| c.get("targetSessionId")).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let top_level = outbound.get("targetSessionId").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        per_channel.or(top_level).map(ThreadId::from)
+    }
+}
+
+#[async_trait]
+impl InboundEventSink for InboundChannelRouterSink {
+    async fn dispatch(&self, event: InboundChannelEvent) -> Result<(), String> {
+        let Some(target) = self.target_session_id(&event.channel) else {
+            tracing::debug!(channel = %event.channel, chat_id = %event.chat_id, "inbound channel message dropped: no targetSessionId configured");
+            return Ok(());
+        };
+        let body = format!("[channel:{} chat:{} sender:{}]\n{}", event.channel, event.chat_id, event.sender_id, event.text);
+        let options = InjectOptions { instruction: Some(body), silent_to_agent: false };
+        let Some(notification) = inject_and_record(" ", &options) else {
+            return Ok(());
+        };
+        let router = ChannelSessionRouter::new(Arc::new(move || Some(target.clone())), self.sessions.clone());
+        match router.route(&notification).await {
+            Ok(_) => Ok(()),
+            Err(RouteError::Unavailable { .. }) => {
+                tracing::warn!(channel = %event.channel, "inbound channel target session unavailable");
+                Ok(())
+            }
+            Err(RouteError::Failed { source, .. }) => Err(source.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -228,5 +281,60 @@ mod tests {
         let unpinned = ChannelEventSink::new(ChannelSessionRouter::new(Arc::new(daemon_session_id), sessions.clone()));
         assert_eq!(unpinned.inject("event:ci", "red").await, Ok(()));
         assert_eq!(sessions.submits.lock().unwrap().len(), 1, "Node daemon parity: no session, dropped");
+    }
+
+    #[tokio::test]
+    async fn inbound_channel_router_sink_routes_configured_target_and_drops_unconfigured() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("easyhub-config.json");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "channels": {
+                    "outbound": {
+                        "enabled": true,
+                        "targetSessionId": "sess_default",
+                        "telegram": { "enabled": true, "targetSessionId": "sess_tg" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = easyhub_core_config::config::ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+        let (cfg, _) = Config::open(&file, Arc::new(easyhub_core_api::mock::MockStatePublisher::default()), lanes).await.unwrap();
+
+        let sessions = Arc::new(Sessions { kind: "ok".into(), submits: Mutex::default() });
+        let sink = InboundChannelRouterSink::new(cfg, sessions.clone());
+
+        sink.dispatch(InboundChannelEvent {
+            channel: "telegram".into(),
+            chat_id: "1001".into(),
+            thread_ts: None,
+            sender_id: "user1".into(),
+            message_id: "1".into(),
+            text: "Deploy now".into(),
+        })
+        .await
+        .unwrap();
+        sink.dispatch(InboundChannelEvent {
+            channel: "slack".into(),
+            chat_id: "C1".into(),
+            thread_ts: None,
+            sender_id: "U1".into(),
+            message_id: "2".into(),
+            text: "Fallback session".into(),
+        })
+        .await
+        .unwrap();
+
+        let submits = sessions.submits.lock().unwrap().clone();
+        assert_eq!(submits.len(), 2);
+        assert_eq!(submits[0].0, "sess_tg");
+        assert!(submits[0].1.contains("[channel:telegram chat:1001 sender:user1]"));
+        assert!(submits[0].1.contains("Deploy now"));
+        assert_eq!(submits[1].0, "sess_default");
+        assert!(submits[1].1.contains("Fallback session"));
     }
 }

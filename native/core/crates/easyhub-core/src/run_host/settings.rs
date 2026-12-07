@@ -236,6 +236,8 @@ mod tests {
             file_text: None,
             model_max_output_tokens: None,
             auto_clear: None,
+            pii_redaction: None,
+            durable_context_enabled: false,
         }
     }
 

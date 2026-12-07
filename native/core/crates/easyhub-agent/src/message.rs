@@ -72,6 +72,8 @@ pub enum Source {
     ScheduleResult,
     /// The assistant `.` that closes an injected context turn.
     ContextAck,
+    /// Runtime-injected durable context snapshot, authority contract note, or delta block.
+    DurableContext,
 }
 
 impl Source {

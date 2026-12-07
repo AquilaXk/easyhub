@@ -283,6 +283,10 @@ pub trait NextMainRequest: Send + Sync {
     async fn outside_refusal(&self, _thread: &ThreadId) -> Option<String> {
         None
     }
+    /// Applies opt-in fail-closed PII redaction to a side-question fork request before sending.
+    fn redact_fork(&self, _thread: &ThreadId, _request: &mut ModelRequest) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What `/btw` answers on a session whose turns an agent outside the loop runs.
@@ -404,6 +408,7 @@ impl SideQuestions for SideQuestionService {
         loop {
             use easyhub_core_api::domain::cache_tail::Purpose;
             let mut fork = forked_request_stubbed(&material.request, reply.as_ref(), prompt, tool_stub);
+            self.next.redact_fork(thread, &mut fork).map_err(SideFailure::Failed)?;
             // Admitted on its own route like any attempt (the gate rides the request it forks, loaded from the session's
             // header when the request was rebuilt); the side conversation never enters the session's history.
             fork.options.tail_purpose = if compacted { Purpose::SideAfterCompaction } else { Purpose::SideQuestion };

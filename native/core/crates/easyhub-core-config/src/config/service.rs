@@ -189,30 +189,34 @@ impl ConfigService {
 
     /// The published subtrees, or the requested paths inside them.
     fn read(&self, params: &Value) -> Result<Value, CoreError> {
-        let mut config = Map::new();
-        match params.get("keys").filter(|keys| !keys.is_null()) {
-            None => {
-                for name in PUBLISHED_SUBTREES {
-                    if let Some(value) = self.config.get(name) {
-                        config.insert((*name).to_owned(), value);
-                    }
-                }
-            }
-            Some(keys) => {
-                for key in keys.as_array().ok_or_else(|| invalid("params.keys", "array of paths"))? {
-                    let path = key.as_str().ok_or_else(|| invalid("params.keys", "array of paths"))?;
-                    let top = path.split('.').next().unwrap_or_default();
-                    if !PUBLISHED_SUBTREES.contains(&top) {
-                        return Err(invalid("params.keys", "a path inside a published subtree"));
-                    }
-                    if let Some(value) = self.config.get(path) {
-                        config.insert(path.to_owned(), value);
-                    }
+        read_published(&self.config, params)
+    }
+}
+
+pub(crate) fn read_published(config_actor: &Config, params: &Value) -> Result<Value, CoreError> {
+    let mut config = Map::new();
+    match params.get("keys").filter(|keys| !keys.is_null()) {
+        None => {
+            for name in PUBLISHED_SUBTREES {
+                if let Some(value) = config_actor.get(name) {
+                    config.insert((*name).to_owned(), value);
                 }
             }
         }
-        Ok(json!({ "config": config }))
+        Some(keys) => {
+            for key in keys.as_array().ok_or_else(|| invalid("params.keys", "array of paths"))? {
+                let path = key.as_str().ok_or_else(|| invalid("params.keys", "array of paths"))?;
+                let top = path.split('.').next().unwrap_or_default();
+                if !PUBLISHED_SUBTREES.contains(&top) {
+                    return Err(invalid("params.keys", "a path inside a published subtree"));
+                }
+                if let Some(value) = config_actor.get(path) {
+                    config.insert(path.to_owned(), value);
+                }
+            }
+        }
     }
+    Ok(json!({ "config": config }))
 }
 
 /// `config/value/write`. A paired phone (`relay`) writes only what Node's relay methods wrote for it ([`relay_may_write`]);

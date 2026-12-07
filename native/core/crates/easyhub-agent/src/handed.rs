@@ -604,13 +604,13 @@ impl HandedCalls {
         let judging = Judging(&self.asks, id);
         for arguments in arguments {
             // Hard deferred/readonly denials take precedence over hook asks or rewrites so a card cannot bypass them.
-            let initial = crate::env::GateCall::new(name, arguments.clone()).at(cwd.as_path());
+            let initial = crate::env::GateCall::new(name, arguments.clone()).at(cwd.as_path()).with_user_messages(env.user_messages.clone());
             if let Some(refusal) = env.gate.deferred_call_denial(&initial) {
                 return Judged::Refused(refusal);
             }
             let judged = crate::tools::authorize(
-                (id, name),
-                arguments,
+                id,
+                initial,
                 cwd.as_path(),
                 env.gate.as_ref(),
                 env.tool_env.approvals.as_ref(),
@@ -646,13 +646,13 @@ impl HandedCalls {
         let judging = Judging(&self.asks, id);
         for arguments in arguments {
             // Hard deferred/readonly denials take precedence over hook asks, rewrites, and approval cards.
-            let initial = crate::env::GateCall::new(name, arguments.clone()).at(cwd.as_path());
+            let initial = crate::env::GateCall::new(name, arguments.clone()).at(cwd.as_path()).with_user_messages(env.user_messages.clone());
             if let Some(refusal) = env.gate.deferred_call_denial(&initial) {
                 return Judged::Refused(refusal);
             }
             let judged = crate::tools::authorize_outside(
-                (id, name),
-                arguments,
+                id,
+                initial,
                 cwd.as_path(),
                 env.gate.as_ref(),
                 env.tool_env.approvals.as_ref(),

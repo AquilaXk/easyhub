@@ -160,6 +160,7 @@ impl Daemon {
                 tools: &self.tools,
                 approvals: &self.cards,
                 cancel: &CancellationToken::new(),
+                user_messages: &[],
             })
             .await
             .is_ok()

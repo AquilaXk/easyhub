@@ -143,6 +143,7 @@ mod tests {
                 tools: &NoTools,
                 approvals: &gate,
                 cancel: &tokio_util::sync::CancellationToken::new(),
+                user_messages: &[],
             })
             .await;
         assert_eq!(gate.asks.lock().unwrap().len(), 1, "the read the rule names is put to the person");

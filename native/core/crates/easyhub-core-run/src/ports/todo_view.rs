@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use easyhub_agent::durable_context::{DurableContextInput, DurableContextSource};
 use easyhub_agent::todo::TodoView;
 use easyhub_protocol::ThreadId;
 use easyhub_store::schema::record::Header;
@@ -27,6 +29,43 @@ impl TodoViews {
     /// The seam: `todo_view(&ThreadId, &Header)`. The header names nothing the guards read.
     pub fn todo_view(&self, thread: &ThreadId, _header: &Header) -> Arc<dyn TodoView> {
         Arc::new(HostTodoView::new(thread.clone(), self.todos.clone(), self.goals.clone(), self.work.clone()))
+    }
+
+    /// Runtime durable-context state source reading active goal, todo list, and active delegations.
+    pub fn durable_context_source(&self, thread: &ThreadId) -> Arc<dyn DurableContextSource> {
+        Arc::new(HostDurableContextSource { thread: thread.clone(), todos: self.todos.clone(), goals: self.goals.clone(), work: self.work.clone() })
+    }
+}
+
+struct HostDurableContextSource {
+    thread: ThreadId,
+    todos: Arc<dyn TodoStore>,
+    goals: Arc<dyn GoalPort>,
+    work: Arc<dyn RunningWork>,
+}
+
+#[async_trait]
+impl DurableContextSource for HostDurableContextSource {
+    async fn collect(&self) -> DurableContextInput {
+        let active_goal_objective = self
+            .goals
+            .status(&self.thread)
+            .await
+            .ok()
+            .and_then(|snapshot| snapshot.goal)
+            .filter(|goal| goal.get("status").and_then(|s| s.as_str()) == Some("active"))
+            .and_then(|goal| goal.get("objective").and_then(|o| o.as_str()).map(str::to_owned));
+
+        let todo_list = self.todos.read(&self.thread).await;
+        let task_notes_json = if todo_list.phases.is_empty() { None } else { serde_json::to_string(&todo_list).ok() };
+
+        let mut delegations = Vec::new();
+        for task in self.work.running(self.thread.as_str(), "agent", false) {
+            delegations.push(format!("- [{}] {}: {}", task.surface, task.task_id, task.label));
+        }
+        let delegations_block = (!delegations.is_empty()).then(|| delegations.join("\n"));
+
+        DurableContextInput { active_goal_objective, summary_text: None, delegations_block, skills_block: None, artifacts_block: None, task_notes_json }
     }
 }
 
@@ -66,7 +105,9 @@ mod tests {
     impl GoalPort for Goal {
         async fn status(&self, _: &ThreadId) -> Result<GoalSnapshot, PortError> {
             match self.0 {
-                Ok(status) => Ok(GoalSnapshot { goal: status.map(|s| json!({ "id": "g", "status": s })), remaining_ms: None }),
+                Ok(status) => {
+                    Ok(GoalSnapshot { goal: status.map(|s| json!({ "id": "g", "status": s, "objective": "Ship durable wiring" })), remaining_ms: None })
+                }
                 Err(()) => Err(PortError::Cancelled),
             }
         }
@@ -89,8 +130,17 @@ mod tests {
         async fn has_active(&self, session_id: &str, surface: &str, _: bool) -> bool {
             self.0.iter().any(|(s, sf)| *s == session_id && *sf == surface)
         }
-        fn running(&self, _: &str, _: &str, _: bool) -> Vec<easyhub_agent::agent_tool::flow::seams::RunningTask> {
-            unreachable!("the todo views only ask whether work runs")
+        fn running(&self, session_id: &str, surface: &str, _: bool) -> Vec<easyhub_agent::agent_tool::flow::seams::RunningTask> {
+            self.0
+                .iter()
+                .filter(|(s, sf)| *s == session_id && *sf == surface)
+                .enumerate()
+                .map(|(idx, (_, sf))| easyhub_agent::agent_tool::flow::seams::RunningTask {
+                    task_id: format!("task-{idx}"),
+                    surface: (*sf).to_owned(),
+                    label: "research worker".to_owned(),
+                })
+                .collect()
         }
     }
 
@@ -117,5 +167,11 @@ mod tests {
         assert!(!other.awaiting_background_work().await, "another thread's agent is not ours");
         let unreadable = views(Err(()), Work(vec![])).todo_view(&ThreadId::from("t1"), &header);
         assert!(!unreadable.goal_active().await, "a Goal that cannot be read is no active Goal");
+
+        let source = views(Ok(Some("active")), Work(vec![("t1", "agent")])).durable_context_source(&ThreadId::from("t1"));
+        let collected = source.collect().await;
+        assert_eq!(collected.active_goal_objective.as_deref(), Some("Ship durable wiring"));
+        assert!(collected.delegations_block.as_deref().is_some_and(|d| d.contains("research worker")));
+        assert!(collected.task_notes_json.as_deref().is_some_and(|t| t.contains("in_progress")));
     }
 }

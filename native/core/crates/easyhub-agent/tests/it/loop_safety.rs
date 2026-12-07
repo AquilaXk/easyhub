@@ -1382,3 +1382,551 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
     assert!(deep_h.provider.requests().is_empty(), "main provider must not be called after fail-closed compaction");
     assert!(deep_err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", deep_err.error);
 }
+
+#[tokio::test]
+async fn run_threads_filtered_recent_user_messages_through_policy_gate_to_pre_approval_reviewer() {
+    use easyhub_agent::env::{BoundAccount, GateCall, GateSession, PolicyGate, PolicyGateParts};
+    use easyhub_agent::project::{MAX_REVIEWER_USER_MESSAGES, MAX_REVIEWER_USER_MESSAGES_BYTES};
+    use easyhub_core_api::domain::mock::MockApprovalGate;
+    use easyhub_protocol::ThreadId;
+    use easyhub_tools::policy::reviewer::{AuthorizationBasis, PreApprovalReviewer, ReviewOutcome, ReviewRequest, ReviewVerdict, RiskLevel};
+    use easyhub_tools::policy::{
+        ConnectorPermissions, MemoryGrantStore, PolicySettings, RunKind, SessionFacts, SessionGrants, SessionSurface, ToolPolicy, ToolResolver,
+    };
+
+    #[derive(Default)]
+    struct RecordingReviewer {
+        seen: Mutex<Vec<ReviewRequest>>,
+        outcome: Mutex<Option<ReviewVerdict>>,
+    }
+
+    #[async_trait]
+    impl PreApprovalReviewer for RecordingReviewer {
+        async fn review_call(&self, request: &ReviewRequest) -> ReviewVerdict {
+            self.seen.lock().unwrap().push(request.clone());
+            self.outcome.lock().unwrap().clone().unwrap_or_else(|| ReviewVerdict {
+                outcome: ReviewOutcome::Allow,
+                risk: RiskLevel::Low,
+                authorization: AuthorizationBasis::Explicit,
+                reason: "ok".to_owned(),
+            })
+        }
+    }
+
+    struct StaticSession {
+        run: Option<RunKind>,
+    }
+
+    #[async_trait]
+    impl GateSession for StaticSession {
+        fn connector_agent_id(&self) -> String {
+            "lead".to_owned()
+        }
+        async fn facts(&self) -> SessionFacts {
+            SessionFacts {
+                agent_id: "lead".to_owned(),
+                connector_agent_id: "lead".to_owned(),
+                life: Some("life".to_owned()),
+                run: self.run,
+                ..SessionFacts::default()
+            }
+        }
+        fn surface(&self) -> SessionSurface {
+            SessionSurface::default()
+        }
+        fn settings(&self) -> PolicySettings {
+            PolicySettings::default()
+        }
+        async fn account(&self, _: &GateCall) -> Result<Option<BoundAccount>, String> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Default)]
+    struct EmptyConnectors;
+
+    #[async_trait]
+    impl ConnectorPermissions for EmptyConnectors {
+        fn needs_approval(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn disabled(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn project_disabled(&self, _: &ThreadId, _: &str) -> bool {
+            false
+        }
+        async fn allow_always(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        async fn refresh(&self, _: &str, _: Option<&str>) {}
+    }
+
+    struct EmptyResolver;
+
+    impl ToolResolver for EmptyResolver {
+        fn resolve(&self, _: Option<&str>, _: &str) -> Option<Arc<dyn Tool>> {
+            None
+        }
+    }
+
+    let reviewer = Arc::new(RecordingReviewer::default());
+    let policy = Arc::new(ToolPolicy::new(Arc::new(MemoryGrantStore::default()), Arc::new(EmptyConnectors)).with_reviewer(reviewer.clone()));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool = CountingTool::arc("inspect", true, runs.clone(), |_, _| tool_ok("inspected"));
+
+    let mut h = Harness::new(vec![
+        turn(vec![call("c1", "inspect", json!({ "path": "Cargo.toml" })), done(StopReason::ToolUse)]),
+        turn(vec![text("Done."), done(StopReason::EndTurn)]),
+    ]);
+    h.gate = Arc::new(PolicyGate::new(PolicyGateParts {
+        policy: policy.clone(),
+        connectors: Arc::new(EmptyConnectors),
+        session: Arc::new(StaticSession { run: None }),
+        tools: Arc::new(EmptyResolver),
+        grants: Arc::new(SessionGrants::default()),
+        approvals: Arc::new(MockApprovalGate::default()),
+        observer: Arc::new(NullObserver),
+        guards: Arc::new(NoGuards),
+        thread_id: ThreadId::from("t-rev"),
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+    }));
+
+    // Seed 10 user instructions mixed with system/synthetic user rows and verify filtering + 8-message / 16 KiB cap.
+    let mut initial = vec![
+        AgentMessage::new(easyhub_core_api::domain::provider::Message::new(
+            Role::System,
+            Content::Text("System prompt that must not reach user_messages".into()),
+        )),
+        AgentMessage::sourced(Source::CompactSummary, "Synthetic summary prompt"),
+        AgentMessage::sourced(
+            Source::TaskNotification,
+            "<task-notification>\n<task-id>1</task-id>\n<status>completed</status>\n<summary>Shell task done</summary>\n</task-notification>",
+        ),
+        AgentMessage::sourced(Source::GoalContinuation, "Synthetic goal continuation"),
+    ];
+    for idx in 1..=10 {
+        initial.push(AgentMessage::user(format!("real-user-prompt-{idx:02}")));
+    }
+    finish(h.run(config(), vec![tool.clone()], initial)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    {
+        let seen = reviewer.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].user_messages.len(), MAX_REVIEWER_USER_MESSAGES);
+        assert_eq!(
+            seen[0].user_messages,
+            vec![
+                "real-user-prompt-03",
+                "real-user-prompt-04",
+                "real-user-prompt-05",
+                "real-user-prompt-06",
+                "real-user-prompt-07",
+                "real-user-prompt-08",
+                "real-user-prompt-09",
+                "real-user-prompt-10",
+            ]
+        );
+    }
+
+    // Verify UTF-8 safe byte cap (<= 16 KiB) and non-interactive Ask -> fail-closed denial.
+    let mut sched_h = Harness::new(vec![
+        turn(vec![call("c2", "inspect", json!({ "path": "secrets.txt" })), done(StopReason::ToolUse)]),
+        turn(vec![text("Stopped."), done(StopReason::EndTurn)]),
+    ]);
+    *reviewer.outcome.lock().unwrap() = Some(ReviewVerdict::fallback_ask("unclear blast radius"));
+    reviewer.seen.lock().unwrap().clear();
+    let sched_runs = Arc::new(AtomicUsize::new(0));
+    let sched_tool = CountingTool::arc("inspect", true, sched_runs.clone(), |_, _| tool_ok("should not run"));
+    sched_h.gate = Arc::new(PolicyGate::new(PolicyGateParts {
+        policy,
+        connectors: Arc::new(EmptyConnectors),
+        session: Arc::new(StaticSession { run: Some(RunKind::Schedule) }),
+        tools: Arc::new(EmptyResolver),
+        grants: Arc::new(SessionGrants::default()),
+        approvals: Arc::new(MockApprovalGate::default()),
+        observer: Arc::new(NullObserver),
+        guards: Arc::new(NoGuards),
+        thread_id: ThreadId::from("t-sched"),
+        cwd: std::env::temp_dir(),
+        cancel: CancellationToken::new(),
+    }));
+    let huge_kr = "가".repeat(MAX_REVIEWER_USER_MESSAGES_BYTES); // 3 bytes per char -> 48 KiB
+    let sched_out = finish(sched_h.run(config(), vec![sched_tool], vec![AgentMessage::user(huge_kr)])).await;
+    assert_eq!(sched_runs.load(Ordering::SeqCst), 0, "tool must NOT execute on non-interactive Ask fail-closed");
+    let seen = reviewer.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let total_bytes: usize = seen[0].user_messages.iter().map(String::len).sum();
+    assert!(total_bytes <= MAX_REVIEWER_USER_MESSAGES_BYTES, "bytes {total_bytes} exceeded cap");
+    let tool_denial = sched_out.transcript.iter().find(|m| m.tool_call_id() == Some("c2")).expect("tool refusal row");
+    assert!(
+        tool_denial.text().contains("interactive approval unavailable in non-interactive run"),
+        "expected non-interactive denial, got: {}",
+        tool_denial.text()
+    );
+}
+
+#[tokio::test]
+async fn durable_context_disabled_unchanged_and_enabled_multiturn_restart_consolidation_and_pii_preserve_prefix_cache() {
+    use easyhub_agent::compact::pii::PiiRedactionConfig;
+    use easyhub_agent::durable_context::{DATA_BLOCK_OPEN, DurableContextInput, DurableContextSource, UPDATE_BLOCK_OPEN, UPDATE_CONSOLIDATION_LIMIT};
+    use easyhub_agent::run::RunCarry;
+
+    struct MutableDurableSource(Mutex<DurableContextInput>);
+
+    #[async_trait]
+    impl DurableContextSource for MutableDurableSource {
+        async fn collect(&self) -> DurableContextInput {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    // 1. Default disabled leaves requests byte-identical.
+    let disabled_source = Arc::new(MutableDurableSource(Mutex::new(DurableContextInput {
+        active_goal_objective: Some("Should never inject when disabled".into()),
+        summary_text: Some("Ignored summary".into()),
+        ..DurableContextInput::default()
+    })));
+    let h_off = Harness::new(vec![turn(vec![text("Plain reply."), done(StopReason::EndTurn)])]);
+    let mut cfg_off = config();
+    cfg_off.durable_context_source = Some(disabled_source);
+    assert!(!cfg_off.durable_context_enabled, "durable_context_enabled must default to false");
+    let out_off = finish(h_off.run(cfg_off, vec![], vec![AgentMessage::user("hello")])).await;
+    let req_off = &h_off.provider.requests()[0];
+    assert_eq!(req_off.messages.len(), 1);
+    assert_eq!(wire_text(&req_off.messages[0]), "hello");
+    assert!(out_off.carry.durable_snapshot.is_none());
+    assert!(out_off.carry.durable_prefix.is_none());
+
+    // 2. Enabled multi-turn flow + restart persistence roundtrip + ZERO PrefixMutation errors.
+    let state = Arc::new(MutableDurableSource(Mutex::new(DurableContextInput {
+        active_goal_objective: Some("Deliver P2-2 cleanly for alice@example.com".into()),
+        summary_text: Some("Initial summary v0".into()),
+        ..DurableContextInput::default()
+    })));
+    let pii_cfg = PiiRedactionConfig::enabled("durable-context-pii-secret").expect("valid secret");
+
+    // Turn 1: cold freeze of leading prefix (<active_goal> + summary + authority contract), PII redacted!
+    let h1 = Harness::new(vec![turn(vec![text("Ack turn 1"), done(StopReason::EndTurn)])]);
+    let mut cfg1 = config();
+    cfg1.durable_context_enabled = true;
+    cfg1.durable_context_source = Some(state.clone());
+    cfg1.pii_redaction = Some(pii_cfg.clone());
+    let out1 = finish(h1.run(cfg1.clone(), vec![], vec![AgentMessage::user("Turn 1 prompt")])).await;
+    assert!(out1.carry.guard_events.is_empty(), "expected zero prefix guard events on turn 1: {:?}", out1.carry.guard_events);
+    let r1 = &h1.provider.requests()[0];
+    let r1_prefix_texts: Vec<String> = r1.messages[..2].iter().map(wire_text).collect();
+    assert!(r1_prefix_texts[0].contains("Durable context authority contract"));
+    assert!(r1_prefix_texts[1].contains(DATA_BLOCK_OPEN));
+    assert!(r1_prefix_texts[1].contains("<active_goal>"));
+    assert!(!r1_prefix_texts[1].contains("alice@example.com"), "PII leaked inside durable anchor: {}", r1_prefix_texts[1]);
+    assert!(r1_prefix_texts[1].contains("[EMAIL_"), "expected masked email inside durable anchor");
+    assert!(!out1.transcript.iter().any(|m| m.source == Some(Source::DurableContext)), "turn 1 should freeze prefix only without extra tail delta");
+
+    // Persist carry across simulated daemon restart and mutate summary for Turn 2.
+    let saved_carry = out1.carry.to_saved();
+    let mut reloaded_carry = RunCarry::from_saved(&saved_carry);
+    assert!(reloaded_carry.durable_snapshot.is_some());
+    assert!(reloaded_carry.durable_prefix.is_some());
+
+    {
+        let mut s = state.0.lock().unwrap();
+        s.summary_text = Some("Updated summary v1 with 010-1234-5678".into());
+    }
+    let mut t2_msgs = out1.transcript.clone();
+    t2_msgs.push(AgentMessage::user("Turn 2 prompt"));
+    let h2 = Harness::new(vec![turn(vec![text("Ack turn 2"), done(StopReason::EndTurn)])]);
+    // Carry in-memory prefix guard snapshot from turn 1 too so PrefixGuard verifies 0 prefix mutation!
+    reloaded_carry.prefix_guard = out1.carry.prefix_guard.clone();
+    let out2 =
+        finish(Run::new(h2.run_env(), h2.cancel.clone(), h2.provider.clone(), ToolSet::new(Vec::new()), h2.tool_env(), cfg1.clone(), t2_msgs, reloaded_carry))
+            .await;
+    assert!(out2.carry.guard_events.is_empty(), "turn 2 delta update must cause ZERO prefix mutation events: {:?}", out2.carry.guard_events);
+    let r2 = &h2.provider.requests()[0];
+    assert_eq!(wire_text(&r2.messages[0]), r1_prefix_texts[0], "frozen contract prefix must stay byte-identical");
+    assert_eq!(wire_text(&r2.messages[1]), r1_prefix_texts[1], "frozen anchor prefix must stay byte-identical");
+    let r2_all = r2.messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
+    assert!(r2_all.contains(UPDATE_BLOCK_OPEN), "turn 2 must append delta block");
+    assert!(!r2_all.contains("010-1234-5678"), "PII phone leaked in durable delta block");
+    assert!(r2_all.contains("[PHONE_"), "expected masked phone in durable delta block");
+
+    // 3. Multi-turn consolidation at UPDATE_CONSOLIDATION_LIMIT (8 updates -> 9th emits Refresh) with ZERO PrefixMutation.
+    let mut carry = out2.carry.clone();
+    let mut transcript = out2.transcript.clone();
+    let mut saw_refresh_consolidation = false;
+    for step in 2..=(UPDATE_CONSOLIDATION_LIMIT + 3) {
+        {
+            let mut s = state.0.lock().unwrap();
+            s.summary_text = Some(format!("Summary update #{step}"));
+        }
+        transcript.push(AgentMessage::user(format!("Prompt #{step}")));
+        let reply = format!("Reply #{step}");
+        let h_step = Harness::new(vec![turn(vec![text(&reply), done(StopReason::EndTurn)])]);
+        let run = Run::new(
+            h_step.run_env(),
+            h_step.cancel.clone(),
+            h_step.provider.clone(),
+            ToolSet::new(Vec::new()),
+            h_step.tool_env(),
+            cfg1.clone(),
+            transcript,
+            carry,
+        );
+        let out_step = finish(run).await;
+        assert!(out_step.carry.guard_events.is_empty(), "step {step} must never trigger PrefixGuard break: {:?}", out_step.carry.guard_events);
+        if step >= UPDATE_CONSOLIDATION_LIMIT + 1 {
+            let durable_tail: Vec<_> = out_step.transcript.iter().filter(|m| m.source == Some(Source::DurableContext)).collect();
+            if durable_tail.last().is_some_and(|m| m.text().contains(DATA_BLOCK_OPEN)) {
+                saw_refresh_consolidation = true;
+            }
+        }
+        carry = out_step.carry;
+        transcript = out_step.transcript;
+    }
+    assert!(saw_refresh_consolidation, "exceeding 8 updates must consolidate into a <durable_context_data> refresh");
+
+    // 4. Turn 1 empty -> Turn 2 populated appends safely at tail with ZERO PrefixMutation errors.
+    let late_state = Arc::new(MutableDurableSource(Mutex::new(DurableContextInput::default())));
+    let mut cfg_late = config();
+    cfg_late.durable_context_enabled = true;
+    cfg_late.durable_context_source = Some(late_state.clone());
+    let h_empty = Harness::new(vec![turn(vec![text("Empty durable turn"), done(StopReason::EndTurn)])]);
+    let out_empty = finish(h_empty.run(cfg_late.clone(), vec![], vec![AgentMessage::user("First prompt")])).await;
+    assert_eq!(h_empty.provider.requests()[0].messages.len(), 1);
+
+    *late_state.0.lock().unwrap() = DurableContextInput {
+        active_goal_objective: Some("Late goal activated".into()),
+        summary_text: Some("Late summary".into()),
+        ..DurableContextInput::default()
+    };
+    let mut late_msgs = out_empty.transcript.clone();
+    late_msgs.push(AgentMessage::user("Second prompt"));
+    let h_pop = Harness::new(vec![turn(vec![text("Populated turn"), done(StopReason::EndTurn)])]);
+    let run_pop = Run::new(
+        h_pop.run_env(),
+        h_pop.cancel.clone(),
+        h_pop.provider.clone(),
+        ToolSet::new(Vec::new()),
+        h_pop.tool_env(),
+        cfg_late.clone(),
+        late_msgs,
+        out_empty.carry.clone(),
+    );
+    let out_pop = finish(run_pop).await;
+    assert!(out_pop.carry.guard_events.is_empty(), "empty-to-populated transition must never trigger PrefixMutation");
+    let pop_wire = h_pop.provider.requests()[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
+    assert!(pop_wire.contains("Durable context authority contract"));
+    assert!(pop_wire.contains("<active_goal>\nLate goal activated\n</active_goal>"));
+
+    // 5. Combined P1-6 + P2-2 invalid PII secret fails closed without contacting provider.
+    let mut bad_cfg = config();
+    bad_cfg.durable_context_enabled = true;
+    bad_cfg.durable_context_source = Some(state);
+    bad_cfg.pii_redaction = Some(PiiRedactionConfig { enabled: true, token_secret: "short".into(), ..PiiRedactionConfig::default() });
+    let h_bad = Harness::new(vec![turn(vec![text("must never execute"), done(StopReason::EndTurn)])]);
+    let err = h_bad.run(bad_cfg, vec![], vec![AgentMessage::user("hello")]).run().await.expect_err("invalid secret must fail closed");
+    assert!(h_bad.provider.requests().is_empty());
+    assert!(err.error.to_string().contains("PII redaction failed closed"), "unexpected err: {}", err.error);
+}
+
+#[tokio::test]
+async fn durable_context_compaction_rescues_active_blocks_drops_superseded_and_resets_prefix_cleanly() {
+    use easyhub_agent::boundary::CompactSettings;
+    use easyhub_agent::compact::compactor::{FreshCompactor, FreshParts, SessionCompactor, TriggerSeams};
+    use easyhub_agent::compact::estimate::{MediaMeter, MessageMeter, PartMeter};
+    use easyhub_agent::compact::fresh::{FreshContext, FreshOptions, fresh_context_compact_messages};
+    use easyhub_agent::compact::summary_run::{
+        ForkRequest, ForkSource, RouteResolver, RouteStep, SummaryCall, SummaryFailure, SummaryMode, SummaryResponse, SummaryRoute, SummarySender,
+    };
+    use easyhub_agent::compact::triggers::ToolMediaMeter;
+    use easyhub_agent::durable_context::{DATA_BLOCK_OPEN, DurableContextInput, DurableContextSource};
+    use easyhub_core_api::domain::provider::ContentPart;
+
+    struct ZeroMedia;
+    impl MediaMeter for ZeroMedia {
+        fn part(&self, _part: &ContentPart) -> PartMeter {
+            PartMeter { text: String::new(), tokens: 10 }
+        }
+    }
+    struct ZeroToolMedia;
+    impl ToolMediaMeter for ZeroToolMedia {
+        fn bytes(&self, _: &Content, _: bool) -> u64 {
+            0
+        }
+        fn count(&self, _: &Content, _: bool) -> u64 {
+            0
+        }
+    }
+    struct CompactRows;
+    impl easyhub_agent::compact::execution_tail::MessageRows for CompactRows {
+        fn row(&self, m: &AgentMessage) -> Value {
+            json!({ "role": format!("{:?}", m.role()), "text": m.text() })
+        }
+    }
+    struct NoFork;
+    #[async_trait]
+    impl ForkSource for NoFork {
+        fn warm(&self) -> bool {
+            false
+        }
+        fn request(&self) -> Option<ForkRequest> {
+            None
+        }
+        async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+            unreachable!()
+        }
+    }
+    struct StaticSummarySender;
+    #[async_trait]
+    impl SummarySender for StaticSummarySender {
+        async fn send(&self, _system: &str, _prompt: &str, _call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+            Ok(SummaryResponse {
+                text: "## Goal\nRetain durable context.\n## Progress\nDone.\n## Decisions\nKeep.\n## Open Items\nNext.".into(),
+                tool_call: false,
+                stop: Some(StopReason::EndTurn),
+                usage: None,
+                input_excludes_cache: false,
+            })
+        }
+    }
+    struct FixedResolver;
+    #[async_trait]
+    impl RouteResolver for FixedResolver {
+        async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+            Ok(Some(SummaryRoute {
+                step,
+                provider_name: "p".into(),
+                model: "m".into(),
+                context_window: 200_000,
+                calibration: 1.0,
+                fast: false,
+                effort: None,
+                sender: Arc::new(StaticSummarySender),
+            }))
+        }
+    }
+
+    // 1. Direct fresh_context_compact_messages rescues ONLY post-refresh durable blocks and drops superseded ones.
+    let media = ZeroMedia;
+    let replay_owner = crate::compact_support::replay_owner();
+    let meter = MessageMeter { media: &media, replay_owner: &replay_owner };
+    let rows = CompactRows;
+    let archive = crate::compact_support::PreviewArchive { session: "sess_durable_compact".into() };
+    let attachments = crate::compact_support::NoAttachments;
+    let redactor = crate::compact_support::NoRedaction;
+    let ctx = FreshContext {
+        tail: easyhub_agent::compact::execution_tail::TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &redactor, preview: true },
+        attachments: &attachments,
+    };
+
+    let msgs = vec![
+        AgentMessage::user("Earlier prompt"),
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_update>\n## Conversation summary so far\nSuperseded delta 1\n</durable_context_update>",
+        ),
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_update>\n## Conversation summary so far\nSuperseded delta 2\n</durable_context_update>",
+        ),
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_data>\n## Conversation summary so far\nRescued consolidation baseline\n</durable_context_data>",
+        ),
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_update>\n## Task working notes\n{\"step\":\"active-delta\"}\n</durable_context_update>",
+        ),
+        AgentMessage::user("Latest instruction"),
+    ];
+    let compacted = fresh_context_compact_messages(
+        &ctx,
+        &msgs,
+        20_000,
+        &FreshOptions { handoff_text: "Compact summary text".into(), force: true, ..FreshOptions::default() },
+    )
+    .await
+    .expect("compaction succeeds");
+
+    let durable_texts: Vec<String> = compacted.messages.iter().filter(|m| m.source == Some(Source::DurableContext)).map(AgentMessage::text).collect();
+    assert_eq!(durable_texts.len(), 2, "must drop the 2 superseded updates and keep refresh + active delta: {durable_texts:?}");
+    assert!(durable_texts[0].contains("Rescued consolidation baseline"));
+    assert!(durable_texts[1].contains("active-delta"));
+    assert!(!durable_texts.iter().any(|t| t.contains("Superseded delta")));
+
+    // 2. Full Run compaction pass rescues durable blocks and resets leading prefix cleanly without PrefixMutation.
+    struct FixedDurableSource;
+    #[async_trait]
+    impl DurableContextSource for FixedDurableSource {
+        async fn collect(&self) -> DurableContextInput {
+            DurableContextInput {
+                active_goal_objective: Some("Finish compaction cleanly".into()),
+                summary_text: Some("Post-compaction fresh state".into()),
+                ..DurableContextInput::default()
+            }
+        }
+    }
+
+    let compact_settings = CompactSettings {
+        auto: true,
+        context_window: Some(20_000),
+        explicit_boundary: Some(6_000),
+        request_reserve_tokens: 100,
+        configured_reserve_tokens: 100,
+        token_calibration: 1.0,
+        ..CompactSettings::default()
+    };
+    let compactor = FreshCompactor::for_session(SessionCompactor {
+        settings: compact_settings.clone(),
+        parts: Arc::new(FreshParts {
+            media: Arc::new(ZeroMedia),
+            replay_owner: crate::compact_support::replay_owner(),
+            rows: Arc::new(CompactRows),
+            archive: Arc::new(crate::compact_support::PreviewArchive { session: "sess_durable_run".into() }),
+            attachments: Arc::new(crate::compact_support::NoAttachments),
+            redactor: Arc::new(crate::compact_support::NoRedaction),
+            blobs: Arc::new(crate::compact_support::NoBlobs),
+            skills: None,
+        }),
+        triggers: TriggerSeams { tool_media: Arc::new(ZeroToolMedia), native_pdf: false },
+        fork: Arc::new(NoFork),
+        resolver: Arc::new(FixedResolver),
+        summary_mode: SummaryMode::Smart,
+        conversation_threshold_tokens: Some(1),
+    })
+    .expect("compactor");
+
+    let mut cfg = config();
+    cfg.durable_context_enabled = true;
+    cfg.durable_context_source = Some(Arc::new(FixedDurableSource));
+    cfg.compact = Some(compact_settings);
+
+    let filler = "details ".repeat(1_600);
+    let h = Harness::new(vec![turn(vec![text("After compact answer."), done(StopReason::EndTurn)])]);
+    let mut h = h;
+    h.real_compactor = Some(compactor);
+
+    let run_msgs = vec![
+        AgentMessage::user(format!("Old turn 1 {filler}")),
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_update>\n## Conversation summary so far\nDropped pre-refresh\n</durable_context_update>",
+        ),
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_data>\n## Conversation summary so far\nKept pre-compact baseline\n</durable_context_data>",
+        ),
+        AgentMessage::assistant(format!("Old reply {filler}"), Vec::new()),
+        AgentMessage::user("Final question"),
+    ];
+    let out = finish(h.run(cfg, vec![], run_msgs)).await;
+    assert!(out.carry.guard_events.is_empty(), "compaction + re-freeze must NOT emit unexpected prefix breaks: {:?}", out.carry.guard_events);
+    let kept_durable: Vec<String> = out.transcript.iter().filter(|m| m.source == Some(Source::DurableContext)).map(AgentMessage::text).collect();
+    assert!(kept_durable.iter().any(|t| t.contains("Kept pre-compact baseline")), "compacted transcript must keep rescued refresh: {kept_durable:?}");
+    assert!(!kept_durable.iter().any(|t| t.contains("Dropped pre-refresh")));
+    let req_wire = h.provider.requests()[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
+    assert!(req_wire.contains(DATA_BLOCK_OPEN));
+    assert!(req_wire.contains("Post-compaction fresh state"));
+}

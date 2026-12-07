@@ -17,6 +17,7 @@ use easyhub_core_api::domain::provider::Message;
 use easyhub_core_api::domain::provider::ModelRequest;
 use easyhub_core_api::domain::provider::ProviderAdapter;
 use easyhub_core_api::domain::provider::ProviderError;
+use easyhub_core_api::domain::provider::Role;
 use easyhub_core_api::domain::provider::SendEnd;
 use easyhub_core_api::domain::provider::StopReason;
 use easyhub_core_api::domain::provider::StreamEvent;
@@ -379,6 +380,7 @@ impl Run {
             options.effort_projection = wiring.carried(&self.messages);
         }
         let messages = if self.unprojected { self.messages.iter().map(AgentMessage::wire).collect() } else { crate::project::project_for_wire(&self.messages) };
+        let messages = self.with_durable_prefix_messages(messages);
         let messages = self.with_image_choices(messages);
         let messages = self.with_pii_redaction(messages);
         // The tail reminder rides on this request only; the assistant turn it
@@ -386,6 +388,91 @@ impl Run {
         let (request, reminder) = assemble_request(&self.model, options, messages, self.env.tail.as_deref(), self.request_tools());
         self.last_reminder = reminder;
         request
+    }
+
+    async fn append_durable_message(&mut self, text: String) -> Result<(), AgentError> {
+        let msg = AgentMessage::sourced(Source::DurableContext, text);
+        self.messages.push(msg.clone());
+        let ticket = or_cancelled(&self.cancel, self.env.sink.commit(&msg)).await.ok_or(AgentError::Aborted)?.map_err(AgentError::Commit)?;
+        self.until_durable(ticket).await
+    }
+
+    async fn prepare_durable_context(&mut self) -> Result<(), AgentError> {
+        if !self.config.durable_context_enabled {
+            return Ok(());
+        }
+        let pii = match self.config.pii_redaction.as_ref().filter(|c| c.enabled) {
+            Some(cfg) => match crate::compact::pii::PiiRedactor::new(cfg.clone()) {
+                Ok(redactor) => Some(redactor),
+                Err(err) => {
+                    let mut error = ProviderError::new(ErrorKind::InvalidRequest, DeliveryState::NotSent);
+                    error.message = format!("Nothing was sent. Opt-in PII redaction failed closed: {err}");
+                    return Err(AgentError::Provider(Box::new(error)));
+                }
+            },
+            None => None,
+        };
+        let input = match &self.config.durable_context_source {
+            Some(source) => or_cancelled(&self.cancel, source.collect()).await.ok_or(AgentError::Aborted)?,
+            None => crate::durable_context::DurableContextInput::default(),
+        };
+        let rewrite_pending = self.cache_break_intent.as_deref().is_some_and(crate::prefix_guard::is_rewrite_intent);
+        if self.carry.durable_prefix.is_none() && self.carry.prefix_guard.is_some() && !rewrite_pending {
+            // Prefix already settled before durable context was enabled: keep leading prefix untouched
+            // and emit the initial state as a trailing refresh instead of mutating indices 0..k.
+            self.durable_planner = crate::durable_context::DurableContextPlanner::from_snapshot(Some(Default::default()));
+            self.carry.durable_prefix = Some(crate::durable_context::DurablePrefixState::default());
+        }
+        let start = self.carry.durable_history_start.min(self.messages.len());
+        let history_blocks = crate::durable_context::collect_durable_history(&self.messages[start..], self.durable_planner.snapshot());
+        let plan = self.durable_planner.plan(&input, &history_blocks, pii.as_ref()).map_err(|err| {
+            let mut error = ProviderError::new(ErrorKind::InvalidRequest, DeliveryState::NotSent);
+            error.message = format!("Nothing was sent. Opt-in PII redaction failed closed: {err}");
+            AgentError::Provider(Box::new(error))
+        })?;
+
+        if self.carry.durable_prefix.is_none() {
+            self.carry.durable_prefix = Some(crate::durable_context::DurablePrefixState {
+                authority_contract: plan.authority_contract.clone(),
+                leading_anchor: plan.leading_anchor.as_ref().map(|b| b.content.clone()),
+                contract_in_tail: false,
+            });
+            self.carry.durable_history_start = self.messages.len();
+        }
+        self.carry.durable_snapshot = self.durable_planner.snapshot().cloned();
+
+        let needs_tail_contract = self.carry.durable_prefix.as_ref().is_some_and(|p| p.authority_contract.is_none() && !p.contract_in_tail);
+        if needs_tail_contract && let Some(contract) = plan.authority_contract {
+            self.append_durable_message(contract).await?;
+            if let Some(prefix) = &mut self.carry.durable_prefix {
+                prefix.contract_in_tail = true;
+            }
+        }
+        if let Some(trailing) = plan.trailing_block {
+            self.append_durable_message(trailing.content).await?;
+        }
+        Ok(())
+    }
+
+    fn with_durable_prefix_messages(&self, mut messages: Vec<Message>) -> Vec<Message> {
+        let Some(prefix) = self.carry.durable_prefix.as_ref().filter(|_| self.config.durable_context_enabled) else {
+            return messages;
+        };
+        if prefix.authority_contract.is_none() && prefix.leading_anchor.is_none() {
+            return messages;
+        }
+        let insert_at = messages.iter().take_while(|m| m.role == Role::System).count();
+        let mut injected = Vec::with_capacity(2);
+        if let Some(contract) = &prefix.authority_contract {
+            injected.push(Message::new(Role::System, easyhub_core_api::domain::provider::Content::Text(contract.clone().into())));
+        }
+        if let Some(anchor) = &prefix.leading_anchor {
+            let content =
+                if self.unprojected { anchor.clone() } else { format!("<easyhub-runtime kind=\"context-attachment\">\n{anchor}\n</easyhub-runtime>") };
+            injected.push(Message::new(Role::User, easyhub_core_api::domain::provider::Content::Text(content.into())));
+        }
+        messages.splice(insert_at..insert_at, injected);
+        messages
     }
 
     /// Applies opt-in stateless HMAC PII masking to wire messages only; `self.messages` stays untouched.
@@ -532,6 +619,7 @@ impl Run {
             self.env.observer.local_wait(Some("preparing"));
             self.drop_eager();
             self.served_model = None;
+            self.prepare_durable_context().await?;
             let request = Arc::new(self.build_request());
             let image_refusal = self.image_choices_refusal.take();
             let pii_refusal = self.pii_redaction_refusal.take();

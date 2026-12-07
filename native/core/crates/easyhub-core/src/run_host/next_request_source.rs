@@ -216,6 +216,24 @@ impl NextMainRequest for NextRequestSource {
         parts.outside_agents()?.serves(&header).then(|| super::side_question_store::SIDE_QUESTION_OUTSIDE_AGENT.to_owned())
     }
 
+    fn redact_fork(&self, thread: &ThreadId, request: &mut ModelRequest) -> Result<(), String> {
+        let Some((directory, parts)) = self.bound.get() else {
+            return Ok(());
+        };
+        let Some(directory) = directory.upgrade() else {
+            return Ok(());
+        };
+        let Some(handle) = directory.handle(thread) else {
+            return Ok(());
+        };
+        let header = handle.live_header().header();
+        if let Some(pii) = parts.pii_redaction(thread, &header).filter(|cfg| cfg.enabled) {
+            let redactor = easyhub_agent::compact::pii::PiiRedactor::new(pii).map_err(|err| format!("Opt-in PII redaction failed closed: {err}"))?;
+            redactor.redact_wire_messages(&mut request.messages).map_err(|err| format!("Opt-in PII redaction failed closed: {err}"))?;
+        }
+        Ok(())
+    }
+
     async fn compact(&self, thread: &ThreadId) -> Result<(), String> {
         use easyhub_core_api::ThreadHandle as _;
         let (directory, _) = self.bound.get().ok_or("the session directory is not bound")?;

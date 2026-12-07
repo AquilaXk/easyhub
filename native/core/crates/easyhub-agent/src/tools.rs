@@ -1989,6 +1989,7 @@ mod tests {
             },
             signal: crate::cancel::Cancel::from_token(&cancel),
             cancel,
+            user_messages: Vec::new(),
         };
         Held { env, started, signalled, release, dropped }
     }
@@ -2312,6 +2313,8 @@ pub(crate) struct CallEnv {
     pub(crate) answer_by: AnswerBy,
     /// Pointer coordinate convention declared for the active model/route on `computer` calls.
     pub(crate) computer_coordinate_space: easyhub_core_api::domain::computer::CoordinateSpace,
+    /// Recent actual user instructions extracted for pre-approval review.
+    pub(crate) user_messages: Vec<String>,
 }
 /// When an agent outside the loop must have the answer to the call it waits on ([`CallOptions::answer_by`]), shared by a run
 /// and its calls: cleared for a call that agent no longer waits on, which a tool that has not started yet then never sees.
@@ -2415,33 +2418,31 @@ fn unapproved_detail(resolution: &ApprovalResolution, reason: &str) -> String {
 /// The gate, the approval wait and the final surface judgement of one call: the call to
 /// dispatch, or the model-visible refusal.
 pub(crate) async fn authorize(
-    call: (&str, &str),
-    arguments: &JsonValue,
+    call_id: &str,
+    target: GateCall,
     cwd: &std::path::Path,
     gate: &dyn ToolGate,
     approvals: &dyn ApprovalGate,
     observer: &dyn crate::env::RunObserver,
     guards: &dyn TurnGuards,
 ) -> Result<GateCall, String> {
-    let (call_id, name) = call;
-    let target = GateCall::new(name, arguments.clone()).at(cwd);
     let decision = gate.check_call(call_id, &target).await;
-    finish_authorize(name, (target, decision), cwd, gate, approvals, observer, guards).await
+    let name = target.name.clone();
+    finish_authorize(&name, (target, decision), cwd, gate, approvals, observer, guards).await
 }
 
 pub(crate) async fn authorize_outside(
-    call: (&str, &str),
-    arguments: &JsonValue,
+    call_id: &str,
+    target: GateCall,
     cwd: &std::path::Path,
     gate: &dyn ToolGate,
     approvals: &dyn ApprovalGate,
     observer: &dyn crate::env::RunObserver,
     guards: &dyn TurnGuards,
 ) -> Option<Result<GateCall, String>> {
-    let (call_id, name) = call;
-    let target = GateCall::new(name, arguments.clone()).at(cwd);
     let decision = gate.check_outside_call(call_id, &target).await?;
-    Some(finish_authorize(name, (target, decision), cwd, gate, approvals, observer, guards).await)
+    let name = target.name.clone();
+    Some(finish_authorize(&name, (target, decision), cwd, gate, approvals, observer, guards).await)
 }
 
 async fn finish_authorize(
@@ -2507,8 +2508,8 @@ pub async fn run_nested(
 ) -> ToolOutcome {
     let refused = |text: String| ToolError::new(ToolErrorCode::DeniedByPolicy { rule: "pipeline".to_owned() }, text);
     let target = authorize(
-        (ctx.call_id.as_str(), name),
-        &arguments,
+        ctx.call_id.as_str(),
+        GateCall::new(name, arguments).at(ctx.cwd.as_path()),
         ctx.cwd.as_path(),
         pipeline.gate.as_ref(),
         ctx.approvals.as_ref(),
@@ -2554,6 +2555,7 @@ pub async fn run_nested(
         schema_name: target.schema_name.clone(),
         cwd: target.cwd.clone(),
         connector_account: target.connector_account.clone(),
+        user_messages: target.user_messages.clone(),
     };
     let timeout = ctx.deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let mut running = Box::pin(easyhub_rt::in_tool_call(easyhub_rt::tool_label(&spec.name), tool.call(&nested, args)));
@@ -2697,17 +2699,10 @@ async fn execute_gated(
     {
         return cancelled();
     }
+    let initial = GateCall::new(&name, call.arguments.clone()).at(cwd.as_path()).with_user_messages(env.user_messages.clone());
     let authorized = or_cancelled(
         &env.cancel,
-        authorize(
-            (&call.id, &name),
-            &call.arguments,
-            cwd.as_path(),
-            env.gate.as_ref(),
-            env.tool_env.approvals.as_ref(),
-            env.observer.as_ref(),
-            env.guards.as_ref(),
-        ),
+        authorize(&call.id, initial, cwd.as_path(), env.gate.as_ref(), env.tool_env.approvals.as_ref(), env.observer.as_ref(), env.guards.as_ref()),
     )
     .await;
     let target = match authorized {
@@ -2835,6 +2830,7 @@ async fn execute_gated(
                             schema_name: target.schema_name.clone(),
                             cwd: target.cwd.clone(),
                             connector_account: target.connector_account.clone(),
+                            user_messages: target.user_messages.clone(),
                         },
                         visible,
                     ),

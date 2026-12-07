@@ -16,10 +16,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::typesafe::{DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL_SECS, DEFAULT_MAX_STATE_CHARS, LruTtlCache, canonical_json, sha256_hex_prefix};
+use super::typesafe::{
+    ACCEPT_ENCODING_IDENTITY, DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL_SECS, DEFAULT_MAX_STATE_CHARS, LruTtlCache, MAX_RESPONSE_BYTES, TypeSafeConnection,
+    TypeSafeGuardrail, TypeSafeGuardrailConfig, TypeSafeVerdict, canonical_json, reject_non_identity_encoding, sha256_hex_prefix, validate_http_endpoint_url,
+};
 
 pub const REVIEW_POLICY_VERSION: &str = "tool-approval-v1";
 
@@ -34,6 +38,9 @@ pub const MAX_VERDICT_REASON_CHARS: usize = 1_000;
 
 // WHY: Caps raw reviewer model response bytes before JSON parsing to bound memory on hostile output.
 pub const MAX_VERDICT_RAW_BYTES: usize = 16 * 1024;
+
+// WHY: Bounds complete OpenAI chat-completions JSON envelope before extracting verdict content.
+pub const MAX_HTTP_REVIEWER_RESPONSE_BYTES: usize = MAX_RESPONSE_BYTES;
 
 /// Fixed tool-less pre-approval rubric sent as the system prompt.
 pub const REVIEW_POLICY: &str = "\
@@ -270,6 +277,409 @@ impl PreApprovalReviewer for IsolatedApprovalReviewer {
     }
 }
 
+/// [`PreApprovalReviewer`] adapter around [`TypeSafeGuardrail`] mapping `Allow -> Allow`,
+/// `Deny -> Deny`, and guardrail errors or timeouts fail-closed to `Ask`.
+pub struct TypeSafePreApprovalReviewer {
+    guardrail: Arc<TypeSafeGuardrail>,
+    timeout: Duration,
+}
+
+impl TypeSafePreApprovalReviewer {
+    pub fn new(guardrail: Arc<TypeSafeGuardrail>, timeout: Duration) -> Self {
+        Self { guardrail, timeout }
+    }
+}
+
+#[async_trait]
+impl PreApprovalReviewer for TypeSafePreApprovalReviewer {
+    async fn review_call(&self, request: &ReviewRequest) -> ReviewVerdict {
+        let eval = easyhub_rt::time::timeout(self.timeout, self.guardrail.evaluate(&request.tool_name, &request.args)).await;
+        match eval {
+            Ok(Ok(TypeSafeVerdict::Allow { probability, model, cached, state_digest })) => ReviewVerdict {
+                outcome: ReviewOutcome::Allow,
+                risk: RiskLevel::Low,
+                authorization: AuthorizationBasis::Implied,
+                reason: format!(
+                    "TypeSafe guardrail allowed (p={} model={} cached={} digest={})",
+                    probability.map_or_else(|| "unprobed".to_owned(), |p| format!("{p:.3}")),
+                    model.as_deref().unwrap_or("none"),
+                    cached,
+                    state_digest.as_deref().unwrap_or("none"),
+                ),
+            },
+            Ok(Ok(TypeSafeVerdict::Deny { code, reason, .. })) => ReviewVerdict::deny(RiskLevel::High, format!("{code}: {reason}")),
+            Ok(Err(err)) => ReviewVerdict::fallback_ask(format!("TypeSafe guardrail failed closed ({err}); human approval is required.")),
+            Err(_) => ReviewVerdict::fallback_ask("TypeSafe guardrail timed out; human approval is required."),
+        }
+    }
+}
+
+/// Connection configuration for [`HttpReviewerModel`] (OpenAI-compatible chat-completions JSON).
+#[derive(Clone)]
+pub struct HttpReviewerModelConfig {
+    pub endpoint_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub request_timeout: Duration,
+    pub allow_insecure_loopback: bool,
+}
+
+impl std::fmt::Debug for HttpReviewerModelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpReviewerModelConfig")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("request_timeout", &self.request_timeout)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
+            .finish()
+    }
+}
+
+impl HttpReviewerModelConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let _ = validate_http_endpoint_url(&self.endpoint_url, self.allow_insecure_loopback)?;
+        if self.api_key.is_empty() || !self.api_key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("isolated reviewer api_key must be non-empty trimmed HTTP header ASCII".to_owned());
+        }
+        if self.model.trim().is_empty() || self.model.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("isolated reviewer model must be non-empty without control characters".to_owned());
+        }
+        if self.request_timeout.is_zero() {
+            return Err("isolated reviewer request_timeout must be non-zero".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Tool-free HTTP OpenAI-compatible chat-completions client implementing [`ReviewerModel`].
+#[derive(Clone, Debug)]
+pub struct HttpReviewerModel {
+    config: HttpReviewerModelConfig,
+    client: reqwest::Client,
+}
+
+impl HttpReviewerModel {
+    pub fn new(config: HttpReviewerModelConfig) -> Result<Self, String> {
+        config.validate()?;
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(|_| "failed to build reviewer HTTP client".to_owned())?;
+        Ok(Self { config, client })
+    }
+}
+
+#[async_trait]
+impl ReviewerModel for HttpReviewerModel {
+    async fn review(&self, system_prompt: &str, payload: &str) -> Result<String, String> {
+        // Zero tools: the isolated reviewer evaluates intent vs proposed args strictly from JSON text.
+        let request_body = json!({
+            "model": self.config.model,
+            "temperature": 0,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": payload },
+            ],
+        });
+        let body_bytes = serde_json::to_vec(&request_body).map_err(|_| "reviewer payload serialization failed".to_owned())?;
+        let mut response = self
+            .client
+            .post(&self.config.endpoint_url)
+            .header(AUTHORIZATION, format!("Bearer {}", self.config.api_key))
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, ACCEPT_ENCODING_IDENTITY)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body_bytes)
+            .send()
+            .await
+            .map_err(|_| "reviewer HTTP request failed".to_owned())?;
+
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(format!("reviewer HTTP status {status}"));
+        }
+        reject_non_identity_encoding(response.headers()).map_err(|err| format!("reviewer encoding rejected: {err:?}"))?;
+        if let Some(declared) = response.content_length()
+            && declared > MAX_HTTP_REVIEWER_RESPONSE_BYTES as u64
+        {
+            return Err(format!("reviewer HTTP response exceeded {MAX_HTTP_REVIEWER_RESPONSE_BYTES} bytes"));
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "reviewer HTTP body read failed".to_owned())? {
+            if body.len().saturating_add(chunk.len()) > MAX_HTTP_REVIEWER_RESPONSE_BYTES {
+                return Err(format!("reviewer HTTP response exceeded {MAX_HTTP_REVIEWER_RESPONSE_BYTES} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let envelope: Value = serde_json::from_slice(&body).map_err(|_| "reviewer response was not valid JSON".to_owned())?;
+        let content = envelope
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|msg| msg.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "reviewer response missing choices[0].message.content".to_owned())?;
+        if content.len() > MAX_VERDICT_RAW_BYTES {
+            return Err(format!("reviewer verdict exceeded {MAX_VERDICT_RAW_BYTES} bytes"));
+        }
+        Ok(content.to_owned())
+    }
+}
+
+/// Composite [`PreApprovalReviewer`] chaining TypeSafe guardrail checks and an isolated LLM reviewer.
+/// Any `Deny` or `Ask` (fail-closed) stops immediately; both configured reviewers must agree on `Allow`.
+pub struct CompositePreApprovalReviewer {
+    typesafe: Option<Arc<TypeSafePreApprovalReviewer>>,
+    isolated: Option<Arc<IsolatedApprovalReviewer>>,
+}
+
+impl CompositePreApprovalReviewer {
+    pub fn new(typesafe: Option<Arc<TypeSafePreApprovalReviewer>>, isolated: Option<Arc<IsolatedApprovalReviewer>>) -> Self {
+        Self { typesafe, isolated }
+    }
+}
+
+#[async_trait]
+impl PreApprovalReviewer for CompositePreApprovalReviewer {
+    async fn review_call(&self, request: &ReviewRequest) -> ReviewVerdict {
+        if let Some(typesafe) = &self.typesafe {
+            let verdict = typesafe.review_call(request).await.enforce_policy();
+            if verdict.outcome != ReviewOutcome::Allow {
+                return verdict;
+            }
+        }
+        if let Some(isolated) = &self.isolated {
+            return isolated.review_call(request).await.enforce_policy();
+        }
+        ReviewVerdict::fallback_ask("No pre-approval reviewer is active; human approval is required.")
+    }
+}
+
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn opt_string_set(obj: &Map<String, Value>, key: &str) -> Result<Option<HashSet<String>>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut set = HashSet::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(format!("preApprovalReviewer.{key} entries must be non-empty strings"));
+                };
+                set.insert(s.to_owned());
+            }
+            Ok(Some(set))
+        }
+        Some(_) => Err(format!("preApprovalReviewer.{key} must be an array of strings")),
+    }
+}
+
+fn opt_u64_ms(obj: &Map<String, Value>, key: &str, default_ms: u64) -> Result<Duration, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(Duration::from_millis(default_ms)),
+        Some(v) => v
+            .as_u64()
+            .filter(|ms| *ms >= 1)
+            .map(Duration::from_millis)
+            .ok_or_else(|| format!("preApprovalReviewer.{key} must be a positive integer millisecond value")),
+    }
+}
+
+fn opt_usize_pos(obj: &Map<String, Value>, key: &str, default_val: usize) -> Result<usize, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default_val),
+        Some(v) => {
+            v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n >= 1).ok_or_else(|| format!("preApprovalReviewer.{key} must be a positive integer"))
+        }
+    }
+}
+
+fn resolve_field(
+    env: &dyn Fn(&str) -> Option<String>,
+    env_key: &str,
+    primary: Option<&Map<String, Value>>,
+    secondary: Option<&Map<String, Value>>,
+    json_key: &str,
+) -> String {
+    if let Some(raw) = env(env_key) {
+        return raw.trim().to_owned();
+    }
+    let from_primary = json_str(primary, json_key);
+    if !from_primary.is_empty() {
+        return from_primary;
+    }
+    json_str(secondary, json_key)
+}
+
+fn json_str(obj: Option<&Map<String, Value>>, key: &str) -> String {
+    obj.and_then(|m| m.get(key)).and_then(Value::as_str).unwrap_or_default().trim().to_owned()
+}
+
+/// Builds an opt-in [`PreApprovalReviewer`] from the private `preApprovalReviewer` JSON section
+/// and `EASYHUB_PRE_APPROVAL_REVIEWER_*` / `EASYHUB_TYPESAFE_*` environment variables.
+///
+/// Disabled by default (`Ok(None)`). When enabled with missing, incomplete, or invalid endpoint/secret
+/// configuration, fails closed with `Err(...)` rather than silently disabling pre-approval review.
+pub fn build_pre_approval_reviewer_from_json(
+    section: Option<&Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn PreApprovalReviewer>>, String> {
+    let env_enabled = env("EASYHUB_PRE_APPROVAL_REVIEWER_ENABLED").and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { None } else { Some(parse_bool_str(trimmed)) }
+    });
+
+    let section_obj = match section {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(obj)) => Some(obj),
+        Some(_) => {
+            if matches!(env_enabled, Some(Some(false))) {
+                return Ok(None);
+            }
+            return Err("preApprovalReviewer config section must be a JSON object".to_owned());
+        }
+    };
+
+    let enabled = match env_enabled {
+        Some(Some(flag)) => flag,
+        Some(None) => return Err("EASYHUB_PRE_APPROVAL_REVIEWER_ENABLED must be a boolean".to_owned()),
+        None => match section_obj.and_then(|obj| obj.get("enabled")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err("preApprovalReviewer.enabled must be a boolean".to_owned()),
+        },
+    };
+
+    if !enabled {
+        return Ok(None);
+    }
+
+    let allow_insecure_loopback = match section_obj.and_then(|obj| obj.get("allowInsecureLoopback")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("preApprovalReviewer.allowInsecureLoopback must be a boolean".to_owned()),
+    };
+
+    let shared_allowed_tools = match section_obj {
+        Some(obj) => opt_string_set(obj, "allowedTools")?,
+        None => None,
+    };
+
+    let typesafe_sub = match section_obj.and_then(|obj| obj.get("typesafe")) {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err("preApprovalReviewer.typesafe must be a JSON object".to_owned()),
+    };
+    let typesafe_requested = typesafe_sub.is_some() || env("EASYHUB_TYPESAFE_ENDPOINT_URL").is_some() || env("EASYHUB_TYPESAFE_API_KEY").is_some();
+
+    let typesafe = if typesafe_requested {
+        let empty = Map::new();
+        let sub = typesafe_sub.unwrap_or(&empty);
+        let sub_enabled = match sub.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("preApprovalReviewer.typesafe.enabled must be a boolean".to_owned()),
+        };
+        if sub_enabled {
+            let endpoint_url = resolve_field(env, "EASYHUB_TYPESAFE_ENDPOINT_URL", Some(sub), None, "endpointUrl");
+            let api_key = resolve_field(env, "EASYHUB_TYPESAFE_API_KEY", Some(sub), None, "apiKey");
+            let model = resolve_field(env, "EASYHUB_TYPESAFE_MODEL", Some(sub), None, "model");
+            let timeout = opt_u64_ms(sub, "timeoutMs", DEFAULT_REVIEWER_TIMEOUT_SECS * 1_000)?;
+            let max_attempts = opt_usize_pos(sub, "maxAttempts", 1)?;
+            let retry_backoff = opt_u64_ms(sub, "retryBackoffMs", 50)?;
+            let conn = TypeSafeConnection { endpoint_url, api_key, model, request_timeout: timeout, deadline: timeout, max_attempts, retry_backoff };
+            conn.validate_strict(allow_insecure_loopback).map_err(|e| format!("invalid TypeSafe reviewer config: {e}"))?;
+            let threshold = match sub.get("threshold") {
+                None | Some(Value::Null) => 0.5,
+                Some(v) => v.as_f64().ok_or_else(|| "preApprovalReviewer.typesafe.threshold must be a float".to_owned())?,
+            };
+            let allowed_tools = match opt_string_set(sub, "allowedTools")? {
+                Some(tools) => Some(tools),
+                None => shared_allowed_tools.clone(),
+            };
+            let probed_tools = opt_string_set(sub, "probedTools")?;
+            let max_state_chars = opt_usize_pos(sub, "maxStateChars", DEFAULT_MAX_STATE_CHARS)?;
+            let mut ts_cfg = TypeSafeGuardrailConfig::with_defaults(conn);
+            ts_cfg.threshold = threshold;
+            ts_cfg.allowed_tools = allowed_tools;
+            ts_cfg.probed_tools = probed_tools;
+            ts_cfg.max_state_chars = max_state_chars;
+            let guardrail = TypeSafeGuardrail::new(ts_cfg).map_err(|e| format!("invalid TypeSafe guardrail config: {e}"))?;
+            Some(Arc::new(TypeSafePreApprovalReviewer::new(Arc::new(guardrail), timeout)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let isolated_sub = match section_obj.and_then(|obj| obj.get("isolated")) {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err("preApprovalReviewer.isolated must be a JSON object".to_owned()),
+    };
+    let top_has_endpoint = section_obj.is_some_and(|m| m.get("endpointUrl").is_some() || m.get("apiKey").is_some() || m.get("model").is_some());
+    let isolated_requested = isolated_sub.is_some()
+        || top_has_endpoint
+        || env("EASYHUB_PRE_APPROVAL_REVIEWER_ENDPOINT_URL").is_some()
+        || env("EASYHUB_PRE_APPROVAL_REVIEWER_API_KEY").is_some();
+
+    let isolated = if isolated_requested {
+        let empty = Map::new();
+        let sub = isolated_sub.or(section_obj).unwrap_or(&empty);
+        let sub_enabled = match sub.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("preApprovalReviewer.isolated.enabled must be a boolean".to_owned()),
+        };
+        if sub_enabled {
+            let fallback_obj = section_obj;
+            let endpoint_url = resolve_field(env, "EASYHUB_PRE_APPROVAL_REVIEWER_ENDPOINT_URL", Some(sub), fallback_obj, "endpointUrl");
+            let api_key = resolve_field(env, "EASYHUB_PRE_APPROVAL_REVIEWER_API_KEY", Some(sub), fallback_obj, "apiKey");
+            let model = resolve_field(env, "EASYHUB_PRE_APPROVAL_REVIEWER_MODEL", Some(sub), fallback_obj, "model");
+            let timeout = opt_u64_ms(sub, "timeoutMs", DEFAULT_REVIEWER_TIMEOUT_SECS * 1_000)?;
+            let max_state_chars = opt_usize_pos(sub, "maxStateChars", DEFAULT_MAX_STATE_CHARS)?;
+            let max_input_bytes = opt_usize_pos(sub, "maxInputBytes", DEFAULT_REVIEWER_MAX_INPUT_BYTES)?;
+            let allowed_tools = match opt_string_set(sub, "allowedTools")? {
+                Some(tools) => Some(tools),
+                None => shared_allowed_tools,
+            };
+            let http_model =
+                Arc::new(HttpReviewerModel::new(HttpReviewerModelConfig { endpoint_url, api_key, model, request_timeout: timeout, allow_insecure_loopback })?);
+            let reviewer_cfg = ReviewerConfig { enabled: true, allowed_tools, max_state_chars, max_input_bytes, timeout, ..ReviewerConfig::default() };
+            Some(Arc::new(IsolatedApprovalReviewer::new(reviewer_cfg, http_model)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match (typesafe, isolated) {
+        (None, None) => Err("preApprovalReviewer is enabled but neither typesafe nor isolated reviewer is configured".to_owned()),
+        (Some(ts), None) => Ok(Some(ts)),
+        (None, Some(iso)) => Ok(Some(iso)),
+        (Some(ts), Some(iso)) => Ok(Some(Arc::new(CompositePreApprovalReviewer::new(Some(ts), Some(iso))))),
+    }
+}
+
 /// Parses and validates the strict JSON verdict returned by a reviewer model.
 pub fn parse_review_verdict(raw: &str) -> Option<ReviewVerdict> {
     if raw.len() > MAX_VERDICT_RAW_BYTES {
@@ -422,5 +832,139 @@ mod tests {
         assert_eq!(allow_review.review(&rq_a).await.outcome, ReviewOutcome::Allow);
         assert_eq!(allow_review.review(&rq_b).await.outcome, ReviewOutcome::Allow);
         assert_eq!(model.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_reviewer_model_and_config_builder_enforce_https_zero_tools_and_fail_closed() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Disabled by default.
+        assert!(build_pre_approval_reviewer_from_json(None, &|_| None).expect("default disabled").is_none());
+        assert!(build_pre_approval_reviewer_from_json(Some(&json!({ "enabled": false })), &|_| None).expect("explicitly disabled").is_none());
+
+        // Debug must redact API key.
+        let dbg_cfg = HttpReviewerModelConfig {
+            endpoint_url: "https://reviewer.example.com/v1/chat/completions".to_owned(),
+            api_key: "super-secret-reviewer-key".to_owned(),
+            model: "rev-1".to_owned(),
+            request_timeout: Duration::from_secs(5),
+            allow_insecure_loopback: false,
+        };
+        let dbg = format!("{dbg_cfg:?}");
+        assert!(!dbg.contains("super-secret-reviewer-key"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Non-loopback http or missing config fails closed when enabled.
+        assert!(build_pre_approval_reviewer_from_json(Some(&json!({ "enabled": true })), &|_| None).is_err(), "enabled without endpoint must fail closed");
+        assert!(
+            build_pre_approval_reviewer_from_json(
+                Some(&json!({
+                    "enabled": true,
+                    "allowInsecureLoopback": true,
+                    "isolated": {
+                        "endpointUrl": "http://remote.example.com/v1/chat/completions",
+                        "apiKey": "secret",
+                        "model": "m"
+                    }
+                })),
+                &|_| None
+            )
+            .is_err(),
+            "plain http on non-loopback must fail even with allowInsecureLoopback"
+        );
+        assert!(
+            build_pre_approval_reviewer_from_json(
+                Some(&json!({
+                    "enabled": true,
+                    "allowInsecureLoopback": false,
+                    "isolated": {
+                        "endpointUrl": "http://127.0.0.1:9999/v1/chat/completions",
+                        "apiKey": "secret",
+                        "model": "m"
+                    }
+                })),
+                &|_| None
+            )
+            .is_err(),
+            "loopback http requires explicit opt-in"
+        );
+
+        let ts_server = MockServer::start().await;
+        let llm_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/evaluate"))
+            .and(header("accept-encoding", "identity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "jev-v1",
+                "answers": {
+                    "risky_tool_call": { "type": "noul", "noul": 0.1 }
+                }
+            })))
+            .expect(1)
+            .mount(&ts_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("accept-encoding", "identity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "{\"outcome\":\"allow\",\"risk\":\"low\",\"authorization\":\"explicit\",\"reason\":\"user asked to inspect README\"}"
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&llm_server)
+            .await;
+
+        let cfg = json!({
+            "enabled": true,
+            "allowInsecureLoopback": true,
+            "typesafe": {
+                "endpointUrl": format!("{}/v1/evaluate", ts_server.uri()),
+                "apiKey": "ts-secret",
+                "model": "jev-v1",
+                "threshold": 0.5,
+                "timeoutMs": 3000
+            },
+            "isolated": {
+                "endpointUrl": format!("{}/v1/chat/completions", llm_server.uri()),
+                "apiKey": "llm-secret",
+                "model": "rev-model",
+                "timeoutMs": 3000
+            }
+        });
+        let reviewer = build_pre_approval_reviewer_from_json(Some(&cfg), &|_| None).expect("valid composite config").expect("enabled");
+
+        let rq = ReviewRequest { tool_name: "read".to_owned(), args: json!({"path": "README.md"}), user_messages: vec!["Please read README.md".to_owned()] };
+        let verdict = reviewer.review_call(&rq).await;
+        assert_eq!(verdict.outcome, ReviewOutcome::Allow);
+
+        // Verify zero tools and user_messages arrived in HTTP request payload to isolated LLM.
+        let llm_reqs = llm_server.received_requests().await.expect("requests");
+        assert_eq!(llm_reqs.len(), 1);
+        let llm_body: Value = serde_json::from_slice(&llm_reqs[0].body).expect("json body");
+        assert!(llm_body.get("tools").is_none(), "isolated reviewer must never bind tools");
+        assert!(llm_body["messages"][1]["content"].as_str().unwrap().contains("Please read README.md"));
+
+        // Non-200 or invalid HTTP response from isolated model fails closed to Ask.
+        let fail_server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(503)).mount(&fail_server).await;
+        let fail_cfg = json!({
+            "enabled": true,
+            "allowInsecureLoopback": true,
+            "isolated": {
+                "endpointUrl": format!("{}/v1/chat/completions", fail_server.uri()),
+                "apiKey": "llm-secret",
+                "model": "rev-model",
+                "timeoutMs": 3000
+            }
+        });
+        let fail_rev = build_pre_approval_reviewer_from_json(Some(&fail_cfg), &|_| None).unwrap().unwrap();
+        assert_eq!(fail_rev.review_call(&rq).await.outcome, ReviewOutcome::Ask);
     }
 }

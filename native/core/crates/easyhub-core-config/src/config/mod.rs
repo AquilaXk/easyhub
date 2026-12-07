@@ -42,11 +42,13 @@ pub(crate) use separation::source_mode;
 mod browser_permissions;
 mod channel_follow;
 mod desktop;
+pub mod durable_context;
 pub mod hidden_agents;
 mod network_proxy_store;
 mod notifications;
 pub mod output_style;
 pub mod patch;
+pub mod pii_redaction;
 pub mod quota;
 mod retired_files;
 mod schema;
@@ -301,8 +303,10 @@ pub const SETTINGS_CHANGED: &str = "ui/settings/changed";
 
 /// The top-level keys Node's agent-settings watch did not see: `desktop` has its own owners and scope
 /// (agent-settings-watch.ts:17-18), and the notification preferences were a file of their own
-/// (notification-preferences.ts), announced as `notifications`.
-const NOT_AGENT_KEYS: &[&str] = &["desktop", "notifications"];
+/// (notification-preferences.ts), announced as `notifications`. Private opt-in security/runtime sections
+/// (`piiRedaction`, `preApprovalReviewer`, `durableContext`) are likewise excluded so writes to them do not
+/// broadcast unrelated `agent` settings changes.
+const NOT_AGENT_KEYS: &[&str] = &["desktop", "notifications", "piiRedaction", "preApprovalReviewer", "durableContext"];
 
 /// A registration of [`Config::on_adoption`]; dropping it ends the hook (Node's unsubscribe when its runtime is disposed).
 #[must_use = "the hook ends when the guard is dropped"]
@@ -775,6 +779,16 @@ impl Config {
 
     pub fn activity_rail_pins(&self) -> Option<ActivityRailPins> {
         desktop::activity_rail_pins(self.shared.doc.load().get("desktop")?.get("activityRailPins"))
+    }
+
+    /// Resolves private opt-in PII redaction config (`piiRedaction` + `EASYHUB_PII_*` env).
+    pub fn pii_redaction(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<easyhub_agent::compact::pii::PiiRedactionConfig> {
+        pii_redaction::resolve_pii_redaction(&self.shared.doc.load(), env)
+    }
+
+    /// Resolves whether opt-in durable context planning (`durableContext.enabled`) is active.
+    pub fn durable_context_enabled(&self, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        durable_context::resolve_durable_context_enabled(&self.shared.doc.load(), env)
     }
 
     /// A present canonical key wins even when it normalizes to Preview.

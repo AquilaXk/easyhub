@@ -23,6 +23,7 @@ use super::messages::latest_actual_user_instruction_index;
 use super::messages::pending_task_notification_indexes;
 use super::messages::split_protected_context;
 use super::skills::{CurrentSkills, SkillState, window_marker, window_start};
+use crate::durable_context::{collect_durable_history, durable_blocks_to_rescue, durable_history_to_keep, is_durable_contract_message};
 use crate::message::AgentMessage;
 use crate::message::Source;
 use crate::project::is_summary_message;
@@ -356,6 +357,7 @@ async fn fresh_tail(
     let continuation = if turn_input && opts.active_turn { active_turn_continuation(&source.live) } else { None };
     let mut volatile = execution.messages;
     skills.reconcile_tail(&mut volatile);
+    reconcile_durable_tail(&source.live, &mut volatile);
     if let Some(latest) = &latest_user
         && let Some(index) = volatile.iter().rposition(|m| m.role() == Role::User && m.message.content == latest.message.content)
     {
@@ -369,6 +371,35 @@ async fn fresh_tail(
         volatile.push(AgentMessage::sourced(Source::CompactContext, prefix));
     }
     Ok(Tail { latest_user, turn_input, volatile })
+}
+
+fn reconcile_durable_tail(live: &[AgentMessage], volatile: &mut Vec<AgentMessage>) {
+    let all_blocks = collect_durable_history(live, None);
+    if all_blocks.is_empty() {
+        return;
+    }
+    let later_blocks = collect_durable_history(volatile, None);
+    let candidate_len = all_blocks.len().saturating_sub(later_blocks.len());
+    let rescued = durable_blocks_to_rescue(&all_blocks[..candidate_len], &later_blocks);
+    let kept_later = durable_history_to_keep(&later_blocks);
+    let mut surviving = rescued;
+    surviving.extend(kept_later);
+    if surviving.is_empty() {
+        return;
+    }
+
+    let contract_msg = live.iter().rev().find(|m| is_durable_contract_message(m)).cloned();
+    volatile.retain(|m| m.source != Some(Source::DurableContext));
+
+    let insert_at = volatile.iter().take_while(|m| m.source == Some(Source::CompactExecutionRecovery)).count();
+    let mut injected = Vec::with_capacity(surviving.len() + usize::from(contract_msg.is_some()));
+    if let Some(contract) = contract_msg {
+        injected.push(contract);
+    }
+    for block in surviving {
+        injected.push(AgentMessage::sourced(Source::DurableContext, block.content));
+    }
+    volatile.splice(insert_at..insert_at, injected);
 }
 
 static GOAL_STATE_REMINDER: LazyLock<JsRegex> =

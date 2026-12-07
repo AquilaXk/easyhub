@@ -29,6 +29,9 @@ pub const MAX_PII_JSON_DEPTH: usize = 64;
 // WHY: Hard byte ceiling per scan keeps pathological single payloads bounded in memory and CPU.
 pub const MAX_PII_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
+// WHY: Reject trivial HMAC keys when PII redaction is explicitly opted in.
+pub const MIN_PII_SECRET_BYTES: usize = 8;
+
 // WHY: GB 11643-1999 fixed positional weights for 18-digit CN resident ID verification.
 const CN_ID_WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
 const CN_ID_CHECK_DIGITS: &[u8; 11] = b"10X98765432";
@@ -78,6 +81,7 @@ impl PiiCategory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PiiError {
     EmptySecret,
+    SecretTooShort { len: usize, min_bytes: usize },
     InputTooLarge { bytes: usize, max_bytes: usize },
     JsonDepthExceeded { max_depth: usize },
 }
@@ -86,6 +90,9 @@ impl std::fmt::Display for PiiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptySecret => f.write_str("PII redaction requires a non-empty token_secret when enabled"),
+            Self::SecretTooShort { len, min_bytes } => {
+                write!(f, "PII redaction token_secret length {len} is shorter than minimum {min_bytes} bytes")
+            }
             Self::InputTooLarge { bytes, max_bytes } => {
                 write!(f, "PII redaction input size {bytes} exceeds limit {max_bytes}")
             }
@@ -150,8 +157,14 @@ impl PiiRedactionConfig {
     }
 
     pub fn validate(&self) -> Result<(), PiiError> {
-        if self.enabled && self.token_secret.is_empty() {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.token_secret.trim().is_empty() {
             return Err(PiiError::EmptySecret);
+        }
+        if self.token_secret.len() < MIN_PII_SECRET_BYTES {
+            return Err(PiiError::SecretTooShort { len: self.token_secret.len(), min_bytes: MIN_PII_SECRET_BYTES });
         }
         Ok(())
     }
@@ -652,6 +665,8 @@ mod tests {
     #[test]
     fn enabled_without_secret_fails_closed() {
         assert_eq!(PiiRedactionConfig::enabled(""), Err(PiiError::EmptySecret));
+        assert_eq!(PiiRedactionConfig::enabled("   "), Err(PiiError::EmptySecret));
+        assert_eq!(PiiRedactionConfig::enabled("short"), Err(PiiError::SecretTooShort { len: 5, min_bytes: MIN_PII_SECRET_BYTES }));
         assert_eq!(placeholder_token(PiiCategory::Email, "a@b.com", ""), Err(PiiError::EmptySecret));
     }
 

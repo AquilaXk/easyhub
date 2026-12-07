@@ -734,6 +734,10 @@ pub struct RunSettings {
     /// The user's auto-clear setting, read at each provider attempt's admission (`None`: on). Off, a cold transcript is
     /// sent unchanged without compaction.
     pub auto_clear: Option<easyhub_ai::cache_tail::Setting>,
+    /// Private opt-in PII redaction settings resolved from `piiRedaction` config and env overrides.
+    pub pii_redaction: Option<easyhub_agent::compact::pii::PiiRedactionConfig>,
+    /// Opt-in incremental durable-context planner enablement (`durableContext.enabled`); default `false`.
+    pub durable_context_enabled: bool,
 }
 /// The run's own parts a compactor reads its transcript through: the same values the run commits
 /// and archives with, so a pass sees exactly the rows the session stored.
@@ -809,6 +813,10 @@ pub trait SessionSeams: Send + Sync + 'static {
     /// The data directory of the install (artifacts and attachments live under it):
     /// `easyhub_store::paths::Paths::data_dir`.
     fn data_dir(&self) -> PathBuf;
+    /// Optional runtime durable-context state collector when `durableContext.enabled` is true.
+    fn durable_context_source(&self, _thread: &ThreadId, _header: &Header) -> Option<Arc<dyn easyhub_agent::durable_context::DurableContextSource>> {
+        None
+    }
 }
 /// What a request of a thread is made of, the same for the turn that sends it and for the rebuild a
 /// side question forks: the route's provider, the surface's tools, the merged settings and the request
@@ -1151,8 +1159,17 @@ impl HostRunParts {
         // The tools as the turn's request boundary takes them (`McpCatalog::snapshot`, [`RunParts::request_snapshot`]): the
         // header's deferred and MCP snapshot and the transcript's native tool-search references after the session's own.
         let tools = boundary_tools(header, parts.tool_set.definitions(), &super::factory::native_searches(&messages));
-        let (request, _) = easyhub_agent::assemble_request(text(header, "model"), options, easyhub_agent::project::project_for_wire(&messages), None, tools);
+        let mut wire_messages = easyhub_agent::project::project_for_wire(&messages);
+        if let Some(pii) = parts.settings.pii_redaction.as_ref().filter(|cfg| cfg.enabled) {
+            let redactor = easyhub_agent::compact::pii::PiiRedactor::new(pii.clone()).ok()?;
+            redactor.redact_wire_messages(&mut wire_messages).ok()?;
+        }
+        let (request, _) = easyhub_agent::assemble_request(text(header, "model"), options, wire_messages, None, tools);
         Some((parts.provider, request))
+    }
+
+    pub(crate) fn pii_redaction(&self, thread: &ThreadId, header: &Header) -> Option<easyhub_agent::compact::pii::PiiRedactionConfig> {
+        self.services.seams.run_settings(thread, header).pii_redaction
     }
 
     /// The source of the tail reminder the session's sends carry (`withTailReminder`): what the
@@ -1711,6 +1728,11 @@ impl HostRunParts {
         config.text_only = settings.text_only;
         config.attachments = settings.attachments;
         config.file_text = settings.file_text;
+        config.pii_redaction = settings.pii_redaction;
+        config.durable_context_enabled = settings.durable_context_enabled;
+        if settings.durable_context_enabled {
+            config.durable_context_source = seams.durable_context_source(thread, header);
+        }
         // The image choices of this session, read afresh for every request (a choice made after a refusal applies to the next send).
         let (overlay_dir, overlay_thread) = (seams.data_dir(), thread.as_str().to_owned());
         config.image_overlay = Some(Arc::new(move || {

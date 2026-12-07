@@ -161,6 +161,7 @@ async fn the_deny_hook_runs_once_per_call_for_a_resumed_and_a_fresh_session_and_
                 tools: &NoTools,
                 approvals: &NoApprovals,
                 cancel: &CancellationToken::new(),
+                user_messages: &[],
             })
             .await;
         let message = match result {

@@ -6,7 +6,7 @@ use easyhub_rt::Gate;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::ports::{AgentRuntime, AutomationServices};
+use super::ports::{AgentRuntime, AutomationServices, OutboundServices};
 use super::status_snapshot::StatusSnapshot;
 use super::tools::ChannelLifecycle;
 use crate::scheduler::{Schedule, ScheduleError, ScheduleRecords, ScheduleStatus, Scheduler};
@@ -90,6 +90,8 @@ pub struct ChannelRuntime {
     connected: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// `<data>/channels/status-snapshot.json`: written while the scheduler is armed, removed when it stops.
     snapshot: std::sync::OnceLock<Arc<StatusSnapshot>>,
+    /// Opt-in outbound IM channel manager synced across start, reload, and shutdown.
+    outbound: std::sync::OnceLock<Arc<dyn OutboundServices>>,
 }
 
 /// Publishes how reload `ticket` ended, for the older reloads that answer with it: its result, or
@@ -152,7 +154,26 @@ impl ChannelRuntime {
             start_wake: tokio::sync::Notify::new(),
             connected: std::sync::OnceLock::new(),
             snapshot: std::sync::OnceLock::new(),
+            outbound: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Binds opt-in outbound IM channel sync/stop services (`Telegram`, `Slack`, `Discord`).
+    pub fn bind_outbound(&self, outbound: Arc<dyn OutboundServices>) {
+        let _ = self.outbound.set(outbound);
+    }
+
+    async fn sync_outbound(&self, reload: bool) -> Result<(), String> {
+        if let Some(outbound) = self.outbound.get() {
+            outbound.sync(reload).await?;
+        }
+        Ok(())
+    }
+
+    async fn stop_outbound(&self) {
+        if let Some(outbound) = self.outbound.get() {
+            outbound.stop().await;
+        }
     }
 
     /// Binds who hears that the bridge connected (`notifyRemoteAcquired`): the channel calls, which announce the
@@ -296,7 +317,8 @@ impl ChannelRuntime {
     async fn start_automation_turn(&self) -> Result<(), String> {
         let running = self.state.lock().unwrap().automation_running;
         if running {
-            return self.services.sync(false).await;
+            self.services.sync(false).await?;
+            return self.sync_outbound(false).await;
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -318,7 +340,8 @@ impl ChannelRuntime {
         // launched, before the listener has bound (`automation-start.mjs:30-42`).
         self.state.lock().unwrap().automation_running = true;
         easyhub_rt::node_stderr!("easyhub: automation runtime up");
-        self.services.sync(false).await
+        self.services.sync(false).await?;
+        self.sync_outbound(false).await
     }
 
     /// Activation after an automation-only start must not double-arm the scheduler; the
@@ -331,9 +354,9 @@ impl ChannelRuntime {
             self.scheduler.start();
             self.start_status_snapshot();
         }
-        let synced = self.services.sync(false).await;
+        self.services.sync(false).await?;
         self.state.lock().unwrap().automation_running = true;
-        synced
+        self.sync_outbound(false).await
     }
 
     async fn activate_bridge(&self) -> Result<(), String> {
@@ -432,11 +455,11 @@ impl ChannelRuntime {
 
     async fn sync_after_reload(&self, live: bool) -> Result<(), String> {
         if live {
-            self.services.sync(true).await
+            self.services.sync(true).await?;
         } else {
             self.services.stop().await;
-            Ok(())
         }
+        self.sync_outbound(true).await
     }
 }
 
@@ -456,6 +479,7 @@ impl ChannelLifecycle for ChannelRuntime {
     }
 
     async fn stop_owned_runtime(&self, reason: &str) -> Result<(), String> {
+        self.stop_outbound().await;
         let epoch = {
             let mut st = self.state.lock().unwrap();
             if !st.bridge_connected && !st.bridge_starting && !st.automation_running && !st.automation_starting {
@@ -487,6 +511,7 @@ impl ChannelLifecycle for ChannelRuntime {
             snapshot.stop().await;
         }
         self.services.stop().await;
+        self.stop_outbound().await;
         {
             let mut st = self.state.lock().unwrap();
             st.automation_running = false;

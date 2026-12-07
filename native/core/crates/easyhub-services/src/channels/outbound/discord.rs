@@ -2,19 +2,26 @@
 //!
 //! Design reference: DeerFlow `backend/app/channels/discord.py` (MIT; see `NOTICE.md`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    classify_channel_send_error, read_bounded_response, validate_http_base_url, validate_ws_url,
+    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_BACKOFF, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, InboundChannelEvent, InboundEventSink,
+    MAX_CHANNEL_BACKOFF, MAX_CHANNEL_WS_FRAME_BYTES, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client, channel_ws_config,
+    classify_channel_send_error, read_bounded_response, validate_http_base_url, validate_ws_url_with, wait_backoff_or_cancel,
 };
 
 // WHY: Discord enforces a strict 2000-character limit per channel message.
 pub const DISCORD_MAX_MESSAGE_LEN: usize = 2000;
+
+// WHY: Default Discord Gateway intents: GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15).
+pub const DISCORD_DEFAULT_INTENTS: u64 = (1 << 9) | (1 << 12) | (1 << 15);
 
 // WHY: Bounds parsed Discord 429 retry_after floats to a sane 1-hour maximum against hostile servers.
 const DISCORD_MAX_RETRY_AFTER_SECS: u64 = 3600;
@@ -22,12 +29,16 @@ const DISCORD_MAX_RETRY_AFTER_SECS: u64 = 3600;
 // WHY: Default Discord REST API base; overridable in tests for offline mock verification.
 pub const DISCORD_DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiscordConfig {
     pub bot_token: String,
     pub api_base_url: String,
     pub http_timeout: Duration,
     pub heartbeat_interval: Duration,
+    pub intents: u64,
+    pub allowed_channel_ids: Vec<String>,
+    /// Explicit test-only opt-in permitting plaintext loopback Gateway URLs.
+    pub allow_insecure_loopback: bool,
 }
 
 impl std::fmt::Debug for DiscordConfig {
@@ -37,6 +48,9 @@ impl std::fmt::Debug for DiscordConfig {
             .field("api_base_url", &self.api_base_url)
             .field("http_timeout", &self.http_timeout)
             .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("intents", &self.intents)
+            .field("allowed_channel_ids", &self.allowed_channel_ids)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
             .finish()
     }
 }
@@ -48,6 +62,9 @@ impl DiscordConfig {
             api_base_url: DISCORD_DEFAULT_API_BASE.to_owned(),
             http_timeout: DEFAULT_CHANNEL_HTTP_TIMEOUT,
             heartbeat_interval: Duration::from_millis(250),
+            intents: DISCORD_DEFAULT_INTENTS,
+            allowed_channel_ids: Vec::new(),
+            allow_insecure_loopback: false,
         }
     }
 
@@ -185,15 +202,20 @@ pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
 pub struct DiscordOutboundChannel {
     config: DiscordConfig,
     client: reqwest::Client,
-    gateway_url: Mutex<Option<String>>,
+    gateway_url: Arc<Mutex<Option<String>>>,
+    sink: Option<Arc<dyn InboundEventSink>>,
     slot: WorkerSlot,
 }
 
 impl DiscordOutboundChannel {
     pub fn new(config: DiscordConfig) -> Result<Self, ChannelError> {
+        Self::new_with_sink(config, None)
+    }
+
+    pub fn new_with_sink(config: DiscordConfig, sink: Option<Arc<dyn InboundEventSink>>) -> Result<Self, ChannelError> {
         config.validate()?;
         let client = build_channel_http_client(config.http_timeout)?;
-        Ok(Self { config, client, gateway_url: Mutex::new(None), slot: WorkerSlot::new() })
+        Ok(Self { config, client, gateway_url: Arc::new(Mutex::new(None)), sink, slot: WorkerSlot::new() })
     }
 
     pub fn resolved_gateway_url(&self) -> Option<String> {
@@ -202,36 +224,273 @@ impl DiscordOutboundChannel {
 
     /// Queries `GET /gateway/bot` to discover the outbound Gateway WebSocket endpoint.
     pub async fn fetch_gateway_url(&self) -> Result<String, ChannelError> {
-        let base = self.config.api_base_url.trim_end_matches('/');
-        let url = format!("{base}/gateway/bot");
-        let response = self
-            .client
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, format!("Bot {}", self.config.bot_token))
-            .send()
-            .await
-            .map_err(|err| classify_channel_send_error("discord", &err, "gateway/bot transport failed"))?;
-        let status = response.status().as_u16();
-        let header_retry = parse_discord_retry_after_header(response.headers());
-        let body = read_bounded_response("discord", response).await?;
-        if status == 429 {
-            let retry_after = parse_discord_retry_after_body(&body).or(header_retry).unwrap_or(5);
-            return Err(ChannelError::RateLimited { channel: "discord", retry_after_secs: retry_after });
+        fetch_gateway_url_with(&self.client, &self.config.api_base_url, &self.config.bot_token, self.config.allow_insecure_loopback).await
+    }
+}
+
+async fn fetch_gateway_url_with(client: &reqwest::Client, api_base_url: &str, bot_token: &str, allow_insecure_loopback: bool) -> Result<String, ChannelError> {
+    let base = api_base_url.trim_end_matches('/');
+    let url = format!("{base}/gateway/bot");
+    let response = client
+        .get(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bot {bot_token}"))
+        .send()
+        .await
+        .map_err(|err| classify_channel_send_error("discord", &err, "gateway/bot transport failed"))?;
+    let status = response.status().as_u16();
+    let header_retry = parse_discord_retry_after_header(response.headers());
+    let body = read_bounded_response("discord", response).await?;
+    if status == 429 {
+        let retry_after = parse_discord_retry_after_body(&body).or(header_retry).unwrap_or(5);
+        return Err(ChannelError::RateLimited { channel: "discord", retry_after_secs: retry_after });
+    }
+    if status != 200 {
+        return Err(ChannelError::PlatformRejected { channel: "discord", status, detail: "gateway/bot failed".to_owned() });
+    }
+    let parsed: Value = serde_json::from_slice(&body).map_err(|_| ChannelError::PlatformRejected {
+        channel: "discord",
+        status,
+        detail: "invalid gateway/bot JSON".to_owned(),
+    })?;
+    let gw_url = parsed
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| validate_ws_url_with(s, allow_insecure_loopback))
+        .ok_or_else(|| ChannelError::PlatformRejected { channel: "discord", status, detail: "missing gateway url".to_owned() })?;
+    Ok(gw_url.to_owned())
+}
+
+fn with_gateway_query(base_url: &str) -> String {
+    match reqwest::Url::parse(base_url) {
+        Ok(mut url) => {
+            if url.query().is_none() {
+                url.set_query(Some("v=10&encoding=json"));
+            }
+            url.into()
         }
-        if status != 200 {
-            return Err(ChannelError::PlatformRejected { channel: "discord", status, detail: "gateway/bot failed".to_owned() });
+        Err(_) => base_url.to_owned(),
+    }
+}
+
+fn discord_id_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_discord_message_create(data: &Value, allowed_channel_ids: &[String], self_bot_id: Option<&str>) -> Option<InboundChannelEvent> {
+    if data.get("webhook_id").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let author = data.get("author")?;
+    if author.get("bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let sender_id = author.get("id").and_then(discord_id_str)?;
+    if self_bot_id.is_some_and(|bot_id| bot_id == sender_id) {
+        return None;
+    }
+    let channel_id = data.get("channel_id").and_then(discord_id_str)?;
+    // Fail closed when allowlist is empty or unmatched.
+    if allowed_channel_ids.is_empty() || !allowed_channel_ids.iter().any(|allowed| allowed == &channel_id) {
+        return None;
+    }
+    let text = data.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+    let message_id = data.get("id").and_then(discord_id_str).unwrap_or_default();
+    let thread_ts = data.get("message_reference").and_then(|r| r.get("message_id")).and_then(discord_id_str);
+    Some(InboundChannelEvent { channel: "discord".to_owned(), chat_id: channel_id, thread_ts, sender_id, message_id, text })
+}
+
+async fn wait_optional_heartbeat(ticker: Option<&mut easyhub_rt::time::Interval>) {
+    match ticker {
+        Some(interval) => {
+            interval.tick().await;
         }
-        let parsed: Value = serde_json::from_slice(&body).map_err(|_| ChannelError::PlatformRejected {
-            channel: "discord",
-            status,
-            detail: "invalid gateway/bot JSON".to_owned(),
-        })?;
-        let gw_url = parsed.get("url").and_then(Value::as_str).filter(|s| validate_ws_url(s)).ok_or_else(|| ChannelError::PlatformRejected {
-            channel: "discord",
-            status,
-            detail: "missing gateway url".to_owned(),
-        })?;
-        Ok(gw_url.to_owned())
+        None => std::future::pending::<()>().await,
+    }
+}
+
+struct DiscordLoopParams {
+    client: reqwest::Client,
+    api_base_url: String,
+    bot_token: String,
+    intents: u64,
+    allow_insecure_loopback: bool,
+    allowed_channel_ids: Vec<String>,
+    gateway_url: Arc<Mutex<Option<String>>>,
+    sink: Option<Arc<dyn InboundEventSink>>,
+    initial_url: String,
+}
+
+async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoopParams) {
+    let mut next_url = Some(params.initial_url);
+    let mut backoff = DEFAULT_CHANNEL_BACKOFF;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let gw_base = match next_url.take() {
+            Some(url) => url,
+            None => {
+                let fetched = tokio::select! {
+                    () = cancel.cancelled() => break,
+                    res = fetch_gateway_url_with(&params.client, &params.api_base_url, &params.bot_token, params.allow_insecure_loopback) => res,
+                };
+                match fetched {
+                    Ok(url) => {
+                        *params.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.clone());
+                        url
+                    }
+                    Err(err) => {
+                        tracing::warn!(channel = "discord", error = %err, "gateway/bot fetch failed; backing off");
+                        if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let connect_url = with_gateway_query(&gw_base);
+        let connected = tokio::select! {
+            () = cancel.cancelled() => break,
+            res = tokio_tungstenite::connect_async_with_config(&connect_url, Some(channel_ws_config()), false) => res,
+        };
+        let (ws_stream, _) = match connected {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::debug!(channel = "discord", error = %err, "Discord Gateway connect failed; backing off");
+                if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (mut write, mut read) = ws_stream.split();
+        let mut seq: Option<u64> = None;
+        let mut self_bot_id: Option<String> = None;
+        let mut identified = false;
+        let mut heartbeat_ticker: Option<easyhub_rt::time::Interval> = None;
+        let mut reconnect_now = false;
+
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    let _ = write.send(WsMessage::Close(None)).await;
+                    return;
+                }
+                () = wait_optional_heartbeat(heartbeat_ticker.as_mut()) => {
+                    let hb = json!({ "op": 1, "d": seq }).to_string();
+                    if write.send(WsMessage::Text(hb.into())).await.is_err() {
+                        break;
+                    }
+                }
+                item = read.next() => {
+                    let Some(Ok(frame)) = item else {
+                        break;
+                    };
+                    match frame {
+                        WsMessage::Text(txt) => {
+                            if txt.len() > MAX_CHANNEL_WS_FRAME_BYTES {
+                                let _ = write.send(WsMessage::Close(None)).await;
+                                break;
+                            }
+                            let Ok(payload) = serde_json::from_str::<Value>(&txt) else {
+                                continue;
+                            };
+                            if let Some(s) = payload.get("s").and_then(Value::as_u64) {
+                                seq = Some(s);
+                            }
+                            match payload.get("op").and_then(Value::as_u64) {
+                                Some(10) => {
+                                    let interval_ms = payload
+                                        .get("d")
+                                        .and_then(|d| d.get("heartbeat_interval"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(45_000)
+                                        .clamp(10, 120_000);
+                                    let mut interval = easyhub_rt::time::interval(Duration::from_millis(interval_ms));
+                                    interval.set_missed_tick_behavior(easyhub_rt::time::MissedTickBehavior::Delay);
+                                    // Consume the immediate first tick so heartbeats fire at +heartbeat_interval.
+                                    interval.tick().await;
+                                    heartbeat_ticker = Some(interval);
+                                    backoff = DEFAULT_CHANNEL_BACKOFF;
+                                    if !identified {
+                                        let identify = json!({
+                                            "op": 2,
+                                            "d": {
+                                                "token": params.bot_token,
+                                                "intents": params.intents,
+                                                "properties": {
+                                                    "os": std::env::consts::OS,
+                                                    "browser": "easyhub",
+                                                    "device": "easyhub"
+                                                }
+                                            }
+                                        })
+                                        .to_string();
+                                        if write.send(WsMessage::Text(identify.into())).await.is_err() {
+                                            break;
+                                        }
+                                        identified = true;
+                                    }
+                                }
+                                Some(1) => {
+                                    let hb = json!({ "op": 1, "d": seq }).to_string();
+                                    if write.send(WsMessage::Text(hb.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(11) => {
+                                    backoff = DEFAULT_CHANNEL_BACKOFF;
+                                }
+                                Some(7) | Some(9) => {
+                                    reconnect_now = true;
+                                    let _ = write.send(WsMessage::Close(None)).await;
+                                    break;
+                                }
+                                Some(0) => {
+                                    let event_type = payload.get("t").and_then(Value::as_str);
+                                    let data = payload.get("d").unwrap_or(&Value::Null);
+                                    if event_type == Some("READY") {
+                                        self_bot_id = data.get("user").and_then(|u| u.get("id")).and_then(discord_id_str);
+                                        backoff = DEFAULT_CHANNEL_BACKOFF;
+                                    } else if event_type == Some("MESSAGE_CREATE")
+                                        && let (Some(event), Some(sink)) =
+                                            (parse_discord_message_create(data, &params.allowed_channel_ids, self_bot_id.as_deref()), params.sink.as_ref())
+                                        && let Err(err) = sink.dispatch(event).await
+                                    {
+                                        tracing::warn!(channel = "discord", error = %err, "inbound sink rejected Discord event");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        WsMessage::Ping(data) => {
+                            if write.send(WsMessage::Pong(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        WsMessage::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            break;
+        }
+        if reconnect_now {
+            backoff = DEFAULT_CHANNEL_BACKOFF;
+        } else if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
+            break;
+        }
     }
 }
 
@@ -267,9 +526,25 @@ impl OutboundChannel for DiscordOutboundChannel {
             return Ok(());
         };
         let gw_url = self.fetch_gateway_url().await?;
-        self.slot.finish_start_with("discord", expected_gen, self.config.heartbeat_interval, || {
-            *self.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gw_url);
-        })
+        let params = DiscordLoopParams {
+            client: self.client.clone(),
+            api_base_url: self.config.api_base_url.clone(),
+            bot_token: self.config.bot_token.clone(),
+            intents: self.config.intents,
+            allow_insecure_loopback: self.config.allow_insecure_loopback,
+            allowed_channel_ids: self.config.allowed_channel_ids.clone(),
+            gateway_url: Arc::clone(&self.gateway_url),
+            sink: self.sink.clone(),
+            initial_url: gw_url.clone(),
+        };
+        self.slot.finish_start_task_with(
+            "discord",
+            expected_gen,
+            || {
+                *self.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gw_url);
+            },
+            move |cancel, _| run_discord_gateway_loop(cancel, params),
+        )
     }
 
     async fn stop(&self, timeout: Duration) -> Result<(), ChannelError> {
@@ -479,5 +754,183 @@ mod tests {
         assert!(!race_channel.is_running());
         assert_eq!(race_channel.resolved_gateway_url(), None, "stale start() must NOT populate gateway_url after stop()");
         slow_server.abort();
+    }
+
+    #[tokio::test]
+    async fn discord_gateway_identifies_heartbeats_filters_bot_and_allowlist_and_reconnects() {
+        struct CollectingSink(Mutex<Vec<InboundChannelEvent>>, tokio::sync::Notify);
+
+        #[async_trait]
+        impl InboundEventSink for CollectingSink {
+            async fn dispatch(&self, event: InboundChannelEvent) -> Result<(), String> {
+                self.0.lock().unwrap().push(event);
+                self.1.notify_waiters();
+                Ok(())
+            }
+        }
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let ws_addr = ws_listener.local_addr().expect("ws addr");
+        let ws_url_str = format!("{}://{ws_addr}", "ws");
+        let saw_identify: Arc<Mutex<Option<u64>>> = Arc::default();
+        let saw_heartbeat: Arc<Mutex<bool>> = Arc::default();
+        let id_ref = Arc::clone(&saw_identify);
+        let hb_ref = Arc::clone(&saw_heartbeat);
+
+        let ws_server = tokio::spawn(async move {
+            for round in 0..2 {
+                let Ok((stream, _)) = ws_listener.accept().await else {
+                    break;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    break;
+                };
+                ws.send(WsMessage::Text(json!({ "op": 10, "d": { "heartbeat_interval": 25 } }).to_string().into())).await.unwrap();
+
+                let mut identified = false;
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMessage::Text(txt) = msg
+                        && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    {
+                        match v.get("op").and_then(Value::as_u64) {
+                            Some(2) => {
+                                *id_ref.lock().unwrap() = v.pointer("/d/intents").and_then(Value::as_u64);
+                                identified = true;
+                                ws.send(WsMessage::Text(json!({ "op": 0, "s": 1, "t": "READY", "d": { "user": { "id": "bot-self-99" } } }).to_string().into()))
+                                    .await
+                                    .unwrap();
+                            }
+                            Some(1) if identified => {
+                                *hb_ref.lock().unwrap() = true;
+                                ws.send(WsMessage::Text(json!({ "op": 11 }).to_string().into())).await.unwrap();
+                                if round == 0 {
+                                    // Bot message -> ignored
+                                    ws.send(WsMessage::Text(
+                                        json!({
+                                            "op": 0, "s": 2, "t": "MESSAGE_CREATE",
+                                            "d": { "id": "m1", "channel_id": "7777", "content": "bot text", "author": { "id": "other-bot", "bot": true } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    // Self bot user ID -> ignored
+                                    ws.send(WsMessage::Text(
+                                        json!({
+                                            "op": 0, "s": 3, "t": "MESSAGE_CREATE",
+                                            "d": { "id": "m2", "channel_id": "7777", "content": "self text", "author": { "id": "bot-self-99" } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    // Disallowed channel -> ignored
+                                    ws.send(WsMessage::Text(
+                                        json!({
+                                            "op": 0, "s": 4, "t": "MESSAGE_CREATE",
+                                            "d": { "id": "m3", "channel_id": "8888", "content": "denied channel", "author": { "id": "user-1" } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    // Allowed human message -> delivered
+                                    ws.send(WsMessage::Text(
+                                        json!({
+                                            "op": 0, "s": 5, "t": "MESSAGE_CREATE",
+                                            "d": { "id": "m4", "channel_id": "7777", "content": "discord hello 1", "author": { "id": "user-1" } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    // Op 7 Reconnect -> client reconnects in round 1
+                                    ws.send(WsMessage::Text(json!({ "op": 7 }).to_string().into())).await.unwrap();
+                                    break;
+                                } else {
+                                    ws.send(WsMessage::Text(
+                                        json!({
+                                            "op": 0, "s": 6, "t": "MESSAGE_CREATE",
+                                            "d": { "id": "m5", "channel_id": "7777", "content": "discord hello 2", "author": { "id": "user-2" }, "message_reference": { "message_id": "m4" } }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    easyhub_rt::time::sleep(Duration::from_secs(2)).await;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let gw_url = ws_url_str.clone();
+        let http_server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let gw = gw_url.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let body = json!({ "url": gw, "shards": 1 }).to_string();
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut cfg = DiscordConfig::new("discord-bot-token");
+        cfg.api_base_url = format!("http://{http_addr}");
+        cfg.allowed_channel_ids = vec!["7777".to_owned()];
+        cfg.allow_insecure_loopback = true;
+        let sink = Arc::new(CollectingSink(Mutex::default(), tokio::sync::Notify::new()));
+        let ch = DiscordOutboundChannel::new_with_sink(cfg, Some(sink.clone())).unwrap();
+        ch.start().await.expect("start discord gateway");
+
+        easyhub_rt::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if sink.0.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                sink.1.notified().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for discord inbound messages");
+
+        ch.stop(Duration::from_secs(2)).await.expect("stop");
+        assert!(!ch.is_running());
+        ws_server.abort();
+        http_server.abort();
+
+        assert_eq!(*saw_identify.lock().unwrap(), Some(DISCORD_DEFAULT_INTENTS));
+        assert!(*saw_heartbeat.lock().unwrap(), "expected Op 1 heartbeat");
+        let events = sink.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].text, "discord hello 1");
+        assert_eq!(events[1].text, "discord hello 2");
+        assert_eq!(events[1].thread_ts.as_deref(), Some("m4"));
     }
 }

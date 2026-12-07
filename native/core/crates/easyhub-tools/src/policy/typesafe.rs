@@ -265,6 +265,31 @@ impl std::fmt::Debug for TypeSafeConnection {
     }
 }
 
+pub(crate) fn is_loopback_host(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+pub(crate) fn validate_http_endpoint_url(raw_url: &str, allow_insecure_loopback: bool) -> Result<url::Url, String> {
+    if raw_url.is_empty() || raw_url.chars().any(char::is_whitespace) || raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("endpoint_url must be a valid trimmed URL without whitespace or control characters".to_owned());
+    }
+    let parsed = url::Url::parse(raw_url).map_err(|_| "endpoint_url must be a valid URL".to_owned())?;
+    if !parsed.has_host() {
+        return Err("endpoint_url must include a host".to_owned());
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_insecure_loopback && is_loopback_host(&parsed) => Ok(parsed),
+        "http" => Err("endpoint_url must use https unless allow_insecure_loopback is enabled for loopback hosts".to_owned()),
+        _ => Err("endpoint_url must use https".to_owned()),
+    }
+}
+
 impl TypeSafeConnection {
     pub fn validate(&self) -> Result<(), TypeSafeError> {
         let raw_url = self.endpoint_url.as_str();
@@ -287,6 +312,14 @@ impl TypeSafeConnection {
         if self.deadline.is_zero() || self.request_timeout.is_zero() {
             return Err(TypeSafeError::InvalidConfig("timeouts must be non-zero".to_owned()));
         }
+        Ok(())
+    }
+
+    /// Strict config validation: rejects plain `http` endpoints unless `allow_insecure_loopback`
+    /// is explicitly set for a loopback test server.
+    pub fn validate_strict(&self, allow_insecure_loopback: bool) -> Result<(), TypeSafeError> {
+        self.validate()?;
+        validate_http_endpoint_url(&self.endpoint_url, allow_insecure_loopback).map_err(TypeSafeError::InvalidConfig)?;
         Ok(())
     }
 }

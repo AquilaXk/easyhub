@@ -732,6 +732,10 @@ impl Run {
             if !self.messages[..leading].iter().map(|m| &m.message).eq(system.iter().map(|m| &m.message)) {
                 self.messages.splice(..leading, system);
                 self.carry.prefix_guard = None;
+                self.durable_planner = crate::durable_context::DurableContextPlanner::new();
+                self.carry.durable_prefix = None;
+                self.carry.durable_snapshot = None;
+                self.carry.durable_history_start = self.messages.len();
             }
         }
         // The rewritten transcript is a cold point whether or not the prompt moved: the run's tools are frozen anew for it.
@@ -798,6 +802,10 @@ impl Run {
         // Compaction starts a new loop epoch: iteration indices count from the
         // compacted transcript.
         self.iterations = 0;
+        self.durable_planner = crate::durable_context::DurableContextPlanner::new();
+        self.carry.durable_prefix = None;
+        self.carry.durable_snapshot = None;
+        self.carry.durable_history_start = self.messages.len();
     }
 
     /// The store's history replaces the run's transcript, which a rewrite this run did not make retired: what the old
@@ -823,6 +831,10 @@ impl Run {
         }
         self.rewrote_transcript();
         self.config.options.tail_generation = Some(generation);
+        self.durable_planner = crate::durable_context::DurableContextPlanner::new();
+        self.carry.durable_prefix = None;
+        self.carry.durable_snapshot = None;
+        self.carry.durable_history_start = self.messages.len();
     }
 
     /// The history the next request carries is one the run rewrote, or took from another writer that rewrote it: the send is

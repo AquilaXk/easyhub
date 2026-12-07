@@ -28,7 +28,7 @@ type Row = Map<String, Value>;
 
 pub use easyhub_protocol::message_class::TYPED;
 
-const SOURCES: [(&str, Source); 27] = [
+const SOURCES: [(&str, Source); 28] = [
     ("steering", Source::Steering),
     ("task-notification", Source::TaskNotification),
     ("turn-limit", Source::TurnLimit),
@@ -56,6 +56,7 @@ const SOURCES: [(&str, Source); 27] = [
     ("goal-closeout", Source::GoalCloseout),
     ("schedule-result", Source::ScheduleResult),
     ("context-ack", Source::ContextAck),
+    ("durable-context", Source::DurableContext),
 ];
 
 fn source_of(name: &str) -> Option<Source> {
@@ -481,6 +482,7 @@ fn meta_row(m: &AgentMessage, base: Option<&Value>, was: Option<&AgentMessage>) 
                     | Source::CompactSkillWindow
                     | Source::CompactSkillReload
                     | Source::CompactSkillRestore
+                    | Source::DurableContext
             )
         ) {
             meta.insert("synthetic".into(), json!(true));

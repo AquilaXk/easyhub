@@ -11,10 +11,14 @@
 //!   and Discord Gateway.
 
 pub mod discord;
+pub mod manager;
 pub mod slack;
 pub mod telegram;
 
+pub use manager::{DiscordEntry, OutboundChannelManager, OutboundChannelsConfig, SlackEntry, TelegramEntry};
+
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,11 +30,20 @@ use tokio_util::sync::CancellationToken;
 // WHY: Bounds HTTP API responses from IM platforms to 256 KiB against hostile or runaway endpoints.
 pub const MAX_CHANNEL_RESPONSE_BYTES: usize = 256 * 1024;
 
+// WHY: Bounds incoming WebSocket frames from Slack Socket Mode / Discord Gateway to 256 KiB.
+pub const MAX_CHANNEL_WS_FRAME_BYTES: usize = MAX_CHANNEL_RESPONSE_BYTES;
+
 // WHY: Default bounded teardown budget keeps channel shutdown inside daemon exit windows.
 pub const DEFAULT_CHANNEL_STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
 // WHY: Default HTTP request timeout prevents hung platform sockets from blocking outbox workers.
 pub const DEFAULT_CHANNEL_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+// WHY: Initial transient reconnect delay for polling / WebSocket loops before exponential backoff.
+pub const DEFAULT_CHANNEL_BACKOFF: Duration = Duration::from_millis(250);
+
+// WHY: Bounds exponential reconnect backoff ceiling to 30s so channels recover quickly after outages.
+pub const MAX_CHANNEL_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Transient local connectivity outage: the channel cannot accept traffic right now.
 ///
@@ -144,6 +157,23 @@ pub struct OutboundMessage {
     pub text: String,
     pub attachments: Vec<ResolvedAttachment>,
     pub metadata: BTreeMap<String, String>,
+}
+
+/// Verified inbound message emitted by a live outbound channel loop (Telegram/Slack/Discord).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundChannelEvent {
+    pub channel: String,
+    pub chat_id: String,
+    pub thread_ts: Option<String>,
+    pub sender_id: String,
+    pub message_id: String,
+    pub text: String,
+}
+
+/// Async sink receiving allowlisted inbound channel messages.
+#[async_trait]
+pub trait InboundEventSink: Send + Sync {
+    async fn dispatch(&self, event: InboundChannelEvent) -> Result<(), String>;
 }
 
 /// Platform acknowledgment returned after a successful send.
@@ -300,12 +330,44 @@ pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result
     Ok(())
 }
 
-/// Validates that an untrimmed WebSocket URL uses the `ws` or `wss` scheme with a host and no whitespace/control chars.
-pub(crate) fn validate_ws_url(url: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
+/// Validates that an untrimmed WebSocket URL uses the `wss` scheme (or plain `ws` ONLY when
+/// `allow_insecure_loopback` is true and the host is a loopback address), has a host, and
+/// contains no whitespace or ASCII control chars.
+pub(crate) fn validate_ws_url_with(url: &str, allow_insecure_loopback: bool) -> bool {
     if url.is_empty() || url.chars().any(char::is_whitespace) || has_control_chars(url) {
         return false;
     }
-    reqwest::Url::parse(url).ok().is_some_and(|parsed| matches!(parsed.scheme(), "ws" | "wss") && parsed.has_host())
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match parsed.scheme() {
+        "wss" => true,
+        "ws" => allow_insecure_loopback && is_loopback_host(host),
+        _ => false,
+    }
+}
+
+pub(crate) fn channel_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_CHANNEL_WS_FRAME_BYTES))
+        .max_frame_size(Some(MAX_CHANNEL_WS_FRAME_BYTES))
+}
+
+pub(crate) async fn wait_backoff_or_cancel(cancel: &CancellationToken, backoff: &mut Duration, max_backoff: Duration) -> bool {
+    let delay = (*backoff).max(Duration::from_millis(1)).min(max_backoff);
+    *backoff = delay.saturating_mul(2).min(max_backoff);
+    tokio::select! {
+        () = cancel.cancelled() => false,
+        () = easyhub_rt::time::sleep(delay) => true,
+    }
 }
 
 /// Classifies a `reqwest` send failure: builder/non-transport request errors reflect invalid
@@ -364,21 +426,18 @@ impl WorkerSlot {
         Some(self.lifecycle_gen.load(Ordering::SeqCst))
     }
 
-    /// Installs the background keepalive task atomically if `stop()` did not advance the generation
-    /// and no competing `start()` won the race while bootstrap was in flight.
-    pub(crate) fn finish_start(&self, channel: &'static str, expected_gen: u64, interval: Duration) -> Result<(), ChannelError> {
-        self.finish_start_with(channel, expected_gen, interval, || {})
-    }
-
-    /// Same as [`Self::finish_start`], executing `on_installed` under the lifecycle lock only if
-    /// the generation check succeeds and this call installs the new worker.
-    pub(crate) fn finish_start_with(
+    /// Atomically installs a real background worker task under the generation lock.
+    pub(crate) fn finish_start_task_with<F, Fut>(
         &self,
         channel: &'static str,
         expected_gen: u64,
-        interval: Duration,
         on_installed: impl FnOnce(),
-    ) -> Result<(), ChannelError> {
+        spawn_fn: F,
+    ) -> Result<(), ChannelError>
+    where
+        F: FnOnce(CancellationToken, Arc<AtomicBool>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let mut guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.lifecycle_gen.load(Ordering::SeqCst) != expected_gen {
             return Err(ChannelError::Unavailable(ChannelUnavailable::new(channel, "channel stopped during startup")));
@@ -396,16 +455,11 @@ impl WorkerSlot {
         let worker_cancel = cancel.clone();
         let running_flag = Arc::new(AtomicBool::new(true));
         let worker_running = Arc::clone(&running_flag);
-        let safe_interval = interval.max(Duration::from_millis(1));
 
         on_installed();
+        let fut = spawn_fn(worker_cancel, Arc::clone(&worker_running));
         let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = worker_cancel.cancelled() => break,
-                    () = easyhub_rt::time::sleep(safe_interval) => {}
-                }
-            }
+            fut.await;
             worker_running.store(false, Ordering::SeqCst);
         });
         *guard = Some(WorkerState { running: running_flag, cancel, handle: Some(handle) });
@@ -629,7 +683,12 @@ mod tests {
             assert!(matches!(validate_http_base_url(bad, "bad url"), Err(ChannelError::InvalidConfig(_))), "expected rejection for {bad:?}");
         }
         assert!(validate_http_base_url("https://api.example.com/v1", "bad url").is_ok());
-        assert!(!validate_ws_url("wss://example.com/path with space"));
+        assert!(!validate_ws_url_with("wss://example.com/path with space", false));
+        let loopback_ws = format!("{}://{}:9000/socket", "ws", "127.0.0.1");
+        assert!(!validate_ws_url_with(&loopback_ws, false), "insecure loopback ws must stay disabled by default");
+        assert!(validate_ws_url_with(&loopback_ws, true), "explicit loopback opt-in allows localhost ws");
+        let remote_ws = format!("{}://remote.example.com/socket", "ws");
+        assert!(!validate_ws_url_with(&remote_ws, true), "non-loopback insecure ws must ALWAYS fail closed");
 
         // Builder errors map to InvalidConfig (consumes retry budget); closed-port connect errors map to Unavailable.
         let client = build_channel_http_client(Duration::from_secs(2)).unwrap();
@@ -649,20 +708,20 @@ mod tests {
         // Per-generation running isolation + Drop cleanup on WorkerSlot.
         let slot = WorkerSlot::new();
         let gen0 = slot.begin_start().unwrap();
-        slot.finish_start("test", gen0, Duration::from_secs(60)).unwrap();
+        slot.finish_start_task_with("test", gen0, || {}, |c, _| async move { c.cancelled().await }).unwrap();
         assert!(slot.is_running());
 
         // Advancing generation via stop() prevents a stale start from installing.
         let stale_gen = gen0;
         slot.stop("test", Duration::from_secs(1)).await.unwrap();
         assert!(!slot.is_running());
-        let stale_res = slot.finish_start("test", stale_gen, Duration::from_secs(60));
+        let stale_res = slot.finish_start_task_with("test", stale_gen, || {}, |c, _| async move { c.cancelled().await });
         assert!(stale_res.is_err());
         assert!(!slot.is_running());
 
         // Starting a new generation stays running cleanly and Drop aborts its task.
         let gen1 = slot.begin_start().unwrap();
-        slot.finish_start("test", gen1, Duration::from_secs(60)).unwrap();
+        slot.finish_start_task_with("test", gen1, || {}, |c, _| async move { c.cancelled().await }).unwrap();
         assert!(slot.is_running());
         drop(slot);
     }

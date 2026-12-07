@@ -339,6 +339,8 @@ impl ConfigSeams for ConfigRunSeams {
             file_text: None,
             model_max_output_tokens: None,
             auto_clear: Some(Arc::new(move || cold_rebuild)),
+            pii_redaction: self.config.pii_redaction(&*self.env),
+            durable_context_enabled: self.config.durable_context_enabled(&*self.env),
         }
     }
 
@@ -393,5 +395,123 @@ pub(crate) fn token_calibration(provider: Option<&Value>, env: &dyn Fn(&str) -> 
         from_env("EASYHUB_TOKEN_CALIBRATION_GEMINI", 1.15)
     } else {
         from_env("EASYHUB_TOKEN_CALIBRATION_DEFAULT", 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use easyhub_agent::compact::pii::{PiiError, PiiRedactor};
+    use easyhub_core_agents::agents::AgentEvidence;
+    use easyhub_core_api::mock::MockStatePublisher;
+    use easyhub_core_config::config::{AgentRoutes, ConfigLanes};
+    use serde_json::json;
+
+    struct NoEvidence;
+
+    #[async_trait]
+    impl AgentEvidence for NoEvidence {
+        async fn home_greeted(&self, _: &str) -> bool {
+            false
+        }
+        async fn home_chatted(&self, _: &str) -> bool {
+            false
+        }
+        async fn mixy_owns_routines(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    async fn open_config(dir: &std::path::Path, body: Value) -> Config {
+        let file = dir.join("easyhub-config.json");
+        std::fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+        Config::open(&file, Arc::new(MockStatePublisher::default()), lanes).await.unwrap().0
+    }
+
+    fn test_agents(dir: &std::path::Path, cfg: &Config) -> Arc<AgentDefinitions> {
+        let tokens = easyhub_rt::testing::tokens();
+        Arc::new(AgentDefinitions::new(
+            dir.join("shipped"),
+            dir.join("agents"),
+            tokens.interactive_io,
+            AgentRoutes::new(cfg.clone(), dir),
+            Arc::new(NoEvidence),
+            Arc::new(|| json!({})),
+            dir.join("workspace"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn config_run_seams_wires_pii_redaction_and_preserves_invalid_secret_for_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_cfg = open_config(dir.path(), json!({})).await;
+        let agents = test_agents(dir.path(), &empty_cfg);
+        let empty_env: EnvReader = Arc::new(|_| None);
+        let seams_default = ConfigRunSeams::new(empty_cfg, agents, dir.path().to_path_buf(), dir.path().to_path_buf(), empty_env);
+        assert!(seams_default.run_settings(&ThreadId::from("t1"), &Header::new()).pii_redaction.is_none());
+
+        let dir_enabled = tempfile::tempdir().unwrap();
+        let cfg = open_config(
+            dir_enabled.path(),
+            json!({
+                "piiRedaction": {
+                    "enabled": true,
+                    "tokenSecret": "stored-secret-key"
+                }
+            }),
+        )
+        .await;
+        let agents_enabled = test_agents(dir_enabled.path(), &cfg);
+        let env_override: EnvReader = Arc::new(|k| match k {
+            "EASYHUB_PII_TOKEN_SECRET" => Some("env-pii-secret-key".to_owned()),
+            "EASYHUB_PII_REDACT_PHONE" => Some("false".to_owned()),
+            _ => None,
+        });
+        let seams_enabled =
+            ConfigRunSeams::new(cfg.clone(), agents_enabled.clone(), dir_enabled.path().to_path_buf(), dir_enabled.path().to_path_buf(), env_override);
+        let pii = seams_enabled.run_settings(&ThreadId::from("t2"), &Header::new()).pii_redaction.expect("enabled pii config");
+        assert!(pii.enabled);
+        assert_eq!(pii.token_secret, "env-pii-secret-key");
+        assert!(!pii.redact_phone);
+
+        let bad_env: EnvReader = Arc::new(|k| (k == "EASYHUB_PII_TOKEN_SECRET").then(String::new));
+        let seams_bad = ConfigRunSeams::new(cfg, agents_enabled, dir_enabled.path().to_path_buf(), dir_enabled.path().to_path_buf(), bad_env);
+        let invalid = seams_bad.run_settings(&ThreadId::from("t3"), &Header::new()).pii_redaction.expect("must not silently become None");
+        assert!(invalid.enabled);
+        assert_eq!(PiiRedactor::new(invalid).unwrap_err(), PiiError::EmptySecret);
+    }
+
+    #[tokio::test]
+    async fn config_run_seams_wires_durable_context_enabled_with_default_false() {
+        let dir_default = tempfile::tempdir().unwrap();
+        let cfg_default = open_config(dir_default.path(), json!({})).await;
+        let agents_default = test_agents(dir_default.path(), &cfg_default);
+        let seams_default =
+            ConfigRunSeams::new(cfg_default, agents_default, dir_default.path().to_path_buf(), dir_default.path().to_path_buf(), Arc::new(|_| None));
+        assert!(!seams_default.run_settings(&ThreadId::from("t1"), &Header::new()).durable_context_enabled);
+
+        let dir_enabled = tempfile::tempdir().unwrap();
+        let cfg_enabled = open_config(dir_enabled.path(), json!({ "durableContext": { "enabled": true } })).await;
+        let agents_enabled = test_agents(dir_enabled.path(), &cfg_enabled);
+        let seams_enabled = ConfigRunSeams::new(
+            cfg_enabled.clone(),
+            agents_enabled.clone(),
+            dir_enabled.path().to_path_buf(),
+            dir_enabled.path().to_path_buf(),
+            Arc::new(|_| None),
+        );
+        assert!(seams_enabled.run_settings(&ThreadId::from("t2"), &Header::new()).durable_context_enabled);
+
+        let seams_env_off = ConfigRunSeams::new(
+            cfg_enabled,
+            agents_enabled,
+            dir_enabled.path().to_path_buf(),
+            dir_enabled.path().to_path_buf(),
+            Arc::new(|k| (k == "EASYHUB_DURABLE_CONTEXT_ENABLED").then(|| "false".to_owned())),
+        );
+        assert!(!seams_env_off.run_settings(&ThreadId::from("t3"), &Header::new()).durable_context_enabled);
     }
 }

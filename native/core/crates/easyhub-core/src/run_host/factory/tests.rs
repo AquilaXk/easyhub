@@ -4,6 +4,7 @@ mod forwarding;
 #[cfg(feature = "live-bytes-probe")]
 mod live_bytes;
 mod outside_tests;
+mod pii_wiring;
 mod pinned_account;
 mod restart;
 mod snapshot;
@@ -1221,6 +1222,8 @@ impl super::super::host_seams::ConfigSeams for Config {
             file_text: None,
             model_max_output_tokens: None,
             auto_clear: None,
+            pii_redaction: None,
+            durable_context_enabled: false,
         }
     }
     fn stored_instruction_files(&self) -> Option<Value> {

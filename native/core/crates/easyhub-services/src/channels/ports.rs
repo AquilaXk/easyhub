@@ -115,6 +115,10 @@ pub trait ChannelSettings: Send + Sync {
     /// Hands the running event pipeline the stored `events` section again
     /// (`pipeline.reloadConfig(getConfig().events)`); a reload's sync calls it.
     async fn reload_events(&self) {}
+    /// Whether opt-in outbound IM channels (`channels.outbound.enabled`) are turned on.
+    async fn has_outbound_enabled(&self) -> bool {
+        false
+    }
 }
 
 /// The relay tunnel's public base URL, once it has a hook identity (`readHookPublicBase`).
@@ -146,6 +150,13 @@ pub trait WebhookListener: Send + Sync {
 pub trait AutomationServices: Send + Sync {
     /// Starts what the settings call for and stops what they no longer do; `reload` re-listens
     /// on changed settings.
+    async fn sync(&self, reload: bool) -> Result<(), String>;
+    async fn stop(&self);
+}
+
+/// Lifecycle controller for opt-in outbound IM channels (Telegram, Slack, Discord).
+#[async_trait]
+pub trait OutboundServices: Send + Sync {
     async fn sync(&self, reload: bool) -> Result<(), String>;
     async fn stop(&self);
 }

@@ -115,6 +115,10 @@ pub struct RunConfig {
     /// Opt-in stateless HMAC PII redaction applied to model-bound wire messages only;
     /// `None` (default) leaves requests byte-identical and never mutates stored transcript rows.
     pub pii_redaction: Option<crate::compact::pii::PiiRedactionConfig>,
+    /// Opt-in incremental durable-context planner (`durableContext.enabled`); disabled by default.
+    pub durable_context_enabled: bool,
+    /// Optional runtime state supplier used when `durable_context_enabled` is `true`.
+    pub durable_context_source: Option<std::sync::Arc<dyn crate::durable_context::DurableContextSource>>,
 }
 
 /// Reads the session's image overlay; the text is why it could not be read.
@@ -151,6 +155,8 @@ impl RunConfig {
             history: None,
             image_overlay: None,
             pii_redaction: None,
+            durable_context_enabled: false,
+            durable_context_source: None,
         }
     }
 }
@@ -172,6 +178,12 @@ pub struct RunCarry {
     /// after a restart.
     pub guard_events: Vec<serde_json::Value>,
     pub guard_event_total: u64,
+    /// Frozen leading durable-context snapshot persisted across restarts.
+    pub durable_snapshot: Option<crate::durable_context::FrozenDurableSnapshot>,
+    /// Frozen prefix layout (contract + leading anchor) settled on the cold prefix boundary.
+    pub durable_prefix: Option<crate::durable_context::DurablePrefixState>,
+    /// Message index offset in transcript history belonging to the current durable snapshot epoch.
+    pub durable_history_start: usize,
 }
 
 /// The cache diagnostic's measured observation is separate from request timing and from the
@@ -217,6 +229,13 @@ impl RunCarry {
             cache: CacheReadings::from_saved(saved),
             guard_events: Vec::new(),
             guard_event_total: saved.get("providerPrefixEventTotal").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            durable_snapshot: saved.get("durableContextSnapshot").and_then(crate::durable_context::FrozenDurableSnapshot::from_json),
+            durable_prefix: saved.get("durableContextPrefix").and_then(crate::durable_context::DurablePrefixState::from_json),
+            durable_history_start: saved
+                .get("durableContextHistoryStart")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0),
         }
     }
 
@@ -241,6 +260,15 @@ impl RunCarry {
         if !self.guard_events.is_empty() {
             saved.insert("providerPrefixEvents".into(), serde_json::Value::Array(self.guard_events.clone()));
             saved.insert("providerPrefixEventTotal".into(), serde_json::json!(self.guard_event_total));
+        }
+        if let Some(snapshot) = &self.durable_snapshot {
+            saved.insert("durableContextSnapshot".into(), snapshot.to_json());
+        }
+        if let Some(prefix) = &self.durable_prefix {
+            saved.insert("durableContextPrefix".into(), prefix.to_json());
+        }
+        if self.durable_history_start > 0 {
+            saved.insert("durableContextHistoryStart".into(), serde_json::json!(self.durable_history_start));
         }
         saved
     }
@@ -591,6 +619,8 @@ pub struct Run {
     pub(crate) image_choices_refusal: Option<String>,
     /// Why the request just built cannot be sent because opt-in PII redaction failed closed.
     pub(crate) pii_redaction_refusal: Option<String>,
+    /// Incremental durable-context snapshot/delta planner initialized from `carry.durable_snapshot`.
+    pub(crate) durable_planner: crate::durable_context::DurableContextPlanner,
     /// The tool surface frozen for the requests of this run (`fixedProviderToolSurface`): the first request
     /// takes the session's tools, later ones keep its eager prefix and adopt changed MCP definitions.
     pub(crate) fixed_surface: Option<Arc<[easyhub_core_api::domain::provider::ToolDefinition]>>,
@@ -697,6 +727,13 @@ impl Run {
         let cache_break_intent = config.cache_break_intent.clone();
         let context = crate::boundary::ContextReading { tokens: config.compact.as_ref().and_then(|c| c.last_context_tokens), stale_after_compact: false };
         let call_epoch = env.sink.call_epoch().max(crate::repair::ToolCallIds::epoch_in(&messages));
+        let mut carry = carry;
+        if config.cache_break_intent.as_deref().is_some_and(crate::prefix_guard::is_rewrite_intent) {
+            carry.durable_prefix = None;
+            carry.durable_snapshot = None;
+            carry.durable_history_start = messages.len();
+        }
+        let durable_planner = crate::durable_context::DurableContextPlanner::from_snapshot(carry.durable_snapshot.clone());
         // The transcript can say more than the session kept (a rewrite whose save failed before a restart, a copied
         // conversation): the session counts no lower from here on.
         if call_epoch > env.sink.call_epoch() {
@@ -770,6 +807,7 @@ impl Run {
             dropped_tools: std::collections::HashMap::new(),
             image_choices_refusal: None,
             pii_redaction_refusal: None,
+            durable_planner,
             fixed_surface: None,
             sent_tools: Default::default(),
             reissue: None,

@@ -296,6 +296,7 @@ fn is_synthetic_source(source: Option<Source>) -> bool {
                 | Source::RefusalRecovery
                 | Source::ContentFilterRecovery
                 | Source::StreamCutRecovery
+                | Source::DurableContext
         )
     )
 }
@@ -324,6 +325,63 @@ pub fn is_actual_user_instruction(m: &AgentMessage) -> bool {
         return false;
     }
     !easyhub_js::js_trim(&text).is_empty() || matches!(&m.message.content, Content::Parts(p) if !p.is_empty())
+}
+
+// WHY: Bounds reviewer prompt overhead to the 8 most recent user instructions so normal runs stay below reviewer limits.
+pub const MAX_REVIEWER_USER_MESSAGES: usize = 8;
+
+// WHY: Leaves >= 16 KiB headroom inside DEFAULT_REVIEWER_MAX_INPUT_BYTES (32 KiB) for tool args and envelope JSON.
+pub const MAX_REVIEWER_USER_MESSAGES_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+/// Extracts up to `MAX_REVIEWER_USER_MESSAGES` recent actual user instructions (filtered via
+/// [`is_actual_user_instruction`]), ordered chronologically and capped at `MAX_REVIEWER_USER_MESSAGES_BYTES`.
+pub fn recent_user_instructions(messages: &[AgentMessage]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut used_bytes = 0usize;
+    for msg in messages.iter().rev() {
+        if out.len() >= MAX_REVIEWER_USER_MESSAGES {
+            break;
+        }
+        if !is_actual_user_instruction(msg) {
+            continue;
+        }
+        let raw = user_text(msg);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let remaining = MAX_REVIEWER_USER_MESSAGES_BYTES.saturating_sub(used_bytes);
+        if remaining == 0 {
+            break;
+        }
+        if trimmed.len() <= remaining {
+            used_bytes += trimmed.len();
+            out.push(trimmed.to_owned());
+        } else {
+            let truncated = truncate_utf8_prefix(trimmed, remaining);
+            if !truncated.is_empty() {
+                out.push(truncated.to_owned());
+            }
+            break;
+        }
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -373,7 +431,7 @@ pub fn classify_synthetic_user(m: &AgentMessage) -> Option<SyntheticKind> {
     {
         return Some(SyntheticKind::CompactState);
     }
-    if is_injected_skill_body(m) || CONTEXT_ATTACHMENT_TEXT.is_match(trimmed) {
+    if m.source == Some(Source::DurableContext) || is_injected_skill_body(m) || CONTEXT_ATTACHMENT_TEXT.is_match(trimmed) {
         return Some(SyntheticKind::ContextAttachment);
     }
     Some(SyntheticKind::RuntimeControl)

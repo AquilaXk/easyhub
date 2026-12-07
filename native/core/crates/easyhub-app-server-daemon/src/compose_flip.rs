@@ -1627,16 +1627,20 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         })
     });
     // The PreToolUse bridge (`attachSessionHooks` `beforeToolHook`): the tool gate asks the hook bus before every call, so a hook's deny or ask reaches the model and the failure log.
+    let reviewer = easyhub_tools::policy::reviewer::build_pre_approval_reviewer_from_json(config.get("preApprovalReviewer").as_ref(), &*b.env)
+        .map_err(ComposeError::Config)?;
     let policy = {
         let common = compose_parts::hook_common(late.clone());
         let source: easyhub_mcp::pre_tool::CommonSource = Arc::new(move |thread: &easyhub_protocol::ThreadId| common(thread.as_str()));
         // `describeEmails` (human-gate/gate.mjs): a mail or trash card of the Gmail connector names the account and the messages, asked of the connector's server.
         let enricher = Arc::new(easyhub_mcp::policy::GmailCardEnricher::new(hub.clone()));
-        Arc::new(
-            easyhub_tools::policy::ToolPolicy::new(grants.clone(), connectors.clone())
-                .with_hook(Arc::new(easyhub_mcp::pre_tool::BusPreToolHook::new(hook_bus.clone(), source)))
-                .with_enricher(enricher),
-        )
+        let mut policy = easyhub_tools::policy::ToolPolicy::new(grants.clone(), connectors.clone())
+            .with_hook(Arc::new(easyhub_mcp::pre_tool::BusPreToolHook::new(hook_bus.clone(), source)))
+            .with_enricher(enricher);
+        if let Some(reviewer) = reviewer {
+            policy = policy.with_reviewer(reviewer);
+        }
+        Arc::new(policy)
     };
     // The heartbeat state file: the user-activity probe and the `session` tool's suggestions share the one store.
     let heartbeat_store = easyhub_services::bots::beat::HeartbeatStore::new(easyhub_services::bots::state_json::StateJson::new(
@@ -2739,7 +2743,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         Vec::new(),
     );
     scheduler.set_prompts_dir(b.data_dir.join("prompts"), b.tokens.durability_io); // schedule.prompt (or `<name>.md` when empty) names a file under <DATA_DIR>/prompts, or an absolute path
-    let channel_config = crate::domain_seams::channel_stack::ConfigChannelSettings::new(config.clone());
+    let channel_config = crate::domain_seams::channel_stack::ConfigChannelSettings::new(config.clone()).with_env(b.env.clone());
     let relay_url_env = (b.env)("EASYHUB_RELAY_URL");
     let public_base: Arc<dyn easyhub_services::channels::PublicBase> =
         Arc::new(crate::domain_seams::channel_stack::HookIdentityBase::new(b.tokens.durability_io, b.data_dir.clone(), relay_url_env.clone()));
@@ -2778,6 +2782,15 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             Arc::new(crate::domain_seams::channel_stack::ServerListener::new(webhook_service.clone(), tunnels)),
         ));
     let channel_runtime = easyhub_services::channels::runtime::ChannelRuntime::new(scheduler, schedules.clone(), webhook_automation, channel_agent_runtime);
+    let outbound_manager = Arc::new(easyhub_services::channels::outbound::OutboundChannelManager::new());
+    let outbound_sink: Arc<dyn easyhub_services::channels::outbound::InboundEventSink> =
+        crate::channel_router::InboundChannelRouterSink::over_directory(config.clone(), late.clone());
+    channel_runtime.bind_outbound(Arc::new(crate::domain_seams::channel_stack::HostOutboundServices::new(
+        config.clone(),
+        b.env.clone(),
+        outbound_manager,
+        outbound_sink,
+    )));
     // `<data>/channels/status-snapshot.json` (cron next fire, deferred count, relay hook URL), written while the scheduler is armed.
     channel_runtime.bind_status_snapshot(easyhub_services::channels::status_snapshot::StatusSnapshot::new(
         channel_runtime.scheduler().clone(),

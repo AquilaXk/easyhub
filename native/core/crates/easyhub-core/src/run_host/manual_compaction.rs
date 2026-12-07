@@ -471,9 +471,16 @@ impl HostManualCompaction {
         let Some(plan) = plan else { return Ok(None) };
 
         // The compactor of the thread's route: `runSessionHandoff`.
-        let Some(mut settings) = parts.config.run_settings(thread, &snapshot.header).compact else {
+        let run_settings = parts.config.run_settings(thread, &snapshot.header);
+        let Some(mut settings) = run_settings.compact else {
             return Err(failed(DOMAIN, "no compaction policy for this session"));
         };
+        let pii_redaction = run_settings.pii_redaction;
+        if let Some(pii) = pii_redaction.as_ref().filter(|cfg| cfg.enabled)
+            && let Err(err) = easyhub_agent::compact::pii::PiiRedactor::new(pii.clone())
+        {
+            return Err(failed(DOMAIN, format!("Opt-in PII redaction failed closed: {err}")));
+        }
         settings.handoff_timeout_ms = handoff_summary_timeout_ms(&snapshot.header);
         // What left is reported only when its stored row shows (`prepareCompactionArchive`): the pass reads them here.
         let input = CompactorInput {
@@ -498,7 +505,7 @@ impl HostManualCompaction {
             reference_latest_attachments: false,
             active_turn: false,
             latest_user_prefix: "",
-            pii_redaction: None,
+            pii_redaction: pii_redaction.as_ref(),
         };
         if require && !compactor.reduces(&request(true)).await {
             return Ok(Some(plan.no_token_reduction()));
@@ -626,7 +633,14 @@ impl ManualCompaction for HostManualCompaction {
         let Ok(stored) = parts.threads.header(source).await else { return Ok(None) };
         let messages = super::factory::session_messages(&stored, rows).map_err(|e| failed(DOMAIN, e))?;
         let header = if summarize { summarizing(&stored) } else { stored };
-        let Some(mut settings) = parts.config.run_settings(source, &header).compact else { return Ok(None) };
+        let run_settings = parts.config.run_settings(source, &header);
+        let Some(mut settings) = run_settings.compact else { return Ok(None) };
+        let pii_redaction = run_settings.pii_redaction;
+        if let Some(pii) = pii_redaction.as_ref().filter(|cfg| cfg.enabled)
+            && let Err(err) = easyhub_agent::compact::pii::PiiRedactor::new(pii.clone())
+        {
+            return Err(failed(DOMAIN, format!("Opt-in PII redaction failed closed: {err}")));
+        }
         settings.handoff_timeout_ms = handoff_summary_timeout_ms(&header);
         let input = CompactorInput {
             settings,
@@ -644,7 +658,7 @@ impl ManualCompaction for HostManualCompaction {
             reference_latest_attachments: false,
             active_turn: false,
             latest_user_prefix: "",
-            pii_redaction: None,
+            pii_redaction: pii_redaction.as_ref(),
         };
         let output = compactor.compact(request).await.map_err(|error| match error {
             CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _) | CompactError::PolicyRefused(message) => {

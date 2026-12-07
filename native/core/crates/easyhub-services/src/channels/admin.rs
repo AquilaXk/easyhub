@@ -379,16 +379,16 @@ impl ChannelAdmin {
         Ok(shown)
     }
 
-    /// Any enabled schedule or webhook endpoint (an endpoint of the config file's `channels.endpoints` included, which
-    /// the receiver serves too): what decides whether the runtime boots.
+    /// Any enabled schedule, webhook endpoint, or outbound IM channel switch:
+    /// what decides whether the runtime boots.
     pub async fn has_active_automation(&self) -> bool {
         let (Ok(schedules), Ok(webhooks)) = (self.list_schedules().await, self.list_webhooks().await) else {
-            return false;
+            return self.d.settings.has_outbound_enabled().await;
         };
         if schedules.iter().chain(webhooks.iter()).any(|row| row["enabled"] != Value::Bool(false)) {
             return true;
         }
-        self.config_endpoint_registered().await
+        self.config_endpoint_registered().await || self.d.settings.has_outbound_enabled().await
     }
 
     /// An endpoint of `channels.endpoints` that is not switched off.

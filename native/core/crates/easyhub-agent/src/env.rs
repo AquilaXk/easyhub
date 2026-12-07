@@ -967,16 +967,23 @@ pub struct GateCall {
     /// call made outside a run (the turn's folder is used then).
     pub cwd: Option<std::path::PathBuf>,
     pub connector_account: Option<easyhub_core_api::domain::tool::ConnectorAccountBinding>,
+    /// Recent actual user instructions extracted at call preparation for pre-approval review.
+    pub user_messages: Vec<String>,
 }
 
 impl GateCall {
     pub fn new(name: impl Into<String>, args: JsonValue) -> Self {
-        Self { name: name.into(), args, schema_name: None, cwd: None, connector_account: None }
+        Self { name: name.into(), args, schema_name: None, cwd: None, connector_account: None, user_messages: Vec::new() }
     }
 
     /// The call with the folder it was prepared in.
     pub fn at(mut self, cwd: &std::path::Path) -> Self {
         self.cwd = Some(cwd.to_path_buf());
+        self
+    }
+
+    pub fn with_user_messages(mut self, user_messages: Vec<String>) -> Self {
+        self.user_messages = user_messages;
         self
     }
 }
@@ -1398,6 +1405,7 @@ impl PolicyGate {
                     tools: self.tools.as_ref(),
                     approvals: &self.approvals,
                     cancel: &self.cancel,
+                    user_messages: &call.user_messages,
                 },
                 self,
             )

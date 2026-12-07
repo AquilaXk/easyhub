@@ -585,6 +585,7 @@ impl Run {
             computer_coordinate_space: self
                 .computer_coordinate_space
                 .unwrap_or_else(|| self.provider.computer_coordinate_space(self.served_model.as_deref().unwrap_or(&self.model))),
+            user_messages: crate::project::recent_user_instructions(&self.messages),
         })
     }
 

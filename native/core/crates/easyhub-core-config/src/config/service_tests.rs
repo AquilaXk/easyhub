@@ -138,3 +138,43 @@ async fn a_provider_models_announcement_carries_the_trimmed_origin_and_a_bad_ori
     }
     assert!(announced.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn private_sections_including_pii_redaction_are_never_published_or_readable_by_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("easyhub-config.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&json!({
+            "desktop": { "keepAwake": true },
+            "piiRedaction": { "enabled": true, "tokenSecret": "super-secret-hmac-key" },
+            "preApprovalReviewer": { "enabled": true, "apiKey": "reviewer-secret" },
+            "durableContext": { "enabled": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tokens = easyhub_rt::testing::tokens();
+    let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+    let (config, _) = Config::open(&file, Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
+    let env: SettingsEnv = Arc::new(|_| None);
+
+    for private_key in ["piiRedaction", "preApprovalReviewer", "durableContext"] {
+        assert!(!PUBLISHED_SUBTREES.contains(&private_key), "{private_key} must never be in PUBLISHED_SUBTREES");
+        let rejected = read_published(&config, &json!({ "keys": [private_key] }));
+        assert!(rejected.is_err(), "{private_key} must not be readable through config/read");
+    }
+
+    let all_published = read_published(&config, &json!({})).unwrap();
+    let obj = all_published["config"].as_object().expect("config object");
+    assert!(obj.get("piiRedaction").is_none(), "piiRedaction leaked into published config: {all_published}");
+    assert!(obj.get("preApprovalReviewer").is_none(), "preApprovalReviewer leaked into published config");
+    assert!(obj.get("durableContext").is_none(), "durableContext leaked into published config");
+    let serialized = serde_json::to_string(&all_published).unwrap();
+    assert!(!serialized.contains("super-secret-hmac-key"));
+    assert!(!serialized.contains("reviewer-secret"));
+
+    let resolved = config.pii_redaction(&*env).expect("private reader sees piiRedaction");
+    assert!(resolved.enabled);
+    assert_eq!(resolved.token_secret, "super-secret-hmac-key");
+}
