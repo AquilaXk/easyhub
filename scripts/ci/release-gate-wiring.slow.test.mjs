@@ -2229,3 +2229,16 @@ test('release lanes that sign or package on macOS use hosted runners, the x64 la
   const darwinNpm = release.jobs['verify-npm-install'].strategy.matrix.include.find((leg) => leg.key === 'darwin-arm64');
   assert.equal(darwinNpm.runner, 'macos-15');
 });
+
+// Hosted macOS arm64 runners are capacity-constrained and abandoned after ~15-20 min in queue; pace waves so the gate and
+// release never fan out >5 concurrent macos-15 jobs or hold a macos-15 runner idle waiting for easyhubd.
+test('macOS arm64 waves in release-gate.yml and release.yml are paced against hosted runner queue starvation', () => {
+  const release = parse(read('.github/workflows/release.yml'));
+  assert.deepEqual(needsOf(gate.jobs['core-build-macos']), ['changes', 'core-lint']);
+  assert.equal(gate.jobs['core-tests-macos'].strategy['max-parallel'], 1);
+  assert.ok(needsOf(release.jobs['coverage-gate']).includes('easyhubd'), 'coverage-gate waits for easyhubd macOS builds');
+  assert.ok(
+    needsOf(release.jobs['desktop-darwin-arm64']).includes('coverage-gate'),
+    'desktop-darwin-arm64 does not collide with coverage-gate on macos-15'
+  );
+});

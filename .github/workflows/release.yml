@@ -270,9 +270,11 @@ jobs:
   # runs less: the gate proves both itself (`base` below) and then runs the shipped programs' checks only. No input says a commit
   # was already verified: the gate reads the commits and the base's run. `publish` and every other release sink of this run lists it in `needs` with the default success semantics
   # (scripts/ci/coverage/wiring.mjs checks that, and the sink list, on every change to a workflow).
+  # Wait on easyhubd so coverage-gate does not stack its macos-15 jobs on top of easyhubd's two macOS builds (exceeding the
+  # 5-job hosted macOS cap) and core-real (macos) does not hold a macos-15 runner idle polling for easyhubd-aarch64-apple-darwin.
   coverage-gate:
     name: full-release-coverage
-    needs: identity
+    needs: [identity, easyhubd]
     uses: ./.github/workflows/release-gate.yml
     permissions:
       contents: read
@@ -746,8 +748,9 @@ jobs:
       platform: darwin
       arch: arm64
 
+  # Wait on coverage-gate so the macos-15 arm64 packager never competes with the gate's macos-15 jobs for scarce arm64 slots.
   desktop-darwin-arm64:
-    needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-arm64-prepare]
+    needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-arm64-prepare, coverage-gate]
     uses: ./.github/workflows/desktop-package.yml
     permissions:
       contents: write
