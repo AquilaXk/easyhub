@@ -235,7 +235,15 @@ fn route_to_set(keys: &[&str], preset: &Value, clear_context_tokens: bool) -> Va
     Value::Object(route)
 }
 
-fn send_job_meta(session: &Value, id: &str, tag: Option<String>, reused: bool, resumed: bool, continues_task_id: Option<String>) -> JobMeta {
+fn send_job_meta(
+    session: &Value,
+    id: &str,
+    tag: Option<String>,
+    reused: bool,
+    resumed: bool,
+    continues_task_id: Option<String>,
+    depends_on: Vec<String>,
+) -> JobMeta {
     JobMeta {
         tag: tag.filter(|t| !t.is_empty()),
         session_id: Some(id.to_owned()),
@@ -250,6 +258,7 @@ fn send_job_meta(session: &Value, id: &str, tag: Option<String>, reused: bool, r
         resumed,
         effort_auto: easyhub_ai::effort::EffortAuto::read_explicit_value(session),
         continues_task_id,
+        depends_on,
     }
 }
 
@@ -481,11 +490,12 @@ impl SendFlowImpl {
         notify: &SpawnContext,
         options: DispatchOptions,
     ) -> Result<AgentReply, String> {
+        let depends_on = easyhub_tools::orch::dag::parse_depends_on(prepared.args.get("depends_on")).map_err(|err| format!("agent spawn: {err}"))?;
         let session = self.settle_route(prepared, self.session_of(prepared).await).await?;
         let id = prepared.session_id.clone();
         let prompt = prepared.prompt.clone().unwrap_or_default();
         let tag = self.registry.tag_for_session(&id).await;
-        let busy = self.world.is_busy(&id).await;
+        let busy = depends_on.is_empty() && self.world.is_busy(&id).await;
         // Queued work runs as the worker's own later turn (or steers into the running one): the
         // owner follows it from that turn's start and receives its result if it runs as a later turn.
         let queued_watch = if busy {
@@ -500,7 +510,7 @@ impl SendFlowImpl {
                     board: self.starter.board(),
                     owner: JobOwner { caller_session_id: caller, owner_session_id: owner, host_pid: notify.client_host_pid.filter(|p| *p > 0) },
                     hop: notify.hop,
-                    meta: send_job_meta(&session, &id, tag.clone(), options.reused, options.resumed, None),
+                    meta: send_job_meta(&session, &id, tag.clone(), options.reused, options.resumed, None, Vec::new()),
                     identity: send_identity(&session, &id, tag_str),
                     canonical: self.world.canonical_surface(),
                     agent,
@@ -541,7 +551,7 @@ impl SendFlowImpl {
             }
         }
         drop(queued_watch);
-        let job = self.start_send_job(prepared, &session, tag, notify, options.reused, options.resumed, None, TurnKind::Send, None)?;
+        let job = self.start_send_job(prepared, &session, tag, notify, options.reused, options.resumed, None, depends_on, TurnKind::Send, None)?;
         let mut card = self.views.card(job.task_id(), &Scope::default(), false).await.ok_or_else(|| "agent job did not start".to_owned())?;
         card.view.reused = options.reused || card.view.reused;
         card.view.resumed = options.resumed || card.view.resumed;
@@ -560,10 +570,11 @@ impl SendFlowImpl {
         reused: bool,
         resumed: bool,
         continues_task_id: Option<String>,
+        depends_on: Vec<String>,
         kind: TurnKind,
         held: Option<Box<dyn Send>>,
     ) -> Result<Arc<JobHandle>, String> {
-        let meta = send_job_meta(session, &prepared.session_id, tag, reused, resumed, continues_task_id);
+        let meta = send_job_meta(session, &prepared.session_id, tag, reused, resumed, continues_task_id, depends_on);
         let (flow, prepared) = (self.clone(), prepared.clone());
         self.starter.start_job("send", meta, send_start_context(notify), move |job, owner_context| async move {
             let _held = held;
@@ -625,7 +636,7 @@ impl SendFlowImpl {
         let session = self.settle_route(&prepared, session).await?;
         let tag = self.registry.tag_for_session(&prepared.session_id).await;
         let continues_task_id = self.starter.board().latest_failed_for_session(&prepared.session_id);
-        self.start_send_job(&prepared, &session, tag, &notify, false, false, continues_task_id, TurnKind::Wake, Some(handoff)).map(drop)
+        self.start_send_job(&prepared, &session, tag, &notify, false, false, continues_task_id, Vec::new(), TurnKind::Wake, Some(handoff)).map(drop)
     }
 }
 

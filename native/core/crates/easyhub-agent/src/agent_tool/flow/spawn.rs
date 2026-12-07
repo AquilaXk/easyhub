@@ -475,12 +475,14 @@ impl SpawnFlowImpl {
         notify: &SpawnContext,
         options: SpawnOptions,
     ) -> Result<Arc<JobHandle>, String> {
+        let depends_on = easyhub_tools::orch::dag::parse_depends_on(args.get("depends_on")).map_err(|err| format!("agent spawn: {err}"))?;
         let missing = |key: &str| clean(args.get(key)).is_empty();
         // Only resolve config/candidates ahead of job registration when the pending card needs a route lookup;
         // a fully pinned spawn registers immediately and runs any lookup inside the timed preparation task.
         let resolved_cfg = if missing("model") || missing("provider") { Some(self.resolve_spawn_config(args).await) } else { None };
         let resolved = resolved_cfg.as_ref().and_then(|cfg| cfg.preset.as_ref()).and_then(|res| res.as_ref().ok()).map(|s| &s.preset);
-        let meta = pending_spawn_meta(args, resolved, options.respawned);
+        let mut meta = pending_spawn_meta(args, resolved, options.respawned);
+        meta.depends_on = depends_on;
         let start = StartContext {
             caller_session_id: Some(notify.caller_id()).filter(|c| !c.is_empty()),
             owner_session_id: Some(notify.owner_id()).filter(|c| !c.is_empty()),

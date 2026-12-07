@@ -367,10 +367,22 @@ fn is_agent_spawn_call(call: &ToolCall) -> bool {
     call.name == "agent" && call.arguments.get("type").and_then(|v| v.as_str()) == Some("spawn")
 }
 
-/// Validates `depends_on` edges across all `agent` spawn calls in one assistant turn.
-/// Any cycle, self-dependency, unknown key, duplicate key, or malformed `depends_on` field fails closed
-/// for all `agent` spawn calls in that batch so invalid dependency graphs never launch.
-fn validate_agent_batch_dag(calls: &[ToolCall]) -> HashMap<usize, String> {
+#[derive(Default)]
+struct AgentBatchDag {
+    errors: HashMap<usize, String>,
+    /// Intra-batch upstream spawn call indices for each `agent(type="spawn")` call when the batch
+    /// uses `depends_on`, so upstream spawns register before downstream spawns even if emitted later.
+    upstream: HashMap<usize, Vec<usize>>,
+    /// Effective barrier prefix for each call index when `upstream` is non-empty.
+    eff_pos: Vec<usize>,
+}
+
+/// Validates `depends_on` edges across all `agent` spawn calls in one assistant turn and computes
+/// topological intra-batch registration order.
+/// Any cycle, self-dependency, duplicate key, or malformed `depends_on` field fails closed for all
+/// `agent` spawn calls in that batch so invalid dependency graphs never launch. External dependency
+/// keys (referencing tasks from earlier turns) are validated fail-closed against the live job board.
+fn validate_agent_batch_dag(calls: &[ToolCall]) -> AgentBatchDag {
     let mut spawn_indices = Vec::new();
     let mut nodes = Vec::new();
     let mut has_any_deps = false;
@@ -382,53 +394,67 @@ fn validate_agent_batch_dag(calls: &[ToolCall]) -> HashMap<usize, String> {
         }
         spawn_indices.push(idx);
         let key = call.arguments.get("tag").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(call.id.as_str()).to_owned();
-        let deps = match call.arguments.get("depends_on") {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(serde_json::Value::Array(items)) => {
-                let mut parsed = Vec::with_capacity(items.len());
-                let mut bad = false;
-                for item in items {
-                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        parsed.push(s.to_owned());
-                    } else {
-                        bad = true;
-                        break;
-                    }
+        let deps = match easyhub_tools::orch::dag::parse_depends_on(call.arguments.get("depends_on")) {
+            Ok(parsed) => {
+                if !parsed.is_empty() {
+                    has_any_deps = true;
                 }
-                if bad {
-                    type_errors.insert(idx, "[agent-batch-dag] depends_on entries must be non-empty task/tag key strings.".to_owned());
-                    Vec::new()
-                } else {
-                    if !parsed.is_empty() {
-                        has_any_deps = true;
-                    }
-                    parsed
-                }
+                parsed
             }
-            Some(_) => {
-                type_errors.insert(idx, "[agent-batch-dag] depends_on must be an array of task/tag keys.".to_owned());
+            Err(message) => {
+                type_errors.insert(idx, format!("[agent-batch-dag] {message}"));
                 Vec::new()
             }
         };
         nodes.push(easyhub_tools::orch::dag::DagNode { key, depends_on: deps });
     }
 
-    let dag_error =
-        if has_any_deps { easyhub_tools::orch::dag::resolve_dependency_waves(&nodes).err().map(|err| format!("[agent-batch-dag] {err}")) } else { None };
-    if type_errors.is_empty() && dag_error.is_none() {
-        return HashMap::new();
+    if !has_any_deps && type_errors.is_empty() {
+        return AgentBatchDag::default();
     }
-    let mut errors = HashMap::with_capacity(spawn_indices.len());
-    for idx in spawn_indices {
-        let message = match (type_errors.remove(&idx), &dag_error) {
-            (Some(te), Some(de)) => format!("{te}; {de}"),
-            (Some(te), None) => te,
-            (None, Some(de)) => de.clone(),
-            (None, None) => "[agent-batch-dag] sibling agent spawn in this batch has invalid depends_on; batch rejected fail-closed.".to_owned(),
-        };
-        errors.insert(idx, message);
+
+    let waves_result = if has_any_deps { Some(easyhub_tools::orch::dag::resolve_dependency_waves_allowing_external(&nodes)) } else { None };
+    let dag_error = waves_result.as_ref().and_then(|res| res.as_ref().err()).map(|err| format!("[agent-batch-dag] {err}"));
+    if !type_errors.is_empty() || dag_error.is_some() {
+        let mut errors = HashMap::with_capacity(spawn_indices.len());
+        for idx in spawn_indices {
+            let message = match (type_errors.remove(&idx), &dag_error) {
+                (Some(te), Some(de)) => format!("{te}; {de}"),
+                (Some(te), None) => te,
+                (None, Some(de)) => de.clone(),
+                (None, None) => "[agent-batch-dag] sibling agent spawn in this batch has invalid depends_on; batch rejected fail-closed.".to_owned(),
+            };
+            errors.insert(idx, message);
+        }
+        return AgentBatchDag { errors, upstream: HashMap::new(), eff_pos: Vec::new() };
     }
-    errors
+
+    let Some(Ok(waves)) = waves_result else {
+        return AgentBatchDag::default();
+    };
+    let call_idx_by_key: HashMap<&str, usize> = nodes.iter().zip(&spawn_indices).map(|(node, &idx)| (node.key.as_str(), idx)).collect();
+    let mut upstream: HashMap<usize, Vec<usize>> = HashMap::with_capacity(spawn_indices.len());
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::with_capacity(spawn_indices.len());
+    for (node, &call_idx) in nodes.iter().zip(&spawn_indices) {
+        let ups: Vec<usize> = node.depends_on.iter().filter_map(|dep| call_idx_by_key.get(dep.as_str()).copied()).collect();
+        for &u in &ups {
+            dependents.entry(u).or_default().push(call_idx);
+        }
+        upstream.insert(call_idx, ups);
+    }
+    let mut eff_pos: Vec<usize> = (0..calls.len()).collect();
+    for wave in waves.iter().rev() {
+        for key in wave {
+            if let Some(&u) = call_idx_by_key.get(key.as_str())
+                && let Some(deps_on_u) = dependents.get(&u)
+            {
+                for &d in deps_on_u {
+                    eff_pos[u] = eff_pos[u].min(eff_pos[d]);
+                }
+            }
+        }
+    }
+    AgentBatchDag { errors: HashMap::new(), upstream, eff_pos }
 }
 
 /// A step's calls as the batch judges them, from its first call: the execution view ([`Run::execution_view`]) with each
@@ -441,7 +467,7 @@ pub(crate) struct StepCalls {
     dups: HashMap<usize, String>,
     single_of: Vec<Option<String>>,
     user_interaction: Option<(String, String)>,
-    agent_dag_errors: HashMap<usize, String>,
+    agent_dag: AgentBatchDag,
     malformed: Vec<std::sync::OnceLock<bool>>,
 }
 
@@ -481,9 +507,9 @@ impl Run {
         let dups = intra_turn_duplicates(&calls, &self.tools);
         let single_of = single_call_firsts(&calls);
         let user_interaction = user_interaction_in_batch(&calls);
-        let agent_dag_errors = validate_agent_batch_dag(&calls);
+        let agent_dag = validate_agent_batch_dag(&calls);
         let malformed = std::iter::repeat_with(std::sync::OnceLock::new).take(calls.len()).collect();
-        StepCalls { calls, bridged, unprojected, dups, single_of, user_interaction, agent_dag_errors, malformed }
+        StepCalls { calls, bridged, unprojected, dups, single_of, user_interaction, agent_dag, malformed }
     }
 
     /// Whether the call `i` of `step` can record a failed validation ([`crate::tools::ToolSet::may_fail_validation`]).
@@ -620,7 +646,8 @@ impl Run {
             || call.id.is_empty()
             || is_user_interaction(&call.name)
             || step.user_interaction.is_some()
-            || step.agent_dag_errors.contains_key(&k)
+            || step.agent_dag.errors.contains_key(&k)
+            || (!step.agent_dag.upstream.is_empty() && is_agent_spawn_call(call))
             || (decided.runs.is_empty() && is_agent_spawn_call(call))
             || self.eager_started.iter().any(|e| e.id == call.id)
             || decided.of(k) == Some(false)
@@ -876,7 +903,7 @@ impl Run {
                 ToolKind::Skipped,
             )));
         }
-        if let Some(reason) = step.agent_dag_errors.get(&i) {
+        if let Some(reason) = step.agent_dag.errors.get(&i) {
             return Some(Decision::Skip(AgentMessage::tool_text(&call.id, reason.clone(), ToolKind::Error)));
         }
         if crate::tools::is_invalid_args_marker(&call.arguments) {
@@ -1034,8 +1061,13 @@ impl Run {
 
         loop {
             // 1. Decide, in call order.
+            let mut first_unevaluated: Option<usize> = None;
             for j in 0..n {
                 if evaluated[j] {
+                    continue;
+                }
+                let effective_prefix = step.agent_dag.eff_pos.get(j).copied().unwrap_or(j);
+                if first_unevaluated.is_some_and(|blocked| effective_prefix > blocked) {
                     continue;
                 }
                 let call = &calls[j];
@@ -1050,12 +1082,16 @@ impl Run {
                 let (sig, shape_sig) = guard_keys(call, &cwd);
                 // Earlier outcomes not recorded yet change this decision only when a guard could answer it in a state they
                 // can leave.
-                let settled = recorded == j;
+                let settled = recorded >= effective_prefix;
                 if !settled {
-                    let runs: Vec<Option<bool>> = (0..j).map(|i| evaluated[i].then_some(ready[i])).collect();
-                    let earlier = self.unrecorded(&step, Decided { recorded, runs: &runs, finished: &finished }, j, &cwd);
+                    let runs: Vec<Option<bool>> = (0..effective_prefix).map(|i| evaluated[i].then_some(ready[i])).collect();
+                    let earlier = self.unrecorded(&step, Decided { recorded, runs: &runs, finished: &finished }, effective_prefix, &cwd);
                     if self.with_repeat_ref(|repeat| repeat.could_answer(&earlier, &sig, &shape_sig)) {
-                        break;
+                        if step.agent_dag.upstream.is_empty() {
+                            break;
+                        }
+                        first_unevaluated.get_or_insert(j);
+                        continue;
                     }
                 }
                 evaluated[j] = true;
@@ -1169,7 +1205,14 @@ impl Run {
                         }
                     }
                 }
-                let held_by_earlier = if read_like { (0..j).any(|i| !finished[i] && affects(i)) } else { !(0..j).all(|i| finished[i]) };
+                let held_by_earlier = if read_like {
+                    (0..j).any(|i| !finished[i] && affects(i))
+                } else if let Some(dag_deps) = step.agent_dag.upstream.get(&j) {
+                    let bound = step.agent_dag.eff_pos.get(j).copied().unwrap_or(j);
+                    (0..bound).any(|i| !finished[i]) || dag_deps.iter().any(|&u| !finished[u])
+                } else {
+                    !(0..j).all(|i| finished[i])
+                };
                 if !kept && held_by_earlier {
                     continue;
                 }

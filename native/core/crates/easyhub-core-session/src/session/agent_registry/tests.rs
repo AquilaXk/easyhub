@@ -4951,5 +4951,88 @@ async fn deleting_a_worker_session_clears_kept_memory_and_registry_state() {
     assert!(notices.contains_key("restart:task-live"), "unrelated session's restart notice stays");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_close_all_and_teardown_cancel_pending_dependency_wave_jobs() {
+    use easyhub_agent::agent_tool::board::{DependencyWait, JobBoard, JobMeta, JobOwner, NewJob};
+    use easyhub_agent::cancel::Cancel;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FixedBoardClock;
+    impl easyhub_agent::env::Clock for FixedBoardClock {
+        fn now_ms(&self) -> i64 {
+            NOW as i64
+        }
+    }
+
+    let world = park_world().await;
+    let board = JobBoard::new(Arc::new(FixedBoardClock), None, None);
+    let live_tasks = Arc::new(AtomicUsize::new(0));
+    let exited = Arc::new(tokio::sync::Notify::new());
+
+    let spawn_waiting = |tag: &str, deps: Vec<&str>| {
+        let cancel = Cancel::new();
+        let hook_cancel = cancel.clone();
+        let owner = JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None };
+        let meta = JobMeta { tag: Some(tag.to_owned()), depends_on: deps.into_iter().map(str::to_owned).collect(), ..JobMeta::default() };
+        let id = board
+            .register(NewJob {
+                operation: "spawn".into(),
+                owner,
+                meta,
+                notify_on_cancel: true,
+                cancel: Some(Arc::new(move || hook_cancel.abort("cancelled"))),
+                ..NewJob::default()
+            })
+            .expect("register job");
+        let b = board.clone();
+        let id_clone = id.clone();
+        let live = live_tasks.clone();
+        let done = exited.clone();
+        live.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let outcome = b.wait_dependencies(&id_clone, &cancel).await;
+            if outcome == DependencyWait::Ready {
+                cancel.cancelled().await;
+            }
+            live.fetch_sub(1, Ordering::SeqCst);
+            done.notify_waiters();
+        });
+        id
+    };
+
+    let id_a = spawn_waiting("wave-a", vec![]);
+    let id_b = spawn_waiting("wave-b", vec!["wave-a"]);
+    let id_c = spawn_waiting("wave-c", vec!["wave-b"]);
+
+    assert_eq!(board.get(&id_a, &lead("lead")).unwrap().status, "running");
+    assert_eq!(board.get(&id_b, &lead("lead")).unwrap().status, "pending");
+    assert_eq!(board.get(&id_c, &lead("lead")).unwrap().status, "pending");
+    assert!(board.has_running("lead"));
+    assert_eq!(board.running_count("lead"), 3);
+
+    let report = world.sessions.close_all("lead", "owner-teardown", false, &board).await.expect("close_all");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    for id in [&id_a, &id_b, &id_c] {
+        let snap = board.wait_terminal(id).await.expect("terminal");
+        assert_eq!(snap.status, "cancelled", "{id}: {snap:?}");
+    }
+    easyhub_rt::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = exited.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if live_tasks.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            n.await;
+        }
+    })
+    .await
+    .expect("all waiting wave tasks must exit cleanly");
+    assert!(!board.has_running("lead"));
+    assert_eq!(board.running_count("lead"), 0);
+}
+
 #[path = "release_receipt_tests.rs"]
 mod release_receipt_tests;

@@ -16,6 +16,7 @@ use super::result::WorkerResult;
 use super::seams::Admission;
 use super::seams::TaskStarts;
 use super::seams::TurnSessions;
+use crate::agent_tool::board::DependencyWait;
 use crate::agent_tool::board::JobBoard;
 use crate::agent_tool::board::JobMeta;
 use crate::agent_tool::board::JobOwner;
@@ -144,6 +145,7 @@ impl JobStarter {
         };
         let label =
             meta.tag.clone().filter(|t| !t.is_empty()).or_else(|| meta.session_id.clone().filter(|s| !s.is_empty())).unwrap_or_else(|| operation.to_owned());
+        let has_deps = !meta.depends_on.is_empty();
         let admission_cancel = Cancel::new();
         let session = meta.session_id.clone().filter(|s| !s.is_empty());
         let handle: Arc<OnceLock<Arc<JobHandle>>> = Arc::default();
@@ -170,11 +172,27 @@ impl JobStarter {
                     render: None,
                 },
                 move |id| {
-                    let job = Arc::new(JobHandle::new(board, id.clone(), operation_for_run, notify_for_run.client_host_pid));
+                    let board_for_wait = board.clone();
+                    let id_for_wait = id.clone();
+                    let job = Arc::new(JobHandle::new(board, id, operation_for_run, notify_for_run.client_host_pid));
                     job.set_cancel(admission_cancel.clone());
                     let _ = handle.set(job.clone());
                     async move {
                         let _ = announced.await;
+                        if has_deps {
+                            let was_pending = job.status().as_deref() == Some("pending");
+                            match board_for_wait.wait_dependencies(&id_for_wait, &admission_cancel).await {
+                                DependencyWait::Ready => {
+                                    if was_pending {
+                                        publish_status_after_tick(status_changed.clone());
+                                    }
+                                }
+                                DependencyWait::Aborted => {
+                                    publish_status_after_tick(status_changed);
+                                    return Ok(None);
+                                }
+                            }
+                        }
                         let lease = admission.acquire(&label, owner_key.as_deref(), &admission_cancel).await?;
                         job.set_slot(lease.yielder());
                         job.set_stage(super::stages::TurnStage::Admitted);

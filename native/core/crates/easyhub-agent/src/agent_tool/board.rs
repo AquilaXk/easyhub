@@ -9,6 +9,8 @@
 //! that never settles reports header-only after [`CANCEL_NOTIFY_GRACE`], armed on the core
 //! ticker.
 
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -82,6 +84,8 @@ pub struct JobMeta {
     pub effort_auto: Option<easyhub_ai::effort::EffortAuto>,
     /// Prior failed task id that an automatic wake job continues.
     pub continues_task_id: Option<String>,
+    /// Upstream dependency keys (`tag` or `task_id`) declared on a multi-wave spawn.
+    pub depends_on: Vec<String>,
 }
 
 /// Who started a job.
@@ -196,6 +200,21 @@ impl JobSnapshot {
     }
 }
 
+/// Outcome of waiting for a job's upstream `depends_on` wave to settle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DependencyWait {
+    /// All upstream dependencies completed (or none were pending) and the job is now `running`.
+    Ready,
+    /// The job became terminal (cancelled, cascaded failure/cancellation, or removed) before running.
+    Aborted,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct DepRef {
+    key: String,
+    task_id: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CancelState {
     Pending,
@@ -237,6 +256,8 @@ struct Record {
     turn_stage: Option<(TurnStage, i64)>,
     /// A later job of its owner's tag started: the tag is that job's, and this one no longer speaks for it.
     tag_superseded: bool,
+    /// Unsatisfied upstream dependency tasks this `pending` job is waiting on.
+    pending_deps: Vec<DepRef>,
 }
 
 /// The session a job reports to, which its lost result is kept for.
@@ -286,9 +307,30 @@ fn matches_scope(task: &Record, scope: &Scope, include_unattributed: bool) -> bo
     scope.host_pid.is_some() && task.host_pid == scope.host_pid
 }
 
-/// A running job `session_id` started (its caller, else its owner).
+/// An active (running or pending) job `session_id` started (its caller, else its owner).
 fn runs_for(task: &Record, session_id: &str) -> bool {
-    task.status == "running" && task.notify_session.as_deref() == Some(session_id)
+    !is_terminal(&task.status) && task.notify_session.as_deref() == Some(session_id)
+}
+
+/// Returns `true` if `start_task_id` transitively depends on any task whose tag equals `target_tag`.
+fn has_dependency_path(tasks: &[Record], start_task_id: &str, target_tag: &str) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start_task_id.to_owned()];
+    while let Some(current_id) = stack.pop() {
+        if visited.len() >= easyhub_tools::orch::dag::MAX_DAG_NODES || !visited.insert(current_id.clone()) {
+            continue;
+        }
+        let Some(task) = tasks.iter().find(|t| t.task_id == current_id) else {
+            continue;
+        };
+        if task.meta.tag.as_deref() == Some(target_tag) {
+            return true;
+        }
+        for dep in &task.pending_deps {
+            stack.push(dep.task_id.clone());
+        }
+    }
+    false
 }
 
 fn escape_field(value: &str) -> String {
@@ -559,6 +601,36 @@ impl JobBoard {
         }
     }
 
+    /// Waits until all upstream `depends_on` tasks of `task_id` have completed ([`DependencyWait::Ready`])
+    /// or `task_id` becomes terminal / `cancel` fires ([`DependencyWait::Aborted`]).
+    pub async fn wait_dependencies(&self, task_id: &str, cancel: &crate::cancel::Cancel) -> DependencyWait {
+        loop {
+            let woken = self.inner.changed.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let decision = {
+                let state = self.lock();
+                match state.tasks.iter().find(|t| t.task_id == task_id) {
+                    None => Some(DependencyWait::Aborted),
+                    Some(task) if is_terminal(&task.status) => Some(DependencyWait::Aborted),
+                    Some(task) if task.status != "pending" && task.pending_deps.is_empty() => Some(DependencyWait::Ready),
+                    Some(_) => None,
+                }
+            };
+            if let Some(outcome) = decision {
+                return outcome;
+            }
+            if cancel.is_aborted() {
+                return DependencyWait::Aborted;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return DependencyWait::Aborted,
+                () = woken => {}
+            }
+        }
+    }
+
     fn run(&self, effects: Effects) {
         self.inner.changed.notify_waiters();
         if let Some(on_change) = &self.inner.on_change {
@@ -582,13 +654,13 @@ impl JobBoard {
         }
     }
 
-    /// `pruneTasks`: rows finished more than the TTL ago (all rows when `force`) inside `scope`,
+    /// `pruneTasks`: finished rows older than the TTL (all finished rows when `force`) inside `scope`,
     /// then the oldest finished rows beyond the cap.
     fn prune(&self, state: &mut State, scope: &Scope, force: bool) {
         let now = self.now();
         let State { tasks, lost, .. } = state;
         tasks.retain(|t| {
-            let expired = force || t.finished_ms.is_some_and(|f| f > 0 && now - f > TASK_TTL_MS);
+            let expired = is_terminal(&t.status) && (force || t.finished_ms.is_some_and(|f| f > 0 && now - f > TASK_TTL_MS));
             let evict = expired && matches_scope(t, scope, true);
             if evict {
                 note_evicted(lost, t);
@@ -636,22 +708,86 @@ impl JobBoard {
         }
     }
 
-    pub fn register(&self, job: NewJob) -> Result<String, String> {
+    fn resolve_dependencies_locked(state: &State, self_tag: Option<&str>, raw_deps: &[String], scope: &Scope) -> Result<(Vec<String>, Vec<DepRef>), String> {
+        if raw_deps.len() > easyhub_tools::orch::dag::MAX_DEPENDS_ON {
+            return Err(format!("agent spawn: depends_on exceeds maximum of {} entries.", easyhub_tools::orch::dag::MAX_DEPENDS_ON));
+        }
+        let mut normalized = Vec::with_capacity(raw_deps.len());
+        let mut seen = HashSet::with_capacity(raw_deps.len());
+        for raw in raw_deps {
+            let trimmed = js_trim(raw);
+            if trimmed.is_empty() {
+                return Err("agent spawn: depends_on entries must be non-empty task/tag key strings.".to_owned());
+            }
+            if seen.insert(trimmed.to_owned()) {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        let mut pending_deps = Vec::new();
+        for dep in &normalized {
+            if self_tag.is_some_and(|tag| tag == dep) {
+                return Err(format!("agent spawn: item \"{dep}\" cannot depend on itself"));
+            }
+            let upstream = state.tasks.iter().find(|t| t.task_id == dep.as_str() && matches_scope(t, scope, true)).or_else(|| {
+                state.tasks.iter().rev().find(|t| matches_scope(t, scope, true) && !t.tag_superseded && t.meta.tag.as_deref() == Some(dep.as_str()))
+            });
+            let Some(upstream) = upstream else {
+                return Err(format!("agent spawn: unknown dependency \"{dep}\""));
+            };
+            match upstream.status.as_str() {
+                "completed" => {}
+                "failed" => {
+                    let detail = upstream.error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
+                    return Err(format!("agent spawn: upstream dependency \"{dep}\" ({}) already failed{detail}", upstream.task_id));
+                }
+                "cancelled" => {
+                    let detail = upstream.error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
+                    return Err(format!("agent spawn: upstream dependency \"{dep}\" ({}) was cancelled{detail}", upstream.task_id));
+                }
+                _ => {
+                    if let Some(tag) = self_tag.filter(|t| !t.is_empty())
+                        && has_dependency_path(&state.tasks, &upstream.task_id, tag)
+                    {
+                        return Err(format!("agent spawn: dependency cycle detected involving \"{tag}\" and \"{dep}\""));
+                    }
+                    pending_deps.push(DepRef { key: dep.clone(), task_id: upstream.task_id.clone() });
+                }
+            }
+        }
+        Ok((normalized, pending_deps))
+    }
+
+    pub fn register(&self, mut job: NewJob) -> Result<String, String> {
         let mut state = self.lock();
         self.prune(&mut state, &Scope::default(), false);
+        let session_id = job.owner.caller_session_id.clone().filter(|s| !s.is_empty());
+        let notify_session = session_id.clone().or_else(|| job.owner.owner_session_id.clone().filter(|s| !s.is_empty()));
+        let host_pid = job.owner.host_pid.filter(|p| *p > 0);
+        let dep_scope = Scope { caller_session_id: session_id.clone(), host_pid };
+        let self_tag = job.meta.tag.as_deref().map(js_trim).filter(|t| !t.is_empty()).map(str::to_owned);
+        if let Some(tag) = self_tag.as_deref()
+            && state.tasks.iter().any(|t| t.status == "pending" && matches_scope(t, &dep_scope, true) && t.meta.tag.as_deref() == Some(tag))
+        {
+            return Err(format!("agent spawn: tag \"{tag}\" already has a pending spawn"));
+        }
+        let (depends_on, pending_deps) = if job.meta.depends_on.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::resolve_dependencies_locked(&state, self_tag.as_deref(), &job.meta.depends_on, &dep_scope)?
+        };
+        job.meta.depends_on = depends_on;
         let id = self.allocate_id(&mut state, job.task_id.as_deref())?;
         let registered = self.now();
         let started = match job.started_at_ms {
             Some(requested) if requested > 0 => requested.min(registered),
             _ => registered,
         };
-        let session_id = job.owner.caller_session_id.clone().filter(|s| !s.is_empty());
-        let notify_session = session_id.clone().or_else(|| job.owner.owner_session_id.clone().filter(|s| !s.is_empty()));
+        let initial_status = if pending_deps.is_empty() { "running" } else { "pending" };
         state.tasks.push(Record {
             task_id: id.clone(),
             operation: if job.operation.is_empty() { "run".to_owned() } else { job.operation },
             label: job.label.filter(|l| !l.is_empty()),
-            status: "running".to_owned(),
+            status: initial_status.to_owned(),
             started_ms: started,
             finished_ms: None,
             result: None,
@@ -661,7 +797,7 @@ impl JobBoard {
             notified_with_body: false,
             acknowledged: false,
             session_id: session_id.clone(),
-            host_pid: job.owner.host_pid.filter(|p| *p > 0),
+            host_pid,
             notify_session,
             meta: job.meta,
             notify_on_cancel: job.notify_on_cancel,
@@ -675,6 +811,7 @@ impl JobBoard {
             render: job.render,
             turn_stage: None,
             tag_superseded: false,
+            pending_deps,
         });
         claim_tag(&mut state, &id);
         drop(state);
@@ -801,17 +938,23 @@ impl JobBoard {
         self.busy_count(&Scope { caller_session_id: Some(session_id.to_owned()), host_pid: None }, &|_| None)
     }
     /// `activeBackgroundTaskSessionIds({ surface: 'agent' })`: the owner (caller, else routing)
-    /// of every running job, from one pass; a job with no session adds nothing.
+    /// of every active (running or pending) job, from one pass; a job with no session adds nothing.
     pub fn running_owners(&self) -> std::collections::HashSet<String> {
-        self.lock().tasks.iter().filter(|t| t.status == "running").filter_map(|t| t.notify_session.clone()).collect()
+        self.lock().tasks.iter().filter(|t| !is_terminal(&t.status)).filter_map(|t| t.notify_session.clone()).collect()
     }
 
     pub fn cleanup_jobs(&self, scope: &Scope, force: bool) -> u64 {
-        let mut state = self.lock();
-        let count = |state: &State| state.tasks.iter().filter(|t| matches_scope(t, scope, true)).count();
-        let before = count(&state);
-        self.prune(&mut state, scope, force);
-        (before - count(&state)) as u64
+        let removed = {
+            let mut state = self.lock();
+            let count = |state: &State| state.tasks.iter().filter(|t| matches_scope(t, scope, true)).count();
+            let before = count(&state);
+            self.prune(&mut state, scope, force);
+            (before - count(&state)) as u64
+        };
+        if removed > 0 {
+            self.inner.changed.notify_waiters();
+        }
+        removed
     }
 
     /// `resultDelivered(row, scopedContext)` (`close-flow.mjs`): the newest job in `scope` that ran the session or holds
@@ -835,7 +978,7 @@ impl JobBoard {
                 !state.lost.sessions.iter().any(|(_, lost)| lost == session_id)
                     && !(!tag.is_empty() && state.lost.tags.contains_key(&(js_trim(owner).to_owned(), tag.to_owned())))
             }
-            Some(task) if task.status == "running" => false,
+            Some(task) if !is_terminal(&task.status) => false,
             Some(task) => task.status == "cancelled" || task.notified_with_body || task.acknowledged,
         }
     }
@@ -956,16 +1099,107 @@ impl JobBoard {
         true
     }
 
+    /// Updates all `pending` jobs depending on `settled_id`:
+    /// - When `settled_status == "completed"`, removes `settled_id` from each dependent's
+    ///   `pending_deps` and transitions dependents whose dependencies are now all satisfied to `"running"`.
+    /// - When `settled_status` is `"failed"`, `"cancelled"`, or `"withdrawn"`, cascades fail-closed
+    ///   across the transitive closure of pending dependents, returning their cancel hooks to invoke
+    ///   after releasing `state`.
+    fn settle_dependents_locked(
+        &self,
+        state: &mut State,
+        settled_id: &str,
+        settled_status: &str,
+        settled_error: Option<&str>,
+        notify_cascade: bool,
+        effects: &mut Effects,
+    ) -> Vec<Arc<dyn Fn() + Send + Sync>> {
+        if settled_status == "completed" {
+            for task in state.tasks.iter_mut() {
+                if task.status != "pending" {
+                    continue;
+                }
+                let before = task.pending_deps.len();
+                task.pending_deps.retain(|dep| dep.task_id != settled_id);
+                if task.pending_deps.len() != before && task.pending_deps.is_empty() {
+                    task.status = "running".to_owned();
+                    effects.changed.push(task.session_id.clone().unwrap_or_default());
+                }
+            }
+            return Vec::new();
+        }
+        let mut queue: VecDeque<(String, String, Option<String>)> = VecDeque::new();
+        queue.push_back((settled_id.to_owned(), settled_status.to_owned(), settled_error.map(str::to_owned)));
+        let mut cancel_hooks = Vec::new();
+        while let Some((failed_id, cause_status, cause_error)) = queue.pop_front() {
+            let matching: Vec<(usize, String)> = state
+                .tasks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, task)| {
+                    if task.status != "pending" {
+                        return None;
+                    }
+                    task.pending_deps.iter().find(|dep| dep.task_id == failed_id).map(|dep| (idx, dep.key.clone()))
+                })
+                .collect();
+            for (idx, dep_key) in matching {
+                let (next_status, terminal_reason, error_msg) = if cause_status == "cancelled" {
+                    let detail = cause_error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
+                    ("cancelled", "upstream-dependency-cancelled", format!("upstream dependency \"{dep_key}\" ({failed_id}) was cancelled{detail}"))
+                } else {
+                    let verb = if cause_status == "withdrawn" { "was withdrawn" } else { "failed" };
+                    let detail = cause_error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
+                    ("failed", "upstream-dependency-failed", format!("upstream dependency \"{dep_key}\" ({failed_id}) {verb}{detail}"))
+                };
+                state.tasks[idx].pending_deps.clear();
+                if !notify_cascade {
+                    state.tasks[idx].cancel_state = Some(CancelState::Silent);
+                }
+                self.complete_locked(
+                    &mut state.tasks[idx],
+                    Completion {
+                        error: Some(error_msg),
+                        notify: notify_cascade,
+                        terminal_reason: Some(terminal_reason.to_owned()),
+                        ..Completion::new(next_status)
+                    },
+                    effects,
+                );
+                if notify_cascade && next_status == "cancelled" {
+                    state.tasks[idx].cancel_state = Some(CancelState::Delivered);
+                }
+                if let Some(hook) = state.tasks[idx].cancel.clone() {
+                    cancel_hooks.push(hook);
+                }
+                queue.push_back((state.tasks[idx].task_id.clone(), next_status.to_owned(), state.tasks[idx].error.clone()));
+            }
+        }
+        cancel_hooks
+    }
+
     /// `completeBackgroundTask`: a no-op once the row is terminal.
     pub fn complete(&self, task_id: &str, completion: Completion) -> bool {
         let mut effects = Effects::default();
-        let done = {
+        let (done, cascaded_hooks) = {
             let mut state = self.lock();
-            match state.tasks.iter_mut().find(|t| t.task_id == task_id) {
-                Some(task) => self.complete_locked(task, completion, &mut effects),
-                None => false,
+            match state.tasks.iter().position(|t| t.task_id == task_id) {
+                Some(pos) => {
+                    if self.complete_locked(&mut state.tasks[pos], completion, &mut effects) {
+                        let status = state.tasks[pos].status.clone();
+                        let error = state.tasks[pos].error.clone();
+                        let hooks = self.settle_dependents_locked(&mut state, task_id, &status, error.as_deref(), true, &mut effects);
+                        (true, hooks)
+                    } else {
+                        (false, Vec::new())
+                    }
+                }
+                None => (false, Vec::new()),
             }
         };
+        for hook in cascaded_hooks {
+            hook();
+        }
         self.run(effects);
         done
     }
@@ -973,7 +1207,8 @@ impl JobBoard {
     /// A running job whose work found nothing to run and never reached its session leaves the board as if it had never
     /// been listed: nobody is told, and the newest earlier job of its owner's tag holds the tag again.
     pub fn withdraw(&self, task_id: &str) {
-        let changed = {
+        let mut effects = Effects::default();
+        let cascaded_hooks = {
             let mut state = self.lock();
             let Some(at) = state.tasks.iter().position(|t| t.task_id == task_id && !is_terminal(&t.status)) else { return };
             let task = state.tasks.remove(at);
@@ -984,26 +1219,40 @@ impl JobBoard {
                     held.tag_superseded = false;
                 }
             }
-            task.session_id.unwrap_or_default()
+            effects.changed.push(task.session_id.unwrap_or_default());
+            self.settle_dependents_locked(&mut state, task_id, "withdrawn", None, true, &mut effects)
         };
-        self.run(Effects { changed: vec![changed], ..Effects::default() });
+        for hook in cascaded_hooks {
+            hook();
+        }
+        self.run(effects);
     }
 
     /// `reconcileBackgroundTask`: a terminal state the run's own path missed; a terminal row
     /// whose body never went out is re-announced.
     pub fn reconcile(&self, task_id: &str, completion: Completion) {
         let mut effects = Effects::default();
-        {
+        let cascaded_hooks = {
             let mut state = self.lock();
-            let Some(task) = state.tasks.iter_mut().find(|t| t.task_id == task_id) else { return };
-            if is_terminal(&task.status) {
-                if !task.notified_with_body {
-                    self.notify_locked(task, &mut effects);
+            let Some(pos) = state.tasks.iter().position(|t| t.task_id == task_id) else { return };
+            if is_terminal(&state.tasks[pos].status) {
+                if !state.tasks[pos].notified_with_body {
+                    self.notify_locked(&mut state.tasks[pos], &mut effects);
                 }
+                Vec::new()
             } else {
                 let terminal_reason = completion.terminal_reason.clone().or_else(|| Some("reconciled".to_owned()));
-                self.complete_locked(task, Completion { terminal_reason, ..completion }, &mut effects);
+                if self.complete_locked(&mut state.tasks[pos], Completion { terminal_reason, ..completion }, &mut effects) {
+                    let status = state.tasks[pos].status.clone();
+                    let error = state.tasks[pos].error.clone();
+                    self.settle_dependents_locked(&mut state, task_id, &status, error.as_deref(), true, &mut effects)
+                } else {
+                    Vec::new()
+                }
             }
+        };
+        for hook in cascaded_hooks {
+            hook();
         }
         self.run(effects);
     }
@@ -1099,36 +1348,45 @@ impl JobBoard {
     ) -> Option<easyhub_tools::exec::AgentTaskCancellation> {
         use easyhub_tools::exec::AgentTaskCancellation;
 
-        let selected = |task: &&mut Record| task.task_id == task_id && scope.is_none_or(|scope| matches_scope(task, scope, true));
         let mut effects = Effects::default();
         // The row reads cancelled before its run is stopped: a run that wakes to the stop settles as cancelled.
-        let (hook, operation) = {
+        let (hook, operation, cascaded_hooks) = {
             let mut state = self.lock();
-            let task = state.tasks.iter_mut().find(selected)?;
-            if is_terminal(&task.status) {
+            let pos = state.tasks.iter().position(|task| task.task_id == task_id && scope.is_none_or(|scope| matches_scope(task, scope, true)))?;
+            if is_terminal(&state.tasks[pos].status) {
                 if notice == CancelNotice::Never {
-                    Self::resolve_pending(task, CancelState::Silent);
+                    Self::resolve_pending(&mut state.tasks[pos], CancelState::Silent);
                 }
-                return Some(AgentTaskCancellation::AlreadySettled { status: task.status.clone() });
+                return Some(AgentTaskCancellation::AlreadySettled { status: state.tasks[pos].status.clone() });
             }
             let completion =
                 Completion { error: Some(reason.to_owned()), notify: notice == CancelNotice::Now, terminal_reason, ..Completion::new("cancelled") };
-            self.complete_locked(task, completion, &mut effects);
-            if task.notify_on_cancel && notice != CancelNotice::Now && task.cancel_state.is_none() {
+            state.tasks[pos].pending_deps.clear();
+            self.complete_locked(&mut state.tasks[pos], completion, &mut effects);
+            if state.tasks[pos].notify_on_cancel && notice != CancelNotice::Now && state.tasks[pos].cancel_state.is_none() {
                 if notice == CancelNotice::Never {
-                    task.cancel_state = Some(CancelState::Silent);
+                    state.tasks[pos].cancel_state = Some(CancelState::Silent);
                 } else {
-                    task.cancel_state = Some(if notice == CancelNotice::PartialOnly { CancelState::PendingPartialOnly } else { CancelState::Pending });
+                    state.tasks[pos].cancel_state =
+                        Some(if notice == CancelNotice::PartialOnly { CancelState::PendingPartialOnly } else { CancelState::Pending });
                     let board = self.clone();
-                    let id = task.task_id.clone();
-                    task.cancel_timer = Some(easyhub_rt::ticker().register(Instant::now() + CANCEL_NOTIFY_GRACE, move || {
+                    let id = state.tasks[pos].task_id.clone();
+                    state.tasks[pos].cancel_timer = Some(easyhub_rt::ticker().register(Instant::now() + CANCEL_NOTIFY_GRACE, move || {
                         board.deliver_cancelled(&id);
                     }));
                 }
             }
-            (task.cancel.clone(), task.operation.clone())
+            let hook = state.tasks[pos].cancel.clone();
+            let operation = state.tasks[pos].operation.clone();
+            let cancelled_error = state.tasks[pos].error.clone();
+            let cascaded_hooks =
+                self.settle_dependents_locked(&mut state, task_id, "cancelled", cancelled_error.as_deref(), notice != CancelNotice::Never, &mut effects);
+            (hook, operation, cascaded_hooks)
         };
         if let Some(hook) = hook {
+            hook();
+        }
+        for hook in cascaded_hooks {
             hook();
         }
         self.run(effects);
@@ -1181,6 +1439,16 @@ impl Tasks for JobBoard {
     fn forget_lost(&self, session_id: &str, tag: &str, owner: &str) {
         JobBoard::forget_lost(self, session_id, tag, owner);
     }
+    fn has_pending_tag(&self, tag: &str, scope: &Scope) -> bool {
+        self.list_jobs(scope).into_iter().any(|t| t.status == "pending" && t.meta.tag.as_deref() == Some(tag))
+    }
+    fn active_unbound_tasks_for_tag(&self, tag: &str, scope: &Scope) -> Vec<TaskFacts> {
+        self.list_jobs(scope)
+            .into_iter()
+            .filter(|t| !t.is_terminal() && t.meta.session_id.as_deref().is_none_or(str::is_empty) && t.meta.tag.as_deref() == Some(tag))
+            .map(|t| TaskFacts { task_id: t.task_id, session_id: t.meta.session_id, tag: t.meta.tag })
+            .collect()
+    }
 }
 
 /// `renderBackgroundTask(task, { includeResult: true })` of a row of a `kind` board: the header (a tool call's names its
@@ -1220,6 +1488,9 @@ fn render_task(kind: JobKind, task: &JobSnapshot) -> String {
     }
     if let Some(fast) = meta.fast {
         lines.push(format!("fast: {fast}"));
+    }
+    if !meta.depends_on.is_empty() {
+        lines.push(format!("depends_on: {}", meta.depends_on.join(", ")));
     }
     for (key, on) in [("reused", meta.reused), ("respawned", meta.respawned), ("resumed", meta.resumed)] {
         if on {

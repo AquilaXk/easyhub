@@ -12,6 +12,32 @@ use serde::Serialize;
 
 // WHY: Prevents quadratic/unbounded dependency graph construction from untrusted model inputs.
 pub const MAX_DAG_NODES: usize = 256;
+// WHY: Matches agent.json schema maxItems=32 to bound per-spawn dependency fan-in from untrusted model inputs.
+pub const MAX_DEPENDS_ON: usize = 32;
+
+/// Parses and deduplicates a `depends_on` JSON field into trimmed, non-empty dependency keys.
+pub fn parse_depends_on(value: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            if items.len() > MAX_DEPENDS_ON {
+                return Err(format!("depends_on exceeds maximum of {MAX_DEPENDS_ON} entries."));
+            }
+            let mut parsed = Vec::with_capacity(items.len());
+            let mut seen = HashSet::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err("depends_on entries must be non-empty task/tag key strings.".to_owned());
+                };
+                if seen.insert(s.to_owned()) {
+                    parsed.push(s.to_owned());
+                }
+            }
+            Ok(parsed)
+        }
+        Some(_) => Err("depends_on must be an array of task/tag keys.".to_owned()),
+    }
+}
 
 /// One node in a dependency DAG.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -54,6 +80,18 @@ impl std::error::Error for DagError {}
 /// Validates `nodes` and returns deterministic topological execution waves (level 0 has no dependencies;
 /// level `k` depends only on levels `< k`, so all nodes in a wave may execute in parallel).
 pub fn resolve_dependency_waves(nodes: &[DagNode]) -> Result<Vec<Vec<String>>, DagError> {
+    resolve_waves_inner(nodes, false)
+}
+
+/// Validates `nodes` for an assistant-turn spawn batch where dependencies may also reference
+/// previously registered upstream task/tag keys outside this batch. Enforces node cap, non-empty
+/// unique keys, no self-dependencies, and no intra-batch cycles; external dependencies are validated
+/// fail-closed against the live job board at spawn time.
+pub fn resolve_dependency_waves_allowing_external(nodes: &[DagNode]) -> Result<Vec<Vec<String>>, DagError> {
+    resolve_waves_inner(nodes, true)
+}
+
+fn resolve_waves_inner(nodes: &[DagNode], allow_external: bool) -> Result<Vec<Vec<String>>, DagError> {
     if nodes.len() > MAX_DAG_NODES {
         return Err(DagError::TooManyNodes { count: nodes.len(), max: MAX_DAG_NODES });
     }
@@ -82,6 +120,9 @@ pub fn resolve_dependency_waves(nodes: &[DagNode]) -> Result<Vec<Vec<String>>, D
                 return Err(DagError::SelfDependency(node.key.clone()));
             }
             let Some(&dep_idx) = index_by_key.get(dep.as_str()) else {
+                if allow_external {
+                    continue;
+                }
                 return Err(DagError::UnknownDependency { node: node.key.clone(), dependency: dep.clone() });
             };
             if seen_dep.insert(dep_idx) {
@@ -189,5 +230,27 @@ mod tests {
         assert!(matches!(resolve_dependency_waves(&[node("a", &["a"])]), Err(DagError::SelfDependency(_))));
         assert!(matches!(resolve_dependency_waves(&[node("a", &[]), node("a", &[])]), Err(DagError::DuplicateKey(_))));
         assert!(matches!(resolve_dependency_waves(&[node("a", &["missing"])]), Err(DagError::UnknownDependency { .. })));
+    }
+
+    #[test]
+    fn allows_external_dependencies_while_still_rejecting_cycles_and_self_deps() {
+        let nodes = vec![node("deploy", &["prior-wave", "test"]), node("test", &["prior-wave"])];
+        let waves = resolve_dependency_waves_allowing_external(&nodes).expect("external dep allowed");
+        assert_eq!(waves, vec![vec!["test"], vec!["deploy"]]);
+
+        let cyc = vec![node("a", &["b", "prior"]), node("b", &["a"])];
+        assert!(matches!(resolve_dependency_waves_allowing_external(&cyc), Err(DagError::CycleDetected { .. })));
+        assert!(matches!(resolve_dependency_waves_allowing_external(&[node("a", &["a"])]), Err(DagError::SelfDependency(_))));
+    }
+
+    #[test]
+    fn parses_and_bounds_depends_on_field() {
+        assert_eq!(parse_depends_on(None).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_depends_on(Some(&serde_json::Value::Null)).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_depends_on(Some(&serde_json::json!([" a ", "b", "a"]))).unwrap(), vec!["a", "b"]);
+        assert!(parse_depends_on(Some(&serde_json::json!(123))).is_err());
+        assert!(parse_depends_on(Some(&serde_json::json!(["  "]))).is_err());
+        let too_many: Vec<String> = (0..=MAX_DEPENDS_ON).map(|i| format!("dep_{i}")).collect();
+        assert!(parse_depends_on(Some(&serde_json::json!(too_many))).is_err());
     }
 }

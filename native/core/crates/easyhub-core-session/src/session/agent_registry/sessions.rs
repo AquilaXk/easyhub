@@ -153,7 +153,7 @@ impl AgentSessions {
             }
         }
         for job in board.list_jobs(&scope) {
-            if job.status != "running" {
+            if job.is_terminal() {
                 continue;
             }
             board.cancel(&job.task_id, reason, CancelNotice::Default);

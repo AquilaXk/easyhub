@@ -9,7 +9,7 @@ use easyhub_js::js_trim;
 use easyhub_tools::exec::most_significant_duration;
 
 /// The stages a worker is doing model, tool, or turn-startup work in.
-const ACTIVE_RUNTIME_STAGES: [&str; 15] = [
+const ACTIVE_RUNTIME_STAGES: [&str; 16] = [
     "connecting",
     "requesting",
     "streaming",
@@ -17,6 +17,7 @@ const ACTIVE_RUNTIME_STAGES: [&str; 15] = [
     "resource_wait",
     "running",
     "cancelling",
+    "waiting-for-dependencies",
     "waiting-for-turn",
     "admitted",
     "opening",

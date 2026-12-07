@@ -889,6 +889,32 @@ impl AgentRuntime {
             .resolve_tag(&target, &scope, ResolveOptions { scan_sessions: wants_session_scan(args), exclude_terminal_traces: false, skip_released: false })
             .await?
         else {
+            if !target.starts_with("sess_") {
+                let unbound = self.deps.tasks.active_unbound_tasks_for_tag(&target, &scope);
+                if !unbound.is_empty() || task.as_ref().is_some_and(|t| t.session_id.as_deref().is_none_or(str::is_empty)) {
+                    let mut cancelled_id = task_id_out.clone();
+                    for row in &unbound {
+                        if cancelled_id.is_none() {
+                            cancelled_id = Some(row.task_id.clone());
+                        }
+                        if !keep_row {
+                            self.deps.tasks.cancel_owner_close(&row.task_id, CLOSE_REASON);
+                        } else {
+                            self.deps.tasks.cancel(&row.task_id, CLOSE_REASON);
+                        }
+                    }
+                    if let Some(id) = &task_id_out
+                        && !unbound.iter().any(|row| row.task_id == *id)
+                    {
+                        if !keep_row {
+                            self.deps.tasks.cancel_owner_close(id, CLOSE_REASON);
+                        } else {
+                            self.deps.tasks.cancel(id, CLOSE_REASON);
+                        }
+                    }
+                    return Ok(ClosedView { closed: true, tag: Some(target), task_id: cancelled_id, ..ClosedView::default() });
+                }
+            }
             if !target.starts_with("sess_")
                 && registry.has_tag_agent(&target)
                 && let Some(held) = self.tag_bound_by_caller(&target, &scope).await
@@ -1190,10 +1216,19 @@ impl AgentRuntime {
     }
 
     async fn spawn(&self, request_args: &Value, caller: &Caller, scope: &Scope) -> Result<AgentReply, String> {
+        let depends_on = easyhub_tools::orch::dag::parse_depends_on(request_args.get("depends_on")).map_err(|err| format!("agent spawn: {err}"))?;
         // Resolve a user-pinned model before deferring, so a miss or an ambiguous name answers
         // this call instead of failing the background job.
         let (args, route_note) = resolve_requested_model(request_args, self.deps.catalog.as_deref()).await?;
         let tag = clean(args.get("tag"));
+        if !tag.is_empty() {
+            if depends_on.iter().any(|dep| dep == &tag) {
+                return Err(format!("agent spawn: item \"{tag}\" cannot depend on itself"));
+            }
+            if self.deps.tasks.has_pending_tag(&tag, scope) {
+                return Err(format!("agent spawn: tag \"{tag}\" already has a pending spawn"));
+            }
+        }
         let (spawn_args, respawned) = if tag.is_empty() {
             (args, false)
         } else {

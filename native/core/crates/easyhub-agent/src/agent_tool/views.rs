@@ -313,6 +313,18 @@ impl JobViews {
             view.worker_status = Some(frozen.worker_stage.clone());
             view.stage = Some(frozen.worker_stage.clone());
             apply(view, frozen);
+        } else if job.status == "pending" {
+            let waiting = if job.meta.depends_on.is_empty() {
+                "waiting for dependencies".to_owned()
+            } else {
+                format!("waiting for dependencies: {}", job.meta.depends_on.join(", "))
+            };
+            view.worker_status = Some("pending".to_owned());
+            view.stage = Some("waiting-for-dependencies".to_owned());
+            apply(
+                view,
+                Progress { worker_stage: "waiting-for-dependencies".to_owned(), last_progress: waiting.clone(), diagnostic: waiting, ..Progress::default() },
+            );
         } else if let Some(session_id) = job.meta.session_id.as_deref().filter(|s| !s.is_empty()) {
             let mut closed = false;
             if let Some(facts) = self.workers.session(session_id).await {
@@ -376,6 +388,7 @@ impl JobViews {
             fast: meta.fast,
             started_at: job.started_at.clone(),
             finished_at: job.finished_at.clone(),
+            depends_on: meta.depends_on.clone(),
             error: job.error.clone().filter(|t| !t.is_empty()),
             ..TaskView::default()
         };

@@ -93,6 +93,7 @@ pub struct TaskView {
     pub finished_at: Option<String>,
     /// `3m12s`, with `(running)` while unfinished.
     pub elapsed: Option<String>,
+    pub depends_on: Vec<String>,
     pub error: Option<String>,
     pub result: Option<TaskResult>,
 }
@@ -202,7 +203,7 @@ fn compact_iso(value: &str) -> String {
     JsRegex::new_static(r"\.\d+Z$", "").replace_all_with(&replaced, |_| "Z".to_owned())
 }
 
-const ACTIVE_RUNTIME_STAGES: [&str; 15] = [
+const ACTIVE_RUNTIME_STAGES: [&str; 16] = [
     "connecting",
     "requesting",
     "streaming",
@@ -210,6 +211,7 @@ const ACTIVE_RUNTIME_STAGES: [&str; 15] = [
     "resource_wait",
     "running",
     "cancelling",
+    "waiting-for-dependencies",
     "waiting-for-turn",
     "admitted",
     "opening",
@@ -388,7 +390,8 @@ fn task_diagnostic_lines(v: &TaskView) -> Vec<String> {
 
 pub fn render_task(v: &TaskView, include_diagnostics: bool) -> String {
     // A fresh spawn/send ack carries no diagnostics: they would all be "not started yet".
-    let is_start_ack = !include_diagnostics && v.status.as_deref() == Some("running") && matches!(v.kind.as_deref(), Some("spawn" | "send"));
+    let is_active_status = matches!(v.status.as_deref(), Some("running" | "pending"));
+    let is_start_ack = !include_diagnostics && is_active_status && matches!(v.kind.as_deref(), Some("spawn" | "send"));
     let mut lines = vec![format!("agent task: {}", v.task_id)];
     if let Some(status) = v.status.as_deref().filter(|s| !s.js_trim().is_empty()) {
         lines.push(format!("status: {status}"));
@@ -411,13 +414,16 @@ pub fn render_task(v: &TaskView, include_diagnostics: bool) -> String {
                 .to_owned(),
         );
     }
+    if !v.depends_on.is_empty() {
+        lines.push(format!("depends_on: {}", v.depends_on.join(", ")));
+    }
     if !is_start_ack {
         lines.extend(task_diagnostic_lines(v));
     }
     if let Some(error) = v.error.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("error: {error}"));
     }
-    if v.status.as_deref() == Some("running") {
+    if is_active_status {
         lines.push("notification: completion will be delivered; end the turn.".to_owned());
     }
     if let Some(result) = &v.result {
@@ -819,6 +825,32 @@ mod tests {
         let out = render_task(&unknown_view, true);
         assert!(out.contains("worker: running/opening"), "{out}");
         assert!(!out.contains("unknown"), "{out}");
+    }
+
+    #[test]
+    fn pending_task_with_depends_on_renders_status_dependencies_and_notification() {
+        let pending = TaskView {
+            task_id: "t10".into(),
+            status: Some("pending".into()),
+            kind: Some("spawn".into()),
+            tag: Some("deploy".into()),
+            agent: Some("worker".into()),
+            depends_on: vec!["build".into(), "test".into()],
+            worker_status: Some("pending".into()),
+            stage: Some("waiting-for-dependencies".into()),
+            worker_stage: Some("waiting-for-dependencies".into()),
+            last_progress: Some("waiting for dependencies: build, test".into()),
+            diagnostic: Some("waiting for dependencies: build, test".into()),
+            ..TaskView::default()
+        };
+        assert_eq!(
+            render_task(&pending, false),
+            "agent task: t10\nstatus: pending\ntype: spawn\ntarget: deploy\ndepends_on: build, test\nnotification: completion will be delivered; end the turn."
+        );
+        let detailed = render_task(&pending, true);
+        assert!(detailed.contains("depends_on: build, test"), "{detailed}");
+        assert!(detailed.contains("worker: pending/waiting-for-dependencies"), "{detailed}");
+        assert!(detailed.contains("last_progress: waiting for dependencies: build, test"), "{detailed}");
     }
 
     #[test]

@@ -475,6 +475,7 @@ pub fn prepared_spawn_meta(tag: &str, session_id: &str, agent: &str, preset: &Va
         resumed: false,
         effort_auto: easyhub_ai::effort::EffortAuto::read_explicit_value(preset),
         continues_task_id: None,
+        depends_on: Vec::new(),
     }
 }
 
@@ -492,6 +493,7 @@ pub fn pending_spawn_meta(args: &Value, resolved: Option<&Value>, respawned: boo
     let agent = normalize_agent_name(&arg("agent"));
     let preset = arg("preset");
     let resolved_key = preset_key(resolved);
+    let depends_on = easyhub_tools::orch::dag::parse_depends_on(args.get("depends_on")).unwrap_or_default();
     JobMeta {
         tag: some(arg("tag")),
         session_id: None,
@@ -506,6 +508,7 @@ pub fn pending_spawn_meta(args: &Value, resolved: Option<&Value>, respawned: boo
         resumed: false,
         effort_auto: resolved.and_then(easyhub_ai::effort::EffortAuto::read_explicit_value),
         continues_task_id: None,
+        depends_on,
     }
 }
 
@@ -519,6 +522,7 @@ pub fn merge_prepared_meta(job: &JobMeta, prepared: &JobMeta) -> JobMeta {
         resumed: prepared.resumed || job.resumed,
         effort_auto: prepared.effort_auto.or(job.effort_auto),
         continues_task_id: prepared.continues_task_id.clone().or_else(|| job.continues_task_id.clone()),
+        depends_on: if prepared.depends_on.is_empty() { job.depends_on.clone() } else { prepared.depends_on.clone() },
         ..prepared.clone()
     }
 }

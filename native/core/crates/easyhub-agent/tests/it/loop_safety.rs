@@ -629,6 +629,47 @@ async fn agent_batch_dag_filters_type_spawn_collects_mixed_errors_and_defers_str
 }
 
 #[tokio::test]
+async fn agent_batch_reorders_reversed_dag_spawns_and_allows_cross_turn_depends_on() {
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let log_agent = order.clone();
+    let agent_tool = CountingTool::arc("agent", false, runs.clone(), move |args, _| {
+        let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        log_agent.lock().unwrap().push(format!("spawn:{tag}"));
+        tool_ok(&format!("spawned {tag}"))
+    });
+    let shell_runs = Arc::new(AtomicUsize::new(0));
+    let log_shell = order.clone();
+    let shell_tool = CountingTool::arc("shell", false, shell_runs.clone(), move |_, _| {
+        log_shell.lock().unwrap().push("shell".to_owned());
+        tool_ok("shell ok")
+    });
+
+    // Turn 1 emits spawns in reverse topological order with an interleaved shell call;
+    // Turn 2 references a tag (`wave-c`) from Turn 1 via external `depends_on`.
+    let h = Harness::new(vec![
+        turn(vec![
+            call("c0", "agent", json!({ "type": "spawn", "tag": "wave-c", "depends_on": ["wave-b"] })),
+            call("sh", "shell", json!({ "command": "echo hi" })),
+            call("c1", "agent", json!({ "type": "spawn", "tag": "wave-b", "depends_on": ["wave-a"] })),
+            call("c2", "agent", json!({ "type": "spawn", "tag": "wave-a" })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![call("c3", "agent", json!({ "type": "spawn", "tag": "wave-d", "depends_on": ["wave-c"] })), done(StopReason::ToolUse)]),
+        turn(vec![text("All waves dispatched."), done(StopReason::EndTurn)]),
+    ]);
+
+    let out = finish(h.run(config(), vec![agent_tool, shell_tool], vec![AgentMessage::user("run waves")])).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 4);
+    assert_eq!(shell_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(*order.lock().unwrap(), vec!["spawn:wave-a", "spawn:wave-b", "spawn:wave-c", "shell", "spawn:wave-d"]);
+    for id in ["c0", "sh", "c1", "c2", "c3"] {
+        let msg = out.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert_ne!(msg.tool_kind, Some(ToolKind::Error), "{id}: {}", msg.text());
+    }
+}
+
+#[tokio::test]
 async fn recorded_shell_command_preserves_head_and_tail_for_large_test_output() {
     let shell_runs = Arc::new(AtomicUsize::new(0));
     let huge_output = format!("HEAD-BANNER\n{}\ntest result: ok. 9 passed; 0 failed; 0 ignored\n", "log line padding\n".repeat(5000));

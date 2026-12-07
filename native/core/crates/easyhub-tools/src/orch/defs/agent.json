@@ -109,7 +109,7 @@
           "type": "string"
         },
         "maxItems": 32,
-        "description": "spawn: optional upstream task/tag keys declared in the same turn batch; validated as an acyclic DAG (rejects cycles, self-deps, unknown/duplicate keys) fail-closed before batch launch."
+        "description": "spawn: optional upstream task_id or tag keys that must complete before this worker starts. Pending spawns wait until all upstream dependencies complete, then launch automatically in multi-wave DAG order; missing, failed, or cancelled dependencies fail/cancel downstream spawns fail-closed (batch cycles, self-deps, and duplicate keys are rejected before launch)."
       }
     },
     "required": [
