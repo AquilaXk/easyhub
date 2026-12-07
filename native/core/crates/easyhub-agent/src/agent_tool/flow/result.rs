@@ -40,6 +40,7 @@ pub fn abnormal_empty_finish_error(result: &TurnResult, agent: &str) -> Option<S
         }
         Termination::Empty => Some(format!("agent '{agent}' finished without a final answer (stopReason={}, {shape})", stop.unwrap_or("none"))),
         Termination::Refusal => Some(format!("agent '{agent}' response was refused by the safety classifier ({shape})")),
+        Termination::TokenCapped => Some(format!("agent '{agent}' reached its token budget cap (stopReason=token_capped, {shape})")),
     }
 }
 

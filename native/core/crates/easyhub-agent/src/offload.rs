@@ -15,6 +15,13 @@ use easyhub_core_api::domain::provider::ImageSource;
 use crate::result_kind::ResultKind;
 use crate::result_kind::classify_result_kind;
 
+pub use crate::offload_synopsis::MAX_SYNOPSIS_CHARS;
+pub use crate::offload_synopsis::MAX_SYNOPSIS_INPUT_BYTES;
+pub use crate::offload_synopsis::SynopsisKind;
+pub use crate::offload_synopsis::ToolOutputSynopsis;
+pub use crate::offload_synopsis::build_tool_output_synopsis;
+pub use crate::offload_synopsis::format_synopsis;
+
 pub const OFFLOAD_PREFIX: &str = "[tool output offloaded:";
 const DEFAULT_THRESHOLD: usize = 50_000;
 const GREP_THRESHOLD: usize = 20_000;
@@ -157,6 +164,7 @@ async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str) -> Opti
     let size_kb = js_round(u16_len(text) as f64 / 1024.0).max(1);
     let path = &artifact.display_path;
     let header = format!("{OFFLOAD_PREFIX} {tool} → {path} ({size_kb} KB, {} lines)]", artifact.lines);
+    let synopsis = if truncated { build_tool_output_synopsis(text, tool).map(|s| format_synopsis(&s, MAX_SYNOPSIS_CHARS)) } else { None };
     let suffix = if !truncated {
         String::new()
     } else if git {
@@ -166,7 +174,10 @@ async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str) -> Opti
     } else {
         "\n[preview truncated; full output preserved at the artifact path above]".to_owned()
     };
-    Some(format!("{header}\n\n{preview}{suffix}"))
+    Some(match synopsis {
+        Some(synopsis) => format!("{header}\n\n{synopsis}\n\n{preview}{suffix}"),
+        None => format!("{header}\n\n{preview}{suffix}"),
+    })
 }
 
 fn text_len(part: &ContentPart) -> usize {
@@ -456,7 +467,7 @@ async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Conten
                 let Some(replaced) = offload_text(store, tool, text).await else {
                     continue;
                 };
-                inline = inline + u16_len(&replaced) - u16_len(text);
+                inline = inline.saturating_add(u16_len(&replaced)).saturating_sub(u16_len(text));
                 edits.insert(index, ContentPart::Text(replaced, None));
                 if inline <= limit {
                     break;

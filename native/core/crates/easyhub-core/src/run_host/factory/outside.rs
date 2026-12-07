@@ -105,8 +105,23 @@ fn limits_from_header(header: &Header, now_ms: i64) -> Option<TurnLimits> {
     let max_tool_calls = obj.and_then(|o| o.get("maxToolCalls")).or_else(|| header.get("maxToolCalls")).and_then(Value::as_u64).filter(|n| *n > 0);
     let max_tool_rounds = obj.and_then(|o| o.get("maxToolRounds")).or_else(|| header.get("maxToolRounds")).and_then(Value::as_u64).filter(|n| *n > 0);
     let wrap_up_at_ms = obj.and_then(|o| o.get("wrapUpAtMs")).or_else(|| header.get("wrapUpAtMs")).and_then(Value::as_i64);
-    if max_tool_calls.is_some() || max_tool_rounds.is_some() || wrap_up_at_ms.is_some() {
-        return Some(TurnLimits { max_tool_calls, wrap_up_at_ms, max_tool_rounds });
+    let max_input_tokens = obj.and_then(|o| o.get("maxInputTokens")).or_else(|| header.get("maxInputTokens")).and_then(Value::as_u64).filter(|n| *n > 0);
+    let max_output_tokens = obj.and_then(|o| o.get("maxOutputTokens")).or_else(|| header.get("maxOutputTokens")).and_then(Value::as_u64).filter(|n| *n > 0);
+    let max_total_tokens = obj.and_then(|o| o.get("maxTotalTokens")).or_else(|| header.get("maxTotalTokens")).and_then(Value::as_u64).filter(|n| *n > 0);
+    let token_warn_percent = obj
+        .and_then(|o| o.get("tokenWarnPercent"))
+        .or_else(|| header.get("tokenWarnPercent"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| (1..=99).contains(n));
+    if max_tool_calls.is_some()
+        || max_tool_rounds.is_some()
+        || wrap_up_at_ms.is_some()
+        || max_input_tokens.is_some()
+        || max_output_tokens.is_some()
+        || max_total_tokens.is_some()
+    {
+        return Some(TurnLimits { max_tool_calls, wrap_up_at_ms, max_tool_rounds, max_input_tokens, max_output_tokens, max_total_tokens, token_warn_percent });
     }
     let is_heartbeat = header.get("heartbeat") == Some(&Value::Bool(true))
         || header.get("isHeartbeat") == Some(&Value::Bool(true))
@@ -114,7 +129,7 @@ fn limits_from_header(header: &Header, now_ms: i64) -> Option<TurnLimits> {
     is_heartbeat.then_some(TurnLimits {
         max_tool_calls: Some(HEARTBEAT_MAX_TOOL_CALLS),
         wrap_up_at_ms: Some(now_ms + HEARTBEAT_WRAP_UP_MS),
-        max_tool_rounds: None,
+        ..TurnLimits::default()
     })
 }
 

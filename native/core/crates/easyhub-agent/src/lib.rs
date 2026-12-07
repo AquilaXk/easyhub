@@ -31,6 +31,7 @@ pub mod message_row;
 pub mod native_search;
 mod no_tool;
 pub mod offload;
+mod offload_synopsis;
 pub mod one_shot;
 pub mod prefix_guard;
 pub mod project;

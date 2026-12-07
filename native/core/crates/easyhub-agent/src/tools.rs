@@ -76,6 +76,25 @@ use crate::run::Run;
 /// to re-execute and steers the model to change approach.
 pub const REPEAT_FAIL_LIMIT: u32 = 3;
 
+// WHY: halts infinite identical-output success loops after 5 repeats while
+// tolerating normal 2-4x verification or polling checks.
+pub const NO_PROGRESS_REPEAT_LIMIT: u32 = 5;
+
+// WHY: bounds sliding-window memory and scan cost to 20 observations while
+// detecting 1..4-call repeating no-progress cycles.
+const NO_PROGRESS_WINDOW: usize = 20;
+
+// WHY: scans only the recent tail of failed tool output so multi-megabyte build
+// logs never incur slow regex scans.
+const MAX_ERROR_DIAGNOSTIC_SCAN_BYTES: usize = 50_000;
+
+// WHY: bounds pre-write syntax validation latency and memory on large data files.
+const MAX_SYNTAX_CHECK_BYTES: usize = 2 * 1024 * 1024;
+
+// WHY: fingerprints large tool results in O(1) bounded work by hashing the head,
+// total byte length, and tail.
+const MAX_OUTPUT_DIGEST_EDGE_BYTES: usize = 65_536;
+
 // ---------------------------------------------------------------------------
 // Tool set and environment
 // ---------------------------------------------------------------------------
@@ -418,16 +437,149 @@ fn pattern_would_continue(history: &[String], signature: &str, limit: u32) -> us
     0
 }
 
-/// Cross-iteration repeat-failure guards. Distinct from the intra-turn dedup:
-/// when the model re-issues an identical normalized call that already failed
-/// [`REPEAT_FAIL_LIMIT`] times in a row, stop re-executing — the result will
-/// not change and each retry burns a full model round trip. Any success clears
-/// the chain.
+/// Returns `(count, cycle_len)` when `sig` would continue a no-progress success
+/// loop in `window`: either the same `(sig, latest_digest)` appeared `>= limit`
+/// times in the window, or a 2..=4-call `(sig, digest)` cycle repeated at least
+/// `REPEAT_FAIL_LIMIT` times at the tail and starts with `sig`.
+fn no_progress_would_continue(window: &[(String, [u8; 16])], sig: &str, limit: u32) -> (u32, usize) {
+    let Some((_, latest_digest)) = window.iter().rev().find(|(s, _)| s == sig) else {
+        return (0, 0);
+    };
+    let same_count = window.iter().filter(|(s, d)| s == sig && d == latest_digest).count() as u32;
+    if same_count >= limit {
+        return (same_count, 1);
+    }
+    let n = window.len();
+    let cycle_limit = REPEAT_FAIL_LIMIT as usize;
+    for cycle_len in 2..=4 {
+        let required = cycle_len * cycle_limit;
+        if n < required {
+            continue;
+        }
+        let start = n - required;
+        let cycle = &window[start..start + cycle_len];
+        if (0..required).all(|i| window[start + i] == cycle[i % cycle_len]) && cycle[0].0 == sig {
+            return (REPEAT_FAIL_LIMIT, cycle_len);
+        }
+    }
+    (0, 0)
+}
+
+/// Bounded 128-bit SHA-256 fingerprint of a tool result's content for
+/// no-progress loop detection (hashes head + total length + tail).
+pub(crate) fn content_digest(content: &Content) -> [u8; 16] {
+    fn feed_bounded(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        if bytes.len() <= MAX_OUTPUT_DIGEST_EDGE_BYTES * 2 {
+            hasher.update(bytes);
+        } else {
+            hasher.update(&bytes[..MAX_OUTPUT_DIGEST_EDGE_BYTES]);
+            hasher.update(&bytes[bytes.len() - MAX_OUTPUT_DIGEST_EDGE_BYTES..]);
+        }
+    }
+    let mut hasher = Sha256::new();
+    match content {
+        Content::Text(text) => {
+            hasher.update(b"T");
+            feed_bounded(&mut hasher, text.as_bytes());
+        }
+        Content::Parts(parts) => {
+            hasher.update(b"P");
+            hasher.update((parts.len() as u64).to_le_bytes());
+            for part in parts {
+                match part {
+                    ContentPart::Text(text, _) => {
+                        hasher.update(b"t");
+                        feed_bounded(&mut hasher, text.as_bytes());
+                    }
+                    ContentPart::Image(ImageSource::Base64 { mime_type, data, .. }) => {
+                        hasher.update(b"ib");
+                        feed_bounded(&mut hasher, mime_type.as_bytes());
+                        feed_bounded(&mut hasher, data.as_bytes());
+                    }
+                    ContentPart::Image(ImageSource::Url(url)) => {
+                        hasher.update(b"iu");
+                        feed_bounded(&mut hasher, url.as_bytes());
+                    }
+                    ContentPart::Image(ImageSource::FileId(id)) => {
+                        hasher.update(b"if");
+                        feed_bounded(&mut hasher, id.as_bytes());
+                    }
+                    ContentPart::File { source, mime_type, filename, text } => {
+                        hasher.update(b"f");
+                        match source {
+                            BinarySource::Base64(data) => {
+                                hasher.update(b"b");
+                                feed_bounded(&mut hasher, data.as_bytes());
+                            }
+                            BinarySource::AttachmentRef(reference) => {
+                                hasher.update(b"r");
+                                feed_bounded(&mut hasher, reference.as_bytes());
+                            }
+                        }
+                        feed_bounded(&mut hasher, mime_type.as_bytes());
+                        if let Some(name) = filename {
+                            feed_bounded(&mut hasher, name.as_bytes());
+                        }
+                        if let Some(t) = text
+                            && let Some(kind) = &t.kind
+                        {
+                            feed_bounded(&mut hasher, kind.as_bytes());
+                        }
+                    }
+                    ContentPart::Document { source, title } => {
+                        hasher.update(b"d");
+                        if let Some(title) = title {
+                            feed_bounded(&mut hasher, title.as_bytes());
+                        }
+                        match source {
+                            easyhub_core_api::domain::provider::DocumentSource::Base64 { media_type, data } => {
+                                hasher.update(b"b");
+                                feed_bounded(&mut hasher, media_type.as_bytes());
+                                feed_bounded(&mut hasher, data.as_bytes());
+                            }
+                            easyhub_core_api::domain::provider::DocumentSource::Text { media_type, data } => {
+                                hasher.update(b"t");
+                                if let Some(mt) = media_type {
+                                    feed_bounded(&mut hasher, mt.as_bytes());
+                                }
+                                feed_bounded(&mut hasher, data.as_bytes());
+                            }
+                            easyhub_core_api::domain::provider::DocumentSource::Content(val) => {
+                                hasher.update(b"c");
+                                let s = easyhub_js::json_stringify(val);
+                                feed_bounded(&mut hasher, s.as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// Cross-iteration repeat-failure, no-progress success, and error-signature
+/// guards. Distinct from the intra-turn dedup: when the model re-issues an
+/// identical normalized call that already failed [`REPEAT_FAIL_LIMIT`] times in
+/// a row, or repeats a succeeding call with unchanged output
+/// [`NO_PROGRESS_REPEAT_LIMIT`] times without workspace mutation, stop
+/// re-executing — the result will not change and each retry burns a full model
+/// round trip.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub struct RepeatGuards {
     last: Option<(String, u32)>,
     history: Vec<String>,
     shape: Option<(String, u32)>,
+    /// Bounded in-memory window of `(call_sig, output_digest)` for succeeding
+    /// calls; never persisted to session records.
+    no_progress: Vec<(String, [u8; 16])>,
+    /// Consecutive identical classified error signatures across tool calls;
+    /// cleared on any success.
+    error_sig: Option<(String, u32)>,
     /// A tool batch has recorded an outcome (or the session record carried the keys): Node's
     /// `session._repeat*` fields exist from then on.
     kept: bool,
@@ -439,8 +591,20 @@ enum Answer {
     Repeat { cycle: usize },
     /// Equivalent malformed arguments failed validation `count` times in a row.
     Shape { count: u32 },
+    /// Identical succeeding call(s) repeated with unchanged output and no workspace progress.
+    NoProgress { count: u32, cycle: usize },
 }
 
+/// Parameters for [`RepeatGuards::record_outcome`].
+pub(crate) struct CallOutcome<'a> {
+    pub(crate) failed: bool,
+    pub(crate) sig: String,
+    pub(crate) shape_sig: String,
+    pub(crate) arg_failure: bool,
+    pub(crate) output_digest: Option<[u8; 16]>,
+    pub(crate) mutates_workspace: bool,
+    pub(crate) error_sig: Option<&'a str>,
+}
 /// A call of a batch before the one judged, whose outcome is not recorded yet ([`RepeatGuards::could_answer`]).
 pub(crate) enum Earlier {
     /// The batch answers it without running it, whatever the guards hold: it records nothing.
@@ -463,7 +627,7 @@ impl RepeatGuards {
             .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
             .unwrap_or_default();
         let kept = ["_repeatFailGuard", "_repeatFailHistory", "_repeatArgShapeFailGuard"].iter().any(|key| saved.contains_key(*key));
-        Self { last: guard("_repeatFailGuard"), history, shape: guard("_repeatArgShapeFailGuard"), kept }
+        Self { last: guard("_repeatFailGuard"), history, shape: guard("_repeatArgShapeFailGuard"), no_progress: Vec::new(), error_sig: None, kept }
     }
 
     /// The session record's `_repeat*` fields; empty until a tool batch recorded an outcome.
@@ -488,6 +652,19 @@ impl RepeatGuards {
     /// a failure or, when it is malformed, a failed validation, and one the batch answers unrun, or a guard answers in that
     /// state, records nothing.
     pub(crate) fn could_answer(&self, earlier: &[Earlier], sig: &str, shape_sig: &str) -> bool {
+        if self.answer(sig, shape_sig).is_some() {
+            return true;
+        }
+        // Conservative check for the no-progress success guard: if earlier
+        // unrecorded calls with the same signature could push it to the limit,
+        // wait for serial batch recording instead of running eagerly.
+        if let Some((_, latest_digest)) = self.no_progress.iter().rev().find(|(s, _)| s == sig) {
+            let existing = self.no_progress.iter().filter(|(s, d)| s == sig && d == latest_digest).count() as u32;
+            let matching_earlier = earlier.iter().filter(|e| matches!(e, Earlier::Runs { sig: call_sig, .. } if call_sig == sig)).count() as u32;
+            if existing.saturating_add(matching_earlier) >= NO_PROGRESS_REPEAT_LIMIT {
+                return true;
+            }
+        }
         let mut states = std::collections::HashSet::from([self.clone()]);
         for call in earlier {
             let Earlier::Runs { sig: call_sig, shape_sig: call_shape, guarded, malformed } = call else { continue };
@@ -519,7 +696,11 @@ impl RepeatGuards {
         if same || cycle > 0 {
             return Some(Answer::Repeat { cycle });
         }
-        self.shape.as_ref().filter(|(s, count)| s == shape_sig && *count >= REPEAT_FAIL_LIMIT).map(|(_, count)| Answer::Shape { count: *count })
+        if let Some((_, count)) = self.shape.as_ref().filter(|(s, count)| s == shape_sig && *count >= REPEAT_FAIL_LIMIT) {
+            return Some(Answer::Shape { count: *count });
+        }
+        let (count, np_cycle) = no_progress_would_continue(&self.no_progress, sig, NO_PROGRESS_REPEAT_LIMIT);
+        (count > 0).then_some(Answer::NoProgress { count, cycle: np_cycle })
     }
 
     pub(crate) fn skip(&self, name: &str, sig: &str, shape_sig: &str) -> Option<String> {
@@ -535,16 +716,33 @@ impl RepeatGuards {
             Answer::Shape { count } => format!(
                 "[repeat-argument-shape-guard] Equivalent malformed `{name}` arguments failed validation {count} times; not re-executed. Correct required fields or types before retrying."
             ),
+            Answer::NoProgress { count, cycle } => {
+                let detail = if cycle > 1 {
+                    format!("A {cycle}-call no-progress loop repeated {count} times with unchanged outputs")
+                } else {
+                    format!("Identical `{name}` call succeeded {count} times with unchanged output")
+                };
+                format!("[no-progress-loop-guard] {detail}; not re-executed. Change inputs or approach, or stop calling tools and return your final answer.")
+            }
         })
     }
 
     pub(crate) fn record(&mut self, failed: bool, sig: String, shape_sig: String, arg_failure: bool) {
+        let _ = self.record_outcome(CallOutcome { failed, sig, shape_sig, arg_failure, output_digest: None, mutates_workspace: false, error_sig: None });
+    }
+
+    /// Records a call outcome together with its bounded result fingerprint and
+    /// optional classified error signature. Returns `Some((sig, count))` when
+    /// the same classified error signature has occurred `>= REPEAT_FAIL_LIMIT`
+    /// times consecutively.
+    pub(crate) fn record_outcome(&mut self, outcome: CallOutcome<'_>) -> Option<(String, u32)> {
         fn bump(slot: &Option<(String, u32)>, sig: &str) -> (String, u32) {
             match slot {
                 Some((s, c)) if s == sig => (s.clone(), c + 1),
                 _ => (sig.to_owned(), 1),
             }
         }
+        let CallOutcome { failed, sig, shape_sig, arg_failure, output_digest, mutates_workspace, error_sig } = outcome;
         self.kept = true;
         if failed {
             self.last = Some(bump(&self.last, &sig));
@@ -553,11 +751,310 @@ impl RepeatGuards {
                 let excess = self.history.len() - 25;
                 self.history.drain(..excess);
             }
-        } else {
-            self.last = None;
-            self.history.clear();
+            self.shape = arg_failure.then(|| bump(&self.shape, &shape_sig));
+            self.error_sig = error_sig.map(|esig| bump(&self.error_sig, esig));
+            return self.error_sig.clone().filter(|(_, count)| *count >= REPEAT_FAIL_LIMIT);
         }
-        self.shape = (failed && arg_failure).then(|| bump(&self.shape, &shape_sig));
+
+        self.last = None;
+        self.history.clear();
+        self.shape = None;
+        self.error_sig = None;
+        if let Some(digest) = output_digest {
+            let prev_same = self.no_progress.iter().rev().find(|(s, _)| s == &sig).map(|(_, d)| *d == digest);
+            if mutates_workspace {
+                // A workspace mutation with new inputs/output invalidates prior
+                // read observations; an identical repeated write still counts.
+                if prev_same != Some(true) {
+                    self.no_progress.clear();
+                }
+            } else if prev_same == Some(false) {
+                // Same call produced different output: real progress, reset its streak.
+                self.no_progress.retain(|(s, _)| s != &sig);
+            }
+            self.no_progress.push((sig, digest));
+            if self.no_progress.len() > NO_PROGRESS_WINDOW {
+                let excess = self.no_progress.len() - NO_PROGRESS_WINDOW;
+                self.no_progress.drain(..excess);
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error output signature classification & diagnostic hints
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorCategory {
+    ModuleNotFound,
+    CommandNotFound,
+    FileNotFound,
+    SyntaxError,
+    PermissionDenied,
+    PortInUse,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ErrorDiagnostic {
+    pub category: ErrorCategory,
+    pub entity: String,
+    pub signature: String,
+    pub hint: String,
+}
+
+fn tail_slice_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Classifies classic deterministic failure signatures in a failed tool's
+/// output (bounded tail scan) and returns an actionable diagnostic hint.
+pub fn classify_error_signature(text: &str) -> Option<ErrorDiagnostic> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static IMPORT_FROM_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"ImportError:\s+cannot import name\s+['"][^'"]+['"]\s+from\s+['"]([^'"]+)['"]"#).expect("valid regex"));
+    static MODULE_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:(?:ModuleNotFoundError|ImportError):\s+No module named\s+['"]([^'"]+)['"]|Cannot find module\s+['"]([^'"]+)['"]|unresolved import\s+`([^`]+)`)"#)
+            .expect("valid regex")
+    });
+    static CMD_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:(?:/bin/sh|sh|bash|zsh):\s+(?:line\s+\d+:\s+)?)?([A-Za-z0-9_.\-]+):\s+command not found|['"]?([A-Za-z0-9_.\-]+)['"]?\s+is not recognized as an internal or external command"#,
+        )
+        .expect("valid regex")
+    });
+    static FILE_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:FileNotFoundError:\s+\[Errno 2\]\s+No such file or directory:\s+['"]([^'"]+)['"]|(?:cat|ls|head|tail):\s+['"]?([^:'"\n]+)['"]?:\s+No such file or directory|ENOENT:\s+no such file or directory(?:,\s+\w+\s+['"]([^'"]+)['"])?)"#,
+        )
+        .expect("valid regex")
+    });
+    static SYNTAX_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bline\s+(\d+)").expect("valid regex"));
+    static SYNTAX_MSG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"SyntaxError:\s*([^\n\r]+)").expect("valid regex"));
+    static PERM_DENIED_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:PermissionError:\s+\[Errno 13\]\s+Permission denied:\s+['"]([^'"]+)['"]|(?:bash|sh|zsh):\s+([^:\n]+):\s+Permission denied|EACCES:\s+permission denied(?:,\s+\w+\s+['"]([^'"]+)['"])?)"#,
+        )
+        .expect("valid regex")
+    });
+    static PORT_IN_USE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:Address already in use|EADDRINUSE|port\s+\d+\s+already in use|Errno 98)").expect("valid regex"));
+
+    if text.is_empty() {
+        return None;
+    }
+    let sample = tail_slice_utf8(text, MAX_ERROR_DIAGNOSTIC_SCAN_BYTES);
+
+    if let Some(caps) = IMPORT_FROM_RE.captures(sample) {
+        let pkg = caps[1].split('.').next().unwrap_or(&caps[1]).to_owned();
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::ModuleNotFound,
+            signature: format!("MODULE_NOT_FOUND:{pkg}"),
+            hint: format!(
+                "[diagnostic-hint] Missing dependency or symbol '{pkg}'. Inspect the active interpreter, source imports, and dependency declarations before choosing a fix."
+            ),
+            entity: pkg,
+        });
+    }
+    if let Some(caps) = MODULE_NOT_FOUND_RE.captures(sample) {
+        let raw = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)).map(|m| m.as_str()).unwrap_or("unknown");
+        let pkg = raw.split(['.', '/']).next().unwrap_or(raw).to_owned();
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::ModuleNotFound,
+            signature: format!("MODULE_NOT_FOUND:{pkg}"),
+            hint: format!("[diagnostic-hint] Missing module or crate '{pkg}'. Inspect the runtime environment and manifest dependencies before retrying."),
+            entity: pkg,
+        });
+    }
+    if let Some(caps) = CMD_NOT_FOUND_RE.captures(sample) {
+        let cmd = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()).unwrap_or("unknown").to_owned();
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::CommandNotFound,
+            signature: format!("COMMAND_NOT_FOUND:{cmd}"),
+            hint: format!("[diagnostic-hint] Command '{cmd}' was not found in PATH. Check installed tools or invoke an available equivalent."),
+            entity: cmd,
+        });
+    }
+    if let Some(caps) = FILE_NOT_FOUND_RE.captures(sample) {
+        let path = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)).map(|m| m.as_str().trim()).unwrap_or("unknown").to_owned();
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::FileNotFound,
+            signature: format!("FILE_NOT_FOUND:{path}"),
+            hint: format!("[diagnostic-hint] File '{path}' does not exist. Verify the path and working directory before retrying."),
+            entity: path,
+        });
+    }
+    if sample.contains("SyntaxError:") {
+        let line = SYNTAX_LINE_RE.captures(sample).and_then(|c| c.get(1)).map(|m| m.as_str()).unwrap_or("?");
+        let msg = SYNTAX_MSG_RE.captures(sample).and_then(|c| c.get(1)).map(|m| m.as_str().trim()).unwrap_or("invalid syntax");
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::SyntaxError,
+            entity: line.to_owned(),
+            signature: format!("SYNTAX_ERROR:line_{line}"),
+            hint: format!("[diagnostic-hint] SyntaxError detected near line {line}: '{msg}'. Inspect the source around that line before editing."),
+        });
+    }
+    if let Some(caps) = PERM_DENIED_RE.captures(sample) {
+        let path = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)).map(|m| m.as_str().trim()).unwrap_or("unknown").to_owned();
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::PermissionDenied,
+            signature: format!("PERMISSION_DENIED:{path}"),
+            hint: format!("[diagnostic-hint] Permission denied on '{path}'. Check file permissions, ownership, or use an allowed path."),
+            entity: path,
+        });
+    }
+    if PORT_IN_USE_RE.is_match(sample) {
+        return Some(ErrorDiagnostic {
+            category: ErrorCategory::PortInUse,
+            entity: "port".to_owned(),
+            signature: "PORT_IN_USE".to_owned(),
+            hint: "[diagnostic-hint] Network address/port is already in use. Inspect active listeners or bind to an ephemeral port.".to_owned(),
+        });
+    }
+    None
+}
+
+/// Appends a diagnostic hint to a failed tool result when one applies and has
+/// not already been provided by the tool itself.
+pub(crate) fn append_error_diagnostic(content: &mut Content) -> Option<ErrorDiagnostic> {
+    let text = match content {
+        Content::Text(t) => t.as_str(),
+        Content::Parts(parts) => parts.iter().find_map(|p| match p {
+            ContentPart::Text(t, _) => Some(t.as_str()),
+            _ => None,
+        })?,
+    };
+    let diagnostic = classify_error_signature(text)?;
+    let already_hinted = text.contains("[diagnostic-hint]")
+        || (diagnostic.category == ErrorCategory::FileNotFound && (text.contains("Siblings:") || text.contains("relative paths resolve from")));
+    if !already_hinted {
+        append_text_to_content(content, &diagnostic.hint);
+    }
+    Some(diagnostic)
+}
+
+pub(crate) fn append_text_to_content(content: &mut Content, extra: &str) {
+    match content {
+        Content::Text(text) => {
+            let mut next = text.to_string();
+            if !next.is_empty() {
+                next.push('\n');
+            }
+            next.push_str(extra);
+            *content = Content::Text(next.into());
+        }
+        Content::Parts(parts) => {
+            parts.push(ContentPart::Text(extra.to_owned(), None));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-write / pre-edit syntax verification
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyntaxFormat {
+    Json,
+    Xml,
+}
+
+fn syntax_format_for_path(file_path: &str) -> Option<SyntaxFormat> {
+    let norm = file_path.replace('\\', "/");
+    let file_name = norm.rsplit('/').next()?.to_ascii_lowercase();
+    if file_name.ends_with(".json") {
+        // tsconfig/jsconfig commonly use JSONC (comments and trailing commas).
+        if file_name.starts_with("tsconfig") || file_name.starts_with("jsconfig") {
+            return None;
+        }
+        return Some(SyntaxFormat::Json);
+    }
+    if [".xml", ".svg", ".plist", ".csproj", ".xhtml"].iter().any(|ext| file_name.ends_with(ext)) {
+        return Some(SyntaxFormat::Xml);
+    }
+    None
+}
+
+/// Validates syntax for supported structured file formats (`.json`, `.xml`,
+/// `.svg`, `.plist`, `.csproj`, `.xhtml`) within [`MAX_SYNTAX_CHECK_BYTES`].
+/// Returns `Some(diagnostic)` when syntax is invalid, or `None` when valid or
+/// unsupported/oversized.
+pub fn verify_written_syntax(file_path: &str, content: &str) -> Option<String> {
+    if file_path.is_empty() || content.trim().is_empty() || content.len() > MAX_SYNTAX_CHECK_BYTES {
+        return None;
+    }
+    match syntax_format_for_path(file_path)? {
+        SyntaxFormat::Json => {
+            serde_json::from_str::<serde_json::Value>(content).err().map(|err| format!("Invalid JSON at line {}, column {}: {err}", err.line(), err.column()))
+        }
+        SyntaxFormat::Xml => crate::offload_synopsis::scan_xml_structure(content).err().map(|err| format!("Invalid XML: {err}")),
+    }
+}
+
+async fn check_write_syntax(execution_name: &str, args: &JsonValue, ctx: &ToolContext) -> Option<(String, String)> {
+    let raw_path = args.get("file_path").or_else(|| args.get("path")).or_else(|| args.get("file")).and_then(JsonValue::as_str)?;
+    let path = easyhub_js::js_trim(raw_path);
+    if path.is_empty() || syntax_format_for_path(path).is_none() {
+        return None;
+    }
+    match execution_name {
+        "write" => {
+            let content = args.get("content").and_then(JsonValue::as_str)?;
+            verify_written_syntax(path, content).map(|err| (path.to_owned(), err))
+        }
+        "edit" => {
+            let old_str = args.get("old_string").or_else(|| args.get("old_str")).and_then(JsonValue::as_str)?;
+            let new_str = args.get("new_string").or_else(|| args.get("new_str")).and_then(JsonValue::as_str)?;
+            if old_str.is_empty() {
+                return None;
+            }
+            let replace_all = args.get("replace_all").and_then(JsonValue::as_bool).unwrap_or(false);
+            let abs = AbsPath::new(std::path::PathBuf::from(resolve_lexically(path, ctx.cwd.as_path())))?;
+            let file_bytes = ctx
+                .files
+                .read(ctx.io.interactive, abs, easyhub_core_api::domain::fs::ReadRange { offset: 0, max_len: Some((MAX_SYNTAX_CHECK_BYTES + 1) as u64) })
+                .await
+                .ok()?;
+            if file_bytes.bytes.len() > MAX_SYNTAX_CHECK_BYTES {
+                return None;
+            }
+            let current = std::str::from_utf8(&file_bytes.bytes).ok()?;
+            // Never block edits to a file that is already syntax-broken.
+            if verify_written_syntax(path, current).is_some() {
+                return None;
+            }
+            let spliced = if replace_all {
+                if !current.contains(old_str) {
+                    return None;
+                }
+                current.replace(old_str, new_str)
+            } else {
+                // Only validate unambiguous single-occurrence edits; let `edit`
+                // report not-found or ambiguity conflicts itself.
+                let mut matches = current.match_indices(old_str);
+                let (pos, _) = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                let mut out = String::with_capacity(current.len() - old_str.len() + new_str.len());
+                out.push_str(&current[..pos]);
+                out.push_str(new_str);
+                out.push_str(&current[pos + old_str.len()..]);
+                out
+            };
+            verify_written_syntax(path, &spliced).map(|err| (path.to_owned(), err))
+        }
+        _ => None,
     }
 }
 
@@ -1177,6 +1674,124 @@ mod tests {
         assert!(guards.skip("read", "read:{}", "read:{}").is_some());
         guards.record(false, "grep:{}".into(), "grep:{}".into(), false);
         assert!(guards.skip("read", "read:{}", "read:{}").is_none());
+    }
+
+    #[test]
+    fn no_progress_success_loop_guard_blocks_unchanged_repeats_and_resets_on_progress() {
+        let mut guards = RepeatGuards::default();
+        let same_out = content_digest(&Content::Text("same output".to_owned().into()));
+        let new_out = content_digest(&Content::Text("updated output".to_owned().into()));
+
+        for _ in 0..NO_PROGRESS_REPEAT_LIMIT {
+            assert!(guards.skip("read", "read:{\"path\":\"a.rs\"}", "read:{path:string}").is_none());
+            guards.record_outcome(CallOutcome {
+                failed: false,
+                sig: "read:{\"path\":\"a.rs\"}".into(),
+                shape_sig: "read:{path:string}".into(),
+                arg_failure: false,
+                output_digest: Some(same_out),
+                mutates_workspace: false,
+                error_sig: None,
+            });
+        }
+        let blocked = guards.skip("read", "read:{\"path\":\"a.rs\"}", "read:{path:string}").expect("blocked after 5 unchanged repeats");
+        assert!(blocked.starts_with("[no-progress-loop-guard]"), "{blocked}");
+
+        // A changed output for the same call clears its no-progress streak.
+        guards.record_outcome(CallOutcome {
+            failed: false,
+            sig: "read:{\"path\":\"a.rs\"}".into(),
+            shape_sig: "read:{path:string}".into(),
+            arg_failure: false,
+            output_digest: Some(new_out),
+            mutates_workspace: false,
+            error_sig: None,
+        });
+        assert!(guards.skip("read", "read:{\"path\":\"a.rs\"}", "read:{path:string}").is_none());
+
+        // A workspace mutation resets prior read observations.
+        for _ in 0..NO_PROGRESS_REPEAT_LIMIT {
+            guards.record_outcome(CallOutcome {
+                failed: false,
+                sig: "read:{\"path\":\"a.rs\"}".into(),
+                shape_sig: "read:{path:string}".into(),
+                arg_failure: false,
+                output_digest: Some(same_out),
+                mutates_workspace: false,
+                error_sig: None,
+            });
+        }
+        assert!(guards.skip("read", "read:{\"path\":\"a.rs\"}", "read:{path:string}").is_some());
+        let edit_out = content_digest(&Content::Text("edited".to_owned().into()));
+        guards.record_outcome(CallOutcome {
+            failed: false,
+            sig: "edit:{\"path\":\"a.rs\"}".into(),
+            shape_sig: "edit:{path:string}".into(),
+            arg_failure: false,
+            output_digest: Some(edit_out),
+            mutates_workspace: true,
+            error_sig: None,
+        });
+        assert!(guards.skip("read", "read:{\"path\":\"a.rs\"}", "read:{path:string}").is_none());
+    }
+
+    #[test]
+    fn no_progress_success_cycle_detects_alternating_unchanged_calls() {
+        let mut guards = RepeatGuards::default();
+        let out_a = content_digest(&Content::Text("a-res".to_owned().into()));
+        let out_b = content_digest(&Content::Text("b-res".to_owned().into()));
+        for _ in 0..REPEAT_FAIL_LIMIT {
+            guards.record_outcome(CallOutcome {
+                failed: false,
+                sig: "read:a".into(),
+                shape_sig: "read:s".into(),
+                arg_failure: false,
+                output_digest: Some(out_a),
+                mutates_workspace: false,
+                error_sig: None,
+            });
+            guards.record_outcome(CallOutcome {
+                failed: false,
+                sig: "grep:b".into(),
+                shape_sig: "grep:s".into(),
+                arg_failure: false,
+                output_digest: Some(out_b),
+                mutates_workspace: false,
+                error_sig: None,
+            });
+        }
+        let blocked = guards.skip("read", "read:a", "read:s").expect("2-call no-progress cycle blocked");
+        assert!(blocked.contains("2-call no-progress loop"), "{blocked}");
+        assert!(guards.skip("grep", "grep:b", "grep:s").is_none());
+    }
+
+    #[test]
+    fn error_signature_classifier_and_syntax_checker_cover_known_patterns() {
+        let mod_err = classify_error_signature("ModuleNotFoundError: No module named 'pandas.core'").expect("module");
+        assert_eq!(mod_err.category, ErrorCategory::ModuleNotFound);
+        assert_eq!(mod_err.signature, "MODULE_NOT_FOUND:pandas");
+
+        let cmd_err = classify_error_signature("/bin/sh: line 1: jq: command not found").expect("cmd");
+        assert_eq!(cmd_err.category, ErrorCategory::CommandNotFound);
+        assert_eq!(cmd_err.signature, "COMMAND_NOT_FOUND:jq");
+
+        let port_err = classify_error_signature("OSError: [Errno 98] Address already in use").expect("port");
+        assert_eq!(port_err.category, ErrorCategory::PortInUse);
+        assert_eq!(port_err.signature, "PORT_IN_USE");
+
+        let syn_err = classify_error_signature("File \"app.py\", line 42\nSyntaxError: invalid syntax").expect("syntax");
+        assert_eq!(syn_err.category, ErrorCategory::SyntaxError);
+        assert_eq!(syn_err.signature, "SYNTAX_ERROR:line_42");
+
+        // Write syntax validation: invalid JSON & XML fail; valid JSON, XML, and tsconfig JSONC pass.
+        assert!(verify_written_syntax("config.json", "{\"a\": 1,}").is_some());
+        assert!(verify_written_syntax("config.json", "{\"a\": 1}").is_none());
+        assert!(verify_written_syntax("tsconfig.json", "{ /* jsonc comment */ \"strict\": true, }").is_none());
+        assert!(verify_written_syntax("layout.xml", "<root><child></root>").is_some());
+        assert!(verify_written_syntax("layout.xml", "<root><child/></root>").is_none());
+        // Adversarial deeply nested XML fails closed.
+        let deep_xml = format!("{}x{}", "<a>".repeat(200), "</a>".repeat(200));
+        assert!(verify_written_syntax("deep.xml", &deep_xml).is_some());
     }
 
     #[test]
@@ -2034,11 +2649,17 @@ async fn execute_gated(
         None
     };
     let execution_name = spec.name.clone();
-    let mutation = env.reuse.as_ref().filter(|_| crate::barriers::invalidates_reuse(&execution_name, &args));
-    let execution_cwd = ctx.cwd.clone();
     if env.cancel.is_cancelled() {
         return cancelled();
     }
+    if let Some((path, err)) = check_write_syntax(&execution_name, &args, &ctx).await {
+        return Executed::error(
+            &call.id,
+            format!("Error: [write-syntax-guard] Syntax validation failed for '{path}': {err}. The file was not written; fix the syntax and retry."),
+        );
+    }
+    let mutation = env.reuse.as_ref().filter(|_| crate::barriers::invalidates_reuse(&execution_name, &args));
+    let execution_cwd = ctx.cwd.clone();
     let mutation_guard = mutation.and_then(|reuse| reuse.mutation_guard());
     let execution_started_at = env.clock.now_ms();
     // The call's lane jobs name the tool when one waits past the lanes' slow-wait threshold.
@@ -2113,6 +2734,9 @@ async fn execute_gated(
             }
             // A tool that answers `Error: …` instead of failing (an MCP tool, `agent`, `Skill`) failed as a hook's refusal does.
             let failed = result_text_failed(&content, &name, output.explicit_success);
+            if failed {
+                let _ = append_error_diagnostic(&mut content);
+            }
             let kind = if failed { ToolKind::Error } else { ToolKind::Normal };
             let mut message = AgentMessage::tool_result(&call.id, content, kind);
             message.tool_timing = Some(timing(postprocess_started_at));
@@ -2152,6 +2776,7 @@ async fn execute_gated(
             executed.message.tool_timing = Some(timing(execution_completed_at));
             executed.arg_failure = matches!(error.code, ToolErrorCode::InvalidArgs { .. });
             executed.conflict = matches!(error.code, ToolErrorCode::Conflict { matches } if matches >= 2);
+            let _ = append_error_diagnostic(&mut executed.message.message.content);
             executed
         }
     }

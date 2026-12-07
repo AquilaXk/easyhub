@@ -294,6 +294,7 @@ fn is_synthetic_source(source: Option<Source>) -> bool {
                 | Source::CompactExecutionRecovery
                 | Source::MaxOutputRecovery
                 | Source::RefusalRecovery
+                | Source::ContentFilterRecovery
                 | Source::StreamCutRecovery
         )
     )
@@ -355,7 +356,10 @@ pub fn classify_synthetic_user(m: &AgentMessage) -> Option<SyntheticKind> {
         return None;
     }
     let trimmed = easyhub_js::js_trim_start(&text);
-    let control_source = matches!(m.source, Some(Source::MaxOutputRecovery | Source::RefusalRecovery | Source::StreamCutRecovery | Source::TaskNotification));
+    let control_source = matches!(
+        m.source,
+        Some(Source::MaxOutputRecovery | Source::RefusalRecovery | Source::ContentFilterRecovery | Source::StreamCutRecovery | Source::TaskNotification)
+    );
     if control_source || RUNTIME_CONTROL_TEXT.is_match(trimmed) {
         return Some(SyntheticKind::RuntimeControl);
     }

@@ -27,6 +27,7 @@ use crate::response::continuation_signal;
 use crate::response::intermediate_message;
 use crate::response::is_incomplete;
 use crate::response::is_output_limit;
+use crate::response::is_safety_stop;
 use crate::response::stop_text;
 use crate::run::AgentError;
 use crate::run::Run;
@@ -41,6 +42,7 @@ const MAX_OUTPUT_EXHAUSTED_NOTICE: &str = "[easyhub-runtime] The model hit its o
 const MAX_OUTPUT_RESUME_PROMPT: &str = "[easyhub-runtime] Output token limit hit. Resume directly — no apology, no recap. Pick up exactly where you left off, and break the remaining work into smaller pieces.";
 const STREAM_CUT_RESUME_PROMPT: &str = "[easyhub-runtime] The previous response was cut off by a network interruption mid-stream. Resume directly — no apology, no recap. Pick up exactly where the previous text stopped.";
 const REFUSAL_RECOVERY_PROMPT: &str = "[easyhub-runtime] The previous completion was refused by the provider safety classifier (stopReason=refusal). Do not repeat it. Complete your assigned output within policy by omitting or reframing disallowed content; if no compliant output is possible, briefly state the refusal.";
+const CONTENT_FILTER_RECOVERY_PROMPT: &str = "[easyhub-runtime] The previous completion was stopped by the provider content filter (stopReason=content_filter). Do not repeat it verbatim. Complete your assigned output within policy by rephrasing or omitting disallowed content; if no compliant output is possible, briefly state the limitation.";
 
 /// What the loop does after a no-tool turn.
 pub(crate) enum Outcome {
@@ -235,7 +237,7 @@ impl Run {
         Ok(true)
     }
 
-    fn finish_turn(&mut self, response: ModelResponse) -> Outcome {
+    pub(crate) fn finish_turn(&mut self, response: ModelResponse) -> Outcome {
         if self.no_tool.parts.is_empty() {
             return Outcome::Break(Box::new(self.no_tool.finalize(response)));
         }
@@ -260,8 +262,8 @@ impl Run {
         if output_limit || (has_content && response.stream_cut) {
             return self.resolve_output_limit(response, has_content).await;
         }
-        if response.stop == Some(StopReason::Refusal) {
-            return self.resolve_refusal(response, has_content).await;
+        if is_safety_stop(response.stop.as_ref()) {
+            return self.resolve_safety_stop(response, has_content).await;
         }
         // Structural only: no lexical or progress-text heuristic is consulted.
         if continuation_signal(response.stop.as_ref()).is_some() && self.resume_continuation(&response, has_content).await? {
@@ -397,8 +399,8 @@ impl Run {
         self.env.observer.retract_text(TextRetraction { chars, reasoning: false, reason: RetractReason::OutputLimitEscalation }) == Retracted::Withdrawn
     }
 
-    /// One context-changing retry after a safety-classifier stop.
-    async fn resolve_refusal(&mut self, response: ModelResponse, has_content: bool) -> Result<Outcome, AgentError> {
+    /// One context-changing retry after a safety-classifier or content-filter stop.
+    async fn resolve_safety_stop(&mut self, response: ModelResponse, has_content: bool) -> Result<Outcome, AgentError> {
         if self.no_tool.refusal_retry_used {
             return Ok(Outcome::Break(Box::new(self.no_tool.finalize(response))));
         }
@@ -408,7 +410,14 @@ impl Run {
         if has_content && self.commit_intermediate(&response).await? {
             self.record_segment(&response.content, true);
         }
-        self.push(AgentMessage::sourced(Source::RefusalRecovery, REFUSAL_RECOVERY_PROMPT).with_attempt(1)).await?;
+        let is_refusal = match response.stop.as_ref() {
+            Some(StopReason::Refusal) => true,
+            Some(StopReason::Other(v)) => easyhub_js::js_trim(v).eq_ignore_ascii_case("refusal"),
+            _ => false,
+        };
+        let (source, prompt) =
+            if is_refusal { (Source::RefusalRecovery, REFUSAL_RECOVERY_PROMPT) } else { (Source::ContentFilterRecovery, CONTENT_FILTER_RECOVERY_PROMPT) };
+        self.push(AgentMessage::sourced(source, prompt).with_attempt(1)).await?;
         Ok(Outcome::Continue)
     }
 

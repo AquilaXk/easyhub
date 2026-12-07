@@ -80,6 +80,8 @@ mod stream_cut_burst_cases;
 
 #[path = "loop_behaviours.rs"]
 mod loop_behaviours;
+#[path = "loop_safety.rs"]
+mod loop_safety;
 
 // ---------------------------------------------------------------------------
 // Scripted provider

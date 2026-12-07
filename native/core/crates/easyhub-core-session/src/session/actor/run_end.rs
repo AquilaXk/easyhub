@@ -295,6 +295,7 @@ impl SessionActor {
                     easyhub_agent::response::Termination::Refusal => "refusal",
                     easyhub_agent::response::Termination::Truncated => "truncated",
                     easyhub_agent::response::Termination::Empty => "empty",
+                    easyhub_agent::response::Termination::TokenCapped => "token_capped",
                 });
                 self.completed_reasons = Some((turn.as_str().to_owned(), result.stop_reason.clone(), termination.map(str::to_owned)));
             }

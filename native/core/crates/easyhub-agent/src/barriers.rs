@@ -4,7 +4,9 @@
 //!   and later edits of any file wait for it);
 //! - a mutation waits for the earlier git/github mutations (repository-wide effects);
 //! - a shell command or a git/github mutation waits for every earlier mutation, and is skipped, not run, when one of
-//!   them failed (the shell would verify work that was not done).
+//!   them failed (the shell would verify work that was not done);
+//! - when a batch contains `ask_user` or `handoff_user`, sibling non-interaction calls in the same turn are rejected
+//!   without executing so they wait for the user's reply in the next turn.
 //!
 //! Nothing else holds a call back: not its tool's kind, not an approval card another call is waiting on.
 
@@ -30,6 +32,16 @@ pub(crate) fn is_shell(name: &str) -> bool {
 /// `_isEditTool`.
 pub(crate) fn is_edit(name: &str) -> bool {
     bare(name).to_lowercase() == "edit"
+}
+
+/// Whether `name` pauses the turn to wait for a direct user reply (`ask_user` / `handoff_user`).
+pub(crate) fn is_user_interaction(name: &str) -> bool {
+    matches!(bare(name).to_ascii_lowercase().as_str(), "ask_user" | "handoff_user")
+}
+
+/// First user-interaction call in `calls` as `(call_id, tool_name)`, if any.
+pub(crate) fn user_interaction_in_batch(calls: &[easyhub_core_api::domain::provider::ToolCall]) -> Option<(String, String)> {
+    calls.iter().find(|call| is_user_interaction(&call.name)).map(|call| (call.id.clone(), call.name.clone()))
 }
 
 /// `_isGitMutationTool`.
@@ -300,6 +312,24 @@ mod tests {
         assert!(may_affect_read("edit", &edit_a, "grep", &serde_json::json!({ "pattern": "foo", "path": "src" }), cwd));
         assert!(may_affect_read("edit", &edit_a, "code_graph", &serde_json::json!({ "mode": "overview" }), cwd));
         assert!(may_affect_read("edit", &edit_a, "peek", &serde_json::json!({}), cwd));
+    }
+
+    #[test]
+    fn user_interaction_barrier_detects_plain_and_prefixed_calls() {
+        use easyhub_core_api::domain::provider::ToolCall;
+        assert!(is_user_interaction("ask_user"));
+        assert!(is_user_interaction("handoff_user"));
+        assert!(is_user_interaction("ASK_USER"));
+        assert!(is_user_interaction("mcp__plugin_easyhub_easyhub__ask_user"));
+        assert!(is_user_interaction("mcp__plugin_easyhub_easyhub__handoff_user"));
+        assert!(!is_user_interaction("shell"));
+        assert!(!is_user_interaction("edit"));
+
+        let calls = vec![
+            ToolCall { id: "c1".into(), name: "shell".into(), arguments: serde_json::json!({}), native_type: None },
+            ToolCall { id: "c2".into(), name: "ask_user".into(), arguments: serde_json::json!({}), native_type: None },
+        ];
+        assert_eq!(user_interaction_in_batch(&calls), Some(("c2".to_owned(), "ask_user".to_owned())));
     }
 }
 

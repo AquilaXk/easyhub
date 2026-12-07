@@ -119,7 +119,7 @@ pub fn merge_settings(mut base: RunSettings, sources: &SettingsSources, turn: &T
 
     // Only the heartbeat marks a limit here; an explorer sets its own rounds.
     base.limits = if sources.heartbeats.is_heartbeat(turn.thread.as_str()) {
-        Some(TurnLimits { max_tool_calls: Some(HEARTBEAT_MAX_TOOL_CALLS), wrap_up_at_ms: Some(turn.now_ms + HEARTBEAT_WRAP_UP_MS), max_tool_rounds: None })
+        Some(TurnLimits { max_tool_calls: Some(HEARTBEAT_MAX_TOOL_CALLS), wrap_up_at_ms: Some(turn.now_ms + HEARTBEAT_WRAP_UP_MS), ..TurnLimits::default() })
     } else {
         base.limits
     };
@@ -277,7 +277,7 @@ mod tests {
         assert!(merged.step_auto_effort.is_none());
 
         let heartbeat = merge_settings(base(), &sources("t1"), &turn(false), None);
-        assert_eq!(heartbeat.limits, Some(TurnLimits { max_tool_calls: Some(8), wrap_up_at_ms: Some(61_000), max_tool_rounds: None }));
+        assert_eq!(heartbeat.limits, Some(TurnLimits { max_tool_calls: Some(8), wrap_up_at_ms: Some(61_000), ..TurnLimits::default() }));
     }
 
     /// `heartbeatTurnLimits` (`ask-turn-loop-options.mjs`): the limits ride the process mark, from marking to unmarking.
@@ -295,7 +295,7 @@ mod tests {
         assert!(merge_settings(base(), &sources, &turn, None).limits.is_none());
         marks.mark("t1");
         let limits = merge_settings(base(), &sources, &turn, None).limits;
-        assert_eq!(limits, Some(TurnLimits { max_tool_calls: Some(8), wrap_up_at_ms: Some(65_000), max_tool_rounds: None }));
+        assert_eq!(limits, Some(TurnLimits { max_tool_calls: Some(8), wrap_up_at_ms: Some(65_000), ..TurnLimits::default() }));
         marks.unmark("t1");
         assert!(merge_settings(base(), &sources, &turn, None).limits.is_none());
     }

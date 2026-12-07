@@ -498,6 +498,9 @@ pub struct Run {
     pub(crate) tool_calls_total: u64,
     pub(crate) turn_limit_noticed: bool,
     pub(crate) turn_limit_ended: bool,
+    pub(crate) token_budget_warned: bool,
+    pub(crate) pending_token_warning: Option<String>,
+    pub(crate) token_budget_capped: bool,
     pub(crate) last_usage: Option<Usage>,
     pub(crate) first_turn_usage: Option<Usage>,
     pub(crate) response: Option<ModelResponse>,
@@ -703,6 +706,9 @@ impl Run {
             tool_calls_total: 0,
             turn_limit_noticed: false,
             turn_limit_ended: false,
+            token_budget_warned: false,
+            pending_token_warning: None,
+            token_budget_capped: false,
             last_usage: None,
             first_turn_usage: None,
             response: None,
@@ -893,11 +899,61 @@ impl Run {
             if let Some(ticket) = self.unsaved.take() {
                 self.until_durable(ticket).await?;
             }
-            let response = match self.send_provider_request_boxed().await? {
+            let mut response = match self.send_provider_request_boxed().await? {
                 crate::send::SendResult::RetryRound => continue,
                 crate::send::SendResult::Proceed(response) => *response,
             };
             self.settle_send(&response)?;
+            match limits::evaluate_token_budget(self.turn_limits(), self.last_usage.as_ref(), self.input_excludes_cache()) {
+                limits::TokenBudgetStatus::WithinBudget => {}
+                limits::TokenBudgetStatus::SoftWarning(hit) => {
+                    if !self.token_budget_warned {
+                        self.token_budget_warned = true;
+                        self.pending_token_warning = Some(limits::token_budget_warning_text(hit));
+                    }
+                }
+                limits::TokenBudgetStatus::HardStop(hit) => {
+                    self.token_budget_capped = true;
+                    self.pending_token_warning = None;
+                    self.drop_eager();
+                    response.tool_calls.clear();
+                    let notice = limits::token_budget_exceeded_text(hit);
+                    if easyhub_js::js_trim(&response.content).is_empty() {
+                        response.content = notice.clone();
+                    } else {
+                        response.content = format!("{}\n\n{notice}", easyhub_js::js_trim_end(&response.content));
+                    }
+                    self.emit(RunEvent::Stage(crate::env::Stage::Notice { message: notice, tone: crate::env::Tone::Warn }));
+                    if !self.no_tool.stop_asked {
+                        self.hold_stop(None).await?;
+                    }
+                    let crate::no_tool::Outcome::Break(ended) = self.finish_turn(response) else {
+                        unreachable!("finish_turn always returns Outcome::Break");
+                    };
+                    self.response = Some(*ended);
+                    return Ok(());
+                }
+            }
+            // Truncated or safety-terminated responses may carry half-formed
+            // tool calls; drop them before execution and route through the
+            // bounded no-tool recovery/termination ladder.
+            if !response.tool_calls.is_empty()
+                && (crate::response::is_output_limit(response.stop.as_ref()) || crate::response::is_safety_stop(response.stop.as_ref()))
+            {
+                self.drop_eager();
+                let suppressed_names: Vec<String> = response.tool_calls.iter().map(|c| c.name.clone()).collect();
+                let reason = response.stop.as_ref().map_or_else(|| "unknown".to_owned(), crate::response::stop_text);
+                response.tool_calls.clear();
+                self.emit(RunEvent::Stage(crate::env::Stage::Notice {
+                    message: format!(
+                        "[easyhub-runtime] Suppressed {} tool call(s) ({}) because the provider stopped abnormally (stopReason={reason}).",
+                        suppressed_names.len(),
+                        suppressed_names.join(", ")
+                    ),
+                    tone: crate::env::Tone::Warn,
+                }));
+                self.response = Some(response.clone());
+            }
             // A turn without client tool calls is not automatically the final
             // answer: each case owns a bounded recovery ladder.
             if response.tool_calls.is_empty() {
@@ -941,6 +997,11 @@ impl Run {
             self.drain_steering(DrainStage::PreSend, priority).await?;
             self.tool_batch_just_completed = false;
             self.last_batch_later = false;
+        }
+        // Deferred soft token-budget warning: injected here after any prior
+        // assistant(tool_calls) -> tool_result pairing has been committed.
+        if let Some(warning) = self.pending_token_warning.take() {
+            self.push(AgentMessage::sourced(crate::message::Source::TurnLimit, warning)).await?;
         }
         if std::mem::take(&mut self.config.select_input_skills)
             && let Some(input) = self.messages.last()
@@ -1076,7 +1137,7 @@ impl Run {
         let first_turn_usage = self.first_turn_usage.clone().unwrap_or_else(|| last_turn_usage.clone());
         let usage_segments =
             self.env.route.as_ref().map(|route| route.usage_segments(&usage, (&self.provider.id().to_string(), &self.model))).unwrap_or_default();
-        let mut termination = classify_termination(&response, self.config.hidden_agent);
+        let mut termination = if self.token_budget_capped { Some(Termination::TokenCapped) } else { classify_termination(&response, self.config.hidden_agent) };
         // A reaction-only turn is a successful completion, never an empty
         // finish; so is an empty end after a kept answer only todo bookkeeping
         // followed.

@@ -1137,7 +1137,8 @@ impl Run {
                     && self.computer_coordinate_space.is_none()
                     && self.served_model.is_none()
                     && self.provider.served_model_may_change_coordinate_space(&self.model);
-                if !awaiting_served_space {
+                let has_in_flight_user_interaction = in_flight_starts.iter().any(|s| crate::barriers::is_user_interaction(&s.name));
+                if !awaiting_served_space && !has_in_flight_user_interaction {
                     self.try_eager(&call, &started_in, &step, k, crate::batch::Decided::default(), None).await;
                 }
             }

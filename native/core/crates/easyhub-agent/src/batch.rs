@@ -21,7 +21,7 @@ use futures::stream::FuturesUnordered;
 
 use easyhub_core_api::domain::tool::ToolOutput;
 
-use crate::barriers::{invalidates_reuse, may_affect_read, uses_result_cache};
+use crate::barriers::{invalidates_reuse, is_user_interaction, may_affect_read, user_interaction_in_batch, uses_result_cache};
 use crate::env::GateCall;
 use crate::env::ReuseKind;
 use crate::env::ReuseWrite;
@@ -372,6 +372,7 @@ pub(crate) struct StepCalls {
     unprojected: Vec<Option<String>>,
     dups: HashMap<usize, String>,
     single_of: Vec<Option<String>>,
+    user_interaction: Option<(String, String)>,
     malformed: Vec<std::sync::OnceLock<bool>>,
 }
 
@@ -406,8 +407,9 @@ impl Run {
         let (calls, bridged, unprojected) = self.execution_view(wire_calls);
         let dups = intra_turn_duplicates(&calls, &self.tools);
         let single_of = single_call_firsts(&calls);
+        let user_interaction = user_interaction_in_batch(&calls);
         let malformed = std::iter::repeat_with(std::sync::OnceLock::new).take(calls.len()).collect();
-        StepCalls { calls, bridged, unprojected, dups, single_of, malformed }
+        StepCalls { calls, bridged, unprojected, dups, single_of, user_interaction, malformed }
     }
 
     /// Whether the call `i` of `step` can record a failed validation ([`crate::tools::ToolSet::may_fail_validation`]).
@@ -540,8 +542,10 @@ impl Run {
     async fn admit_eager(&self, step: &StepCalls, k: usize, decided: Decided<'_>, cwd: &AbsPath, bypass_reuse: bool) -> Option<ToolCall> {
         let call = &step.calls[k];
         if self.turn_limit_noticed
-            || self.config.limits.is_some_and(|l| l.max_tool_calls.is_some() || l.wrap_up_at_ms.is_some())
+            || self.config.limits.is_some_and(|l| l.has_eager_blocking_cap())
             || call.id.is_empty()
+            || is_user_interaction(&call.name)
+            || step.user_interaction.is_some()
             || self.eager_started.iter().any(|e| e.id == call.id)
             || decided.of(k) == Some(false)
             || step.dups.contains_key(&k)
@@ -769,6 +773,21 @@ impl Run {
         if let Some(text) = &step.unprojected[i] {
             return Some(Decision::Skip(AgentMessage::tool_text(&call.id, text.clone(), ToolKind::Error)));
         }
+        // When the turn pauses for user input (`ask_user` / `handoff_user`),
+        // reject non-interaction sibling calls so they wait for the user's
+        // answer and run in the next turn instead of racing in parallel.
+        if let Some((ask_id, ask_name)) = &step.user_interaction
+            && !is_user_interaction(&call.name)
+        {
+            return Some(Decision::Skip(AgentMessage::tool_text(
+                &call.id,
+                format!(
+                    "[user-interaction-barrier] `{}` was not executed because this turn also calls `{ask_name}` (tool_use_id={ask_id}). Wait for the user's response first, then issue follow-up tool calls in the next turn.",
+                    call.name
+                ),
+                ToolKind::Skipped,
+            )));
+        }
         if crate::tools::is_invalid_args_marker(&call.arguments) {
             return Some(Decision::Run);
         }
@@ -827,18 +846,39 @@ impl Run {
     }
 
     /// Bookkeeping once a call has its result, in call order; only a `malformed` call records a failed validation.
-    /// Returns whether the body is a cache candidate (stored after the batch's
-    /// budgets, so cache and transcript receive the same body).
-    fn record_executed(&mut self, executed: &Executed, sigs: (String, String), malformed: bool, later_mutation: bool) -> bool {
-        self.with_repeat(|repeat| repeat.record(executed.failed, sigs.0, sigs.1, executed.arg_failure && malformed));
+    /// Returns `(cache_candidate, repeated_error_signature)`: the body is stored in the cache only after the batch's
+    /// budgets so cache and transcript receive the same body.
+    fn record_executed(
+        &mut self,
+        call: &ToolCall,
+        executed: &Executed,
+        sigs: (String, String),
+        malformed: bool,
+        later_mutation: bool,
+    ) -> (bool, Option<(String, u32)>) {
+        let output_digest = (!executed.failed).then(|| crate::tools::content_digest(&executed.message.message.content));
+        let mutates_workspace = invalidates_reuse(&call.name, &call.arguments);
+        let error_sig = executed.failed.then(|| crate::tools::classify_error_signature(&executed.message.text()).map(|d| d.signature)).flatten();
+        let repeated_error_sig = self.with_repeat(|repeat| {
+            repeat.record_outcome(crate::tools::CallOutcome {
+                failed: executed.failed,
+                sig: sigs.0,
+                shape_sig: sigs.1,
+                arg_failure: executed.arg_failure && malformed,
+                output_digest,
+                mutates_workspace,
+                error_sig: error_sig.as_deref(),
+            })
+        });
         // A body that predates a later mutation of the batch is not cached.
-        executed.reuse_write.is_some()
+        let cacheable = executed.reuse_write.is_some()
             && !executed.failed
             && executed.cache_hit.is_none()
             && !later_mutation
             && executed.output.as_ref().is_none_or(output_is_complete)
             && executed.message.tool_kind == Some(ToolKind::Normal)
-            && matches!(&executed.message.message.content, Content::Text(_))
+            && matches!(&executed.message.message.content, Content::Text(_));
+        (cacheable, repeated_error_sig)
     }
 
     /// The execution view: typo aliases and case variants canonicalized,
@@ -947,8 +987,20 @@ impl Run {
                     let later_mutation = (recorded + 1..n).any(|k| invalidates_reuse(&calls[k].name, &calls[k].arguments));
                     let sig_pair = std::mem::take(&mut sigs[recorded]);
                     let malformed = self.malformed(&step, recorded);
-                    if self.record_executed(&result, sig_pair, malformed, later_mutation) {
+                    let (cacheable, repeated_error_sig) = self.record_executed(&calls[recorded], &result, sig_pair, malformed, later_mutation);
+                    if cacheable {
                         writes[recorded] = result.reuse_write.take();
+                    }
+                    if let Some((esig, count)) = repeated_error_sig {
+                        crate::tools::append_text_to_content(
+                            &mut result.message.message.content,
+                            &format!(
+                                "[repeat-error-signature] Error signature '{esig}' occurred {count} times consecutively. Stop retrying variations of the same failing approach and address the root cause."
+                            ),
+                        );
+                        if streamed.contains(&recorded) {
+                            self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[recorded].id, Some(result.message.clone()));
+                        }
                     }
                     hits[recorded] = result.cache_hit.as_ref().map(|(_, kind)| *kind);
                     if result.failed {

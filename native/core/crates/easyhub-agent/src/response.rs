@@ -168,6 +168,20 @@ pub fn is_output_limit(stop: Option<&StopReason>) -> bool {
     }
 }
 
+/// True safety-classifier stops (`refusal`, `content_filter`, and provider-specific
+/// safety/policy finish reasons). Even when partial text was emitted before the
+/// classifier halted the stream, the turn is never a clean completion.
+pub fn is_safety_stop(stop: Option<&StopReason>) -> bool {
+    match stop {
+        Some(StopReason::Refusal | StopReason::ContentFilter) => true,
+        Some(StopReason::Other(value)) => matches!(
+            easyhub_js::js_trim(value).to_ascii_lowercase().as_str(),
+            "refusal" | "content_filter" | "safety" | "recitation" | "prohibited_content" | "blocklist" | "spii"
+        ),
+        _ => false,
+    }
+}
+
 /// Stops that signal the turn was cut short mid-synthesis (empty-turn nudge
 /// semantics); wider than [`is_output_limit`].
 pub fn is_incomplete(stop: Option<&StopReason>) -> bool {
@@ -197,13 +211,14 @@ pub enum Termination {
     Refusal,
     Truncated,
     Empty,
+    TokenCapped,
 }
 
 /// `hidden_agent`: hidden roles legitimately end with text-only or empty turns.
 pub fn classify_termination(response: &ModelResponse, hidden_agent: bool) -> Option<Termination> {
     let has_content = response.has_content() || !easyhub_js::js_trim(&response.reasoning).is_empty();
     let stop = response.stop.as_ref();
-    if matches!(stop, Some(StopReason::Refusal)) {
+    if is_safety_stop(stop) {
         return Some(Termination::Refusal);
     }
     if is_output_limit(stop) || (!has_content && is_incomplete(stop)) {
@@ -306,6 +321,13 @@ mod tests {
         assert_eq!(classify_termination(&empty, true), None);
         let cut = ModelResponse { content: "x".into(), stop: Some(StopReason::MaxTokens), ..ModelResponse::default() };
         assert_eq!(classify_termination(&cut, false), Some(Termination::Truncated));
+        let filtered_with_text = ModelResponse { content: "partial answer".into(), stop: Some(StopReason::ContentFilter), ..ModelResponse::default() };
+        assert_eq!(classify_termination(&filtered_with_text, false), Some(Termination::Refusal));
+        assert_eq!(classify_termination(&filtered_with_text, true), Some(Termination::Refusal));
+        let filtered_empty = ModelResponse { stop: Some(StopReason::ContentFilter), ..ModelResponse::default() };
+        assert_eq!(classify_termination(&filtered_empty, false), Some(Termination::Refusal));
+        let safety_other = ModelResponse { content: "partial".into(), stop: Some(StopReason::Other(" SAFETY ".into())), ..ModelResponse::default() };
+        assert_eq!(classify_termination(&safety_other, false), Some(Termination::Refusal));
     }
 
     /// The thinking blocks of an Anthropic turn whose call leaked reach the assistant message that holds the call, and the
