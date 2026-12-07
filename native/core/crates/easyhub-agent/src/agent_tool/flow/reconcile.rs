@@ -284,6 +284,12 @@ impl TerminalHook {
         if let Some(review) = &self.review {
             review.complete();
         }
+        // A job with acceptance criteria defers terminal value & board finalization until
+        // `check_acceptance` completes; leaving `terminal_value` unset here ensures a post-hook
+        // failure (e.g. session save error) still reaches `reconcile_failed` with its error message.
+        if self.defer_reconcile {
+            return;
+        }
         let value = if terminal.receipts.is_empty() {
             completion_value(&self.identity, terminal, self.canonical, &self.agent)
         } else {
@@ -292,8 +298,7 @@ impl TerminalHook {
         let value = naming_still_running(value, &self.sessions.running_tasks(&self.session_id));
         self.job.set_terminal_value(value.clone());
         // A cancelled job reports once, as `cancelled`, when its turn settles.
-        // A job with acceptance criteria defers finalization until `check_acceptance` completes.
-        if self.job.is_cancelled() || self.defer_reconcile {
+        if self.job.is_cancelled() {
             return;
         }
         self.early.notify(&self.job, &value, &self.notify_context);

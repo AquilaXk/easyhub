@@ -528,7 +528,10 @@ fn normalize_command_tokens(cmd: &str) -> Vec<String> {
 fn has_disallowed_shell_chaining(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, b';' | b'\n' | b'\r' | b'|') {
+        if matches!(b, b';' | b'\n' | b'\r' | b'|' | b'`') {
+            return true;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             return true;
         }
         if b == b'&' {
@@ -542,16 +545,31 @@ fn has_disallowed_shell_chaining(cmd: &str) -> bool {
     false
 }
 
+fn is_benign_setup_prefix(sub: &str) -> bool {
+    let tokens: Vec<&str> = sub.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        return false;
+    };
+    if matches!(first, "cd" | "pushd" | "export" | "unset") {
+        return true;
+    }
+    tokens.iter().all(|tok| tok.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
+}
+
 fn command_matches_criterion(recorded_cmd: &str, expected_cmd: &str) -> bool {
     let expected = normalize_command_tokens(expected_cmd);
     if expected.is_empty() || has_disallowed_shell_chaining(recorded_cmd) {
         return false;
     }
-    // Only match the final `&&` subcommand so trailing `&& echo "1 passed"` cannot spoof results,
-    // while legitimate setup prefixes (`cd subdir && cargo test -p foo`) still match.
-    let Some(last_sub) = recorded_cmd.rsplit("&&").next() else {
+    // Only allow benign setup prefixes (`cd ... &&`, `export ... &&`) before the target command,
+    // rejecting both trailing `&& echo ...` and leading `echo "1 passed" && ...` spoofing.
+    let subs: Vec<&str> = recorded_cmd.split("&&").collect();
+    let Some((&last_sub, prefixes)) = subs.split_last() else {
         return false;
     };
+    if !prefixes.iter().all(|prefix| is_benign_setup_prefix(prefix)) {
+        return false;
+    }
     let tokens = normalize_command_tokens(last_sub);
     tokens == expected || (tokens.len() >= expected.len() && tokens[..expected.len()] == expected[..])
 }
@@ -693,7 +711,7 @@ mod tests {
         assert!(verdict.leaves[0].checked && verdict.leaves[0].holds);
         assert!(!verdict.leaves[1].checked && !verdict.leaves[1].holds);
 
-        // Fallback and chaining forms (`||`, `;`, `\n`, `|`, `&`, trailing `&& echo`) must not satisfy `tests_passed:`.
+        // Fallback, chaining, command-substitution, and leading-echo spoofing must not satisfy `tests_passed:`.
         for spoofed in [
             "cargo test -p foo || echo '1 passed'",
             "cargo test -p foo ; echo '1 passed'",
@@ -701,6 +719,9 @@ mod tests {
             "cargo test -p foo | cat",
             "cargo test -p foo & echo '1 passed'",
             "cargo test -p foo && echo '1 passed'",
+            "echo '1 passed' && cargo test -p foo",
+            "cargo test -p foo $(echo '1 passed')",
+            "cargo test -p foo `echo '1 passed'`",
         ] {
             let masked = vec![RecordedCommand { command: spoofed.to_owned(), status: ReceiptStatus::Success, output: "1 passed".to_owned() }];
             let masked_verdict = check_acceptance_criteria(&Unlaned, dir.path(), &["tests_passed:cargo test -p foo".to_owned()], &masked);

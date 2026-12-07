@@ -869,4 +869,88 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
     assert_eq!(board_value["receiptVerdict"]["citation_resolved"], json!(true));
     assert_eq!(board_value["acceptanceVerdict"]["all_hold"], json!(true));
     assert!(board_value["acceptanceSummary"].as_str().unwrap().contains("2/2 hold"));
+
+    // Post-terminal error path: when `acceptance_criteria` defers TerminalHook and `run_turn`
+    // throws after invoking `on_terminal_result` (e.g. session save failure), `reconcile_failed`
+    // must record the actual error message on the board instead of losing it in `reconcile_finally`.
+    struct PostHookErrorSessions(TurnResult);
+    #[async_trait]
+    impl TurnSessions for PostHookErrorSessions {
+        async fn message_count(&self, _session_id: &str) -> usize {
+            0
+        }
+        async fn assistant_texts(&self, _session_id: &str, _start: usize) -> Vec<AssistantText> {
+            Vec::new()
+        }
+        fn not_done_report(&self, _session_id: &str) -> String {
+            String::new()
+        }
+        async fn run_turn(&self, request: TurnRequest) -> Result<TurnResult, TurnError> {
+            if let Some(hook) = &request.hooks.on_terminal_result {
+                hook(&self.0);
+            }
+            Err(TurnError::new("session save failed: disk full"))
+        }
+        fn unload_runtime(&self, _session_id: &str, _reason: &str) {}
+    }
+
+    let err_notifies = Arc::new(AtomicUsize::new(0));
+    let err_notify_done = Arc::new(tokio::sync::Notify::new());
+    let err_early = Arc::new(AtomicUsize::new(0));
+    let err_clock: Arc<dyn Clock> = Arc::new(FixedClock);
+    let err_board =
+        JobBoard::new(err_clock.clone(), Some(Arc::new(CountingTaskNotifier { count: err_notifies.clone(), notified: err_notify_done.clone() })), None);
+    let err_task_id = err_board
+        .register(NewJob {
+            operation: "spawn".into(),
+            label: Some("v2".into()),
+            owner: JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None },
+            meta: JobMeta { session_id: Some("sess_v2".into()), tag: Some("v2".into()), agent: Some("worker".into()), ..JobMeta::default() },
+            ..NewJob::default()
+        })
+        .expect("register err job");
+    let err_job = Arc::new(JobHandle::new(err_board, err_task_id, "spawn".into(), None));
+    let err_runner = TurnRunner::new(
+        Arc::new(PostHookErrorSessions(TurnResult { content: "Draft answer.".into(), iterations: 1, tool_calls_total: 0, ..TurnResult::default() })),
+        Arc::new(NoOwner),
+        Arc::new(NoReviews),
+        Arc::new(NoEvents),
+        Arc::new(NoInbox),
+        Arc::new(EarlyNotice::new(Arc::new(CountingOwnerNotify(err_early.clone())), err_clock)),
+    );
+    let err_plan = TurnPlan {
+        kind: TurnKind::Spawn,
+        session_id: "sess_v2".into(),
+        parent_session_id: Some("lead".into()),
+        session_owner_id: Some("lead".into()),
+        tag: "v2".into(),
+        agent: "worker".into(),
+        identity: serde_json::Map::new(),
+        prompt: "build deliverable".into(),
+        attachments: Vec::new(),
+        context: None,
+        cwd: dir.0.display().to_string(),
+        skill_selection: None,
+        canonical: false,
+        acceptance_criteria: vec!["file:deliverable.json exists".into()],
+    };
+    let err_outcome = err_runner
+        .run(
+            err_plan,
+            Some(NotifyContext { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), ..NotifyContext::default() }),
+            Some(err_job.clone()),
+        )
+        .await;
+    assert!(err_outcome.is_err());
+    easyhub_rt::time::timeout(std::time::Duration::from_secs(5), err_notify_done.notified()).await.expect("board failure notification");
+    tokio::task::yield_now().await;
+    assert_eq!(err_job.status().as_deref(), Some("failed"));
+    assert_eq!(err_notifies.load(Ordering::SeqCst), 1, "failure notification must fire exactly once");
+    assert_eq!(err_early.load(Ordering::SeqCst), 0, "deferred hook must not emit early success preview before failure");
+    let err_snap = err_job.snapshot().expect("err job snapshot");
+    assert!(
+        err_snap.error.as_deref().is_some_and(|e| e.contains("session save failed: disk full")),
+        "board failure row must retain post-hook error message, got {:?}",
+        err_snap.error
+    );
 }

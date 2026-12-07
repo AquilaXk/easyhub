@@ -104,15 +104,11 @@ static SHELL_ENV_DUMP_RE: LazyLock<Regex> = LazyLock::new(|| {
 static HEREDOC_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<<(-?)[ \t]*["']?([A-Za-z_]\w*)["']?"#).expect("regex"));
 
 // Python patterns (paired with import-alias resolution)
-static PY_IMPORT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|;)[ \t]*import[ \t]+([^\r\n;#]+)").expect("regex"));
+static PY_IMPORT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[;:])[ \t]*import[ \t]+([^\r\n;#]+)").expect("regex"));
 static PY_FROM_IMPORT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)(?:^|;)[ \t]*from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\r\n;#]+))").expect("regex"));
-static PY_ASSIGN_DYN_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?m)(?:^|;)[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*(?:builtins\.)?(?:__import__|importlib\.import_module)[ \t]*\(\s*['"]([A-Za-z_][\w.]*)['"]\s*[,)]"#,
-    )
-    .expect("regex")
-});
+    LazyLock::new(|| Regex::new(r"(?m)(?:^|[;:])[ \t]*from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\r\n;#]+))").expect("regex"));
+static PY_ASSIGN_DYN_IMPORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)(?:^|[;:])[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*([A-Za-z_][\w.]*)[ \t]*\(").expect("regex"));
 static PY_CHAINED_ATTR_CALL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\.\s*([A-Za-z_][\w.]*)\s*\(").expect("regex"));
 static PY_CALL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_][\w.]*)\s*\(").expect("regex"));
 static PY_OS_ENVIRON_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_][\w.]*)\b").expect("regex"));
@@ -332,7 +328,14 @@ fn collect_python_aliases(text: &str) -> HashMap<String, String> {
         }
     }
     for cap in PY_ASSIGN_DYN_IMPORT_RE.captures_iter(&unfolded) {
-        aliases.insert(cap[1].to_owned(), cap[2].to_owned());
+        let Some(full) = cap.get(0) else { continue };
+        let resolved = resolve_python_name(&cap[2], &aliases);
+        if matches!(resolved.as_str(), "__import__" | "builtins.__import__" | "importlib.import_module") {
+            let args = extract_call_args(&unfolded, full.end() - 1);
+            if let Some(mod_name) = python_first_arg_literal_value(args) {
+                aliases.insert(cap[1].to_owned(), mod_name.to_owned());
+            }
+        }
     }
     aliases
 }
@@ -449,12 +452,17 @@ fn python_compile_is_exec(args: &str) -> bool {
 }
 
 fn python_first_arg_is_literal(args: &str) -> bool {
-    let trimmed = args.trim_start();
-    (trimmed.starts_with('"') || trimmed.starts_with('\'')) && !trimmed.contains('+') && !trimmed.contains('{')
+    python_first_arg_literal_value(args).is_some()
 }
 
 fn python_first_arg_literal_value(args: &str) -> Option<&str> {
-    let trimmed = args.trim_start();
+    let mut trimmed = args.trim_start();
+    if let Some(after_kw) = trimmed.strip_prefix("name")
+        && let Some(after_eq) = after_kw.trim_start().strip_prefix('=')
+        && !after_eq.starts_with('=')
+    {
+        trimmed = after_eq.trim_start();
+    }
     let quote = trimmed.as_bytes().first().copied().filter(|&b| b == b'\'' || b == b'"')?;
     let rest = &trimmed[1..];
     let end = rest.as_bytes().iter().position(|&b| b == quote)?;
@@ -526,6 +534,11 @@ fn strip_python_comments(text: &str) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                    out.push_str("\\\r\n");
+                    i += 3;
+                    continue;
+                }
                 out.push('\\');
                 i += 1;
                 if let Some(next_ch) = text[i..].chars().next() {
@@ -811,7 +824,69 @@ enum JsLexMode {
 }
 
 fn js_keyword_allows_regex(ident: &str) -> bool {
-    matches!(ident, "return" | "case" | "throw" | "in" | "instanceof" | "typeof" | "void" | "delete" | "new" | "of" | "yield" | "await" | "do" | "else")
+    matches!(
+        ident,
+        "return" | "case" | "throw" | "in" | "instanceof" | "typeof" | "void" | "delete" | "new" | "of" | "yield" | "await" | "do" | "else" | "default"
+    )
+}
+
+/// Checks whether a `/` appearing at the start of a new line (ASI position) forms a single-line
+/// JS regex literal terminated by `/` + optional flags + valid post-regex punctuation/comment/EOL.
+/// Distinguishes ASI regexes (`const a = 1\n/[/*]/\neval('1')`) from multiline division (`10\n/ 2 /* c */`).
+fn looks_like_asi_regex(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'/' || matches!(bytes[1], b'/' | b'*' | b'\n' | b'\r') {
+        return false;
+    }
+    let mut j = 1usize;
+    let mut in_class = false;
+    while j < bytes.len() {
+        let rb = bytes[j];
+        if rb == b'\\' && j + 1 < bytes.len() && !matches!(bytes[j + 1], b'\n' | b'\r') {
+            j += 1;
+            if let Some(ch) = slice[j..].chars().next() {
+                j += ch.len_utf8();
+            }
+            continue;
+        }
+        if matches!(rb, b'\n' | b'\r') {
+            return false;
+        }
+        if rb == b'[' && !in_class {
+            in_class = true;
+            j += 1;
+            continue;
+        }
+        if rb == b']' && in_class {
+            in_class = false;
+            j += 1;
+            continue;
+        }
+        if rb == b'/' && !in_class {
+            let mut k = j + 1;
+            while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                k += 1;
+            }
+            if k >= bytes.len() || matches!(bytes[k], b'\n' | b'\r' | b';' | b',' | b'.' | b')' | b']' | b'}' | b':' | b'?') {
+                return true;
+            }
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k >= bytes.len() || matches!(bytes[k], b'\n' | b'\r' | b';' | b',' | b'.' | b')' | b']' | b'}' | b':' | b'?') {
+                return true;
+            }
+            return bytes[k..].starts_with(b"//")
+                || bytes[k..].starts_with(b"/*")
+                || bytes[k..].starts_with(b"&&")
+                || bytes[k..].starts_with(b"||")
+                || bytes[k..].starts_with(b"==")
+                || bytes[k..].starts_with(b"!=");
+        }
+        let ch = slice[j..].chars().next().unwrap_or('\0');
+        j += ch.len_utf8();
+    }
+    false
 }
 
 /// Strips `//` line comments and `/* ... */` block comments from JS/ESM while preserving newlines,
@@ -826,6 +901,7 @@ fn strip_js_comments(text: &str) -> String {
     let mut template_braces: Vec<usize> = Vec::new();
     let mut paren_regex_after: Vec<bool> = Vec::new();
     let mut regex_allowed = true;
+    let mut saw_newline = true;
     let mut last_ident = String::new();
     let mut no_block_comment_close = false;
 
@@ -835,6 +911,11 @@ fn strip_js_comments(text: &str) -> String {
             JsLexMode::SingleQuote | JsLexMode::DoubleQuote => {
                 let close = if mode == JsLexMode::SingleQuote { b'\'' } else { b'"' };
                 if b == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                        out.push_str("\\\r\n");
+                        i += 3;
+                        continue;
+                    }
                     out.push('\\');
                     i += 1;
                     if let Some(next_ch) = text[i..].chars().next() {
@@ -846,6 +927,7 @@ fn strip_js_comments(text: &str) -> String {
                 if b == close || b == b'\n' {
                     mode = JsLexMode::Code;
                     regex_allowed = b == b'\n';
+                    saw_newline = b == b'\n';
                     last_ident.clear();
                     out.push(b as char);
                     i += 1;
@@ -857,6 +939,11 @@ fn strip_js_comments(text: &str) -> String {
             }
             JsLexMode::TemplateText => {
                 if b == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                        out.push_str("\\\r\n");
+                        i += 3;
+                        continue;
+                    }
                     out.push('\\');
                     i += 1;
                     if let Some(next_ch) = text[i..].chars().next() {
@@ -868,6 +955,7 @@ fn strip_js_comments(text: &str) -> String {
                 if b == b'`' {
                     mode = JsLexMode::Code;
                     regex_allowed = false;
+                    saw_newline = false;
                     last_ident.clear();
                     out.push('`');
                     i += 1;
@@ -882,6 +970,7 @@ fn strip_js_comments(text: &str) -> String {
                     template_braces.push(0);
                     mode = JsLexMode::Code;
                     regex_allowed = true;
+                    saw_newline = false;
                     last_ident.clear();
                     out.push_str("${");
                     i += 2;
@@ -893,12 +982,16 @@ fn strip_js_comments(text: &str) -> String {
             }
             JsLexMode::Code => {
                 if b.is_ascii_whitespace() {
+                    if matches!(b, b'\n' | b'\r') {
+                        saw_newline = true;
+                    }
                     out.push(b as char);
                     i += 1;
                     continue;
                 }
                 if b == b'\'' {
                     mode = JsLexMode::SingleQuote;
+                    saw_newline = false;
                     last_ident.clear();
                     out.push('\'');
                     i += 1;
@@ -906,6 +999,7 @@ fn strip_js_comments(text: &str) -> String {
                 }
                 if b == b'"' {
                     mode = JsLexMode::DoubleQuote;
+                    saw_newline = false;
                     last_ident.clear();
                     out.push('"');
                     i += 1;
@@ -913,6 +1007,7 @@ fn strip_js_comments(text: &str) -> String {
                 }
                 if b == b'`' {
                     mode = JsLexMode::TemplateText;
+                    saw_newline = false;
                     last_ident.clear();
                     out.push('`');
                     i += 1;
@@ -930,6 +1025,9 @@ fn strip_js_comments(text: &str) -> String {
                             for &cb in &bytes[i + 2..i + 2 + rel_end] {
                                 if cb == b'\n' {
                                     out.push('\n');
+                                    saw_newline = true;
+                                } else if cb == b'\r' {
+                                    saw_newline = true;
                                 }
                             }
                             i = i + 2 + rel_end + 2;
@@ -938,14 +1036,17 @@ fn strip_js_comments(text: &str) -> String {
                         no_block_comment_close = true;
                     }
                     // Fail-closed: an unclosed `/*` is never allowed to swallow the rest of the file.
+                    saw_newline = false;
                     out.push_str("/*");
                     i += 2;
                     continue;
                 }
                 if b == b'/' {
+                    let is_regex = regex_allowed || (saw_newline && looks_like_asi_regex(&text[i..]));
+                    saw_newline = false;
                     out.push('/');
                     i += 1;
-                    if regex_allowed {
+                    if is_regex {
                         let mut in_class = false;
                         while i < bytes.len() {
                             let rb = bytes[i];
@@ -981,6 +1082,7 @@ fn strip_js_comments(text: &str) -> String {
                     last_ident.clear();
                     continue;
                 }
+                saw_newline = false;
                 if b == b'{' {
                     if let Some(depth) = template_braces.last_mut() {
                         *depth += 1;
@@ -1178,6 +1280,7 @@ fn shell_code_only(text: &str) -> String {
     let mut lines = Vec::new();
     let mut pending: Vec<(String, bool)> = Vec::new();
     for raw in text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
         if !pending.is_empty() {
             let (delim, strip_tabs) = &pending[0];
             let candidate = if *strip_tabs { raw.trim_start_matches('\t') } else { raw };
@@ -1293,59 +1396,91 @@ struct FencedShellBlock {
     body: String,
 }
 
-/// Extracts fenced shell code blocks (`sh`, `bash`, `zsh`, `shell`) following CommonMark §4.5:
+fn strip_blockquote_prefix(mut line: &str, max_depth: Option<usize>) -> (usize, &str) {
+    let mut depth = 0usize;
+    while max_depth.is_none_or(|limit| depth < limit) {
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if spaces <= 3
+            && let Some(after_gt) = line[spaces..].strip_prefix('>')
+        {
+            depth += 1;
+            line = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+            continue;
+        }
+        break;
+    }
+    (depth, line)
+}
+
+fn parse_fence_lang(info: &str) -> String {
+    let trimmed = info.trim_start();
+    let body = trimmed.strip_prefix('{').unwrap_or(trimmed).trim_start();
+    let token = body.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '{' | '}')).next().unwrap_or("");
+    token.trim_start_matches('.').to_ascii_lowercase()
+}
+
+struct OpenFence<'a> {
+    fence_byte: u8,
+    fence_len: usize,
+    bq_depth: usize,
+    is_shell: bool,
+    start_line: usize,
+    body_lines: Vec<&'a str>,
+}
+
+/// Extracts fenced shell code blocks (`sh`, `bash`, `zsh`, `shell`, `console`) following CommonMark §4.5:
 /// matching fence character (`` ` `` vs `~`), closing length `>=` opening length, closing line
-/// containing only optional trailing spaces/tabs, and unclosed fences extending to EOF.
+/// containing only optional trailing spaces/tabs, container-nested fences (lists/blockquotes),
+/// and unclosed fences extending to EOF.
 fn extract_fenced_shell_blocks(markdown: &str) -> Vec<FencedShellBlock> {
     let mut blocks = Vec::new();
-    let mut open: Option<(u8, usize, bool, usize, Vec<&str>)> = None;
+    let mut open: Option<OpenFence<'_>> = None;
 
     for (idx, raw_line) in markdown.split('\n').enumerate() {
         let line_no = idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
 
-        if let Some((fence_byte, fence_len, is_shell, start_line, ref mut body_lines)) = open {
-            if indent <= 3 {
-                let rest = &line[indent..];
-                let run = rest.bytes().take_while(|&b| b == fence_byte).count();
-                if run >= fence_len && rest[run..].bytes().all(|b| b == b' ' || b == b'\t') {
-                    if is_shell {
-                        blocks.push(FencedShellBlock { start_line, body: body_lines.join("\n") });
-                    }
-                    open = None;
-                    continue;
+        if let Some(ref mut fence) = open {
+            let (_, after_bq) = strip_blockquote_prefix(line, Some(fence.bq_depth));
+            let rest = after_bq.trim_start_matches(' ');
+            let run = rest.bytes().take_while(|&b| b == fence.fence_byte).count();
+            if run >= fence.fence_len && rest[run..].bytes().all(|b| b == b' ' || b == b'\t') {
+                if fence.is_shell {
+                    blocks.push(FencedShellBlock { start_line: fence.start_line, body: fence.body_lines.join("\n") });
                 }
+                open = None;
+                continue;
             }
-            if is_shell {
-                body_lines.push(line);
+            if fence.is_shell {
+                fence.body_lines.push(after_bq);
             }
             continue;
         }
 
-        if indent <= 3 {
-            let rest = &line[indent..];
-            let fence_byte = match rest.as_bytes().first().copied() {
-                Some(b'`') if rest.starts_with("```") => Some(b'`'),
-                Some(b'~') if rest.starts_with("~~~") => Some(b'~'),
-                _ => None,
-            };
-            if let Some(fb) = fence_byte {
-                let run = rest.bytes().take_while(|&b| b == fb).count();
-                let info = &rest[run..];
-                // CommonMark §4.5: backtick info strings cannot contain backticks (excludes inline ```code```).
-                if fb == b'`' && info.contains('`') {
-                    continue;
-                }
-                let lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                let is_shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell");
-                open = Some((fb, run, is_shell, line_no + 1, Vec::new()));
+        let (bq_depth, after_bq) = strip_blockquote_prefix(line, None);
+        let rest = after_bq.trim_start_matches(' ');
+        let fence_byte = match rest.as_bytes().first().copied() {
+            Some(b'`') if rest.starts_with("```") => Some(b'`'),
+            Some(b'~') if rest.starts_with("~~~") => Some(b'~'),
+            _ => None,
+        };
+        if let Some(fb) = fence_byte {
+            let run = rest.bytes().take_while(|&b| b == fb).count();
+            let info = &rest[run..];
+            // CommonMark §4.5: backtick info strings cannot contain backticks (excludes inline ```code```).
+            if fb == b'`' && info.contains('`') {
+                continue;
             }
+            let lang = parse_fence_lang(info);
+            let is_shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console");
+            open = Some(OpenFence { fence_byte: fb, fence_len: run, bq_depth, is_shell, start_line: line_no + 1, body_lines: Vec::new() });
         }
     }
 
-    if let Some((_, _, true, start_line, body_lines)) = open {
-        blocks.push(FencedShellBlock { start_line, body: body_lines.join("\n") });
+    if let Some(fence) = open
+        && fence.is_shell
+    {
+        blocks.push(FencedShellBlock { start_line: fence.start_line, body: fence.body_lines.join("\n") });
     }
     blocks
 }
