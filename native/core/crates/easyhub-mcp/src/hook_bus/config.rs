@@ -52,9 +52,8 @@ pub struct Loaded {
 }
 
 /// A file's size and mtime, `None` without a file; `Err` when it cannot be stat'ed.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub(crate) fn stamp(path: &Path) -> Result<Option<String>, ()> {
-    match std::fs::metadata(path) {
+pub(crate) fn stamp<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Result<Option<String>, ()> {
+    match easyhub_fsio::metadata(lane, path) {
         Ok(meta) => {
             let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
             Ok(Some(format!("{}:{modified}", meta.len())))
@@ -64,12 +63,12 @@ pub(crate) fn stamp(path: &Path) -> Result<Option<String>, ()> {
     }
 }
 
-fn cache_key(entries: &[HookConfigEntry]) -> (String, bool) {
+fn cache_key<P: easyhub_fsio::ReadProof>(lane: &P, entries: &[HookConfigEntry]) -> (String, bool) {
     let mut cacheable = true;
     let parts: Vec<String> = entries
         .iter()
         .map(|e| {
-            let stamp = stamp(&e.path).unwrap_or_else(|()| {
+            let stamp = stamp(lane, &e.path).unwrap_or_else(|()| {
                 cacheable = false;
                 Some("error".to_owned())
             });
@@ -162,15 +161,14 @@ pub fn load_config(lane: &InLane<MaintenanceIo>, data_dir: &Path, cwd: &Path, en
     let trusted = read_trusted_projects(lane, data_dir);
     let plugins = read_registry(lane, data_dir);
     let entries = config_entries(&HookSources { env_file, data_dir, project_dir: cwd, trusted_projects: &trusted, plugins: &plugins });
-    #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-    let project_exists = cwd.exists();
+    let project_exists = easyhub_fsio::exists(lane, cwd).unwrap_or(false);
     let linked: Vec<bool> =
         entries.iter().map(|entry| entry.source_type == SourceType::Data && easyhub_statefile::link_below(lane, data_dir, &entry.path).is_some()).collect();
     let merges = linked.contains(&true).then(|| data_dir.join(connector_merges::PENDING_FILE));
     let held = previous.as_ref().is_some_and(|previous| previous.connectors_denied.is_some());
-    let (mut key, mut cacheable) = cache_key(&entries);
+    let (mut key, mut cacheable) = cache_key(lane, &entries);
     if let Some(merges) = &merges {
-        match stamp(merges) {
+        match stamp(lane, merges) {
             Ok(found) => key.push_str(&format!("\n{}|{}", merges.display(), found.unwrap_or_default())),
             Err(()) => cacheable = false,
         }

@@ -614,7 +614,7 @@ pub struct McpComposed {
     pub catalog: Arc<SkillCatalog>,
 }
 
-pub fn mcp_services(inputs: McpInputs) -> McpComposed {
+pub async fn mcp_services(inputs: McpInputs) -> McpComposed {
     let McpInputs { tokens, data_dir, package_root, home, process_env, env, hub, config, tool_modules, extensions, extension_host, plugins, workflow, .. } =
         &inputs;
     let ext_config: Arc<dyn ExtensionConfig> = extensions.clone();
@@ -639,7 +639,7 @@ pub fn mcp_services(inputs: McpInputs) -> McpComposed {
             store: inputs.secret_store.clone(),
             plugin_data: data_dir.clone(),
             io: tokens.durability_io,
-            installation: easyhub_mcp::oauth::installation_identity(data_dir),
+            installation: easyhub_mcp::oauth::load_installation_identity(tokens.durability_io, data_dir.clone()).await,
         },
         env: process_env.clone(),
         surface: inputs.surface.clone(),
@@ -1190,7 +1190,8 @@ mod tests {
                 other_actions: Vec::new(),
                 other_status: Vec::new(),
             },
-        });
+        })
+        .await;
         Composed { composed, extensions, dir, data, feeds }
     }
     /// The composition over a temp data dir: every `mcp/*`, `connector/*` and `skills/*` method

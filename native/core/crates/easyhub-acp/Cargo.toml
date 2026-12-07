@@ -42,6 +42,7 @@ easyhub-core-ports = { workspace = true }
 easyhub-core-review = { workspace = true }
 easyhub-core-run = { workspace = true }
 easyhub-core-session = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-imaging = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-protocol = { workspace = true }

@@ -2,7 +2,6 @@
 //! managed Git installs under `<data>/plugins/installed/`, and the rows the status panels show.
 //! Every function is blocking file work, so each takes the proof of a maintenance-lane job.
 //! Process spawning is not this crate's: `git clone` goes through [`GitRunner`].
-#![allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -146,7 +145,7 @@ fn home_dir() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default()
 }
 
-pub fn normalize_source(_lane: &InLane<MaintenanceIo>, input: &Value) -> Result<Source> {
+pub fn normalize_source(lane: &InLane<MaintenanceIo>, input: &Value) -> Result<Source> {
     let source = clean(input);
     if source.is_empty() {
         return fail("plugin URL/path is required");
@@ -176,7 +175,7 @@ pub fn normalize_source(_lane: &InLane<MaintenanceIo>, input: &Value) -> Result<
         _ => source.clone(),
     };
     let resolved = resolve_path(&expanded).map(PathBuf::from).unwrap_or_default();
-    if resolved.exists() {
+    if easyhub_fsio::exists(lane, &resolved).unwrap_or(false) {
         let shown = resolved.to_string_lossy().into_owned();
         return Ok(Source { local: true, url: None, path: Some(resolved), display_source: shown });
     }
@@ -286,7 +285,7 @@ impl PluginAdmin {
 
     fn enrich_entry(&self, lane: &InLane<MaintenanceIo>, entry: &Value) -> Value {
         let root = clean_field(entry, "root");
-        let exists = !root.is_empty() && Path::new(&root).exists();
+        let exists = !root.is_empty() && easyhub_fsio::exists(lane, Path::new(&root)).unwrap_or(false);
         let manifest_value = if exists { manifest(lane, Path::new(&root)).1 } else { Value::Object(Map::new()) };
         let pick = |keys: &[&str], from_entry: &[&str], fallback: String| -> String {
             keys.iter()
@@ -335,17 +334,17 @@ impl PluginAdmin {
         }
         let root = self.install_root().join(id);
         create_private_dir_all(lane, root.parent().unwrap_or(Path::new("."))).map_err(io)?;
-        recover_managed_root(&root).map_err(io)?;
-        cleanup_partials(&root);
+        recover_managed_root(lane, &root).map_err(io)?;
+        cleanup_partials(lane, &root);
         let mut temp = root.as_os_str().to_owned();
         temp.push(format!(".tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
         let temp = PathBuf::from(temp);
         let url = source.url.clone().unwrap_or_default();
-        let outcome = self.run_git(&["clone", "--depth", "1", &url, &temp.to_string_lossy()]).and_then(|_| publish_managed_root(&root, &temp));
+        let outcome = self.run_git(&["clone", "--depth", "1", &url, &temp.to_string_lossy()]).and_then(|_| publish_managed_root(lane, &root, &temp));
         if outcome.is_err() {
-            let _ = remove_tree(&temp);
+            let _ = remove_tree(lane, &temp);
         }
-        cleanup_partials(&root);
+        cleanup_partials(lane, &root);
         outcome.map(|()| (root, true))
     }
 
@@ -470,9 +469,9 @@ impl PluginAdmin {
             let root = clean_field(&entry, "root");
             if entry.get("managed") != Some(&Value::Bool(false)) && !root.is_empty() {
                 ensure_inside(&self.install_root(), &root)?;
-                remove_tree(Path::new(&root)).map_err(io)?;
-                remove_tree(Path::new(&format!("{root}.backup"))).map_err(io)?;
-                cleanup_partials(Path::new(&root));
+                remove_tree(lane, Path::new(&root)).map_err(io)?;
+                remove_tree(lane, Path::new(&format!("{root}.backup"))).map_err(io)?;
+                cleanup_partials(lane, Path::new(&root));
             }
             entry["removed"] = Value::Bool(true);
             Ok(entry)
@@ -506,14 +505,14 @@ fn ensure_inside(parent: &Path, child: &str) -> Result<()> {
 
 /// Detaches every link in the tree before it is deleted, never following one; every entry is
 /// looked at right before it is acted on.
-fn walk_tree(dir: &Path, on_file: &mut dyn FnMut(&Path, &std::fs::Metadata)) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
+fn walk_tree(lane: &InLane<MaintenanceIo>, dir: &Path, on_file: &mut dyn FnMut(&Path, &std::fs::Metadata)) -> std::io::Result<()> {
+    for entry in easyhub_fsio::read_dir(lane, dir)? {
         let full = entry?.path();
-        let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+        let Ok(meta) = easyhub_fsio::symlink_metadata(lane, &full) else { continue };
         if meta.file_type().is_symlink() {
-            detach(&full)?;
+            detach(lane, &full)?;
         } else if meta.is_dir() {
-            walk_tree(&full, on_file)?;
+            walk_tree(lane, &full, on_file)?;
         } else {
             on_file(&full, &meta);
         }
@@ -521,16 +520,16 @@ fn walk_tree(dir: &Path, on_file: &mut dyn FnMut(&Path, &std::fs::Metadata)) -> 
     Ok(())
 }
 
-fn detach(link: &Path) -> std::io::Result<()> {
-    std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link))
+fn detach(lane: &InLane<MaintenanceIo>, link: &Path) -> std::io::Result<()> {
+    easyhub_fsio::remove_file(lane, link).or_else(|_| easyhub_fsio::remove_dir(lane, link))
 }
 
-fn clear_read_only(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+fn clear_read_only(lane: &InLane<MaintenanceIo>, path: &Path) {
+    if let Ok(meta) = easyhub_fsio::symlink_metadata(lane, path) {
         let mut permissions = meta.permissions();
         #[allow(clippy::permissions_set_readonly_false, reason = "Windows read-only bit on git pack files")]
         permissions.set_readonly(false);
-        let _ = std::fs::set_permissions(path, permissions);
+        let _ = easyhub_fsio::set_permissions(lane, path, permissions);
     }
 }
 
@@ -540,32 +539,32 @@ fn hold(path: &Path) -> std::io::Result<RootHold> {
     hold_root(path).map_err(|error| std::io::Error::other(error.message))
 }
 
-/// `std::fs::rename` of a folder no watch of this process holds a handle under meanwhile.
-fn rename_held(from: &Path, to: &Path) -> std::io::Result<()> {
+/// `rename` of a folder no watch of this process holds a handle under meanwhile.
+fn rename_held(lane: &InLane<MaintenanceIo>, from: &Path, to: &Path) -> std::io::Result<()> {
     let _held = hold(from)?;
-    std::fs::rename(from, to)
+    easyhub_fsio::rename(lane, from, to)
 }
 
-pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(()) };
+pub(crate) fn remove_tree(lane: &InLane<MaintenanceIo>, path: &Path) -> std::io::Result<()> {
+    let Ok(meta) = easyhub_fsio::symlink_metadata(lane, path) else { return Ok(()) };
     let _held = hold(path)?;
     if meta.file_type().is_symlink() {
-        return detach(path);
+        return detach(lane, path);
     }
     if meta.is_dir() {
-        walk_tree(path, &mut |_, _| {})?;
+        walk_tree(lane, path, &mut |_, _| {})?;
     }
-    let remove = || if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+    let remove = || if meta.is_dir() { easyhub_fsio::remove_dir_all(lane, path) } else { easyhub_fsio::remove_file(lane, path) };
     match remove() {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             if meta.is_dir() {
-                walk_tree(path, &mut |file, stat| {
+                walk_tree(lane, path, &mut |file, stat| {
                     if link_count(stat) == 1 {
-                        clear_read_only(file);
+                        clear_read_only(lane, file);
                     }
                 })?;
             } else {
-                clear_read_only(path);
+                clear_read_only(lane, path);
             }
             remove()
         }
@@ -583,13 +582,13 @@ fn link_count(_: &std::fs::Metadata) -> u64 {
     1
 }
 
-fn cleanup_partials(root: &Path) {
+fn cleanup_partials(lane: &InLane<MaintenanceIo>, root: &Path) {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return };
     let prefix = format!("{}.tmp-", name.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let Ok(entries) = easyhub_fsio::read_dir(lane, parent) else { return };
     for entry in entries.flatten() {
         if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = remove_tree(&entry.path());
+            let _ = remove_tree(lane, &entry.path());
         }
     }
 }
@@ -600,36 +599,42 @@ fn backup_of(root: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn recover_managed_root(root: &Path) -> std::io::Result<PathBuf> {
+fn recover_managed_root(lane: &InLane<MaintenanceIo>, root: &Path) -> std::io::Result<PathBuf> {
     let backup = backup_of(root);
-    if !root.exists() && backup.exists() {
-        rename_held(&backup, root)?;
-    } else if root.exists() && backup.exists() {
-        remove_tree(&backup)?;
+    let root_exists = easyhub_fsio::exists(lane, root).unwrap_or(false);
+    let backup_exists = easyhub_fsio::exists(lane, &backup).unwrap_or(false);
+    if !root_exists && backup_exists {
+        rename_held(lane, &backup, root)?;
+    } else if root_exists && backup_exists {
+        remove_tree(lane, &backup)?;
     }
     Ok(backup)
 }
 
 /// Swaps a freshly cloned `temp` in for `root`, putting the previous install back if the swap fails.
-pub(crate) fn publish_managed_root(root: &Path, temp: &Path) -> Result<()> {
+pub(crate) fn publish_managed_root(lane: &InLane<MaintenanceIo>, root: &Path, temp: &Path) -> Result<()> {
     // No watch of this process holds a handle under the root until the swap is over, whether it worked or not; the other folders
     // moved or deleted are held by the call that does it.
     let _held = hold(root).map_err(io)?;
-    let backup = recover_managed_root(root).map_err(io)?;
+    let backup = recover_managed_root(lane, root).map_err(io)?;
     let mut previous_moved = false;
     let swap = (|| {
-        if root.exists() {
-            std::fs::rename(root, &backup)?;
+        if easyhub_fsio::exists(lane, root).unwrap_or(false) {
+            easyhub_fsio::rename(lane, root, &backup)?;
             previous_moved = true;
         }
-        rename_held(temp, root)
+        rename_held(lane, temp, root)
     })();
     if let Err(error) = swap {
-        if !root.exists() && previous_moved && backup.exists() && rename_held(&backup, root).is_err() {
+        if !easyhub_fsio::exists(lane, root).unwrap_or(false)
+            && previous_moved
+            && easyhub_fsio::exists(lane, &backup).unwrap_or(false)
+            && rename_held(lane, &backup, root).is_err()
+        {
             return fail(format!("plugin publish and rollback both failed for {}", root.display()));
         }
         return Err(io(error));
     }
-    let _ = remove_tree(&backup);
+    let _ = remove_tree(lane, &backup);
     Ok(())
 }

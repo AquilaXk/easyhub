@@ -620,7 +620,7 @@ fn concurrent_cache_updates_all_land() {
     for writer in writers {
         writer.join().unwrap();
     }
-    let routes = read_json_file(&path).unwrap()["routes"].as_object().unwrap().clone();
+    let routes = read_json_file(&easyhub_fsio::Unlaned, &path).unwrap()["routes"].as_object().unwrap().clone();
     assert_eq!(routes.len(), 60, "an unlocked read-modify-write loses updates");
     let leftovers: Vec<_> =
         std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains("tmp")).collect();
@@ -637,7 +637,7 @@ fn a_damaged_cache_is_kept_aside_and_an_unreadable_one_is_an_error() {
         routes.insert("a".into(), Value::from(1));
     })
     .unwrap();
-    assert_eq!(read_json_file(&path).unwrap()["routes"]["a"], 1);
+    assert_eq!(read_json_file(&easyhub_fsio::Unlaned, &path).unwrap()["routes"]["a"], 1);
     let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().contains(".corrupt-")).collect();
     assert_eq!(aside.len(), 1);
     assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{ not json");
@@ -658,13 +658,13 @@ fn a_damaged_cache_is_replaced_by_its_valid_backup() {
         routes.insert("new".into(), Value::from(2));
     })
     .unwrap();
-    let routes = read_json_file(&path).unwrap()["routes"].as_object().unwrap().clone();
+    let routes = read_json_file(&easyhub_fsio::Unlaned, &path).unwrap()["routes"].as_object().unwrap().clone();
     assert_eq!(routes.keys().cloned().collect::<Vec<_>>(), ["old", "new"]);
     // An unparsable backup restores nothing.
     std::fs::write(&path, "{ not json").unwrap();
     std::fs::write(dir.join("oauth-usage-cache.json.bak"), "also bad").unwrap();
     cache_update(&path, |_| {}).unwrap();
-    assert!(read_json_file(&path).unwrap()["routes"].as_object().unwrap().is_empty());
+    assert!(read_json_file(&easyhub_fsio::Unlaned, &path).unwrap()["routes"].as_object().unwrap().is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -552,9 +552,10 @@ mod tests {
             }
             let settings = fixed_name_settings(dir.path()).with_migrated_activation(case["migrated"] == true);
             let name = &case["name"];
-            assert_eq!(settings_view(&settings.read()), case["view"], "{name}");
-            assert_eq!(settings.disabled(), case["disabled"].as_bool().unwrap(), "{name}");
-            assert_eq!(serde_json::to_value(settings.device_aliases()).unwrap(), json!({}), "{name}");
+            let lane = &easyhub_fsio::Unlaned;
+            assert_eq!(settings_view(&settings.read(lane)), case["view"], "{name}");
+            assert_eq!(settings.disabled(lane), case["disabled"].as_bool().unwrap(), "{name}");
+            assert_eq!(serde_json::to_value(settings.device_aliases(lane)).unwrap(), json!({}), "{name}");
             let mut listed: Vec<String> =
                 std::fs::read_dir(dir.path()).unwrap().map(|entry| as_node_named(&entry.unwrap().file_name().to_string_lossy())).collect();
             listed.sort();
@@ -580,12 +581,13 @@ mod tests {
         ];
         let dir = tempfile::tempdir().unwrap();
         let settings = fixed_name_settings(dir.path());
+        let lane = &easyhub_fsio::Unlaned;
         for step in &mutations {
             let args = step["args"].as_array().unwrap();
             let shown = match step["op"].as_str().unwrap() {
-                "setEnabled" => settings_view(&settings.set_enabled(args[0].as_bool().unwrap()).unwrap()),
-                "setName" => settings_view(&settings.set_name(args[0].as_str().unwrap()).unwrap()),
-                _ => serde_json::to_value(settings.set_device_alias(args[0].as_str().unwrap(), args[1].as_str().unwrap()).unwrap()).unwrap(),
+                "setEnabled" => settings_view(&settings.set_enabled(lane, args[0].as_bool().unwrap()).unwrap()),
+                "setName" => settings_view(&settings.set_name(lane, args[0].as_str().unwrap()).unwrap()),
+                _ => serde_json::to_value(settings.set_device_alias(lane, args[0].as_str().unwrap(), args[1].as_str().unwrap()).unwrap()).unwrap(),
             };
             assert_eq!(shown, step["result"], "{} {}", step["op"], step["args"]);
             let file: Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();

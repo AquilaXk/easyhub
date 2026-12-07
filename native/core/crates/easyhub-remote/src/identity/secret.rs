@@ -1,7 +1,6 @@
 //! Owner-only secret files. A secret is created with its access control already set (mode 0600,
 //! or a protected DACL for the current user on Windows) and published through the store's
 //! durable helpers, so there is no moment it is readable by anyone else.
-#![allow(clippy::disallowed_methods, reason = "secret file I/O runs only in lane jobs (lane proof arguments)")]
 
 use std::io;
 use std::path::Path;
@@ -28,8 +27,8 @@ pub fn is_owner_only(path: &Path) -> Result<bool, SecretError> {
 }
 
 /// `None` only when the file is absent; an unreadable file is an error, never `None`.
-pub fn read_raw<L: WriteLane>(_lane: &InLane<L>, path: &Path) -> Result<Option<Vec<u8>>, SecretError> {
-    match std::fs::read(path) {
+pub fn read_raw<L: WriteLane>(lane: &InLane<L>, path: &Path) -> Result<Option<Vec<u8>>, SecretError> {
+    match easyhub_fsio::read(lane, path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),

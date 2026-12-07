@@ -224,11 +224,11 @@ mod tests {
         let off = value(&service, request("remoteAccess/setEnabled", with_op(json!({ "enabled": false }), 2), Some(2))).await.unwrap();
         assert_eq!(off["enabled"], json!(false));
         value(&service, request("remoteAccess/setName", with_op(json!({ "name": "Other" }), 3), Some(3))).await.unwrap();
-        assert_eq!(runtime.settings().name, "Other");
+        assert_eq!(runtime.settings().await.name, "Other");
         // The same op again answers what it recorded and does not rename the PC back.
         let again = value(&service, request("remoteAccess/setName", with_op(json!({ "name": "Desk" }), 1), Some(1))).await.unwrap();
         assert_eq!(again["name"], json!("Desk"));
-        assert_eq!(runtime.settings().name, "Other");
+        assert_eq!(runtime.settings().await.name, "Other");
         // The same op id with other params is a conflict, not a replay.
         let conflict = value(&service, request("remoteAccess/setName", with_op(json!({ "name": "Third" }), 1), Some(1))).await;
         assert!(matches!(conflict, Err(CoreError::OpIdConflict { .. })));
@@ -366,14 +366,19 @@ impl RemoteAccessService {
     async fn set_enabled(&self, req: &CoreRequest) -> Result<Reply, CoreError> {
         let params: RemoteAccessSetEnabledParams = decode(req)?;
         self.ops
-            .run(req, None, || async { view(self.runtime.set_enabled(params.enabled).await.map_err(refused)?) }, || async { view(self.runtime.settings()) })
+            .run(
+                req,
+                None,
+                || async { view(self.runtime.set_enabled(params.enabled).await.map_err(refused)?) },
+                || async { view(self.runtime.settings().await) },
+            )
             .await
     }
 
     async fn set_name(&self, req: &CoreRequest) -> Result<Reply, CoreError> {
         let params: RemoteAccessSetNameParams = decode(req)?;
         self.ops
-            .run(req, None, || async { view(self.runtime.set_name(&params.name).await.map_err(refused)?) }, || async { view(self.runtime.settings()) })
+            .run(req, None, || async { view(self.runtime.set_name(&params.name).await.map_err(refused)?) }, || async { view(self.runtime.settings().await) })
             .await
     }
 

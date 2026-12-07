@@ -59,7 +59,7 @@ async fn put(path: PathBuf, text: String) {
 }
 
 async fn get(path: PathBuf) -> Vec<u8> {
-    io().read_job(move |_| Ok(read_file(&path))).await.unwrap().unwrap()
+    io().read_job(move |lane| Ok(read_file(lane, &path))).await.unwrap().unwrap()
 }
 
 /// A composed service over a data directory holding copies of both tables stamped at `fetched_at` (or empty when `None`).

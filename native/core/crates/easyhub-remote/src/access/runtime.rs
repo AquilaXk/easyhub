@@ -16,7 +16,7 @@ use easyhub_rt::{CancellationToken, DurabilityIo, InLane, LaneToken};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::settings::{AccessSettings, SettingsView};
+use super::settings::{AccessSettings, SettingsSnapshot, SettingsView};
 use crate::bridge::{Bridge, Dialer, Frame, PhoneSink, ToPhone};
 use crate::clients::{ClaimBindings, ClaimRequest, ClaimStep, ClientTable, ReadyContext, Received, challenge_flags, parse_client_list, revoke_payload};
 use crate::e2ee::{Sealed, ServerIdentity};
@@ -301,6 +301,7 @@ struct State {
 struct Inner {
     cfg: RuntimeConfig,
     state: Mutex<State>,
+    last_settings: Mutex<Option<SettingsSnapshot>>,
     roster: tokio::sync::OnceCell<Arc<Mutex<Roster>>>,
     /// Starts, rotations and stops run one at a time; a permit is held across the relay dial.
     gate: tokio::sync::Semaphore,
@@ -668,13 +669,37 @@ fn registered_at_ms() -> u64 {
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
+
+fn apply_aliases(rows: Vec<ClientInfo>, aliases: &BTreeMap<String, String>) -> Vec<Value> {
+    rows.into_iter()
+        .map(|row| {
+            let alias = aliases.get(&row.id).cloned();
+            let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
+            if let (Some(alias), Some(map)) = (alias, value.as_object_mut()) {
+                map.insert("alias".into(), Value::String(alias));
+            }
+            value
+        })
+        .collect()
+}
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
 
-    fn host_name(&self) -> String {
-        easyhub_js::slice_utf16(&self.cfg.settings.read().name, HOST_NAME_MAX)
+    async fn settings_snapshot(&self) -> SettingsSnapshot {
+        let settings = self.cfg.settings.clone();
+        match self.durable(move |lane| settings.snapshot(lane)).await {
+            Ok(snap) => {
+                *lock(&self.last_settings) = Some(snap.clone());
+                snap
+            }
+            Err(_) => lock(&self.last_settings).clone().unwrap_or_else(|| self.cfg.settings.fallback_snapshot()),
+        }
+    }
+
+    async fn host_name(&self) -> String {
+        easyhub_js::slice_utf16(&self.settings_snapshot().await.view.name, HOST_NAME_MAX)
     }
 
     /// Waits for the one place in a start, rotation or stop.
@@ -715,26 +740,24 @@ impl Inner {
         self.durable(move |lane| job(&mut lock(&roster), lane)).await
     }
 
-    /// Publishes the whole `remote` section from the current state.
-    fn refresh(&self) {
+    /// Publishes the whole `remote` section from the current state and `snap`.
+    fn publish_section(&self, snap: &SettingsSnapshot) {
         let (running, connected, claims, live, online) = {
             let state = self.state();
             let now = now_ms();
             let claims: Vec<Value> = state.pending_claims.values().filter(|p| p.request.expires_at > now).map(|p| claim_value(&p.request)).collect();
             (state.live.is_some(), state.connected && state.listed, claims, state.live.clone(), state.online.clone())
         };
-        let settings = self.cfg.settings.read();
         let (clients, controller_keys, owed_keys) = match self.roster.get() {
             Some(roster) => {
                 let roster = lock(roster);
                 let rows = roster.list().into_iter().map(|row| ClientInfo { online: online.contains(&row.id), ..row }).collect();
-                (self.with_aliases(rows), roster.controller_keys(), roster.owed_access())
+                (apply_aliases(rows, &snap.aliases), roster.controller_keys(), roster.owed_access())
             }
             None => (Vec::new(), Vec::new(), OwedAccess { keys: Vec::new(), unknown: 0 }),
         };
-        let info = self.info(&settings, running, connected, live.as_deref(), &clients);
-        let settings_value = serde_json::to_value(&settings).unwrap_or(Value::Null);
-        let disabled = self.cfg.settings.disabled();
+        let info = self.info(&snap.view, running, connected, live.as_deref(), &clients);
+        let settings_value = serde_json::to_value(&snap.view).unwrap_or(Value::Null);
         let push_registered = self.native_push_clients();
         self.cfg.section.update(|value| {
             value.push_registered = push_registered;
@@ -744,8 +767,20 @@ impl Inner {
             value.clients = clients;
             value.controller_keys = controller_keys;
             value.owed_keys = owed_keys;
-            value.disabled = disabled;
+            value.disabled = snap.disabled;
         });
+    }
+
+    /// Publishes the whole `remote` section from the current state, reading settings on the durability lane.
+    async fn refresh(&self) {
+        let snap = self.settings_snapshot().await;
+        self.publish_section(&snap);
+    }
+
+    /// Synchronous section publish for `suspend()` using the last settings snapshot read on the lane.
+    fn refresh_cached(&self) {
+        let snap = lock(&self.last_settings).clone().unwrap_or_else(|| self.cfg.settings.fallback_snapshot());
+        self.publish_section(&snap);
     }
 
     /// The clients with a native push registration, sorted.
@@ -757,18 +792,9 @@ impl Inner {
         ids
     }
 
-    fn with_aliases(&self, rows: Vec<ClientInfo>) -> Vec<Value> {
-        let aliases = self.cfg.settings.device_aliases();
-        rows.into_iter()
-            .map(|row| {
-                let alias = aliases.get(&row.id).cloned();
-                let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
-                if let (Some(alias), Some(map)) = (alias, value.as_object_mut()) {
-                    map.insert("alias".into(), Value::String(alias));
-                }
-                value
-            })
-            .collect()
+    async fn with_aliases(&self, rows: Vec<ClientInfo>) -> Vec<Value> {
+        let aliases = self.settings_snapshot().await.aliases;
+        apply_aliases(rows, &aliases)
     }
 
     /// Today's descriptor: the relay's client URL and token plus the paired devices, `null` while
@@ -845,6 +871,7 @@ impl RemoteRuntime {
                     retry_cancel: None,
                     handshake_timeout: HANDSHAKE_TIMEOUT,
                 }),
+                last_settings: Mutex::new(None),
                 roster: tokio::sync::OnceCell::new(),
                 gate: tokio::sync::Semaphore::new(1),
                 device_drain: tokio::sync::Semaphore::new(1),
@@ -920,8 +947,8 @@ impl RemoteRuntime {
         self.inner.bridge.set_target(dialer);
     }
 
-    pub fn settings(&self) -> SettingsView {
-        self.inner.cfg.settings.read()
+    pub async fn settings(&self) -> SettingsView {
+        self.inner.settings_snapshot().await.view
     }
 
     /// Asks the relay for the client list when the leg is open and has not answered one yet. A state read can retry a
@@ -943,7 +970,7 @@ impl RemoteRuntime {
     /// Loads the roster and publishes the section (the first publish of real state).
     pub async fn prepare(&self) -> Result<(), RemoteError> {
         self.inner.roster().await?;
-        self.inner.refresh();
+        self.inner.refresh().await;
         Ok(())
     }
 
@@ -963,24 +990,26 @@ impl RemoteRuntime {
             }
             return Ok(());
         }
-        if inner.cfg.settings.disabled() {
+        let snap = inner.settings_snapshot().await;
+        if snap.disabled {
             return Ok(());
         }
         let Some(relay_url) = inner.cfg.relay_url.clone() else { return Ok(()) };
         if explicit {
             self.activate().await?;
-        } else if !inner.cfg.settings.read().enabled {
+        } else if !snap.view.enabled {
             return Ok(());
         }
         match self.bring_up(relay_url).await {
             Ok(()) => {
-                let mut state = inner.state();
-                state.retry = Duration::ZERO;
-                if let Some(cancel) = state.retry_cancel.take() {
-                    cancel.cancel();
+                {
+                    let mut state = inner.state();
+                    state.retry = Duration::ZERO;
+                    if let Some(cancel) = state.retry_cancel.take() {
+                        cancel.cancel();
+                    }
                 }
-                drop(state);
-                inner.refresh();
+                inner.refresh().await;
                 Ok(())
             }
             Err(error) => {
@@ -993,7 +1022,7 @@ impl RemoteRuntime {
 
     async fn activate(&self) -> Result<(), RemoteError> {
         let settings = self.inner.cfg.settings.clone();
-        self.inner.durable(move |_| settings.activate()).await?.map_err(|e| RemoteError::Failed(e.to_string()))
+        self.inner.durable(move |lane| settings.activate(lane)).await?.map_err(|e| RemoteError::Failed(e.to_string()))
     }
 
     /// A damaged revocation record may have lost a revocation, and no older copy proves it did
@@ -1032,7 +1061,7 @@ impl RemoteRuntime {
             })
             .await??;
         // Rotating while off will not start a leg, so no later relay event will publish the empty roster.
-        self.inner.refresh();
+        self.inner.refresh().await;
         self.inner.cfg.events.owed_access_changed();
         Ok(())
     }
@@ -1109,7 +1138,7 @@ impl RemoteRuntime {
         }
         self.inner.cfg.events.relay_closed();
         self.close_leg();
-        self.inner.refresh();
+        self.inner.refresh().await;
         Ok(())
     }
 
@@ -1170,35 +1199,36 @@ impl RemoteRuntime {
 
     pub async fn set_enabled(&self, enabled: bool) -> Result<SettingsView, RemoteError> {
         let settings = self.inner.cfg.settings.clone();
-        self.inner.durable(move |_| settings.set_enabled(enabled)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
+        self.inner.durable(move |lane| settings.set_enabled(lane, enabled)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
         if enabled {
             self.start(true).await?;
         } else {
             self.stop().await?;
         }
-        self.inner.refresh();
-        Ok(self.inner.cfg.settings.read())
+        let snap = self.inner.settings_snapshot().await;
+        self.inner.publish_section(&snap);
+        Ok(snap.view)
     }
 
     pub async fn set_name(&self, name: &str) -> Result<SettingsView, RemoteError> {
         let settings = self.inner.cfg.settings.clone();
         let name = name.to_owned();
-        let view = self.inner.durable(move |_| settings.set_name(&name)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
-        self.push_name();
-        self.inner.refresh();
+        let view = self.inner.durable(move |lane| settings.set_name(lane, &name)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
+        self.push_name().await;
+        self.inner.refresh().await;
         Ok(view)
     }
 
     pub async fn set_client_alias(&self, client_id: &str, alias: &str) -> Result<(), RemoteError> {
         let settings = self.inner.cfg.settings.clone();
         let (id, alias) = (client_id.to_owned(), alias.to_owned());
-        self.inner.durable(move |_| settings.set_device_alias(&id, &alias)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
-        self.inner.refresh();
+        self.inner.durable(move |lane| settings.set_device_alias(lane, &id, &alias)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
+        self.inner.refresh().await;
         Ok(())
     }
 
-    pub fn push_name(&self) {
-        let name = self.inner.host_name();
+    pub async fn push_name(&self) {
+        let name = self.inner.host_name().await;
         self.inner.cfg.link.send(&json!({ "type": "desktop-name", "name": name }));
     }
 
@@ -1224,11 +1254,11 @@ impl RemoteRuntime {
         let remembered = listed.clone();
         self.inner.with_roster(move |roster, lane| roster.remember(lane, &remembered)).await??;
         // The section names the devices the relay just listed (a publish only when something changed).
-        self.inner.refresh();
+        self.inner.refresh().await;
         let roster = self.inner.roster().await?;
         let pending = lock(&roster).pending();
         let marked = listed.into_iter().map(|row| ClientInfo { pending_removal: pending.contains(&row.id), ..row }).collect();
-        Ok(self.inner.with_aliases(marked))
+        Ok(self.inner.with_aliases(marked).await)
     }
 
     async fn remember_clients(&self) -> Result<(), RemoteError> {
@@ -1237,11 +1267,15 @@ impl RemoteRuntime {
 
     /// Today's descriptor: `null` while the relay cannot be asked.
     pub async fn descriptor(&self) -> Result<Value, RemoteError> {
-        let settings = self.inner.cfg.settings.read();
+        let snap = self.inner.settings_snapshot().await;
         if self.inner.state().live.is_none() {
             let roster = self.inner.roster().await?;
-            let clients = self.inner.with_aliases(lock(&roster).list());
-            return Ok(if settings.enabled { Value::Null } else { json!({ "relay": { "clientUrl": "", "token": "", "clients": clients }, "enabled": false }) });
+            let clients = apply_aliases(lock(&roster).list(), &snap.aliases);
+            return Ok(if snap.view.enabled {
+                Value::Null
+            } else {
+                json!({ "relay": { "clientUrl": "", "token": "", "clients": clients }, "enabled": false })
+            });
         }
         let Ok(clients) = self.list_clients().await else { return Ok(Value::Null) };
         let live = self.inner.live()?;
@@ -1249,7 +1283,7 @@ impl RemoteRuntime {
             let state = self.inner.state();
             state.connected && state.listed
         };
-        let info = self.inner.info(&settings, true, answering, Some(&live), &clients);
+        let info = self.inner.info(&snap.view, true, answering, Some(&live), &clients);
         Ok(info)
     }
 
@@ -1275,7 +1309,7 @@ impl RemoteRuntime {
         startup: impl std::future::Future<Output = Result<(), RemoteError>>,
     ) -> Result<Value, RemoteError> {
         let owner = owner.ok_or_else(|| RemoteError::Invalid("A pairing view needs a connection.".into()))?;
-        let host = self.inner.host_name();
+        let host = self.inner.host_name().await;
         if action == "release" {
             self.inner.pair_effects_call(|code, fx| code.release(fx, owner.id));
             return Ok(Value::Null);
@@ -1312,20 +1346,20 @@ impl RemoteRuntime {
         let id = client_id.to_owned();
         if self.inner.state().live.is_none() {
             // Off: forget it now, tell the relay on the next enable.
-            if !self.inner.cfg.settings.disabled() {
+            if !self.inner.settings_snapshot().await.disabled {
                 return Ok(Value::Null);
             }
             let queued = id.clone();
             self.inner.with_roster(move |roster, lane| roster.queue_revoke(lane, &queued)).await??;
             self.inner.cfg.events.owed_access_changed();
-            self.inner.refresh();
+            self.inner.refresh().await;
             return self.descriptor().await;
         }
         let queued = id.clone();
         let recorded = self.inner.with_roster(move |roster, lane| roster.queue_revoke(lane, &queued).map(|()| roster.revocation(&queued))).await;
         self.drop_credential(client_id);
         // A queued removal is already in force, even if the relay never answers.
-        self.inner.refresh();
+        self.inner.refresh().await;
         let sent = self.control("revoke-client", revoke_payload(client_id)).await;
         self.inner.cfg.events.owed_access_changed();
         if let (Ok(Ok(Some(revocation))), Ok(_)) = (&recorded, &sent) {
@@ -1336,7 +1370,7 @@ impl RemoteRuntime {
             self.forget_device(client_id).await;
         }
         sent?;
-        self.inner.refresh();
+        self.inner.refresh().await;
         self.descriptor().await
     }
 
@@ -1397,7 +1431,7 @@ impl RemoteRuntime {
                     let _ = self.inner.with_roster(move |roster, lane| roster.applied(lane, &applied, revocation)).await;
                 }
             }
-            self.inner.refresh();
+            self.inner.refresh().await;
             return;
         }
     }
@@ -1419,7 +1453,7 @@ impl RemoteRuntime {
         self.inner.ice.invalidate();
         self.inner.media_lane.destroy_all();
         self.close_leg();
-        self.inner.refresh();
+        self.inner.refresh_cached();
     }
 
     // ---- claims ---------------------------------------------------------------------------
@@ -1447,11 +1481,11 @@ impl RemoteRuntime {
             let _ = self.inner.with_roster(move |roster, lane| roster.repaired(lane, &client)).await;
         }
         self.inner.cfg.link.send(&answer);
-        self.inner.refresh();
+        self.inner.refresh().await;
         Ok(true)
     }
 
-    fn open_claim(&self, request: ClaimRequest) {
+    async fn open_claim(&self, request: ClaimRequest) {
         let now = now_ms();
         let expires_at = request.expires_at.min(now + CLAIM_TIMEOUT_MS);
         let request = ClaimRequest { expires_at, ..request };
@@ -1477,7 +1511,7 @@ impl RemoteRuntime {
                 () = easyhub_rt::time::sleep(wait) => { let _ = runtime.resolve_claim(&claim_id, false).await; }
             }
         });
-        self.inner.refresh();
+        self.inner.refresh().await;
     }
 
     // ---- controller keys ------------------------------------------------------------------
@@ -1497,7 +1531,7 @@ impl RemoteRuntime {
         let (id, key) = (credential_id.to_owned(), public_key.to_owned());
         self.inner.with_roster(move |roster, lane| roster.set_controller_key(lane, &id, &key)).await??;
         self.inner.cfg.events.controller_key_delivered(public_key);
-        self.inner.refresh();
+        self.inner.refresh().await;
         Ok(true)
     }
 
@@ -1516,7 +1550,7 @@ impl RemoteRuntime {
     /// The desktop app took these over durably.
     pub async fn settle_owed(&self, keys: Vec<String>, unknown: u64) -> Result<(), RemoteError> {
         self.inner.with_roster(move |roster, lane| roster.settle_owed_access(lane, &keys, unknown)).await??;
-        self.inner.refresh();
+        self.inner.refresh().await;
         Ok(())
     }
 
@@ -1554,7 +1588,7 @@ impl RemoteRuntime {
             row.as_ref().ok().and_then(|row| bind_envelope(row, &state.caps))
         };
         let row = row.map_err(|e| RemoteError::Invalid(e.to_string()))?;
-        self.inner.refresh();
+        self.inner.refresh().await;
         if let Some(envelope) = envelope {
             self.inner.cfg.link.send(&envelope);
         }
@@ -1567,7 +1601,7 @@ impl RemoteRuntime {
         let (id, token) = (client_id.to_owned(), token.map(str::to_owned));
         let removed = self.inner.durable(move |lane| lock(&store).remove(lane, &id, token.as_deref())).await?;
         let removed = removed?;
-        self.inner.refresh();
+        self.inner.refresh().await;
         for row in &removed {
             self.inner.cfg.link.send(&unbind_envelope(row));
         }
@@ -1797,7 +1831,7 @@ impl RemoteRuntime {
             };
             match event {
                 LegEvent::Open => self.on_open(&live).await,
-                LegEvent::Lost { .. } => self.on_lost(&live),
+                LegEvent::Lost { .. } => self.on_lost(&live).await,
                 LegEvent::Raw(_) => {}
                 LegEvent::Inbound(inbound) => self.on_inbound(&live, inbound).await,
             }
@@ -1805,7 +1839,7 @@ impl RemoteRuntime {
     }
 
     async fn on_open(&self, live: &Arc<Live>) {
-        let name = self.inner.host_name();
+        let name = self.inner.host_name().await;
         {
             let mut state = self.inner.state();
             // Nothing the previous leg declared survives into this one.
@@ -1825,7 +1859,7 @@ impl RemoteRuntime {
         // A fresh leg holds no code of ours: ask for a new one if the screen is open.
         let now = now_ms();
         self.inner.pair_effects_call(|code, fx| code.on_connected(fx, &name, now));
-        self.inner.refresh();
+        self.inner.refresh().await;
         let runtime = self.clone();
         let cancel = live.cancel.clone();
         // The receive loop must remain free to settle these requests. Draining already lists when there
@@ -1870,7 +1904,7 @@ impl RemoteRuntime {
         }
     }
 
-    fn on_lost(&self, live: &Arc<Live>) {
+    async fn on_lost(&self, live: &Arc<Live>) {
         lock(&live.connection).cancel();
         let peers = {
             let mut state = self.inner.state();
@@ -1886,7 +1920,7 @@ impl RemoteRuntime {
         for (peer, generation) in peers {
             self.inner.cfg.registry.detach_peer_in(generation, &peer);
         }
-        self.inner.refresh();
+        self.inner.refresh().await;
     }
 
     async fn on_inbound(&self, live: &Arc<Live>, inbound: Inbound) {
@@ -1929,9 +1963,9 @@ impl RemoteRuntime {
                             pending.cancel.cancel();
                         }
                         self.inner.cfg.link.send(&deny);
-                        self.inner.refresh();
+                        self.inner.refresh().await;
                     }
-                    ClaimStep::Ask(request) => self.open_claim(request),
+                    ClaimStep::Ask(request) => self.open_claim(request).await,
                 }
             }
             Inbound::ClientOpen { client_id, credential_id } => self.on_client_open(&client_id, &credential_id).await,
@@ -2084,7 +2118,7 @@ impl RemoteRuntime {
     }
 
     async fn on_frame(&self, live: &Arc<Live>, client_id: &str, payload: Payload) {
-        let host = self.inner.host_name();
+        let host = self.inner.host_name().await;
         let routing = Map::new();
         // The open this frame is for is fixed with the frame: everything done for it below belongs to that open.
         let (received, generation) = {
@@ -2155,7 +2189,7 @@ impl RemoteRuntime {
             Err(_) => None,
         };
         let browser = row.as_ref().map(|row| row.browser.clone()).unwrap_or_default();
-        let alias = self.inner.cfg.settings.device_aliases().get(&credential).cloned().unwrap_or_default();
+        let alias = self.inner.settings_snapshot().await.aliases.get(&credential).cloned().unwrap_or_default();
         let listed = row.map(|row| easyhub_js::slice_utf16(easyhub_js::js_trim(&row.name), 80)).unwrap_or_default();
         let name = if !alias.is_empty() { alias } else { listed };
         let device = if name.is_empty() { crate::registry::DEFAULT_DEVICE_NAME } else { &name };

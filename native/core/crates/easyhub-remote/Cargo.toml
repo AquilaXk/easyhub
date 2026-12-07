@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+easyhub-fsio = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-app-server-transport = { workspace = true }
 easyhub-app-protocol = { workspace = true }

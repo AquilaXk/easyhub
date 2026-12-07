@@ -195,23 +195,22 @@ pub fn launcher_dir(runtime: &SkillRuntime, data_dir: &Path) -> PathBuf {
 }
 
 /// Writes (atomically) or refreshes the launchers and returns their directory.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job (InLane proof)")]
-pub fn ensure_launcher_dir(_lane: &InLane<DurabilityIo>, runtime: &SkillRuntime, data_dir: &Path) -> std::io::Result<PathBuf> {
+pub fn ensure_launcher_dir(lane: &InLane<DurabilityIo>, runtime: &SkillRuntime, data_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = launcher_dir(runtime, data_dir);
-    std::fs::create_dir_all(&dir)?;
+    easyhub_fsio::create_dir_all(lane, &dir)?;
     for (name, content) in launcher_files(runtime) {
         let target = dir.join(&name);
-        if std::fs::read_to_string(&target).is_ok_and(|current| current == content) {
+        if easyhub_fsio::read_to_string(lane, &target).is_ok_and(|current| current == content) {
             continue;
         }
         let staging = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&staging, &content)?;
+        easyhub_fsio::write(lane, &staging, &content)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))?;
+            easyhub_fsio::set_permissions(lane, &staging, std::fs::Permissions::from_mode(0o700))?;
         }
-        std::fs::rename(&staging, &target)?;
+        easyhub_fsio::rename(lane, &staging, &target)?;
     }
     Ok(dir)
 }

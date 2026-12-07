@@ -559,7 +559,6 @@ impl SkillsService {
 
 /// `mkdirSync` and the first write of a new skill; a `SKILL.md` that holds no data (empty, NUL
 /// filled by a crash) is no skill, so creating over it is allowed.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
 fn write_new_skill(
     lane: &InLane<MaintenanceIo>,
     dir: &Path,
@@ -569,12 +568,12 @@ fn write_new_skill(
     when_to_use: &str,
     body: &str,
 ) -> Result<(), Failure> {
-    if let Ok(existing) = std::fs::read(file_path)
+    if let Ok(existing) = easyhub_fsio::read(lane, file_path)
         && !easyhub_statefile::holds_no_data(&existing)
     {
         return Err(format!("skill already exists: {name}"));
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    easyhub_fsio::create_dir_all(lane, dir).map_err(|e| e.to_string())?;
     let text = create_document(&Fields { name, description, when_to_use }, body).map_err(|e| e.to_string())?;
     write_skill_file(lane, file_path, &text)
 }
@@ -592,7 +591,6 @@ enum Rewrite {
 
 /// The file work of a save: rename the skill's folder when its name changed and write the new
 /// document, undoing the rename when the write fails.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
 fn rewrite_skill(
     lane: &InLane<MaintenanceIo>,
     file_path: &Path,
@@ -607,10 +605,10 @@ fn rewrite_skill(
         return Err(format!("skill folder does not match its name: {original}"));
     }
     let next_dir = current_dir.parent().unwrap_or(Path::new("")).join(name);
-    if next_dir != current_dir && next_dir.exists() {
+    if next_dir != current_dir && easyhub_fsio::exists(lane, &next_dir).unwrap_or(false) {
         return Err(format!("skill folder already exists: {name}"));
     }
-    let source = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
+    let source = easyhub_fsio::read_to_string(lane, file_path).map_err(|e| e.to_string())?;
     let parsed = parse_document(&source).map_err(|e| e.to_string())?;
     if name == original && description == parsed.description && when_to_use == parsed.when_to_use && js_trim(body) == js_trim(&parsed.body) {
         return Ok(Rewrite::Unchanged);
@@ -620,23 +618,21 @@ fn rewrite_skill(
         write_skill_file(lane, file_path, &updated)?;
         return Ok(Rewrite::Written(file_path.to_path_buf()));
     }
-    std::fs::rename(&current_dir, &next_dir).map_err(|e| e.to_string())?;
+    easyhub_fsio::rename(lane, &current_dir, &next_dir).map_err(|e| e.to_string())?;
     let new_path = next_dir.join("SKILL.md");
     if let Err(error) = write_skill_file(lane, &new_path, &updated) {
-        std::fs::rename(&next_dir, &current_dir).map_err(|e| e.to_string())?;
+        easyhub_fsio::rename(lane, &next_dir, &current_dir).map_err(|e| e.to_string())?;
         return Err(error);
     }
     Ok(Rewrite::Written(new_path))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-fn is_directory(_lane: &InLane<MaintenanceIo>, path: &Path) -> bool {
-    path.is_dir()
+fn is_directory(lane: &InLane<MaintenanceIo>, path: &Path) -> bool {
+    easyhub_fsio::is_dir(lane, path)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-fn remove_dir(_lane: &InLane<MaintenanceIo>, dir: &Path) -> Result<(), Failure> {
-    match std::fs::remove_dir_all(dir) {
+fn remove_dir(lane: &InLane<MaintenanceIo>, dir: &Path) -> Result<(), Failure> {
+    match easyhub_fsio::remove_dir_all(lane, dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
     }

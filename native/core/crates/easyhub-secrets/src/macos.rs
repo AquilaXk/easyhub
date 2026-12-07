@@ -32,7 +32,7 @@ impl KeychainStore {
 impl SecretStore for KeychainStore {
     async fn get(&self, account: &str) -> Result<Option<String>, SecretError> {
         let account = account.to_owned();
-        on_lane(self.io, move || {
+        on_lane(self.io, move |_| {
             #[cfg(feature = "count-work")]
             crate::work::secret_read();
             match get_generic_password(SERVICE, &account) {
@@ -48,7 +48,7 @@ impl SecretStore for KeychainStore {
 
     async fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
         let (account, value) = (account.to_owned(), value.to_owned());
-        on_lane(self.io, move || {
+        on_lane(self.io, move |_| {
             set_generic_password(SERVICE, &account, value.as_bytes()).map_err(|error| SecretError::new(format!("[keychain] security set failed: {error}")))
         })
         .await?
@@ -56,7 +56,7 @@ impl SecretStore for KeychainStore {
 
     async fn delete(&self, account: &str) -> Result<(), SecretError> {
         let account = account.to_owned();
-        on_lane(self.io, move || match delete_generic_password(SERVICE, &account) {
+        on_lane(self.io, move |_| match delete_generic_password(SERVICE, &account) {
             Ok(()) => Ok(()),
             // Exit 44 is errSecItemNotFound: nothing stored, so nothing to delete.
             Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),

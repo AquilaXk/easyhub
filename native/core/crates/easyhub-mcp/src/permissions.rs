@@ -235,7 +235,7 @@ struct Stamped<T> {
 impl<T> Stamped<T> {
     /// The file at `path` read now, stamped before the read: a save meanwhile moves the stamp.
     fn of(lane: &InLane<MaintenanceIo>, path: PathBuf, read: impl FnOnce(&InLane<MaintenanceIo>, &Path) -> T) -> Self {
-        let stamp = stamp(&path);
+        let stamp = stamp(lane, &path);
         let value = read(lane, &path);
         Self { path, stamp, value }
     }
@@ -250,7 +250,7 @@ fn reread<T>(
     previous: Option<&Stamped<T>>,
     read: impl FnOnce(&InLane<MaintenanceIo>, &Path) -> T,
 ) -> Option<Stamped<T>> {
-    let current = previous.is_some_and(|previous| previous.path == path && previous.stamp.is_ok() && previous.stamp == stamp(&path));
+    let current = previous.is_some_and(|previous| previous.path == path && previous.stamp.is_ok() && previous.stamp == stamp(lane, &path));
     (!current).then(|| Stamped::of(lane, path, read))
 }
 
@@ -303,9 +303,8 @@ fn lone_policy(manifest: &Value) -> Result<Loaded, String> {
     })
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a lane job (InLane proof)")]
-fn is_present<L: WriteLane>(_lane: &InLane<L>, path: &Path) -> bool {
-    path.exists()
+fn is_present<L: WriteLane>(lane: &InLane<L>, path: &Path) -> bool {
+    easyhub_fsio::exists(lane, path).unwrap_or(false)
 }
 
 /// Node `readJson` over a policy file: no file (or a path through a file) is `absent`; a file
@@ -415,18 +414,20 @@ pub fn read_projects<L: WriteLane>(lane: &InLane<L>, path: &Path) -> Projects {
 }
 
 /// The folder of agent `id`'s definition. Mixy (`lead`) lives in her identity folder.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-fn agent_dir(data_dir: &Path, id: &str, store: &BotStore) -> PathBuf {
+fn agent_dir<P: easyhub_fsio::ReadProof>(lane: &P, data_dir: &Path, id: &str, store: &BotStore) -> PathBuf {
     if id == MIXY_AGENT_ID {
         return if store.active { data_dir.join("bots").join(MIXY_BOT_ID) } else { data_dir.join("agents").join("lead") };
     }
-    let is_store_bot = store.active && id != MIXY_BOT_ID && !id.starts_with('.') && (data_dir.join("bots").join(id).exists() || store.bots.contains(id));
+    let is_store_bot = store.active
+        && id != MIXY_BOT_ID
+        && !id.starts_with('.')
+        && (easyhub_fsio::exists(lane, data_dir.join("bots").join(id)).unwrap_or(false) || store.bots.contains(id));
     if is_store_bot { data_dir.join("bots").join(id) } else { data_dir.join("agents").join(id) }
 }
 
 /// The `agent.json` that holds agent `id`'s connector policy.
-fn agent_policy_path(data_dir: &Path, id: &str, store: &BotStore) -> PathBuf {
-    agent_dir(data_dir, id, store).join("agent.json")
+fn agent_policy_path<P: easyhub_fsio::ReadProof>(lane: &P, data_dir: &Path, id: &str, store: &BotStore) -> PathBuf {
+    agent_dir(lane, data_dir, id, store).join("agent.json")
 }
 
 struct BotStore {
@@ -434,9 +435,8 @@ struct BotStore {
     bots: BTreeSet<String>,
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-fn bot_store(data_dir: &Path) -> BotStore {
-    let manifest = std::fs::read_to_string(data_dir.join("bots").join("migration.json"))
+fn bot_store<P: easyhub_fsio::ReadProof>(lane: &P, data_dir: &Path) -> BotStore {
+    let manifest = easyhub_fsio::read_to_string(lane, data_dir.join("bots").join("migration.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(|m| m.get("version") == Some(&Value::from(1)));
@@ -450,12 +450,11 @@ fn valid_agent_id(id: &str) -> bool {
 
 /// Every policy file read now; the merge record only when a policy reached through a link needs it, `previous`'s read of
 /// it kept while it is unchanged.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
 fn load_snapshot(lane: &InLane<MaintenanceIo>, data_dir: &Path, previous: &Snapshot) -> Snapshot {
-    let store = bot_store(data_dir);
+    let store = bot_store(lane, data_dir);
     let mut ids: BTreeSet<String> = BTreeSet::from([MIXY_AGENT_ID.to_owned()]);
     for folder in ["agents", "bots"] {
-        for entry in std::fs::read_dir(data_dir.join(folder)).into_iter().flatten().flatten() {
+        for entry in easyhub_fsio::read_dir(lane, data_dir.join(folder)).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if valid_agent_id(&name) && name != MIXY_BOT_ID && name != "lead" {
                 ids.insert(name);
@@ -465,7 +464,7 @@ fn load_snapshot(lane: &InLane<MaintenanceIo>, data_dir: &Path, previous: &Snaps
     let agents: HashMap<String, Stamped<PolicyRead<Loaded>>> = ids
         .into_iter()
         .map(|id| {
-            let read = Stamped::of(lane, agent_policy_path(data_dir, &id, &store), |lane, path| read_agent_policy(lane, data_dir, path));
+            let read = Stamped::of(lane, agent_policy_path(lane, data_dir, &id, &store), |lane, path| read_agent_policy(lane, data_dir, path));
             (id, read)
         })
         .collect();
@@ -565,7 +564,7 @@ impl ConnectorPolicy {
         let (data_dir, agent, current) = (self.data_dir.clone(), agent.to_owned(), self.snapshot.load_full());
         let Ok(job) = self.io.maintenance.submit(&CancellationToken::new(), move |lane| {
             let own = if valid_agent_id(&agent) {
-                let path = agent_policy_path(&data_dir, &agent, &bot_store(&data_dir));
+                let path = agent_policy_path(lane, &data_dir, &agent, &bot_store(lane, &data_dir));
                 reread(lane, path, current.agents.get(&agent), |lane, path| read_agent_policy(lane, &data_dir, path)).map(|read| (agent.clone(), read))
             } else {
                 None
@@ -696,11 +695,10 @@ impl ConnectorPolicy {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job (InLane proof)")]
 fn write_agent_permission(lane: &InLane<DurabilityIo>, data_dir: &Path, agent: &str, group: &str, tool: &str, permission: Permission) -> bool {
-    let store = bot_store(data_dir);
-    let path = agent_policy_path(data_dir, agent, &store);
-    let mut manifest: Map<String, Value> = match std::fs::read_to_string(&path) {
+    let store = bot_store(lane, data_dir);
+    let path = agent_policy_path(lane, data_dir, agent, &store);
+    let mut manifest: Map<String, Value> = match easyhub_fsio::read_to_string(lane, &path) {
         Ok(text) => match easyhub_statefile::parse_json_text(text.as_bytes()) {
             Ok(Value::Object(map)) => map,
             _ => return false,

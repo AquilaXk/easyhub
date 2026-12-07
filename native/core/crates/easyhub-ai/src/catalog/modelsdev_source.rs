@@ -147,8 +147,8 @@ impl ModelsDevSource {
         let job = self
             .io
             .read
-            .submit(&CancellationToken::new(), move |_| {
-                let bytes = read_file(&path)?;
+            .submit(&CancellationToken::new(), move |lane| {
+                let bytes = read_file(lane, &path)?;
                 let file: CacheFile<'_> = serde_json::from_slice(&bytes).ok()?;
                 let layer = parse(file.data.get().as_bytes())?;
                 Some((Arc::new(layer), file.fetched_at))
@@ -265,9 +265,8 @@ impl ModelsDevSource {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "the body of a lane job")]
-pub(super) fn read_file(path: &std::path::Path) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+pub(super) fn read_file<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::path::Path) -> Option<Vec<u8>> {
+    easyhub_fsio::read(lane, path).ok()
 }
 
 #[cfg(test)]

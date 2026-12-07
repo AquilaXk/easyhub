@@ -25,6 +25,7 @@ required-features = ["test-support"]
 [dependencies]
 # `providers::file_text::inline_file_kind`: the one classifier of inline file kinds, which a resource blob is sorted by.
 easyhub-ai = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-protocol = { workspace = true }
 easyhub-core-api = { workspace = true }

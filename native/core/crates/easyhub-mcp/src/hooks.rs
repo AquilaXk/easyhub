@@ -172,11 +172,10 @@ fn clean_hook_id(value: &str) -> String {
 /// Projects the user approved to run executable handlers from their own `.easyhub/hooks.json`:
 /// `trustedProjects` (or `hooks.trustedProjects`) in `config.json` / `settings.json`. A
 /// malformed file contributes nothing: the project stays untrusted.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub fn read_trusted_projects(_lane: &InLane<MaintenanceIo>, data_dir: &Path) -> HashSet<String> {
+pub fn read_trusted_projects(lane: &InLane<MaintenanceIo>, data_dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     for name in ["config.json", "settings.json"] {
-        let Ok(text) = std::fs::read_to_string(data_dir.join(name)) else { continue };
+        let Ok(text) = easyhub_fsio::read_to_string(lane, data_dir.join(name)) else { continue };
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
         let list = parsed.get("trustedProjects").filter(|v| !v.is_null()).or_else(|| parsed.pointer("/hooks/trustedProjects"));
         for item in list.and_then(Value::as_array).into_iter().flatten() {
@@ -380,12 +379,11 @@ pub fn merge_events(target: &mut HookEvents, source: HookEvents) {
 
 /// Reads every applicable hooks file and merges the standard ones. Files that are missing or
 /// not standard are skipped; the report of each readable file is returned beside the events.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub fn load_catalog(_lane: &InLane<MaintenanceIo>, entries: &[HookConfigEntry]) -> (HookEvents, Vec<(PathBuf, ConfigReport)>) {
+pub fn load_catalog(lane: &InLane<MaintenanceIo>, entries: &[HookConfigEntry]) -> (HookEvents, Vec<(PathBuf, ConfigReport)>) {
     let mut events = HookEvents::new();
     let mut reports = Vec::new();
     for entry in entries {
-        let Ok(text) = std::fs::read_to_string(&entry.path) else { continue };
+        let Ok(text) = easyhub_fsio::read_to_string(lane, &entry.path) else { continue };
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
         let report = config_report(&parsed);
         if report.standard {

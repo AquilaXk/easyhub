@@ -334,29 +334,28 @@ impl super::key_pool::OwnKey for CustomOwnKey {
 }
 
 // The two readers below are bodies of lane jobs (`CredentialIo::read_job`).
-#[allow(clippy::disallowed_methods, reason = "body of a lane job")]
-fn read_text(path: &std::path::Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
+fn read_text<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::path::Path) -> std::io::Result<String> {
+    easyhub_fsio::read_to_string(lane, path)
 }
 
 /// [`read_text`] of a credential file (the gcloud login).
-fn read_credential_text(path: &std::path::Path) -> std::io::Result<String> {
+fn read_credential_text<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::path::Path) -> std::io::Result<String> {
     #[cfg(feature = "count-work")]
     crate::work::credential_read();
-    read_text(path)
+    read_text(lane, path)
 }
 
 /// The `project =` of the `[core]` section of the gcloud configuration `named`
 /// (else the active one, else `default`) under `dir`.
-fn read_gcloud_project(dir: &std::path::Path, named: String) -> Option<String> {
+fn read_gcloud_project<P: easyhub_fsio::ReadProof>(lane: &P, dir: &std::path::Path, named: String) -> Option<String> {
     let mut name = named;
     if name.is_empty() {
-        name = read_text(&dir.join("active_config")).map(|s| s.trim().to_owned()).unwrap_or_default();
+        name = read_text(lane, &dir.join("active_config")).map(|s| s.trim().to_owned()).unwrap_or_default();
     }
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
         name = "default".into();
     }
-    let raw = read_text(&dir.join("configurations").join(format!("config_{name}"))).ok()?;
+    let raw = read_text(lane, &dir.join("configurations").join(format!("config_{name}"))).ok()?;
     let mut section = String::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -1241,7 +1240,7 @@ impl DefaultProviderBuilder {
     async fn gcloud_config_project(&self) -> Option<String> {
         let dir = self.gcloud_dir();
         let named = self.env.env.var("CLOUDSDK_ACTIVE_CONFIG_NAME").map(|v| v.trim().to_owned()).unwrap_or_default();
-        self.env.io.read_job(move |_| Ok(read_gcloud_project(&dir, named))).await.ok().flatten().filter(|p| !p.is_empty())
+        self.env.io.read_job(move |lane| Ok(read_gcloud_project(lane, &dir, named))).await.ok().flatten().filter(|p| !p.is_empty())
     }
 
     /// `adcLocation` + `readAdcFile`: `GOOGLE_APPLICATION_CREDENTIALS`, when
@@ -1254,7 +1253,7 @@ impl DefaultProviderBuilder {
             None => self.gcloud_dir().join("application_default_credentials.json"),
         };
         let shown = path.display().to_string();
-        let read = self.env.io.read_job(move |_| read_credential_text(&path)).await;
+        let read = self.env.io.read_job(move |lane| read_credential_text(lane, &path)).await;
         match read {
             Ok(raw) => Ok(AdcRead::Found { raw, path: shown }),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {

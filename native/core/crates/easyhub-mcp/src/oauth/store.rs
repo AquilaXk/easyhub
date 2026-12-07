@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
+use easyhub_fsio::WriteProof;
 use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use easyhub_rt::LaneToken;
 use serde::Deserialize;
 use serde::Serialize;
@@ -19,8 +21,8 @@ use super::account::Identity;
 use super::account::can_force_account_choice;
 
 /// Runs a blocking closure on the durability lane.
-async fn on_lane<T: Send + 'static>(io: DurabilityIo, work: impl FnOnce() -> T + Send + 'static) -> Result<T, StoreError> {
-    let job = io.submit(&CancellationToken::new(), move |_lane| work()).map_err(|_| StoreError::new("the durability lane is full"))?;
+async fn on_lane<T: Send + 'static>(io: DurabilityIo, work: impl FnOnce(&InLane<DurabilityIo>) -> T + Send + 'static) -> Result<T, StoreError> {
+    let job = io.submit(&CancellationToken::new(), work).map_err(|_| StoreError::new("the durability lane is full"))?;
     job.await.map_err(|e| StoreError::new(format!("{e:?}")))
 }
 
@@ -29,31 +31,35 @@ pub const TOKENS_FLAG: &str = "+tokens";
 /// The identity of the installation whose data directory is `data_dir`, made on first use and kept in it. It names the
 /// installation's sign-ins in a secret store other installations share, so a copy of the directory that leaves this
 /// file out is another installation. `None`: the directory could not keep one.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one small file, read once while the daemon is composed")]
-pub fn installation_identity(data_dir: &std::path::Path) -> Option<String> {
+pub fn installation_identity<P: WriteProof>(lane: &P, data_dir: &std::path::Path) -> Option<String> {
     use std::io::Write;
     let path = data_dir.join("installation-id");
-    let kept = || std::fs::read_to_string(&path).ok().map(|text| text.trim().to_owned()).filter(|id| !id.is_empty());
+    let kept = || easyhub_fsio::read_to_string(lane, &path).ok().map(|text| text.trim().to_owned()).filter(|id| !id.is_empty());
     if let Some(id) = kept() {
         return Some(id);
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
-    std::fs::create_dir_all(data_dir).ok()?;
+    easyhub_fsio::create_dir_all(lane, data_dir).ok()?;
     // Written whole under another name and then given its own: the name never holds less than an identity, and a
     // name that exists is not replaced.
     let staged = data_dir.join(format!("installation-id.{id}.tmp"));
-    let written = std::fs::File::create(&staged).and_then(|mut file| {
+    let written = easyhub_fsio::File::create(lane, &staged).and_then(|mut file| {
         file.write_all(id.as_bytes())?;
-        file.sync_all()
+        file.sync_all(lane)
     });
-    let made = written.and_then(|()| std::fs::hard_link(&staged, &path));
-    let _ = std::fs::remove_file(&staged);
+    let made = written.and_then(|()| easyhub_fsio::hard_link(lane, &staged, &path));
+    let _ = easyhub_fsio::remove_file(lane, &staged);
     match made {
         Ok(()) => Some(id),
         // Another process of this installation made it first.
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => kept(),
         Err(_) => None,
     }
+}
+
+/// Runs [`installation_identity`] as a durability-lane job.
+pub async fn load_installation_identity(io: DurabilityIo, data_dir: PathBuf) -> Option<String> {
+    on_lane(io, move |lane| installation_identity(lane, &data_dir)).await.ok().flatten()
 }
 
 /// The revision marker: `deleted` when there is no entry, the revision, plus the tokens flag.
@@ -91,13 +97,12 @@ pub struct MarkerFiles {
     io: DurabilityIo,
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_atomic(dir: &std::path::Path, name: &str, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+fn write_atomic(lane: &InLane<DurabilityIo>, dir: &std::path::Path, name: &str, text: &str) -> std::io::Result<()> {
+    easyhub_fsio::create_dir_all(lane, dir)?;
     let tmp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+    easyhub_fsio::write(lane, &tmp, text)?;
+    easyhub_fsio::rename(lane, &tmp, dir.join(name)).inspect_err(|_| {
+        let _ = easyhub_fsio::remove_file(lane, &tmp);
     })
 }
 
@@ -108,11 +113,10 @@ impl MarkerFiles {
 
     pub async fn write_revision(&self, account: &str, revision: Option<&str>, has_tokens: bool) -> Result<(), StoreError> {
         let (dir, name, text) = (self.dir.clone(), format!("{account}.rev"), marker_of(revision, has_tokens));
-        on_lane(self.io, move || write_atomic(&dir, &name, &text)).await?.map_err(|e| StoreError::new(e.to_string()))
+        on_lane(self.io, move |lane| write_atomic(lane, &dir, &name, &text)).await?.map_err(|e| StoreError::new(e.to_string()))
     }
 
     /// Writes who the sign-in belongs to, or removes the file when signed out.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub async fn write_identity(&self, account: &str, identity: Option<(&Identity, Option<&str>)>) -> Result<(), StoreError> {
         let (dir, name) = (self.dir.clone(), format!("{account}.who"));
         let text = identity.map(|(who, authorization_endpoint)| {
@@ -123,21 +127,20 @@ impl MarkerFiles {
             })
             .unwrap_or_default()
         });
-        on_lane(self.io, move || match text {
-            Some(text) => write_atomic(&dir, &name, &text),
-            None => std::fs::remove_file(dir.join(&name)).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        on_lane(self.io, move |lane| match text {
+            Some(text) => write_atomic(lane, &dir, &name, &text),
+            None => easyhub_fsio::remove_file(lane, dir.join(&name)).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
         })
         .await?
         .map_err(|e| StoreError::new(e.to_string()))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     /// The marker's text; `Ok(None)` when it cannot be read (Node's `catch { return false }`
     /// in `hasStoredMcpOAuthTokens`), `Err` when the read job did not run, which says nothing
     /// about the file and must not read as "signed out".
     async fn read(&self, name: String) -> Result<Option<String>, StoreError> {
         let path = self.dir.join(name);
-        on_lane(self.io, move || std::fs::read_to_string(path).ok()).await
+        on_lane(self.io, move |lane| easyhub_fsio::read_to_string(lane, path).ok()).await
     }
 
     /// Whether tokens are stored for `account`, from the marker alone.
@@ -163,7 +166,6 @@ impl MarkerFiles {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "the test reads the directory it made")]
 mod tests {
     use super::installation_identity;
 
@@ -173,14 +175,14 @@ mod tests {
     fn every_start_of_a_new_installation_reads_the_one_whole_identity() {
         let dir = tempfile::tempdir().unwrap();
         let ids: Vec<Option<String>> = std::thread::scope(|scope| {
-            let starts: Vec<_> = (0..8).map(|_| scope.spawn(|| installation_identity(dir.path()))).collect();
+            let starts: Vec<_> = (0..8).map(|_| scope.spawn(|| installation_identity(&easyhub_fsio::Unlaned, dir.path()))).collect();
             starts.into_iter().map(|start| start.join().unwrap()).collect()
         });
         let first = ids[0].clone().expect("an identity");
         assert_eq!(first.len(), 32, "{first}");
         assert!(ids.iter().all(|id| id.as_ref() == Some(&first)), "{ids:?}");
-        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        let left = easyhub_testkit::entry_names(dir.path());
         assert_eq!(left, ["installation-id"]);
-        assert_eq!(installation_identity(dir.path()), Some(first));
+        assert_eq!(installation_identity(&easyhub_fsio::Unlaned, dir.path()), Some(first));
     }
 }

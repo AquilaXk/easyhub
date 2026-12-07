@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::DurabilityIo;
 
 use super::SecretError;
@@ -70,14 +72,11 @@ impl SecretsFiles {
 }
 
 #[cfg(unix)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every function runs as a durability-lane job")]
 mod fs_unix {
     use std::fs;
     use std::io::Read;
     use std::io::Write;
-    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::MetadataExt;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -94,51 +93,62 @@ mod fs_unix {
         (meta.mode() & 0o077 != 0).then_some(Unsafe::Permissions)
     }
 
-    /// The verified secrets directory, or `None` when absent and not `create`d. A symlink, a
-    /// non-directory or a directory owned by someone else is refused: following it would chmod
-    /// and write outside the data dir. `create` repairs the mode itself; a reader passes
-    /// `require_private` and refuses a directory that group or other can reach instead.
-    fn dir(files: &SecretsFiles, create: bool, require_private: bool) -> Result<Option<PathBuf>, SecretError> {
+    /// The verified secrets directory, or `None` when absent. A symlink, a non-directory or a
+    /// directory owned by someone else is refused; when `require_private` is set, group or other
+    /// access is refused as well.
+    fn verify_dir<P: ReadProof>(lane: &P, files: &SecretsFiles, require_private: bool) -> Result<Option<PathBuf>, SecretError> {
         let io = |e: std::io::Error| SecretError::new(e.to_string());
-        let before = match fs::symlink_metadata(&files.dir) {
+        let before = match easyhub_fsio::symlink_metadata(lane, &files.dir) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !create {
-                    return Ok(None);
-                }
-                if let Some(parent) = files.dir.parent() {
-                    fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(io)?;
-                }
-                fs::DirBuilder::new().mode(0o700).create(&files.dir).map_err(io)?;
-                fs::symlink_metadata(&files.dir).map_err(io)?
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io(e)),
         };
         let kind = unsafe_kind(&before, true);
         if kind.is_some_and(|k| k != Unsafe::Permissions || require_private) {
             return Err(unsafe_error("the secrets directory is not a private directory owned by this user", kind));
         }
-        if create {
-            fs::set_permissions(&files.dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
-            // The chmod must have hit the directory that was verified, not a swapped-in link.
-            let after = fs::symlink_metadata(&files.dir).map_err(io)?;
-            if !after.is_dir() || after.ino() != before.ino() || after.dev() != before.dev() {
-                return Err(unsafe_error("the secrets directory changed while it was being secured", None));
-            }
-        }
         Ok(Some(files.dir.clone()))
+    }
+
+    /// Creates or verifies the secrets directory and repairs its mode to 0700. A symlink, a
+    /// non-directory or a directory owned by someone else is refused: following it would chmod
+    /// and write outside the data dir.
+    fn ensure_dir<P: WriteProof>(lane: &P, files: &SecretsFiles) -> Result<PathBuf, SecretError> {
+        let io = |e: std::io::Error| SecretError::new(e.to_string());
+        let before = match easyhub_fsio::symlink_metadata(lane, &files.dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = files.dir.parent() {
+                    easyhub_fsio::DirBuilder::new().recursive(true).mode(0o700).create(lane, parent).map_err(io)?;
+                }
+                easyhub_fsio::DirBuilder::new().mode(0o700).create(lane, &files.dir).map_err(io)?;
+                easyhub_fsio::symlink_metadata(lane, &files.dir).map_err(io)?
+            }
+            Err(e) => return Err(io(e)),
+        };
+        let kind = unsafe_kind(&before, true);
+        if kind.is_some_and(|k| k != Unsafe::Permissions) {
+            return Err(unsafe_error("the secrets directory is not a private directory owned by this user", kind));
+        }
+        easyhub_fsio::set_permissions(lane, &files.dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
+        // The chmod must have hit the directory that was verified, not a swapped-in link.
+        let after = easyhub_fsio::symlink_metadata(lane, &files.dir).map_err(io)?;
+        if !after.is_dir() || after.ino() != before.ino() || after.dev() != before.dev() {
+            return Err(unsafe_error("the secrets directory changed while it was being secured", None));
+        }
+        Ok(files.dir.clone())
     }
 
     /// A stored value is served only from a private regular file owned by this user, opened
     /// without following a symlink or blocking on a FIFO and judged by fstat on the descriptor
     /// that is actually read.
-    pub fn get(files: &SecretsFiles, account: &str) -> Result<Option<String>, SecretError> {
+    pub fn get<P: ReadProof>(lane: &P, files: &SecretsFiles, account: &str) -> Result<Option<String>, SecretError> {
         #[cfg(feature = "count-work")]
         crate::work::secret_read();
-        if dir(files, false, true)?.is_none() {
+        if verify_dir(lane, files, true)?.is_none() {
             return Ok(None);
         }
-        let opened = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(files.file(account));
+        let opened = easyhub_fsio::File::open_with_flags(lane, files.file(account), libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let mut file = match opened {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -147,7 +157,7 @@ mod fs_unix {
             }
             Err(e) => return Err(SecretError::new(e.to_string())),
         };
-        let meta = file.metadata().map_err(|e| SecretError::new(e.to_string()))?;
+        let meta = file.metadata(lane).map_err(|e| SecretError::new(e.to_string()))?;
         if let Some(kind) = unsafe_kind(&meta, false) {
             return Err(unsafe_error("the secret file is not a private regular file owned by this user", Some(kind)));
         }
@@ -156,8 +166,8 @@ mod fs_unix {
         Ok((!text.is_empty()).then_some(text))
     }
 
-    pub fn set(files: &SecretsFiles, account: &str, value: &str) -> std::io::Result<()> {
-        let dir = dir(files, true, false).map_err(|e| std::io::Error::other(e.message))?.expect("created");
+    pub fn set<P: WriteProof>(lane: &P, files: &SecretsFiles, account: &str, value: &str) -> std::io::Result<()> {
+        let dir = ensure_dir(lane, files).map_err(|e| std::io::Error::other(e.message))?;
         let target = files.file(account);
         let temporary = dir.join(format!(
             "{}.easyhub-tmp-{}-{:08x}",
@@ -166,27 +176,27 @@ mod fs_unix {
             rand::random::<u32>()
         ));
         let written = (|| {
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+            let mut file = easyhub_fsio::OpenOptions::new().write(true).create_new(true).mode(0o600).open(lane, &temporary)?;
             file.write_all(value.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temporary, &target)?;
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
-            if let Ok(directory) = fs::File::open(&dir) {
-                let _ = directory.sync_all();
+            file.sync_all(lane)?;
+            easyhub_fsio::rename(lane, &temporary, &target)?;
+            let _ = easyhub_fsio::set_permissions(lane, &target, fs::Permissions::from_mode(0o600));
+            if let Ok(directory) = easyhub_fsio::File::open(lane, &dir) {
+                let _ = directory.sync_all(lane);
             }
             Ok(())
         })();
         if written.is_err() {
-            let _ = fs::remove_file(&temporary);
+            let _ = easyhub_fsio::remove_file(lane, &temporary);
         }
         written
     }
 
-    pub fn remove(files: &SecretsFiles, account: &str) -> Result<(), SecretError> {
-        if dir(files, false, false)?.is_none() {
+    pub fn remove<P: WriteProof>(lane: &P, files: &SecretsFiles, account: &str) -> Result<(), SecretError> {
+        if verify_dir(lane, files, false)?.is_none() {
             return Ok(());
         }
-        match fs::remove_file(files.file(account)) {
+        match easyhub_fsio::remove_file(lane, files.file(account)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(SecretError::new(e.to_string())),
@@ -194,15 +204,15 @@ mod fs_unix {
     }
 
     /// `(dir, kind)` when the store has a layout `get` refuses (so its keys read as absent).
-    pub fn unsafe_store(files: &SecretsFiles) -> Option<(PathBuf, Unsafe)> {
-        match dir(files, false, true) {
+    pub fn unsafe_store<P: ReadProof>(lane: &P, files: &SecretsFiles) -> Option<(PathBuf, Unsafe)> {
+        match verify_dir(lane, files, true) {
             Ok(None) => None,
-            Ok(Some(dir)) => fs::read_dir(&dir).ok()?.flatten().find_map(|entry| {
+            Ok(Some(dir)) => easyhub_fsio::read_dir(lane, &dir).ok()?.flatten().find_map(|entry| {
                 let name = entry.file_name();
                 if !name.to_string_lossy().ends_with(".secret") {
                     return None;
                 }
-                let kind = unsafe_kind(&fs::symlink_metadata(entry.path()).ok()?, false)?;
+                let kind = unsafe_kind(&easyhub_fsio::symlink_metadata(lane, entry.path()).ok()?, false)?;
                 Some((dir.clone(), kind))
             }),
             Err(_) => Some((files.dir.clone(), Unsafe::Type)),
@@ -214,24 +224,24 @@ mod fs_unix {
 mod fs_unix {
     use super::*;
 
-    pub fn get(_: &SecretsFiles, _: &str) -> Result<Option<String>, SecretError> {
+    pub fn get<P: ReadProof>(_: &P, _: &SecretsFiles, _: &str) -> Result<Option<String>, SecretError> {
         Ok(None)
     }
-    pub fn set(_: &SecretsFiles, _: &str, _: &str) -> std::io::Result<()> {
+    pub fn set<P: WriteProof>(_: &P, _: &SecretsFiles, _: &str, _: &str) -> std::io::Result<()> {
         Err(std::io::Error::other("the secrets file is a Linux fallback"))
     }
-    pub fn remove(_: &SecretsFiles, _: &str) -> Result<(), SecretError> {
+    pub fn remove<P: WriteProof>(_: &P, _: &SecretsFiles, _: &str) -> Result<(), SecretError> {
         Ok(())
     }
-    pub fn unsafe_store(_: &SecretsFiles) -> Option<(PathBuf, Unsafe)> {
+    pub fn unsafe_store<P: ReadProof>(_: &P, _: &SecretsFiles) -> Option<(PathBuf, Unsafe)> {
         None
     }
 }
 
 /// The layout problem that makes the fallback store's keys read as absent, if any (for the
 /// keychain status). Call it from a lane job.
-pub fn unsafe_store(plugin_data: &Path) -> Option<(PathBuf, Unsafe)> {
-    if cfg!(target_os = "linux") { fs_unix::unsafe_store(&SecretsFiles::new(plugin_data)) } else { None }
+pub fn unsafe_store<P: ReadProof>(lane: &P, plugin_data: &Path) -> Option<(PathBuf, Unsafe)> {
+    if cfg!(target_os = "linux") { fs_unix::unsafe_store(lane, &SecretsFiles::new(plugin_data)) } else { None }
 }
 
 /// The keychain with the private secrets file behind it, for hosts with no keychain provider.
@@ -251,7 +261,7 @@ impl FallbackStore {
             return Ok(None);
         }
         let (files, account) = (self.files.clone(), account.to_owned());
-        on_lane(self.io, move || fs_unix::get(&files, &account)).await?
+        on_lane(self.io, move |lane| fs_unix::get(lane, &files, &account)).await?
     }
 
     async fn file_remove(&self, account: &str) -> Result<(), SecretError> {
@@ -259,7 +269,7 @@ impl FallbackStore {
             return Ok(());
         }
         let (files, account) = (self.files.clone(), account.to_owned());
-        on_lane(self.io, move || fs_unix::remove(&files, &account)).await?
+        on_lane(self.io, move |lane| fs_unix::remove(lane, &files, &account)).await?
     }
 }
 
@@ -294,7 +304,7 @@ impl SecretStore for FallbackStore {
             Err(error) if error.no_provider && cfg!(target_os = "linux") => {
                 let (files, account, value) = (self.files.clone(), account.to_owned(), value.to_owned());
                 // The message carries the filesystem error only, never the value.
-                on_lane(self.io, move || fs_unix::set(&files, &account, &value)).await?.map_err(|e| {
+                on_lane(self.io, move |lane| fs_unix::set(lane, &files, &account, &value)).await?.map_err(|e| {
                     let reason = e.raw_os_error().map_or_else(|| "unknown error".to_owned(), |c| format!("os error {c}"));
                     SecretError::new(format!("{}\n  The private secrets file could not be written either: {reason}", error.message))
                 })
@@ -345,17 +355,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
         let files = SecretsFiles::new(data.path());
-        assert_eq!(fs_unix::get(&files, "acct").unwrap(), None);
-        fs_unix::set(&files, "acct", "s3cret").unwrap();
-        assert_eq!(fs_unix::get(&files, "acct").unwrap().as_deref(), Some("s3cret"));
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let proof = &easyhub_fsio::Unlaned;
+        assert_eq!(fs_unix::get(proof, &files, "acct").unwrap(), None);
+        fs_unix::set(proof, &files, "acct", "s3cret").unwrap();
+        assert_eq!(fs_unix::get(proof, &files, "acct").unwrap().as_deref(), Some("s3cret"));
+        let mode = |p: &Path| easyhub_fsio::metadata(proof, p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&data.path().join("secrets")), mode(&files.file("acct"))), (0o700, 0o600));
-        std::fs::set_permissions(files.file("acct"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(fs_unix::get(&files, "acct").is_err(), "group/other access makes the store unreadable");
-        assert_eq!(unsafe_store(data.path()).map(|(_, k)| k), Some(Unsafe::Permissions));
-        std::fs::set_permissions(files.file("acct"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        fs_unix::remove(&files, "acct").unwrap();
-        assert_eq!(fs_unix::get(&files, "acct").unwrap(), None);
+        easyhub_fsio::set_permissions(proof, files.file("acct"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(fs_unix::get(proof, &files, "acct").is_err(), "group/other access makes the store unreadable");
+        assert_eq!(unsafe_store(proof, data.path()).map(|(_, k)| k), Some(Unsafe::Permissions));
+        easyhub_fsio::set_permissions(proof, files.file("acct"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        fs_unix::remove(proof, &files, "acct").unwrap();
+        assert_eq!(fs_unix::get(proof, &files, "acct").unwrap(), None);
     }
 
     /// The file of an account is `encodeURIComponent(account).secret` under `secrets/`, and holds the value as it is.
@@ -375,10 +386,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
         let dir = data.path().join("secrets");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(dir.join("a%2Fb.secret"), "value with spaces").unwrap();
-        std::fs::set_permissions(dir.join("a%2Fb.secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let proof = &easyhub_fsio::Unlaned;
+        easyhub_fsio::create_dir_all(proof, &dir).unwrap();
+        easyhub_fsio::set_permissions(proof, &dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        easyhub_fsio::write(proof, dir.join("a%2Fb.secret"), "value with spaces").unwrap();
+        easyhub_fsio::set_permissions(proof, dir.join("a%2Fb.secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
         let store = FallbackStore::new(Arc::new(crate::MemoryStore::default()), data.path(), easyhub_rt::testing::tokens().durability_io);
         assert_eq!(store.get("a/b").await.unwrap().as_deref(), Some("value with spaces"));
         assert!(store.is_fallback("a/b").await.unwrap());

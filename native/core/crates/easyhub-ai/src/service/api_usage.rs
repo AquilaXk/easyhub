@@ -259,7 +259,7 @@ impl ApiUsageService {
             return Some(value.clone());
         }
         let path = self.cache_path();
-        let value = self.io.read_job(move |_| Ok(read_json_file(&path))).await.ok().flatten()?;
+        let value = self.io.read_job(move |lane| Ok(read_json_file(lane, &path))).await.ok().flatten()?;
         *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, value.clone()));
         Some(value)
     }

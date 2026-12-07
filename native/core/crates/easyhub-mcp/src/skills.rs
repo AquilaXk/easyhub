@@ -248,27 +248,32 @@ fn required_features(frontmatter: &Value) -> Vec<String> {
     items.into_iter().map(|s| js_trim(&s).to_owned()).filter(|s| !s.is_empty()).collect()
 }
 
-fn skill_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn skill_files<P: easyhub_fsio::ReadProof>(lane: &P, dir: &Path, out: &mut Vec<PathBuf>) {
     let mut queue = std::collections::VecDeque::from([(dir.to_path_buf(), Vec::<PathBuf>::new())]);
     while let Some((dir, mut ancestors)) = queue.pop_front() {
-        walk_skill_dir(&dir, out, &mut ancestors, &mut queue);
+        walk_skill_dir(lane, &dir, out, &mut ancestors, &mut queue);
     }
 }
 
 /// Lists one directory: its `SKILL.md` files go to `out`, its subfolders to the back of `queue`.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-fn walk_skill_dir(dir: &Path, out: &mut Vec<PathBuf>, ancestors: &mut Vec<PathBuf>, queue: &mut std::collections::VecDeque<(PathBuf, Vec<PathBuf>)>) {
-    let Ok(real) = std::fs::canonicalize(dir) else { return };
+fn walk_skill_dir<P: easyhub_fsio::ReadProof>(
+    lane: &P,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    ancestors: &mut Vec<PathBuf>,
+    queue: &mut std::collections::VecDeque<(PathBuf, Vec<PathBuf>)>,
+) {
+    let Ok(real) = easyhub_fsio::canonicalize(lane, dir) else { return };
     if ancestors.contains(&real) {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = easyhub_fsio::read_dir(lane, dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     ancestors.push(real);
     for entry in entries {
         let path = entry.path();
-        match std::fs::metadata(&path) {
+        match easyhub_fsio::metadata(lane, &path) {
             Ok(meta) if meta.is_dir() => queue.push_back((path, ancestors.clone())),
             Ok(meta) if meta.is_file() && entry.file_name() == "SKILL.md" => out.push(path),
             _ => {}
@@ -280,15 +285,14 @@ fn walk_skill_dir(dir: &Path, out: &mut Vec<PathBuf>, ancestors: &mut Vec<PathBu
 /// name included; within one source the first skill of a name wins. Which one of a name is in
 /// use is [`SkillGate::states`]. A non-plugin skill's folder name must equal its name; plugins
 /// ship nested layouts and load by their declared name. Unparseable documents are skipped.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
 pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[SkillRoot]) -> Vec<Skill> {
     let mut seen = HashSet::new();
     let mut skills = Vec::new();
     for root in roots {
         let mut files = Vec::new();
-        skill_files(&root.dir, &mut files);
+        skill_files(lane, &root.dir, &mut files);
         for file in files {
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let Ok(text) = easyhub_fsio::read_to_string(lane, &file) else { continue };
             let Ok(document) = parse_document(js_trim(&text)) else { continue };
             let folder = file.parent().and_then(Path::file_name).and_then(|n| n.to_str());
             if root.source != SkillSource::Plugin && folder != Some(document.name.as_str()) {
@@ -547,7 +551,7 @@ mod tests {
         link_dir(&outside, &skills.join("linked"));
         link_dir(&skills, &skills.join("plain").join("back"));
         let mut found = Vec::new();
-        skill_files(&skills, &mut found);
+        skill_files(&easyhub_fsio::Unlaned, &skills, &mut found);
         let names: Vec<String> = found
             .iter()
             .map(|p| p.strip_prefix(&skills).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
@@ -566,7 +570,7 @@ mod tests {
         std::fs::write(root.path().join("a").join("b").join("SKILL.md"), "deep").unwrap();
         std::fs::write(root.path().join("z").join("SKILL.md"), "shallow").unwrap();
         let mut found = Vec::new();
-        skill_files(root.path(), &mut found);
+        skill_files(&easyhub_fsio::Unlaned, root.path(), &mut found);
         assert_eq!(found, [root.path().join("z").join("SKILL.md"), root.path().join("a").join("b").join("SKILL.md")]);
     }
 
@@ -580,7 +584,7 @@ mod tests {
         std::fs::write(root.path().join("real.md"), "body").unwrap();
         std::os::unix::fs::symlink(root.path().join("real.md"), skill.join("SKILL.md")).unwrap();
         let mut found = Vec::new();
-        skill_files(&root.path().join("skills"), &mut found);
+        skill_files(&easyhub_fsio::Unlaned, &root.path().join("skills"), &mut found);
         assert_eq!(found, [skill.join("SKILL.md")]);
     }
 

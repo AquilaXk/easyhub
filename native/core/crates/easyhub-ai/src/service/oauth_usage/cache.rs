@@ -239,8 +239,8 @@ impl UsageCache {
                 let seam = self.seams.lock().unwrap_or_else(PoisonError::into_inner).after_seed_read.clone();
                 let read = self
                     .io
-                    .read_job(move |_| {
-                        let file = read_json_file(&path);
+                    .read_job(move |lane| {
+                        let file = read_json_file(lane, &path);
                         #[cfg(test)]
                         if let Some(seam) = seam {
                             seam();

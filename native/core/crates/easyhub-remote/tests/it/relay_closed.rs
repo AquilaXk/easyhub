@@ -79,7 +79,7 @@ async fn the_relay_handle_closes_when_switched_off_rotated_or_stopped_and_not_on
 async fn rotating_while_disabled_publishes_an_empty_roster_without_reopening_the_relay() {
     let dir = tempfile::tempdir().unwrap();
     let settings = Arc::new(AccessSettings::new(dir.path(), Arc::new(|| "PC".to_owned())));
-    settings.set_enabled(false).unwrap();
+    settings.set_enabled(&easyhub_fsio::Unlaned, false).unwrap();
     let paired = json!({
         "id": "0123456789abcdef0123456789abcdef", "name": "Phone", "platform": "Android",
         "browser": "EasyHub App", "createdAt": 5, "lastSeenAt": 6

@@ -4,12 +4,11 @@
 //! its activation, so existing installs keep working. The scope stays device-wide
 //! (`global("remoteAccess")`).
 
-#![allow(clippy::disallowed_methods, reason = "settings file I/O runs only in lane jobs (the service submits every call)")]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use easyhub_fsio::{ReadProof, WriteProof};
 use easyhub_store::fsio::{Access, IoError, publish_file_with};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +28,14 @@ pub struct SettingsView {
     pub enabled: bool,
     pub name: String,
     pub default_name: String,
+}
+
+/// One coherent read of the settings file: the view, the explicit-off switch and the device aliases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub view: SettingsView,
+    pub disabled: bool,
+    pub aliases: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -75,8 +82,17 @@ impl AccessSettings {
         easyhub_js::slice_utf16(&(self.default_name)(), MAX_REMOTE_PC_NAME_LENGTH)
     }
 
-    fn load(&self) -> Stored {
-        let Ok(bytes) = std::fs::read(self.dir.join(SETTINGS_FILE)) else { return Stored::default() };
+    pub fn fallback_snapshot(&self) -> SettingsSnapshot {
+        let name = self.default_name();
+        SettingsSnapshot {
+            view: SettingsView { enabled: self.migrated_activation, name: name.clone(), default_name: name },
+            disabled: false,
+            aliases: BTreeMap::new(),
+        }
+    }
+
+    fn load<P: ReadProof>(&self, lane: &P) -> Stored {
+        let Ok(bytes) = easyhub_fsio::read(lane, self.dir.join(SETTINGS_FILE)) else { return Stored::default() };
         // Node cuts the name and the aliases by UTF-16 units, so its file can hold half an emoji (U+FFFD here).
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&easyhub_js::json_well_formed(&bytes)) else { return Stored::default() };
         Stored {
@@ -93,17 +109,17 @@ impl AccessSettings {
         publish_file_with(&self.dir.join(SETTINGS_FILE), &serde_json::to_vec(stored).unwrap_or_default(), Access::OwnerOnly)
     }
 
-    fn view(&self, stored: &Stored) -> SettingsView {
+    fn view<P: WriteProof>(&self, lane: &P, stored: &Stored) -> SettingsView {
         SettingsView {
-            enabled: stored.enabled.unwrap_or_else(|| self.is_activated()),
+            enabled: stored.enabled.unwrap_or_else(|| self.is_activated(lane)),
             name: stored.name.clone().filter(|name| !name.is_empty()).unwrap_or_else(|| self.default_name()),
             default_name: self.default_name(),
         }
     }
 
-    fn update(&self, patch: impl FnOnce(&mut Stored)) -> Result<Stored, IoError> {
+    fn update<P: WriteProof>(&self, lane: &P, patch: impl FnOnce(&mut Stored)) -> Result<Stored, IoError> {
         let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut next = self.load();
+        let mut next = self.load(lane);
         patch(&mut next);
         if next.name.as_deref() == Some("") {
             next.name = None;
@@ -112,38 +128,47 @@ impl AccessSettings {
         Ok(next)
     }
 
-    pub fn read(&self) -> SettingsView {
+    pub fn read<P: WriteProof>(&self, lane: &P) -> SettingsView {
         let _read = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        self.view(&self.load())
+        self.view(lane, &self.load(lane))
+    }
+
+    pub fn snapshot<P: WriteProof>(&self, lane: &P) -> SettingsSnapshot {
+        let _read = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let stored = self.load(lane);
+        let view = self.view(lane, &stored);
+        let disabled = stored.enabled == Some(false);
+        let aliases = stored.device_aliases.unwrap_or_default();
+        SettingsSnapshot { view, disabled, aliases }
     }
 
     /// True only when the user switched access off; an install that never chose is not "off", so
     /// its first explicit remote action can still activate it.
-    pub fn disabled(&self) -> bool {
-        self.load().enabled == Some(false)
+    pub fn disabled<P: ReadProof>(&self, lane: &P) -> bool {
+        self.load(lane).enabled == Some(false)
     }
 
-    pub fn set_enabled(&self, enabled: bool) -> Result<SettingsView, IoError> {
-        let stored = self.update(|stored| stored.enabled = Some(enabled))?;
-        Ok(self.view(&stored))
+    pub fn set_enabled<P: WriteProof>(&self, lane: &P, enabled: bool) -> Result<SettingsView, IoError> {
+        let stored = self.update(lane, |stored| stored.enabled = Some(enabled))?;
+        Ok(self.view(lane, &stored))
     }
 
     /// Trims to 64 characters; empty resets to the OS host name.
-    pub fn set_name(&self, name: &str) -> Result<SettingsView, IoError> {
+    pub fn set_name<P: WriteProof>(&self, lane: &P, name: &str) -> Result<SettingsView, IoError> {
         let name = clip(name, MAX_REMOTE_PC_NAME_LENGTH);
-        let stored = self.update(|stored| stored.name = Some(name))?;
-        Ok(self.view(&stored))
+        let stored = self.update(lane, |stored| stored.name = Some(name))?;
+        Ok(self.view(lane, &stored))
     }
 
     /// Local nicknames of paired devices by credential id.
-    pub fn device_aliases(&self) -> BTreeMap<String, String> {
-        self.load().device_aliases.unwrap_or_default()
+    pub fn device_aliases<P: ReadProof>(&self, lane: &P) -> BTreeMap<String, String> {
+        self.load(lane).device_aliases.unwrap_or_default()
     }
 
     /// Trims to 80 characters; empty clears the alias. Returns the full map.
-    pub fn set_device_alias(&self, client_id: &str, alias: &str) -> Result<BTreeMap<String, String>, IoError> {
+    pub fn set_device_alias<P: WriteProof>(&self, lane: &P, client_id: &str, alias: &str) -> Result<BTreeMap<String, String>, IoError> {
         let alias = clip(alias, MAX_DEVICE_ALIAS_LENGTH);
-        let stored = self.update(|stored| {
+        let stored = self.update(lane, |stored| {
             let aliases = stored.device_aliases.get_or_insert_with(BTreeMap::new);
             if alias.is_empty() {
                 aliases.remove(client_id);
@@ -157,21 +182,21 @@ impl AccessSettings {
     /// Whether this install has ever used remote access. A fresh install must not register on the
     /// relay (trust-on-first-use) until the user asks for it; an install that already holds a
     /// relay identity or the legacy client-trust file counts as activated.
-    pub fn is_activated(&self) -> bool {
-        if self.migrated_activation || self.dir.join(ACTIVATION_FILE).exists() {
+    pub fn is_activated<P: WriteProof>(&self, lane: &P) -> bool {
+        if self.migrated_activation || easyhub_fsio::exists(lane, self.dir.join(ACTIVATION_FILE)).unwrap_or(false) {
             return true;
         }
-        if LEGACY_EVIDENCE_FILES.iter().any(|name| self.dir.join(name).exists()) {
-            let _ = self.activate();
+        if LEGACY_EVIDENCE_FILES.iter().any(|name| easyhub_fsio::exists(lane, self.dir.join(name)).unwrap_or(false)) {
+            let _ = self.activate(lane);
             return true;
         }
         false
     }
 
     /// Only presence is ever read: an activated install is not rewritten.
-    pub fn activate(&self) -> Result<(), IoError> {
+    pub fn activate<P: WriteProof>(&self, lane: &P) -> Result<(), IoError> {
         let path = self.dir.join(ACTIVATION_FILE);
-        if path.exists() {
+        if easyhub_fsio::exists(lane, &path).unwrap_or(false) {
             return Ok(());
         }
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -190,16 +215,17 @@ mod tests {
         let name = format!("{}\\ud83d", "n".repeat(63));
         let alias = format!("{}\\ud83d", "a".repeat(79));
         let body = format!("{{\"enabled\":false,\"name\":\"{name}\",\"deviceAliases\":{{\"c1\":\"{alias}\"}}}}");
-        std::fs::write(dir.path().join(SETTINGS_FILE), body).unwrap();
+        easyhub_testkit::write(dir.path().join(SETTINGS_FILE), body);
         let settings = AccessSettings::new(dir.path(), Arc::new(|| "HOST".to_owned()));
-        let view = settings.read();
+        let lane = &easyhub_fsio::Unlaned;
+        let view = settings.read(lane);
         assert!(!view.enabled);
         assert_eq!(view.name, format!("{}\u{fffd}", "n".repeat(63)));
-        assert_eq!(settings.device_aliases().get("c1"), Some(&format!("{}\u{fffd}", "a".repeat(79))));
-        settings.set_device_alias("c2", "second").unwrap();
-        let after = settings.device_aliases();
+        assert_eq!(settings.device_aliases(lane).get("c1"), Some(&format!("{}\u{fffd}", "a".repeat(79))));
+        settings.set_device_alias(lane, "c2", "second").unwrap();
+        let after = settings.device_aliases(lane);
         assert_eq!(after.get("c2").map(String::as_str), Some("second"));
         assert_eq!(after.get("c1"), Some(&format!("{}\u{fffd}", "a".repeat(79))));
-        assert!(!settings.read().enabled && settings.read().name.starts_with("nnn"));
+        assert!(!settings.read(lane).enabled && settings.read(lane).name.starts_with("nnn"));
     }
 }

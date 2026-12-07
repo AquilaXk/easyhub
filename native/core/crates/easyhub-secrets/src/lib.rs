@@ -31,6 +31,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use easyhub_rt::LaneToken;
 use tokio_util::sync::CancellationToken;
 
@@ -96,8 +97,8 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// Runs a blocking closure on the durability lane.
-pub(crate) async fn on_lane<T: Send + 'static>(io: DurabilityIo, work: impl FnOnce() -> T + Send + 'static) -> Result<T, SecretError> {
-    let job = io.submit(&CancellationToken::new(), move |_lane| work()).map_err(|_| SecretError::unrun("the durability lane is full"))?;
+pub(crate) async fn on_lane<T: Send + 'static>(io: DurabilityIo, work: impl FnOnce(&InLane<DurabilityIo>) -> T + Send + 'static) -> Result<T, SecretError> {
+    let job = io.submit(&CancellationToken::new(), work).map_err(|_| SecretError::unrun("the durability lane is full"))?;
     job.await.map_err(|e| SecretError::unrun(format!("{e:?}")))
 }
 

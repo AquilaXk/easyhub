@@ -51,13 +51,12 @@ pub struct Spiller {
     io: DurabilityIo,
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job (InLane proof)")]
-fn write_artifact(_lane: &InLane<DurabilityIo>, dir: &Path, target: &Path, bytes: &[u8], create_only: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    if create_only && target.exists() {
+fn write_artifact(lane: &InLane<DurabilityIo>, dir: &Path, target: &Path, bytes: &[u8], create_only: bool) -> std::io::Result<()> {
+    easyhub_fsio::create_dir_all(lane, dir)?;
+    if create_only && easyhub_fsio::exists(lane, target).unwrap_or(false) {
         return Ok(());
     }
-    std::fs::write(target, bytes)
+    easyhub_fsio::write(lane, target, bytes)
 }
 
 /// A server-reported tool failure (`isError: true`) as the model reads it.

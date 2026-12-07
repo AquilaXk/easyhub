@@ -1,7 +1,6 @@
 //! Windows: one DPAPI file per account, `<plugin data>/secrets/<account>.dpapi`, holding the base64
 //! of `CryptProtectData(utf8 value, no entropy, current user)` — what Node's PowerShell
 //! `ProtectedData.Protect(bytes, $null, CurrentUser)` writes and reads (`keychain-cjs.cjs` win32).
-#![allow(clippy::disallowed_methods, reason = "every function runs as a durability-lane job")]
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -11,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use easyhub_js::js_trim;
 use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB;
 use windows_sys::Win32::Security::Cryptography::CRYPTPROTECT_UI_FORBIDDEN;
@@ -72,11 +72,11 @@ fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, SecretError> {
     Ok(take(output))
 }
 
-fn read(dir: &Path, account: &str) -> Result<Option<String>, SecretError> {
+fn read(lane: &InLane<DurabilityIo>, dir: &Path, account: &str) -> Result<Option<String>, SecretError> {
     #[cfg(feature = "count-work")]
     crate::work::secret_read();
     let path = file(dir, account);
-    let text = match std::fs::read(&path) {
+    let text = match easyhub_fsio::read(lane, &path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(SecretError::new(e.to_string())),
@@ -96,10 +96,9 @@ fn read(dir: &Path, account: &str) -> Result<Option<String>, SecretError> {
     Ok(Some(value.to_owned()))
 }
 
-#[allow(clippy::disallowed_types, reason = "runs inside a durability-lane job")]
-fn write(dir: &Path, account: &str, value: &str) -> Result<(), SecretError> {
+fn write(lane: &InLane<DurabilityIo>, dir: &Path, account: &str, value: &str) -> Result<(), SecretError> {
     let io = |e: std::io::Error| SecretError::new(e.to_string());
-    std::fs::create_dir_all(dir).map_err(io)?;
+    easyhub_fsio::create_dir_all(lane, dir).map_err(io)?;
     let encoded = STANDARD.encode(protect(value.as_bytes())?);
     let target = file(dir, account);
     let temporary = dir.join(format!(
@@ -110,19 +109,19 @@ fn write(dir: &Path, account: &str, value: &str) -> Result<(), SecretError> {
     ));
     let written = (|| {
         use std::io::Write;
-        let mut handle = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let mut handle = easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(lane, &temporary)?;
         handle.write_all(encoded.as_bytes())?;
-        handle.sync_all()?;
-        std::fs::rename(&temporary, &target)
+        handle.sync_all(lane)?;
+        easyhub_fsio::rename(lane, &temporary, &target)
     })();
     if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = easyhub_fsio::remove_file(lane, &temporary);
     }
     written.map_err(io)
 }
 
-fn remove(dir: &Path, account: &str) -> Result<(), SecretError> {
-    match std::fs::remove_file(file(dir, account)) {
+fn remove(lane: &InLane<DurabilityIo>, dir: &Path, account: &str) -> Result<(), SecretError> {
+    match easyhub_fsio::remove_file(lane, file(dir, account)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(SecretError::new(e.to_string())),
@@ -133,23 +132,23 @@ fn remove(dir: &Path, account: &str) -> Result<(), SecretError> {
 impl SecretStore for DpapiStore {
     async fn get(&self, account: &str) -> Result<Option<String>, SecretError> {
         let (dir, account) = (self.dir.clone(), account.to_owned());
-        on_lane(self.io, move || read(&dir, &account)).await?
+        on_lane(self.io, move |lane| read(lane, &dir, &account)).await?
     }
 
     async fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
         let (dir, account, value) = (self.dir.clone(), account.to_owned(), value.to_owned());
-        on_lane(self.io, move || write(&dir, &account, &value)).await?
+        on_lane(self.io, move |lane| write(lane, &dir, &account, &value)).await?
     }
 
     async fn delete(&self, account: &str) -> Result<(), SecretError> {
         let (dir, account) = (self.dir.clone(), account.to_owned());
-        on_lane(self.io, move || remove(&dir, &account)).await?
+        on_lane(self.io, move |lane| remove(lane, &dir, &account)).await?
     }
 
     async fn has(&self, account: &str) -> Result<bool, SecretError> {
         // `hasSecret` on Windows is the file's existence: no decryption.
         let path = file(&self.dir, account);
-        on_lane(self.io, move || path.exists()).await
+        on_lane(self.io, move |lane| easyhub_fsio::exists(lane, &path).unwrap_or(false)).await
     }
 
     async fn is_fallback(&self, _account: &str) -> Result<bool, SecretError> {

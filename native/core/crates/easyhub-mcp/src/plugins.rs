@@ -149,7 +149,6 @@ pub struct RegisteredPlugin {
 }
 
 /// `<data>/plugins/registry.json`; entries whose root is missing are skipped.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
 pub fn read_registry(lane: &InLane<MaintenanceIo>, data_dir: &Path) -> Vec<RegisteredPlugin> {
     let Ok(plugins) = crate::plugin_admin::read_registry_entries(lane, &data_dir.join("plugins").join("registry.json")) else {
         return Vec::new();
@@ -158,7 +157,7 @@ pub fn read_registry(lane: &InLane<MaintenanceIo>, data_dir: &Path) -> Vec<Regis
         .iter()
         .filter_map(|entry| {
             let root = PathBuf::from(entry.get("root")?.as_str()?);
-            if !root.exists() {
+            if !easyhub_fsio::exists(lane, &root).unwrap_or(false) {
                 return None;
             }
             let id = ["id", "name"].iter().find_map(|k| entry.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or_default().to_owned();
@@ -306,9 +305,8 @@ pub(crate) enum DeclarationFile {
 }
 
 impl DeclarationFile {
-    #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
     pub(crate) fn read(lane: &InLane<MaintenanceIo>, path: &Path) -> Self {
-        if !path.exists() {
+        if !easyhub_fsio::exists(lane, path).unwrap_or(false) {
             return Self::Missing;
         }
         match read_json_bytes(lane, path) {

@@ -144,19 +144,17 @@ fn override_path(data_dir: &Path, file_path: &Path) -> PathBuf {
     dependencies_root(data_dir).join(format!("{}.json", digest.iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-fn bounded_read(path: &Path) -> Result<String, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+fn bounded_read<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Result<String, String> {
+    let size = easyhub_fsio::metadata(lane, path).map_err(|e| e.to_string())?.len();
     if size > MAX_METADATA_BYTES {
         return Err("Skill dependency metadata is too large.".to_owned());
     }
-    std::fs::read_to_string(path).map_err(|e| e.to_string())
+    easyhub_fsio::read_to_string(lane, path).map_err(|e| e.to_string())
 }
 
 /// The dependencies of the skill at `file_path` (its `SKILL.md`) whose frontmatter is
 /// `frontmatter`.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub fn read_skill_tool_dependencies(_lane: &InLane<MaintenanceIo>, data_dir: &Path, file_path: &Path, frontmatter: &Value) -> SkillToolDependencies {
+pub fn read_skill_tool_dependencies(lane: &InLane<MaintenanceIo>, data_dir: &Path, file_path: &Path, frontmatter: &Value) -> SkillToolDependencies {
     let mut issues = Vec::new();
     let mut declared: Vec<Value> = Vec::new();
     let mut add = |value: &Value, label: &str, issues: &mut Vec<String>| match normalize_dependencies(value, false) {
@@ -165,8 +163,8 @@ pub fn read_skill_tool_dependencies(_lane: &InLane<MaintenanceIo>, data_dir: &Pa
     };
     add(frontmatter.pointer("/dependencies/tools").unwrap_or(&Value::Null), "SKILL.md", &mut issues);
     let metadata = file_path.parent().unwrap_or(Path::new("")).join("agents").join("openai.yaml");
-    if metadata.exists() {
-        let parsed = bounded_read(&metadata).and_then(|text| {
+    if easyhub_fsio::exists(lane, &metadata).unwrap_or(false) {
+        let parsed = bounded_read(lane, &metadata).and_then(|text| {
             serde_yaml::from_str::<serde_yaml::Value>(&text).map_err(|e| e.to_string()).and_then(|yaml| serde_json::to_value(yaml).map_err(|e| e.to_string()))
         });
         match parsed {
@@ -182,8 +180,8 @@ pub fn read_skill_tool_dependencies(_lane: &InLane<MaintenanceIo>, data_dir: &Pa
         }
     };
     let local = override_path(data_dir, file_path);
-    if local.exists() {
-        let loaded = bounded_read(&local).and_then(|text| {
+    if easyhub_fsio::exists(lane, &local).unwrap_or(false) {
+        let loaded = bounded_read(lane, &local).and_then(|text| {
             let doc: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
             normalize_dependencies(doc.pointer("/dependencies/tools").unwrap_or(&Value::Null), false)
         });
@@ -202,23 +200,22 @@ pub fn read_skill_tool_dependencies(_lane: &InLane<MaintenanceIo>, data_dir: &Pa
     SkillToolDependencies { tool_dependencies: declared_list.clone(), declared: declared_list, source, issues }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job (InLane proof)")]
-fn write_override(_lane: &InLane<DurabilityIo>, path: &Path, content: Option<String>) -> std::io::Result<()> {
+fn write_override(lane: &InLane<DurabilityIo>, path: &Path, content: Option<String>) -> std::io::Result<()> {
     let Some(content) = content else {
-        return match std::fs::remove_file(path) {
+        return match easyhub_fsio::remove_file(lane, path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     };
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        easyhub_fsio::create_dir_all(lane, dir)?;
     }
     let mut temp = path.as_os_str().to_owned();
     temp.push(format!(".easyhub-tmp-{:08x}", rand::random::<u32>()));
     let temp = PathBuf::from(temp);
-    std::fs::write(&temp, content)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
+    easyhub_fsio::write(lane, &temp, content)?;
+    easyhub_fsio::rename(lane, &temp, path).inspect_err(|_| {
+        let _ = easyhub_fsio::remove_file(lane, &temp);
     })
 }
 

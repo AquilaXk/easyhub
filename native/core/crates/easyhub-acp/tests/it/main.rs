@@ -659,9 +659,11 @@ impl TextFiles for Files {
 }
 
 fn service_files() -> easyhub_acp::files::ServiceFiles {
+    let tokens = easyhub_rt::testing::tokens();
     easyhub_acp::files::ServiceFiles {
         files: Arc::new(easyhub_workspace::localfs::LocalFileService::new()),
-        lane: easyhub_rt::testing::tokens().interactive_io,
+        lane: tokens.interactive_io,
+        write_lane: tokens.durability_io,
     }
 }
 
@@ -2899,10 +2901,7 @@ impl RouteFacts for Unserved {
 #[allow(clippy::disallowed_methods, reason = "a test reads the folder the file is made in")]
 async fn a_file_made_through_the_cores_file_service_appears_whole_and_one_already_there_is_kept() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let files = easyhub_acp::files::ServiceFiles {
-        files: Arc::new(easyhub_workspace::localfs::LocalFileService::new()),
-        lane: easyhub_rt::testing::tokens().interactive_io,
-    };
+    let files = service_files();
     let path = AbsPath::new(dir.path().join("home/.agents/agents/easyhub/agent.md")).expect("an absolute temp dir");
     within("the first", files.create(path.clone(), "first".to_owned())).await.expect("made");
     within("the second", files.create(path.clone(), "second".to_owned())).await.expect("kept");
@@ -2922,10 +2921,7 @@ async fn a_read_through_the_cores_file_service_opens_the_resolved_place() {
     std::fs::write(real.join("inner.txt"), "through the link").expect("the file");
     let alias = dir.path().join("alias");
     link_folder(&alias, &real);
-    let files = easyhub_acp::files::ServiceFiles {
-        files: Arc::new(easyhub_workspace::localfs::LocalFileService::new()),
-        lane: easyhub_rt::testing::tokens().interactive_io,
-    };
+    let files = service_files();
     let cwd = AbsPath::new(dir.path()).expect("an absolute temp dir");
 
     let asked = json!({ "path": alias.join("inner.txt") });

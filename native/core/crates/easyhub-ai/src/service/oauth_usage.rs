@@ -415,9 +415,8 @@ fn newest_provider_snapshot<'a>(
 
 // The file functions below are the bodies of lane jobs (`CredentialIo`): reads run on the
 // interactive lane, the locked read-modify-write on the durability lane.
-#[allow(clippy::disallowed_methods, reason = "body of a lane job")]
-pub(super) fn read_json_file(path: &std::path::Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+pub(super) fn read_json_file<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&easyhub_fsio::read_to_string(lane, path).ok()?).ok()
 }
 
 /// `updateJsonAtomicSync` for the usage cache: one writer per file at a time (the file's

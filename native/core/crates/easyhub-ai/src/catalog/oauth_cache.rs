@@ -458,7 +458,7 @@ impl OauthModelCache {
 
     async fn read_key(&self, key: &str, client_version: Option<&str>) -> Cached {
         let path = self.path_of(key);
-        let read = match self.io.read.submit(&CancellationToken::new(), move |_| read_file(&path)) {
+        let read = match self.io.read.submit(&CancellationToken::new(), move |lane| read_file(lane, &path)) {
             Ok(job) => job.await.ok().flatten(),
             Err(_) => None,
         };
@@ -581,7 +581,7 @@ impl OauthModelCache {
         let path = self.path_of(&key);
         let on_disk = {
             let path = path.clone();
-            match self.io.read.submit(&CancellationToken::new(), move |_| read_file(&path)) {
+            match self.io.read.submit(&CancellationToken::new(), move |lane| read_file(lane, &path)) {
                 Ok(job) => job.await.ok().flatten(),
                 Err(_) => None,
             }

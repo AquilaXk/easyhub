@@ -7,9 +7,6 @@
 //! All file I/O runs as lane jobs: reads on io-interactive, writes and locks
 //! on io-durability.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call in this module is the body of a lane job")]
-
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -18,6 +15,7 @@ use std::path::PathBuf;
 use easyhub_core_api::domain::provider::DeliveryState;
 use easyhub_core_api::domain::provider::ErrorKind;
 use easyhub_core_api::domain::provider::ProviderError;
+use easyhub_fsio::ReadProof;
 use easyhub_rt::DurabilityIo;
 use easyhub_rt::InLane;
 use easyhub_rt::InteractiveIo;
@@ -158,10 +156,10 @@ type Document = Map<String, Value>;
 /// The file's document, with what [`Probe::Unreadable`] holds told apart: `Ok(Probe::Unreadable)` is content that was
 /// read and is broken (not JSON, or not a JSON object), `Err` a file that could not be read at all now (a sharing
 /// violation, a permission error), which may pass.
-fn read_checked(path: &Path) -> io::Result<Probe<Document>> {
+fn read_checked<P: ReadProof>(lane: &P, path: &Path) -> io::Result<Probe<Document>> {
     #[cfg(feature = "count-work")]
     crate::work::credential_read();
-    match fs::read(path) {
+    match easyhub_fsio::read(lane, path) {
         Ok(bytes) => Ok(match easyhub_statefile::parse_json_text(&bytes) {
             Ok(Value::Object(map)) => Probe::Present(map),
             _ => Probe::Unreadable,
@@ -171,8 +169,8 @@ fn read_checked(path: &Path) -> io::Result<Probe<Document>> {
     }
 }
 
-fn read_document(path: &Path) -> Probe<Document> {
-    read_checked(path).unwrap_or_else(|error| {
+fn read_document<P: ReadProof>(lane: &P, path: &Path) -> Probe<Document> {
+    read_checked(lane, path).unwrap_or_else(|error| {
         // Node's watched-file cache logs the re-read of a watched input that failed (`watched-file-cache.mjs`), and keeps going.
         tracing::warn!("[watch] re-read of {} failed: {error}", path.display());
         Probe::Unreadable
@@ -199,8 +197,8 @@ fn lock_error(error: easyhub_statefile::LockError) -> io::Error {
 
 /// The merged document: `update`'s fields over what is stored, so fields this
 /// code does not know stay.
-fn merged(path: &Path, update: Document) -> Document {
-    let mut stored = match read_document(path) {
+fn merged<P: ReadProof>(lane: &P, path: &Path, update: Document) -> Document {
+    let mut stored = match read_document(lane, path) {
         Probe::Present(map) => map,
         _ => Document::new(),
     };
@@ -270,7 +268,7 @@ impl CredentialFile {
         }
         let path = self.path_now().await;
         // A busy lane says nothing about the file: the read waits for room.
-        self.io.read_job(move |_| Ok(read_document(&path))).await.unwrap_or(Probe::Unreadable)
+        self.io.read_job(move |lane| Ok(read_document(lane, &path))).await.unwrap_or(Probe::Unreadable)
     }
 
     pub async fn load_document(&self) -> Probe<Document> {
@@ -284,7 +282,7 @@ impl CredentialFile {
             return Ok(Probe::Absent);
         }
         let path = self.path_now().await;
-        self.io.read_job(move |_| read_checked(&path)).await
+        self.io.read_job(move |lane| read_checked(lane, &path)).await
     }
 
     /// The typed credential: `None` when signed out, `Err` a file that cannot be used now, with what its read stated.
@@ -332,7 +330,7 @@ impl CredentialFile {
         let Value::Object(update) = serde_json::to_value(value).map_err(io::Error::other)? else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         };
-        self.write_job(move |lane, path| publish(lane, path, &merged(path, update))).await
+        self.write_job(move |lane, path| publish(lane, path, &merged(lane, path, update))).await
     }
 
     /// Stores `document` as the whole file, dropping the fields it lacks (Node's `forget…` writes
@@ -358,7 +356,7 @@ impl CredentialFile {
         without: &'static [&'static str],
     ) -> io::Result<bool> {
         self.write_job(move |lane, path| {
-            let current = match read_document(path) {
+            let current = match read_document(lane, path) {
                 Probe::Present(map) => map,
                 Probe::Absent => Document::new(),
                 Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
@@ -398,7 +396,7 @@ impl CredentialFile {
     /// document (the generation the refresh exchanged is still the one stored). Returns whether it published.
     pub async fn replace_refreshed(&self, unchanged: impl FnOnce(&Document) -> bool + Send + 'static, document: Document) -> io::Result<bool> {
         self.write_job(move |lane, path| {
-            let current = match read_document(path) {
+            let current = match read_document(lane, path) {
                 Probe::Present(map) => map,
                 Probe::Absent => Document::new(),
                 Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
@@ -414,7 +412,7 @@ impl CredentialFile {
 
     /// Removes the credential (logout).
     pub async fn remove(&self) -> io::Result<()> {
-        self.write_job(|_, path| match fs::remove_file(path) {
+        self.write_job(|lane, path| match easyhub_fsio::remove_file(lane, path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         })
@@ -444,13 +442,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = file(&dir);
         assert_eq!(f.load::<Tokens>().await, Probe::Absent);
-        fs::write(f.path(), r#"{"access":"a","refresh":"r","future":{"k":1}}"#).unwrap();
+        easyhub_testkit::write(f.path(), r#"{"access":"a","refresh":"r","future":{"k":1}}"#);
         f.save(&Tokens { access: "a2".into(), refresh: "r2".into() }).await.unwrap();
         let Probe::Present(doc) = f.load_document().await else { panic!("present") };
         assert_eq!(doc["future"], json!({"k": 1}));
         assert_eq!(doc["access"], "a2");
         assert_eq!(f.load::<Tokens>().await, Probe::Present(Tokens { access: "a2".into(), refresh: "r2".into() }));
-        fs::write(f.path(), "{ half").unwrap();
+        easyhub_testkit::write(f.path(), "{ half");
         assert_eq!(f.load::<Tokens>().await, Probe::Unreadable);
         assert!(f.replace_if(|_| true, Map::new()).await.is_err(), "an unreadable file is never overwritten as if absent");
     }
@@ -459,7 +457,7 @@ mod tests {
     async fn replace_if_publishes_only_over_the_pair_the_refresher_read() {
         let dir = tempfile::tempdir().unwrap();
         let f = file(&dir);
-        fs::write(f.path(), r#"{"access":"old","refresh":"r1"}"#).unwrap();
+        easyhub_testkit::write(f.path(), r#"{"access":"old","refresh":"r1"}"#);
         let fresh = |a: &str, r: &str| {
             let mut m = Map::new();
             m.insert("access".into(), a.into());
@@ -482,11 +480,11 @@ mod tests {
     async fn an_unusable_credential_is_classified_by_what_its_read_stated() {
         let dir = tempfile::tempdir().unwrap();
         let f = file(&dir);
-        fs::write(f.path(), "[ half").unwrap();
+        easyhub_testkit::write(f.path(), "[ half");
         let broken = f.credential::<Tokens>().await.unwrap_err();
         assert_eq!(broken, Unusable::Broken);
         assert!(broken.provider_error("the credential file cannot be read").user_can_act());
-        fs::write(f.path(), r#"{"access":"a"}"#).unwrap();
+        easyhub_testkit::write(f.path(), r#"{"access":"a"}"#);
         assert_eq!(f.credential::<Tokens>().await.unwrap_err(), Unusable::Broken, "a document that is not the credential's shape");
         let unrun = Unusable::from(&io::Error::other(LaneUnrun));
         assert_eq!(unrun, Unusable::Failed);
@@ -544,8 +542,8 @@ mod tests {
         let tokens = easyhub_rt::testing::tokens();
         let io = CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
         let (first, second) = (dir.path().join("first.json"), dir.path().join("second.json"));
-        fs::write(&first, r#"{"account":"first"}"#).unwrap();
-        fs::write(&second, r#"{"account":"second"}"#).unwrap();
+        easyhub_testkit::write(&first, r#"{"account":"first"}"#);
+        easyhub_testkit::write(&second, r#"{"account":"second"}"#);
         let moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let selection = moved.clone();
         let following = CredentialFile::new(dir.path().join("x-oauth.json"), io).following(std::sync::Arc::new(move || {
@@ -570,7 +568,7 @@ mod tests {
         easyhub_rt::testing::tokens();
         let dir = tempfile::tempdir().unwrap();
         let f = file(&dir);
-        fs::write(f.path(), r#"{"access":"old","refresh":"r1","expiresAt":1,"future":true}"#).unwrap();
+        easyhub_testkit::write(f.path(), r#"{"access":"old","refresh":"r1","expiresAt":1,"future":true}"#);
         let mut update = Map::new();
         update.insert("expires_at".into(), 5_000_000_000_000_u64.into());
         assert!(f.replace_if_without(|_| true, update, &["expiresAt"]).await.unwrap());

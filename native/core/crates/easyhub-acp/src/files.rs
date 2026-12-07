@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use easyhub_core_api::domain::common::AbsPath;
 use easyhub_core_api::domain::fs::FileService;
 use easyhub_core_api::domain::fs::ReadRange;
+use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneToken;
 use serde_json::Value;
@@ -72,9 +74,13 @@ pub trait TextFiles: Send + Sync {
 }
 
 impl ServiceFiles {
-    /// Runs `job` on the files' lane; `what` names what it does, for its failure.
-    async fn on_lane<R: Send + 'static>(&self, what: &str, job: impl FnOnce() -> std::io::Result<R> + Send + 'static) -> Result<R, String> {
-        match self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |_| job()) {
+    /// Runs `job` on `lane`; `what` names what it does, for its failure.
+    async fn run_on<L: LaneToken, R: Send + 'static>(
+        lane: L,
+        what: &str,
+        job: impl FnOnce(&InLane<L>) -> std::io::Result<R> + Send + 'static,
+    ) -> Result<R, String> {
+        match lane.submit(&tokio_util::sync::CancellationToken::new(), job) {
             Ok(job) => job.await.map_err(|_| format!("{what} failed"))?.map_err(|error| error.to_string()),
             Err(_) => Err(format!("{what} failed")),
         }
@@ -85,6 +91,7 @@ impl ServiceFiles {
 pub struct ServiceFiles {
     pub files: Arc<dyn FileService>,
     pub lane: InteractiveIo,
+    pub write_lane: DurabilityIo,
 }
 
 #[async_trait]
@@ -100,13 +107,13 @@ impl TextFiles for ServiceFiles {
     }
 
     async fn is_file(&self, path: AbsPath) -> bool {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        self.on_lane("checking file", move || Ok(std::fs::metadata(path.as_path()).is_ok_and(|meta| meta.is_file()))).await.unwrap_or(false)
+        Self::run_on(self.lane, "checking file", move |lane| Ok(easyhub_fsio::metadata(lane, path.as_path()).is_ok_and(|meta| meta.is_file())))
+            .await
+            .unwrap_or(false)
     }
 
     async fn resolved(&self, path: AbsPath) -> Result<AbsPath, String> {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |_| std::fs::canonicalize(path.as_path()));
+        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |lane| easyhub_fsio::canonicalize(lane, path.as_path()));
         let resolved = match job {
             Ok(job) => job.await.map_err(|_| "the file could not be looked at".to_owned())?,
             Err(_) => return Err("the file could not be looked at".to_owned()),
@@ -119,15 +126,14 @@ impl TextFiles for ServiceFiles {
     }
 
     async fn create_bytes(&self, path: AbsPath, bytes: Vec<u8>) -> Result<(), String> {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |_| {
+        let job = self.write_lane.submit(&tokio_util::sync::CancellationToken::new(), move |lane| {
             let folder = path.as_path().parent().ok_or_else(|| std::io::Error::other("the file has no folder"))?;
-            std::fs::create_dir_all(folder)?;
+            easyhub_fsio::create_dir_all(lane, folder)?;
             // Written whole beside its place, then linked into it: a CLI starting meanwhile reads all of it or nothing.
             let staged = folder.join(format!(".{}.staged", uuid::Uuid::new_v4().simple()));
-            std::fs::write(&staged, bytes)?;
-            let linked = std::fs::hard_link(&staged, path.as_path());
-            std::fs::remove_file(&staged)?;
+            easyhub_fsio::write(lane, &staged, bytes)?;
+            let linked = easyhub_fsio::hard_link(lane, &staged, path.as_path());
+            easyhub_fsio::remove_file(lane, &staged)?;
             match linked {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
                 linked => linked,
@@ -140,8 +146,7 @@ impl TextFiles for ServiceFiles {
     }
 
     async fn make_folder(&self, path: AbsPath) -> Result<(), String> {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |_| std::fs::create_dir_all(path.as_path()));
+        let job = self.write_lane.submit(&tokio_util::sync::CancellationToken::new(), move |lane| easyhub_fsio::create_dir_all(lane, path.as_path()));
         match job {
             Ok(job) => job.await.map_err(|_| "the folder could not be made".to_owned())?.map_err(|error| error.to_string()),
             Err(_) => Err("the folder could not be made".to_owned()),
@@ -149,8 +154,7 @@ impl TextFiles for ServiceFiles {
     }
 
     async fn remove_folder(&self, path: AbsPath) -> Result<(), String> {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |_| match std::fs::remove_dir_all(path.as_path()) {
+        let job = self.write_lane.submit(&tokio_util::sync::CancellationToken::new(), move |lane| match easyhub_fsio::remove_dir_all(lane, path.as_path()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             removed => removed,
         });
@@ -161,16 +165,15 @@ impl TextFiles for ServiceFiles {
     }
 
     async fn folders(&self, path: AbsPath) -> Result<Vec<String>, String> {
-        #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "a lane job")]
-        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |_| {
-            let entries = match std::fs::read_dir(path.as_path()) {
+        let job = self.lane.submit(&tokio_util::sync::CancellationToken::new(), move |lane| {
+            let entries = match easyhub_fsio::read_dir(lane, path.as_path()) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 entries => entries?,
             };
             let mut folders = Vec::new();
             for entry in entries {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
+                if entry.file_type(lane)?.is_dir() {
                     folders.push(entry.file_name().to_string_lossy().into_owned());
                 }
             }
@@ -184,39 +187,36 @@ impl TextFiles for ServiceFiles {
 
     async fn replace(&self, path: AbsPath, text: String) -> Result<(), String> {
         // Written whole beside its place, then moved onto it.
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = move || {
+        Self::run_on(self.write_lane, "writing the file", move |lane| {
             let folder = path.as_path().parent().ok_or_else(|| std::io::Error::other("the file has no folder"))?;
-            std::fs::create_dir_all(folder)?;
+            easyhub_fsio::create_dir_all(lane, folder)?;
             let staged = folder.join(format!(".{}.staged", uuid::Uuid::new_v4().simple()));
-            std::fs::write(&staged, text)?;
-            let renamed = std::fs::rename(&staged, path.as_path());
+            easyhub_fsio::write(lane, &staged, text)?;
+            let renamed = easyhub_fsio::rename(lane, &staged, path.as_path());
             if renamed.is_err() {
-                let _ = std::fs::remove_file(&staged);
+                let _ = easyhub_fsio::remove_file(lane, &staged);
             }
             renamed
-        };
-        self.on_lane("writing the file", job).await
+        })
+        .await
     }
 
     async fn rename(&self, from: AbsPath, to: AbsPath) -> Result<(), String> {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = move || {
+        Self::run_on(self.write_lane, "moving the file", move |lane| {
             if let Some(folder) = to.as_path().parent() {
-                std::fs::create_dir_all(folder)?;
+                easyhub_fsio::create_dir_all(lane, folder)?;
             }
-            std::fs::rename(from.as_path(), to.as_path())
-        };
-        self.on_lane("moving the file", job).await
+            easyhub_fsio::rename(lane, from.as_path(), to.as_path())
+        })
+        .await
     }
 
     async fn remove_file(&self, path: AbsPath) -> Result<(), String> {
-        #[allow(clippy::disallowed_methods, reason = "a lane job")]
-        let job = move || match std::fs::remove_file(path.as_path()) {
+        Self::run_on(self.write_lane, "removing the file", move |lane| match easyhub_fsio::remove_file(lane, path.as_path()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             removed => removed,
-        };
-        self.on_lane("removing the file", job).await
+        })
+        .await
     }
 }
 

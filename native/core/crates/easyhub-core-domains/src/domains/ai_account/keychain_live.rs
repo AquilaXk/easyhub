@@ -30,7 +30,7 @@ impl HolderLive {
     /// Reads the private file's layout problem on the lane and keeps it for `status()`.
     async fn read_unsafe_store(&self) {
         let path = self.plugin_data.clone();
-        let job = LaneToken::submit_wait(self.io, &CancellationToken::new(), move |_| easyhub_secrets::unsafe_store(&path)).await;
+        let job = LaneToken::submit_wait(self.io, &CancellationToken::new(), move |lane| easyhub_secrets::unsafe_store(lane, &path)).await;
         if let Ok(job) = job
             && let Ok(found) = job.await
         {

@@ -4,8 +4,6 @@
 //! missing. The roster owes the same keys itself now, so what an upgrade finds in the file joins them
 //! there; the file is then renamed to `.folded` (kept, never read again).
 
-#![allow(clippy::disallowed_methods, reason = "the record is read and renamed only in a lane job (the caller proves the lane)")]
-
 use std::path::Path;
 
 use easyhub_rt::InLane;
@@ -74,7 +72,7 @@ pub fn fold<L: WriteLane>(data_dir: &Path, roster: &mut Roster, lane: &InLane<L>
         Err(_) => Record::damaged(),
     };
     roster.owe_access(lane, &record.keys, record.unknown)?;
-    if let Err(error) = std::fs::rename(&path, path.with_file_name(FOLDED)) {
+    if let Err(error) = easyhub_fsio::rename(lane, &path, path.with_file_name(FOLDED)) {
         tracing::warn!(?error, "pc access: the old pending-revoke record was merged but could not be renamed");
     }
     Ok(true)
@@ -102,8 +100,8 @@ mod tests {
     }
 
     fn write_record(dir: &Path, text: &str) {
-        std::fs::create_dir_all(dir.join(DIR)).unwrap();
-        std::fs::write(dir.join(DIR).join(FILE), text).unwrap();
+        easyhub_testkit::create_dir_all(dir.join(DIR));
+        easyhub_testkit::write(dir.join(DIR).join(FILE), text);
     }
 
     #[test]
@@ -113,7 +111,7 @@ mod tests {
         let (a, b) = (generate_claim_key_pair().public_key, generate_claim_key_pair().public_key);
         write_record(&path, &format!("{{\"keys\":[\"{a}\",\"{b}\",\"{a}\"],\"unknown\":null}}"));
         let roster_dir = path.join("remote");
-        std::fs::create_dir_all(&roster_dir).unwrap();
+        easyhub_testkit::create_dir_all(&roster_dir);
         let (owed, again, reloaded) = on_lane({
             let (path, a) = (path.clone(), a.clone());
             move |lane| {
@@ -130,8 +128,8 @@ mod tests {
         assert_eq!(owed.unknown, 0);
         assert!(!again, "the record is folded once");
         assert_eq!(reloaded, owed, "the merge is durable");
-        assert!(!path.join(DIR).join(FILE).exists());
-        assert!(path.join(DIR).join(FOLDED).exists());
+        assert!(!easyhub_testkit::exists(path.join(DIR).join(FILE)));
+        assert!(easyhub_testkit::exists(path.join(DIR).join(FOLDED)));
     }
 
     #[test]
@@ -145,7 +143,7 @@ mod tests {
         }
         write_record(&path, "garbage");
         let roster_dir = path.join("remote");
-        std::fs::create_dir_all(&roster_dir).unwrap();
+        easyhub_testkit::create_dir_all(&roster_dir);
         let owed = on_lane(move |lane| {
             let mut roster = Roster::load(lane, &roster_dir).unwrap();
             fold(&path, &mut roster, lane).unwrap();
@@ -164,6 +162,6 @@ mod tests {
             roster.owed_access()
         });
         assert_eq!((owed.keys.len(), owed.unknown), (0, 0));
-        assert!(!dir.path().join(DIR).exists(), "nothing is created");
+        assert!(!easyhub_testkit::exists(dir.path().join(DIR)), "nothing is created");
     }
 }

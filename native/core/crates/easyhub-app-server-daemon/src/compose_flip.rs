@@ -2104,7 +2104,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         refusals: Arc::new(crate::acp_tools::KeptRefusals::in_data_dir(&b.data_dir, b.tokens.durability_io)),
         presets: b.agent_presets.clone(),
         processes: b.process_manager.clone(),
-        files: Arc::new(easyhub_acp::files::ServiceFiles { files: b.files.clone(), lane: b.tokens.interactive_io }),
+        files: Arc::new(easyhub_acp::files::ServiceFiles { files: b.files.clone(), lane: b.tokens.interactive_io, write_lane: b.tokens.durability_io }),
         fit: Arc::new(easyhub_exthost::ExtImageCodec::new(b.ext_host.clone())),
         enabled: {
             let (config, env) = (config.clone(), b.env.clone());
@@ -2886,7 +2886,8 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 readers
             },
         },
-    });
+    })
+    .await;
     // The runtime scope connects while the daemon boots, without holding the boot up (boot/tools.mjs:57).
     drop(mcp.glue.start_runtime_scope());
 
