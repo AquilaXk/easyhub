@@ -4,7 +4,10 @@
 //! classified into one of the nine additive [`DaemonPermission`] domains (or handshake/unsubscribe).
 //! Any unknown or unmapped method fails closed with [`MethodPermission::Deny`].
 
+use easyhub_app_protocol::common::OpDomain;
+use easyhub_app_protocol::v1::InitializeCapabilities;
 use easyhub_protocol::DaemonPermission;
+use easyhub_protocol::Origin;
 use easyhub_protocol::PermissionSet;
 use serde_json::Value;
 
@@ -17,6 +20,8 @@ pub enum MethodPermission {
     AlwaysAllowed,
     /// Requires a specific additive [`DaemonPermission`].
     Require(DaemonPermission),
+    /// Requires every permission bit in a non-empty [`PermissionSet`].
+    RequireAll(PermissionSet),
     /// Unknown or unclassified method: always refused (fail-closed), even for `PermissionSet::ALL`.
     Deny,
 }
@@ -27,12 +32,177 @@ pub const fn is_authorized(granted: PermissionSet, requirement: MethodPermission
     match requirement {
         MethodPermission::Handshake | MethodPermission::AlwaysAllowed => true,
         MethodPermission::Require(permission) => granted.contains(permission),
+        MethodPermission::RequireAll(required) => !required.is_empty() && granted.contains_all(required),
         MethodPermission::Deny => false,
     }
 }
 
+/// Authorizes privileged `initialize` capability claims against transport origin and effective permissions.
+///
+/// - `capabilities.host` and `capabilities.modelProxy: true` require `Origin::Local` and `DaemonManage`.
+/// - `capabilities.approvalsInbox: true` requires `Some(perms)` holding workspace/approval visibility or
+///   decision permission (`WorkspaceRead`, `WorkspaceWrite`, or `HubExecute`).
+/// - Handshakes that claim none of these privileged capabilities remain allowed so the connection can
+///   complete `initialize` and be gated fail-closed on subsequent RPCs.
+pub fn authorize_initialize_capabilities(origin: Origin, effective: Option<PermissionSet>, capabilities: Option<&InitializeCapabilities>) -> bool {
+    let Some(caps) = capabilities else {
+        return true;
+    };
+    let claims_host_or_proxy = caps.host.is_some() || caps.model_proxy == Some(true);
+    if claims_host_or_proxy {
+        if origin != Origin::Local {
+            return false;
+        }
+        if !effective.is_some_and(|perms| perms.contains(DaemonPermission::DaemonManage)) {
+            return false;
+        }
+    }
+    if caps.approvals_inbox == Some(true) {
+        let can_receive_approvals = effective.is_some_and(|perms| {
+            perms.contains(DaemonPermission::WorkspaceRead) || perms.contains(DaemonPermission::WorkspaceWrite) || perms.contains(DaemonPermission::HubExecute)
+        });
+        if !can_receive_approvals {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_daemon_feed_id(feed_id: &str) -> bool {
     feed_id == "app" || feed_id.starts_with("login:")
+}
+
+fn feed_heads_permission(params: Option<&Value>) -> MethodPermission {
+    let Some(ids) = params.and_then(|p| p.get("feedIds")).and_then(Value::as_array) else {
+        return MethodPermission::Require(DaemonPermission::DaemonRead);
+    };
+    if ids.is_empty() {
+        return MethodPermission::Require(DaemonPermission::DaemonRead);
+    }
+    const BOTH: PermissionSet = PermissionSet::singleton(DaemonPermission::DaemonRead).union(PermissionSet::singleton(DaemonPermission::WorkspaceRead));
+    let mut required = PermissionSet::EMPTY;
+    for entry in ids {
+        match entry.as_str() {
+            Some(id) if is_daemon_feed_id(id) => required.insert(DaemonPermission::DaemonRead),
+            _ => required.insert(DaemonPermission::WorkspaceRead),
+        }
+        if required == BOTH {
+            break;
+        }
+    }
+    if required == PermissionSet::singleton(DaemonPermission::DaemonRead) {
+        MethodPermission::Require(DaemonPermission::DaemonRead)
+    } else if required == PermissionSet::singleton(DaemonPermission::WorkspaceRead) {
+        MethodPermission::Require(DaemonPermission::WorkspaceRead)
+    } else {
+        MethodPermission::RequireAll(required)
+    }
+}
+
+fn parse_op_domain(scope: &str) -> Option<OpDomain> {
+    match scope {
+        "core" => Some(OpDomain::Core),
+        "thread" => Some(OpDomain::Thread),
+        "config" => Some(OpDomain::Config),
+        "account" => Some(OpDomain::Account),
+        "agent" => Some(OpDomain::Agent),
+        "instructions" => Some(OpDomain::Instructions),
+        "connector" => Some(OpDomain::Connector),
+        "project" => Some(OpDomain::Project),
+        "projectFs" => Some(OpDomain::ProjectFs),
+        "transfer" => Some(OpDomain::Transfer),
+        "lsp" => Some(OpDomain::Lsp),
+        "document" => Some(OpDomain::Document),
+        "media" => Some(OpDomain::Media),
+        "channel" => Some(OpDomain::Channel),
+        "import" => Some(OpDomain::Import),
+        "mcp" => Some(OpDomain::Mcp),
+        "skills" => Some(OpDomain::Skills),
+        "plugins" => Some(OpDomain::Plugins),
+        "localProvider" => Some(OpDomain::LocalProvider),
+        "terminal" => Some(OpDomain::Terminal),
+        "process" => Some(OpDomain::Process),
+        "git" => Some(OpDomain::Git),
+        "github" => Some(OpDomain::Github),
+        "remoteAccess" => Some(OpDomain::RemoteAccess),
+        "notify" => Some(OpDomain::Notify),
+        "room" => Some(OpDomain::Room),
+        "memory" => Some(OpDomain::Memory),
+        "update" => Some(OpDomain::Update),
+        "voice" => Some(OpDomain::Voice),
+        "diagnostics" => Some(OpDomain::Diagnostics),
+        "feedback" => Some(OpDomain::Feedback),
+        "approval" => Some(OpDomain::Approval),
+        "host" => Some(OpDomain::Host),
+        _ => None,
+    }
+}
+
+const fn op_domain_permission(domain: OpDomain, fence: bool) -> DaemonPermission {
+    match domain {
+        OpDomain::Thread
+        | OpDomain::Project
+        | OpDomain::ProjectFs
+        | OpDomain::Transfer
+        | OpDomain::Lsp
+        | OpDomain::Document
+        | OpDomain::Media
+        | OpDomain::Terminal
+        | OpDomain::Git
+        | OpDomain::Github
+        | OpDomain::Room => {
+            if fence {
+                DaemonPermission::WorkspaceWrite
+            } else {
+                DaemonPermission::WorkspaceRead
+            }
+        }
+        OpDomain::Process => DaemonPermission::HubExecute,
+        OpDomain::Channel => DaemonPermission::AutomationManage,
+        OpDomain::RemoteAccess => DaemonPermission::AccessManage,
+        OpDomain::Core
+        | OpDomain::Config
+        | OpDomain::Account
+        | OpDomain::Agent
+        | OpDomain::Instructions
+        | OpDomain::Connector
+        | OpDomain::Import
+        | OpDomain::Mcp
+        | OpDomain::Skills
+        | OpDomain::Plugins
+        | OpDomain::LocalProvider
+        | OpDomain::Notify
+        | OpDomain::Memory
+        | OpDomain::Update
+        | OpDomain::Voice
+        | OpDomain::Diagnostics
+        | OpDomain::Feedback
+        | OpDomain::Approval
+        | OpDomain::Host => {
+            if fence {
+                DaemonPermission::DaemonManage
+            } else {
+                DaemonPermission::DaemonRead
+            }
+        }
+    }
+}
+
+fn op_status_permission(params: Option<&Value>) -> MethodPermission {
+    let Some(scope) = params.and_then(|p| p.get("scope")).and_then(Value::as_str) else {
+        return MethodPermission::Deny;
+    };
+    let fence = !matches!(params.and_then(|p| p.get("fence")), None | Some(Value::Bool(false)));
+    if let Some(thread_id) = scope.strip_prefix("thread:") {
+        if thread_id.is_empty() {
+            return MethodPermission::Deny;
+        }
+        return MethodPermission::Require(op_domain_permission(OpDomain::Thread, fence));
+    }
+    let Some(domain) = parse_op_domain(scope) else {
+        return MethodPermission::Deny;
+    };
+    MethodPermission::Require(op_domain_permission(domain, fence))
 }
 
 /// Returns the fail-closed permission required to answer a server-to-client request `method`.
@@ -118,13 +288,7 @@ pub fn required_method_permission(method: &str, params: Option<&Value>) -> Metho
         },
         "feed" => match action {
             "unsubscribe" => MethodPermission::AlwaysAllowed,
-            "heads" => {
-                let all_workspace = params
-                    .and_then(|p| p.get("feedIds"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|v| v.as_str().is_some_and(|id| !id.is_empty() && !is_daemon_feed_id(id))));
-                if all_workspace { MethodPermission::Require(DaemonPermission::WorkspaceRead) } else { MethodPermission::Require(DaemonPermission::DaemonRead) }
-            }
+            "heads" => feed_heads_permission(params),
             "subscribe" => {
                 // Fail-closed: only explicit daemon feeds (`app`, `login:*`) use `daemon.read`;
                 // bare thread feeds (`sess_*`) and scoped workspace/terminal/process/lsp/fs/search/git/media feeds require `workspace.read`.
@@ -138,14 +302,7 @@ pub fn required_method_permission(method: &str, params: Option<&Value>) -> Metho
             _ => MethodPermission::Deny,
         },
         "op" => match action {
-            "status" => {
-                let scope = params.and_then(|p| p.get("scope")).and_then(Value::as_str).unwrap_or("");
-                if scope.starts_with("thread:") || matches!(scope, "project" | "media" | "terminal" | "git" | "room" | "thread") {
-                    MethodPermission::Require(DaemonPermission::WorkspaceRead)
-                } else {
-                    MethodPermission::Require(DaemonPermission::DaemonRead)
-                }
-            }
+            "status" => op_status_permission(params),
             _ => MethodPermission::Deny,
         },
         "blob" => match action {
@@ -891,17 +1048,57 @@ fn transfer_permission(action: &str) -> MethodPermission {
 mod tests {
     use easyhub_app_protocol::CLIENT_METHODS;
     use easyhub_app_protocol::CLIENT_NOTIFICATIONS;
+    use easyhub_app_protocol::Mutation;
     use easyhub_app_protocol::SERVER_REQUESTS;
+    use easyhub_app_protocol::v1::HostCapabilities;
     use serde_json::json;
 
     use super::*;
 
+    const ALL_OP_DOMAINS: [OpDomain; 33] = [
+        OpDomain::Core,
+        OpDomain::Thread,
+        OpDomain::Config,
+        OpDomain::Account,
+        OpDomain::Agent,
+        OpDomain::Instructions,
+        OpDomain::Connector,
+        OpDomain::Project,
+        OpDomain::ProjectFs,
+        OpDomain::Transfer,
+        OpDomain::Lsp,
+        OpDomain::Document,
+        OpDomain::Media,
+        OpDomain::Channel,
+        OpDomain::Import,
+        OpDomain::Mcp,
+        OpDomain::Skills,
+        OpDomain::Plugins,
+        OpDomain::LocalProvider,
+        OpDomain::Terminal,
+        OpDomain::Process,
+        OpDomain::Git,
+        OpDomain::Github,
+        OpDomain::RemoteAccess,
+        OpDomain::Notify,
+        OpDomain::Room,
+        OpDomain::Memory,
+        OpDomain::Update,
+        OpDomain::Voice,
+        OpDomain::Diagnostics,
+        OpDomain::Feedback,
+        OpDomain::Approval,
+        OpDomain::Host,
+    ];
+
     #[test]
     fn every_client_method_and_notification_has_explicit_permission_mapping() {
         for spec in CLIENT_METHODS {
-            let req = required_method_permission(spec.method, None);
+            let sample = (spec.method == "op/status").then(|| json!({ "scope": "config", "fence": false }));
+            let req = required_method_permission(spec.method, sample.as_ref());
             assert_ne!(req, MethodPermission::Deny, "CLIENT_METHODS entry `{}` is unmapped (fail-closed)", spec.method);
         }
+        assert_eq!(required_method_permission("op/status", None), MethodPermission::Deny);
         for spec in CLIENT_NOTIFICATIONS {
             let req = required_notification_permission(spec.method);
             assert_ne!(req, MethodPermission::Deny, "CLIENT_NOTIFICATIONS entry `{}` is unmapped (fail-closed)", spec.method);
@@ -910,6 +1107,177 @@ mod tests {
             let req = required_server_request_response_permission(spec.method);
             assert_ne!(req, MethodPermission::Deny, "SERVER_REQUESTS entry `{}` is unmapped (fail-closed)", spec.method);
         }
+    }
+
+    #[test]
+    fn op_status_maps_every_op_domain_read_and_fence_and_fails_closed_on_unknown_scopes() {
+        // Every Mutation::Op(domain) in CLIENT_METHODS must be present in ALL_OP_DOMAINS.
+        for spec in CLIENT_METHODS {
+            if let Mutation::Op(domain) = spec.mutation {
+                assert!(ALL_OP_DOMAINS.contains(&domain), "missing OpDomain `{domain:?}` from ALL_OP_DOMAINS");
+            }
+        }
+        for domain in ALL_OP_DOMAINS {
+            let wire = domain.wire();
+            assert_eq!(parse_op_domain(wire), Some(domain), "parse_op_domain failed for `{wire}`");
+            let (expected_read, expected_fence) = match domain {
+                OpDomain::Thread
+                | OpDomain::Project
+                | OpDomain::ProjectFs
+                | OpDomain::Transfer
+                | OpDomain::Lsp
+                | OpDomain::Document
+                | OpDomain::Media
+                | OpDomain::Terminal
+                | OpDomain::Git
+                | OpDomain::Github
+                | OpDomain::Room => (DaemonPermission::WorkspaceRead, DaemonPermission::WorkspaceWrite),
+                OpDomain::Process => (DaemonPermission::HubExecute, DaemonPermission::HubExecute),
+                OpDomain::Channel => (DaemonPermission::AutomationManage, DaemonPermission::AutomationManage),
+                OpDomain::RemoteAccess => (DaemonPermission::AccessManage, DaemonPermission::AccessManage),
+                OpDomain::Core
+                | OpDomain::Config
+                | OpDomain::Account
+                | OpDomain::Agent
+                | OpDomain::Instructions
+                | OpDomain::Connector
+                | OpDomain::Import
+                | OpDomain::Mcp
+                | OpDomain::Skills
+                | OpDomain::Plugins
+                | OpDomain::LocalProvider
+                | OpDomain::Notify
+                | OpDomain::Memory
+                | OpDomain::Update
+                | OpDomain::Voice
+                | OpDomain::Diagnostics
+                | OpDomain::Feedback
+                | OpDomain::Approval
+                | OpDomain::Host => (DaemonPermission::DaemonRead, DaemonPermission::DaemonManage),
+            };
+            assert_eq!(
+                required_method_permission("op/status", Some(&json!({ "scope": wire, "fence": false }))),
+                MethodPermission::Require(expected_read),
+                "read op/status for `{wire}`"
+            );
+            assert_eq!(
+                required_method_permission("op/status", Some(&json!({ "scope": wire, "fence": true }))),
+                MethodPermission::Require(expected_fence),
+                "fence op/status for `{wire}`"
+            );
+            // Non-boolean fence fails closed to mutation permission.
+            assert_eq!(
+                required_method_permission("op/status", Some(&json!({ "scope": wire, "fence": "yes" }))),
+                MethodPermission::Require(expected_fence),
+                "non-bool fence op/status for `{wire}`"
+            );
+            if expected_read != expected_fence {
+                assert!(
+                    !is_authorized(
+                        PermissionSet::singleton(expected_read),
+                        required_method_permission("op/status", Some(&json!({ "scope": wire, "fence": true })))
+                    ),
+                    "read-only permission must NOT fence `{wire}`"
+                );
+            }
+        }
+        // Thread-scoped op/status.
+        assert_eq!(
+            required_method_permission("op/status", Some(&json!({ "scope": "thread:t1", "fence": false }))),
+            MethodPermission::Require(DaemonPermission::WorkspaceRead)
+        );
+        assert_eq!(
+            required_method_permission("op/status", Some(&json!({ "scope": "thread:t1", "fence": true }))),
+            MethodPermission::Require(DaemonPermission::WorkspaceWrite)
+        );
+        // Unknown, empty, or malformed scopes fail closed even for PermissionSet::ALL.
+        for bogus in ["", "thread:", "unknown", "workflow", "Config", "project_fs", "remote_access"] {
+            for fence in [false, true] {
+                let req = required_method_permission("op/status", Some(&json!({ "scope": bogus, "fence": fence })));
+                assert_eq!(req, MethodPermission::Deny, "bogus scope `{bogus}` fence={fence} must fail closed");
+                assert!(!is_authorized(PermissionSet::ALL, req));
+            }
+        }
+        assert_eq!(required_method_permission("op/status", Some(&json!({ "fence": false }))), MethodPermission::Deny);
+    }
+
+    #[test]
+    fn feed_heads_enforces_all_required_permissions_for_mixed_arrays() {
+        let daemon_read = PermissionSet::singleton(DaemonPermission::DaemonRead);
+        let ws_read = PermissionSet::singleton(DaemonPermission::WorkspaceRead);
+        let both = daemon_read.union(ws_read);
+
+        let mixed = required_method_permission("feed/heads", Some(&json!({ "feedIds": ["app", "sess_1"] })));
+        assert_eq!(mixed, MethodPermission::RequireAll(both));
+        assert!(!is_authorized(daemon_read, mixed), "daemon.read alone must not read mixed feed/heads");
+        assert!(!is_authorized(ws_read, mixed), "workspace.read alone must not read mixed feed/heads");
+        assert!(is_authorized(both, mixed), "daemon.read + workspace.read allows mixed feed/heads");
+
+        let mixed_login_term = required_method_permission("feed/heads", Some(&json!({ "feedIds": ["login:flow1", "terminal:t1"] })));
+        assert_eq!(mixed_login_term, MethodPermission::RequireAll(both));
+        assert!(!is_authorized(daemon_read, mixed_login_term));
+        assert!(!is_authorized(ws_read, mixed_login_term));
+        assert!(is_authorized(both, mixed_login_term));
+
+        let mixed_empty_id = required_method_permission("feed/heads", Some(&json!({ "feedIds": ["app", ""] })));
+        assert_eq!(mixed_empty_id, MethodPermission::RequireAll(both));
+
+        assert_eq!(
+            required_method_permission("feed/heads", Some(&json!({ "feedIds": ["app", "login:flow1"] }))),
+            MethodPermission::Require(DaemonPermission::DaemonRead)
+        );
+        assert_eq!(
+            required_method_permission("feed/heads", Some(&json!({ "feedIds": ["sess_1", "terminal:t1"] }))),
+            MethodPermission::Require(DaemonPermission::WorkspaceRead)
+        );
+        assert_eq!(required_method_permission("feed/heads", Some(&json!({ "feedIds": [] }))), MethodPermission::Require(DaemonPermission::DaemonRead));
+        assert_eq!(required_method_permission("feed/heads", Some(&json!({}))), MethodPermission::Require(DaemonPermission::DaemonRead));
+        assert!(!is_authorized(PermissionSet::ALL, MethodPermission::RequireAll(PermissionSet::EMPTY)));
+    }
+
+    #[test]
+    fn initialize_capabilities_enforces_origin_and_semantic_permissions() {
+        let daemon_read = Some(PermissionSet::singleton(DaemonPermission::DaemonRead));
+        let daemon_manage = Some(PermissionSet::singleton(DaemonPermission::DaemonManage));
+        let ws_read = Some(PermissionSet::singleton(DaemonPermission::WorkspaceRead));
+        let ws_write = Some(PermissionSet::singleton(DaemonPermission::WorkspaceWrite));
+        let hub_exec = Some(PermissionSet::singleton(DaemonPermission::HubExecute));
+        let all = Some(PermissionSet::ALL);
+
+        // Unprivileged handshake succeeds regardless of origin/permissions (subsequent RPCs fail closed).
+        assert!(authorize_initialize_capabilities(Origin::Relay, None, None));
+        assert!(authorize_initialize_capabilities(Origin::Relay, None, Some(&InitializeCapabilities::default())));
+
+        // modelProxy requires Origin::Local + DaemonManage.
+        let model_proxy = InitializeCapabilities { model_proxy: Some(true), ..Default::default() };
+        assert!(authorize_initialize_capabilities(Origin::Local, daemon_manage, Some(&model_proxy)));
+        assert!(authorize_initialize_capabilities(Origin::Local, all, Some(&model_proxy)));
+        assert!(!authorize_initialize_capabilities(Origin::Relay, all, Some(&model_proxy)));
+        assert!(!authorize_initialize_capabilities(Origin::Ssh, all, Some(&model_proxy)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, ws_read, Some(&model_proxy)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, None, Some(&model_proxy)));
+
+        // host capabilities require Origin::Local + DaemonManage.
+        let host_media = InitializeCapabilities { host: Some(HostCapabilities { media: true, ..Default::default() }), ..Default::default() };
+        assert!(authorize_initialize_capabilities(Origin::Local, daemon_manage, Some(&host_media)));
+        assert!(!authorize_initialize_capabilities(Origin::Relay, all, Some(&host_media)));
+        assert!(!authorize_initialize_capabilities(Origin::Ssh, all, Some(&host_media)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, ws_read, Some(&host_media)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, None, Some(&host_media)));
+
+        // approvalsInbox requires Some(perms) with WorkspaceRead, WorkspaceWrite, or HubExecute.
+        let inbox = InitializeCapabilities { approvals_inbox: Some(true), ..Default::default() };
+        assert!(authorize_initialize_capabilities(Origin::Local, ws_read, Some(&inbox)));
+        assert!(authorize_initialize_capabilities(Origin::Relay, ws_read, Some(&inbox)));
+        assert!(authorize_initialize_capabilities(Origin::Local, ws_write, Some(&inbox)));
+        assert!(authorize_initialize_capabilities(Origin::Local, hub_exec, Some(&inbox)));
+        assert!(authorize_initialize_capabilities(Origin::Relay, all, Some(&inbox)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, None, Some(&inbox)));
+        assert!(!authorize_initialize_capabilities(Origin::Relay, None, Some(&inbox)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, Some(PermissionSet::EMPTY), Some(&inbox)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, daemon_read, Some(&inbox)));
+        assert!(!authorize_initialize_capabilities(Origin::Relay, daemon_read, Some(&inbox)));
+        assert!(!authorize_initialize_capabilities(Origin::Local, daemon_manage, Some(&inbox)));
     }
 
     #[test]

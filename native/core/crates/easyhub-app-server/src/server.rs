@@ -518,6 +518,14 @@ impl Shared {
             self.reject_core(conn, &id, &denied);
             return Inbound::Continue;
         }
+        if !request.lone_surrogates.is_empty()
+            && self.effective_permissions(conn).is_some()
+            && precheck(spec, request.params.as_ref()).is_ok()
+            && let Some(at) = free_text::refused(free_text::Kind::Request, spec.method, &request.lone_surrogates)
+        {
+            self.reject(conn, &id, &lone_refusal(&format!("{}.params", spec.method), at));
+            return Inbound::Continue;
+        }
         if !self.authorize_request(conn, spec.method, request.params.as_ref()) {
             let denied = CoreError::PermissionDenied { method: spec.method.into(), origin };
             self.reject_core(conn, &id, &denied);
@@ -650,6 +658,24 @@ impl Shared {
             return false;
         };
         crate::permissions::is_authorized(granted, requirement)
+    }
+
+    fn authorize_host_response(&self, conn: &Connection, origin: Origin, method: &str) -> bool {
+        if origin != Origin::Local {
+            return false;
+        }
+        let required = crate::permissions::required_server_request_response_permission(method);
+        self.effective_permissions(conn)
+            .is_some_and(|perms| perms.contains(easyhub_protocol::DaemonPermission::DaemonManage) && crate::permissions::is_authorized(perms, required))
+    }
+
+    fn send_permission_denied_notification(&self, conn: &Connection, origin: Origin, method: &str) {
+        let denied = CoreError::PermissionDenied { method: method.into(), origin };
+        let error = match crate::relay_answer::RelayAnswer::stored(Some(origin)) {
+            Some(answer) => answer.error(denied),
+            None => denied,
+        };
+        let _ = conn.sink.send_control(error_notification_frame(&error_data(&error)));
     }
 
     /// The context of a call `conn` makes: its origin, its window and whether it is the host claimant.
@@ -845,6 +871,10 @@ impl Shared {
             && let Err(denied) = window_scope::allows_initialize(&params)
         {
             self.reject_core(conn, id, &CoreError::PermissionDenied { method: denied.method.into(), origin });
+            return Inbound::Continue;
+        }
+        if !crate::permissions::authorize_initialize_capabilities(origin, self.effective_permissions(conn), params.capabilities.as_ref()) {
+            self.reject_core(conn, id, &CoreError::PermissionDenied { method: INITIALIZE.into(), origin });
             return Inbound::Continue;
         }
         let core_state = match self.core_state() {
@@ -1220,15 +1250,20 @@ impl Shared {
             return;
         };
         let JsonRpcResponse { id, result, lone_surrogates } = response;
-        // A `host/*` answer that held a lone surrogate outside its free-text fields ([`free_text`]) fails its request.
-        let free = conn.host_request_method(&id).is_some_and(|method| free_text::refused(free_text::Kind::Answer, method.as_str(), &lone_surrogates).is_none());
-        let (reply, decision) = if lone_surrogates.is_empty() || free { (Ok(result), None) } else { (Err(lone_answer()), Some(result)) };
-        let Err(back) = conn.complete_host_request(&id, reply) else {
+        if let Some(host_method) = conn.host_request_method(&id) {
+            let Some(origin) = (self.origin_of)(conn.id) else {
+                return;
+            };
+            if !self.authorize_host_response(conn, origin, host_method.as_str()) {
+                self.send_permission_denied_notification(conn, origin, host_method.as_str());
+                return;
+            }
+            // A `host/*` answer that held a lone surrogate outside its free-text fields ([`free_text`]) fails its request.
+            let free = free_text::refused(free_text::Kind::Answer, host_method.as_str(), &lone_surrogates).is_none();
+            let reply = if lone_surrogates.is_empty() || free { Ok(result) } else { Err(lone_answer()) };
+            let _ = conn.complete_host_request(&id, reply);
             return;
-        };
-        let Some(result) = decision.or_else(|| back.ok()) else {
-            return;
-        };
+        }
         let request = ServerRequestId(id.to_string());
         let Some((thread, method)) = self.outgoing.owner_for_response(&request, conn.id) else {
             return;
@@ -1247,12 +1282,7 @@ impl Shared {
         };
         let required = crate::permissions::required_server_request_response_permission(method.as_str());
         if !self.effective_permissions(conn).is_some_and(|perms| crate::permissions::is_authorized(perms, required)) {
-            let denied = CoreError::PermissionDenied { method: method.as_str().into(), origin };
-            let error = match crate::relay_answer::RelayAnswer::stored(Some(origin)) {
-                Some(answer) => answer.error(denied),
-                None => denied,
-            };
-            let _ = conn.sink.send_control(error_notification_frame(&error_data(&error)));
+            self.send_permission_denied_notification(conn, origin, method.as_str());
             return;
         }
         let client = &session.client;
@@ -1277,6 +1307,19 @@ impl Shared {
     /// An error response of a client does not resolve a server request (P §8.4 step 6); for a
     /// `host/*` request it is the request's failure.
     fn on_error_response(&self, conn: &Connection, response: JsonRpcError) {
+        if conn.session().is_none() {
+            return;
+        }
+        let Some(host_method) = conn.host_request_method(&response.id) else {
+            return;
+        };
+        let Some(origin) = (self.origin_of)(conn.id) else {
+            return;
+        };
+        if !self.authorize_host_response(conn, origin, host_method.as_str()) {
+            self.send_permission_denied_notification(conn, origin, host_method.as_str());
+            return;
+        }
         // An error answer has no free-text field: one that held a lone surrogate fails its request as a refused answer does,
         // so no consumer reads its U+FFFD-substituted message or data.
         let failed = if response.lone_surrogates.is_empty() {
