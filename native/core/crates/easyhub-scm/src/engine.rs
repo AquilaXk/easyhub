@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ScmFailure;
 use crate::exec::Exec;
 use crate::gh::client::GhClient;
+use crate::gh::client::GhProgramResolver;
 use crate::gh::client::GhRunner;
 use crate::gh::client::ProcessGh;
 use crate::gh::login::GithubLogin;
@@ -43,7 +44,7 @@ pub struct Scm {
     /// Where commit transactions build their scratch index (the OS temp folder, as Node).
     commit_root: PathBuf,
     processes: Arc<dyn ProcessManager>,
-    gh_program: Arc<dyn Fn() -> String + Send + Sync>,
+    gh_program: GhProgramResolver,
     /// What the last probe of each CLI found (Node's `cachedGh` / `cachedGit`): the version, or none when absent.
     /// Only a refresh looks again.
     pub(crate) cli_probes: std::sync::Mutex<CliProbes>,
@@ -60,9 +61,9 @@ impl Scm {
     /// `processes`.
     pub fn new(processes: Arc<dyn ProcessManager>, lane: MaintenanceIo, scratch_dir: PathBuf) -> Arc<Self> {
         let exec = Arc::new(Exec::new(processes.clone()));
-        let gh = Arc::new(ProcessGh::new(exec));
+        let gh = Arc::new(ProcessGh::new(exec, lane));
         let program = gh.clone();
-        Self::with_gh(processes, lane, scratch_dir, gh, Arc::new(move || program.program()))
+        Self::with_gh(processes, lane, scratch_dir, gh, Arc::new(move |lane| program.program(lane)))
     }
 
     /// An engine whose `gh` is `runner` (a recorded shim in tests); `gh_program` names the
@@ -72,14 +73,14 @@ impl Scm {
         lane: MaintenanceIo,
         scratch_dir: PathBuf,
         runner: Arc<dyn GhRunner>,
-        gh_program: Arc<dyn Fn() -> String + Send + Sync>,
+        gh_program: GhProgramResolver,
     ) -> Arc<Self> {
         let git = Git::new(Arc::new(Exec::new(processes.clone())), lane);
         let locks = RepoLocks::new();
         Arc::new(Self {
             inspector: Arc::new(GitInspector::new(git.clone(), scratch_dir.join("review"))),
             git,
-            github: Arc::new(GhClient::new(runner, locks.clone())),
+            github: Arc::new(GhClient::new(runner, locks.clone(), lane)),
             snapshots: DiffSnapshots::new(),
             scratch_dir,
             commit_root: std::env::temp_dir(),

@@ -214,7 +214,7 @@ pub fn launch_environment<P: ReadProof>(proof: &P, layout: &Layout, base: &Env) 
     launch_environment_in(proof, layout, base, &process_system_root())
 }
 
-fn launch_environment_in<P: ReadProof>(proof: &P, layout: &Layout, base: &Env, system_root: &str) -> Env {
+fn launch_environment_with(layout: &Layout, base: &Env, system_root: &str, mut probe_dir: impl FnMut(&Path) -> Option<bool>) -> Option<Env> {
     let mut env = base.clone();
     env_set(&mut env, "MSYSTEM", layout.msystem.clone());
     if env_value(&env, "PLINK_PROTOCOL").is_none() {
@@ -223,7 +223,8 @@ fn launch_environment_in<P: ReadProof>(proof: &P, layout: &Layout, base: &Env, s
     if env_value(&env, "HOME").is_none() {
         let home_path = env_value(&env, "HOMEPATH");
         let drive = format!("{}{}", env_value(&env, "HOMEDRIVE").unwrap_or_default(), home_path.clone().unwrap_or_default());
-        if home_path.is_some() && !is_system_directory(&drive, system_root) && is_dir(proof, Path::new(&drive)) {
+        let use_drive = if home_path.is_some() && !is_system_directory(&drive, system_root) { probe_dir(Path::new(&drive))? } else { false };
+        if use_drive {
             env_set(&mut env, "HOME", drive);
         } else if let Some(profile) = env_value(&env, "USERPROFILE") {
             env_set(&mut env, "HOME", profile);
@@ -245,7 +246,16 @@ fn launch_environment_in<P: ReadProof>(proof: &P, layout: &Layout, base: &Env, s
         };
         env_set(&mut env, "MSYS", joined);
     }
-    env
+    Some(env)
+}
+
+fn launch_environment_in<P: ReadProof>(proof: &P, layout: &Layout, base: &Env, system_root: &str) -> Env {
+    launch_environment_with(layout, base, system_root, |dir| Some(is_dir(proof, dir))).expect("lane probe always decides")
+}
+
+fn launch_from_layout(layout: Layout, base: &Env, built: Env) -> Launch {
+    let changed = built.into_iter().filter(|(key, value)| base.iter().find(|(k, _)| k == key).is_none_or(|(_, before)| before != value)).collect();
+    Launch { program: layout.command, env: changed }
 }
 
 /// PATH value -> its layout (or none), resolved once per PATH: a child is started with the git
@@ -271,18 +281,21 @@ pub fn launch_for<P: ReadProof>(proof: &P, base: &Env) -> Launch {
     let Some(layout) = layout_for(proof, &env_value(base, "PATH").unwrap_or_default()) else {
         return Launch { program: "git".to_owned(), env: Vec::new() };
     };
-    let changed = launch_environment(proof, &layout, base)
-        .into_iter()
-        .filter(|(key, value)| base.iter().find(|(k, _)| k == key).is_none_or(|(_, before)| before != value))
-        .collect();
-    Launch { program: layout.command, env: changed }
+    let built = launch_environment(proof, &layout, base);
+    launch_from_layout(layout, base, built)
 }
 
-/// [launch_for] when this PATH was resolved before: no file system is touched then, so a caller may take it without leaving its turn.
+/// [launch_for] when this PATH was resolved before and no filesystem probe is needed: no file
+/// system is touched, so a caller may take it without leaving its turn. Returns `None` if this
+/// PATH is uncached or if `HOME` is unset and `HOMEPATH` requires an `is_dir` check on a lane.
 pub fn launch_if_resolved(base: &Env) -> Option<Launch> {
     let path = env_value(base, "PATH").unwrap_or_default();
-    let known = resolved().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&path);
-    known.then(|| launch_for(&easyhub_fsio::Unlaned, base))
+    let cached = resolved().lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned()?;
+    let Some(layout) = cached else {
+        return Some(Launch { program: "git".to_owned(), env: Vec::new() });
+    };
+    let built = launch_environment_with(&layout, base, &process_system_root(), |_| None)?;
+    Some(launch_from_layout(layout, base, built))
 }
 
 /// `gitCommand()`: the program a git child of this process is started with, and the one a
@@ -455,5 +468,28 @@ mod launch_tests {
         easyhub_testkit::write(&present, b"");
         assert!(!forget_missing(&easyhub_fsio::Unlaned, &present.to_string_lossy()));
         assert!(forget_missing(&easyhub_fsio::Unlaned, &dir.path().join("gone.exe").to_string_lossy()));
+    }
+
+    #[test]
+    fn launch_if_resolved_never_touches_disk_and_defers_when_homepath_needs_probe() {
+        let key_some = format!("__easyhub_test_cached_some_{}__", std::process::id());
+        let key_none = format!("__easyhub_test_cached_none_{}__", std::process::id());
+        {
+            let mut cache = resolved().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key_some.clone(), Some(layout(&[])));
+            cache.insert(key_none.clone(), None);
+        }
+        let plain = launch_if_resolved(&env(&[("PATH", &key_none)])).expect("cached None resolves purely");
+        assert_eq!(plain, Launch { program: "git".to_owned(), env: Vec::new() });
+
+        let with_home = launch_if_resolved(&env(&[("PATH", &key_some), ("HOME", "C:\\h")])).expect("cached layout with HOME resolves purely");
+        assert_eq!(with_home.program, "C:\\Git\\mingw64\\bin\\git.exe");
+
+        let needs_probe = launch_if_resolved(&env(&[("PATH", &key_some), ("HOMEDRIVE", "C:"), ("HOMEPATH", "\\Users\\me")]));
+        assert_eq!(needs_probe, None, "HOMEPATH probe must defer to the lane instead of touching the filesystem");
+
+        let mut cache = resolved().lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&key_some);
+        cache.remove(&key_none);
     }
 }

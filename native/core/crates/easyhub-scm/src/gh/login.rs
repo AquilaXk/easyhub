@@ -38,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::desktop::home_dir;
 use crate::gh::client::GhClient;
+use crate::gh::client::GhProgramResolver;
+use crate::repo::in_lane;
 
 const HOSTNAME: &str = "github.com";
 const OUTPUT_KEEP_CHARS: usize = 20_000;
@@ -220,7 +222,7 @@ async fn guard(shared: Arc<Shared>, stall: std::time::Duration, limit: std::time
 pub struct GithubLogin {
     processes: Arc<dyn ProcessManager>,
     client: Arc<GhClient>,
-    program: Arc<dyn Fn() -> String + Send + Sync>,
+    program: GhProgramResolver,
     current: Mutex<Option<Arc<Shared>>>,
     sequence: AtomicU64,
     target: LoginTarget,
@@ -228,7 +230,7 @@ pub struct GithubLogin {
     limit: std::time::Duration,
 }
 impl GithubLogin {
-    pub fn new(processes: Arc<dyn ProcessManager>, client: Arc<GhClient>, program: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
+    pub fn new(processes: Arc<dyn ProcessManager>, client: Arc<GhClient>, program: GhProgramResolver) -> Self {
         Self {
             processes,
             client,
@@ -256,7 +258,10 @@ impl LoginFlow for GithubLogin {
             let _ = previous.processes.kill(&previous.handle);
         }
         let handle = ProcessHandle(format!("scm-login-{}-{}", std::process::id(), self.sequence.fetch_add(1, Ordering::Relaxed)));
-        let program = (self.program)();
+        let resolve = self.program.clone();
+        let program = in_lane(self.client.lane(), &CancellationToken::new(), move |lane| resolve(lane))
+            .await
+            .map_err(|error| LoginError::Failed(LoginFailure::Failed { code: "spawn".into(), message: error.to_string() }))?;
         let args: Vec<String> = ["auth", "login", "--hostname", HOSTNAME, "--web"].iter().map(|arg| (*arg).to_owned()).collect();
         let request = SpawnRequest {
             handle: handle.clone(),

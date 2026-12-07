@@ -9,6 +9,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use easyhub_fsio::ReadProof;
+use easyhub_rt::InLane;
+use easyhub_rt::MaintenanceIo;
 use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +27,8 @@ use crate::gh::contract;
 use crate::gh::contract::GithubRequest;
 use crate::locks::RepoLocks;
 use crate::locks::path_key;
+use crate::repo::in_lane;
+use crate::repo::on_lane;
 
 /// A `gh` run limit, as before: a request that has not answered by then is killed.
 const RUN_LIMIT: Duration = Duration::from_secs(120);
@@ -65,20 +70,20 @@ pub trait GhRunner: Send + Sync {
 
     /// Whether the desktop's presence probe has anything to start (`resolveGh`, github-cli.ts): on Windows only a candidate file
     /// that exists is tried, so a machine with no `gh.exe` anywhere is "not installed" without a single start.
-    fn probe_possible(&self) -> bool {
-        true
+    async fn probe_possible(&self, _cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        Ok(true)
     }
 }
 
 /// `ghPathCandidates` on Windows: every `PATH` folder's `gh.exe`, then Program Files' and the WinGet links folder's.
-fn windows_gh_present() -> bool {
+fn windows_gh_present<P: ReadProof>(proof: &P) -> bool {
     let from_path = std::env::var("PATH")
         .unwrap_or_default()
         .split(';')
         .map(|dir| dir.replace('"', "").trim().to_owned())
         .filter(|dir| !dir.is_empty())
-        .any(|dir| easyhub_fsio::exists(&easyhub_fsio::Unlaned, PathBuf::from(dir).join("gh.exe")).unwrap_or(false));
-    from_path || gh_candidates().iter().any(|path| easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false))
+        .any(|dir| easyhub_fsio::exists(proof, PathBuf::from(dir).join("gh.exe")).unwrap_or(false));
+    from_path || gh_candidates().iter().any(|path| easyhub_fsio::exists(proof, path).unwrap_or(false))
 }
 
 /// stdout of a command that must exit 0; a failure carries `gh`'s bounded diagnostic, and a
@@ -117,32 +122,45 @@ fn gh_candidates() -> Vec<PathBuf> {
     }
 }
 
-pub fn resolve_gh_program() -> String {
+/// Resolves the `gh` executable path on the maintenance lane.
+pub type GhProgramResolver = Arc<dyn Fn(&InLane<MaintenanceIo>) -> String + Send + Sync>;
+
+pub fn resolve_gh_program<P: ReadProof>(proof: &P) -> String {
     gh_candidates()
         .into_iter()
-        .find(|path| easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false))
+        .find(|path| easyhub_fsio::exists(proof, path).unwrap_or(false))
         .map_or_else(|| "gh".to_owned(), |path| path.to_string_lossy().into_owned())
 }
 
 pub struct ProcessGh {
     exec: Arc<Exec>,
+    lane: MaintenanceIo,
     program: Mutex<Option<String>>,
     /// The program was given, not looked for.
     fixed: bool,
 }
 
 impl ProcessGh {
-    pub fn new(exec: Arc<Exec>) -> Self {
-        Self { exec, program: Mutex::new(None), fixed: false }
+    pub fn new(exec: Arc<Exec>, lane: MaintenanceIo) -> Self {
+        Self { exec, lane, program: Mutex::new(None), fixed: false }
     }
 
     /// A fixed program, for a recorded `gh` shim.
-    pub fn with_program(exec: Arc<Exec>, program: impl Into<String>) -> Self {
-        Self { exec, program: Mutex::new(Some(program.into())), fixed: true }
+    pub fn with_program(exec: Arc<Exec>, lane: MaintenanceIo, program: impl Into<String>) -> Self {
+        Self { exec, lane, program: Mutex::new(Some(program.into())), fixed: true }
     }
 
-    pub fn program(&self) -> String {
-        self.program.lock().expect("gh program").get_or_insert_with(resolve_gh_program).clone()
+    pub fn program<P: ReadProof>(&self, proof: &P) -> String {
+        self.program.lock().expect("gh program").get_or_insert_with(|| resolve_gh_program(proof)).clone()
+    }
+
+    pub async fn program_on_lane(&self, cancel: &CancellationToken) -> Result<String, ScmFailure> {
+        if let Some(program) = self.program.lock().expect("gh program").clone() {
+            return Ok(program);
+        }
+        let resolved = in_lane(self.lane, cancel, resolve_gh_program).await?;
+        let mut guard = self.program.lock().expect("gh program");
+        Ok(guard.get_or_insert(resolved).clone())
     }
 
     /// Looks for `gh` again (it may have been installed since).
@@ -154,8 +172,8 @@ impl ProcessGh {
         &self.exec
     }
 
-    pub fn spec(&self, args: Vec<String>, hostname: Option<&str>, cwd: &Path, stdin: Option<Vec<u8>>) -> ExecSpec {
-        let mut spec = ExecSpec::new(self.program(), cwd);
+    pub fn spec(&self, program: String, args: Vec<String>, hostname: Option<&str>, cwd: &Path, stdin: Option<Vec<u8>>) -> ExecSpec {
+        let mut spec = ExecSpec::new(program, cwd);
         spec.args = args;
         spec.env_set = vec![
             ("GH_PROMPT_DISABLED".into(), "1".into()),
@@ -184,21 +202,25 @@ impl GhRunner for ProcessGh {
         self.refresh();
     }
 
-    fn probe_possible(&self) -> bool {
-        !cfg!(windows) || self.fixed || windows_gh_present()
+    async fn probe_possible(&self, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        if !cfg!(windows) || self.fixed {
+            return Ok(true);
+        }
+        in_lane(self.lane, cancel, windows_gh_present).await
     }
 
     async fn raw(&self, command: &GhCommand, cwd: &Path, cancel: &CancellationToken) -> Result<GhOutput, ScmFailure> {
         // The input is data, never a command, a flag or a local file name; stdin is always
         // closed so `gh` never waits on a prompt.
         let stdin = Some(command.input.clone().unwrap_or_default().into_bytes());
+        let program = self.program_on_lane(cancel).await?;
         let mut spec = if command.plain {
-            let mut plain = ExecSpec::new(self.program(), cwd);
+            let mut plain = ExecSpec::new(program, cwd);
             plain.args = command.args.clone();
             plain.stdin = stdin;
             plain
         } else {
-            self.spec(command.args.clone(), command.hostname.as_deref(), cwd, stdin)
+            self.spec(program, command.args.clone(), command.hostname.as_deref(), cwd, stdin)
         };
         let max_output = if command.large_output { MAX_LARGE_OUTPUT_BYTES } else { MAX_OUTPUT_BYTES };
         spec.time_limit = Some(RUN_LIMIT);
@@ -227,6 +249,7 @@ impl GhRunner for ProcessGh {
 pub struct GhClient {
     pub(crate) runner: Arc<dyn GhRunner>,
     locks: Arc<RepoLocks>,
+    lane: MaintenanceIo,
     /// One FIFO queue per remote repository, nothing shared between keys.
     writes: easyhub_rt::KeyedGate,
     /// Told the key of a write the moment it starts waiting behind another write of its repository.
@@ -372,7 +395,7 @@ mod tests {
     /// write's followed by the notice that it was not retried.
     #[tokio::test]
     async fn a_refused_gh_start_answers_execfiles_message_and_a_writes_notice() {
-        let gh = ProcessGh::with_program(Arc::new(Exec::new(Arc::new(Refused))), "C:\\gh\\gh.exe");
+        let gh = ProcessGh::with_program(Arc::new(Exec::new(Arc::new(Refused))), easyhub_rt::testing::tokens().maintenance_io, "C:\\gh\\gh.exe");
         let code = if cfg!(windows) { "EPERM" } else { "EACCES" };
         let cwd = std::env::temp_dir();
         let cancel = CancellationToken::new();
@@ -389,12 +412,12 @@ mod tests {
 
     #[test]
     fn clone_destinations_must_be_new_absolute_folders() {
-        assert!(clone_destination("relative/dir").is_err());
-        assert!(clone_destination("/tmp/$HOME/x").is_err());
+        assert!(clone_destination(&easyhub_fsio::Unlaned, "relative/dir").is_err());
+        assert!(clone_destination(&easyhub_fsio::Unlaned, "/tmp/$HOME/x").is_err());
         // The real path: a Windows temp folder may be spelled with short (8.3) names, whose `~` the check refuses.
         let temp = easyhub_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap();
         let dir = temp.join(format!("easyhub-clone-{}", std::process::id()));
-        assert!(clone_destination(&dir.to_string_lossy()).is_ok());
+        assert!(clone_destination(&easyhub_fsio::Unlaned, &dir.to_string_lossy()).is_ok());
     }
 
     struct StubRunner {
@@ -409,7 +432,7 @@ mod tests {
     }
 
     fn stub_client(handler: impl Fn(&GhCommand) -> Result<GhOutput, ScmFailure> + Send + Sync + 'static) -> GhClient {
-        GhClient::new(Arc::new(StubRunner { handler: Box::new(handler) }), RepoLocks::new())
+        GhClient::new(Arc::new(StubRunner { handler: Box::new(handler) }), RepoLocks::new(), easyhub_rt::testing::tokens().maintenance_io)
     }
 
     #[tokio::test]
@@ -543,17 +566,40 @@ mod tests {
         assert_eq!(more["hasMore"], true);
         assert_eq!(more["totalCount"], 3);
     }
+
+    #[tokio::test]
+    async fn repo_clone_validates_and_reserves_destination_on_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let target = root.join("cloned-repo");
+        let client = stub_client(|cmd| {
+            assert_eq!(cmd.args.first().map(String::as_str), Some("repo"));
+            assert_eq!(cmd.args.get(1).map(String::as_str), Some("clone"));
+            Ok(GhOutput { code: Some(0), stdout: String::new(), stderr: String::new() })
+        });
+        let cancel = CancellationToken::new();
+        let req = json!({"action": "repo.clone", "repo": "o/n", "destination": target.to_string_lossy()});
+        client.execute(&req, &root, &cancel).await.unwrap();
+        assert!(easyhub_testkit::is_dir(&target));
+        let err = client.execute(&req, &root, &cancel).await.unwrap_err();
+        assert_eq!(err.code(), Some("DESTINATION_EXISTS"));
+    }
 }
 
 impl GhClient {
-    pub fn new(runner: Arc<dyn GhRunner>, locks: Arc<RepoLocks>) -> Self {
+    pub fn new(runner: Arc<dyn GhRunner>, locks: Arc<RepoLocks>, lane: MaintenanceIo) -> Self {
         Self {
             runner,
             locks,
+            lane,
             writes: easyhub_rt::KeyedGate::new(),
             #[cfg(feature = "write-queue-hook")]
             write_queued: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn lane(&self) -> MaintenanceIo {
+        self.lane
     }
 
     /// Development only (`write-queue-hook`): `hook` is told the key of every write that has to wait for another write of its
@@ -623,7 +669,8 @@ impl GhClient {
         }
         let mut destination: Option<PathBuf> = None;
         if action == "repo.clone" {
-            let chosen = clone_destination(request.text("destination").unwrap_or(""))?;
+            let requested = request.text("destination").unwrap_or("").to_owned();
+            let chosen = in_lane(self.lane, cancel, move |lane| clone_destination(lane, &requested)).await??;
             request.fields.insert("destination".into(), Value::String(chosen.to_string_lossy().into_owned()));
             destination = Some(chosen);
         }
@@ -636,7 +683,10 @@ impl GhClient {
             // The key is the repository's common dir when `cwd` is in one, else the path itself.
             let key_dir = match &destination {
                 Some(dest) => dest.clone(),
-                None => crate::repo::discover(cwd).map(|id| id.common_dir).unwrap_or_else(|_| cwd.to_path_buf()),
+                None => {
+                    let probe = cwd.to_path_buf();
+                    on_lane(self.lane, cancel, move || crate::repo::discover(&probe)).await?.map(|id| id.common_dir).unwrap_or_else(|_| cwd.to_path_buf())
+                }
             };
             Some(self.locks.acquire(&key_dir, None, cancel).await?)
         } else {
@@ -645,7 +695,8 @@ impl GhClient {
         if let Some(dest) = &destination {
             // Reserve the new directory atomically; an intervening creator wins. A failed
             // clone is left in place for recovery, never removed.
-            easyhub_fsio::create_dir(&easyhub_fsio::Unlaned, dest)?;
+            let dest = dest.clone();
+            in_lane(self.lane, cancel, move |lane| easyhub_fsio::create_dir(lane, &dest)).await??;
         }
         dispatchable(cancel)?;
         if action == "pr.checks" {
@@ -776,7 +827,7 @@ impl GhClient {
     }
 }
 /// A clone destination must be an explicit, absolute, new directory (`cloneDestination`, client.mjs).
-fn clone_destination(value: &str) -> Result<PathBuf, ScmFailure> {
+fn clone_destination<P: ReadProof>(proof: &P, value: &str) -> Result<PathBuf, ScmFailure> {
     let invalid = || contract::type_error("Clone destination must be an explicit absolute new directory.");
     let path = Path::new(value);
     let unsafe_chars = value.contains(['~', '$', '*', '?', '\0', '\r', '\n']);
@@ -788,7 +839,7 @@ fn clone_destination(value: &str) -> Result<PathBuf, ScmFailure> {
     if path.parent().is_none() || path_key(path) == path_key(&home) {
         return Err(contract::type_error("Cannot clone into a filesystem root or home directory."));
     }
-    match easyhub_fsio::symlink_metadata(&easyhub_fsio::Unlaned, path) {
+    match easyhub_fsio::symlink_metadata(proof, path) {
         Ok(_) => {
             return Err(ScmFailure::Refused {
                 domain: crate::error::GIT_DOMAIN,
@@ -800,6 +851,6 @@ fn clone_destination(value: &str) -> Result<PathBuf, ScmFailure> {
         Err(error) => return Err(error.into()),
     }
     let parent = path.parent().ok_or_else(invalid)?;
-    easyhub_fsio::canonicalize(&easyhub_fsio::Unlaned, parent)?;
+    easyhub_fsio::canonicalize(proof, parent)?;
     Ok(path.to_path_buf())
 }

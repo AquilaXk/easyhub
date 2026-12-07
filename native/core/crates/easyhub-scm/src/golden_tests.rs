@@ -631,7 +631,7 @@ fn login_with(program: String, runner: std::sync::Arc<dyn crate::gh::client::GhR
         easyhub_rt::testing::tokens().maintenance_io,
         std::env::temp_dir().join("easyhub-scm-login"),
         runner,
-        std::sync::Arc::new(move || program.clone()),
+        std::sync::Arc::new(move |_| program.clone()),
     );
     scm.github_login()
 }
@@ -774,7 +774,7 @@ async fn a_login_flow_that_stalls_or_overruns_fails_with_nodes_text() {
             easyhub_rt::testing::tokens().maintenance_io,
             std::env::temp_dir().join("easyhub-scm-login"),
             std::sync::Arc::new(AuthOk),
-            std::sync::Arc::new(|| "gh".to_owned()),
+            std::sync::Arc::new(|_| "gh".to_owned()),
         );
         (gh, scm.github_login())
     };
@@ -829,7 +829,7 @@ async fn an_old_gh_without_the_active_flag_is_still_signed_in() {
         easyhub_rt::testing::tokens().maintenance_io,
         std::env::temp_dir().join("easyhub-scm-old-gh"),
         std::sync::Arc::new(OldGh),
-        std::sync::Arc::new(|| "gh".to_owned()),
+        std::sync::Arc::new(|_| "gh".to_owned()),
     );
     let status = scm.gh_status(&CancellationToken::new(), false).await.unwrap();
     assert_eq!(status["authenticated"], true);
@@ -2446,7 +2446,7 @@ async fn github_requests_spawn_the_gh_commands_they_stand_for() {
             easyhub_rt::testing::tokens().maintenance_io,
             std::env::temp_dir().join("easyhub-scm-gh"),
             runner.clone(),
-            std::sync::Arc::new(|| "gh".to_owned()),
+            std::sync::Arc::new(|_| "gh".to_owned()),
         );
         let got = scm.github.execute(&input, &std::env::current_dir().unwrap(), &CancellationToken::new()).await.unwrap();
         assert_eq!(got, response, "{input}");

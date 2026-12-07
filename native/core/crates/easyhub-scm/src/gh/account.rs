@@ -326,7 +326,7 @@ impl Scm {
         if let Some(known) = known {
             return Ok(known);
         }
-        if !self.github.runner.probe_possible() {
+        if !self.github.runner.probe_possible(cancel).await? {
             self.cli_probes.lock().expect("cli probes").gh = Some(None);
             return Ok(None);
         }

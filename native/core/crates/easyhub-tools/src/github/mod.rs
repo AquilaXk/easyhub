@@ -192,7 +192,8 @@ mod tests {
     }
 
     fn tool_with(handler: impl Fn(&GhCommand) -> Result<GhOutput, ScmFailure> + Send + Sync + 'static) -> GithubTool {
-        let client = Arc::new(GhClient::new(Arc::new(RecordedRunner { handler: Box::new(handler) }), RepoLocks::new()));
+        let client =
+            Arc::new(GhClient::new(Arc::new(RecordedRunner { handler: Box::new(handler) }), RepoLocks::new(), easyhub_rt::testing::tokens().maintenance_io));
         GithubTool::new(client, None)
     }
 
