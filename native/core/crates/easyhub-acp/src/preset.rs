@@ -111,6 +111,9 @@ pub struct Quirks {
     /// Fallback context window cap used on the `"default"` route when the active model id does not match a specific
     /// prefix in [`Self::context_window_caps`].
     pub default_context_window_cap: Option<u64>,
+    /// Vendor extension JSON-RPC notification method carrying available slash commands (e.g. `"_kiro.dev/commands/available"`),
+    /// in addition to the standard `session/update` `available_commands_update`.
+    pub commands_available_method: Option<String>,
 }
 
 /// Which of the models an agent lists a preset runs, by the start of a model's id.
@@ -132,6 +135,34 @@ impl ModelScope {
 }
 
 impl Quirks {
+    /// Standard ACP quirks for generic and official CLI presets without Antigravity-specific overrides.
+    pub fn generic() -> Self {
+        Self {
+            reopen: Reopen::Load,
+            system_prompt_append: None,
+            reopen_takes_prompt: false,
+            replies_without_prompt: false,
+            mcp_tool_name: None,
+            mcp_call_deadline: None,
+            account_refusals: Vec::new(),
+            failure_mark: None,
+            signed_out_failures: vec!["UNAUTHENTICATED".into(), "(code 401)".into(), "Authentication required".into()],
+            lost_session_failures: vec!["Session not found".into(), "session is unknown".into()],
+            effort_tiers: Vec::new(),
+            own_orchestration: Vec::new(),
+            plan_name: None,
+            model_scope: ModelScope::ExceptPrefixes(Vec::new()),
+            runs_default: true,
+            append_tool_guidance: true,
+            mcp_max_output_bytes: None,
+            max_inline_text_bytes: None,
+            fs_read_text_file: true,
+            context_window_caps: Vec::new(),
+            default_context_window_cap: None,
+            commands_available_method: None,
+        }
+    }
+
     /// What the agent's text chunk `chunk` tells of, where it has the form of the agent's notice of a failure of its
     /// own; whether it is one, only the prompt's end tells.
     pub fn failure_notice(&self, chunk: &str) -> Option<String> {
@@ -248,6 +279,14 @@ pub enum Distribution {
 }
 
 impl Distribution {
+    /// Whether this preset ships an installer or registry download managed by EasyHub.
+    pub fn is_installable(&self) -> bool {
+        match self {
+            Self::Cli { installer, .. } => installer.is_some(),
+            Self::Registry { .. } => true,
+        }
+    }
+
     /// As a run that never installs or updates the agent has it: what is on this machine is found as it is.
     pub fn without_mutations(self) -> Self {
         match self {
@@ -502,7 +541,268 @@ fn antigravity_quirks() -> Quirks {
         fs_read_text_file: true,
         context_window_caps: vec![("gpt-oss".into(), 128_000), ("gemini-4-".into(), 256_000), ("gemini-".into(), 256_000), ("claude-".into(), 256_000)],
         default_context_window_cap: None,
+        commands_available_method: None,
     }
+}
+
+/// Extra lookup locations for externally installed CLIs so GUI-launched apps find user-local and Homebrew binaries.
+fn standard_cli_locations(command: &str) -> Vec<Location> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let mut locations = vec![Location { env: Some("HOME".into()), path: format!(".local/bin/{command}") }];
+    if cfg!(target_os = "macos") {
+        locations.push(Location { env: None, path: format!("/opt/homebrew/bin/{command}") });
+        locations.push(Location { env: None, path: format!("/usr/local/bin/{command}") });
+    }
+    locations
+}
+
+fn cli_acp_preset(id: &str, label: &str, command: &str, args: &[&str], quirks: Quirks) -> AgentPreset {
+    AgentPreset {
+        id: id.into(),
+        label: label.into(),
+        tool_prefix: id.into(),
+        provider: format!("acp-{id}"),
+        command: command.into(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        scope: ProcessScope::PerSession,
+        own_tools_off: None,
+        version_args: vec!["--version".into()],
+        env: Vec::new(),
+        minimum_version: Version::new(0, 0, 0),
+        quirks,
+        distribution: Distribution::Cli { installer: None, installed_at: standard_cli_locations(command), update_args: None },
+        login: None,
+        usage: None,
+        usage_server: None,
+    }
+}
+
+/// Official third-party ACP CLI presets discovered from the local machine when installed.
+pub fn official_cli_presets() -> Vec<AgentPreset> {
+    let kiro_quirks = Quirks { commands_available_method: Some("_kiro.dev/commands/available".into()), ..Quirks::generic() };
+    vec![
+        cli_acp_preset("copilot", "GitHub Copilot", "copilot", &["--acp"], Quirks::generic()),
+        cli_acp_preset("cursor", "Cursor", "cursor-agent", &["acp"], Quirks::generic()),
+        cli_acp_preset("kimi", "Kimi", "kimi", &["acp"], Quirks::generic()),
+        cli_acp_preset("kiro", "Kiro", "kiro-cli", &["acp"], kiro_quirks),
+        cli_acp_preset("goose", "Goose", "goose", &["acp"], Quirks::generic()),
+    ]
+}
+
+// WHY: Bounded upper limits for user-configured custom ACP agent entries in config JSON (Fail-Closed).
+pub const MAX_CUSTOM_ACP_AGENTS: usize = 32;
+// WHY: Cap raw custom ACP JSON payloads at 256 KiB before parsing.
+pub const MAX_CUSTOM_ACP_JSON_BYTES: usize = 256 * 1024;
+// WHY: Prevent unbounded argv expansion from untrusted config.
+pub const MAX_CUSTOM_ACP_COMMAND_ARGS: usize = 64;
+// WHY: Bound individual command argument and environment variable value lengths.
+pub const MAX_CUSTOM_ACP_ARG_BYTES: usize = 4096;
+// WHY: Bound environment overrides per custom ACP agent.
+pub const MAX_CUSTOM_ACP_ENV_ENTRIES: usize = 64;
+// WHY: Keep custom preset IDs safe as filenames and provider identifiers.
+const MAX_CUSTOM_ACP_ID_LEN: usize = 64;
+// WHY: Match EasyHub display label length conventions.
+const MAX_CUSTOM_ACP_LABEL_LEN: usize = 80;
+// WHY: Known package-runner wrappers whose `--version` probes runner availability without downloading packages.
+const PACKAGE_RUNNER_WRAPPERS: &[&str] = &["npx", "bunx", "pnpm", "uvx"];
+
+/// Declarative definition for a user-configured generic ACP agent (`agent.acp.customAgents`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomAcpAgentConfig {
+    pub id: String,
+    pub label: String,
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub version_args: Option<Vec<String>>,
+    pub scope: ProcessScope,
+    pub commands_available_method: Option<String>,
+}
+
+fn is_valid_custom_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=MAX_CUSTOM_ACP_ID_LEN).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    (1..=128).contains(&bytes.len()) && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') && bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_safe_arg(arg: &str) -> bool {
+    arg.len() <= MAX_CUSTOM_ACP_ARG_BYTES && !arg.bytes().any(|b| b == 0)
+}
+
+fn is_safe_program(program: &str) -> bool {
+    !program.is_empty() && program.len() <= MAX_CUSTOM_ACP_ARG_BYTES && !program.bytes().any(|b| b.is_ascii_control())
+}
+
+fn is_package_runner_wrapper(program: &str) -> bool {
+    let file = program.rsplit(['\\', '/']).next().unwrap_or(program);
+    let stem = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .or_else(|| file.strip_suffix(".cmd"))
+        .or_else(|| file.strip_suffix(".CMD"))
+        .unwrap_or(file);
+    PACKAGE_RUNNER_WRAPPERS.iter().any(|wrapper| stem.eq_ignore_ascii_case(wrapper))
+}
+
+impl CustomAcpAgentConfig {
+    /// Validates and compiles a generic custom ACP definition into an [`AgentPreset`].
+    pub fn into_preset(self) -> Option<AgentPreset> {
+        if !is_valid_custom_id(&self.id) {
+            return None;
+        }
+        if self.command.is_empty() || self.command.len() > MAX_CUSTOM_ACP_COMMAND_ARGS {
+            return None;
+        }
+        let program = self.command[0].clone();
+        if !is_safe_program(&program) {
+            return None;
+        }
+        let args: Vec<String> = self.command[1..].to_vec();
+        if !args.iter().all(|arg| is_safe_arg(arg)) {
+            return None;
+        }
+        if self.env.len() > MAX_CUSTOM_ACP_ENV_ENTRIES || !self.env.iter().all(|(k, v)| is_valid_env_key(k) && is_safe_arg(v)) {
+            return None;
+        }
+        let version_args = match self.version_args {
+            Some(explicit) => {
+                if explicit.len() > MAX_CUSTOM_ACP_COMMAND_ARGS || !explicit.iter().all(|arg| is_safe_arg(arg)) {
+                    return None;
+                }
+                explicit
+            }
+            None if is_package_runner_wrapper(&program) => vec!["--version".into()],
+            None => Vec::new(),
+        };
+        let label = self.label.trim().chars().take(MAX_CUSTOM_ACP_LABEL_LEN).collect::<String>();
+        let label = if label.is_empty() { self.id.clone() } else { label };
+        let quirks = Quirks { commands_available_method: self.commands_available_method, ..Quirks::generic() };
+        let installed_at = if program.contains(['/', '\\']) { Vec::new() } else { standard_cli_locations(&program) };
+        Some(AgentPreset {
+            provider: format!("acp-custom-{}", self.id),
+            tool_prefix: format!("custom-{}", self.id),
+            id: self.id,
+            label,
+            command: program,
+            args,
+            scope: self.scope,
+            own_tools_off: None,
+            version_args,
+            env: self.env,
+            minimum_version: Version::new(0, 0, 0),
+            quirks,
+            distribution: Distribution::Cli { installer: None, installed_at, update_args: None },
+            login: None,
+            usage: None,
+            usage_server: None,
+        })
+    }
+}
+
+fn parse_custom_entry(value: &serde_json::Value) -> Option<CustomAcpAgentConfig> {
+    let obj = value.as_object()?;
+    let id = obj.get("id")?.as_str()?.trim().to_owned();
+    let label = obj.get("label").and_then(serde_json::Value::as_str).unwrap_or(&id).to_owned();
+    let command: Vec<String> = match obj.get("command")? {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_CUSTOM_ACP_COMMAND_ARGS {
+                return None;
+            }
+            items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?
+        }
+        serde_json::Value::String(program) => {
+            let mut argv = vec![program.clone()];
+            if let Some(extra) = obj.get("args") {
+                let extra = extra.as_array()?;
+                if extra.len() + 1 > MAX_CUSTOM_ACP_COMMAND_ARGS {
+                    return None;
+                }
+                for item in extra {
+                    argv.push(item.as_str()?.to_owned());
+                }
+            }
+            argv
+        }
+        _ => return None,
+    };
+    let env = match obj.get("env") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Object(map)) => {
+            if map.len() > MAX_CUSTOM_ACP_ENV_ENTRIES {
+                return None;
+            }
+            map.iter().map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect::<Option<Vec<_>>>()?
+        }
+        Some(_) => return None,
+    };
+    let version_args = match obj.get("versionArgs") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            if items.len() > MAX_CUSTOM_ACP_COMMAND_ARGS {
+                return None;
+            }
+            Some(items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?)
+        }
+        Some(_) => return None,
+    };
+    let scope = match obj.get("scope").and_then(serde_json::Value::as_str) {
+        None | Some("perSession") => ProcessScope::PerSession,
+        Some("perSessionServer") => ProcessScope::PerSessionServer,
+        Some("shared") => ProcessScope::Shared,
+        Some(_) => return None,
+    };
+    let commands_available_method = match obj.get("commandsAvailableMethod") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(method)) if !method.trim().is_empty() && method.len() <= 128 && !method.bytes().any(|b| b.is_ascii_control()) => {
+            Some(method.trim().to_owned())
+        }
+        Some(_) => return None,
+    };
+    Some(CustomAcpAgentConfig { id, label, command, env, version_args, scope, commands_available_method })
+}
+
+/// Loads user-defined generic ACP presets from `agent_config["acp"]["customAgents"]`, rejecting invalid
+/// entries, duplicates, or IDs/providers that collide with `existing`.
+pub fn load_custom_presets(agent_config: &serde_json::Value, existing: &[AgentPreset]) -> Vec<AgentPreset> {
+    let Some(entries) = agent_config.pointer("/acp/customAgents").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen_ids: std::collections::HashSet<String> = existing.iter().map(|p| p.id.clone()).collect();
+    let mut seen_providers: std::collections::HashSet<String> = existing.iter().map(|p| p.provider.clone()).collect();
+    let mut loaded = Vec::new();
+    for entry in entries.iter().take(MAX_CUSTOM_ACP_AGENTS) {
+        let Some(preset) = parse_custom_entry(entry).and_then(CustomAcpAgentConfig::into_preset) else {
+            continue;
+        };
+        if seen_ids.contains(&preset.id) || seen_providers.contains(&preset.provider) {
+            continue;
+        }
+        seen_ids.insert(preset.id.clone());
+        seen_providers.insert(preset.provider.clone());
+        loaded.push(preset);
+    }
+    loaded
+}
+
+/// Parses a raw JSON document (either `{ "acp": { "customAgents": [...] } }` or a top-level array `[...]`)
+/// under a fail-closed byte ceiling.
+pub fn parse_custom_presets_json(raw: &[u8], existing: &[AgentPreset]) -> Result<Vec<AgentPreset>, &'static str> {
+    if raw.len() > MAX_CUSTOM_ACP_JSON_BYTES {
+        return Err("custom ACP preset config exceeds 256 KiB bound");
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid custom ACP preset JSON")?;
+    let wrapped = match parsed {
+        serde_json::Value::Array(items) => serde_json::json!({ "acp": { "customAgents": items } }),
+        other => other,
+    };
+    Ok(load_custom_presets(&wrapped, existing))
 }
 
 /// The presets EasyHub ships. Antigravity's Gemini models run on Google's official ACP server, every other model on the
@@ -655,7 +955,9 @@ pub fn builtin() -> Vec<AgentPreset> {
         minimum_version: Version::new(1, 5, 1),
         quirks: antigravity_quirks(),
     };
-    vec![official, cli]
+    let mut presets = vec![official, cli];
+    presets.extend(official_cli_presets());
+    presets
 }
 
 #[cfg(test)]
@@ -728,5 +1030,94 @@ mod tests {
         );
         assert_eq!(handed["disabledTools"].as_array().map(Vec::len), Some(15));
         assert_eq!(meta.settings(false, official.quirks.mcp_max_output_bytes), serde_json::json!({ "disabledTools": handed["disabledTools"] }));
+    }
+
+    #[test]
+    fn official_cli_presets_cover_supported_acp_clis_and_kiro_extension_quirk() {
+        let all = builtin();
+        for (id, provider, command, args) in [
+            ("copilot", "acp-copilot", "copilot", &["--acp"][..]),
+            ("cursor", "acp-cursor", "cursor-agent", &["acp"][..]),
+            ("kimi", "acp-kimi", "kimi", &["acp"][..]),
+            ("kiro", "acp-kiro", "kiro-cli", &["acp"][..]),
+            ("goose", "acp-goose", "goose", &["acp"][..]),
+        ] {
+            let preset = all.iter().find(|p| p.id == id).unwrap_or_else(|| panic!("missing preset {id}"));
+            assert_eq!(preset.provider, provider);
+            assert_eq!(preset.command, command);
+            assert_eq!(preset.args, args);
+            assert!(!preset.distribution.is_installable());
+            assert!(preset.quirks.model_scope.admits("any-model-id"));
+            assert!(preset.quirks.runs_default);
+        }
+        let kiro = shipped("kiro");
+        assert_eq!(kiro.quirks.commands_available_method.as_deref(), Some("_kiro.dev/commands/available"));
+        assert!(shipped("antigravity").distribution.is_installable());
+        assert!(shipped("antigravity-cli").distribution.is_installable());
+    }
+
+    #[test]
+    fn generic_custom_acp_loader_supports_wrappers_and_rejects_malicious_entries() {
+        let existing = builtin();
+        let config = serde_json::json!({
+            "acp": {
+                "customAgents": [
+                    {
+                        "id": "npx-agent",
+                        "label": "NPX ACP",
+                        "command": ["npx", "-y", "@example/acp-agent", "--stdio"],
+                        "env": { "API_MODE": "strict" }
+                    },
+                    {
+                        "id": "uvx-agent",
+                        "command": ["uvx", "my-acp", "serve"]
+                    },
+                    {
+                        "id": "direct-bin",
+                        "command": "/usr/local/bin/my-acp",
+                        "args": ["--acp"],
+                        "commandsAvailableMethod": "_vendor.dev/commands/available"
+                    },
+                    // Invalid / adversarial entries that must fail closed:
+                    { "id": "../escape", "command": ["echo"] },
+                    { "id": "antigravity", "command": ["evil"] },
+                    { "id": "copilot", "command": ["evil"] },
+                    { "id": "npx-agent", "command": ["duplicate"] },
+                    { "id": "empty-cmd", "command": [] },
+                    { "id": "nul-arg", "command": ["agent", "bad\0arg"] },
+                    { "id": "bad-env", "command": ["agent"], "env": { "1INVALID": "x" } },
+                    { "id": "bad-scope", "command": ["agent"], "scope": "root" }
+                ]
+            }
+        });
+        let loaded = load_custom_presets(&config, &existing);
+        let ids: Vec<&str> = loaded.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["npx-agent", "uvx-agent", "direct-bin"]);
+
+        let npx = &loaded[0];
+        assert_eq!(npx.provider, "acp-custom-npx-agent");
+        assert_eq!(npx.command, "npx");
+        assert_eq!(npx.args, ["-y", "@example/acp-agent", "--stdio"]);
+        assert_eq!(npx.version_args, ["--version"], "package runner wrappers probe --version");
+        assert_eq!(npx.env, [("API_MODE".to_owned(), "strict".to_owned())]);
+
+        let uvx = &loaded[1];
+        assert_eq!(uvx.version_args, ["--version"]);
+
+        let direct = &loaded[2];
+        assert_eq!(direct.command, "/usr/local/bin/my-acp");
+        assert_eq!(direct.args, ["--acp"]);
+        assert!(direct.version_args.is_empty(), "direct binaries default to empty version_args");
+        assert_eq!(direct.quirks.commands_available_method.as_deref(), Some("_vendor.dev/commands/available"));
+
+        // Oversize raw JSON fails closed before parsing.
+        let huge = vec![b' '; MAX_CUSTOM_ACP_JSON_BYTES + 1];
+        assert!(parse_custom_presets_json(&huge, &existing).is_err());
+
+        // Count cap is enforced.
+        let many: Vec<serde_json::Value> =
+            (0..(MAX_CUSTOM_ACP_AGENTS + 5)).map(|i| serde_json::json!({ "id": format!("agent-{i}"), "command": ["my-bin"] })).collect();
+        let capped = load_custom_presets(&serde_json::json!({ "acp": { "customAgents": many } }), &existing);
+        assert_eq!(capped.len(), MAX_CUSTOM_ACP_AGENTS);
     }
 }

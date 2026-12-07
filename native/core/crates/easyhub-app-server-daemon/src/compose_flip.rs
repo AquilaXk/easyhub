@@ -2099,10 +2099,12 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // ---- 5. the agents, the hosts and the domain seams ------------------------------------------------------------------
     // The ACP agents (the `acpAgents` built-in feature): the one object behind the feature's switch that the run backend, the route services, `model/list`,
     // the settings value and a closing session share. Its processes run under the one process manager, so the daemon's stop ends them.
+    let mut agent_presets = b.agent_presets.clone();
+    agent_presets.extend(easyhub_acp::preset::load_custom_presets(&serde_json::Value::Object(config.agent()), &agent_presets));
     let acp_agents = easyhub_acp::agents::Agents::new(easyhub_acp::agents::AgentsParts {
         // An agent's refusal of the signed-in account stands across a restart: it is kept in the data folder.
         refusals: Arc::new(crate::acp_tools::KeptRefusals::in_data_dir(&b.data_dir, b.tokens.durability_io)),
-        presets: b.agent_presets.clone(),
+        presets: agent_presets,
         processes: b.process_manager.clone(),
         files: Arc::new(easyhub_acp::files::ServiceFiles { files: b.files.clone(), lane: b.tokens.interactive_io, write_lane: b.tokens.durability_io }),
         fit: Arc::new(easyhub_exthost::ExtImageCodec::new(b.ext_host.clone())),

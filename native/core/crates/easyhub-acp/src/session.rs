@@ -467,6 +467,33 @@ async fn own_tools_off_home(
     Ok(home)
 }
 
+// WHY: Cap the number of slash commands/prompts retained from an agent's command announcement notification.
+const MAX_AVAILABLE_COMMANDS: usize = 1024;
+
+/// Parses vendor extension command notifications (such as Kiro's `_kiro.dev/commands/available`)
+/// carrying `commands` (with optional leading `/`) and `prompts` arrays.
+fn parse_extension_available_commands(params: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for key in ["commands", "prompts"] {
+        let Some(entries) = params.get(key).and_then(Value::as_array) else { continue };
+        for entry in entries {
+            if names.len() >= MAX_AVAILABLE_COMMANDS {
+                return names;
+            }
+            let Some(raw) = entry.get("name").and_then(Value::as_str) else { continue };
+            let trimmed = raw.trim().trim_start_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                names.push(trimmed.to_owned());
+            }
+        }
+    }
+    names
+}
+
 fn is_update(incoming: &Incoming) -> Option<&str> {
     match incoming {
         Incoming::Notification { method, params, .. } if method == "session/update" => {
@@ -1394,13 +1421,17 @@ impl AgentSession {
         // What the agent reports of its context, and of the model it is on, is the session's, whichever turn it arrives
         // in or between.
         let mut reported = None;
-        if let Incoming::Notification { params, .. } = &incoming {
+        if let Incoming::Notification { method, params, .. } = &incoming {
+            if self.preset.quirks.commands_available_method.as_deref() == Some(method.as_str()) {
+                self.commands.send_replace(Some(parse_extension_available_commands(params)));
+            }
             let update = &params["update"];
             match is_update(&incoming) {
                 Some("usage_update") => reported = ContextUse::of(update),
                 Some("available_commands_update") => {
                     let listed = update.get("availableCommands").and_then(Value::as_array).into_iter().flatten();
-                    let names = listed.filter_map(|command| command.get("name").and_then(Value::as_str)).map(str::to_owned).collect();
+                    let names =
+                        listed.filter_map(|command| command.get("name").and_then(Value::as_str)).take(MAX_AVAILABLE_COMMANDS).map(str::to_owned).collect();
                     self.commands.send_replace(Some(names));
                 }
                 Some("config_option_update") => {
@@ -1979,5 +2010,26 @@ mod tests {
 
         drop(in_tx);
         let _ = router.await;
+    }
+
+    #[test]
+    fn parse_extension_available_commands_reads_kiro_commands_and_prompts_with_bounds() {
+        let params = json!({
+            "commands": [
+                { "name": "/agent", "description": "Switch agent" },
+                { "name": "///clear", "description": "Clear" },
+                { "name": "/agent", "description": "Duplicate" },
+                { "name": "   " },
+                42
+            ],
+            "prompts": [
+                { "name": "review-pr", "serverName": "skill:review" },
+                { "name": "/clear" }
+            ]
+        });
+        assert_eq!(parse_extension_available_commands(&params), vec!["agent", "clear", "review-pr"]);
+
+        let flood: Vec<Value> = (0..(MAX_AVAILABLE_COMMANDS + 50)).map(|i| json!({ "name": format!("/cmd-{i}") })).collect();
+        assert_eq!(parse_extension_available_commands(&json!({ "commands": flood })).len(), MAX_AVAILABLE_COMMANDS);
     }
 }

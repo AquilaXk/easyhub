@@ -828,26 +828,31 @@ impl Agents {
     /// A CLI prints its version, and one too old is never started in ACP mode. Whether the user is signed in shows only
     /// when a session is opened, which the agent is asked to forget again.
     async fn check_cli(&self, preset: &AgentPreset, plan: Plan, check: u64, cwd: &AbsPath) -> Readiness {
-        let located = match self.examine_cli(preset, plan, check, cwd).await {
-            Ok(located) => located,
-            Err(Fault::NotFound) => return Readiness::NotInstalled,
-            Err(fault) => return Readiness::Failed { version: None, message: fault.to_string() },
+        let (program, version) = if preset.version_args.is_empty() {
+            (Program::at(preset.command.clone()), None)
+        } else {
+            let located = match self.examine_cli(preset, plan, check, cwd).await {
+                Ok(located) => located,
+                Err(Fault::NotFound) => return Readiness::NotInstalled,
+                Err(fault) => return Readiness::Failed { version: None, message: fault.to_string() },
+            };
+            let program = Program::at(located.program);
+            self.found_program(preset, program.clone());
+            // A version run that failed says why in its own words, whatever version they hold; one that succeeded may print
+            // its version on either stream.
+            if located.ran.code != Some(0) {
+                return Readiness::Failed { version: None, message: located.ran.said() };
+            }
+            self.set_usage_target(preset, located.usage_target);
+            let Some(found) = Version::find(&located.ran.stdout).or_else(|| Version::find(&located.ran.stderr)) else {
+                return Readiness::VersionUnknown;
+            };
+            let version = found.to_string();
+            if found < preset.minimum_version {
+                return Readiness::VersionTooOld { version };
+            }
+            (program, Some(version))
         };
-        let program = Program::at(located.program);
-        self.found_program(preset, program.clone());
-        // A version run that failed says why in its own words, whatever version they hold; one that succeeded may print
-        // its version on either stream.
-        if located.ran.code != Some(0) {
-            return Readiness::Failed { version: None, message: located.ran.said() };
-        }
-        self.set_usage_target(preset, located.usage_target);
-        let Some(found) = Version::find(&located.ran.stdout).or_else(|| Version::find(&located.ran.stderr)) else {
-            return Readiness::VersionUnknown;
-        };
-        let version = found.to_string();
-        if found < preset.minimum_version {
-            return Readiness::VersionTooOld { version };
-        }
         // In the bound the registry agent's probe has: an ACP mode that never answers fails the check, which a check again retries.
         let opened = async {
             let (connection, _incoming) = Connection::start(self.parts.processes.clone(), launch(preset, &program, cwd.clone())).await?;
@@ -862,11 +867,23 @@ impl Agents {
         .await;
         match opened {
             Ok(Probe::Opened { capabilities, answer }) => {
+                if version.is_none() {
+                    self.found_program(preset, program);
+                }
+                let resolved_version = version.unwrap_or_else(|| {
+                    capabilities
+                        .pointer("/agentInfo/version")
+                        .and_then(Value::as_str)
+                        .and_then(Version::find)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "0.0.0".to_owned())
+                });
                 self.set_account(preset, account_of(preset, &capabilities, &answer));
-                Readiness::Ready { version, models: Models::of(&answer) }
+                Readiness::Ready { version: resolved_version, models: Models::of(&answer) }
             }
             Ok(_) => Readiness::VersionUnknown,
-            Err(fault) => unopened(fault, Some(version)),
+            Err(Fault::NotFound) if version.is_none() => Readiness::NotInstalled,
+            Err(fault) => unopened(fault, version),
         }
     }
 
@@ -1341,7 +1358,9 @@ impl Agents {
         if !self.enabled() {
             return Err("ACP agents are turned off in Settings.".to_owned());
         }
+        let has_installable = self.parts.presets.iter().any(|preset| preset.distribution.is_installable());
         for preset in &self.parts.presets {
+            let preset_plan = if !has_installable || preset.distribution.is_installable() { Plan::Install } else { Plan::Look };
             // A check that already runs is not the install: it is waited out first.
             loop {
                 let (done, own) = {
@@ -1351,7 +1370,7 @@ impl Agents {
                         Some(done) => (done, false),
                         None => {
                             slots.entry(preset.id.clone()).or_default().fault = None;
-                            (self.share_check(&mut slots, preset, Plan::Install), true)
+                            (self.share_check(&mut slots, preset, preset_plan), true)
                         }
                     }
                 };
