@@ -326,13 +326,27 @@ fn scrubbed_env(
     env
 }
 
+/// Reads the host's `agent` section from `host_data_dir/<configFileName>` without mutating it.
+fn read_host_agent_config(host_data_dir: &Path, contract: &Value) -> Value {
+    std::fs::read_to_string(host_data_dir.join(contract["configFileName"].as_str().expect("configFileName")))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|mut stored| stored.as_object_mut().and_then(|map| map.shift_remove("agent")))
+        .unwrap_or(Value::Null)
+}
+
+/// Built-in ACP presets extended with any valid custom generic ACP presets configured in the host's `easyhub-config.json`.
+pub(super) fn host_agent_presets(host_data_dir: &Path) -> Vec<AgentPreset> {
+    let mut presets = easyhub_app_server_daemon::acp_tools::builtin_presets();
+    let agent = read_host_agent_config(host_data_dir, &contract());
+    presets.extend(easyhub_acp::preset::load_custom_presets(&agent, &presets));
+    presets
+}
+
 /// Whether the host lets this run, which names an ACP agent, run it: the host's switch as the stored config and the
 /// environment's override give it, with the run's own naming of the agent its request (`acp_agents_requested`).
 fn host_allows_agent_run(request: &BoundaryRequest<'_>, contract: &Value) -> bool {
-    let stored = std::fs::read_to_string(request.host_data_dir.join(contract["configFileName"].as_str().expect("configFileName")))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let agent = stored.as_ref().and_then(|stored| stored["agent"].as_object()).cloned().unwrap_or_default();
+    let agent = read_host_agent_config(request.host_data_dir, contract).as_object().cloned().unwrap_or_default();
     acp_agents_requested(&agent, &|name| request.host_env.get(name).cloned())
 }
 

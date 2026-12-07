@@ -299,7 +299,7 @@ pub fn run_command(options: ExecOptions) -> i32 {
             return 1;
         }
     };
-    let agent_presets = easyhub_app_server_daemon::acp_tools::builtin_presets();
+    let agent_presets = boundary::host_agent_presets(&host_data_dir);
     let providers = credential_providers(&options, &agent_presets);
     let credentials = executors.handle(TaskClass::Work).block_on(launcher::ResolvedCredentials::read(&tokens, &providers, &host_data_dir));
     let agents_dir = js.package_root.join("src").join("agents");

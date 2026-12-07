@@ -1,14 +1,24 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import type { TransportWriter } from '../../../packages/protocol-client/src/index.ts';
+import { connect, type TransportWriter } from '../../../packages/protocol-client/src/index.ts';
 import {
   acceptRelayE2EEClientHello,
   createRelayE2EEChallenge,
   generateRelayE2EEServerIdentity,
   relayE2EEPairingMaterial,
+  type RelayE2EEChannel,
 } from '../../desktop/src/shared/remote-e2ee.ts';
-import type { RelayConnectorDeps, RelaySocket } from './relay-connector.ts';
+import {
+  RELAY_PAYLOAD_TOO_LARGE_CODE,
+  readRelayPayloadRejection,
+} from '../../desktop/src/shared/remote-payload-limit.ts';
+import { createRelayConnector, type RelayConnectorDeps, type RelaySocket } from './relay-connector.ts';
 import { RelaySession, type ConnectorState } from './relay-session.ts';
+
+const conformanceOptions = JSON.parse(
+  readFileSync(new URL('../../../packages/protocol-client/conformance/options.json', import.meta.url), 'utf8')
+);
 
 class RelayHoldingSocket implements RelaySocket {
   binaryType = 'arraybuffer';
@@ -416,10 +426,13 @@ test('legacy RelaySession refuses outbound frames exceeding e2ee-ready uplink ce
   const pairing = relayE2EEPairingMaterial(identity);
   const ws = new RelayHoldingSocket();
   const state: ConnectorState = { active: null, current: null, parked: null };
+  const hints: Array<Readonly<Record<string, unknown>>> = [];
+  const sinkFrames: string[] = [];
   const deps: RelayConnectorDeps = {
     pairing: () => pairing,
     socketUrl: () => 'wss://relay.example/ws',
     createSocket: () => ws,
+    resyncHint: (word) => hints.push(word),
   };
 
   const readyPromise = new Promise<TransportWriter>((resolve, reject) => {
@@ -429,7 +442,7 @@ test('legacy RelaySession refuses outbound frames exceeding e2ee-ready uplink ce
       ws,
       pairing,
       reuse: null,
-      sink: { frame: () => {}, closed: () => {} },
+      sink: { frame: (text) => sinkFrames.push(text), closed: () => {} },
       resolve,
       reject,
     });
@@ -459,4 +472,148 @@ test('legacy RelaySession refuses outbound frames exceeding e2ee-ready uplink ce
   });
   await assert.rejects(() => claimPromise!, /payload too large/);
   assert.equal(ws.sent.length, 0, 'oversize legacy frame was never placed on the socket');
+  assert.equal(sinkFrames.length, 1, 'local JSON-RPC error frame was emitted to settle pending caller');
+  const localError = JSON.parse(sinkFrames[0]!) as {
+    id: number;
+    error: { code: number; message: string; data: { code: string; detail: { bytes: number; limit: number } } };
+  };
+  assert.equal(localError.id, 1);
+  assert.equal(localError.error.code, -32000);
+  assert.equal(localError.error.data.code, RELAY_PAYLOAD_TOO_LARGE_CODE);
+  assert.equal(localError.error.data.detail.limit, 256);
+  assert.ok(localError.error.data.detail.bytes > 256);
+  assert.equal(hints.length, 1);
+  const rejection = readRelayPayloadRejection(hints[0], false);
+  assert.deepEqual(rejection, {
+    bytes: localError.error.data.detail.bytes,
+    limit: 256,
+    callId: null,
+    scope: 'unknown',
+  });
+
+  // Next valid frame gets sequence 1 (no sequence gap from the refused frame).
+  const okSent = ws.waitForSend((frame) => typeof frame === 'string');
+  writer.send(JSON.stringify({ id: 2, method: 'ok' }));
+  const boxRaw = (await okSent) as string;
+  const box = JSON.parse(boxRaw) as { sequence: number };
+  assert.equal(box.sequence, 1, 'refused oversize frame must not advance channel sendSequence');
+  assert.deepEqual(await server.decryptJson(box), { id: 2, method: 'ok' });
+  writer.close(1000, 'client closed');
 });
+
+for (const binaryFrames of [false, true]) {
+  test(`ProtocolClient over legacy RelaySession (${binaryFrames ? 'binary' : 'text'}) rejects oversize call immediately and preserves sendSequence`, async () => {
+    const identity = await generateRelayE2EEServerIdentity();
+    const pairing = relayE2EEPairingMaterial(identity);
+    const ws = new RelayHoldingSocket();
+    const challenge = binaryFrames ? { ...createRelayE2EEChallenge(), binaryFrames: 1 as const } : createRelayE2EEChallenge();
+    const hints: Array<Readonly<Record<string, unknown>>> = [];
+    const sequences: number[] = [];
+    let server: RelayE2EEChannel | null = null;
+    let serverChain: Promise<void> = Promise.resolve();
+
+    const extractSequence = (frame: string | Uint8Array): number => {
+      if (typeof frame === 'string') return (JSON.parse(frame) as { sequence: number }).sequence;
+      return Number(new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getBigUint64(4, false));
+    };
+    const sendFromServer = async (payload: unknown): Promise<void> => {
+      const sealed = binaryFrames ? await server!.encryptBinary(payload) : await server!.encryptJson(payload);
+      ws.onmessage?.({ data: sealed });
+    };
+
+    const origSend = ws.send.bind(ws);
+    ws.send = (data: string | Uint8Array): void => {
+      origSend(data);
+      if (data === '{"ping":1}') return;
+      serverChain = serverChain.then(async () => {
+        if (!server) {
+          server = await acceptRelayE2EEClientHello(identity, challenge, JSON.parse(String(data)));
+          await sendFromServer({
+            type: 'e2ee-ready',
+            version: 1,
+            hostName: 'PC',
+            uplinkCapacityBytes: 4096,
+            uplinkBinaryCeilingBytes: 640,
+            uplinkTextCeilingBytes: 640,
+          });
+          return;
+        }
+        sequences.push(extractSequence(data));
+        const msg = (await server.decryptJson(typeof data === 'string' ? JSON.parse(data) : data)) as {
+          id?: number;
+          method?: string;
+        };
+        if (msg.method === 'initialize' && msg.id !== undefined) {
+          await sendFromServer({ id: msg.id, result: conformanceOptions.initializeResult });
+        } else if (msg.method === 'feed/heads' && msg.id !== undefined) {
+          await sendFromServer({ id: msg.id, result: { feedIds: [], positions: [] } });
+        }
+      });
+    };
+
+    const connector = createRelayConnector({
+      pairing: () => pairing,
+      socketUrl: () => 'wss://relay.example/ws',
+      createSocket: () => {
+        queueMicrotask(() => {
+          ws.onopen?.();
+          ws.onmessage?.({ data: JSON.stringify(challenge) });
+        });
+        return ws;
+      },
+      resyncHint: (word) => hints.push(word),
+    });
+
+    const client = await connect({
+      target: { id: 'legacy-ceiling-test' },
+      connector,
+      clientInfo: conformanceOptions.clientInfo,
+      capabilities: {},
+      clock: { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) },
+      random: () => 0.5,
+      requestTimeoutMs: 25_000,
+    });
+
+    try {
+      // 1. Normal call before oversize refusal.
+      assert.equal(await client.confirmFeeds([]), true);
+      const countBeforeRefusal = ws.sent.length;
+      const lastSeqBeforeRefusal = sequences.at(-1)!;
+      assert.ok(lastSeqBeforeRefusal >= 3, `expected at least 3 sent frames before refusal, got ${lastSeqBeforeRefusal}`);
+
+      // 2. Oversize call rejects immediately at ProtocolClient level (never hangs until 25 s timeout).
+      const oversizeStart = Date.now();
+      await assert.rejects(
+        () =>
+          client.call('thread/resume', {
+            threadId: 't'.repeat(1_200),
+            window: { lastItems: 10 },
+          }),
+        (error: unknown) => {
+          const detail = (error as { detail?: { kind?: string; code?: number; data?: { code?: string } } })?.detail;
+          assert.equal(detail?.kind, 'rpc');
+          assert.equal(detail?.code, -32000);
+          assert.equal(detail?.data?.code, RELAY_PAYLOAD_TOO_LARGE_CODE);
+          assert.match(String(error), /payload too large/);
+          return true;
+        }
+      );
+      assert.ok(Date.now() - oversizeStart < 2_000, 'oversize call must settle immediately without waiting on timeout');
+      assert.equal(ws.sent.length, countBeforeRefusal, 'oversize frame never touched the socket');
+      assert.equal(hints.length, 1);
+      const parsedHint = readRelayPayloadRejection(hints[0], false);
+      assert.ok(parsedHint !== null && parsedHint.limit === 640 && (parsedHint.bytes ?? 0) > 640);
+
+      // 3. Subsequent normal call succeeds with strictly consecutive sendSequence (no hole).
+      assert.equal(await client.confirmFeeds([]), true);
+      assert.equal(
+        sequences.at(-1),
+        lastSeqBeforeRefusal + 1,
+        `expected consecutive sendSequence ${lastSeqBeforeRefusal + 1}, got ${sequences.at(-1)}`
+      );
+    } finally {
+      await client.close();
+      await serverChain;
+    }
+  });
+}

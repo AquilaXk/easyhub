@@ -431,8 +431,28 @@ export const RELAY_E2EE_CONTROL_MAX_BOX_BYTES = 64 * 1024 - 6 - 64 - 5;
 export const RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES =
   RELAY_E2EE_CONTROL_MAX_BOX_BYTES - E2EE_BINARY_HEADER_BYTES - E2EE_GCM_TAG_BYTES;
 
+// WHY: Fixed ASCII JSON envelope around `sequence`, 12-byte base64url `nonce` (16 chars), and base64url `ciphertext`.
+const E2EE_TEXT_BOX_FIXED_BYTES =
+  '{"type":"e2ee-box","version":1,"sequence":,"nonce":"","ciphertext":""}'.length + 16;
+
 function maxBase64UrlLength(rawBytes: number): number {
   return Math.ceil((rawBytes * 4) / 3);
+}
+
+function textBoxWireBytes(sequence: number, ciphertextBytes: number): number {
+  return E2EE_TEXT_BOX_FIXED_BYTES + String(sequence).length + maxBase64UrlLength(ciphertextBytes);
+}
+
+export class RelayE2EEFrameTooLargeError extends RangeError {
+  readonly wireBytes: number;
+  readonly limit: number;
+
+  constructor(wireBytes: number, limit: number) {
+    super(`payload too large for the relay (${wireBytes} > ${limit} bytes)`);
+    this.name = 'RelayE2EEFrameTooLargeError';
+    this.wireBytes = wireBytes;
+    this.limit = limit;
+  }
 }
 
 function transportInfo(
@@ -561,19 +581,28 @@ export class RelayE2EEChannel {
     );
   }
 
-  private encrypt(value: unknown, binary: boolean): Promise<string | Uint8Array<ArrayBuffer>> {
+  private encrypt(
+    value: unknown,
+    binary: boolean,
+    maxWireBytes?: number
+  ): Promise<string | Uint8Array<ArrayBuffer>> {
     const turn = runInTurn(this.sendQueue, async (): Promise<string | Uint8Array<ArrayBuffer>> => {
       this.assertSendable();
-      // Transport: everything that can refuse runs BEFORE the sequence is
-      // assigned, so a refusal never leaves a hole in the stream. Legacy
-      // keeps its original order (holes are accepted there).
-      let packed: Uint8Array | null = null;
-      if (this.transport) {
-        const body = encoder.encode(JSON.stringify(value));
-        if (body.byteLength > RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES) {
-          throw new RangeError(`Relay transport record exceeds ${RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES} bytes.`);
+      // Everything that can refuse (serialization, plaintext bound, compression, wire ceiling) runs
+      // BEFORE the sequence is assigned, so a refusal never leaves a hole in the stream.
+      const body = encoder.encode(JSON.stringify(value));
+      if (this.transport && body.byteLength > RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES) {
+        throw new RangeError(`Relay transport record exceeds ${RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES} bytes.`);
+      }
+      const packed = await packPlaintext(body, this.compression);
+      if (maxWireBytes !== undefined) {
+        const ciphertextBytes = packed.byteLength + E2EE_GCM_TAG_BYTES;
+        const wireBytes = binary
+          ? E2EE_BINARY_HEADER_BYTES + ciphertextBytes
+          : textBoxWireBytes(this.sendSequence + 1, ciphertextBytes);
+        if (wireBytes > maxWireBytes) {
+          throw new RelayE2EEFrameTooLargeError(wireBytes, maxWireBytes);
         }
-        packed = await packPlaintext(body, this.compression);
       }
       const sequence = ++this.sendSequence;
       let ciphertext: ArrayBuffer;
@@ -586,7 +615,7 @@ export class RelayE2EEChannel {
             additionalData: arrayBuffer(this.appAad(this.direction(true), sequence)),
           },
           this.transport ? this.transport.appSend : this.key,
-          arrayBuffer(packed ?? (await packPlaintext(encoder.encode(JSON.stringify(value)), this.compression)))
+          arrayBuffer(packed)
         );
       } catch (error) {
         if (this.transport) this.sendBroken = true;
@@ -607,12 +636,12 @@ export class RelayE2EEChannel {
     return turn.result;
   }
 
-  encryptJson(value: unknown): Promise<string> {
-    return this.encrypt(value, false) as Promise<string>;
+  encryptJson(value: unknown, maxWireBytes?: number): Promise<string> {
+    return this.encrypt(value, false, maxWireBytes) as Promise<string>;
   }
 
-  encryptBinary(value: unknown): Promise<Uint8Array<ArrayBuffer>> {
-    return this.encrypt(value, true) as Promise<Uint8Array<ArrayBuffer>>;
+  encryptBinary(value: unknown, maxWireBytes?: number): Promise<Uint8Array<ArrayBuffer>> {
+    return this.encrypt(value, true, maxWireBytes) as Promise<Uint8Array<ArrayBuffer>>;
   }
 
   decryptJson(raw: unknown): Promise<unknown> {

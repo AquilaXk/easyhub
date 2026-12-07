@@ -1422,6 +1422,13 @@ impl AgentSession {
     }
 
     #[cfg(test)]
+    fn test_session_with_commands_method(connection: Arc<Connection>, method: Option<&str>) -> Arc<Self> {
+        let mut session = Arc::try_unwrap(Self::test_session(connection, Host::Own, "sess-test")).unwrap_or_else(|_| panic!("unique session"));
+        session.preset.quirks.commands_available_method = method.map(str::to_owned);
+        Arc::new(session)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_shared_session_for(shared: Arc<SharedServer>, session_id: &str) -> Arc<Self> {
         Self::test_session(shared.connection.clone(), Host::Shared(shared), session_id)
     }
@@ -1431,7 +1438,7 @@ impl AgentSession {
         // in or between.
         let mut reported = None;
         if let Incoming::Notification { method, params, .. } = &incoming {
-            if self.preset.quirks.commands_available_method.as_deref() == Some(method.as_str()) {
+            if method != "session/update" && self.preset.quirks.commands_available_method.as_deref() == Some(method.as_str()) {
                 self.commands.send_replace(Some(parse_extension_available_commands(params)));
             }
             let update = &params["update"];
@@ -2045,5 +2052,119 @@ mod tests {
 
         let flood: Vec<Value> = (0..(MAX_AVAILABLE_COMMANDS + 50)).map(|i| json!({ "name": format!("/cmd-{i}") })).collect();
         assert_eq!(parse_extension_available_commands(&json!({ "commands": flood })).len(), MAX_AVAILABLE_COMMANDS);
+    }
+
+    #[tokio::test]
+    async fn commands_available_method_never_hijacks_session_update_notifications() {
+        struct IdleEvents(tokio::sync::Notify);
+
+        #[async_trait]
+        impl easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent> for IdleEvents {
+            async fn next(&mut self) -> Option<easyhub_core_api::domain::process::ProcessEvent> {
+                self.0.notified().await;
+                None
+            }
+        }
+
+        struct NoopProcesses;
+
+        #[async_trait]
+        impl ProcessManager for NoopProcesses {
+            async fn spawn(
+                &self,
+                request: easyhub_core_api::domain::process::SpawnRequest,
+            ) -> Result<easyhub_core_api::domain::process::SpawnedProcess, easyhub_core_api::domain::process::ProcessError> {
+                Ok(easyhub_core_api::domain::process::SpawnedProcess { handle: request.handle, pid: 1 })
+            }
+            fn subscribe(
+                &self,
+                _handle: &easyhub_protocol::ProcessHandle,
+                _from_seq: Option<u64>,
+            ) -> Result<
+                Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+                easyhub_core_api::domain::process::ProcessError,
+            > {
+                Ok(Box::new(IdleEvents(tokio::sync::Notify::new())))
+            }
+            fn subscribe_holding(
+                &self,
+                handle: &easyhub_protocol::ProcessHandle,
+                from_seq: Option<u64>,
+            ) -> Result<
+                Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+                easyhub_core_api::domain::process::ProcessError,
+            > {
+                self.subscribe(handle, from_seq)
+            }
+            async fn write_stdin(
+                &self,
+                _handle: &easyhub_protocol::ProcessHandle,
+                _bytes: Vec<u8>,
+            ) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+                Ok(())
+            }
+            fn close_stdin(&self, _handle: &easyhub_protocol::ProcessHandle) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+                Ok(())
+            }
+            fn resize_pty(
+                &self,
+                _handle: &easyhub_protocol::ProcessHandle,
+                _size: easyhub_core_api::domain::process::PtySize,
+            ) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+                Ok(())
+            }
+            fn kill(&self, _handle: &easyhub_protocol::ProcessHandle) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+                Ok(())
+            }
+            fn list(&self) -> Vec<easyhub_core_api::domain::process::ProcessInfo> {
+                Vec::new()
+            }
+        }
+
+        let _ = easyhub_rt::testing::tokens();
+        let processes: Arc<dyn ProcessManager> = Arc::new(NoopProcesses);
+        let (connection, _rx) = Connection::start(
+            processes.clone(),
+            Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd: here(), no_child_processes: false },
+        )
+        .await
+        .expect("connection");
+        let guarded = AgentSession::test_session_with_commands_method(connection, Some("session/update"));
+        guarded.take(Incoming::Notification {
+            method: "session/update".into(),
+            params: json!({
+                "sessionId": "sess-test",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{ "name": "review" }]
+                }
+            }),
+            report: None,
+        });
+        assert_eq!(guarded.commands.borrow().clone(), Some(vec!["review".to_owned()]));
+        // An unrelated session/update must not overwrite the previously populated commands list.
+        guarded.take(Incoming::Notification {
+            method: "session/update".into(),
+            params: json!({
+                "sessionId": "sess-test",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "hello" }
+                }
+            }),
+            report: None,
+        });
+        assert_eq!(guarded.commands.borrow().clone(), Some(vec!["review".to_owned()]));
+
+        // Control: a non-reserved extension method still updates commands.
+        let (ext_conn, _rx2) = Connection::start(
+            processes,
+            Launch { program: "fake".into(), args: Vec::new(), env: Vec::new(), env_remove: Vec::new(), cwd: here(), no_child_processes: false },
+        )
+        .await
+        .expect("connection");
+        let ext = AgentSession::test_session_with_commands_method(ext_conn, Some("_kiro.dev/commands/available"));
+        ext.take(Incoming::Notification { method: "_kiro.dev/commands/available".into(), params: json!({ "commands": [{ "name": "/agent" }] }), report: None });
+        assert_eq!(ext.commands.borrow().clone(), Some(vec!["agent".to_owned()]));
     }
 }

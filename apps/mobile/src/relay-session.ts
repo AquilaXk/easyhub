@@ -2,6 +2,7 @@
 // the keepalive and wake probes, and the ways the socket ends (closed, recycled, parked for the desktop's return).
 import type { SentClaim, TransportSink, TransportWriter } from '../../../packages/protocol-client/src/index.ts';
 import {
+  RelayE2EEFrameTooLargeError,
   createRelayE2EEClientHandshake,
   isRelayE2EEChallenge,
   type RelayE2EEChannel,
@@ -16,8 +17,10 @@ import {
 } from '../../desktop/src/renderer/remote-transport-peer.ts';
 import {
   RELAY_DEFAULT_MAX_FRAME_BYTES,
+  RELAY_FRAME_TOO_LARGE,
+  RELAY_PAYLOAD_TOO_LARGE_CODE,
   readRelayUplinkCeilings,
-  relayFrameByteLength,
+  relayPayloadTooLargeMessage,
 } from '../../desktop/src/shared/remote-payload-limit.ts';
 import { FRAME_NOT_SENT_MESSAGE } from '../../desktop/src/shared/remote-transport.ts';
 import type { RelayConnectorDeps, RelaySocket } from './relay-connector.ts';
@@ -629,15 +632,53 @@ export class RelaySession {
           const { departed } = await this.peer.sendDeparting(request);
           if (left) departed.then(left, notLeft);
         } else {
-          const sealed = this.binaryFrames ? await channel.encryptBinary(request) : await channel.encryptJson(request);
+          const limit = this.binaryFrames ? this.legacyCeilings.binary : this.legacyCeilings.text;
+          let sealed: string | Uint8Array<ArrayBuffer>;
+          try {
+            sealed = this.binaryFrames
+              ? await channel.encryptBinary(request, limit)
+              : await channel.encryptJson(request, limit);
+          } catch (error) {
+            if (error instanceof RelayE2EEFrameTooLargeError) {
+              if (isRequest) this.inflight.delete(request?.id);
+              if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
+              const message = relayPayloadTooLargeMessage({
+                bytes: error.wireBytes,
+                limit: error.limit,
+                callId: null,
+                scope: 'unknown',
+              });
+              notLeft?.(new Error(message));
+              this.deps.resyncHint?.({
+                resync: 1,
+                error: RELAY_FRAME_TOO_LARGE,
+                bytes: error.wireBytes,
+                limit: error.limit,
+              });
+              if (isRequest) {
+                this.sink.frame(
+                  JSON.stringify({
+                    id: request.id,
+                    error: {
+                      code: -32000,
+                      message,
+                      data: {
+                        reason: 'domainError',
+                        domain: 'relay',
+                        code: RELAY_PAYLOAD_TOO_LARGE_CODE,
+                        message,
+                        detail: { bytes: error.wireBytes, limit: error.limit },
+                      },
+                    },
+                  })
+                );
+              }
+              return;
+            }
+            throw error;
+          }
           // The leg may have ended while the frame was sealing: it never reaches the relay, and its call is not told it left.
           if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
-          const wireBytes = relayFrameByteLength(sealed);
-          const limit = typeof sealed === 'string' ? this.legacyCeilings.text : this.legacyCeilings.binary;
-          if (wireBytes > limit) {
-            if (isRequest) this.inflight.delete(request?.id);
-            return notLeft?.(new Error(`payload too large for the relay (${wireBytes} > ${limit} bytes)`));
-          }
           this.sendPlain(sealed);
           if (left) this.wsDeparture.since(this.wsDeparture.position()).then(left, notLeft);
         }

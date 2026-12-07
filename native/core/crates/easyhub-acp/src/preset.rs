@@ -637,7 +637,12 @@ fn is_safe_arg(arg: &str) -> bool {
 }
 
 fn is_safe_program(program: &str) -> bool {
-    !program.is_empty() && program.len() <= MAX_CUSTOM_ACP_ARG_BYTES && !program.bytes().any(|b| b.is_ascii_control())
+    !program.trim().is_empty() && program.len() <= MAX_CUSTOM_ACP_ARG_BYTES && !program.bytes().any(|b| b.is_ascii_control())
+}
+
+fn is_valid_commands_available_method(method: &str) -> bool {
+    let trimmed = method.trim();
+    !trimmed.is_empty() && trimmed.len() <= 128 && !method.bytes().any(|b| b.is_ascii_control()) && trimmed != "session/update"
 }
 
 fn is_package_runner_wrapper(program: &str) -> bool {
@@ -683,7 +688,16 @@ impl CustomAcpAgentConfig {
         };
         let label = self.label.trim().chars().take(MAX_CUSTOM_ACP_LABEL_LEN).collect::<String>();
         let label = if label.is_empty() { self.id.clone() } else { label };
-        let quirks = Quirks { commands_available_method: self.commands_available_method, ..Quirks::generic() };
+        let commands_available_method = match self.commands_available_method {
+            None => None,
+            Some(method) => {
+                if !is_valid_commands_available_method(&method) {
+                    return None;
+                }
+                Some(method.trim().to_owned())
+            }
+        };
+        let quirks = Quirks { commands_available_method, ..Quirks::generic() };
         let installed_at = if program.contains(['/', '\\']) { Vec::new() } else { standard_cli_locations(&program) };
         Some(AgentPreset {
             provider: format!("acp-custom-{}", self.id),
@@ -760,9 +774,7 @@ fn parse_custom_entry(value: &serde_json::Value) -> Option<CustomAcpAgentConfig>
     };
     let commands_available_method = match obj.get("commandsAvailableMethod") {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(method)) if !method.trim().is_empty() && method.len() <= 128 && !method.bytes().any(|b| b.is_ascii_control()) => {
-            Some(method.trim().to_owned())
-        }
+        Some(serde_json::Value::String(method)) if is_valid_commands_available_method(method) => Some(method.trim().to_owned()),
         Some(_) => return None,
     };
     Some(CustomAcpAgentConfig { id, label, command, env, version_args, scope, commands_available_method })
@@ -1084,6 +1096,10 @@ mod tests {
                     { "id": "copilot", "command": ["evil"] },
                     { "id": "npx-agent", "command": ["duplicate"] },
                     { "id": "empty-cmd", "command": [] },
+                    { "id": "blank-cmd", "command": ["   "] },
+                    { "id": "blank-cmd-str", "command": "   " },
+                    { "id": "reserved-update", "command": ["agent"], "commandsAvailableMethod": "session/update" },
+                    { "id": "reserved-update-pad", "command": ["agent"], "commandsAvailableMethod": " session/update " },
                     { "id": "nul-arg", "command": ["agent", "bad\0arg"] },
                     { "id": "bad-env", "command": ["agent"], "env": { "1INVALID": "x" } },
                     { "id": "bad-scope", "command": ["agent"], "scope": "root" }
@@ -1093,6 +1109,24 @@ mod tests {
         let loaded = load_custom_presets(&config, &existing);
         let ids: Vec<&str> = loaded.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["npx-agent", "uvx-agent", "direct-bin"]);
+
+        // Direct unit checks for whitespace-only program and reserved commandsAvailableMethod.
+        assert!(!is_safe_program(""));
+        assert!(!is_safe_program("   "));
+        assert!(is_safe_program("/opt/my agents/acp-cli"));
+        assert!(
+            CustomAcpAgentConfig {
+                id: "direct-reserved".into(),
+                label: "Direct".into(),
+                command: vec!["my-acp".into()],
+                env: Vec::new(),
+                version_args: None,
+                scope: ProcessScope::PerSession,
+                commands_available_method: Some("session/update".into()),
+            }
+            .into_preset()
+            .is_none()
+        );
 
         let npx = &loaded[0];
         assert_eq!(npx.provider, "acp-custom-npx-agent");

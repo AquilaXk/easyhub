@@ -293,3 +293,60 @@ fn no_host_credential_is_looked_up_for_an_acp_agent() {
     opts.provider = Some("openai".into());
     assert_eq!(crate::exec::credential_providers(&opts, &presets), ["openai", "openai-oauth"]);
 }
+
+/// `easyhub exec` loads custom generic ACP presets from the host's `easyhub-config.json`, matching the daemon.
+#[test]
+fn host_agent_presets_loads_custom_generic_acp_presets_for_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_settings(
+        dir.path(),
+        json!({
+            "builtins": { "acpAgents": { "installed": true } },
+            "modules": { "acpAgents": { "enabled": true } },
+            "acp": {
+                "customAgents": [
+                    {
+                        "id": "my-acp",
+                        "label": "My ACP",
+                        "command": ["my-acp-bin", "--acp"]
+                    },
+                    { "id": "bad-blank", "command": ["   "] },
+                    { "id": "antigravity", "command": ["evil"] }
+                ]
+            }
+        }),
+    );
+    let presets = crate::exec::boundary::host_agent_presets(&host);
+    let custom = presets.iter().find(|preset| preset.provider == "acp-custom-my-acp").expect("custom ACP preset loaded");
+    assert_eq!(custom.label, "My ACP");
+    assert_eq!(custom.command, "my-acp-bin");
+    assert_eq!(custom.args, ["--acp"]);
+    assert!(presets.iter().all(|preset| preset.id != "bad-blank"));
+
+    let mut opts = options(dir.path());
+    opts.provider = Some("acp-custom-my-acp".into());
+    assert!(crate::exec::credential_providers(&opts, &presets).is_empty(), "custom ACP provider needs no EasyHub host credential");
+
+    let agents = dir.path().join("agents");
+    std::fs::create_dir_all(agents.join("worker")).unwrap();
+    std::fs::write(agents.join("worker").join("agent.json"), "{}").unwrap();
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let boundary = Boundary::create(&BoundaryRequest {
+        provider: "acp-custom-my-acp",
+        model: "default",
+        effort: None,
+        fast: false,
+        provider_config: None,
+        route_profile: None,
+        agents_dir: &agents,
+        agent_presets: &presets,
+        host_env: &BTreeMap::new(),
+        host_data_dir: &host,
+        temp_dir: &tmp,
+        credentials: &Creds,
+    })
+    .expect("custom ACP Lead runs in pristine boundary");
+    assert_eq!(boundary.audit["authMode"], json!("agent-cli-sign-in"));
+    std::fs::remove_dir_all(&boundary.root_dir).unwrap();
+}
