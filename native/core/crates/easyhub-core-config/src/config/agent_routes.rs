@@ -394,7 +394,6 @@ fn redundant_preset(preset: &Value, default: &str) -> bool {
 
 /// `isStoreBot`: the split finished (`bots/migration.json` at version 1) and the bot has its
 /// folder or was copied by the split. Mixy's own folder is no ordinary bot.
-#[allow(clippy::disallowed_methods, reason = "an io-interactive job body: the proof says it runs there")]
 pub fn is_store_bot(lane: &InLane<InteractiveIo>, data_dir: &Path, id: &str) -> bool {
     if data_dir.as_os_str().is_empty() || id.is_empty() || id == MIXY_BOT_ID || id.starts_with('.') {
         return false;
@@ -402,7 +401,8 @@ pub fn is_store_bot(lane: &InLane<InteractiveIo>, data_dir: &Path, id: &str) -> 
     let Some(manifest) = bot_migration(lane, data_dir) else {
         return false;
     };
-    data_dir.join(BOTS_DIR).join(id).exists() || manifest.get("bots").and_then(Value::as_array).is_some_and(|bots| bots.iter().any(|b| b.as_str() == Some(id)))
+    easyhub_fsio::exists(lane, data_dir.join(BOTS_DIR).join(id)).unwrap_or(false)
+        || manifest.get("bots").and_then(Value::as_array).is_some_and(|bots| bots.iter().any(|b| b.as_str() == Some(id)))
 }
 
 /// `readBotMigration`: the finished split's record (`bots/migration.json` at version 1), `None`
@@ -442,9 +442,8 @@ pub fn mixy_display_name(lane: &InLane<InteractiveIo>, data_dir: &Path) -> Strin
 
 /// A JSON object file; a missing or damaged one falls back to its last good copy (`.bak`, left
 /// by the previous write) and otherwise reads as absent.
-#[allow(clippy::disallowed_methods, reason = "an io-interactive job body: the proof says it runs there")]
-fn read_json(_lane: &InLane<InteractiveIo>, file: &Path) -> Option<Map<String, Value>> {
-    let parse = |path: &Path| match easyhub_statefile::parse_json_text(&std::fs::read(path).ok()?) {
+fn read_json(lane: &InLane<InteractiveIo>, file: &Path) -> Option<Map<String, Value>> {
+    let parse = |path: &Path| match easyhub_statefile::parse_json_text(&easyhub_fsio::read(lane, path).ok()?) {
         Ok(Value::Object(map)) => Some(map),
         _ => None,
     };
@@ -458,7 +457,6 @@ fn backup_of(file: &Path) -> PathBuf {
 }
 
 /// Writes the file whole through a synced sibling; the previous content stays as `.bak`.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "an io-durability job body: the proof says it runs there")]
 fn write_json(lane: &InLane<DurabilityIo>, file: &Path, value: &Map<String, Value>) -> Result<(), ConfigError> {
     // `writeJsonAtomicSync(file, value, { backup: true })`: the replaced version stays as `.bak`
     // when it still parses.

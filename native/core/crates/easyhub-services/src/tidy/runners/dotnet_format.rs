@@ -11,7 +11,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::Value;
 
 use super::shared::*;
-use crate::lane::{io_on_lane, on_lane};
+use crate::lane::{in_lane, io_on_lane, on_lane};
 
 pub const ID: &str = "dotnet-format";
 pub const INSTALL_HINT: &str = "install the .NET SDK (dotnet format)";
@@ -236,7 +236,7 @@ async fn invoke(req: &RunRequest, verify: bool) -> RunnerResult {
         return engine_stopped(format!("{ID} could not run: cannot create a report directory"));
     }
     let outcome = run_spawns(req, verify, &spawns, &root).await;
-    let removed = match on_lane(lane, move || easyhub_core_base::support::remove_dir_all_forced(&root)).await {
+    let removed = match in_lane(lane, move |lane| easyhub_core_base::support::remove_dir_all_forced(lane, &root)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(failure)) => Err(failure_text(&failure)),
         Err(error) => Err(error.to_string()),

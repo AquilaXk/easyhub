@@ -1100,9 +1100,8 @@ async fn dispatch_sessions(writers: Arc<Writers>, mut asked: mpsc::UnboundedRece
 }
 
 /// Whether `path` names a directory.
-#[allow(clippy::disallowed_methods, reason = "runs on the interactive-io lane job (lane proof argument)")]
-fn is_dir(_lane: &InLane<InteractiveIo>, path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+fn is_dir(lane: &InLane<InteractiveIo>, path: &str) -> bool {
+    easyhub_fsio::metadata(lane, path).is_ok_and(|m| m.is_dir())
 }
 
 #[async_trait]

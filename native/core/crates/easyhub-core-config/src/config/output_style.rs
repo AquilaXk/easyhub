@@ -128,20 +128,19 @@ fn status_of(configured: &str, styles: &[Style]) -> Value {
 }
 
 /// `listOutputStyleCatalog`: a later directory replaces an earlier style of the same id.
-#[allow(clippy::disallowed_methods, reason = "an io-interactive job body: the proof says it runs there")]
-fn read_catalog(_lane: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>, dirs: &[(PathBuf, &'static str)]) -> Vec<Style> {
+fn read_catalog(lane: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>, dirs: &[(PathBuf, &'static str)]) -> Vec<Style> {
     let mut by_id: Vec<Style> = Vec::new();
     for (dir, source) in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let Ok(entries) = easyhub_fsio::read_dir(lane, dir) else { continue };
         let mut names: Vec<String> = entries
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter(|entry| entry.file_type(lane).is_ok_and(|kind| kind.is_file()))
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| name.to_lowercase().ends_with(".md"))
             .collect();
         names.sort();
         for name in names {
-            let Ok(bytes) = std::fs::read(dir.join(&name)) else { continue };
+            let Ok(bytes) = easyhub_fsio::read(lane, dir.join(&name)) else { continue };
             let Some(style) = style_of(&String::from_utf8_lossy(&bytes), &name, source) else { continue };
             match by_id.iter().position(|s| s.id == style.id) {
                 Some(at) => by_id[at] = style,

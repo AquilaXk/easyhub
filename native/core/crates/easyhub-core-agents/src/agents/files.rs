@@ -2,7 +2,6 @@
 //! (discovery, the user copy over the shipped one, the bot store) plus the presence and archive
 //! probes of `workflow-agents-api/agent-editor.mjs`. Synchronous file work: the service runs
 //! every function here as one lane job.
-#![allow(clippy::disallowed_methods, reason = "lane job bodies: the service runs these functions on io lanes")]
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -111,7 +110,7 @@ pub(super) fn store_bot_route(folders: &Folders, lane: &Lane, id: &str) -> Optio
     if !is_store_bot(lane, &folders.data, id) {
         return None;
     }
-    let route = manifest_of(&folders.data.join(BOTS_DIR).join(id)).get("route").cloned();
+    let route = manifest_of(lane, &folders.data.join(BOTS_DIR).join(id)).get("route").cloned();
     let complete = |route: &Value| ["provider", "model"].iter().all(|key| route.get(key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
     Some(route.filter(|route| route.is_object() && complete(route)))
 }
@@ -126,8 +125,8 @@ fn parse_manifest_text(text: &[u8]) -> Option<Map<String, Value>> {
 
 /// `readManifestStrict`: the manifest at `file`, `None` when it is missing, unreadable, holds no
 /// data or is not a JSON object.
-fn manifest_strict(file: &Path) -> Option<Map<String, Value>> {
-    let bytes = std::fs::read(file).ok()?;
+fn manifest_strict(proof: &impl easyhub_fsio::ReadProof, file: &Path) -> Option<Map<String, Value>> {
+    let bytes = easyhub_fsio::read(proof, file).ok()?;
     if easyhub_statefile::holds_no_data(&bytes) {
         return None;
     }
@@ -135,8 +134,8 @@ fn manifest_strict(file: &Path) -> Option<Map<String, Value>> {
 }
 
 /// `readManifest(dir)`: `{}` when there is none.
-pub(super) fn manifest_of(dir: &Path) -> Map<String, Value> {
-    manifest_strict(&dir.join("agent.json")).unwrap_or_default()
+pub(super) fn manifest_of(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> Map<String, Value> {
+    manifest_strict(proof, &dir.join("agent.json")).unwrap_or_default()
 }
 
 /// `explicitKind`: the frontmatter `kind`, lower-cased, `None` when blank or not a string.
@@ -175,8 +174,8 @@ fn permission_or_none(value: Option<&Value>) -> Option<String> {
     Some(normalized.to_owned())
 }
 
-fn probe(path: &Path) -> Probe {
-    match std::fs::metadata(path) {
+fn probe(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Probe {
+    match easyhub_fsio::metadata(proof, path) {
         Ok(_) => Probe::Present,
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Probe::Absent,
         Err(_) => Probe::Unknown,
@@ -212,7 +211,7 @@ impl Folders {
 
     /// `hasUserAgentFile`: the user folder holds an `AGENT.md`.
     pub(super) fn has_user_file(&self, lane: &Lane, id: &str) -> bool {
-        self.user_dir(lane, id).join("AGENT.md").exists()
+        easyhub_fsio::exists(lane, self.user_dir(lane, id).join("AGENT.md")).unwrap_or(false)
     }
 
     /// `listCustomAgentIds` (a fresh scan): the starter roles first in their order, then the
@@ -234,9 +233,9 @@ impl Folders {
         roots.push((Root::Shipped, self.shipped.join("agents")));
         let mut ids = HashSet::new();
         for (kind, root) in &roots {
-            let Ok(entries) = std::fs::read_dir(root) else { continue };
+            let Ok(entries) = easyhub_fsio::read_dir(lane, root) else { continue };
             for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if !entry.file_type(lane).is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -247,10 +246,10 @@ impl Folders {
                 match kind {
                     Root::Bots if id == MIXY_BOT_ID || name != id => continue,
                     Root::User if migrated.contains(id.as_str()) => continue,
-                    Root::Shipped if user_root.join(&id).join(DELETED_MARKER).exists() => continue,
+                    Root::Shipped if easyhub_fsio::exists(lane, user_root.join(&id).join(DELETED_MARKER)).unwrap_or(false) => continue,
                     _ => {}
                 }
-                if !root.join(&name).join("AGENT.md").exists() {
+                if !easyhub_fsio::exists(lane, root.join(&name).join("AGENT.md")).unwrap_or(false) {
                     continue;
                 }
                 ids.insert(id);
@@ -271,7 +270,7 @@ impl Folders {
             return vec![self.data.join(BOTS_DIR).join(id)];
         }
         let user = self.data.join("agents").join(id);
-        if user.join(DELETED_MARKER).exists() { vec![user] } else { vec![user, self.shipped_dir(id)] }
+        if easyhub_fsio::exists(lane, user.join(DELETED_MARKER)).unwrap_or(false) { vec![user] } else { vec![user, self.shipped_dir(id)] }
     }
 
     /// `loadAgentDefinition`: the first source folder whose entry file has a body.
@@ -282,9 +281,9 @@ impl Folders {
         }
         let slot = FIXED_SLOTS.iter().find(|slot| slot.0 == agent_id);
         for dir in self.source_dirs(lane, &agent_id) {
-            let manifest = parse_manifest_text(read_text_safe(&dir.join("agent.json")).as_bytes()).unwrap_or_default();
+            let manifest = parse_manifest_text(read_text_safe(lane, &dir.join("agent.json")).as_bytes()).unwrap_or_default();
             let entry = entry_path(&dir, &manifest);
-            let (frontmatter, body) = read_document(&read_text_safe(&entry));
+            let (frontmatter, body) = read_document(&read_text_safe(lane, &entry));
             if body.is_empty() {
                 continue;
             }
@@ -299,7 +298,7 @@ impl Folders {
             let explicit = explicit_kind(frontmatter.get("kind"));
             let (kind, unmarked) =
                 if dir == self.shipped_dir(&agent_id) { (explicit, false) } else { self.kind_of(lane, &agent_id, explicit, &manifest, &body) };
-            let persona = read_text_safe(&dir.join("PERSONA.md"));
+            let persona = read_text_safe(lane, &dir.join("PERSONA.md"));
             return Some(Loaded {
                 definition: AgentDefinition {
                     id: agent_id.clone(),
@@ -326,7 +325,7 @@ impl Folders {
             return (Some("bot".into()), false);
         }
         let dir = self.data.join("agents").join(id);
-        let read = |path: PathBuf| std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let read = |path: PathBuf| easyhub_fsio::read(lane, path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
         let Ok(text) = read(dir.join("AGENT.md")) else {
             return match read(self.shipped_dir(id).join("AGENT.md")) {
                 Ok(text) => (explicit_kind(read_document(&text).0.get("kind")), false),
@@ -334,7 +333,7 @@ impl Folders {
             };
         };
         let (frontmatter, body) = read_document(&text);
-        self.kind_of(lane, id, explicit_kind(frontmatter.get("kind")), &manifest_of(&dir), &body)
+        self.kind_of(lane, id, explicit_kind(frontmatter.get("kind")), &manifest_of(lane, &dir), &body)
     }
 
     /// `readAgentFirstResponseTimeoutMs`: the front matter's `firstResponseTimeoutMs` (a
@@ -342,7 +341,7 @@ impl Folders {
     /// definition, in precedence order, that sets one. A deleted agent has none.
     pub(super) fn first_response_timeout_ms(&self, lane: &Lane, id: &str) -> Option<i64> {
         let id = easyhub_js::js_trim(id);
-        if id.is_empty() || self.user_dir(lane, id).join(DELETED_MARKER).exists() {
+        if id.is_empty() || easyhub_fsio::exists(lane, self.user_dir(lane, id).join(DELETED_MARKER)).unwrap_or(false) {
             return None;
         }
         let flat = |dir: PathBuf| PathBuf::from(format!("{}.md", dir.display()));
@@ -353,8 +352,8 @@ impl Folders {
             let shipped = self.shipped_dir(id);
             vec![user.join("AGENT.md"), flat(user), shipped.join("AGENT.md"), flat(shipped)]
         };
-        files.into_iter().filter(|file| file.exists()).find_map(|file| {
-            let (frontmatter, _) = read_document(&read_text_safe(&file));
+        files.into_iter().filter(|file| easyhub_fsio::exists(lane, file).unwrap_or(false)).find_map(|file| {
+            let (frontmatter, _) = read_document(&read_text_safe(lane, &file));
             let raw = match frontmatter.get("firstResponseTimeoutMs") {
                 None | Some(Value::Null) => String::new(),
                 Some(value) => easyhub_js::js_trim(&easyhub_js::value_to_string(value)).to_owned(),
@@ -373,7 +372,7 @@ impl Folders {
         if bot_migration(lane, &self.data).is_some() || explicit.is_some() || id == MIXY_AGENT_ID {
             return (explicit, false);
         }
-        if self.shipped_dir(id).join("AGENT.md").exists() {
+        if easyhub_fsio::exists(lane, self.shipped_dir(id).join("AGENT.md")).unwrap_or(false) {
             return (None, false);
         }
         if truthy(manifest.get("avatar")) && is_dialog_default_body(body) {
@@ -389,23 +388,23 @@ impl Folders {
             return Presence::Unknown;
         }
         let user = self.user_dir(lane, &id);
-        let user_entry = probe(&user.join("AGENT.md"));
+        let user_entry = probe(lane, &user.join("AGENT.md"));
         if user_entry != Probe::Absent {
             return user_entry.presence_present();
         }
-        match probe(&user.join(DELETED_MARKER)) {
+        match probe(lane, &user.join(DELETED_MARKER)) {
             Probe::Present => return Presence::Deleted,
             Probe::Unknown => return Presence::Unknown,
             Probe::Absent => {}
         }
-        probe(&self.shipped_dir(&id).join("AGENT.md")).presence()
+        probe(lane, &self.shipped_dir(&id).join("AGENT.md")).presence()
     }
 
     /// `avatarOf`: the avatar of the manifest in effect (the user copy's, else the shipped one),
     /// `Null` when it has none.
     pub(super) fn avatar_of(&self, lane: &Lane, id: &str) -> Value {
         let dir = if self.has_user_file(lane, id) { self.user_dir(lane, id) } else { self.shipped_dir(id) };
-        manifest_of(&dir).get("avatar").and_then(super::avatar::normalize_agent_avatar).unwrap_or(Value::Null)
+        manifest_of(lane, &dir).get("avatar").and_then(super::avatar::normalize_agent_avatar).unwrap_or(Value::Null)
     }
 
     /// `archivedIdentities` for one id: the name and face a deleted agent left, `None` when it
@@ -416,10 +415,10 @@ impl Folders {
             return None;
         }
         let dir = self.user_dir(lane, &id);
-        if !dir.join(DELETED_MARKER).exists() {
+        if !easyhub_fsio::exists(lane, dir.join(DELETED_MARKER)).unwrap_or(false) {
             return None;
         }
-        let manifest = manifest_of(&dir);
+        let manifest = manifest_of(lane, &dir);
         let name = one_line(manifest.get("name"));
         let avatar = manifest.get("avatar").and_then(super::avatar::normalize_agent_avatar).unwrap_or(Value::Null);
         Some(ArchivedIdentity { name: if name.is_empty() { id } else { name }, avatar })

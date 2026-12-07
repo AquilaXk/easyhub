@@ -122,8 +122,8 @@ fn a_link_is_decided_inside_the_project_only() {
     std::fs::write(root.join("setup.exe"), "x").unwrap();
     std::fs::write(dir.path().join("outside.txt"), "x").unwrap();
     let project = root.to_string_lossy().into_owned();
-    let decide = |href: &str, confirmed: Option<&str>| decide_local_link(&project, href, confirmed, cfg!(windows));
-    let real = |name: &str| real_path(&root.join(name)).unwrap().to_string_lossy().into_owned();
+    let decide = |href: &str, confirmed: Option<&str>| decide_local_link(&easyhub_fsio::Unlaned, &project, href, confirmed, cfg!(windows));
+    let real = |name: &str| real_path(&easyhub_fsio::Unlaned, &root.join(name)).unwrap().to_string_lossy().into_owned();
 
     assert_eq!(decide("a.ts", None).unwrap(), LocalLinkOutcome::Editor);
     assert_eq!(decide("pack.zip", None).unwrap(), LocalLinkOutcome::Open { kind: "file", path: real("pack.zip") });
@@ -173,13 +173,13 @@ fn an_attachment_takes_an_inert_extension_or_is_refused() {
 fn an_attachment_is_written_under_the_temp_folder_by_its_digest() {
     let dir = tempfile::tempdir().unwrap();
     let data = json!("data:application/pdf;base64,aGVsbG8=");
-    let path = write_attachment_file(dir.path(), &data, &json!("spec.pdf")).unwrap();
+    let path = write_attachment_file(&easyhub_fsio::Unlaned, dir.path(), &data, &json!("spec.pdf")).unwrap();
     assert_eq!(path.parent().unwrap(), dir.path().join("easyhub-attachments"));
     assert_eq!(path.file_name().unwrap().to_string_lossy(), format!("spec-{}.pdf", &hex16(b"hello")));
     assert_eq!(std::fs::read(&path).unwrap(), b"hello");
     // A refused type touches nothing.
     let other = tempfile::tempdir().unwrap();
-    assert!(write_attachment_file(other.path(), &json!("data:application/x-msdownload;base64,aGVsbG8="), &json!("a.exe")).is_err());
+    assert!(write_attachment_file(&easyhub_fsio::Unlaned, other.path(), &json!("data:application/x-msdownload;base64,aGVsbG8="), &json!("a.exe")).is_err());
     assert!(!other.path().join("easyhub-attachments").exists());
 }
 
@@ -322,11 +322,11 @@ impl InputAccessProbe for FakeMachine {
         self.platform
     }
 
-    fn can_access(&self) -> bool {
+    fn can_access(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> bool {
         self.access.load(Ordering::SeqCst)
     }
 
-    fn device_exists(&self) -> bool {
+    fn device_exists(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> bool {
         self.device
     }
 

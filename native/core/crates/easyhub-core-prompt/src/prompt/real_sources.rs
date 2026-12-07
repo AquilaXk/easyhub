@@ -13,7 +13,6 @@
 //!
 //! [`FileReads`]: super::source_files::FileReads
 //! [`FileSnapshot`]: super::source_files::FileSnapshot
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the PATH lookups run in SourceFacts::read, an io-interactive lane job")]
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -232,14 +231,14 @@ impl<'a> RealSources<'a> {
     }
 
     fn git_present(&self) -> bool {
-        self.fact(&self.facts.git_present, "whether git is on PATH", |_| {
-            self.observed.git_present(self.host.path_env, || find_path_executable("git", self.host.path_env).is_some())
+        self.fact(&self.facts.git_present, "whether git is on PATH", |lane| {
+            self.observed.git_present(self.host.path_env, || find_path_executable(lane, "git", self.host.path_env).is_some())
         })
     }
 
     fn shell_tools(&self) -> String {
-        self.fact(&self.facts.shell_tools, "the shell-tools line", |_| {
-            self.observed.shell_tools(self.host.path_env, || windows_shell_tools_line(self.host.path_env))
+        self.fact(&self.facts.shell_tools, "the shell-tools line", |lane| {
+            self.observed.shell_tools(self.host.path_env, || windows_shell_tools_line(lane, self.host.path_env))
         })
     }
 
@@ -405,12 +404,12 @@ fn listing_dir(cwd: &str) -> Option<PathBuf> {
 }
 
 /// The Windows shell-tools line, from PATH; POSIX waits for the host's login-shell probe to be recorded.
-fn windows_shell_tools_line(path_env: &str) -> Option<String> {
+fn windows_shell_tools_line(proof: &impl easyhub_fsio::ReadProof, path_env: &str) -> Option<String> {
     if !cfg!(windows) {
         return None;
     }
     let found: HashSet<&str> =
-        SHELL_TOOL_STARTUP_NAMES.iter().copied().filter(|name| find_path_executable(name, path_env).is_some_and(|hit| !store_stub(&hit))).collect();
+        SHELL_TOOL_STARTUP_NAMES.iter().copied().filter(|name| find_path_executable(proof, name, path_env).is_some_and(|hit| !store_stub(&hit))).collect();
     let list = |present: bool| {
         let names: Vec<&str> = SHELL_TOOL_STARTUP_NAMES.iter().copied().filter(|n| found.contains(n) == present).collect();
         if names.is_empty() { "(none)".to_owned() } else { names.join(" ") }
@@ -466,7 +465,7 @@ fn executable_names(name: &str) -> Vec<String> {
 }
 
 /// `findPathExecutable`: `"<file> (<directory with / separators>)"`.
-fn find_path_executable(name: &str, path_value: &str) -> Option<String> {
+fn find_path_executable(proof: &impl easyhub_fsio::ReadProof, name: &str, path_value: &str) -> Option<String> {
     let names = executable_names(name);
     if names.is_empty() {
         return None;
@@ -488,7 +487,7 @@ fn find_path_executable(name: &str, path_value: &str) -> Option<String> {
         }
         for executable in &names {
             let file = Path::new(directory).join(executable);
-            if fs::metadata(&file).is_ok_and(|stats| stats.is_file() && executable_access(&stats)) {
+            if easyhub_fsio::metadata(proof, &file).is_ok_and(|stats| stats.is_file() && executable_access(&stats)) {
                 return Some(format!("{executable} ({})", directory.replace('\\', "/")));
             }
         }
@@ -619,7 +618,6 @@ fn read_instruction_file(files: &dyn PromptFiles, path: &Path, root: Option<&Pat
 }
 
 #[cfg(all(test, unix))]
-#[allow(clippy::disallowed_methods, reason = "test setup: a real FIFO")]
 mod fifo_tests {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

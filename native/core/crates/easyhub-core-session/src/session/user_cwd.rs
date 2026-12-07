@@ -116,9 +116,8 @@ impl UserCwd {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
-fn read_text(_lane: &InLane<InteractiveIo>, path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+fn read_text(lane: &InLane<InteractiveIo>, path: &Path) -> Option<String> {
+    let bytes = easyhub_fsio::read(lane, path).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -128,10 +127,9 @@ fn holds_no_data(text: &str) -> bool {
 }
 
 /// `_existingDirectory(raw)`: the normalized path when it names a live directory.
-#[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
-fn existing_directory(_lane: &InLane<InteractiveIo>, raw: &str) -> Option<String> {
+fn existing_directory(lane: &InLane<InteractiveIo>, raw: &str) -> Option<String> {
     let normalized = normalize_platform_cwd(raw).filter(|cwd| !cwd.is_empty())?;
-    let meta = std::fs::metadata(&normalized).ok()?;
+    let meta = easyhub_fsio::metadata(lane, &normalized).ok()?;
     meta.is_dir().then_some(normalized)
 }
 
@@ -201,7 +199,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::disallowed_methods, reason = "test setup writes the saved file")]
     async fn the_explicit_cwd_prefers_the_scope_then_the_saved_file() {
         let data = tempfile::tempdir().expect("data");
         let cwd = user_cwd(data.path());
@@ -210,28 +207,27 @@ mod tests {
             return;
         }
         assert_eq!(cwd.explicit_cwd(None).await.unwrap(), None);
-        std::fs::write(data.path().join("user-cwd.txt"), "\0\0 \n").unwrap();
+        easyhub_testkit::write(data.path().join("user-cwd.txt"), "\0\0 \n");
         assert_eq!(cwd.explicit_cwd(None).await.unwrap(), None, "a crash leftover is no path");
         let dir = data.path().to_string_lossy().into_owned();
-        std::fs::write(data.path().join("user-cwd.txt"), format!("  {dir}\n")).unwrap();
+        easyhub_testkit::write(data.path().join("user-cwd.txt"), format!("  {dir}\n"));
         assert_eq!(cwd.explicit_cwd(None).await.unwrap(), normalize_platform_cwd(&dir));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::disallowed_methods, reason = "test checks the written files")]
     async fn the_last_cwd_is_keyed_per_terminal_and_must_still_exist() {
         let data = tempfile::tempdir().expect("data");
         let cwd = user_cwd(data.path());
         let dir = data.path().to_string_lossy().into_owned();
         cwd.write_last_cwd(&dir, Some("4242")).await;
-        assert!(data.path().join("session-cwd-4242.txt").exists());
+        assert!(easyhub_testkit::exists(data.path().join("session-cwd-4242.txt")));
         assert_eq!(cwd.last_cwd(Some("4242")).await.unwrap(), normalize_platform_cwd(&dir));
         assert_eq!(cwd.last_cwd(Some("1")).await.unwrap(), None);
         cwd.write_last_cwd(&data.path().join("gone").to_string_lossy(), Some("7")).await;
         assert_eq!(cwd.last_cwd(Some("7")).await.unwrap(), None, "a removed directory is no cwd");
         // A non-numeric key falls back to `solo`.
         cwd.write_last_cwd(&dir, Some("abc")).await;
-        assert!(data.path().join("session-cwd-solo.txt").exists());
+        assert!(easyhub_testkit::exists(data.path().join("session-cwd-solo.txt")));
     }
 
     #[test]

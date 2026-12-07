@@ -367,9 +367,8 @@ mod saved_catalog_tests {
 
     use super::*;
 
-    #[allow(clippy::disallowed_methods, reason = "the data directory is written directly")]
     fn write(dir: &Path, file: &str, value: &Value) {
-        std::fs::write(dir.join(file), value.to_string()).unwrap();
+        easyhub_testkit::write(dir.join(file), value.to_string());
     }
 
     /// The saved Codex catalog is the signed-in account's file, read as the catalog reads it: the shared file 1.4.5 left

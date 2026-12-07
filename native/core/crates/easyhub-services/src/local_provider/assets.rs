@@ -214,6 +214,15 @@ async fn settled<T: Send + 'static>(lane: DurabilityIo, work: impl FnOnce() -> s
     on_durability_lane(lane, &CancellationToken::new(), work).await
 }
 
+async fn settled_in_lane<T: Send + 'static>(
+    lane: DurabilityIo,
+    work: impl FnOnce(&easyhub_rt::InLane<DurabilityIo>) -> std::io::Result<T> + Send + 'static,
+) -> Result<T, AssetError> {
+    let job = lane.submit_wait(&CancellationToken::new(), work).await.map_err(|e| AssetError::Other(e.to_string()))?;
+    let done = job.await.map_err(|e| AssetError::Other(e.to_string()))?;
+    Ok(done?)
+}
+
 #[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
 async fn create_dir_all(lane: DurabilityIo, path: &Path) -> Result<(), AssetError> {
     let path = path.to_owned();
@@ -227,23 +236,21 @@ async fn file_len(lane: DurabilityIo, path: &Path) -> Result<i64, AssetError> {
     settled(lane, move || Ok(fs::metadata(path).map_or(0, |m| m.len() as i64))).await
 }
 
-#[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
 async fn remove_file(lane: DurabilityIo, path: &Path) -> Result<(), AssetError> {
     let path = path.to_owned();
-    settled(lane, move || remove_forced(&path, false)).await
+    settled_in_lane(lane, move |lane| remove_forced(lane, &path, false)).await
 }
 
 /// `rmSync(path, { force: true })` (`{ recursive: true, force: true }` for a directory), as
 /// `asset-installer.mjs` lets it throw: the shared forced removals of `easyhub-core-base`.
-fn remove_forced(path: &Path, directory: bool) -> std::io::Result<()> {
+fn remove_forced(lane: &easyhub_rt::InLane<DurabilityIo>, path: &Path, directory: bool) -> std::io::Result<()> {
     use easyhub_core_base::support::{remove_dir_all_forced, remove_file_forced};
-    if directory { remove_dir_all_forced(path) } else { remove_file_forced(path) }.map_err(|failure| failure.error)
+    if directory { remove_dir_all_forced(lane, path) } else { remove_file_forced(lane, path) }.map_err(|failure| failure.error)
 }
 
-#[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
 async fn remove_dir_all(lane: DurabilityIo, path: &Path) -> Result<(), AssetError> {
     let path = path.to_owned();
-    settled(lane, move || remove_forced(&path, true)).await
+    settled_in_lane(lane, move |lane| remove_forced(lane, &path, true)).await
 }
 
 #[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
@@ -783,24 +790,25 @@ pub enum DiscardError {
 /// untouched; a failed verification only forgets its row (the caller forgets the row).
 pub async fn discard_downloads(catalog: &Arc<Catalog>, phase: &str, model_id: Option<&str>) -> Result<(), DiscardError> {
     let (job_catalog, phase, model_id) = (catalog.clone(), phase.to_owned(), model_id.map(str::to_owned));
-    probe(catalog.lane(), move || discard_blocking(&job_catalog, &phase, model_id.as_deref())).await.map_err(|e| DiscardError::Lane(e.to_string()))?
+    settled_in_lane(catalog.lane(), move |lane| Ok(discard_blocking(lane, &job_catalog, &phase, model_id.as_deref())))
+        .await
+        .map_err(|e| DiscardError::Lane(e.to_string()))?
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn discard_blocking(catalog: &Catalog, phase: &str, model_id: Option<&str>) -> Result<(), DiscardError> {
+fn discard_blocking(lane: &easyhub_rt::InLane<DurabilityIo>, catalog: &Catalog, phase: &str, model_id: Option<&str>) -> Result<(), DiscardError> {
     match phase {
         "runtime" => {
             for asset in catalog.runtime_platform_entry(super::hardware::host_platform_key()).and_then(|e| e["assets"].as_array().cloned()).unwrap_or_default()
             {
                 let path = catalog.runtime_root().join(".downloads").join(asset["name"].as_str().unwrap_or(""));
                 // `resumable-installations.mjs:67-68, :73`: bare `rmSync(.., { force: true })`.
-                remove_forced(&path, false).map_err(|e| DiscardError::Lane(e.to_string()))?;
-                remove_forced(&part_path(&path), false).map_err(|e| DiscardError::Lane(e.to_string()))?;
+                remove_forced(lane, &path, false).map_err(|e| DiscardError::Lane(e.to_string()))?;
+                remove_forced(lane, &part_path(&path), false).map_err(|e| DiscardError::Lane(e.to_string()))?;
             }
         }
         "model" | "repair" => {
             let entry = model_id.and_then(|id| catalog.model_entry(id)).ok_or(DiscardError::UnknownModel)?;
-            remove_forced(&part_path(&catalog.model_path(&entry)), false).map_err(|e| DiscardError::Lane(e.to_string()))?;
+            remove_forced(lane, &part_path(&catalog.model_path(&entry)), false).map_err(|e| DiscardError::Lane(e.to_string()))?;
         }
         "verify" => {}
         _ => return Err(DiscardError::BadPhase),

@@ -26,6 +26,16 @@ impl File {
         std::fs::File::open(path).map(Self)
     }
 
+    /// Opens an existing file read-only (`read(true)`) with Unix `open(2)` `custom_flags` (such
+    /// as `O_NOFOLLOW` or `O_NONBLOCK`).
+    #[cfg(unix)]
+    pub fn open_with_flags<P: ReadProof>(_proof: &P, path: impl AsRef<Path>, custom_flags: i32) -> io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, custom_flags);
+        options.open(path).map(Self)
+    }
+
     /// [`std::fs::File::create`].
     pub fn create<P: WriteProof>(_proof: &P, path: impl AsRef<Path>) -> io::Result<Self> {
         std::fs::File::create(path).map(Self)

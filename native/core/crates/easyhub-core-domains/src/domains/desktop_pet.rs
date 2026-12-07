@@ -8,8 +8,6 @@
 //! - `desktopPet/placement/resolve` answers the placement rules (pinned above the message box, free, saved per display,
 //!   clamped to a work area).
 
-#![allow(clippy::disallowed_methods, reason = "every file read here is the body of a job of a durability-io lane")]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -161,8 +159,11 @@ pub fn normalize_prefs(value: &Value) -> DesktopPetPrefs {
 }
 
 /// `readDesktopPetPrefs`: a file that is missing, unreadable or not JSON reads as the default.
-pub fn read_prefs(path: &Path) -> DesktopPetPrefs {
-    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).map_or_else(default_prefs, |value| normalize_prefs(&value))
+pub fn read_prefs(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> DesktopPetPrefs {
+    easyhub_fsio::read(proof, path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map_or_else(default_prefs, |value| normalize_prefs(&value))
 }
 
 /// `writeDesktopPetPrefs`: `JSON.stringify(prefs, null, 2)` and a newline, written atomically.
@@ -174,10 +175,10 @@ pub fn write_prefs(lane: &InLane<DurabilityIo>, path: &Path, prefs: &DesktopPetP
 /// Copies the profile's pet file to `target` when `target` does not exist yet: the bytes as they are, create-only, the
 /// source left in place. `true` when it copied. A missing or unreadable source copies nothing.
 pub fn import_legacy(lane: &InLane<DurabilityIo>, target: &Path, legacy: &Path) -> Result<bool, String> {
-    if target.exists() {
+    if easyhub_fsio::exists(lane, target).unwrap_or(false) {
         return Ok(false);
     }
-    let Ok(bytes) = std::fs::read(legacy) else { return Ok(false) };
+    let Ok(bytes) = easyhub_fsio::read(lane, legacy) else { return Ok(false) };
     let published = easyhub_statefile::write_file(lane, target, &bytes, &Opts { create_only: true, ..Opts::default() })
         .map_err(|error| format!("{}: {error}", target.display()))?;
     Ok(published == Published::Written)
@@ -427,11 +428,13 @@ pub fn resolve_placement(params: DesktopPetPlacementResolveParams) -> Value {
 
 // The service
 
+pub type ProfileDirFn = Arc<dyn Fn(&InLane<DurabilityIo>) -> Option<PathBuf> + Send + Sync>;
+
 pub struct DesktopPetService {
     file: PathBuf,
     /// The Electron profile's pet file, when a profile is known (asked on the lane, when a read runs: the answer may
     /// come from a file).
-    legacy: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    legacy: ProfileDirFn,
     /// Told the stored prefs after each write (`desktopPet/state/changed`).
     changed: Arc<dyn Fn(&DesktopPetPrefs) + Send + Sync>,
     durability: DurabilityIo,
@@ -441,13 +444,8 @@ pub struct DesktopPetService {
 
 impl DesktopPetService {
     /// `data` is `<D>`; `profile` answers the Electron profile directory once it is known.
-    pub fn new(
-        data: PathBuf,
-        profile: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
-        changed: Arc<dyn Fn(&DesktopPetPrefs) + Send + Sync>,
-        tokens: &LaneTokens,
-    ) -> Self {
-        let legacy: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> = Arc::new(move || profile().map(|dir| dir.join(LEGACY_FILE)));
+    pub fn new(data: PathBuf, profile: ProfileDirFn, changed: Arc<dyn Fn(&DesktopPetPrefs) + Send + Sync>, tokens: &LaneTokens) -> Self {
+        let legacy: ProfileDirFn = Arc::new(move |lane| profile(lane).map(|dir| dir.join(LEGACY_FILE)));
         Self { file: data.join(STATE_FILE), legacy, changed, durability: tokens.durability_io, one: Arc::new(Mutex::new(())) }
     }
 }
@@ -467,10 +465,10 @@ impl DomainService for DesktopPetService {
                 let legacy = self.legacy.clone();
                 let prefs = on_lane_wait(self.durability, &req.ctx.cancel, move |lane| {
                     let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(legacy) = legacy() {
+                    if let Some(legacy) = legacy(lane) {
                         import_legacy(lane, &file, &legacy)?;
                     }
-                    Ok::<_, String>(read_prefs(&file))
+                    Ok::<_, String>(read_prefs(lane, &file))
                 })
                 .await?
                 .map_err(|error| failed(DOMAIN, error))?;

@@ -20,6 +20,7 @@ easyhub-app-protocol = { workspace = true }
 easyhub-core-api = { workspace = true }
 # The config file's name and the shipped presets, which the terminal interface's footer reads without this crate.
 easyhub-core-files = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-mcp = { workspace = true }
 easyhub-workspace = { workspace = true }

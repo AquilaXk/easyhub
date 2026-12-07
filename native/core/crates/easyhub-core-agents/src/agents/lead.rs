@@ -50,7 +50,7 @@ impl LeadStatus {
 impl AgentDefinitions {
     /// `getLeadPersona` / `getLeadAgentBody`: the file's trimmed text, empty when it is missing.
     pub async fn lead_file(&self, file: &'static str) -> Result<String, AgentsError> {
-        self.job(move |folders, lane| read_text_safe(&folders.identity_dir(lane).join(file))).await
+        self.job(move |folders, lane| read_text_safe(lane, &folders.identity_dir(lane).join(file))).await
     }
 
     /// `saveLeadPersona` / `saveLeadAgentBody`: saved empty, the file goes. The answer is what
@@ -69,7 +69,7 @@ impl AgentDefinitions {
                 if value.is_empty() {
                     // `rmSync(file, { force: true })`: an absent file is fine; a directory there
                     // is `ERR_FS_EISDIR`, and nothing is published.
-                    return remove_file_forced(&target).map_err(|failure| io_failure("agent", &failure));
+                    return remove_file_forced(lane, &target).map_err(|failure| io_failure("agent", &failure));
                 }
                 // The publication makes the folder (`mkdirSync(dir, { recursive: true })`) and
                 // words its failure as Node does.
@@ -105,7 +105,7 @@ impl AgentDefinitions {
                         manifest.insert("name".into(), Value::String(name));
                     }
                 }
-                let update = keys.and_then(|keys| keys.get("avatar")).map(|avatar| avatar_update(avatar, &dir)).transpose().map_err(text)?;
+                let update = keys.and_then(|keys| keys.get("avatar")).map(|avatar| avatar_update(lane, avatar, &dir)).transpose().map_err(text)?;
                 match &update {
                     Some(AvatarUpdate { avatar: Some(avatar), .. }) => {
                         manifest.insert("avatar".into(), avatar.clone());

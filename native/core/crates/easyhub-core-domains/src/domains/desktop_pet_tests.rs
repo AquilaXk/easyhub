@@ -139,13 +139,13 @@ fn prefs_serialize_in_the_stores_shape() {
 #[test]
 fn a_missing_or_damaged_file_reads_as_the_default() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(read_prefs(&dir.path().join("none.json")), default_prefs());
+    assert_eq!(read_prefs(&easyhub_fsio::Unlaned, &dir.path().join("none.json")), default_prefs());
     let damaged = dir.path().join("damaged.json");
     std::fs::write(&damaged, "{ not json").unwrap();
-    assert_eq!(read_prefs(&damaged), default_prefs());
+    assert_eq!(read_prefs(&easyhub_fsio::Unlaned, &damaged), default_prefs());
     let stored = dir.path().join("stored.json");
     std::fs::write(&stored, r#"{"enabled":true,"scale":150}"#).unwrap();
-    let prefs = read_prefs(&stored);
+    let prefs = read_prefs(&easyhub_fsio::Unlaned, &stored);
     assert!(prefs.enabled);
     assert_eq!(prefs.scale, 150);
 }
@@ -452,7 +452,7 @@ impl Rig {
         let named = profile.then(|| root.path().join("profile"));
         let service = DesktopPetService::new(
             root.path().join("data"),
-            Arc::new(move || named.clone()),
+            Arc::new(move |_| named.clone()),
             Arc::new(move |prefs| sink.lock().unwrap().push(prefs.clone())),
             &easyhub_rt::testing::tokens(),
         );

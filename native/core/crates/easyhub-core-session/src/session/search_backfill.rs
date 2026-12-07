@@ -83,7 +83,17 @@ impl StoredSearchSessions {
         let names = self
             .lanes
             .io
-            .submit_wait(&CancellationToken::new(), move |lane| easyhub_statefile::list_dir(lane, &sessions))
+            .submit_wait(&CancellationToken::new(), move |lane| {
+                easyhub_statefile::list_dir(lane, &sessions).map_err(|error| {
+                    // libuv's `scandir` looks at the path's attributes first: a path that is not a
+                    // directory is `ENOTDIR` whatever the system's own listing error says (Windows says `ENOENT`).
+                    if easyhub_fsio::exists(lane, &sessions).unwrap_or(false) && !easyhub_fsio::is_dir(lane, &sessions) {
+                        std::io::Error::from(std::io::ErrorKind::NotADirectory)
+                    } else {
+                        error
+                    }
+                })
+            })
             .await
             .map_err(std::io::Error::other)?
             .await

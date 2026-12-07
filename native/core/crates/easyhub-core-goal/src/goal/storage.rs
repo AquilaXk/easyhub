@@ -2,7 +2,6 @@
 //! `{ version: 1, goal }`, written atomically with the replaced version kept as `.bak`. A damaged
 //! record never blocks the feature (it is set aside and the last good copy restored, else the
 //! session has no Goal); one a newer build wrote reads as no Goal and is never replaced.
-#![allow(clippy::disallowed_methods, reason = "every file call here runs inside a lane job (the InLane proof argument)")]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,9 +40,9 @@ pub fn report_storage_error(error: &GoalError) {
 }
 
 /// `deleteStoredGoalFile`: whether the file is gone (a missing one is).
-pub fn delete_stored_goal_file(root: &Path, session_id: &str) -> bool {
+pub fn delete_stored_goal_file(proof: &impl easyhub_fsio::WriteProof, root: &Path, session_id: &str) -> bool {
     match assert_session_id(session_id) {
-        Ok(id) => easyhub_core_base::support::remove_file_forced(&record_path(root, &id)).is_ok(),
+        Ok(id) => easyhub_core_base::support::remove_file_forced(proof, &record_path(root, &id)).is_ok(),
         Err(_) => false,
     }
 }
@@ -117,7 +116,7 @@ pub fn delete_if_unchanged<L: WriteLane>(lane: &InLane<L>, root: &Path, session_
     let path = record_path(root, &id);
     locked(lane, &path, || {
         let unchanged = observed.is_some() && file_stamp(lane, &path).ok().flatten() == *observed;
-        unchanged && delete_stored_goal_file(root, &id)
+        unchanged && delete_stored_goal_file(lane, root, &id)
     })
 }
 
@@ -261,10 +260,10 @@ pub fn stored_goal_snapshot_under<L: WriteLane>(lane: &InLane<L>, root: &Path, s
 /// expired completed records are deleted on the way.
 pub fn list_active_session_ids<L: WriteLane>(lane: &InLane<L>, data_dir: &str, at: f64, completed_ttl_ms: f64) -> Vec<String> {
     let root = goals_root(data_dir);
-    let Ok(entries) = std::fs::read_dir(&root) else { return Vec::new() };
+    let Ok(entries) = easyhub_fsio::read_dir(lane, &root) else { return Vec::new() };
     let mut ids = Vec::new();
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+        if !entry.file_type(lane).is_ok_and(|t| t.is_file()) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();

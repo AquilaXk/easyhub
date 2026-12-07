@@ -25,6 +25,7 @@ use crate::engine::Scm;
 use crate::error::ScmFailure;
 use crate::exec::ExecSpec;
 use crate::git::RunOptions;
+use crate::repo::in_lane;
 use crate::repo::on_lane;
 
 struct Stack {
@@ -694,10 +695,10 @@ pub async fn plan_dependency_setup(scm: &Scm, cancel: &CancellationToken, input:
         }
         let candidates: Vec<&'static str> = named.tools.clone();
         let (lookup_env, lookup_index) = (path_env.clone(), path_index.clone());
-        let located = on_lane(scm.lane, cancel, move || {
-            candidates
-                .into_iter()
-                .find_map(|candidate| which(candidate, Some(&lookup_env), Some(&*lookup_index)).map(|found| (candidate, found.to_string_lossy().into_owned())))
+        let located = in_lane(scm.lane, cancel, move |lane| {
+            candidates.into_iter().find_map(|candidate| {
+                which(lane, candidate, Some(&lookup_env), Some(&*lookup_index)).map(|found| (candidate, found.to_string_lossy().into_owned()))
+            })
         })
         .await?;
         let Some((found, tool)) = located else {

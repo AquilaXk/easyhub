@@ -651,8 +651,7 @@ impl ProviderAdmin {
             let to = self.accounts.account_path(id, &existing).map_err(acct)?;
             if let (Some(from), Some(to)) = (from, to) {
                 let cancel = CancellationToken::new();
-                #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
-                let renamed = on_lane(self.credential_io.write, &cancel, move |_lane| std::fs::rename(from, to));
+                let renamed = on_lane(self.credential_io.write, &cancel, move |lane| easyhub_fsio::rename(lane, from, to));
                 renamed.await.map_err(|e| Failure::error(e.to_string()))?.map_err(|e| Failure::error(e.to_string()))?;
             }
             account = existing;

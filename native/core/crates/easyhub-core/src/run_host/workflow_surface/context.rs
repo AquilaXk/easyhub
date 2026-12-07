@@ -57,7 +57,7 @@ impl WorkflowPacks {
     /// a typed failure, not a missing pack.
     pub async fn load(&self, workflow_id: &str) -> Result<Option<Pack>, SurfaceFailure> {
         let (paths, id) = (self.paths.clone(), workflow_id.to_owned());
-        on_lane_wait(self.lane, &turn_cancel(), move |_| load_pack(&paths, &id))
+        on_lane_wait(self.lane, &turn_cancel(), move |lane| load_pack(lane, &paths, &id))
             .await
             .map_err(|error| SurfaceFailure(format!("the workflow pack \"{workflow_id}\" could not be read: {error:?}")))
     }

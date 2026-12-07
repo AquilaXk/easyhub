@@ -32,10 +32,9 @@ fn file(data_dir: &Path, session: &str) -> Result<PathBuf, OverlayError> {
 }
 
 /// The session's overlay; empty when none was saved.
-#[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job")]
-pub fn load(data_dir: &Path, session: &str) -> Result<ImageOverlay, OverlayError> {
+pub fn load(proof: &impl easyhub_fsio::ReadProof, data_dir: &Path, session: &str) -> Result<ImageOverlay, OverlayError> {
     let path = file(data_dir, session)?;
-    let bytes = match std::fs::read(&path) {
+    let bytes = match easyhub_fsio::read(proof, &path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ImageOverlay::default()),
         Err(error) => return Err(OverlayError::Io(error.to_string())),
@@ -45,11 +44,10 @@ pub fn load(data_dir: &Path, session: &str) -> Result<ImageOverlay, OverlayError
 }
 
 /// Replace the session's overlay atomically.
-#[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job")]
-pub fn save(data_dir: &Path, session: &str, overlay: &ImageOverlay) -> Result<(), OverlayError> {
+pub fn save(proof: &impl easyhub_fsio::WriteProof, data_dir: &Path, session: &str, overlay: &ImageOverlay) -> Result<(), OverlayError> {
     let path = file(data_dir, session)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| OverlayError::Io(error.to_string()))?;
+        easyhub_fsio::create_dir_all(proof, parent).map_err(|error| OverlayError::Io(error.to_string()))?;
     }
     let bytes = serde_json::to_vec(&overlay.to_json()).map_err(|error| OverlayError::Io(error.to_string()))?;
     publish_file_with(&path, &bytes, Access::Inherit).map_err(|error| OverlayError::Io(error.to_string()))
@@ -64,14 +62,14 @@ mod tests {
     #[test]
     fn overlay_round_trips_across_a_restart_and_a_damaged_file_is_reported() {
         let data = tempfile::tempdir().expect("data");
-        assert!(load(data.path(), "sess_a").unwrap().is_empty());
+        assert!(load(&easyhub_fsio::Unlaned, data.path(), "sess_a").unwrap().is_empty());
         let mut overlay = ImageOverlay::default();
         overlay.omit(PartKey { message_id: "m1".into(), part: 0 });
         overlay.start_new_context_at("m4".into());
-        save(data.path(), "sess_a", &overlay).unwrap();
-        assert_eq!(load(data.path(), "sess_a").unwrap(), overlay);
+        save(&easyhub_fsio::Unlaned, data.path(), "sess_a", &overlay).unwrap();
+        assert_eq!(load(&easyhub_fsio::Unlaned, data.path(), "sess_a").unwrap(), overlay);
         std::fs::write(data.path().join(DIR).join("sess_a.json"), b"{").unwrap();
-        assert!(matches!(load(data.path(), "sess_a"), Err(OverlayError::Unreadable(_))));
-        assert_eq!(save(data.path(), "../x", &overlay), Err(OverlayError::BadSession));
+        assert!(matches!(load(&easyhub_fsio::Unlaned, data.path(), "sess_a"), Err(OverlayError::Unreadable(_))));
+        assert_eq!(save(&easyhub_fsio::Unlaned, data.path(), "../x", &overlay), Err(OverlayError::BadSession));
     }
 }

@@ -121,17 +121,17 @@ pub fn spawn_provider_sync(
 
 /// What the credential watch watches for `inputs` (`config-snapshot.mjs` `watchInputs`): each file directly in its
 /// folder, and for a file whose folder does not exist yet, the highest missing folder (recursively, once created).
-#[allow(clippy::disallowed_methods, reason = "a one-time look at which folders exist, as the watch setup beside it touches them")]
 fn watched_inputs(inputs: &[PathBuf]) -> Watched {
     let mut watched = Watched::default();
     for path in inputs {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { continue };
-        if dir.is_dir() {
+        // Synchronous startup watch setup before `easyhub_rt::spawn`; no lane exists yet.
+        if easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, dir) {
             watched.files.push((dir.to_path_buf(), name.to_owned()));
             continue;
         }
         let mut missing = dir;
-        while let Some(parent) = missing.parent().filter(|parent| !parent.is_dir()) {
+        while let Some(parent) = missing.parent().filter(|parent| !easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, parent)) {
             missing = parent;
         }
         if !watched.roots.iter().any(|root| root == missing) {

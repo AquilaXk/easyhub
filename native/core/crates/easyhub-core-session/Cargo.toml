@@ -20,6 +20,7 @@ easyhub-agent = { workspace = true }
 easyhub-ai = { workspace = true }
 easyhub-app-protocol = { workspace = true }
 easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-imaging = { workspace = true }
 easyhub-image-egress = { workspace = true }
 easyhub-image-vault = { workspace = true }

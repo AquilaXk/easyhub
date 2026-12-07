@@ -126,7 +126,6 @@ mod tests {
     /// Cold open of each combination: the backend's reader, the document it holds and the published `quotaAutoResume` (what the
     /// desktop's `getQuotaAutoResume()` reads) all say what the 1.4.5 key says, and where it is absent, what the registered one says.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods, reason = "test setup writes the fixture file")]
     async fn a_cold_open_publishes_and_holds_the_keys_in_agreement() {
         use std::sync::Arc;
 
@@ -146,7 +145,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("easyhub-config.json");
-            std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+            easyhub_testkit::write(&path, serde_json::to_vec(&file).unwrap());
             let publisher = Arc::new(MockStatePublisher::default());
             let (config, _) = Config::open(path, publisher.clone(), lanes).await.unwrap();
             assert_eq!(config.quota_auto_resume_enabled(), enabled, "{file}");
@@ -162,7 +161,7 @@ mod tests {
 
     /// What a 1.4.5 build reads of the file: `readSection('quotaResume')?.autoResume !== false`.
     fn read_as_1_4_5(path: &std::path::Path) -> bool {
-        let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let file: Value = serde_json::from_slice(&easyhub_testkit::read(path)).unwrap();
         file.get("quotaResume").and_then(|section| section.get("autoResume")) != Some(&json!(false))
     }
 
@@ -171,7 +170,7 @@ mod tests {
         let lanes = crate::config::ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("easyhub-config.json");
-        std::fs::write(&path, serde_json::to_vec(file).unwrap()).unwrap();
+        easyhub_testkit::write(&path, serde_json::to_vec(file).unwrap());
         let (config, _) = Config::open(path.clone(), std::sync::Arc::new(easyhub_core_api::mock::MockStatePublisher::default()), lanes).await.unwrap();
         (config, dir, path)
     }
@@ -179,14 +178,13 @@ mod tests {
     /// A file holding only the registered key off: any later save by this build, whatever it edits, leaves the 1.4.5 key off on
     /// disk too, so 1.4.5 reads what this build reads.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods, reason = "test setup writes and reads the fixture file")]
     async fn an_unrelated_save_persists_the_alias_only_off_as_the_1_4_5_key() {
         let (config, _dir, path) = open_over(&json!({ "quotaAutoResume": false })).await;
         assert!(!config.quota_auto_resume_enabled());
         assert!(read_as_1_4_5(&path), "nothing written yet: the file is as it was");
         config.write("desktop.keepAwake", json!(false), easyhub_protocol::ConfigWriteMode::Replace).await.unwrap();
         assert!(!read_as_1_4_5(&path), "the save carries the 1.4.5 key");
-        let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let file: Value = serde_json::from_slice(&easyhub_testkit::read(&path)).unwrap();
         assert_eq!(file["quotaAutoResume"], json!(false));
         // A typed update (any other writer) too.
         let (config, _dir, path) = open_over(&json!({ "quotaAutoResume": false })).await;
@@ -203,7 +201,6 @@ mod tests {
 
     /// The same through the boot separation, which writes from the disk baseline.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods, reason = "test setup writes and reads the fixture file")]
     async fn the_separation_persists_the_alias_only_off_as_the_1_4_5_key() {
         let (config, _dir, path) = open_over(&json!({ "quotaAutoResume": false, "agent": { "autoClear": { "enabled": false } } })).await;
         config.separate_defaults(1_800_000_000_123).await.unwrap();

@@ -2254,7 +2254,15 @@ impl easyhub_core_domains::domains::ai_admin::route_service::LiveControls for Se
 /// [`super::image_gate::ImageGate`]. Choices that cannot be read cover nothing: the send then says so and offers the new start
 /// that replaces them.
 async fn image_gate_run(deps: Arc<SessionDeps>, id: ThreadId, gate: Arc<super::image_gate::ImageGate>) {
-    let overlay = super::image_overlay_store::load(deps.user_cwd.data_dir(), id.as_str()).unwrap_or_default();
+    let dir = deps.user_cwd.data_dir().to_path_buf();
+    let sid = id.as_str().to_owned();
+    let overlay = easyhub_core_base::support::on_lane_wait(deps.lanes.io, &easyhub_rt::CancellationToken::new(), move |lane| {
+        super::image_overlay_store::load(lane, &dir, &sid)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
     let (sensitive, thread) = (deps.sensitive.clone(), id.clone());
     // Scan the model lineage (including compaction replacements), not the display transcript.
     let scan = super::run::fold_context(&deps.store, &deps.lanes, &id, 0, move |scan: &mut super::image_gate::ImageScan, mut rows| {

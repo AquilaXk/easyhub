@@ -368,7 +368,7 @@ impl Processes {
     /// [`which`] as a lane job: the PATH lookup lists directories.
     pub async fn which(&self, name: &str, env: Option<&HashMap<String, String>>) -> Option<PathBuf> {
         let (name, env) = (name.to_owned(), env.cloned());
-        crate::lane::on_lane(self.1, move || which(&name, env.as_ref(), None)).await.ok().flatten()
+        crate::lane::in_lane(self.1, move |lane| which(lane, &name, env.as_ref(), None)).await.ok().flatten()
     }
 
     /// Spawns `bin` with `args` and collects its output. A failed spawn is reported, never

@@ -5051,7 +5051,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         b.data_dir.clone(),
         {
             let data_dir = b.data_dir.clone();
-            Arc::new(move || easyhub_core_domains::domains::migrate_profile::recorded_profile_dir(&data_dir))
+            Arc::new(move |lane| easyhub_core_domains::domains::migrate_profile::recorded_profile_dir(lane, &data_dir))
         },
         {
             let config = config.clone();

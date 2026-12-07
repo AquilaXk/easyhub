@@ -30,7 +30,6 @@ impl NetworkProxyStore for Config {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "tests seed and read the config file on the test thread")]
 mod tests {
     use std::sync::Arc;
 
@@ -44,7 +43,7 @@ mod tests {
     async fn a_save_stores_the_proxy_and_keeps_the_rest_of_the_agent_section() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("easyhub-config.json");
-        std::fs::write(&path, br#"{"agent":{"providers":{"openai":{"x":1}},"worktree":{"a":1}}}"#).unwrap();
+        easyhub_testkit::write(&path, br#"{"agent":{"providers":{"openai":{"x":1}},"worktree":{"a":1}}}"#);
         let tokens = easyhub_rt::testing::tokens();
         let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
         let (config, _) = Config::open(path.clone(), Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
@@ -52,7 +51,7 @@ mod tests {
         config.save_network_proxy(json!({ "mode": "off" })).await.unwrap();
         assert_eq!(NetworkProxyStore::network_proxy(&config), json!({ "mode": "off" }));
         assert_eq!(NetworkProxyStore::providers(&config), json!({ "openai": { "x": 1 } }));
-        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let stored: Value = serde_json::from_slice(&easyhub_testkit::read(&path)).unwrap();
         assert_eq!(stored["agent"]["networkProxy"], json!({ "mode": "off" }));
         assert_eq!(stored["agent"]["worktree"], json!({ "a": 1 }));
     }

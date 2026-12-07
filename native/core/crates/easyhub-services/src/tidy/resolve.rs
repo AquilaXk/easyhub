@@ -15,6 +15,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::lane::in_lane;
 use crate::lane::on_lane;
 
 use super::catalog::{EngineEntry, engine_entry, engines_for_languages};
@@ -389,9 +390,9 @@ async fn path_binary(
     index: &Arc<PathIndex>,
 ) -> Result<Option<PathBuf>, String> {
     let (env, index, id) = (env.cloned(), index.clone(), entry.id.clone());
-    on_lane(lane, move || {
+    in_lane(lane, move |lane| {
         let entry = engine_entry(&id)?;
-        std::iter::once(&entry.bin).chain(entry.alt_bins.iter()).find_map(|name| which(name, env.as_ref(), Some(&index)))
+        std::iter::once(&entry.bin).chain(entry.alt_bins.iter()).find_map(|name| which(lane, name, env.as_ref(), Some(&index)))
     })
     .await
     .map_err(|_| unrun("The PATH lookup"))

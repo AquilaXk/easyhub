@@ -241,9 +241,8 @@ struct Cache {
     last_checked_at: Value,
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of an interactive-io lane job")]
-fn read_cache(dir: &std::path::Path) -> Option<Cache> {
-    let Ok(Value::Object(raw)) = serde_json::from_slice(&std::fs::read(dir.join(CACHE_FILE)).ok()?) else {
+fn read_cache(proof: &impl easyhub_fsio::ReadProof, dir: &std::path::Path) -> Option<Cache> {
+    let Ok(Value::Object(raw)) = serde_json::from_slice(&easyhub_fsio::read(proof, dir.join(CACHE_FILE)).ok()?) else {
         return None;
     };
     Some(Cache {
@@ -377,7 +376,7 @@ impl UpdateService {
             None
         } else {
             let dir = dir.clone();
-            on_lane(self.interactive, cancel, move |_| read_cache(&dir)).await.ok().flatten()
+            on_lane(self.interactive, cancel, move |lane| read_cache(lane, &dir)).await.ok().flatten()
         };
         let now = now_ms();
         if let Some(cache) = &cache
@@ -406,7 +405,7 @@ impl UpdateService {
         // Registry unreachable: a stale cache, read again for a forced call, beats no answer.
         let stale = match cache {
             Some(cache) => Some(cache),
-            None => on_lane(self.interactive, cancel, move |_| read_cache(&dir)).await.ok().flatten(),
+            None => on_lane(self.interactive, cancel, move |lane| read_cache(lane, &dir)).await.ok().flatten(),
         };
         if let Some(stale) = stale
             && stale.latest_version.is_some()

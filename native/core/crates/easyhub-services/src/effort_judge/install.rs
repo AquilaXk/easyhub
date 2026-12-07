@@ -128,7 +128,8 @@ pub async fn reinstall(
 /// any other failure, a directory included, is the error).
 async fn remove_forced(lane: CpuBulk, path: &Path) -> Result<(), InstallError> {
     let path = path.to_owned();
-    on_lane(lane, move || easyhub_core_base::support::remove_file_forced(&path))
+    // Runs on a CpuBulk lane job (which does not yet carry an easyhub_fsio WriteProof).
+    on_lane(lane, move || easyhub_core_base::support::remove_file_forced(&easyhub_fsio::Unlaned, &path))
         .await
         .map_err(InstallError::io)?
         .map_err(|failure| InstallError::io(failure.error))

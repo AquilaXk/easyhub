@@ -2,8 +2,6 @@
 //! transcript names it, as the `SessionAttachments` the session domain answers.
 
 use easyhub_core_ports::ports::domain_sessions::SessionAttachments;
-#[allow(clippy::disallowed_types, reason = "the open file a transfer source hands over")]
-use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,25 +117,26 @@ pub(crate) fn lane_failure(error: CoreError) -> WsError {
 }
 
 /// The bytes of attachment `digest`, checked, in a new temp file opened for reading.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs on the interactive-io lane job (lane proof argument)")]
-fn stage(store: &BlobStore, lane: &easyhub_rt::InLane<InteractiveIo>, digest: &BlobDigest, id: &str) -> WsResult<(File, PathBuf)> {
+#[allow(clippy::disallowed_types, clippy::disallowed_methods, reason = "staged_payload and TransferSource hand over std::fs::File")]
+fn stage(store: &BlobStore, lane: &easyhub_rt::InLane<InteractiveIo>, digest: &BlobDigest, id: &str) -> WsResult<(std::fs::File, PathBuf)> {
     let bytes = checked(store, lane, digest, id)?;
     // `stageTemporaryDownload`: a private folder of its own (0700) holding the payload (0600); the folder is what goes.
     let (folder, mut out) = easyhub_workspace::transfer::staged_payload()?;
     let written = out.write_all(&bytes).and_then(|()| out.sync_all());
     drop(out);
-    let opened = written.and_then(|()| File::open(folder.join(easyhub_workspace::transfer::STAGED_PAYLOAD)));
+    let opened =
+        written.and_then(|()| easyhub_fsio::File::open(lane, folder.join(easyhub_workspace::transfer::STAGED_PAYLOAD)).map(easyhub_fsio::File::into_std));
     match opened {
         Ok(file) => Ok((file, folder)),
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&folder);
+            // `staged_payload` creates a temp directory outside write lanes; only cleanup runs on `InteractiveIo` failure.
+            let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &folder);
             Err(error.into())
         }
     }
 }
 
 /// The bytes of attachment `digest`, read from the store and checked against its id and the size limit (`readSessionAttachment`).
-#[allow(clippy::disallowed_methods, reason = "runs on the interactive-io lane job (lane proof argument)")]
 fn checked(store: &BlobStore, lane: &easyhub_rt::InLane<InteractiveIo>, digest: &BlobDigest, id: &str) -> WsResult<Vec<u8>> {
     let bytes = store.read(lane, digest).map_err(|error| match error {
         BlobError::Missing { .. } => refused(Reason::NotFound, "This attachment is no longer stored on the PC."),

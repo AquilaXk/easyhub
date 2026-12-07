@@ -211,20 +211,19 @@ impl MarksOnDisk {
         Ok(())
     }
 
-    fn remove_pending(&self, state: &mut State, path: &Path) -> Result<(), String> {
+    fn remove_pending(&self, proof: &impl easyhub_fsio::WriteProof, state: &mut State, path: &Path) -> Result<(), String> {
         state.pending_dir_sync_needed = true;
         #[cfg(test)]
         if let Some(hook) = self.test_hooks.pending_io.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             hook(path)?;
         }
-        self.remove_checked(path)?;
+        self.remove_checked(proof, path)?;
         state.pending_dir_sync_needed = false;
         Ok(())
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs inside a lane job")]
-    fn remove_checked(&self, path: &Path) -> Result<(), String> {
-        let existed = match std::fs::remove_file(path) {
+    fn remove_checked(&self, proof: &impl easyhub_fsio::WriteProof, path: &Path) -> Result<(), String> {
+        let existed = match easyhub_fsio::remove_file(proof, path) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -232,7 +231,7 @@ impl MarksOnDisk {
         // Retry after an unlink that succeeded before parent-dir sync failed sees `NotFound`:
         // still sync an existing parent directory before reporting durability.
         if let Some(parent) = path.parent()
-            && (existed || parent.try_exists().unwrap_or(true))
+            && (existed || easyhub_fsio::exists(proof, parent).unwrap_or(true))
         {
             self.sync_dir(parent)?;
         }
@@ -240,15 +239,14 @@ impl MarksOnDisk {
     }
 
     /// Every file of the journal, read on a lane job at start; the next file number follows the highest found.
-    #[allow(clippy::disallowed_methods, reason = "runs inside a lane job at start")]
-    pub(crate) fn load(&self) -> io::Result<Loaded> {
-        let carries: Vec<(String, String)> = match std::fs::read(self.dir.join("carries.json")) {
+    pub(crate) fn load(&self, proof: &impl easyhub_fsio::ReadProof) -> io::Result<Loaded> {
+        let carries: Vec<(String, String)> = match easyhub_fsio::read(proof, self.dir.join("carries.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid sensitive carry journal"))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
         let mut pending = BTreeMap::new();
-        let entries = match std::fs::read_dir(self.dir.join("pending")) {
+        let entries = match easyhub_fsio::read_dir(proof, self.dir.join("pending")) {
             Ok(entries) => Some(entries),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -257,7 +255,7 @@ impl MarksOnDisk {
             let entry = entry?;
             let name = entry.file_name();
             let Some(n) = name.to_str().and_then(|name| name.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) else { continue };
-            let mark: PendingMark = serde_json::from_slice(&std::fs::read(entry.path())?)
+            let mark: PendingMark = serde_json::from_slice(&easyhub_fsio::read(proof, entry.path())?)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid pending sensitive mark"))?;
             pending.insert(n, mark);
         }
@@ -265,7 +263,7 @@ impl MarksOnDisk {
             Some((&last, _)) => last.checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "sensitive mark journal is full"))?,
             None => 0,
         };
-        let search_owed = match std::fs::read_dir(self.dir.join(SEARCH_OWED)) {
+        let search_owed = match easyhub_fsio::read_dir(proof, self.dir.join(SEARCH_OWED)) {
             Ok(entries) => entries
                 .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
                 .filter(|name| name.as_ref().map_or(true, |name| !easyhub_store::fsio::is_tmp_name(name)))
@@ -325,11 +323,10 @@ impl MarksOnDisk {
     }
 
     /// `session`'s search copy is confirmed gone: its debt leaves the journal (durably), then the set.
-    #[allow(clippy::disallowed_methods, reason = "runs inside a maintenance lane job")]
-    pub(crate) fn search_discharged(&self, session: &str) -> Result<(), String> {
+    pub(crate) fn search_discharged(&self, proof: &impl easyhub_fsio::WriteProof, session: &str) -> Result<(), String> {
         let mut state = self.lock();
         let path = self.dir.join(SEARCH_OWED).join(session);
-        match std::fs::remove_file(&path) {
+        match easyhub_fsio::remove_file(proof, &path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -347,7 +344,7 @@ impl MarksOnDisk {
     }
 
     /// Retire the original recovery records only after every owed rewrite, including index replacement, is durable.
-    pub(crate) fn forget_recovered(&self, recovered: Vec<u64>) {
+    pub(crate) fn forget_recovered(&self, proof: &impl easyhub_fsio::WriteProof, recovered: Vec<u64>) {
         let mut state = self.lock();
         for n in recovered {
             if let Some(record) = state.marks.get_mut(&n)
@@ -357,13 +354,13 @@ impl MarksOnDisk {
                 record.recovered = false;
             }
         }
-        self.reconcile_and_prune(&mut state);
+        self.reconcile_and_prune(proof, &mut state);
     }
 
     /// `session`'s log was rewritten, and its rows rebuilt, for every value of the recovered marks `marks`: each file says so
     /// durably before this returns, so a start after a quit or a crash does not rewrite it again for them. `Err` when a file
     /// could not say so (the session is then rewritten again by the next start, and is not to be answered before).
-    pub(crate) fn settled(&self, session: &str, marks: &[u64]) -> Result<(), String> {
+    pub(crate) fn settled(&self, proof: &impl easyhub_fsio::WriteProof, session: &str, marks: &[u64]) -> Result<(), String> {
         let mut state = self.lock();
         for n in marks {
             let Some(record) = state.marks.get(n) else { continue };
@@ -385,20 +382,20 @@ impl MarksOnDisk {
                 state.applied_values.entry(session.to_owned()).or_default().extend(digests);
             }
         }
-        self.reconcile_and_prune(&mut state);
+        self.reconcile_and_prune(proof, &mut state);
         Ok(())
     }
 
     /// `session`'s log was rewritten for every value it held at `version`: each mark obligation it covered is cleared, and
     /// any mark no longer live goes from disk.
-    pub(crate) fn applied(&self, session: &str, version: u64) {
+    pub(crate) fn applied(&self, proof: &impl easyhub_fsio::WriteProof, session: &str, version: u64) {
         let mut state = self.lock();
         let seen = state.applied.entry(session.to_owned()).or_default();
         *seen = (*seen).max(version);
-        self.reconcile_and_prune(&mut state);
+        self.reconcile_and_prune(proof, &mut state);
     }
 
-    fn reconcile_and_prune(&self, state: &mut State) {
+    fn reconcile_and_prune(&self, proof: &impl easyhub_fsio::WriteProof, state: &mut State) {
         for record in state.marks.values_mut() {
             let mut satisfied = Vec::new();
             for (session, req) in &record.owed {
@@ -424,7 +421,7 @@ impl MarksOnDisk {
         for n in done {
             state.marks.remove(&n);
             let path = self.pending_path(n);
-            if let Err(error) = self.remove_pending(state, &path) {
+            if let Err(error) = self.remove_pending(proof, state, &path) {
                 tracing::warn!(path = %path.display(), "an applied sensitive mark's journal file stays: {error}");
             }
         }
@@ -472,7 +469,7 @@ impl MarksOnDisk {
         let ordered = [session];
         let mut mutated = false;
         let mut failed = Vec::new();
-        self.forget_sessions_inner(&mut state, &ordered, &mut mutated, &mut failed);
+        self.forget_sessions_inner(&easyhub_fsio::Unlaned, &mut state, &ordered, &mut mutated, &mut failed);
         prune_applied_values(&mut state);
         match failed.into_iter().next() {
             Some((_, error)) => Err(error),
@@ -491,7 +488,7 @@ impl MarksOnDisk {
     /// recipient that sequential per-session pruning would have copied in when a collapsed carry edge from a surviving
     /// root already reaches that recipient; `carries.json`, retire decisions, and what `SensitiveStore::restore`
     /// reaches remain identical.
-    pub(crate) fn forget_sessions(&self, sessions: &[String]) -> ForgetBatchOutcome {
+    pub(crate) fn forget_sessions(&self, proof: &impl easyhub_fsio::WriteProof, sessions: &[String]) -> ForgetBatchOutcome {
         if sessions.is_empty() {
             return ForgetBatchOutcome { any_changed: false, failed: Vec::new() };
         }
@@ -522,13 +519,19 @@ impl MarksOnDisk {
         }
 
         let mut state = self.lock();
-        self.forget_sessions_inner(&mut state, &ordered, &mut any_changed, &mut failed);
+        self.forget_sessions_inner(proof, &mut state, &ordered, &mut any_changed, &mut failed);
         prune_applied_values(&mut state);
         ForgetBatchOutcome { any_changed, failed }
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs inside a lane job")]
-    fn forget_sessions_inner(&self, state: &mut State, ordered: &[&str], mutated: &mut bool, failed: &mut Vec<(String, String)>) {
+    fn forget_sessions_inner(
+        &self,
+        proof: &impl easyhub_fsio::WriteProof,
+        state: &mut State,
+        ordered: &[&str],
+        mutated: &mut bool,
+        failed: &mut Vec<(String, String)>,
+    ) {
         let forgotten: HashSet<&str> = ordered.iter().copied().collect();
         let planned_carries = collapse_carries(&state.carries, &forgotten);
         let pending_dir_sync_needed_at_entry = state.pending_dir_sync_needed;
@@ -548,7 +551,7 @@ impl MarksOnDisk {
                 MarkDisposition::Unchanged => {}
                 MarkDisposition::Retire => {
                     let path = self.pending_path(n);
-                    match self.remove_pending(state, &path) {
+                    match self.remove_pending(proof, state, &path) {
                         Ok(()) => {
                             synced_pending_dir = true;
                             state.marks.remove(&n);
@@ -583,7 +586,7 @@ impl MarksOnDisk {
         let pending_dir = self.dir.join("pending");
         #[cfg(test)]
         self.test_hooks.pending_dir_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let entries = match std::fs::read_dir(&pending_dir) {
+        let entries = match easyhub_fsio::read_dir(proof, &pending_dir) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -611,7 +614,7 @@ impl MarksOnDisk {
                 continue;
             }
             let path = entry.path();
-            let bytes = match std::fs::read(&path) {
+            let bytes = match easyhub_fsio::read(proof, &path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -639,7 +642,7 @@ impl MarksOnDisk {
             };
             match disposition {
                 MarkDisposition::Unchanged => {}
-                MarkDisposition::Retire => match self.remove_pending(state, &path) {
+                MarkDisposition::Retire => match self.remove_pending(proof, state, &path) {
                     Ok(()) => synced_pending_dir = true,
                     Err(error) => record_mark_failure(&mut blocked, ordered, &forgotten, &record, &state.carries, &state.applied_values, error),
                 },
@@ -660,7 +663,7 @@ impl MarksOnDisk {
             // left by a prior process cannot revert after `carries.json` drops the carry edge.
             let mut carries_ready = true;
             if (pending_dir_sync_needed_at_entry && !synced_pending_dir) || (carries_changed && !synced_pending_dir) {
-                if pending_dir.try_exists().unwrap_or(true) {
+                if easyhub_fsio::exists(proof, &pending_dir).unwrap_or(true) {
                     if let Err(error) = self.sync_dir(&pending_dir) {
                         for &id in ordered {
                             if prunable.contains(id) {
@@ -1030,7 +1033,8 @@ impl easyhub_services::memory::sensitive::MarkJournal for MarksOnDisk {
             }
             state.marks.insert(n, MarkRecord { disk, digests, recovered: false, owed });
         }
-        self.reconcile_and_prune(&mut state);
+        // Sync trait callback (`MarkJournal::marked`) runs synchronously without an `InLane` token.
+        self.reconcile_and_prune(&easyhub_fsio::Unlaned, &mut state);
     }
 }
 
@@ -1045,7 +1049,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = MarksOnDisk::new(dir.path());
 
-        journal.applied("s-mid", 3);
+        journal.applied(&easyhub_fsio::Unlaned, "s-mid", 3);
         journal.carried("s-a", "s-mid");
         journal.carried("s-mid", "s-b");
         journal.carried("s-mid", "s-mid");
@@ -1063,7 +1067,7 @@ mod tests {
 
         // Reload from disk to verify carries collapse, live-origin mark survives without s-mid,
         // shared mark keeps s-b, and solo dead mark is removed.
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(reloaded.carries, vec![("s-a".to_owned(), "s-b".to_owned())]);
         assert_eq!(reloaded.pending.len(), 2);
         let marks: Vec<&PendingMark> = reloaded.pending.values().collect();
@@ -1081,10 +1085,10 @@ mod tests {
         let journal = MarksOnDisk::new(dir.path());
         journal.marked("s-origin", &["top-secret".into()], &[("s-origin".into(), 1), ("s-heir".into(), 1)]);
         // Even if s-origin was already rewritten before deletion, forgetting s-origin must clear `origin`.
-        journal.applied("s-origin", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-origin", 1);
         journal.forget_session("s-origin").unwrap();
 
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(reloaded.pending.len(), 1);
         let mark = reloaded.pending.values().next().unwrap();
         assert!(mark.origin.is_empty(), "deleted origin must be cleared on disk");
@@ -1101,9 +1105,9 @@ mod tests {
             first.marked("s-del", &["secret-rec".into()], &[("s-del".into(), 1), ("s-keep".into(), 1)]);
         }
         let second = MarksOnDisk::new(dir2.path());
-        let _ = second.load().unwrap();
+        let _ = second.load(&easyhub_fsio::Unlaned).unwrap();
         second.forget_session("s-del").unwrap();
-        let after = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let after = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         let rec = after.pending.values().next().unwrap();
         assert!(rec.origin.is_empty());
         assert_eq!(rec.sessions.keys().cloned().collect::<Vec<_>>(), vec!["s-keep".to_owned()]);
@@ -1120,7 +1124,7 @@ mod tests {
 
         journal.forget_session("s-origin").unwrap();
 
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(reloaded.carries.is_empty(), "deleted origin carry edge must be pruned");
         assert_eq!(reloaded.pending.len(), 1, "mark file must not be deleted when surviving carry recipient needs it");
         let mark = reloaded.pending.values().next().unwrap();
@@ -1141,16 +1145,16 @@ mod tests {
             first.marked("s-origin", &["secret-chain".into()], &[("s-origin".into(), 1)]);
         }
         let second = MarksOnDisk::new(dir2.path());
-        let _ = second.load().unwrap();
+        let _ = second.load(&easyhub_fsio::Unlaned).unwrap();
         second.forget_session("s-origin").unwrap();
-        let mid_reloaded = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let mid_reloaded = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(mid_reloaded.carries, vec![("s-mid".to_owned(), "s-leaf".to_owned())]);
         let mid_mark = mid_reloaded.pending.values().next().unwrap();
         assert!(mid_mark.origin.is_empty());
         assert_eq!(mid_mark.sessions.keys().cloned().collect::<Vec<_>>(), vec!["s-mid".to_owned()]);
 
         second.forget_session("s-mid").unwrap();
-        let leaf_reloaded = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let leaf_reloaded = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(leaf_reloaded.carries.is_empty());
         let leaf_mark = leaf_reloaded.pending.values().next().unwrap();
         assert!(leaf_mark.origin.is_empty());
@@ -1164,8 +1168,8 @@ mod tests {
         journal.marked("s-origin", &["secret-shared".into()], &[("s-origin".into(), 1), ("s-non-origin".into(), 1)]);
 
         // `applied()` drops `s-non-origin` from memory without rewriting the still-shared disk file.
-        journal.applied("s-non-origin", 1);
-        let before = MarksOnDisk::new(dir.path()).load().unwrap();
+        journal.applied(&easyhub_fsio::Unlaned, "s-non-origin", 1);
+        let before = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(
             before.pending.values().next().unwrap().sessions.contains_key("s-non-origin"),
             "precondition: disk file still names non-origin after applied()"
@@ -1173,7 +1177,7 @@ mod tests {
 
         journal.forget_session("s-non-origin").unwrap();
 
-        let after = MarksOnDisk::new(dir.path()).load().unwrap();
+        let after = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(after.pending.len(), 1);
         let mark = after.pending.values().next().unwrap();
         assert_eq!(mark.origin, "s-origin");
@@ -1232,7 +1236,7 @@ mod tests {
 
         journal.forget_session("s-b").unwrap();
 
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(reloaded.carries, vec![("s-a".to_owned(), "s-c".to_owned())]);
         assert_eq!(reloaded.pending.len(), 1, "mark with live origin must survive when last listed session is deleted");
         let mark = reloaded.pending.values().next().unwrap();
@@ -1252,10 +1256,10 @@ mod tests {
             first.marked("s-a", &["secret-rec-origin".into()], &[("s-b".into(), 1)]);
         }
         let second = MarksOnDisk::new(dir2.path());
-        let _ = second.load().unwrap();
+        let _ = second.load(&easyhub_fsio::Unlaned).unwrap();
         second.forget_session("s-b").unwrap();
 
-        let after = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let after = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(after.pending.len(), 1, "recovered mark with live origin must survive");
         let rec = after.pending.values().next().unwrap();
         assert_eq!(rec.origin, "s-a");
@@ -1317,12 +1321,12 @@ mod tests {
         let journal = MarksOnDisk::new(dir.path());
         journal.carried("s-origin", "s-recipient");
         journal.marked("s-origin", &["secret-applied".into()], &[("s-origin".into(), 1), ("s-recipient".into(), 1)]);
-        journal.applied("s-recipient", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-recipient", 1);
 
         journal.forget_session("s-origin").unwrap();
 
         assert!(journal.lock().marks.is_empty(), "forgetting origin after recipient applied must not leave synthetic in-memory debt");
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(reloaded.carries.is_empty());
         assert!(reloaded.pending.is_empty(), "plaintext mark file must be deleted when only remaining carry recipient already applied");
 
@@ -1333,11 +1337,11 @@ mod tests {
         let journal2 = MarksOnDisk::new(dir2.path());
         journal2.carried("s-origin", "s-recipient");
         journal2.marked("s-origin", &["secret-shared".into()], &[("s-origin".into(), 1), ("s-recipient".into(), 1), ("s-other".into(), 1)]);
-        journal2.applied("s-recipient", 1);
+        journal2.applied(&easyhub_fsio::Unlaned, "s-recipient", 1);
 
         journal2.forget_session("s-origin").unwrap();
 
-        let mid = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let mid = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(mid.pending.len(), 1);
         let mark = mid.pending.values().next().unwrap();
         assert!(mark.origin.is_empty());
@@ -1352,8 +1356,8 @@ mod tests {
             "already-applied recipient must have zero owed debt"
         );
 
-        journal2.applied("s-other", 1);
-        let after = MarksOnDisk::new(dir2.path()).load().unwrap();
+        journal2.applied(&easyhub_fsio::Unlaned, "s-other", 1);
+        let after = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(after.pending.is_empty(), "applying remaining real session must remove the mark file cleanly");
     }
 
@@ -1376,7 +1380,7 @@ mod tests {
 
         // Fresh process instance starts with `pending_dir_sync_needed == false`.
         let journal = MarksOnDisk::new(dir.path());
-        let _ = journal.load().unwrap();
+        let _ = journal.load(&easyhub_fsio::Unlaned).unwrap();
         assert!(!journal.lock().pending_dir_sync_needed);
 
         let pending_attempts = Arc::new(AtomicUsize::new(0));
@@ -1402,7 +1406,7 @@ mod tests {
         let err = journal.forget_session("s-a").unwrap_err();
         assert!(err.contains("simulated cross-restart pending sync failure"), "{err}");
         assert_eq!(pending_attempts.load(Ordering::SeqCst), 1);
-        let after_fail = MarksOnDisk::new(dir.path()).load().unwrap();
+        let after_fail = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(after_fail.carries, vec![("s-a".to_owned(), "s-b".to_owned())], "carries.json must not be pruned if pending/ sync fails");
 
         // Attempt 2: `pending/` sync succeeds first, then `carries.json` is pruned.
@@ -1413,7 +1417,7 @@ mod tests {
         let carries_sync = recorded.iter().position(|e| e == "sensitive").expect("sensitive sync recorded");
         assert!(pending_ok < carries_sync, "pending/ sync must complete before carries.json is pruned: {recorded:?}");
 
-        let after_ok = MarksOnDisk::new(dir.path()).load().unwrap();
+        let after_ok = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(after_ok.carries.is_empty());
         assert_eq!(after_ok.pending.len(), 1);
         assert_eq!(after_ok.pending[&0].sessions.keys().cloned().collect::<Vec<_>>(), vec!["s-b".to_owned()]);
@@ -1428,12 +1432,12 @@ mod tests {
         journal.marked("s-a", &["secret-v".into()], &[("s-a".into(), 1)]);
         journal.carried("s-a", "s-b");
         journal.marked("s-a", &["secret-v".into()], &[("s-b".into(), 1)]);
-        journal.applied("s-b", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 1);
 
         journal.forget_session("s-a").unwrap();
 
         assert!(journal.lock().marks.is_empty(), "forgetting A after B applied V must not create synthetic debt");
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(reloaded.carries.is_empty());
         assert!(reloaded.pending.is_empty(), "no stale pending file may remain after A is forgotten");
 
@@ -1444,11 +1448,11 @@ mod tests {
         journal2.marked("s-a", &["secret-v1".into(), "secret-v2".into()], &[("s-a".into(), 1)]);
         journal2.carried("s-a", "s-b");
         journal2.marked("s-a", &["secret-v1".into()], &[("s-b".into(), 1)]);
-        journal2.applied("s-b", 1);
+        journal2.applied(&easyhub_fsio::Unlaned, "s-b", 1);
 
         journal2.forget_session("s-a").unwrap();
 
-        let reloaded2 = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let reloaded2 = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(reloaded2.pending.len(), 1, "B still owes V2 so mark must transfer");
         let mark = reloaded2.pending.values().next().unwrap();
         assert!(mark.origin.is_empty());
@@ -1462,14 +1466,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = MarksOnDisk::new(dir.path());
         journal.marked("s-a", &["secret-v".into()], &[("s-a".into(), 1)]);
-        journal.applied("s-a", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-a", 1);
         journal.carried("s-a", "s-b");
         journal.marked("s-a", &["secret-v".into()], &[("s-b".into(), 1)]);
 
         journal.forget_session("s-b").unwrap();
 
         assert!(journal.lock().marks.is_empty(), "empty-roster mark with no unsettled carry recipients must be retired");
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(reloaded.carries.is_empty());
         assert!(reloaded.pending.is_empty(), "plaintext mark file must be removed immediately when B is forgotten");
 
@@ -1478,19 +1482,19 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let journal2 = MarksOnDisk::new(dir2.path());
         journal2.marked("s-a", &["secret-v2".into()], &[("s-a".into(), 1)]);
-        journal2.applied("s-a", 1);
+        journal2.applied(&easyhub_fsio::Unlaned, "s-a", 1);
         journal2.carried("s-a", "s-b");
         journal2.carried("s-a", "s-c");
         journal2.marked("s-a", &["secret-v2".into()], &[("s-b".into(), 1)]);
 
         journal2.forget_session("s-b").unwrap();
-        let mid = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let mid = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(mid.pending.len(), 1, "mark stays while unsettled recipient C still exists");
 
         // Now C is also forgotten -> empty-roster mark must retire immediately.
         journal2.forget_session("s-c").unwrap();
         assert!(journal2.lock().marks.is_empty());
-        let after = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let after = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(after.pending.is_empty(), "empty-roster mark must retire once last carry recipient C is forgotten");
     }
 
@@ -1505,7 +1509,7 @@ mod tests {
         journal.marked("s-long", &["secret-1".into()], &[("s-peer".into(), 1)]);
 
         // While s-peer still owes secret-1, s-long's applied digest is retained for that live pending value only.
-        journal.applied("s-long", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-long", 1);
         {
             let state = journal.lock();
             let digests = state.applied_values.get("s-long").expect("digest retained while peer mark is live");
@@ -1514,21 +1518,21 @@ mod tests {
         }
 
         // Once s-peer settles secret-1, no live pending marks remain -> applied_values must be completely empty.
-        journal.applied("s-peer", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-peer", 1);
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty(), "applied_values must retain no entries once all pending marks settle");
 
         // Subsequent mark/apply cycle on the carried long-lived session settles once both s-long and its carry target s-peer apply.
         journal.marked("s-long", &["secret-2".into(), "secret-3".into()], &[("s-long".into(), 2), ("s-peer".into(), 2)]);
-        journal.applied("s-long", 2);
+        journal.applied(&easyhub_fsio::Unlaned, "s-long", 2);
         assert_eq!(journal.lock().marks.len(), 1, "mark stays live while carry recipient s-peer still owes secret-2/secret-3");
-        journal.applied("s-peer", 2);
+        journal.applied(&easyhub_fsio::Unlaned, "s-peer", 2);
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty(), "applied_values must stay empty for long-lived session after settlement");
 
         // An uncarried session retires immediately on its own applied() and leaves applied_values empty.
         journal.marked("s-solo", &["secret-solo-1".into(), "secret-solo-2".into()], &[("s-solo".into(), 1)]);
-        journal.applied("s-solo", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-solo", 1);
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty(), "applied_values must stay empty for uncarried session after settlement");
 
@@ -1545,11 +1549,11 @@ mod tests {
 
         journal.carried("s-a", "s-b");
         journal.marked("s-a", &["secret-live-carry".into()], &[("s-a".into(), 1)]);
-        journal.applied("s-a", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-a", 1);
 
         // Mark must remain durable while carry recipient s-b is still unsettled.
         assert_eq!(journal.lock().marks.len(), 1);
-        let mid = MarksOnDisk::new(dir.path()).load().unwrap();
+        let mid = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(mid.pending.len(), 1);
         let store = easyhub_services::memory::sensitive::SensitiveStore::default();
         store.restore_carries(mid.carries);
@@ -1559,10 +1563,10 @@ mod tests {
 
         // Once s-b receives and applies the value, both marks retire and applied_values clears.
         journal.marked("s-a", &["secret-live-carry".into()], &[("s-b".into(), 1)]);
-        journal.applied("s-b", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 1);
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1573,11 +1577,11 @@ mod tests {
         journal.marked("", &["secret-root".into()], &[("s-b".into(), 1), ("s-c".into(), 1)]);
         journal.carried("s-b", "s-d");
         // s-b finishes its own rewrite before being forgotten; disk.sessions still records s-b as a recovery root.
-        journal.applied("s-b", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 1);
 
         journal.forget_session("s-b").unwrap();
 
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(reloaded.carries.is_empty(), "s-b -> s-d must be pruned from carries.json");
         assert_eq!(reloaded.pending.len(), 1);
         let mark = reloaded.pending.values().next().unwrap();
@@ -1586,17 +1590,17 @@ mod tests {
 
         let d_ver = mark.sessions["s-d"];
         let c_ver = mark.sessions["s-c"];
-        journal.applied("s-c", c_ver);
+        journal.applied(&easyhub_fsio::Unlaned, "s-c", c_ver);
         assert_eq!(journal.lock().marks.len(), 1, "s-d is still owed");
         // An unrelated applied() bump on s-d must NOT discharge Obligation::Transferred.
-        journal.applied("s-d", d_ver);
+        journal.applied(&easyhub_fsio::Unlaned, "s-d", d_ver);
         assert_eq!(journal.lock().marks.len(), 1, "unrelated applied(s-d) must not retire transferred obligation");
         // Confirming secret-root via marked() + applied() retires both marks.
         journal.marked("", &["secret-root".into()], &[("s-d".into(), d_ver + 1)]);
-        journal.applied("s-d", d_ver + 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-d", d_ver + 1);
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1614,7 +1618,7 @@ mod tests {
         assert!(store.journal_with(journal.clone()));
 
         assert!(store.remember("s-b", &[fill("secret-indep")]));
-        journal.applied("s-b", store.version("s-b"));
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", store.version("s-b"));
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty());
 
@@ -1624,7 +1628,7 @@ mod tests {
 
         assert!(journal.lock().marks.is_empty(), "already-settled B must acquire no stuck debt");
         assert!(journal.lock().applied_values.is_empty());
-        let reloaded = MarksOnDisk::new(dir.path()).load().unwrap();
+        let reloaded = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert!(reloaded.carries.is_empty());
         assert!(reloaded.pending.is_empty());
 
@@ -1632,7 +1636,7 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let journal2 = MarksOnDisk::new(dir2.path());
         journal2.marked("s-b", &["secret-race".into()], &[("s-b".into(), 1)]);
-        journal2.applied("s-b", 1);
+        journal2.applied(&easyhub_fsio::Unlaned, "s-b", 1);
         assert!(journal2.lock().applied_values.is_empty());
 
         journal2.marked("s-a", &["secret-race".into()], &[("s-a".into(), 1)]);
@@ -1645,7 +1649,7 @@ mod tests {
         journal2.marked("s-a", &["secret-race".into()], &[("s-b".into(), 1)]);
         assert!(journal2.lock().marks.is_empty(), "spread's version report must clear conservatively transferred debt");
         assert!(journal2.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir2.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1663,16 +1667,16 @@ mod tests {
         .unwrap();
 
         let journal = MarksOnDisk::new(dir.path());
-        let _ = journal.load().unwrap();
+        let _ = journal.load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(journal.lock().marks.len(), 1);
 
         // Live mark for s-c arrives and settles; recovered empty-roster mark 0 must retire without waiting for forget_recovered.
         journal.marked("s-a", &["secret-rec-empty".into()], &[("s-c".into(), 1)]);
-        journal.applied("s-c", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-c", 1);
 
         assert!(journal.lock().marks.is_empty(), "recovered empty-roster mark must retire on applied(C)");
         assert!(journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1686,15 +1690,15 @@ mod tests {
         // Deleting s-b leaves mark 0 with an empty roster kept alive solely for s-a -> s-c.
         journal.forget_session("s-b").unwrap();
         assert_eq!(journal.lock().marks.len(), 1);
-        assert_eq!(MarksOnDisk::new(dir.path()).load().unwrap().pending.len(), 1);
+        assert_eq!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.len(), 1);
 
         // s-c rewrites BEFORE marked() runs for s-c.
-        journal.applied("s-c", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-c", 1);
         journal.marked("s-a", &["secret-order".into()], &[("s-c".into(), 1)]);
 
         assert!(journal.lock().marks.is_empty(), "marked() must retire existing empty-roster mark when s-c already applied");
         assert!(journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1704,7 +1708,7 @@ mod tests {
 
         journal.carried("s-a", "s-b");
         journal.marked("s-a", &["secret-partial".into()], &[("s-a".into(), 1)]);
-        journal.applied("s-a", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-a", 1);
         assert!(journal.lock().applied_values.contains_key("s-a"), "precondition: digest retained while mark 0 stays live for s-b");
 
         // Allow pending/ unlink sync to succeed, then fail carries.json parent dir sync ("sensitive").
@@ -1739,7 +1743,7 @@ mod tests {
 
         // Unrelated mark W on B + applied(B, 1) must NOT credit B with V or unlink mark 0.
         journal.marked("s-b", &["secret-unrelated".into()], &[("s-b".into(), 1)]);
-        journal.applied("s-b", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 1);
 
         {
             let state = journal.lock();
@@ -1750,16 +1754,16 @@ mod tests {
                 "unrelated applied(B, 1) must not credit B with secret-v's digest"
             );
         }
-        assert_eq!(MarksOnDisk::new(dir.path()).load().unwrap().pending.len(), 1);
+        assert_eq!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.len(), 1);
 
         // Spread now delivers V to B at version 2 and B rewrites for version 2 -> retires cleanly.
         journal.marked("s-a", &["secret-v".into()], &[("s-b".into(), 2)]);
         assert_eq!(journal.lock().marks.len(), 2);
-        journal.applied("s-b", 2);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 2);
 
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1777,7 +1781,7 @@ mod tests {
         .unwrap();
 
         let journal = MarksOnDisk::new(dir.path());
-        let _ = journal.load().unwrap();
+        let _ = journal.load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(journal.lock().marks[&0].owed.get("s-a"), Some(&Obligation::Boot));
 
         // Post-boot deletion of s-a transfers obligation onto s-b as Obligation::Transferred.
@@ -1785,25 +1789,25 @@ mod tests {
         assert_eq!(journal.lock().marks[&0].owed.get("s-b"), Some(&Obligation::Transferred));
 
         // Boot MarkRewrites::run completes and calls forget_recovered([0]) -> MUST NOT drop Transferred!
-        journal.forget_recovered(vec![0]);
+        journal.forget_recovered(&easyhub_fsio::Unlaned, vec![0]);
         {
             let state = journal.lock();
             assert_eq!(state.marks.len(), 1, "post-boot transferred obligation must survive forget_recovered");
             assert!(!state.marks[&0].recovered);
             assert_eq!(state.marks[&0].owed.get("s-b"), Some(&Obligation::Transferred));
         }
-        assert_eq!(MarksOnDisk::new(dir.path()).load().unwrap().pending.len(), 1);
+        assert_eq!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.len(), 1);
 
         // Unrelated applied(B, 1) also must not clear it.
-        journal.applied("s-b", 1);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 1);
         assert_eq!(journal.lock().marks.len(), 1);
 
         // Once B confirms the actual secret value, mark 0 retires cleanly.
         journal.marked("", &["secret-post-boot".into()], &[("s-b".into(), 2)]);
-        journal.applied("s-b", 2);
+        journal.applied(&easyhub_fsio::Unlaned, "s-b", 2);
         assert!(journal.lock().marks.is_empty());
         assert!(journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 
     #[test]
@@ -1864,7 +1868,7 @@ mod tests {
             .unwrap();
 
             let journal = MarksOnDisk::new(root);
-            let _ = journal.load().unwrap();
+            let _ = journal.load(&easyhub_fsio::Unlaned).unwrap();
             journal.seed_applied(&[("d-0".into(), 2), ("s-a".into(), 5)]);
             // Orphan file outside `state.marks` must still be cleaned during the single `pending/` pass.
             std::fs::write(
@@ -1891,7 +1895,7 @@ mod tests {
         batch_journal.take_published_paths();
         batch_journal.take_pending_dir_reads();
 
-        let outcome = batch_journal.forget_sessions(&forgotten);
+        let outcome = batch_journal.forget_sessions(&easyhub_fsio::Unlaned, &forgotten);
         assert!(outcome.failed.is_empty(), "batch forget failed: {:?}", outcome.failed);
         assert!(outcome.any_changed);
 
@@ -1902,8 +1906,8 @@ mod tests {
         assert!(!batch_journal.lock().applied.contains_key("d-0"));
         assert_eq!(batch_journal.lock().applied.get("s-a"), Some(&5));
 
-        let seq_reloaded = MarksOnDisk::new(seq_dir.path()).load().unwrap();
-        let batch_reloaded = MarksOnDisk::new(batch_dir.path()).load().unwrap();
+        let seq_reloaded = MarksOnDisk::new(seq_dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
+        let batch_reloaded = MarksOnDisk::new(batch_dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(batch_reloaded.carries, seq_reloaded.carries);
         assert_eq!(batch_reloaded.pending.keys().copied().collect::<Vec<_>>(), seq_reloaded.pending.keys().copied().collect::<Vec<_>>());
         for (n, expected) in &seq_reloaded.pending {
@@ -1958,7 +1962,7 @@ mod tests {
         .unwrap();
 
         let journal = MarksOnDisk::new(dir.path());
-        let _ = journal.load().unwrap();
+        let _ = journal.load(&easyhub_fsio::Unlaned).unwrap();
         journal.seed_applied(&[
             ("d-bad-update".into(), 1),
             ("d-bad-retire".into(), 1),
@@ -1977,7 +1981,7 @@ mod tests {
         journal.take_pending_dir_reads();
 
         let batch: Vec<String> = ["d-bad-update", "d-bad-retire", "d-good-update", "d-good-retire", "d-good-carry"].into_iter().map(str::to_owned).collect();
-        let outcome = journal.forget_sessions(&batch);
+        let outcome = journal.forget_sessions(&easyhub_fsio::Unlaned, &batch);
         assert!(outcome.any_changed);
         let failed_ids: BTreeSet<String> = outcome.failed.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(
@@ -1998,7 +2002,7 @@ mod tests {
             assert!(!state.applied.contains_key("d-good-carry"));
         }
 
-        let mid = MarksOnDisk::new(dir.path()).load().unwrap();
+        let mid = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(
             mid.carries,
             vec![
@@ -2017,14 +2021,14 @@ mod tests {
         // Clearing the mark failure lets a single retry finish pruning the previously blocked sessions.
         journal.set_pending_io_hook(None);
         journal.take_published_paths();
-        let retry = journal.forget_sessions(&["d-bad-update".to_owned(), "d-bad-retire".to_owned()]);
+        let retry = journal.forget_sessions(&easyhub_fsio::Unlaned, &["d-bad-update".to_owned(), "d-bad-retire".to_owned()]);
         assert!(retry.failed.is_empty(), "retry must succeed: {:?}", retry.failed);
         assert!(retry.any_changed);
         let retry_carries_publishes =
             journal.take_published_paths().into_iter().filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("carries.json")).count();
         assert_eq!(retry_carries_publishes, 1);
 
-        let final_disk = MarksOnDisk::new(dir.path()).load().unwrap();
+        let final_disk = MarksOnDisk::new(dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(final_disk.carries, vec![("s-c".to_owned(), "s-d".to_owned())]);
         assert_eq!(final_disk.pending.keys().copied().collect::<Vec<_>>(), vec![0, 2]);
         assert!(final_disk.pending[&0].origin.is_empty());
@@ -2043,17 +2047,17 @@ mod tests {
         )
         .unwrap();
         let journal2 = MarksOnDisk::new(dir2.path());
-        let _ = journal2.load().unwrap();
+        let _ = journal2.load(&easyhub_fsio::Unlaned).unwrap();
         journal2.set_pending_io_hook(Some(Box::new(|path| Err(format!("{}: simulated failure", path.display())))));
         journal2.take_published_paths();
 
-        let out2 = journal2.forget_sessions(&["d-bad".to_owned(), "d-clean".to_owned()]);
+        let out2 = journal2.forget_sessions(&easyhub_fsio::Unlaned, &["d-bad".to_owned(), "d-clean".to_owned()]);
         assert!(out2.any_changed);
         assert_eq!(out2.failed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["d-bad"]);
         let carries_publishes2 =
             journal2.take_published_paths().into_iter().filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("carries.json")).count();
         assert_eq!(carries_publishes2, 1);
-        let reloaded2 = MarksOnDisk::new(dir2.path()).load().unwrap();
+        let reloaded2 = MarksOnDisk::new(dir2.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(reloaded2.carries, vec![("d-bad".to_owned(), "s-keep".to_owned()), ("s-x".to_owned(), "s-y".to_owned())]);
     }
 
@@ -2072,7 +2076,7 @@ mod tests {
             )
             .unwrap();
             let journal = MarksOnDisk::new(root);
-            let _ = journal.load().unwrap();
+            let _ = journal.load(&easyhub_fsio::Unlaned).unwrap();
             journal
         };
 
@@ -2083,12 +2087,12 @@ mod tests {
 
         let batch_dir = tempfile::tempdir().unwrap();
         let batch_journal = stage(batch_dir.path());
-        let outcome = batch_journal.forget_sessions(&["d-1".to_owned(), "d-2".to_owned()]);
+        let outcome = batch_journal.forget_sessions(&easyhub_fsio::Unlaned, &["d-1".to_owned(), "d-2".to_owned()]);
         assert!(outcome.failed.is_empty(), "batch forget failed: {:?}", outcome.failed);
         assert!(outcome.any_changed);
 
-        let seq_reloaded = MarksOnDisk::new(seq_dir.path()).load().unwrap();
-        let batch_reloaded = MarksOnDisk::new(batch_dir.path()).load().unwrap();
+        let seq_reloaded = MarksOnDisk::new(seq_dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
+        let batch_reloaded = MarksOnDisk::new(batch_dir.path()).load(&easyhub_fsio::Unlaned).unwrap();
         assert_eq!(batch_reloaded.carries, vec![("s-live".to_owned(), "s-t".to_owned())]);
         assert_eq!(batch_reloaded.carries, seq_reloaded.carries);
         assert_eq!(seq_reloaded.pending[&0].sessions.keys().cloned().collect::<Vec<_>>(), vec!["s-t".to_owned()]);
@@ -2107,15 +2111,15 @@ mod tests {
         assert_eq!(batch_owed, seq_owed);
 
         // The batch mark must stay live even after s-live settles and boot recovery retires until s-t is confirmed.
-        batch_journal.settled("s-live", &[0]).unwrap();
-        batch_journal.forget_recovered(vec![0]);
+        batch_journal.settled(&easyhub_fsio::Unlaned, "s-live", &[0]).unwrap();
+        batch_journal.forget_recovered(&easyhub_fsio::Unlaned, vec![0]);
         assert_eq!(batch_journal.lock().marks.len(), 1, "mark must stay live while s-t is unconfirmed");
-        assert_eq!(MarksOnDisk::new(batch_dir.path()).load().unwrap().pending.len(), 1);
+        assert_eq!(MarksOnDisk::new(batch_dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.len(), 1);
 
         batch_journal.marked("s-live", &["secret-collapsed".into()], &[("s-t".into(), 1)]);
-        batch_journal.applied("s-t", 1);
+        batch_journal.applied(&easyhub_fsio::Unlaned, "s-t", 1);
         assert!(batch_journal.lock().marks.is_empty(), "mark must retire once s-t is confirmed");
         assert!(batch_journal.lock().applied_values.is_empty());
-        assert!(MarksOnDisk::new(batch_dir.path()).load().unwrap().pending.is_empty());
+        assert!(MarksOnDisk::new(batch_dir.path()).load(&easyhub_fsio::Unlaned).unwrap().pending.is_empty());
     }
 }

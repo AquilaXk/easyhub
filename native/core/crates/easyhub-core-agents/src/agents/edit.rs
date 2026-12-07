@@ -7,7 +7,6 @@
 //! no function here needs a lane proof of the other kind. Not ported: the avatar and connector
 //! edits, PERSONA.md writes, `expectedRevision` and a route given with a save; a payload naming
 //! one is refused instead of dropping it.
-#![allow(clippy::disallowed_methods, reason = "lane job bodies: the service runs these functions on io lanes")]
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -135,10 +134,10 @@ pub(super) fn read_manifest_coded(lane: &InLane<DurabilityIo>, dir: &Path) -> Re
         Ok(Some(Value::Object(manifest))) => Ok(manifest),
         Err(error) => {
             // Windows refuses to read a folder as access denied; Node reports `EISDIR` on every system.
-            let error = if file.is_dir() { std::io::ErrorKind::IsADirectory.into() } else { error };
+            let error = if easyhub_fsio::is_dir(lane, &file) { std::io::ErrorKind::IsADirectory.into() } else { error };
             Err(easyhub_core_base::support::io_failure("agent", &FsFailure { error, step: FsStep::Read }))
         }
-        _ if !file.exists() => Ok(Map::new()),
+        _ if !easyhub_fsio::exists(lane, &file).unwrap_or(false) => Ok(Map::new()),
         _ => Err(easyhub_core_base::support::failed(
             "agent",
             format!("{} is damaged and has no good copy to restore; it was left untouched. Fix or delete the file, then save again", file.display()),
@@ -158,16 +157,16 @@ pub(super) fn set_lead_connectors(lane: &InLane<DurabilityIo>, dir: &Path, next:
             manifest.shift_remove("connectors");
         }
     }
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    easyhub_fsio::create_dir_all(lane, dir).map_err(|error| error.to_string())?;
     write_manifest(lane, &dir.join("agent.json"), &manifest)
 }
 
 /// `assertManifestWritable(file)`: a read-only `agent.json` is a standing refusal, not a
 /// transient lock; it is refused up front.
-pub(super) fn assert_writable(file: &Path) -> Result<(), String> {
+pub(super) fn assert_writable(proof: &impl easyhub_fsio::ReadProof, file: &Path) -> Result<(), String> {
     let code = if cfg!(windows) { "EPERM" } else { "EACCES" };
     let refused = || format!("{} is not writable ({code}); make it writable, then save again", file.display());
-    match std::fs::metadata(file) {
+    match easyhub_fsio::metadata(proof, file) {
         Ok(meta) if meta.permissions().readonly() => Err(refused()),
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(refused()),
         _ => Ok(()),
@@ -211,18 +210,19 @@ fn frontmatter_doc(meta: &[(String, Value)], body: &str) -> String {
     format!("{}\n{}\n", lines.join("\n"), easyhub_js::js_trim(body))
 }
 
-fn remove_file(path: &Path) {
-    let _ = std::fs::remove_file(path);
+fn remove_file(lane: &InLane<DurabilityIo>, path: &Path) {
+    let _ = easyhub_fsio::remove_file(lane, path);
 }
 
-fn is_archived(dir: &Path) -> bool {
-    dir.join(DELETED_MARKER).exists()
+fn is_archived(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> bool {
+    easyhub_fsio::exists(proof, dir.join(DELETED_MARKER)).unwrap_or(false)
 }
 
 /// A purge of the agent is under way or was cut short: its marker with the definition archived
 /// or already gone.
-fn purge_pending(dir: &Path) -> bool {
-    dir.join(PURGING_MARKER).exists() && (is_archived(dir) || !dir.join("AGENT.md").exists())
+fn purge_pending(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> bool {
+    easyhub_fsio::exists(proof, dir.join(PURGING_MARKER)).unwrap_or(false)
+        && (is_archived(proof, dir) || !easyhub_fsio::exists(proof, dir.join("AGENT.md")).unwrap_or(false))
 }
 
 /// `leavesFolder(rel)`.
@@ -233,14 +233,14 @@ fn leaves_folder(rel: &Path) -> bool {
 
 /// `archivableEntry`: the entry named inside `dir` whose folder resolves inside too, else the
 /// folder's `AGENT.md`.
-fn archivable_entry(dir: &Path, entry: &Path) -> PathBuf {
+fn archivable_entry(proof: &impl easyhub_fsio::ReadProof, dir: &Path, entry: &Path) -> PathBuf {
     let inside = || -> Option<()> {
         let rel = entry.strip_prefix(dir).ok().filter(|rel| !rel.as_os_str().is_empty())?;
         if leaves_folder(rel) {
             return None;
         }
-        let real_dir = std::fs::canonicalize(dir).ok()?;
-        let real_parent = std::fs::canonicalize(entry.parent()?).ok()?;
+        let real_dir = easyhub_fsio::canonicalize(proof, dir).ok()?;
+        let real_parent = easyhub_fsio::canonicalize(proof, entry.parent()?).ok()?;
         let within = real_parent.strip_prefix(&real_dir).ok()?;
         (!leaves_folder(within)).then_some(())
     };
@@ -293,9 +293,11 @@ pub(super) fn plan_save(folders: &Folders, lane: &Lane, payload: &Map<String, Va
     } else if given.is_empty() {
         available_workflow_id(&agent_id_from_name(&name), |candidate| {
             folders.load(lane, candidate).is_some()
-                || is_archived(&folders.user_dir(lane, candidate))
+                || is_archived(lane, &folders.user_dir(lane, candidate))
                 || migrated.contains(candidate)
-                || (store_active && (folders.data.join("agents").join(candidate).exists() || folders.data.join("bots").join(candidate).exists()))
+                || (store_active
+                    && (easyhub_fsio::exists(lane, folders.data.join("agents").join(candidate)).unwrap_or(false)
+                        || easyhub_fsio::exists(lane, folders.data.join("bots").join(candidate)).unwrap_or(false)))
         })
     } else {
         given
@@ -306,7 +308,7 @@ pub(super) fn plan_save(folders: &Folders, lane: &Lane, payload: &Map<String, Va
         name,
         description: one_line(payload.get("description")),
         current,
-        user_has_file: user_dir.join("AGENT.md").exists(),
+        user_has_file: easyhub_fsio::exists(lane, user_dir.join("AGENT.md")).unwrap_or(false),
         user_dir,
         store_active,
         migrated: migrated.contains(&id),
@@ -345,41 +347,46 @@ pub(super) fn save_files(
         _ => String::new(),
     })
     .to_owned();
-    if purge_pending(&plan.user_dir) {
+    if purge_pending(lane, &plan.user_dir) {
         return Err(format!("agent \"{id}\" is being deleted for good; its id cannot be reused until that finishes"));
     }
     // Opt-in: without `expectedRevision` the last write wins.
     if let Some(expected) = payload.get("expectedRevision") {
         let source = if plan.user_has_file { plan.user_dir.clone() } else { folders.shipped_dir(id) };
-        if easyhub_core_config::workflow::ids::js_string(expected) != revision(&source) {
+        if easyhub_core_config::workflow::ids::js_string(expected) != revision(lane, &source) {
             return Err(format!("AGENT_DEFINITION_CONFLICT: agent \"{id}\" changed since it was loaded"));
         }
     }
     let existed = plan.current.is_some();
-    let reclaimed = !existed && is_archived(&plan.user_dir);
+    let reclaimed = !existed && is_archived(lane, &plan.user_dir);
     let kind = requested_kind(payload, existed)?;
     let name = if plan.name.is_empty() { id.clone() } else { plan.name.clone() };
     let shipped = folders.shipped_dir(id);
-    let mut manifest = hidden_manifest(if plan.user_has_file { read_manifest_for_update(lane, &plan.user_dir)? } else { manifest_of(&shipped) });
+    let mut manifest = hidden_manifest(if plan.user_has_file { read_manifest_for_update(lane, &plan.user_dir)? } else { manifest_of(lane, &shipped) });
     let data = &folders.data;
     let store_bot = !existed && kind.as_deref() == Some("bot") && plan.store_active;
     if !existed && plan.store_active {
-        let taken = if store_bot { data.join("agents").join(id).exists() } else { data.join("bots").join(id).exists() || plan.migrated };
+        let taken = if store_bot {
+            easyhub_fsio::exists(lane, data.join("agents").join(id)).unwrap_or(false)
+        } else {
+            easyhub_fsio::exists(lane, data.join("bots").join(id)).unwrap_or(false) || plan.migrated
+        };
         if taken {
             return Err(format!("agent id \"{id}\" is already in use; pick another name"));
         }
     }
     let dir = if store_bot { data.join("bots").join(id) } else { plan.user_dir.clone() };
     let in_store = dir == data.join("bots").join(id);
-    let update = apply_manifest_edits(&mut manifest, payload, &dir, no_widen)?;
+    let update = apply_manifest_edits(lane, &mut manifest, payload, &dir, no_widen)?;
     // PERSONA.md: written when given and non-empty, removed when given empty, untouched when absent.
     let persona =
         payload.get("persona").map(|value| easyhub_js::js_trim(&if value.is_null() { String::new() } else { easyhub_js::value_to_string(value) }).to_owned());
     let definition = Definition { name: name.clone(), description: plan.description.clone(), body: body.clone(), fields: Vec::new() };
     let absorbed = !in_store
         && persona.as_deref().is_none_or(str::is_empty)
-        && stable_json(&manifest) == stable_json(&hidden_manifest(manifest_of(&shipped)))
+        && stable_json(&manifest) == stable_json(&hidden_manifest(manifest_of(lane, &shipped)))
         && absorb_kind_equal_to_shipped(
+            lane,
             &folders.shipped,
             data,
             &ShippedKind { dir: "agents", entry: "AGENT.md", files: &["AGENT.md", "agent.json"] },
@@ -395,7 +402,7 @@ pub(super) fn save_files(
         }
         write_agent_files(lane, &dir, &definition, &extra, &manifest)?;
         match persona.as_deref() {
-            Some("") => remove_file(&dir.join(PERSONA_FILE)),
+            Some("") => remove_file(lane, &dir.join(PERSONA_FILE)),
             Some(text) => write_text(lane, &dir.join(PERSONA_FILE), &format!("{text}\n"), &definition_write())?,
             None => {}
         }
@@ -418,7 +425,7 @@ fn write_agent_files(
     if !definition.description.is_empty() {
         meta.push(("description".into(), Value::String(definition.description.clone())));
     }
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    easyhub_fsio::create_dir_all(lane, dir).map_err(|error| error.to_string())?;
     let mut front = meta.clone();
     for (key, value) in extra {
         match front.iter_mut().find(|(k, _)| k == key) {
@@ -437,22 +444,23 @@ fn write_agent_files(
     }
     let json: Map<String, Value> = easyhub_js::js_object_keys(&json).into_iter().map(|key| (key.clone(), json[key].clone())).collect();
     write_manifest(lane, &dir.join("agent.json"), &json)?;
-    remove_file(&dir.join(PURGING_MARKER));
-    remove_file(&dir.join(DELETED_MARKER));
-    remove_file(&dir.join(ARCHIVED_AGENT_FILE));
+    remove_file(lane, &dir.join(PURGING_MARKER));
+    remove_file(lane, &dir.join(DELETED_MARKER));
+    remove_file(lane, &dir.join(ARCHIVED_AGENT_FILE));
     Ok(())
 }
 
 /// `applyManifestEdits`: a save's avatar and connectors applied to `manifest`; the avatar update
 /// (its image writes) when the save gives one.
 fn apply_manifest_edits(
+    proof: &impl easyhub_fsio::ReadProof,
     manifest: &mut Map<String, Value>,
     payload: &Map<String, Value>,
     dir: &Path,
     no_widen: Option<Option<&ApprovedToolChange>>,
 ) -> Result<Option<AvatarUpdate>, String> {
     // New custom images arrive as checked bytes, stored under content hashes.
-    let update = payload.get("avatar").map(|value| avatar_update(value, dir)).transpose()?;
+    let update = payload.get("avatar").map(|value| avatar_update(proof, value, dir)).transpose()?;
     match update.as_ref() {
         Some(AvatarUpdate { avatar: Some(avatar), .. }) => {
             manifest.insert("avatar".into(), avatar.clone());
@@ -499,19 +507,19 @@ pub(super) fn sync_avatar_files_coded(lane: &InLane<DurabilityIo>, dir: &Path, a
             keep.insert(state_path(&poster_file(file)));
         }
     }
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    if let Ok(entries) = easyhub_fsio::read_dir(lane, dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if is_image_file(&name) && !keep.contains(&name) {
-                remove_file(&entry.path());
+                remove_file(lane, &entry.path());
             }
         }
     }
-    if let Ok(entries) = std::fs::read_dir(dir.join("avatar")) {
+    if let Ok(entries) = easyhub_fsio::read_dir(lane, dir.join("avatar")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !keep.contains(&format!("avatar/{name}")) {
-                remove_file(&entry.path());
+                remove_file(lane, &entry.path());
             }
         }
     }
@@ -550,25 +558,25 @@ pub(super) fn plan_delete(folders: &Folders, lane: &Lane, agent_id: &str) -> Res
 pub(super) fn delete_files(lane: &InLane<DurabilityIo>, plan: &LifecyclePlan) -> Result<(), String> {
     let dir = &plan.dir;
     if is_fixed(&plan.id) {
-        return match std::fs::remove_dir_all(dir) {
+        return match easyhub_fsio::remove_dir_all(lane, dir) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
             _ => Ok(()),
         };
     }
     let agent_file = dir.join("AGENT.md");
     let agent_archive = dir.join(ARCHIVED_AGENT_FILE);
-    if agent_file.exists() && agent_archive.exists() {
+    if easyhub_fsio::exists(lane, &agent_file).unwrap_or(false) && easyhub_fsio::exists(lane, &agent_archive).unwrap_or(false) {
         return Err(format!("agent \"{}\" cannot be deleted: {} already exists; move or remove it first", plan.id, agent_archive.display()));
     }
-    let entry = archivable_entry(dir, &entry_path(dir, &manifest_of(dir)));
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let entry = archivable_entry(lane, dir, &entry_path(dir, &manifest_of(lane, dir)));
+    easyhub_fsio::create_dir_all(lane, dir).map_err(|error| error.to_string())?;
     // A stray purge marker goes before any rename.
-    remove_file(&dir.join(PURGING_MARKER));
-    if agent_file.exists() {
-        std::fs::rename(&agent_file, &agent_archive).map_err(|error| error.to_string())?;
+    remove_file(lane, &dir.join(PURGING_MARKER));
+    if easyhub_fsio::exists(lane, &agent_file).unwrap_or(false) {
+        easyhub_fsio::rename(lane, &agent_file, &agent_archive).map_err(|error| error.to_string())?;
     }
-    if entry != agent_file && entry.exists() && !archived_entry(&entry).exists() {
-        std::fs::rename(&entry, archived_entry(&entry)).map_err(|error| error.to_string())?;
+    if entry != agent_file && easyhub_fsio::exists(lane, &entry).unwrap_or(false) && !easyhub_fsio::exists(lane, archived_entry(&entry)).unwrap_or(false) {
+        easyhub_fsio::rename(lane, &entry, archived_entry(&entry)).map_err(|error| error.to_string())?;
     }
     write_text(lane, &dir.join(DELETED_MARKER), "deleted\n", &state::Opts::default())
 }
@@ -580,37 +588,37 @@ pub(super) fn plan_restore(folders: &Folders, lane: &Lane, agent_id: &str) -> Re
         return Err(format!("unknown agent \"{agent_id}\""));
     }
     let dir = folders.user_dir(lane, &id);
-    if !is_archived(&dir) {
+    if !is_archived(lane, &dir) {
         return Err(format!("agent \"{id}\" is not deleted"));
     }
     Ok(LifecyclePlan { dir, shipped: folders.shipped_dir(&id), id })
 }
 
 /// `restoreUnlocked`'s file half: the archived files moved back, the tombstone gone.
-pub(super) fn restore_files(plan: &LifecyclePlan) -> Result<(), String> {
+pub(super) fn restore_files(lane: &InLane<DurabilityIo>, plan: &LifecyclePlan) -> Result<(), String> {
     let (id, dir) = (&plan.id, &plan.dir);
     // Its routines may already be gone: only the purge can finish.
-    if dir.join(PURGING_MARKER).exists() {
+    if easyhub_fsio::exists(lane, dir.join(PURGING_MARKER)).unwrap_or(false) {
         return Err(format!("agent \"{id}\" is being deleted for good and cannot be restored; delete it again to finish"));
     }
     let agent_file = dir.join("AGENT.md");
-    let entry = archivable_entry(dir, &entry_path(dir, &manifest_of(dir)));
+    let entry = archivable_entry(lane, dir, &entry_path(dir, &manifest_of(lane, dir)));
     let mut moves = vec![(dir.join(ARCHIVED_AGENT_FILE), agent_file.clone())];
     if entry != agent_file {
         moves.push((archived_entry(&entry), entry));
     }
-    let kept: Vec<&(PathBuf, PathBuf)> = moves.iter().filter(|(from, _)| from.exists()).collect();
-    if kept.is_empty() && !plan.shipped.join("AGENT.md").exists() {
+    let kept: Vec<&(PathBuf, PathBuf)> = moves.iter().filter(|(from, _)| easyhub_fsio::exists(lane, from).unwrap_or(false)).collect();
+    if kept.is_empty() && !easyhub_fsio::exists(lane, plan.shipped.join("AGENT.md")).unwrap_or(false) {
         return Err(format!("agent \"{id}\" was deleted before deleted agents were kept, so it cannot be restored"));
     }
-    let free: Vec<&&(PathBuf, PathBuf)> = kept.iter().filter(|(_, to)| !to.exists()).collect();
+    let free: Vec<&&(PathBuf, PathBuf)> = kept.iter().filter(|(_, to)| !easyhub_fsio::exists(lane, to).unwrap_or(false)).collect();
     if !kept.is_empty() && free.is_empty() {
         return Err(format!("agent \"{id}\" cannot be restored: {} already exists; move or remove it first", kept[0].1.display()));
     }
     for (from, to) in free.into_iter().map(|pair| &**pair) {
-        std::fs::rename(from, to).map_err(|error| error.to_string())?;
+        easyhub_fsio::rename(lane, from, to).map_err(|error| error.to_string())?;
     }
-    remove_file(&dir.join(DELETED_MARKER));
+    remove_file(lane, &dir.join(DELETED_MARKER));
     Ok(())
 }
 
@@ -629,9 +637,9 @@ pub(super) fn plan_purge(folders: &Folders, lane: &Lane, agent_id: &str) -> Resu
 pub(super) fn purge_begin(lane: &InLane<DurabilityIo>, plan: &LifecyclePlan) -> Result<bool, String> {
     let dir = &plan.dir;
     // A marker beside a live definition is only removed.
-    if !purge_pending(dir) {
-        remove_file(&dir.join(PURGING_MARKER));
-        if !is_archived(dir) {
+    if !purge_pending(lane, dir) {
+        remove_file(lane, &dir.join(PURGING_MARKER));
+        if !is_archived(lane, dir) {
             return Ok(false);
         }
     }
@@ -645,13 +653,13 @@ pub(super) fn purge_begin(lane: &InLane<DurabilityIo>, plan: &LifecyclePlan) -> 
 pub(super) fn unfinished_purges(folders: &Folders, lane: &Lane) -> Vec<String> {
     let mut ids = std::collections::BTreeSet::new();
     for root in [folders.data.join("agents"), folders.data.join(BOTS_DIR)] {
-        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        let Ok(entries) = easyhub_fsio::read_dir(lane, root) else { continue };
         for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !entry.file_type(lane).is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
-            if !id.is_empty() && purge_pending(&folders.user_dir(lane, &id)) {
+            if !id.is_empty() && purge_pending(lane, &folders.user_dir(lane, &id)) {
                 ids.insert(id);
             }
         }
@@ -660,8 +668,8 @@ pub(super) fn unfinished_purges(folders: &Folders, lane: &Lane) -> Vec<String> {
 }
 
 /// `purgeFiles`: everything the agent left goes.
-pub(super) fn purge_remove(plan: &LifecyclePlan) -> Result<(), String> {
-    match std::fs::remove_dir_all(&plan.dir) {
+pub(super) fn purge_remove(lane: &InLane<DurabilityIo>, plan: &LifecyclePlan) -> Result<(), String> {
+    match easyhub_fsio::remove_dir_all(lane, &plan.dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),
     }
@@ -670,14 +678,14 @@ pub(super) fn purge_remove(plan: &LifecyclePlan) -> Result<(), String> {
 /// `purgeFiles` for a starter whose packaged copy still resolves: only its tombstone stays, so
 /// the packaged copy stays gone.
 pub(super) fn purge_tombstone(lane: &InLane<DurabilityIo>, plan: &LifecyclePlan) -> Result<(), String> {
-    std::fs::create_dir_all(&plan.dir).map_err(|error| error.to_string())?;
+    easyhub_fsio::create_dir_all(lane, &plan.dir).map_err(|error| error.to_string())?;
     write_text(lane, &plan.dir.join(DELETED_MARKER), "deleted\n", &state::Opts::default())
 }
 
 /// `readAvatarImage(dir, file)`: one state image as a data URL, with its still first frame
 /// (`""` when it has none).
-fn avatar_image(dir: &Path, file: &str) -> Option<Value> {
-    let read = |path: String| std::fs::read(dir.join(path)).ok().and_then(|bytes| shown(&bytes));
+fn avatar_image(proof: &impl easyhub_fsio::ReadProof, dir: &Path, file: &str) -> Option<Value> {
+    let read = |path: String| easyhub_fsio::read(proof, dir.join(path)).ok().and_then(|bytes| shown(&bytes));
     let image = read(state_path(file))?;
     let poster = if image.animated && !is_image_file(file) { read(state_path(&poster_file(file))) } else { None };
     let poster = poster.filter(|poster| poster.still_png).map_or_else(String::new, |poster| poster.url);
@@ -695,15 +703,18 @@ pub(super) fn avatar_images(folders: &Folders, lane: &Lane, agent_id: &str) -> V
     let lead = id == MIXY_AGENT_ID;
     let dir = if lead { folders.identity_dir(lane) } else { folders.user_dir(lane, &id) };
     // An archived agent's face stays readable for its archived chat.
-    let archived = !lead && is_archived(&dir);
-    let avatar =
-        if lead || archived { manifest_of(&dir).get("avatar").and_then(normalize_agent_avatar).unwrap_or(Value::Null) } else { folders.avatar_of(lane, &id) };
+    let archived = !lead && is_archived(lane, &dir);
+    let avatar = if lead || archived {
+        manifest_of(lane, &dir).get("avatar").and_then(normalize_agent_avatar).unwrap_or(Value::Null)
+    } else {
+        folders.avatar_of(lane, &id)
+    };
     if avatar["kind"] != "custom" || (!lead && !archived && !folders.has_user_file(lane, &id)) {
         return Value::Null;
     }
     let mut states = Map::new();
     for (state, file) in avatar["states"].as_object().into_iter().flatten() {
-        if let Some(image) = file.as_str().and_then(|file| avatar_image(&dir, file)) {
+        if let Some(image) = file.as_str().and_then(|file| avatar_image(lane, &dir, file)) {
             states.insert(state.clone(), image);
         }
     }
@@ -733,15 +744,15 @@ pub(super) fn view_id(folders: &Folders, agent_id: &str) -> Result<String, Strin
 }
 
 /// `definitionDirRevision`: a hash of the three files an editor writes.
-fn revision(dir: &Path) -> String {
-    let manifest = manifest_of(dir);
+fn revision(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> String {
+    let manifest = manifest_of(proof, dir);
     let entry = entry_file(&manifest);
     let mut hash = Sha256::new();
     for (name, file) in
         [("agent.json".to_owned(), dir.join("agent.json")), (entry.clone(), entry_path(dir, &manifest)), (PERSONA_FILE.to_owned(), dir.join(PERSONA_FILE))]
     {
         hash.update(format!("{name}\0").as_bytes());
-        match std::fs::read(&file) {
+        match easyhub_fsio::read(proof, &file) {
             Ok(bytes) => hash.update(&bytes),
             Err(_) => hash.update("\u{1}absent".as_bytes()),
         }
@@ -753,13 +764,15 @@ fn revision(dir: &Path) -> String {
 /// The file facts of `getAgentDefinition`.
 pub(super) fn view_facts(folders: &Folders, lane: &Lane, id: &str) -> ViewFacts {
     let user_dir = folders.user_dir(lane, id);
-    let user_override = user_dir.join("AGENT.md").exists();
+    let user_override = easyhub_fsio::exists(lane, user_dir.join("AGENT.md")).unwrap_or(false);
     let source = if user_override { user_dir.clone() } else { folders.shipped_dir(id) };
-    let manifest = manifest_of(&source);
+    let manifest = manifest_of(lane, &source);
     let path = user_override
-        .then(|| entry_path(&user_dir, &manifest_of(&user_dir)))
+        .then(|| entry_path(&user_dir, &manifest_of(lane, &user_dir)))
         .filter(|entry| {
-            let (Ok(real_dir), Ok(real_entry)) = (std::fs::canonicalize(&user_dir), std::fs::canonicalize(entry)) else { return false };
+            let (Ok(real_dir), Ok(real_entry)) = (easyhub_fsio::canonicalize(lane, &user_dir), easyhub_fsio::canonicalize(lane, entry)) else {
+                return false;
+            };
             real_entry.strip_prefix(&real_dir).is_ok_and(|rel| !leaves_folder(rel))
         })
         .map(|entry| entry.to_string_lossy().into_owned());
@@ -767,7 +780,7 @@ pub(super) fn view_facts(folders: &Folders, lane: &Lane, id: &str) -> ViewFacts 
         user_override,
         path,
         avatar: manifest.get("avatar").and_then(normalize_agent_avatar).unwrap_or(Value::Null),
-        persona: read_text_safe(&source.join(PERSONA_FILE)),
-        revision: revision(&source),
+        persona: read_text_safe(lane, &source.join(PERSONA_FILE)),
+        revision: revision(lane, &source),
     }
 }

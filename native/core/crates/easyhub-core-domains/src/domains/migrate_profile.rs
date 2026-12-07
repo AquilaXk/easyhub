@@ -11,8 +11,6 @@
 //! profile may be named again, so a different directory is never read from or deleted in. Only the files [`supplement`]
 //! lists are ever opened. A repeated adopt of the same profile changes nothing.
 
-#![allow(clippy::disallowed_methods, reason = "every file read here is the body of a job of an interactive-io or durability-io lane")]
-
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +40,7 @@ use easyhub_migrate::desktop_profile::desktop_profile_dir_with;
 use easyhub_migrate::desktop_profile::supplement;
 use easyhub_migrate::framework::MigrationRoots;
 use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneTokens;
 use easyhub_store::schema::migration::LATE_MANIFEST_PATH;
@@ -74,8 +73,8 @@ pub struct MigrateProfileService {
     adopting: Arc<Mutex<()>>,
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::read(path) {
+fn read_optional(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match easyhub_fsio::read(proof, path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("{}: {error}", path.display())),
@@ -83,22 +82,22 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// `Some(profile)` when the manifest exists (its profile may be none).
-fn manifest_profile(path: &Path) -> Result<Option<Option<String>>, String> {
-    let Some(bytes) = read_optional(path)? else { return Ok(None) };
+fn manifest_profile(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Result<Option<Option<String>>, String> {
+    let Some(bytes) = read_optional(proof, path)? else { return Ok(None) };
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(Some(manifest.roots.profile))
 }
 
 /// The generation the data dir's profile move is at and the profile it has recorded: the supplement journal's, else the
 /// late manifest's, else the first manifest's.
-fn recorded(data: &Path) -> Result<(u32, Option<String>), String> {
+fn recorded(proof: &impl easyhub_fsio::ReadProof, data: &Path) -> Result<(u32, Option<String>), String> {
     let marker_path = data.join(PROFILE_GEN_PATH);
-    if let Some(bytes) = read_optional(&marker_path)? {
+    if let Some(bytes) = read_optional(proof, &marker_path)? {
         let marker: Marker = serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", marker_path.display()))?;
         return Ok((marker.generation, Some(marker.profile)));
     }
     for relative in [LATE_MANIFEST_PATH, MANIFEST_PATH] {
-        if let Some(profile) = manifest_profile(&data.join(relative))? {
+        if let Some(profile) = manifest_profile(proof, &data.join(relative))? {
             return Ok((FIRST_GENERATION, profile));
         }
     }
@@ -107,39 +106,39 @@ fn recorded(data: &Path) -> Result<(u32, Option<String>), String> {
 
 /// The Electron profile directory the data dir has recorded (the one `migrate/profile/status` answers), if any; a file that
 /// cannot be read counts as none. Reads files: call it inside a lane job (the desktop pet's legacy copy does).
-pub fn recorded_profile_dir(data: &Path) -> Option<PathBuf> {
-    recorded(data).ok().and_then(|(_, profile)| profile).map(PathBuf::from)
+pub fn recorded_profile_dir(proof: &impl easyhub_fsio::ReadProof, data: &Path) -> Option<PathBuf> {
+    recorded(proof, data).ok().and_then(|(_, profile)| profile).map(PathBuf::from)
 }
 
 /// The same directory, spelled alike or resolving to one place.
-fn same_directory(a: &Path, b: &Path) -> bool {
+fn same_directory(proof: &impl easyhub_fsio::ReadProof, a: &Path, b: &Path) -> bool {
     a == b
-        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        || match (easyhub_fsio::canonicalize(proof, a), easyhub_fsio::canonicalize(proof, b)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         }
 }
 
 /// What `status` answers, read from the data dir.
-fn status(data: &Path) -> Result<MigrateProfileStatus, CoreError> {
-    let (generation, profile) = recorded(data).map_err(|error| failed(DOMAIN, error))?;
+fn status(proof: &impl easyhub_fsio::ReadProof, data: &Path) -> Result<MigrateProfileStatus, CoreError> {
+    let (generation, profile) = recorded(proof, data).map_err(|error| failed(DOMAIN, error))?;
     Ok(MigrateProfileStatus { generation, completed_with_profile: profile.is_some(), profile })
 }
 
 /// Validates the named directory against the recorded profile and runs the supplement pass.
-fn adopt(mut roots: MigrationRoots, adopting: &Mutex<()>) -> Result<MigrateProfileAdopted, CoreError> {
+fn adopt(lane: &InLane<DurabilityIo>, mut roots: MigrationRoots, adopting: &Mutex<()>) -> Result<MigrateProfileAdopted, CoreError> {
     // Absolute only; then spelled as the launcher's profile is (`locate`), so the journal records the same form.
     let Some(named) = roots.profile.as_deref().filter(|path| path.is_absolute()).and_then(|path| desktop_profile_dir_with(Some(path), &|_| None)) else {
         return Err(invalid("userData", "an absolute path"));
     };
     roots.profile = Some(named.clone());
-    if !named.is_dir() {
+    if !easyhub_fsio::is_dir(lane, &named) {
         return Err(invalid("userData", "an existing directory"));
     }
     let _one = adopting.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, recorded) = recorded(&roots.data).map_err(|error| failed(DOMAIN, error))?;
+    let (_, recorded) = recorded(lane, &roots.data).map_err(|error| failed(DOMAIN, error))?;
     if let Some(recorded) = recorded
-        && !same_directory(&named, Path::new(&recorded))
+        && !same_directory(lane, &named, Path::new(&recorded))
     {
         return Err(invalid("userData", "the profile directory already recorded for this data directory"));
     }
@@ -165,13 +164,13 @@ impl DomainService for MigrateProfileService {
             "migrate/profile/status" => {
                 let _params: MigrateProfileStatusParams = decode(&req)?;
                 let data = self.data.clone();
-                reply(&on_lane(self.interactive, &req.ctx.cancel, move |_| status(&data)).await??)
+                reply(&on_lane(self.interactive, &req.ctx.cancel, move |lane| status(lane, &data)).await??)
             }
             "migrate/profile/adopt" => {
                 let params: MigrateProfileAdoptParams = decode(&req)?;
                 let roots = MigrationRoots { data: self.data.clone(), home: self.home.clone(), profile: Some(PathBuf::from(params.user_data)) };
                 let adopting = self.adopting.clone();
-                let outcome = on_lane_wait(self.durability, &req.ctx.cancel, move |_| adopt(roots, &adopting)).await??;
+                let outcome = on_lane_wait(self.durability, &req.ctx.cancel, move |lane| adopt(lane, roots, &adopting)).await??;
                 self.config.adopt_legacy_markdown_view(self.user_data.clone()).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
                 reply(&outcome)
             }

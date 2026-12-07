@@ -78,7 +78,7 @@ fn refusal(error: CoreError) -> (Option<String>, String) {
 #[test]
 fn removing_a_directory_is_refused_as_node_refuses_it() {
     let dir = tempfile::tempdir().unwrap();
-    let failure = easyhub_core_base::support::remove_file_forced(dir.path()).unwrap_err();
+    let failure = easyhub_core_base::support::remove_file_forced(&easyhub_fsio::Unlaned, dir.path()).unwrap_err();
     let (code, message) = refusal(easyhub_core_base::support::io_failure("instructions", &failure));
     assert_eq!(code.as_deref(), Some("ERR_FS_EISDIR"));
     assert_eq!(message, format!("Path is a directory: rm returned EISDIR (is a directory) {}", dir.path().display()));

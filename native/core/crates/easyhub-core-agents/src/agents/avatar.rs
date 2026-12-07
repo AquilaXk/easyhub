@@ -1,7 +1,6 @@
 //! `normalizeAgentAvatar` (`runtime/shared/agent-avatar.mjs`): a stored avatar as the app
 //! understands it, and the checking of a save's `avatar` (uploads as data URLs, content-hash file
 //! names). The functions run inside the editor's lane jobs.
-#![allow(clippy::disallowed_methods, reason = "lane job bodies: the service runs these functions on io lanes")]
 
 use serde_json::Map;
 use serde_json::Value;
@@ -288,7 +287,7 @@ fn stage_state_images(requested: &Value, writes: &mut Vec<ImageWrite>) -> Result
     Ok(states)
 }
 
-pub(super) fn avatar_update(value: &Value, dir: &std::path::Path) -> Result<AvatarUpdate, String> {
+pub(super) fn avatar_update(proof: &impl easyhub_fsio::ReadProof, value: &Value, dir: &std::path::Path) -> Result<AvatarUpdate, String> {
     if value.is_null() {
         return Ok(AvatarUpdate { avatar: None, writes: Vec::new() });
     }
@@ -309,7 +308,7 @@ pub(super) fn avatar_update(value: &Value, dir: &std::path::Path) -> Result<Avat
     if avatar["kind"] == "custom" {
         for file in avatar["states"].as_object().into_iter().flatten().filter_map(|(_, f)| f.as_str()) {
             let path = state_path(file);
-            if !writes.iter().any(|w| w.path == path) && !dir.join(&path).exists() {
+            if !writes.iter().any(|w| w.path == path) && !easyhub_fsio::exists(proof, dir.join(&path)).unwrap_or(false) {
                 return Err("agent avatar image was not found".into());
             }
         }

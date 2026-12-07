@@ -18,6 +18,7 @@ libc = { workspace = true }
 easyhub-ai = { workspace = true }
 easyhub-app-protocol = { workspace = true }
 easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-ledger = { workspace = true }
 easyhub-protocol = { workspace = true }
@@ -37,6 +38,7 @@ easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 test-support = ["easyhub-rt/test-support"]
 
 [dev-dependencies]
+easyhub-testkit = { workspace = true }
 tempfile = { workspace = true }
 easyhub-core-api = { workspace = true, features = ["mock"] }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }

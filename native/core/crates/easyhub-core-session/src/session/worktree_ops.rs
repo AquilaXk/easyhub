@@ -9,6 +9,7 @@ use std::sync::Arc;
 use easyhub_protocol::DomainErrorDetail;
 use easyhub_rt::CancellationToken;
 use easyhub_scm::error::ScmFailure;
+use easyhub_scm::repo::in_lane;
 use easyhub_scm::repo::on_lane;
 use easyhub_scm::worktree::errors;
 use easyhub_scm::worktree::manager::CreateRequest;
@@ -72,16 +73,22 @@ impl Ops {
         on_lane(self.wt.scm().lane, cancel, job).await
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job body")]
-    pub async fn exists(&self, path: &str, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
-        let path = PathBuf::from(path);
-        self.on_disk(cancel, move || path.exists()).await
+    pub async fn in_disk<R: Send + 'static>(
+        &self,
+        cancel: &CancellationToken,
+        job: impl FnOnce(&easyhub_rt::InLane<easyhub_rt::MaintenanceIo>) -> R + Send + 'static,
+    ) -> Result<R, ScmFailure> {
+        in_lane(self.wt.scm().lane, cancel, job).await
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job body")]
+    pub async fn exists(&self, path: &str, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        let path = PathBuf::from(path);
+        self.in_disk(cancel, move |lane| easyhub_fsio::exists(lane, &path).unwrap_or(false)).await
+    }
+
     pub async fn make_dir(&self, path: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let path = PathBuf::from(path);
-        self.on_disk(cancel, move || std::fs::create_dir_all(path)).await??;
+        self.in_disk(cancel, move |lane| easyhub_fsio::create_dir_all(lane, path)).await??;
         Ok(())
     }
 

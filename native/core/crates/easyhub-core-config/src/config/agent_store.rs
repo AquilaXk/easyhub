@@ -37,7 +37,6 @@ impl AgentConfigStore for Config {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "tests seed and read the config file on the test thread")]
 mod tests {
     use std::sync::Arc;
 
@@ -50,7 +49,7 @@ mod tests {
 
     async fn open(dir: &tempfile::TempDir) -> (Config, std::path::PathBuf) {
         let path = dir.path().join("easyhub-config.json");
-        std::fs::write(&path, br#"{"agent":{"worktree":{"a":1},"autoClear":{"x":1}},"other":true}"#).unwrap();
+        easyhub_testkit::write(&path, br#"{"agent":{"worktree":{"a":1},"autoClear":{"x":1}},"other":true}"#);
         let tokens = easyhub_rt::testing::tokens();
         let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
         let (config, _) = Config::open(path.clone(), Arc::new(MockStatePublisher::default()), lanes).await.unwrap();
@@ -70,7 +69,7 @@ mod tests {
         let agent = AgentConfigStore::agent(&config);
         assert_eq!(agent["autoClear"], json!({ "y": 2 }));
         assert_eq!(agent["worktree"], json!({ "a": 1 }));
-        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let stored: Value = serde_json::from_slice(&easyhub_testkit::read(&path)).unwrap();
         assert_eq!(stored["other"], json!(true));
         // `seedChanges`: the first write seeds the install markers the stored section lacks (a fresh profile's empty set).
         assert_eq!(stored["agent"]["builtins"], json!({}));

@@ -15,6 +15,7 @@ write-queue-hook = []
 easyhub-protocol = { workspace = true }
 easyhub-app-protocol = { workspace = true }
 easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-workspace = { workspace = true }

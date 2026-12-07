@@ -34,6 +34,7 @@ easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-protocol = { workspace = true }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
 easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
 
 [[bin]]
 name = "graph_host_fixture"

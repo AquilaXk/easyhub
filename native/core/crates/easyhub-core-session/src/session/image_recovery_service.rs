@@ -116,11 +116,20 @@ impl ImageRecoveryService {
         };
         let changed = change.is_some();
         let (dir, session) = (self.data_dir.clone(), thread.as_str().to_owned());
-        let overlay = easyhub_core_base::support::on_lane_wait(self.directory.deps().lanes.io, &easyhub_rt::CancellationToken::new(), move |_| match change {
-            Some((action, history)) => apply(&dir, &session, &history, action),
-            None => super::image_overlay_store::load(&dir, &session),
-        })
-        .await
+        let overlay = match change {
+            Some((action, history)) => {
+                easyhub_core_base::support::on_lane_wait(self.directory.deps().lanes.durability, &easyhub_rt::CancellationToken::new(), move |lane| {
+                    apply(lane, &dir, &session, &history, action)
+                })
+                .await
+            }
+            None => {
+                easyhub_core_base::support::on_lane_wait(self.directory.deps().lanes.io, &easyhub_rt::CancellationToken::new(), move |lane| {
+                    super::image_overlay_store::load(lane, &dir, &session)
+                })
+                .await
+            }
+        }
         .map_err(|_| failed("session", "The image choice could not be applied. Try again."))?;
         let mut answer = match overlay {
             Ok(overlay) => state_json(&overlay),

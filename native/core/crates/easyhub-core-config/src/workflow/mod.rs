@@ -237,7 +237,7 @@ impl WorkflowConfig {
     async fn get_pack(&self, req: &CoreRequest) -> Result<Reply, CoreError> {
         let params: easyhub_app_protocol::v2::params::ConfigGetWorkflowPackParams = decode(req)?;
         let paths = self.paths.clone();
-        let view = on_lane_wait(self.interactive, &req.ctx.cancel, move |_| pack::get_pack(&paths, &params.workflow_id)).await??;
+        let view = on_lane_wait(self.interactive, &req.ctx.cancel, move |lane| pack::get_pack(lane, &paths, &params.workflow_id)).await??;
         Ok(Reply::Value(view))
     }
 
@@ -253,7 +253,7 @@ impl WorkflowConfig {
                 move || async move { on_lane(durability, &cancel, move |lane| pack::save_pack(lane, &paths, &payload, &*now)).await? },
                 move || async move {
                     let id = ids::clean(replay_payload.get("id"));
-                    on_lane_wait(interactive, &replay_cancel, move |_| pack::get_pack(&replay_paths, &id)).await?
+                    on_lane_wait(interactive, &replay_cancel, move |lane| pack::get_pack(lane, &replay_paths, &id)).await?
                 },
             )
             .await
@@ -270,8 +270,8 @@ impl WorkflowConfig {
                 None,
                 move || async move { on_lane(durability, &cancel, move |lane| pack::create_pack(lane, &paths, &payload, &*now)).await? },
                 move || async move {
-                    on_lane_wait(interactive, &replay_cancel, move |_| match pack::created_id(&replay_paths, &replay_payload) {
-                        Some(id) => pack::get_pack(&replay_paths, &id),
+                    on_lane_wait(interactive, &replay_cancel, move |lane| match pack::created_id(lane, &replay_paths, &replay_payload) {
+                        Some(id) => pack::get_pack(lane, &replay_paths, &id),
                         None => Err(failed(DOMAIN, "workflow id must contain letters/numbers (dashes and dots allowed)")),
                     })
                     .await?
@@ -291,7 +291,7 @@ impl WorkflowConfig {
                 req,
                 None,
                 move || async move {
-                    let (id, reverted) = on_lane(durability, &cancel, move |_| pack::delete_pack(&paths, &requested)).await??;
+                    let (id, reverted) = on_lane(durability, &cancel, move |lane| pack::delete_pack(lane, &paths, &requested)).await??;
                     // A fully removed pack must not stay active; Default takes over.
                     let before = self.config.agent();
                     if !reverted && active_workflow_id(&before) == id {
@@ -307,7 +307,7 @@ impl WorkflowConfig {
                     let id = workflow_id(&replay_requested).unwrap_or_default();
                     let reverted = on_lane_wait(interactive, &replay_cancel, {
                         let id = id.clone();
-                        move |_| pack::pack_exists(&replay_paths, &id)
+                        move |lane| pack::pack_exists(lane, &replay_paths, &id)
                     })
                     .await?;
                     Ok(json!({ "id": id, "deleted": true, "revertedToBuiltIn": reverted }))
@@ -368,7 +368,7 @@ impl WorkflowConfig {
     /// `listWorkflows()`: the catalog with the configured workflow marked active.
     pub async fn list_workflows(&self) -> Result<Value, CoreError> {
         let paths = self.paths.clone();
-        let packs = on_lane_wait(self.interactive, &easyhub_rt::CancellationToken::new(), move |_| pack::list_packs(&paths)).await?;
+        let packs = on_lane_wait(self.interactive, &easyhub_rt::CancellationToken::new(), move |lane| pack::list_packs(lane, &paths)).await?;
         let active = ids::active_workflow_id(&self.config.agent());
         let rows = packs.into_iter().map(|listed| {
             let mut row = Map::new();

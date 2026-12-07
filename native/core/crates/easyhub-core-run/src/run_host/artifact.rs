@@ -90,9 +90,8 @@ fn sidecar_names(text: &str) -> Vec<String> {
     names
 }
 
-#[allow(clippy::disallowed_methods, reason = "takes the durability lane's proof: it runs inside a lane job body")]
-fn listed_sidecars(_lane: &InLane<DurabilityIo>, dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+fn listed_sidecars(lane: &InLane<DurabilityIo>, dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = easyhub_fsio::read_dir(lane, dir) else { return Vec::new() };
     entries.flatten().filter(|entry| entry.file_name().to_string_lossy().ends_with(".txt")).map(|entry| entry.path()).collect()
 }
 
@@ -101,7 +100,6 @@ fn listed_sidecars(_lane: &InLane<DurabilityIo>, dir: &Path) -> Vec<PathBuf> {
 static ARCHIVE_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test setup writes and reads fixture files")]
 mod tests {
     use super::*;
 
@@ -122,22 +120,22 @@ mod tests {
         let store = ToolResultArtifacts::new(io(), data.path(), "sess_1/../x");
         let text = "a\nb\nc";
         let preview = store.preview(text).await.unwrap();
-        assert!(!data.path().join("tool-results").exists(), "a preview creates nothing");
+        assert!(!easyhub_testkit::exists(data.path().join("tool-results")), "a preview creates nothing");
         let artifact = store.persist(text).await.unwrap();
         // sha256("a\nb\nc")
         assert_eq!(artifact.sha256, hex(&Sha256::digest(b"a\nb\nc")));
         assert_eq!(artifact.sha256, preview.sha256);
         assert_eq!(artifact.lines, 3);
         let file = data.path().join("tool-results").join("sess_1____x").join(format!("{}.txt", artifact.sha256));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(easyhub_testkit::read_string(&file), text);
         assert_eq!(artifact.display_path, display(&file));
         assert_eq!(artifact.path, file.to_string_lossy());
         // an intact file is reused; a data-free one is replaced; a foreign one refuses
         assert!(store.persist(text).await.is_some());
-        std::fs::write(&file, vec![0u8; text.len()]).unwrap();
+        easyhub_testkit::write(&file, vec![0u8; text.len()]);
         assert!(store.persist(text).await.is_some());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-        std::fs::write(&file, "x\ny\nz").unwrap();
+        assert_eq!(easyhub_testkit::read_string(&file), text);
+        easyhub_testkit::write(&file, "x\ny\nz");
         assert!(store.persist(text).await.is_none());
     }
     #[tokio::test]
@@ -153,21 +151,26 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let store = ToolResultArtifacts::new(io(), data.path(), "sess_p");
         let dir = data.path().join("tool-results/sess_p");
-        std::fs::create_dir_all(&dir).unwrap();
+        easyhub_testkit::create_dir_all(&dir);
         let name = |c: char| format!("{}.txt", c.to_string().repeat(64));
         let (shown, chained, gone, young) = (name('a'), name('b'), name('c'), name('d'));
-        std::fs::write(dir.join(&shown), format!("see {chained}")).unwrap();
-        std::fs::write(dir.join(&chained), "end").unwrap();
-        std::fs::write(dir.join(&gone), "old").unwrap();
-        std::fs::write(dir.join(&young), "new").unwrap();
+        easyhub_testkit::write(dir.join(&shown), format!("see {chained}"));
+        easyhub_testkit::write(dir.join(&chained), "end");
+        easyhub_testkit::write(dir.join(&gone), "old");
+        easyhub_testkit::write(dir.join(&young), "new");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60);
         for file in [&shown, &chained, &gone] {
-            std::fs::File::options().write(true).open(dir.join(file)).unwrap().set_modified(old).unwrap();
+            easyhub_fsio::OpenOptions::new()
+                .write(true)
+                .open(&easyhub_fsio::Unlaned, dir.join(file))
+                .unwrap()
+                .set_modified(&easyhub_fsio::Unlaned, old)
+                .unwrap();
         }
         let haystack = serde_json::json!([{"content": format!("[tool output offloaded: {}]", display(&dir.join(&shown)))}]).to_string();
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         store.prune(store.prune_candidates().await, haystack, std::future::ready(Some(String::new())), now_ms).await;
-        let left: Vec<bool> = [&shown, &chained, &gone, &young].iter().map(|file| dir.join(file).exists()).collect();
+        let left: Vec<bool> = [&shown, &chained, &gone, &young].iter().map(|file| easyhub_testkit::exists(dir.join(file))).collect();
         assert_eq!(left, [true, true, false, true]);
     }
     /// A prune with nothing to delete (every old sidecar named, the unnamed one young) lists the folder and reads no
@@ -177,17 +180,17 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let store = ToolResultArtifacts::new(io(), data.path(), "sess_r");
         let dir = data.path().join("tool-results/sess_r");
-        std::fs::create_dir_all(&dir).unwrap();
+        easyhub_testkit::create_dir_all(&dir);
         let name = |c: char| format!("{}.txt", c.to_string().repeat(64));
         let (archive, young) = (name('a'), name('c'));
-        std::fs::write(dir.join(&archive), "older output is elsewhere").unwrap();
-        std::fs::write(dir.join(&young), "new").unwrap();
+        easyhub_testkit::write(dir.join(&archive), "older output is elsewhere");
+        easyhub_testkit::write(dir.join(&young), "new");
         let aged = |file: &str| {
-            std::fs::File::options()
+            easyhub_fsio::OpenOptions::new()
                 .write(true)
-                .open(dir.join(file))
+                .open(&easyhub_fsio::Unlaned, dir.join(file))
                 .unwrap()
-                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60))
+                .set_modified(&easyhub_fsio::Unlaned, std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60))
                 .unwrap()
         };
         aged(&archive);
@@ -196,10 +199,10 @@ mod tests {
         let reads = || ARCHIVE_READS.lock().unwrap().iter().filter(|path| path.starts_with(&dir)).count();
         let none = || std::future::ready(Some(String::new()));
         store.prune(store.prune_candidates().await, haystack.clone(), none(), now_ms()).await;
-        assert_eq!((reads(), dir.join(&archive).exists(), dir.join(&young).exists()), (0, true, true));
+        assert_eq!((reads(), easyhub_testkit::exists(dir.join(&archive)), easyhub_testkit::exists(dir.join(&young))), (0, true, true));
         aged(&young);
         store.prune(store.prune_candidates().await, haystack, none(), now_ms()).await;
-        assert_eq!((reads(), dir.join(&archive).exists(), dir.join(&young).exists()), (1, true, false));
+        assert_eq!((reads(), easyhub_testkit::exists(dir.join(&archive)), easyhub_testkit::exists(dir.join(&young))), (1, true, false));
     }
     /// The copies of the conversation in other sessions are read only once an old sidecar the session itself does
     /// not keep remains: none while every old one is named and the unnamed one is young. Once it is old they are
@@ -209,17 +212,17 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let store = ToolResultArtifacts::new(io(), data.path(), "sess_c");
         let dir = data.path().join("tool-results/sess_c");
-        std::fs::create_dir_all(&dir).unwrap();
+        easyhub_testkit::create_dir_all(&dir);
         let name = |c: char| format!("{}.txt", c.to_string().repeat(64));
         let (named, young) = (name('a'), name('b'));
-        std::fs::write(dir.join(&named), "named output").unwrap();
-        std::fs::write(dir.join(&young), "young output").unwrap();
+        easyhub_testkit::write(dir.join(&named), "named output");
+        easyhub_testkit::write(dir.join(&young), "young output");
         let aged = |file: &str| {
-            std::fs::File::options()
+            easyhub_fsio::OpenOptions::new()
                 .write(true)
-                .open(dir.join(file))
+                .open(&easyhub_fsio::Unlaned, dir.join(file))
                 .unwrap()
-                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60))
+                .set_modified(&easyhub_fsio::Unlaned, std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60))
                 .unwrap()
         };
         aged(&named);
@@ -233,7 +236,7 @@ mod tests {
                 text
             }
         };
-        let state = || (reads.load(std::sync::atomic::Ordering::SeqCst), dir.join(&named).exists(), dir.join(&young).exists());
+        let state = || (reads.load(std::sync::atomic::Ordering::SeqCst), easyhub_testkit::exists(dir.join(&named)), easyhub_testkit::exists(dir.join(&young)));
         store.prune(store.prune_candidates().await, haystack.clone(), copies(Some(String::new())), now_ms()).await;
         assert_eq!(state(), (0, true, true), "nothing old is left unkept: no copy is read");
         aged(&young);
@@ -252,9 +255,8 @@ pub struct ToolResultArtifacts {
     dir: PathBuf,
     session_ok: bool,
 }
-#[allow(clippy::disallowed_methods, reason = "takes the durability lane's proof: it runs inside a lane job body")]
 fn existing_state(lane: &InLane<DurabilityIo>, path: &Path, sha256: &str, bytes: u64) -> State {
-    let info = match std::fs::symlink_metadata(path) {
+    let info = match easyhub_fsio::symlink_metadata(lane, path) {
         Ok(info) => info,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return State::Absent,
         Err(_) => return State::Foreign,
@@ -307,10 +309,9 @@ fn age_ms(modified: std::time::SystemTime, now_ms: u64) -> Option<u64> {
     Some(now_ms.saturating_sub(modified_ms))
 }
 /// A reused sidecar is young again: its mtime is now.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "takes the durability lane's proof: it runs inside a lane job body")]
-fn touch(_lane: &InLane<DurabilityIo>, path: &Path) {
-    if let Ok(file) = std::fs::File::options().write(true).open(path) {
-        let _ = file.set_modified(std::time::SystemTime::now());
+fn touch(lane: &InLane<DurabilityIo>, path: &Path) {
+    if let Ok(file) = easyhub_fsio::OpenOptions::new().write(true).open(lane, path) {
+        let _ = file.set_modified(lane, std::time::SystemTime::now());
     }
 }
 impl ToolResultArtifacts {
@@ -332,7 +333,7 @@ impl ToolResultArtifacts {
         let Ok(job) = self.io.durability.submit(&CancellationToken::new(), move |lane| {
             let listed = listed_sidecars(lane, &dir);
             match old_at {
-                Some(now_ms) => listed.into_iter().filter(|path| old(path, now_ms)).collect(),
+                Some(now_ms) => listed.into_iter().filter(|path| old(lane, path, now_ms)).collect(),
                 None => listed,
             }
         }) else {
@@ -371,15 +372,17 @@ impl ToolResultArtifacts {
     }
 }
 /// Whether the sidecar at `path` is old enough to be pruned at `now_ms` (inside a durability-lane job).
-#[allow(clippy::disallowed_methods, reason = "called inside durability-lane job bodies")]
-fn old(path: &Path, now_ms: u64) -> bool {
-    std::fs::metadata(path).ok().and_then(|info| info.modified().ok()).and_then(|modified| age_ms(modified, now_ms)).is_some_and(|age| age >= PRUNE_MIN_AGE_MS)
+fn old(lane: &InLane<DurabilityIo>, path: &Path, now_ms: u64) -> bool {
+    easyhub_fsio::metadata(lane, path)
+        .ok()
+        .and_then(|info| info.modified().ok())
+        .and_then(|modified| age_ms(modified, now_ms))
+        .is_some_and(|age| age >= PRUNE_MIN_AGE_MS)
 }
 /// Of `candidates` (this session's own sidecars only), the ones `transcripts` neither names by path or file name
 /// nor names among its sidecar names, and old at `now_ms`, with every sidecar name it names: what only the
 /// archive walk can still keep. Reads no archive; a sidecar's age only once nothing names it.
-#[allow(clippy::disallowed_methods, reason = "takes the durability lane's proof: it runs inside a lane job body")]
-fn unkept(_lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, transcripts: &str, now_ms: u64) -> (Vec<(String, PathBuf)>, Vec<String>) {
+fn unkept(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, transcripts: &str, now_ms: u64) -> (Vec<(String, PathBuf)>, Vec<String>) {
     let candidates =
         candidates.into_iter().filter(|path| path.parent() == Some(dir)).filter_map(|path| Some((path.file_name()?.to_string_lossy().into_owned(), path)));
     let fold = |text: &str| if cfg!(windows) { text.to_lowercase() } else { text.to_owned() };
@@ -394,10 +397,9 @@ fn unkept(_lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, tr
     }
     unreferenced.retain(|(name, _)| !reachable.contains(name));
     // Only an old sidecar can be deleted: without one, the archives are not walked.
-    unreferenced.retain(|(_, path)| old(path, now_ms));
+    unreferenced.retain(|(_, path)| old(lane, path, now_ms));
     (unreferenced, reachable)
 }
-#[allow(clippy::disallowed_methods, reason = "takes the durability lane's proof: it runs inside a lane job body")]
 fn prune_dir(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, transcripts: &str, now_ms: u64) {
     let (mut unreferenced, mut reachable) = unkept(lane, dir, candidates, transcripts, now_ms);
     let mut retain = |reachable: &[String]| {
@@ -412,7 +414,7 @@ fn prune_dir(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, 
         #[cfg(test)]
         ARCHIVE_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(dir.join(&reachable[i]));
         // An unreadable root must not destroy recovery evidence.
-        let Ok(text) = std::fs::read_to_string(dir.join(&reachable[i])) else { return };
+        let Ok(text) = easyhub_fsio::read_to_string(lane, dir.join(&reachable[i])) else { return };
         let mut grew = false;
         for name in sidecar_names(&text) {
             if !reachable.contains(&name) {
@@ -428,10 +430,10 @@ fn prune_dir(lane: &InLane<DurabilityIo>, dir: &Path, candidates: Vec<PathBuf>, 
     let _held = sidecars();
     for (_, path) in unreferenced {
         // Reused since it was listed: a turn holds it now.
-        let still_old = old(&path, now_ms);
+        let still_old = old(lane, &path, now_ms);
         // Best-effort, as Node's `unlink(...).catch(() => {})`: a sidecar that cannot be deleted stays.
         if still_old {
-            let _ = std::fs::remove_file(path);
+            let _ = easyhub_fsio::remove_file(lane, path);
         }
     }
 }

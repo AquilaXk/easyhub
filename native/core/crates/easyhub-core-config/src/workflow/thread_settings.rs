@@ -11,6 +11,7 @@ use easyhub_core_api::service::Admit;
 use easyhub_core_base::support::OpScopes;
 use easyhub_core_base::support::decode;
 use easyhub_core_base::support::failed;
+use easyhub_core_base::support::on_lane_wait;
 use easyhub_core_base::support::wrong_method;
 use serde_json::Map;
 use serde_json::Value;
@@ -80,7 +81,7 @@ impl ThreadSettings {
         let id = wanted_workflow_id(&params.workflow_id);
         let paths = self.workflow.paths.clone();
         let wanted = id.clone();
-        let pack = load_pack(&paths, &wanted).filter(|pack| pack.id == id);
+        let pack = on_lane_wait(self.workflow.interactive, &req.ctx.cancel, move |lane| load_pack(lane, &paths, &wanted)).await?.filter(|pack| pack.id == id);
         let Some(pack) = pack else {
             return Err(failed(DOMAIN, format!("workflow \"{}\" not found", params.workflow_id)));
         };

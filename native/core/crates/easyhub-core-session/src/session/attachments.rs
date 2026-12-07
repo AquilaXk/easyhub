@@ -36,7 +36,6 @@ impl easyhub_core_domains::domains::desktop_residual::AttachmentHost for Desktop
         Some(serde_json::json!({ "items": rows }))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "The corrupt-blob fallback read executes only inside the existing on_lane(self.interactive) closure")]
     async fn attachment_bytes(&self, id: &str) -> Option<Vec<u8>> {
         use easyhub_store::blobs::BlobError;
         let digest = easyhub_store::schema::bounded::Digest::try_from(format!("sha256:{id}")).ok()?;
@@ -45,7 +44,7 @@ impl easyhub_core_domains::domains::desktop_residual::AttachmentHost for Desktop
             match store.read(lane, &digest) {
                 Ok(bytes) => Some(bytes),
                 // A stored file that fails its hash is still handed over as stored: the caller's own integrity check names it `changed`.
-                Err(BlobError::Corrupt { .. }) => std::fs::read(store.path(&digest)).ok(),
+                Err(BlobError::Corrupt { .. }) => easyhub_fsio::read(lane, store.path(&digest)).ok(),
                 Err(_) => None,
             }
         })

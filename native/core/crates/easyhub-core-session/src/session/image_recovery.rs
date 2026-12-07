@@ -97,8 +97,8 @@ impl History {
 /// names must be one of `history`'s, and an undo must have something to undo: otherwise nothing is saved and the action is
 /// [`OverlayError::Unaddressed`]. A damaged overlay file is never overwritten by an edit of it; a new start is the one action
 /// that replaces it, since it makes everything the file said moot.
-pub fn apply(data_dir: &Path, session: &str, history: &History, action: Action) -> Result<ImageOverlay, OverlayError> {
-    let mut overlay = match (&action, load(data_dir, session)) {
+pub fn apply(proof: &impl easyhub_fsio::WriteProof, data_dir: &Path, session: &str, history: &History, action: Action) -> Result<ImageOverlay, OverlayError> {
+    let mut overlay = match (&action, load(proof, data_dir, session)) {
         (_, Ok(overlay)) => overlay,
         (Action::NewBranchWithoutContext { .. }, Err(OverlayError::Unreadable(_))) => ImageOverlay::default(),
         (_, Err(error)) => return Err(error),
@@ -126,7 +126,7 @@ pub fn apply(data_dir: &Path, session: &str, history: &History, action: Action) 
             overlay.undo_new_context();
         }
     }
-    save(data_dir, session, &overlay)?;
+    save(proof, data_dir, session, &overlay)?;
     Ok(overlay)
 }
 
@@ -212,20 +212,22 @@ mod tests {
             Action::NewBranchWithoutContext { from_message: "row-3".into() },
             Action::UndoNewBranch,
         ] {
-            assert_eq!(apply(data.path(), "sess_a", &h, action.clone()), Err(OverlayError::Unaddressed), "{action:?}");
+            assert_eq!(apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &h, action.clone()), Err(OverlayError::Unaddressed), "{action:?}");
         }
         assert!(!data.path().join("image-overlay").join("sess_a.json").exists(), "nothing was saved");
         // A message recorded without an id is addressed by the id it is sent under.
-        let overlay = apply(data.path(), "sess_a", &h, Action::NewBranchWithoutContext { from_message: stable_message_id(None, 3) }).unwrap();
+        let overlay =
+            apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &h, Action::NewBranchWithoutContext { from_message: stable_message_id(None, 3) }).unwrap();
         assert_eq!(overlay.new_context_at(), Some("#3"));
-        assert!(apply(data.path(), "sess_a", &h, Action::ContinueWithout(vec![key("#3", 1)])).is_ok());
+        assert!(apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &h, Action::ContinueWithout(vec![key("#3", 1)])).is_ok());
     }
 
     #[test]
     fn each_action_persists_and_undo_puts_the_original_back_across_a_restart() {
         let data = tempfile::tempdir().unwrap();
-        apply(data.path(), "sess_a", &history(), Action::ContinueWithout(vec![key("m1", 1), key("m2", 0)])).unwrap();
+        apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::ContinueWithout(vec![key("m1", 1), key("m2", 0)])).unwrap();
         apply(
+            &easyhub_fsio::Unlaned,
             data.path(),
             "sess_a",
             &history(),
@@ -233,16 +235,16 @@ mod tests {
         )
         .unwrap();
         // A restart is a fresh load of the file.
-        let overlay = load(data.path(), "sess_a").unwrap();
+        let overlay = load(&easyhub_fsio::Unlaned, data.path(), "sess_a").unwrap();
         assert_eq!(overlay.edits().count(), 3);
         let state = state_json(&overlay);
         assert_eq!(state["edits"][2]["choice"], "replaced");
         assert_eq!(state["edits"][0]["choice"], "continueWithout");
-        let overlay = apply(data.path(), "sess_a", &history(), Action::Undo(vec![key("m1", 1)])).unwrap();
+        let overlay = apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::Undo(vec![key("m1", 1)])).unwrap();
         assert!(overlay.edit(&key("m1", 1)).is_none() && overlay.edit(&key("m2", 0)).is_some());
-        apply(data.path(), "sess_a", &history(), Action::NewBranchWithoutContext { from_message: "m5".into() }).unwrap();
-        assert_eq!(load(data.path(), "sess_a").unwrap().new_context_at(), Some("m5"));
-        let overlay = apply(data.path(), "sess_a", &history(), Action::UndoNewBranch).unwrap();
+        apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::NewBranchWithoutContext { from_message: "m5".into() }).unwrap();
+        assert_eq!(load(&easyhub_fsio::Unlaned, data.path(), "sess_a").unwrap().new_context_at(), Some("m5"));
+        let overlay = apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::UndoNewBranch).unwrap();
         assert_eq!(overlay.new_context_at(), None);
         assert_eq!(overlay.edits().count(), 2, "undoing the branch leaves the image choices as they were");
     }
@@ -250,21 +252,24 @@ mod tests {
     #[test]
     fn a_damaged_overlay_is_not_edited_over_but_a_new_branch_always_works() {
         let data = tempfile::tempdir().unwrap();
-        apply(data.path(), "sess_a", &history(), Action::ContinueWithout(vec![key("m1", 0)])).unwrap();
+        apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::ContinueWithout(vec![key("m1", 0)])).unwrap();
         let path = data.path().join("image-overlay").join("sess_a.json");
         std::fs::write(&path, b"{").unwrap();
         // An edit would lose what the file said; it is refused and the file stays for repair.
-        assert!(matches!(apply(data.path(), "sess_a", &history(), Action::ContinueWithout(vec![key("m2", 0)])), Err(OverlayError::Unreadable(_))));
+        assert!(matches!(
+            apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::ContinueWithout(vec![key("m2", 0)])),
+            Err(OverlayError::Unreadable(_))
+        ));
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
         // A new context makes the old choices moot: the damaged file is replaced and the session can send again.
-        let overlay = apply(data.path(), "sess_a", &history(), Action::NewBranchWithoutContext { from_message: "m5".into() }).unwrap();
+        let overlay = apply(&easyhub_fsio::Unlaned, data.path(), "sess_a", &history(), Action::NewBranchWithoutContext { from_message: "m5".into() }).unwrap();
         assert_eq!(overlay.new_context_at(), Some("m5"));
-        assert!(load(data.path(), "sess_a").is_ok());
+        assert!(load(&easyhub_fsio::Unlaned, data.path(), "sess_a").is_ok());
     }
 
     #[test]
     fn a_session_id_that_cannot_name_a_file_is_refused() {
         let data = tempfile::tempdir().unwrap();
-        assert_eq!(apply(data.path(), "../x", &history(), Action::UndoNewBranch).unwrap_err(), OverlayError::BadSession);
+        assert_eq!(apply(&easyhub_fsio::Unlaned, data.path(), "../x", &history(), Action::UndoNewBranch).unwrap_err(), OverlayError::BadSession);
     }
 }

@@ -7,8 +7,6 @@
 //!
 //! Not ported: the batched blob hashing (`hashBlobs`, `addsReplaceNothing`), which only saves
 //! process spawns; the per-entry path it falls back to produces the same tree and rows.
-// Every std::fs call is behind `ReviewDisk`; the only sync probes are Node's `*Sync` ones.
-#![allow(clippy::disallowed_methods, reason = "Node's canonicalPath is synchronous")]
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -77,14 +75,15 @@ fn plain(path: String) -> String {
 pub(super) fn canonical_path(value: &str) -> String {
     let full = nodepath::resolve_host(&[value]);
     let mut head = full.clone();
-    while !Path::new(&head).exists() {
+    // Genuine non-lane sync boundary: `ReviewWorktrees::canonical_path` mirrors Node's synchronous `canonicalPath`.
+    while !easyhub_fsio::exists(&easyhub_fsio::Unlaned, &head).unwrap_or(false) {
         let parent = nodepath::resolve_host(&[&head, ".."]);
         if parent == head {
             return full;
         }
         head = parent;
     }
-    let Ok(real) = std::fs::canonicalize(&head) else { return full };
+    let Ok(real) = easyhub_fsio::canonicalize(&easyhub_fsio::Unlaned, &head) else { return full };
     let rest = nodepath::relative_host(&head, &full);
     nodepath::resolve_host(&[&plain(real.to_string_lossy().into_owned()), &rest])
 }

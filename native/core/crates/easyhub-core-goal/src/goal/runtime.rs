@@ -650,7 +650,7 @@ impl<'a> Tx<'a> {
     pub fn stored_snapshot(&self) -> Option<Goal> {
         let (goal, expired) = self.inner.snapshot_from(self.slot, self.id, self.read_stored());
         if expired {
-            delete_stored_goal_file(&self.inner.root, self.id);
+            delete_stored_goal_file(self.lane, &self.inner.root, self.id);
         }
         goal
     }

@@ -241,13 +241,16 @@ fn an_attachment_stages_under_the_temp_directory_with_a_previewable_name() {
     assert_eq!(attachment_view_name(&meta("", "text/markdown")), "download.md");
     assert_eq!(attachment_view_name(&meta("  ..name. ", "image/gif")), "name.gif");
     let temp = tempfile::tempdir().unwrap();
-    let path = stage_session_attachment(temp.path(), &meta("spec.pdf", "application/pdf"), b"bytes").unwrap();
+    let path = stage_session_attachment(&easyhub_fsio::Unlaned, temp.path(), &meta("spec.pdf", "application/pdf"), b"bytes").unwrap();
     assert_eq!(path, temp.path().join("easyhub-attachments").join("0123456789abcdef-spec.pdf"));
     assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
     // Staged twice, the file is replaced.
-    stage_session_attachment(temp.path(), &meta("spec.pdf", "application/pdf"), b"again").unwrap();
+    stage_session_attachment(&easyhub_fsio::Unlaned, temp.path(), &meta("spec.pdf", "application/pdf"), b"again").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"again");
-    assert_eq!(stage_session_attachment(Path::new(""), &meta("a", "x/y"), b"").unwrap_err(), "Unable to open file: no temporary directory.");
+    assert_eq!(
+        stage_session_attachment(&easyhub_fsio::Unlaned, Path::new(""), &meta("a", "x/y"), b"").unwrap_err(),
+        "Unable to open file: no temporary directory."
+    );
 }
 
 // workflow-config.ts
@@ -274,13 +277,13 @@ fn only_a_json_object_is_a_settings_record() {
 fn a_jsonc_file_that_is_missing_empty_or_nul_filled_holds_no_settings() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.jsonc");
-    assert_eq!(read_jsonc_file(&file).unwrap(), None);
+    assert_eq!(read_jsonc_file(&easyhub_fsio::Unlaned, &file).unwrap(), None);
     std::fs::write(&file, "").unwrap();
-    assert_eq!(read_jsonc_file(&file).unwrap(), None);
+    assert_eq!(read_jsonc_file(&easyhub_fsio::Unlaned, &file).unwrap(), None);
     std::fs::write(&file, "\0\0 \r\n\0").unwrap();
-    assert_eq!(read_jsonc_file(&file).unwrap(), None);
+    assert_eq!(read_jsonc_file(&easyhub_fsio::Unlaned, &file).unwrap(), None);
     std::fs::write(&file, "[1, 2]").unwrap();
-    assert_eq!(read_jsonc_file(&file).unwrap(), None);
+    assert_eq!(read_jsonc_file(&easyhub_fsio::Unlaned, &file).unwrap(), None);
 }
 
 #[test]
@@ -288,7 +291,7 @@ fn a_jsonc_file_with_an_object_holds_its_settings() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.jsonc");
     std::fs::write(&file, "{ // mine\n \"mode\": \"x\", }").unwrap();
-    assert_eq!(Value::Object(read_jsonc_file(&file).unwrap().unwrap()), json!({ "mode": "x" }));
+    assert_eq!(Value::Object(read_jsonc_file(&easyhub_fsio::Unlaned, &file).unwrap().unwrap()), json!({ "mode": "x" }));
 }
 
 #[test]
@@ -296,8 +299,8 @@ fn a_broken_jsonc_file_or_a_directory_is_a_read_failure() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.jsonc");
     std::fs::write(&file, "{ broken").unwrap();
-    assert!(read_jsonc_file(&file).is_err());
-    assert!(read_jsonc_file(dir.path()).is_err());
+    assert!(read_jsonc_file(&easyhub_fsio::Unlaned, &file).is_err());
+    assert!(read_jsonc_file(&easyhub_fsio::Unlaned, dir.path()).is_err());
 }
 
 // system-fonts.test.mjs

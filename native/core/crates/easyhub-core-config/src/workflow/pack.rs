@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "lane job bodies: the service runs these functions on io lanes")]
-
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -60,8 +58,8 @@ fn none_data(text: &str) -> bool {
 }
 
 /// `readTextSafe`: the trimmed text, empty when unreadable or holding no data.
-pub fn read_text_safe(path: &Path) -> String {
-    match std::fs::read(path) {
+pub fn read_text_safe(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> String {
+    match easyhub_fsio::read(proof, path) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             if none_data(&text) { String::new() } else { js_trim(&text).to_owned() }
@@ -71,8 +69,8 @@ pub fn read_text_safe(path: &Path) -> String {
 }
 
 /// `readFileSync(path, 'utf8')` as the editor's pack reader sees it: the raw text or nothing.
-fn read_raw(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+fn read_raw(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Option<String> {
+    easyhub_fsio::read(proof, path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn frontmatter_pattern() -> &'static JsRegex {
@@ -156,13 +154,13 @@ pub fn workflow_summary(pack: Option<&Pack>, has_agents: bool) -> Map<String, Va
 }
 
 /// `loadWorkflowPack(dir, id)`: the user copy, then the shipped one, then the shipped default.
-pub fn load_pack(paths: &WorkflowPaths, id: &str) -> Option<Pack> {
+pub fn load_pack(proof: &impl easyhub_fsio::ReadProof, paths: &WorkflowPaths, id: &str) -> Option<Pack> {
     let wanted = wanted_workflow_id(id);
     let user = paths.data.join("workflows").join(&wanted).join(ENTRY);
     let shipped = paths.root.join("workflows").join(&wanted).join(ENTRY);
-    parse_pack(&read_text_safe(&user), "user", &wanted).or_else(|| parse_pack(&read_text_safe(&shipped), "built-in", &wanted)).or_else(|| {
+    parse_pack(&read_text_safe(proof, &user), "user", &wanted).or_else(|| parse_pack(&read_text_safe(proof, &shipped), "built-in", &wanted)).or_else(|| {
         let default = paths.root.join("workflows").join(DEFAULT_WORKFLOW_ID).join(ENTRY);
-        parse_pack(&read_text_safe(&default), "built-in", DEFAULT_WORKFLOW_ID)
+        parse_pack(&read_text_safe(proof, &default), "built-in", DEFAULT_WORKFLOW_ID)
     })
 }
 
@@ -175,21 +173,21 @@ pub(crate) struct Listed {
 
 /// `listWorkflowPacks(dir)`: shipped packs, then user packs (a user copy shadows the shipped one),
 /// hidden ones left out, the default pack first and the rest by name.
-pub(crate) fn list_packs(paths: &WorkflowPaths) -> Vec<Listed> {
+pub(crate) fn list_packs(proof: &impl easyhub_fsio::ReadProof, paths: &WorkflowPaths) -> Vec<Listed> {
     let mut found: Vec<Listed> = Vec::new();
     for (root, source) in [(paths.root.join("workflows"), "built-in"), (paths.data.join("workflows"), "user")] {
-        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(&root)
+        let mut names: Vec<std::ffi::OsString> = easyhub_fsio::read_dir(proof, &root)
             .map(|entries| {
-                entries.filter_map(Result::ok).filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.file_name()).collect()
+                entries.filter_map(Result::ok).filter(|entry| entry.file_type(proof).is_ok_and(|kind| kind.is_dir())).map(|entry| entry.file_name()).collect()
             })
             .unwrap_or_default();
         names.sort();
         for name in names {
             let entry = root.join(&name).join(ENTRY);
-            if !entry.exists() {
+            if !easyhub_fsio::exists(proof, &entry).unwrap_or(false) {
                 continue;
             }
-            let text = read_text_safe(&entry);
+            let text = read_text_safe(proof, &entry);
             let (meta, _) = read_document(&text);
             let hidden = js_trim(&meta.get("hidden").map(value_to_string).unwrap_or_default()).to_lowercase() == "true";
             let Some(pack) = parse_pack(&text, source, &name.to_string_lossy()) else { continue };
@@ -209,18 +207,18 @@ pub(crate) fn list_packs(paths: &WorkflowPaths) -> Vec<Listed> {
     found.sort_by(|a, b| weight(a).cmp(&weight(b)).then_with(|| easyhub_js::locale_compare(&a.pack.name, &b.pack.name)));
     found
 }
-pub(crate) fn pack_exists(paths: &WorkflowPaths, id: &str) -> bool {
-    load_pack(paths, id).is_some_and(|pack| pack.id == id)
+pub(crate) fn pack_exists(proof: &impl easyhub_fsio::ReadProof, paths: &WorkflowPaths, id: &str) -> bool {
+    load_pack(proof, paths, id).is_some_and(|pack| pack.id == id)
 }
 
 /// `getWorkflowPack(workflowId)`.
-pub(crate) fn get_pack(paths: &WorkflowPaths, requested: &str) -> Result<Value, CoreError> {
+pub(crate) fn get_pack(proof: &impl easyhub_fsio::ReadProof, paths: &WorkflowPaths, requested: &str) -> Result<Value, CoreError> {
     let Some(id) = workflow_id(requested) else {
         return Err(failed(DOMAIN, format!("unknown workflow \"{requested}\"")));
     };
-    let pack = load_pack(paths, &id).filter(|pack| pack.id == id).ok_or_else(|| failed(DOMAIN, format!("workflow \"{requested}\" not found")))?;
+    let pack = load_pack(proof, paths, &id).filter(|pack| pack.id == id).ok_or_else(|| failed(DOMAIN, format!("workflow \"{requested}\" not found")))?;
     let file = paths.user_dir(&id).join(ENTRY);
-    let user_override = file.exists();
+    let user_override = easyhub_fsio::exists(proof, &file).unwrap_or(false);
     let mut view = json!({
         "id": pack.id,
         "name": pack.name,
@@ -268,7 +266,7 @@ pub(crate) fn save_pack(
     let lock = path_lock(&dir);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let definition = Definition { name: name.clone(), description: description.clone(), body: body.clone(), fields: Vec::new() };
-    if !absorb_equal_to_shipped(paths, &id, &definition, now)? {
+    if !absorb_equal_to_shipped(lane, paths, &id, &definition, now)? {
         let mut meta = vec![("id", id.as_str()), ("name", name.as_str())];
         if !description.is_empty() {
             meta.push(("description", description.as_str()));
@@ -276,7 +274,7 @@ pub(crate) fn save_pack(
         let text = serialize_document(&meta, &body);
         write_atomic(lane, &dir.join(ENTRY), text.as_bytes(), true).map_err(|failure| io_failure(DOMAIN, &failure))?;
     }
-    get_pack(paths, &id)
+    get_pack(lane, paths, &id)
 }
 
 /// `createWorkflow(payload)`.
@@ -295,12 +293,12 @@ pub(crate) fn create_pack(
     let mut next = payload.as_object().cloned().unwrap_or_default();
     let id = match workflow_id_of(property(payload, "id")?) {
         Some(requested) => {
-            if pack_exists(paths, &requested) {
+            if pack_exists(lane, paths, &requested) {
                 return Err(failed(DOMAIN, format!("workflow \"{requested}\" already exists")));
             }
             requested
         }
-        None => available_workflow_id(&workflow_id_from_name(&name), |candidate| pack_exists(paths, candidate)),
+        None => available_workflow_id(&workflow_id_from_name(&name), |candidate| pack_exists(lane, paths, candidate)),
     };
     next.insert("id".into(), Value::String(id));
     next.insert("name".into(), Value::String(name));
@@ -309,7 +307,7 @@ pub(crate) fn create_pack(
 
 /// The id `createWorkflow` gave the pack: the requested one, else the first slug candidate that
 /// holds a user pack of this name.
-pub(crate) fn created_id(paths: &WorkflowPaths, payload: &Value) -> Option<String> {
+pub(crate) fn created_id(proof: &impl easyhub_fsio::ReadProof, paths: &WorkflowPaths, payload: &Value) -> Option<String> {
     let name = one_line(payload.get("name"));
     if let Some(requested) = workflow_id_of(payload.get("id")) {
         return Some(requested);
@@ -317,29 +315,29 @@ pub(crate) fn created_id(paths: &WorkflowPaths, payload: &Value) -> Option<Strin
     let base = workflow_id_from_name(&name);
     let mut candidates = vec![base.clone()];
     candidates.extend((2..).take(64).map(|n| format!("{base}-{n}")));
-    candidates.into_iter().find(|id| load_pack(paths, id).is_some_and(|pack| pack.id == *id && pack.source == "user" && pack.name == name))
+    candidates.into_iter().find(|id| load_pack(proof, paths, id).is_some_and(|pack| pack.id == *id && pack.source == "user" && pack.name == name))
 }
 
 /// The file half of `deleteWorkflow`: removes the user copy; answers whether a shipped pack of
 /// the id shows through.
-pub(crate) fn delete_pack(paths: &WorkflowPaths, requested: &str) -> Result<(String, bool), CoreError> {
+pub(crate) fn delete_pack(lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, paths: &WorkflowPaths, requested: &str) -> Result<(String, bool), CoreError> {
     let Some(id) = workflow_id(requested) else {
         return Err(failed(DOMAIN, format!("unknown workflow \"{requested}\"")));
     };
     let dir = paths.user_dir(&id);
     let lock = path_lock(&dir);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !pack_exists(paths, &id) {
+    if !pack_exists(lane, paths, &id) {
         return Err(failed(DOMAIN, format!("workflow \"{id}\" not found")));
     }
-    if !dir.join(ENTRY).exists() {
+    if !easyhub_fsio::exists(lane, dir.join(ENTRY)).unwrap_or(false) {
         return Err(failed(DOMAIN, format!("workflow \"{id}\" is built-in and cannot be deleted")));
     }
-    match std::fs::remove_dir_all(&dir) {
+    match easyhub_fsio::remove_dir_all(lane, &dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(DOMAIN, error.to_string())),
         _ => {}
     }
-    let reverted = pack_exists(paths, &id);
+    let reverted = pack_exists(lane, paths, &id);
     Ok((id, reverted))
 }
 
@@ -409,8 +407,8 @@ fn definition_hash(definition: &Definition) -> String {
 }
 
 /// `packHashFromDir(dir, entry, id)`: `None` for a pack with no body.
-pub(crate) fn pack_hash_from_dir(dir: &Path, entry: &str, id: &str) -> Option<String> {
-    definition_from_dir(dir, entry, id).map(|definition| definition_hash(&definition))
+pub(crate) fn pack_hash_from_dir(proof: &impl easyhub_fsio::ReadProof, dir: &Path, entry: &str, id: &str) -> Option<String> {
+    definition_from_dir(proof, dir, entry, id).map(|definition| definition_hash(&definition))
 }
 
 fn same_id(value: &Value, id: &str) -> bool {
@@ -418,8 +416,8 @@ fn same_id(value: &Value, id: &str) -> bool {
 }
 
 /// `packDefinitionFromDir(dir, entry, id)`.
-pub(crate) fn definition_from_dir(dir: &Path, entry: &str, id: &str) -> Option<Definition> {
-    let manifest = read_raw(&dir.join("agent.json"))
+pub(crate) fn definition_from_dir(proof: &impl easyhub_fsio::ReadProof, dir: &Path, entry: &str, id: &str) -> Option<Definition> {
+    let manifest = read_raw(proof, &dir.join("agent.json"))
         .filter(|text| !text.is_empty())
         // An agent Node saved with half of an emoji in its name holds `\ud83d`: read as U+FFFD, not as no manifest.
         .and_then(|text| serde_json::from_str::<Value>(&easyhub_js::json_well_formed_str(&text)).ok())
@@ -427,7 +425,7 @@ pub(crate) fn definition_from_dir(dir: &Path, entry: &str, id: &str) -> Option<D
         .unwrap_or_default();
     let named = one_line(manifest.get("entry"));
     let entry_name = if named.is_empty() { entry.to_owned() } else { named };
-    let (meta, body) = read_document(&read_raw(&dir.join(&entry_name)).unwrap_or_default());
+    let (meta, body) = read_document(&read_raw(proof, &dir.join(&entry_name)).unwrap_or_default());
     let body = normalize_text(&body);
     if body.is_empty() {
         return None;
@@ -468,13 +466,20 @@ pub(crate) fn is_stray(name: &str) -> bool {
 /// keeps following the shipped version; an existing copy moves into a backup. `false` means
 /// the caller writes the copy, also when an ordinary copy could not be moved. A copy that is a link (symlink, junction) and
 /// could not be moved is an error instead: the write would land in the tree it points into.
-fn absorb_equal_to_shipped(paths: &WorkflowPaths, id: &str, definition: &Definition, now: &dyn Fn() -> String) -> Result<bool, CoreError> {
+fn absorb_equal_to_shipped(
+    proof: &impl easyhub_fsio::WriteProof,
+    paths: &WorkflowPaths,
+    id: &str,
+    definition: &Definition,
+    now: &dyn Fn() -> String,
+) -> Result<bool, CoreError> {
     let kind = ShippedKind { dir: "workflows", entry: ENTRY, files: &[ENTRY] };
-    absorb_kind_equal_to_shipped(&paths.root, &paths.data, &kind, id, definition, now)
+    absorb_kind_equal_to_shipped(proof, &paths.root, &paths.data, &kind, id, definition, now)
 }
 
 /// [`absorb_equal_to_shipped`] for any kind of definition.
 pub fn absorb_kind_equal_to_shipped(
+    proof: &impl easyhub_fsio::WriteProof,
     root: &Path,
     data: &Path,
     kind: &ShippedKind<'_>,
@@ -482,35 +487,35 @@ pub fn absorb_kind_equal_to_shipped(
     definition: &Definition,
     now: &dyn Fn() -> String,
 ) -> Result<bool, CoreError> {
-    let Some(shipped) = definition_from_dir(&root.join(kind.dir).join(id), kind.entry, id) else {
+    let Some(shipped) = definition_from_dir(proof, &root.join(kind.dir).join(id), kind.entry, id) else {
         return Ok(false);
     };
     if surface_hash(definition) != surface_hash(&shipped) {
         return Ok(false);
     }
     let copy = data.join(kind.dir).join(id);
-    if !copy.exists() {
+    if !easyhub_fsio::exists(proof, &copy).unwrap_or(false) {
         return Ok(true);
     }
-    if !copy.is_dir() {
+    if !easyhub_fsio::is_dir(proof, &copy) {
         return Err(failed(DOMAIN, format!("ENOTDIR: not a directory, scandir '{}'", copy.display())));
     }
-    let entries = std::fs::read_dir(&copy).map_err(|error| failed(DOMAIN, error.to_string()))?;
+    let entries = easyhub_fsio::read_dir(proof, &copy).map_err(|error| failed(DOMAIN, error.to_string()))?;
     for entry in entries {
         let entry = entry.map_err(|error| failed(DOMAIN, error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        let is_file = entry.file_type(proof).is_ok_and(|kind| kind.is_file());
         if !(is_file && (kind.files.contains(&name.as_str()) || name == ".deleted" || is_stray(&name))) {
             return Ok(false);
         }
     }
-    if let Some(existing) = definition_from_dir(&copy, kind.entry, id)
+    if let Some(existing) = definition_from_dir(proof, &copy, kind.entry, id)
         && fields_key(&existing.fields) != fields_key(&shipped.fields)
     {
         return Ok(false);
     }
-    let mut backup = Backup::new(data, now);
-    if std::fs::symlink_metadata(&copy).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    let mut backup = Backup::new(proof, data, now);
+    if easyhub_fsio::symlink_metadata(proof, &copy).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return backup
             .try_move(&copy)
             .map(|()| true)
@@ -525,36 +530,36 @@ pub fn absorb_kind_equal_to_shipped(
 /// stops at any link instead, so nothing of the tree it points into is copied.
 /// A file keeps its source mode, a folder does not (the native copy creates it with the default mode).
 /// The first error stops the copy and whatever was copied stays; a source that cannot be opened leaves no file behind.
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(from)?.is_symlink() {
+fn copy_tree(proof: &impl easyhub_fsio::WriteProof, from: &Path, to: &Path) -> std::io::Result<()> {
+    if easyhub_fsio::symlink_metadata(proof, from)?.is_symlink() {
         #[cfg(unix)]
         {
-            let target = std::fs::read_link(from)?;
-            return std::os::unix::fs::symlink(weakly_canonical(&from.parent().unwrap_or(Path::new("")).join(target)), to);
+            let target = easyhub_fsio::read_link(proof, from)?;
+            return easyhub_fsio::symlink_file(proof, weakly_canonical(proof, &from.parent().unwrap_or(Path::new("")).join(target)), to);
         }
         #[cfg(not(unix))]
         return Err(std::io::Error::other(format!("{} is a link", from.display())));
     }
-    if from.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
+    if easyhub_fsio::is_dir(proof, from) {
+        easyhub_fsio::create_dir_all(proof, to)?;
+        for entry in easyhub_fsio::read_dir(proof, from)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            copy_tree(proof, &entry.path(), &to.join(entry.file_name()))?;
         }
         // A folder is created with the default mode (recorded: `linux-cross-volume-skill-modes` keeps 0755 for a 0711 source).
         return Ok(());
     }
-    let mut source = std::fs::File::open(from)?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    let mut source = easyhub_fsio::File::open(proof, from)?;
+    let mut file = easyhub_fsio::File::options().write(true).create_new(true).open(proof, to)?;
     std::io::copy(&mut source, &mut file)?;
     // A file keeps the mode of its source (recorded: an executable and a 0600 file).
-    file.set_permissions(source.metadata()?.permissions())
+    file.set_permissions(proof, source.metadata(proof)?.permissions())
 }
 
 /// `std::filesystem::weakly_canonical` (what Node's native copy writes for a symbolic link): the longest leading part of the path that
 /// exists is resolved like `canonicalize` (links followed, `..` physical), the rest is appended and normalised lexically.
 #[cfg(unix)]
-fn weakly_canonical(path: &Path) -> PathBuf {
+fn weakly_canonical(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> PathBuf {
     use std::path::Component;
     let parts: Vec<Component<'_>> = path.components().collect();
     let (mut resolved, rest) = (0..=parts.len())
@@ -562,7 +567,7 @@ fn weakly_canonical(path: &Path) -> PathBuf {
         .find_map(|count| {
             let prefix: PathBuf = parts[..count].iter().collect();
             let probe = if prefix.as_os_str().is_empty() { PathBuf::from(".") } else { prefix };
-            std::fs::canonicalize(&probe).ok().map(|resolved| (resolved, count))
+            easyhub_fsio::canonicalize(proof, &probe).ok().map(|resolved| (resolved, count))
         })
         .unwrap_or_else(|| (PathBuf::new(), 0));
     for part in &parts[rest..] {
@@ -579,7 +584,8 @@ fn weakly_canonical(path: &Path) -> PathBuf {
 
 /// `makeBackup(dataDir)`: the lazily claimed `backups/defaults-separation-<time>` folder that moved
 /// entries go into, keeping their data-dir relative path. Nothing is deleted.
-pub(crate) struct Backup<'a> {
+pub(crate) struct Backup<'a, P: easyhub_fsio::WriteProof> {
+    proof: &'a P,
     data: &'a Path,
     now: &'a dyn Fn() -> String,
     root: Option<PathBuf>,
@@ -587,9 +593,9 @@ pub(crate) struct Backup<'a> {
     pub failures: u32,
 }
 
-impl<'a> Backup<'a> {
-    pub fn new(data: &'a Path, now: &'a dyn Fn() -> String) -> Self {
-        Self { data, now, root: None, failures: 0 }
+impl<'a, P: easyhub_fsio::WriteProof> Backup<'a, P> {
+    pub fn new(proof: &'a P, data: &'a Path, now: &'a dyn Fn() -> String) -> Self {
+        Self { proof, data, now, root: None, failures: 0 }
     }
 
     /// `claimRoot`: an existing backup folder is never reused. A `backups` linked to a folder elsewhere (another disk) is
@@ -599,16 +605,16 @@ impl<'a> Backup<'a> {
         let stamp = (self.now)().replace([':', '.'], "-");
         let backups = self.data.join("backups");
         let base = format!("defaults-separation-{stamp}");
-        match std::fs::symlink_metadata(&backups) {
-            Ok(meta) if meta.is_dir() || (meta.file_type().is_symlink() && backups.is_dir()) => {}
+        match easyhub_fsio::symlink_metadata(self.proof, &backups) {
+            Ok(meta) if meta.is_dir() || (meta.file_type().is_symlink() && easyhub_fsio::is_dir(self.proof, &backups)) => {}
             Ok(_) => return Err(std::io::Error::other(format!("{} is not a folder of its own", backups.display()))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(&backups)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => easyhub_fsio::create_dir_all(self.proof, &backups)?,
             Err(error) => return Err(error),
         }
         let mut n = 1;
         loop {
             let candidate = if n == 1 { backups.join(&base) } else { backups.join(format!("{base}-{n}")) };
-            match std::fs::create_dir(&candidate) {
+            match easyhub_fsio::create_dir(self.proof, &candidate) {
                 Ok(()) => return Ok(candidate),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
                 Err(error) => return Err(error),
@@ -623,7 +629,7 @@ impl<'a> Backup<'a> {
 
     /// [`Self::move_target`] with why the move failed.
     pub fn try_move(&mut self, target: &Path) -> std::io::Result<()> {
-        if !target.exists() {
+        if !easyhub_fsio::exists(self.proof, target).unwrap_or(false) {
             return Ok(());
         }
         let attempt = |this: &mut Self| -> std::io::Result<()> {
@@ -639,18 +645,22 @@ impl<'a> Backup<'a> {
             let wanted = root.join(relative);
             let mut dest = wanted.clone();
             let mut suffix = 2;
-            while dest.exists() {
+            while easyhub_fsio::exists(this.proof, &dest).unwrap_or(false) {
                 let mut name = wanted.as_os_str().to_owned();
                 name.push(format!(".{suffix}"));
                 dest = PathBuf::from(name);
                 suffix += 1;
             }
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
+                easyhub_fsio::create_dir_all(this.proof, parent)?;
             }
-            if std::fs::rename(target, &dest).is_err() {
-                copy_tree(target, &dest)?;
-                if target.is_dir() { std::fs::remove_dir_all(target)? } else { std::fs::remove_file(target)? }
+            if easyhub_fsio::rename(this.proof, target, &dest).is_err() {
+                copy_tree(this.proof, target, &dest)?;
+                if easyhub_fsio::is_dir(this.proof, target) {
+                    easyhub_fsio::remove_dir_all(this.proof, target)?
+                } else {
+                    easyhub_fsio::remove_file(this.proof, target)?
+                }
             }
             Ok(())
         };

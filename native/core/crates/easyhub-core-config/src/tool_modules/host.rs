@@ -134,7 +134,7 @@ impl ToolModulesHost for ServicesToolModulesHost {
         let judge = parts.judge.clone();
         let embedder = parts.embedder.clone();
         // The info readers stat and read files.
-        let read = parts.read_lane.submit(&CancellationToken::new(), move |_| {
+        let read = parts.read_lane.submit(&CancellationToken::new(), move |lane| {
             (
                 embedder.map_or_else(
                     || {
@@ -144,7 +144,7 @@ impl ToolModulesHost for ServicesToolModulesHost {
                     |embedder| embedder.info(),
                 ),
                 judge.status(),
-                easyhub_scm::git_launch::git_on_path(None),
+                easyhub_scm::git_launch::git_on_path(lane, None),
             )
         });
         // A full or stopped lane reads as nothing installed; the next tick reads again.

@@ -704,18 +704,16 @@ fn report_session_log(status: &Value) -> Option<Verdict> {
 
 /// Whether a file can really be created in `dir` and removed again (a directory's permission attribute says nothing on
 /// Windows). Once `cancel` fires no file is created.
-pub(crate) fn folder_accepts_a_file(dir: &std::path::Path, cancel: &CancellationToken) -> bool {
-    folder_accepts_a_file_with(dir, cancel, remove_probe)
+pub(crate) fn folder_accepts_a_file(proof: &impl easyhub_fsio::WriteProof, dir: &std::path::Path, cancel: &CancellationToken) -> bool {
+    folder_accepts_a_file_with(proof, dir, cancel, |path| easyhub_fsio::remove_file(proof, path))
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of the interactive-io lane job in `run_check`")]
-fn remove_probe(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::remove_file(path)
-}
-
-// The probe is a create-new write on the interactive lane, which has no write proof to hand to easyhub_fsio: it stays a plain std call.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "body of the interactive-io lane job in `run_check`; that lane has no write proof")]
-fn folder_accepts_a_file_with(dir: &std::path::Path, cancel: &CancellationToken, remove: impl Fn(&std::path::Path) -> std::io::Result<()>) -> bool {
+fn folder_accepts_a_file_with(
+    proof: &impl easyhub_fsio::WriteProof,
+    dir: &std::path::Path,
+    cancel: &CancellationToken,
+    remove: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> bool {
     // Each probe makes a file of its own (exclusive create under a name no other probe uses: this process's id, a counter and the
     // clock), so concurrent checks and a file an earlier probe could not remove never decide this one's answer; a name that is
     // taken anyway is not this probe's file and the next name is tried, until the check itself ends.
@@ -724,7 +722,7 @@ fn folder_accepts_a_file_with(dir: &std::path::Path, cancel: &CancellationToken,
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_nanos());
         let count = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!(".easyhub-doctor-write-probe-{}-{count}-{nanos:x}", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(proof, &path) {
             Ok(file) => {
                 drop(file);
                 return remove(&path).is_ok();
@@ -736,11 +734,10 @@ fn folder_accepts_a_file_with(dir: &std::path::Path, cancel: &CancellationToken,
     false
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of the interactive-io lane job in `run_check`")]
-fn data_folder(dir: &std::path::Path, cancel: &CancellationToken) -> Option<Verdict> {
+fn data_folder(proof: &impl easyhub_fsio::WriteProof, dir: &std::path::Path, cancel: &CancellationToken) -> Option<Verdict> {
     let shown = ("path", dir.to_string_lossy().into_owned());
-    match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() && folder_accepts_a_file(dir, cancel) => verdict(Level::Ok, [phrase_with("writable · {{path}}", [shown])]),
+    match easyhub_fsio::metadata(proof, dir) {
+        Ok(meta) if meta.is_dir() && folder_accepts_a_file(proof, dir, cancel) => verdict(Level::Ok, [phrase_with("writable · {{path}}", [shown])]),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             with_hint(Level::Fail, [phrase_with("not found · {{path}}", [shown])], phrase("create the folder or point EASYHUB_DATA_DIR at an existing one"))
         }
@@ -748,9 +745,8 @@ fn data_folder(dir: &std::path::Path, cancel: &CancellationToken) -> Option<Verd
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of the interactive-io lane job in `run_check`")]
-fn config_file(dir: &std::path::Path) -> Reported {
-    let raw = match std::fs::read_to_string(dir.join("easyhub-config.json")) {
+fn config_file(proof: &impl easyhub_fsio::ReadProof, dir: &std::path::Path) -> Reported {
+    let raw = match easyhub_fsio::read_to_string(proof, dir.join("easyhub-config.json")) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(verdict(Level::Ok, [phrase("easyhub-config.json not created yet · defaults in use")]));
@@ -766,11 +762,10 @@ fn config_file(dir: &std::path::Path) -> Reported {
     })
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of the interactive-io lane job in `run_check`")]
-fn log_files(dir: &std::path::Path) -> Reported {
-    let entries = std::fs::read_dir(dir).map_err(|_| ProbeFailed)?;
+fn log_files(proof: &impl easyhub_fsio::ReadProof, dir: &std::path::Path) -> Reported {
+    let entries = easyhub_fsio::read_dir(proof, dir).map_err(|_| ProbeFailed)?;
     let count =
-        entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().to_string_lossy().ends_with(".log")).count();
+        entries.filter_map(Result::ok).filter(|e| e.file_type(proof).is_ok_and(|t| t.is_file()) && e.file_name().to_string_lossy().ends_with(".log")).count();
     let files = ("files", count.to_string());
     Ok(if count > LOG_FILE_WARN {
         with_hint(
@@ -790,13 +785,19 @@ fn object(probe: Probe) -> Result<Option<Value>, ProbeFailed> {
     Ok(probe?.filter(Value::is_object))
 }
 
+#[derive(Clone, Copy)]
+struct DoctorLanes {
+    interactive: InteractiveIo,
+    durability: easyhub_rt::DurabilityIo,
+}
+
 async fn run_check(
     id: &str,
     thread: Option<&ThreadId>,
     sources: &dyn DoctorSources,
     config: &DoctorConfig,
     cancel: &CancellationToken,
-    interactive: InteractiveIo,
+    lanes: DoctorLanes,
 ) -> Reported {
     match id {
         "easyhub" => Ok(object(sources.update().await)?.and_then(|u| report_update(config.package_version.as_deref(), &u))),
@@ -841,15 +842,15 @@ async fn run_check(
         "data" => {
             let dir = config.data_dir.clone();
             let probe_cancel = cancel.clone();
-            Ok(on_lane(interactive, cancel, move |_| data_folder(&dir, &probe_cancel)).await.map_err(|_| ProbeFailed)?)
+            Ok(on_lane(lanes.durability, cancel, move |lane| data_folder(lane, &dir, &probe_cancel)).await.map_err(|_| ProbeFailed)?)
         }
         "config" => {
             let dir = config.data_dir.clone();
-            on_lane(interactive, cancel, move |_| config_file(&dir)).await.map_err(|_| ProbeFailed)?
+            on_lane(lanes.interactive, cancel, move |lane| config_file(lane, &dir)).await.map_err(|_| ProbeFailed)?
         }
         "logs" => {
             let dir = config.data_dir.clone();
-            on_lane(interactive, cancel, move |_| log_files(&dir)).await.map_err(|_| ProbeFailed)?
+            on_lane(lanes.interactive, cancel, move |lane| log_files(lane, &dir)).await.map_err(|_| ProbeFailed)?
         }
         "sessionLog" => Ok(object(sources.session_log_migration().await)?.and_then(|s| session_log_row(&s))),
         _ => Ok(None),
@@ -904,13 +905,13 @@ async fn doctor_check(
     sources: Arc<dyn DoctorSources>,
     config: Arc<DoctorConfig>,
     cancel: CancellationToken,
-    interactive: InteractiveIo,
+    lanes: DoctorLanes,
 ) -> Value {
     // The check's own token: cancelled when the check ends (its deadline, or the request dropping it), so the lane jobs it
     // queued are dropped and the ones running see it.
     let check_cancel = cancel.child_token();
     let _ends_with_the_check = check_cancel.clone().drop_guard();
-    let work = run_check(id, thread.as_ref(), &*sources, &config, &check_cancel, interactive);
+    let work = run_check(id, thread.as_ref(), &*sources, &config, &check_cancel, lanes);
     let verdict = match easyhub_rt::time::timeout(config.check_timeout, work).await {
         Err(_) => {
             let seconds = (config.check_timeout.as_millis() as f64 / 1000.0).round().to_string();
@@ -953,7 +954,7 @@ pub struct DiagnosticsService {
     sources: Arc<dyn DoctorSources>,
     config: Arc<DoctorConfig>,
     ops: OpScopes,
-    interactive: InteractiveIo,
+    lanes: DoctorLanes,
     running: AtomicBool,
 }
 
@@ -968,7 +969,13 @@ impl Drop for Running<'_> {
 
 impl DiagnosticsService {
     pub fn new(sources: Arc<dyn DoctorSources>, config: DoctorConfig, ops: OpScopes, tokens: &LaneTokens) -> Arc<Self> {
-        Arc::new(Self { sources, config: Arc::new(config), ops, interactive: tokens.interactive_io, running: AtomicBool::new(false) })
+        Arc::new(Self {
+            sources,
+            config: Arc::new(config),
+            ops,
+            lanes: DoctorLanes { interactive: tokens.interactive_io, durability: tokens.durability_io },
+            running: AtomicBool::new(false),
+        })
     }
 
     /// `runDoctorChecks`: every check at once, under one deadline each.
@@ -976,9 +983,9 @@ impl DiagnosticsService {
         let mut set = tokio::task::JoinSet::new();
         for (index, (id, label)) in CHECKS.into_iter().enumerate() {
             let (sources, config, cancel) = (self.sources.clone(), self.config.clone(), cancel.clone());
-            let interactive = self.interactive;
+            let lanes = self.lanes;
             let thread = thread.cloned();
-            set.spawn(async move { (index, doctor_check(id, thread, label, sources, config, cancel, interactive).await) });
+            set.spawn(async move { (index, doctor_check(id, thread, label, sources, config, cancel, lanes).await) });
         }
         let mut rows: Vec<Option<Value>> = vec![None; CHECKS.len()];
         while let Some(done) = set.join_next().await {

@@ -406,12 +406,11 @@ impl MarkRewrites {
             return Err(internal("sensitive-marks", &format!("{failed} session(s) still owe their rewrite (first: {error:?})")));
         }
         let (journal, recovered) = (journal.clone(), std::mem::take(&mut self.recovered));
-        wait(self.threads.maintenance, &never, move |_lane| journal.forget_recovered(recovered)).await?;
+        wait(self.threads.maintenance, &never, move |lane| journal.forget_recovered(lane, recovered)).await?;
         Ok(())
     }
 
     /// One session's steps, each only after the one before it held.
-    #[allow(clippy::disallowed_methods, reason = "the journal's files are written inside its maintenance lane job")]
     async fn settle_one(
         &self,
         marks: &Arc<dyn super::seams::SensitiveMarks>,
@@ -435,11 +434,11 @@ impl MarkRewrites {
             // The log rewritten and the rows rebuilt from it, still withheld.
             let version = threads.rewrite_owed(self.durability, stop, marks, session).await?;
             let (journal, held, owed) = (journal.clone(), session.to_owned(), settles.take());
-            wait(threads.maintenance, &never, move |_lane| {
+            wait(threads.maintenance, &never, move |lane| {
                 if let Some(owed) = owed {
-                    journal.settled(&held, &owed)?;
+                    journal.settled(lane, &held, &owed)?;
                 }
-                journal.applied(&held, version);
+                journal.applied(lane, &held, version);
                 Ok::<(), String>(())
             })
             .await?
@@ -1946,7 +1945,7 @@ impl StoreLog {
         if redaction.seen == version
             && let Some(journal) = &redaction.journal
         {
-            journal.applied(redaction.thread.as_str(), version);
+            journal.applied(lane, redaction.thread.as_str(), version);
         }
         drop(release);
     }
@@ -2160,7 +2159,6 @@ impl StoreThreads {
 
     /// `pick` of the folded header of a stored session's record, read without opening the thread: `threadNotFound` for an
     /// unknown or deleted one.
-    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
     fn with_header<T>(
         &self,
         lane: &InLane<InteractiveIo>,
@@ -2168,7 +2166,7 @@ impl StoreThreads {
         pick: impl FnOnce(&easyhub_store::schema::shared_header::SharedHeader) -> T,
     ) -> Result<T, CoreError> {
         let _gate = self.read_gate(id)?;
-        if !self.dir(id.as_str()).is_dir() {
+        if !easyhub_fsio::is_dir(lane, self.dir(id.as_str())) {
             return Err(Self::not_found(id));
         }
         Ok(pick(&self.open(lane, id)?.fold.header))
@@ -2258,7 +2256,6 @@ impl StoreThreads {
     /// that is not confirmed is tried again after a while, and a boot that runs no discharge (no memory runtime) keeps it.
     /// A session whose rows were deleted is then indexed again; one that cannot be read yet (a fork whose base still owes
     /// its rewrite) stays pending and is tried again at each later release (a restart's backfill finds it unstamped).
-    #[allow(clippy::disallowed_methods, reason = "the journal's file is removed inside its maintenance lane job")]
     pub async fn discharge_search_debt(self: Arc<Self>, copy: Arc<dyn SearchCopy>, stop: easyhub_rt::CancellationToken) {
         use easyhub_core_base::support::on_lane_wait as wait;
         let Some(journal) = self.journal.get().cloned() else { return };
@@ -2285,7 +2282,7 @@ impl StoreThreads {
                 let confirmed = match invalidated {
                     Ok(deleted) => {
                         let (journal, id) = (journal.clone(), session.clone());
-                        wait(self.maintenance, &easyhub_rt::CancellationToken::new(), move |_lane| journal.search_discharged(&id))
+                        wait(self.maintenance, &easyhub_rt::CancellationToken::new(), move |lane| journal.search_discharged(lane, &id))
                             .await
                             .map_err(|error| format!("{error:?}"))
                             .and_then(|discharged| discharged)
@@ -2376,7 +2373,7 @@ impl StoreThreads {
         session_exists: F,
     ) -> Result<MarkRewrites, CoreError>
     where
-        F: Fn(&Path, &str) -> std::io::Result<bool> + Send + 'static,
+        F: Fn(&InLane<MaintenanceIo>, &Path, &str) -> std::io::Result<bool> + Send + 'static,
     {
         let mut owed =
             MarkRewrites { threads: self.clone(), durability, progress: progress.cloned(), owed: std::collections::BTreeMap::new(), recovered: Vec::new() };
@@ -2392,20 +2389,20 @@ impl StoreThreads {
             let journal = journal.clone();
             let sessions_dir = self.sessions.clone();
             let unforgotten = self.purged_unforgotten.clone();
-            wait(self.maintenance, &never, move |_lane| -> std::io::Result<(super::mark_journal::Loaded, std::collections::BTreeSet<String>)> {
-                let mut loaded = journal.load()?;
+            wait(self.maintenance, &never, move |lane| -> std::io::Result<(super::mark_journal::Loaded, std::collections::BTreeSet<String>)> {
+                let mut loaded = journal.load(lane)?;
                 // A deleted session already purged at boot by `SqliteStore::open` (or before a crash after
                 // `index.purge_deleted`) no longer has a session directory on disk; clean its journal entries now.
                 // Non-NotFound metadata errors fail boot recovery conservatively rather than forgetting live marks.
                 let mut missing = Vec::new();
                 for id in journal.referenced_sessions() {
-                    if !session_exists(&sessions_dir, &id)? {
+                    if !session_exists(lane, &sessions_dir, &id)? {
                         missing.push(id);
                     }
                 }
                 let mut failed_missing = std::collections::BTreeSet::new();
                 if !missing.is_empty() {
-                    let outcome = journal.forget_sessions(&missing);
+                    let outcome = journal.forget_sessions(lane, &missing);
                     for (id, error) in outcome.failed {
                         tracing::warn!(thread = %id, "could not prune purged session from sensitive mark journal at open: {error}");
                         failed_missing.insert(id);
@@ -2482,8 +2479,8 @@ impl StoreThreads {
             return Ok(());
         };
         let unforgotten = unforgotten.clone();
-        easyhub_core_base::support::on_lane_wait(lane, &easyhub_rt::CancellationToken::new(), move |_lane| -> Result<(), String> {
-            let outcome = journal.forget_sessions(&pending);
+        easyhub_core_base::support::on_lane_wait(lane, &easyhub_rt::CancellationToken::new(), move |lane| -> Result<(), String> {
+            let outcome = journal.forget_sessions(lane, &pending);
             let failed_ids: std::collections::HashSet<&str> = outcome.failed.iter().map(|(id, _)| id.as_str()).collect();
             {
                 let mut set = unforgotten.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2561,7 +2558,6 @@ impl StoreThreads {
 
     /// One owed session's log rewritten for every value its marks hold, and its rows rebuilt from the rewritten log; again
     /// while a mark arrived meanwhile. The version of the marks it was rewritten for.
-    #[allow(clippy::disallowed_methods, reason = "the session folder is looked up inside the durability lane job")]
     async fn rewrite_owed(
         &self,
         durability: DurabilityIo,
@@ -2587,7 +2583,7 @@ impl StoreThreads {
                 // A retry on this store may find the directory moved away or already redacted,
                 // with the index and old log still owed. Finish that intent before inspecting the log.
                 settle()?;
-                match std::fs::metadata(&dir) {
+                match easyhub_fsio::metadata(lane, &dir) {
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                     Err(e) => return Err(e.to_string()),
@@ -3457,10 +3453,9 @@ impl StoreThreads {
 }
 
 impl ThreadStore for StoreThreads {
-    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
     fn read_head(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<HeadRead, CoreError> {
         let _gate = self.read_gate(id)?;
-        if !self.dir(id.as_str()).is_dir() {
+        if !easyhub_fsio::is_dir(lane, self.dir(id.as_str())) {
             return Err(Self::not_found(id));
         }
         let opened = self.open(lane, id)?;
@@ -4536,13 +4531,12 @@ impl super::seams::CloseIngest for MemoryCloseIngest {
 /// The version of a log and the header members read of it at that version.
 type PickedHeader = (u64, Option<Header>);
 
-#[allow(clippy::disallowed_methods, reason = "runs inside a maintenance lane job at boot")]
-fn session_dir_exists(sessions_dir: &Path, id: &str) -> std::io::Result<bool> {
-    let dir_meta = std::fs::metadata(sessions_dir)?;
+fn session_dir_exists(proof: &impl easyhub_fsio::ReadProof, sessions_dir: &Path, id: &str) -> std::io::Result<bool> {
+    let dir_meta = easyhub_fsio::metadata(proof, sessions_dir)?;
     if !dir_meta.is_dir() {
         return Err(std::io::Error::other(format!("sessions path is not a directory: {}", sessions_dir.display())));
     }
-    match std::fs::metadata(sessions_dir.join(id)) {
+    match easyhub_fsio::metadata(proof, sessions_dir.join(id)) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -4796,7 +4790,7 @@ mod cold_window_tests {
             .await
             .expect("delete solo session");
 
-        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload journal");
+        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload journal");
         assert_eq!(reloaded.carries, vec![("sess_a".to_owned(), "sess_b".to_owned())], "carries collapse around deleted session");
         assert_eq!(reloaded.pending.len(), 2, "solo deleted mark removed; live-origin and shared marks survive");
         let marks: Vec<&super::super::mark_journal::PendingMark> = reloaded.pending.values().collect();
@@ -4842,12 +4836,12 @@ mod cold_window_tests {
 
         // Non-NotFound metadata error (e.g. PermissionDenied) must fail boot recovery and NOT delete marks.
         let err = store
-            .owe_marks_with(tokens.durability_io, None, |_, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unreadable sessions dir")))
+            .owe_marks_with(tokens.durability_io, None, |_, _, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unreadable sessions dir")))
             .await
             .err()
             .expect("metadata error must fail boot recovery");
         assert!(format!("{err:?}").contains("unreadable sessions dir"), "unexpected error: {err:?}");
-        let after = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after permission error");
+        let after = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload after permission error");
         assert_eq!(after.pending.len(), 1, "live session mark must remain durable on metadata error");
         let mark = after.pending.values().next().expect("pending mark");
         assert_eq!(mark.origin, "s-live");
@@ -4877,7 +4871,7 @@ mod cold_window_tests {
         std::fs::remove_dir(data2.path().join("sessions")).expect("remove empty sessions dir");
         std::fs::write(data2.path().join("sessions"), b"not-a-dir").expect("replace sessions dir with file");
         assert!(store2.owe_marks(tokens.durability_io, None).await.is_err(), "non-directory sessions path must fail boot recovery");
-        let after2 = super::super::mark_journal::MarksOnDisk::new(data2.path()).load().expect("reload after not-a-dir");
+        let after2 = super::super::mark_journal::MarksOnDisk::new(data2.path()).load(&easyhub_fsio::Unlaned).expect("reload after not-a-dir");
         assert_eq!(after2.pending.len(), 1, "mark must not be deleted when sessions path is invalid");
     }
 
@@ -4921,7 +4915,7 @@ mod cold_window_tests {
         assert!(sensitive.version("s-recipient") > 0, "surviving recipient must receive the restored mark");
         assert_eq!(sensitive.version("s-origin"), 0, "deleted origin must not be resurrected in memory");
 
-        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload journal");
+        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload journal");
         assert!(reloaded.carries.is_empty(), "deleted origin carry edge should be pruned");
         assert_eq!(reloaded.pending.len(), 1, "mark file must survive for recipient");
         let mark = reloaded.pending.values().next().expect("remaining mark");
@@ -4991,7 +4985,7 @@ mod cold_window_tests {
             "retry set must drain once forget_session succeeds"
         );
 
-        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after retry");
+        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload after retry");
         assert!(reloaded.carries.is_empty(), "deleted origin carry edge cleaned on retry");
         assert_eq!(reloaded.pending.len(), 2, "solo dead mark deleted; both marks for s-live survive");
         for mark in reloaded.pending.values() {
@@ -5144,13 +5138,13 @@ mod cold_window_tests {
         assert!(!index.is_withheld("s-dead-2").await.expect("not withheld s-dead-2"));
         assert!(store.purged_unforgotten.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("s-dead-2"), "s-dead-2 must be enqueued for retry");
         // Boot must NOT have pruned `carries.json` because `pending/` sync for `s-dead-2` failed.
-        let disk_after_boot = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("disk read");
+        let disk_after_boot = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("disk read");
         assert_eq!(disk_after_boot.carries, vec![("s-dead-2".to_owned(), "s-live".to_owned())], "carries.json must remain intact before pending/ sync");
 
         // Retry 1: `pending/` sync fails again -> MUST return Err and MUST NOT prune `carries.json`.
         assert!(store.purge_deleted().await.is_err(), "retry 1 must fail when pending/ sync fails");
         assert_eq!(pending_sync_calls.load(Ordering::SeqCst), 3, "retry 1 must attempt pending/ sync");
-        let disk_after_retry1 = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("disk read 2");
+        let disk_after_retry1 = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("disk read 2");
         assert_eq!(
             disk_after_retry1.carries,
             vec![("s-dead-2".to_owned(), "s-live".to_owned())],
@@ -5167,7 +5161,7 @@ mod cold_window_tests {
         let carries_pos = recorded.iter().position(|e| e == "sensitive").expect("carries parent sync recorded");
         assert!(pending_ok_pos < carries_pos, "pending/ sync must succeed before carries.json is pruned: {recorded:?}");
 
-        let final_disk = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("final reload");
+        let final_disk = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("final reload");
         assert!(final_disk.carries.is_empty());
         assert_eq!(final_disk.pending.len(), 1);
         let mark = final_disk.pending.values().next().expect("surviving mark for s-live");
@@ -5215,7 +5209,7 @@ mod cold_window_tests {
         let owed = store.owe_marks(tokens.durability_io, None).await.expect("owe_marks");
         assert_eq!(owed.owed(), 0, "s-b was already settled before restart");
         owed.run(&easyhub_rt::CancellationToken::new()).await.expect("retire settled boot mark");
-        assert!(super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after boot").pending.is_empty());
+        assert!(super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload after boot").pending.is_empty());
 
         // Later in the same process: s-a marks the same value and carries to s-b, then s-a is forgotten.
         let fill = json!({ "name": "browser", "arguments": { "action": "fill", "sensitive": true, "text": "secret-boot-settled" } });
@@ -5223,7 +5217,7 @@ mod cold_window_tests {
         sensitive.carry("s-a", "s-b");
         store.journal.get().expect("journal").forget_session("s-a").expect("forget s-a");
 
-        let after = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload after forget");
+        let after = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload after forget");
         assert!(after.carries.is_empty());
         assert!(after.pending.is_empty(), "boot-settled s-b must acquire zero synthetic debt when s-a is forgotten");
     }
@@ -5304,7 +5298,7 @@ mod cold_window_tests {
         assert!(sensitive.remember(id_a.as_str(), &[fill("secret-after-purge")]));
         assert_eq!(sensitive.version(id_b.as_str()), 0, "later mark on A must not carry into purged B");
 
-        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload journal");
+        let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload journal");
         assert!(reloaded.carries.is_empty(), "carries.json must not retain A -> B");
         for mark in reloaded.pending.values() {
             assert_ne!(mark.origin, id_b.as_str());
@@ -5380,7 +5374,7 @@ mod cold_window_tests {
             assert!(sensitive.version("s-end") > 0, "surviving s-end must receive transferred mark");
             assert_eq!(sensitive.version("d-0"), 0, "deleted d-0 must not be resurrected");
 
-            let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load().expect("reload");
+            let reloaded = super::super::mark_journal::MarksOnDisk::new(data.path()).load(&easyhub_fsio::Unlaned).expect("reload");
             assert_eq!(reloaded.carries, vec![("s-start".to_owned(), "s-end".to_owned())], "transitive carry edge must collapse across missing chain");
             assert_eq!(reloaded.pending.len(), 1, "solo dead mark must be retired and chain mark preserved");
             let mark = reloaded.pending.values().next().expect("surviving mark");

@@ -137,12 +137,12 @@ fn clear_offloaded(lane: &InLane<MaintenanceIo>, dir: &Path) {
 }
 
 /// `purgeSessionTranscripts`: `<id>.jsonl` and its rotated `.1` under each known cwd's project.
-fn remove_transcripts(_lane: &InLane<MaintenanceIo>, paths: &[PathBuf]) {
+fn remove_transcripts(lane: &InLane<MaintenanceIo>, paths: &[PathBuf]) {
     for path in paths {
         let mut rotated = path.clone().into_os_string();
         rotated.push(".1");
         for target in [path.clone(), PathBuf::from(rotated)] {
-            if let Err(failure) = easyhub_core_base::support::remove_file_forced(&target) {
+            if let Err(failure) = easyhub_core_base::support::remove_file_forced(lane, &target) {
                 tracing::warn!(path = %target.display(), ?failure, "session delete: could not remove the transcript");
             }
         }
@@ -195,8 +195,8 @@ impl FileHooks {
                 return done();
             }
             let path = super::transcript_export::export_path(&data, id);
-            on_lane(lane, move |_| {
-                if let Err(failure) = easyhub_core_base::support::remove_file_forced(&path) {
+            on_lane(lane, move |lane| {
+                if let Err(failure) = easyhub_core_base::support::remove_file_forced(lane, &path) {
                     tracing::warn!(?failure, path = %path.display(), "session delete: could not remove the transcript export");
                 }
             })

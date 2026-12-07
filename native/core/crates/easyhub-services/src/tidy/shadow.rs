@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 use super::catalog::engine_entry;
 use super::process::{Processes, RunOptions, map_limit, which};
@@ -37,11 +37,10 @@ fn npx_cache_root(env: &HashMap<String, String>) -> Option<PathBuf> {
     get("HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).map(|h| h.join(".npm").join("_npx"))
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn npx_cache_bin_dirs(env: &HashMap<String, String>) -> Vec<PathBuf> {
-    let Some(root) = npx_cache_root(env).filter(|r| r.exists()) else { return Vec::new() };
-    let Ok(rd) = std::fs::read_dir(&root) else { return Vec::new() };
-    rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).take(NPX_CACHE_DIRS_MAX).map(|e| e.path().join("node_modules").join(".bin")).collect()
+fn npx_cache_bin_dirs(proof: &impl easyhub_fsio::ReadProof, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let Some(root) = npx_cache_root(env).filter(|r| easyhub_fsio::exists(proof, r).unwrap_or(false)) else { return Vec::new() };
+    let Ok(rd) = easyhub_fsio::read_dir(proof, &root) else { return Vec::new() };
+    rd.flatten().filter(|e| e.file_type(proof).is_ok_and(|t| t.is_dir())).take(NPX_CACHE_DIRS_MAX).map(|e| e.path().join("node_modules").join(".bin")).collect()
 }
 
 fn uses_path(engine: &Resolved, candidate: &str) -> bool {
@@ -55,10 +54,19 @@ struct Candidate {
 
 /// An engine's accepted host names are interchangeable (PSScriptAnalyzer runs under pwsh or
 /// powershell), so when one of them is the binary tidy uses, none of them shadows it.
-fn candidates_for(entry: &super::catalog::EngineEntry, engine: &Resolved, env: &HashMap<String, String>, npx_dirs: &[PathBuf]) -> Vec<Candidate> {
+fn candidates_for(
+    proof: &impl easyhub_fsio::ReadProof,
+    entry: &super::catalog::EngineEntry,
+    engine: &Resolved,
+    env: &HashMap<String, String>,
+    npx_dirs: &[PathBuf],
+) -> Vec<Candidate> {
     let mut found = Vec::new();
-    let host_hits: Vec<String> =
-        std::iter::once(&entry.bin).chain(entry.alt_bins.iter()).filter_map(|n| which(n, Some(env), None)).map(|p| p.to_string_lossy().into_owned()).collect();
+    let host_hits: Vec<String> = std::iter::once(&entry.bin)
+        .chain(entry.alt_bins.iter())
+        .filter_map(|n| which(proof, n, Some(env), None))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let used_on_path = host_hits.iter().any(|h| uses_path(engine, h));
     if !used_on_path && let Some(first) = host_hits.first() {
         found.push(Candidate { via: "path", path: first.clone() });
@@ -72,12 +80,12 @@ fn candidates_for(entry: &super::catalog::EngineEntry, engine: &Resolved, env: &
 }
 
 /// Every shadow candidate as `(engine index, bin, via, path)`, one per engine and path.
-fn gather_candidates(engines: &[Resolved], env: &HashMap<String, String>) -> Vec<(usize, String, String, String)> {
-    let npx_dirs = npx_cache_bin_dirs(env);
+fn gather_candidates(proof: &impl easyhub_fsio::ReadProof, engines: &[Resolved], env: &HashMap<String, String>) -> Vec<(usize, String, String, String)> {
+    let npx_dirs = npx_cache_bin_dirs(proof, env);
     let mut found: Vec<(usize, String, String, String)> = Vec::new();
     for (at, engine) in engines.iter().enumerate() {
         let Some(entry) = engine_entry(&engine.id).filter(|e| !e.bin.is_empty()) else { continue };
-        for c in candidates_for(entry, engine, env, &npx_dirs) {
+        for c in candidates_for(proof, entry, engine, env, &npx_dirs) {
             if found.iter().any(|f| engines[f.0].id == engine.id && same_path(&f.3, &c.path)) {
                 continue;
             }
@@ -106,7 +114,7 @@ async fn probe_binary_version(processes: &Processes, bin: String, cwd: &Path) ->
 pub async fn detect_engine_shadows(processes: &Processes, engines: &[Resolved], env: &HashMap<String, String>, cwd: &Path) -> Result<Vec<Value>, String> {
     // The directory listing and file probes are one lane job; the version spawns stay async.
     let (owned_engines, owned_env) = (engines.to_vec(), env.clone());
-    let mut found = on_lane(processes.durability(), move || gather_candidates(&owned_engines, &owned_env))
+    let mut found = in_lane(processes.durability(), move |lane| gather_candidates(lane, &owned_engines, &owned_env))
         .await
         .map_err(|_| "shadow check unavailable: the PATH and npx-cache scan could not be run (its lane did not run it), so this report does not say whether a same-named binary shadows an engine".to_owned())?;
     found.truncate(SHADOW_CAP);
@@ -171,7 +179,7 @@ mod tests {
 
     /// The shadow report with `probe` answering each binary's version instead of a spawn.
     fn detect_engine_shadows(engines: &[Resolved], env: &HashMap<String, String>, probe: fn(&str) -> String) -> Vec<Value> {
-        let mut found = gather_candidates(engines, env);
+        let mut found = gather_candidates(&easyhub_fsio::Unlaned, engines, env);
         found.truncate(SHADOW_CAP);
         let versions = found.iter().map(|f| probe(&f.3)).collect();
         shadow_rows(engines, &found, versions)

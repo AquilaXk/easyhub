@@ -259,15 +259,15 @@ fn the_session_log_row_shows_the_migration_counts_and_warns_on_quarantined_data(
 #[test]
 fn the_data_folder_row_probes_whether_a_file_can_be_created() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(folder_accepts_a_file(dir.path(), &CancellationToken::new()));
+    assert!(folder_accepts_a_file(&easyhub_fsio::Unlaned, dir.path(), &CancellationToken::new()));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the probe left a file behind");
-    assert!(data_folder(dir.path(), &CancellationToken::new()).unwrap().level == Level::Ok);
+    assert!(data_folder(&easyhub_fsio::Unlaned, dir.path(), &CancellationToken::new()).unwrap().level == Level::Ok);
 
     let file = dir.path().join("a-file");
     std::fs::write(&file, "x").unwrap();
-    assert!(data_folder(&file, &CancellationToken::new()).unwrap().level == Level::Fail);
-    assert!(!folder_accepts_a_file(&dir.path().join("missing"), &CancellationToken::new()));
-    assert!(data_folder(&dir.path().join("missing"), &CancellationToken::new()).unwrap().level == Level::Fail);
+    assert!(data_folder(&easyhub_fsio::Unlaned, &file, &CancellationToken::new()).unwrap().level == Level::Fail);
+    assert!(!folder_accepts_a_file(&easyhub_fsio::Unlaned, &dir.path().join("missing"), &CancellationToken::new()));
+    assert!(data_folder(&easyhub_fsio::Unlaned, &dir.path().join("missing"), &CancellationToken::new()).unwrap().level == Level::Fail);
 }
 
 /// "Writable" means the file was created and removed: a probe whose removal fails is not writable, and a check that has ended
@@ -276,11 +276,11 @@ fn the_data_folder_row_probes_whether_a_file_can_be_created() {
 fn a_probe_whose_removal_fails_or_whose_check_ended_is_not_writable() {
     let dir = tempfile::tempdir().unwrap();
     let live = CancellationToken::new();
-    assert!(!folder_accepts_a_file_with(dir.path(), &live, |_| Err(std::io::Error::other("busy"))));
+    assert!(!folder_accepts_a_file_with(&easyhub_fsio::Unlaned, dir.path(), &live, |_| Err(std::io::Error::other("busy"))));
     let ended = CancellationToken::new();
     ended.cancel();
     let clean = tempfile::tempdir().unwrap();
-    assert!(!folder_accepts_a_file(clean.path(), &ended));
+    assert!(!folder_accepts_a_file(&easyhub_fsio::Unlaned, clean.path(), &ended));
     assert_eq!(std::fs::read_dir(clean.path()).unwrap().count(), 0);
 }
 
@@ -290,9 +290,9 @@ fn a_probe_whose_removal_fails_or_whose_check_ended_is_not_writable() {
 fn a_leftover_probe_file_and_concurrent_probes_do_not_decide_each_others_answer() {
     let dir = tempfile::tempdir().unwrap();
     let live = CancellationToken::new();
-    assert!(!folder_accepts_a_file_with(dir.path(), &live, |_| Err(std::io::Error::other("busy"))));
+    assert!(!folder_accepts_a_file_with(&easyhub_fsio::Unlaned, dir.path(), &live, |_| Err(std::io::Error::other("busy"))));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the failed removal left its file");
-    assert!(folder_accepts_a_file(dir.path(), &live), "the leftover made the next probe fail");
+    assert!(folder_accepts_a_file(&easyhub_fsio::Unlaned, dir.path(), &live), "the leftover made the next probe fail");
 
     let barrier = std::sync::Barrier::new(8);
     let answers: Vec<bool> = std::thread::scope(|scope| {
@@ -300,7 +300,7 @@ fn a_leftover_probe_file_and_concurrent_probes_do_not_decide_each_others_answer(
             .map(|_| {
                 scope.spawn(|| {
                     barrier.wait();
-                    (0..20).all(|_| folder_accepts_a_file(dir.path(), &live))
+                    (0..20).all(|_| folder_accepts_a_file(&easyhub_fsio::Unlaned, dir.path(), &live))
                 })
             })
             .collect();

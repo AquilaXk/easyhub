@@ -323,16 +323,11 @@ fn errno_of(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
 /// A failed file operation as Node throws it: `code` is the errno name and the text
 /// `<code>: <description>, <syscall> '<path>'` (`rename '<from>' -> '<to>'`). Kinds without a
 /// known errno keep Rust's text and no code.
-#[allow(clippy::disallowed_methods, reason = "a stat of the failed path, on the lane job's thread that reports the failure")]
 pub fn io_failure(domain: &'static str, failure: &FsFailure) -> CoreError {
     if let FsStep::RemoveDirectory(path) = &failure.step {
         return coded(domain, "ERR_FS_EISDIR", format!("Path is a directory: rm returned EISDIR (is a directory) {}", path.display()));
     }
-    // libuv's `scandir` looks at the path's attributes first: a path that is not a directory is
-    // `ENOTDIR` whatever the system's own listing error says (Windows says `ENOENT`).
-    let not_a_directory = matches!(&failure.step, FsStep::Scandir(path) if path.exists() && !path.is_dir());
-    let errno = if not_a_directory { ERRNOS.iter().find(|(code, _)| *code == "ENOTDIR").copied() } else { errno_of(&failure.error) };
-    let Some((code, description)) = errno else {
+    let Some((code, description)) = errno_of(&failure.error) else {
         return failed(domain, failure.error.to_string());
     };
     let call = match &failure.step {
@@ -353,12 +348,11 @@ pub fn io_failure(domain: &'static str, failure: &FsFailure) -> CoreError {
 }
 
 /// `rmSync(path, { force: true })`: an absent file is fine, a directory is refused.
-#[allow(clippy::disallowed_methods, reason = "file-system body of the lane jobs that call it")]
-pub fn remove_file_forced(path: &Path) -> Result<(), FsFailure> {
-    if path.is_dir() {
+pub fn remove_file_forced<P: easyhub_fsio::WriteProof>(proof: &P, path: &Path) -> Result<(), FsFailure> {
+    if easyhub_fsio::is_dir(proof, path) {
         return Err(FsFailure { error: std::io::ErrorKind::IsADirectory.into(), step: FsStep::RemoveDirectory(path.to_owned()) });
     }
-    match std::fs::remove_file(path) {
+    match easyhub_fsio::remove_file(proof, path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(FsFailure { error, step: FsStep::Unlink(path.to_owned()) }),
         _ => Ok(()),
     }
@@ -366,9 +360,8 @@ pub fn remove_file_forced(path: &Path) -> Result<(), FsFailure> {
 
 /// `rmSync(path, { recursive: true, force: true })`: an absent path is fine, any other failure is
 /// the error.
-#[allow(clippy::disallowed_methods, reason = "file-system body of the lane jobs that call it")]
-pub fn remove_dir_all_forced(path: &Path) -> Result<(), FsFailure> {
-    match std::fs::remove_dir_all(path) {
+pub fn remove_dir_all_forced<P: easyhub_fsio::WriteProof>(proof: &P, path: &Path) -> Result<(), FsFailure> {
+    match easyhub_fsio::remove_dir_all(proof, path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(FsFailure { error, step: FsStep::Rmdir(path.to_owned()) }),
         _ => Ok(()),
     }
@@ -623,7 +616,6 @@ pub fn write_atomic<L: easyhub_statefile::WriteLane>(lane: &InLane<L>, path: &Pa
 /// Fixtures the tests of every domain service share.
 /// The errno wording against Node's own (`errno-texts-twin.json`, `record-errno-texts.mjs`).
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "reads the recorded twins and makes real failing files on the test thread")]
 mod errno_tests {
 
     use super::*;
@@ -724,21 +716,22 @@ pub mod testing {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test setup")]
 mod forced_removal_tests {
     use super::*;
 
     #[test]
     fn a_forced_removal_ignores_an_absent_path_and_reports_anything_else() {
         let dir = std::env::temp_dir().join(format!("easyhub-forced-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("inner")).unwrap();
-        remove_file_forced(&dir.join("absent")).unwrap();
-        remove_dir_all_forced(&dir.join("absent")).unwrap();
+        if easyhub_testkit::exists(&dir) {
+            easyhub_testkit::remove_dir_all(&dir);
+        }
+        easyhub_testkit::create_dir_all(dir.join("inner"));
+        remove_file_forced(&easyhub_fsio::Unlaned, &dir.join("absent")).unwrap();
+        remove_dir_all_forced(&easyhub_fsio::Unlaned, &dir.join("absent")).unwrap();
         // `rmSync(dir, { force: true })` without `recursive` throws for a directory.
-        assert!(matches!(remove_file_forced(&dir).unwrap_err().step, FsStep::RemoveDirectory(_)));
-        remove_dir_all_forced(&dir).unwrap();
-        assert!(!dir.exists());
+        assert!(matches!(remove_file_forced(&easyhub_fsio::Unlaned, &dir).unwrap_err().step, FsStep::RemoveDirectory(_)));
+        remove_dir_all_forced(&easyhub_fsio::Unlaned, &dir).unwrap();
+        assert!(!easyhub_testkit::exists(&dir));
     }
 }
 

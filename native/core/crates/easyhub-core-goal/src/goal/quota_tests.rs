@@ -1,7 +1,6 @@
 //! The Goal half of a quota resume over the real store and runtime: a quota failure suspends the
 //! active Goal, the store remembers which one, and a resume revives exactly that Goal and then
 //! drops the entry and the note (`tui/session/quota-resume.mjs`).
-#![allow(clippy::disallowed_methods)]
 
 use std::sync::Arc;
 

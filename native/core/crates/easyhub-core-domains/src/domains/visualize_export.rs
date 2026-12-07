@@ -8,8 +8,6 @@
 //! names it `sanitizedFileName(basename)` and types it by the format. The download grant owns
 //! the rendered file until redemption, then the device's scoped transfer owns it.
 
-#[allow(clippy::disallowed_types, reason = "the open file a transfer source hands over")]
-use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,17 +68,17 @@ fn missing(error: std::io::Error) -> WsError {
 
 /// `registerExport` and `openRegularFile` on the rendered file: its canonical path, inside an
 /// export folder, a regular file, opened.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs on the interactive-io lane job (lane proof argument)")]
-fn open_export(_lane: &InLane<InteractiveIo>, path: &Path) -> WsResult<(File, PathBuf)> {
-    let canonical = std::fs::canonicalize(path).map_err(missing)?;
+#[allow(clippy::disallowed_types, reason = "TransferSource yields std::fs::File")]
+fn open_export(lane: &InLane<InteractiveIo>, path: &Path) -> WsResult<(std::fs::File, PathBuf)> {
+    let canonical = easyhub_fsio::canonicalize(lane, path).map_err(missing)?;
     let folder = canonical.parent().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or_default();
     if !export_folder(folder) {
         return Err(WsError::new(Reason::NotAFile, "Only a visualize export can be offered this way."));
     }
-    if !std::fs::metadata(&canonical).map_err(missing)?.is_file() {
+    if !easyhub_fsio::metadata(lane, &canonical).map_err(missing)?.is_file() {
         return Err(WsError::new(Reason::NotAFile, "Only files on this PC can be downloaded."));
     }
-    let file = File::open(&canonical).map_err(missing)?;
+    let file = easyhub_fsio::File::open(lane, &canonical).map_err(missing)?.into_std();
     Ok((file, canonical))
 }
 
@@ -114,7 +112,6 @@ impl TransferSource for ExportSource {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test setup")]
 mod tests {
     use std::io::Read;
     use std::sync::Mutex;
@@ -131,9 +128,9 @@ mod tests {
     impl ExportRenderer for Renderer {
         async fn render(&self, command: &Map<String, Value>, _: &CancellationToken) -> WsResult<RenderedExport> {
             self.seen.lock().unwrap().push(command.clone());
-            std::fs::create_dir_all(&self.folder)?;
+            easyhub_testkit::create_dir_all(&self.folder);
             let path = self.folder.join(self.name);
-            std::fs::write(&path, b"PNG")?;
+            easyhub_testkit::write(&path, b"PNG");
             Ok(RenderedExport { path })
         }
     }
@@ -152,7 +149,7 @@ mod tests {
         let opened = export.open(&source(json!({ "sessionId": "sess_1", "tabId": "t1", "format": "png", "pane": 1, "extra": true })), &cancel).await.unwrap();
         assert_eq!((opened.name.as_str(), opened.mime_type.as_str()), ("chart v2.png", "image/png"));
         let staged = opened.cleanup.clone().expect("the export folder is removed when the transfer ends");
-        assert_eq!(staged, std::fs::canonicalize(tmp.path().join("easyhub-visualize-export-a1B2")).unwrap());
+        assert_eq!(staged, easyhub_testkit::canonical(tmp.path().join("easyhub-visualize-export-a1B2")));
         let mut bytes = Vec::new();
         let mut file = opened.file;
         file.read_to_end(&mut bytes).unwrap();

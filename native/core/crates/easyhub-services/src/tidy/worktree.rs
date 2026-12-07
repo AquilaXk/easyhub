@@ -167,7 +167,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_real_repository_reports_its_changes() {
-        if which("git", None, None).is_none() {
+        if which(&easyhub_fsio::Unlaned, "git", None, None).is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

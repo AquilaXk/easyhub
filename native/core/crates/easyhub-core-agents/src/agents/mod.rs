@@ -380,7 +380,7 @@ impl AgentDefinitions {
         let wanted = agent_id.to_owned();
         let plan = self.job(move |folders, lane| edit::plan_restore(folders, lane, &wanted)).await?.map_err(AgentsError::Refused)?;
         let id = plan.id.clone();
-        let (restored, _turn) = self.write_job(&writes, turn, move |_, _| edit::restore_files(&plan)).await?;
+        let (restored, _turn) = self.write_job(&writes, turn, move |_, lane| edit::restore_files(lane, &plan)).await?;
         restored.map_err(AgentsError::Refused)?;
         writes.effects.agents_changed().await;
         if let Err(message) = writes.effects.reload_routines().await {
@@ -409,7 +409,7 @@ impl AgentDefinitions {
         }
         let routines = writes.effects.delete_owned_routines(&id).await.map_err(AgentsError::Refused)?;
         let removing = plan.clone();
-        let (removed, turn) = self.write_job(&writes, turn, move |_, _| edit::purge_remove(&removing)).await?;
+        let (removed, turn) = self.write_job(&writes, turn, move |_, lane| edit::purge_remove(lane, &removing)).await?;
         removed.map_err(AgentsError::Refused)?;
         // `dropAgentRoute`: no dangling route or switch-off may silently disable a later agent of
         // the same id.
@@ -521,10 +521,12 @@ impl AgentDefinitions {
         let file = self
             .job(move |folders, lane| {
                 let dir = if wanted == MIXY_AGENT_ID { folders.identity_dir(lane) } else { folders.user_dir(lane, &wanted) };
-                dir.join("agent.json")
+                let file = dir.join("agent.json");
+                edit::assert_writable(lane, &file)?;
+                Ok::<PathBuf, String>(file)
             })
-            .await?;
-        edit::assert_writable(&file).map_err(AgentsError::Refused)?;
+            .await?
+            .map_err(AgentsError::Refused)?;
         if id == MIXY_AGENT_ID {
             let dir = file.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
             let (done, _turn) = self.write_job(&writes, turn, move |_, lane| edit::set_lead_connectors(lane, &dir, next)).await?;
@@ -572,7 +574,7 @@ impl AgentDefinitions {
     /// The facts the two migrations read before their lane job: which homes hold the creation greeting, Mixy's thread
     /// route and what she was told, the routes the config holds.
     async fn store_facts(&self, evidence: &dyn AgentEvidence) -> Result<store_migration::Facts, AgentsError> {
-        let ids = self.job(move |folders, _| store_migration::evidence_candidates(&folders.data, &folders.shipped)).await?;
+        let ids = self.job(move |folders, lane| store_migration::evidence_candidates(lane, &folders.data, &folders.shipped)).await?;
         let mut facts = store_migration::Facts { shipped: self.folders.shipped.clone(), hidden: (*self.folders.hidden).clone(), ..Default::default() };
         for id in &ids {
             if evidence.home_greeted(id).await {
@@ -797,8 +799,8 @@ impl AgentDefinitions {
     pub async fn lead_status(&self) -> Result<LeadStatus, AgentsError> {
         let (created, name, avatar) = self
             .job(|folders, lane| {
-                let manifest = files::manifest_of(&folders.identity_dir(lane));
-                let legacy = files::manifest_of(&folders.data.join("agents").join(MIXY_AGENT_ID));
+                let manifest = files::manifest_of(lane, &folders.identity_dir(lane));
+                let legacy = files::manifest_of(lane, &folders.data.join("agents").join(MIXY_AGENT_ID));
                 let created = manifest.get("created").and_then(Value::as_bool).or_else(|| legacy.get("created").and_then(Value::as_bool));
                 (
                     created,
@@ -829,12 +831,21 @@ impl AgentDefinitions {
     }
 
     /// The task workspace (`SessionHost.taskWorkspace`): created if missing, as its real path.
-    #[allow(clippy::disallowed_methods, reason = "the closure is a lane job body")]
     pub async fn task_workspace(&self) -> Result<String, AgentsError> {
         let path = self.task_workspace.clone();
-        let made = on_lane_wait(self.lane, &CancellationToken::new(), move |_| std::fs::create_dir_all(&path).and_then(|()| std::fs::canonicalize(&path)))
+        let made = if let Ok(writes) = self.writes() {
+            on_lane_wait(writes.lane, &CancellationToken::new(), move |lane| {
+                easyhub_fsio::create_dir_all(lane, &path).and_then(|()| easyhub_fsio::canonicalize(lane, &path))
+            })
             .await
-            .map_err(AgentsError::Lane)?;
+        } else {
+            on_lane_wait(self.lane, &CancellationToken::new(), move |lane| {
+                // Read-only rigs carry no `DurabilityIo` write lane to authorize `create_dir_all`.
+                easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &path).and_then(|()| easyhub_fsio::canonicalize(lane, &path))
+            })
+            .await
+        }
+        .map_err(AgentsError::Lane)?;
         let path = made.map_err(|error| AgentsError::Evidence(error.to_string()))?;
         Ok(display_path(&path))
     }

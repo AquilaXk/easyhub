@@ -198,7 +198,7 @@ async fn a_workflow_that_is_not_installed_is_refused_by_name() {
 async fn solo_review_is_neither_listed_nor_selectable_and_a_refusal_keeps_the_saved_workflow() {
     let rig = rig_on(true, None, Some(shipped_root())).await;
     let paths = WorkflowPaths { root: shipped_root(), data: rig.data.clone() };
-    let listed: Vec<String> = super::pack::list_packs(&paths).into_iter().map(|listed| listed.pack.id).collect();
+    let listed: Vec<String> = super::pack::list_packs(&easyhub_fsio::Unlaned, &paths).into_iter().map(|listed| listed.pack.id).collect();
     assert!(listed.iter().any(|id| id == "default"), "the shipped catalog is read: {listed:?}");
     assert!(!listed.iter().any(|id| id == "solo-review"), "{listed:?}");
 

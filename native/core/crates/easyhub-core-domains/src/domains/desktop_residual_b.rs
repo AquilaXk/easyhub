@@ -14,8 +14,6 @@
 //!
 //! Library parts with no method: [`ImportProgress`], [`NetworkWatcher`] and the login shell environment read.
 
-#![allow(clippy::disallowed_methods, reason = "file work runs as the body of a durability-io lane job; helpers wait on child processes and time")]
-
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::Write;
@@ -250,8 +248,8 @@ fn relative_slash(root: &Path, target: &Path) -> String {
 }
 
 /// `realpath` as Node answers it: Windows' verbatim prefix is dropped.
-fn real_path(path: &Path) -> std::io::Result<PathBuf> {
-    let real = std::fs::canonicalize(path)?;
+fn real_path(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> std::io::Result<PathBuf> {
+    let real = easyhub_fsio::canonicalize(proof, path)?;
     if !cfg!(windows) {
         return Ok(real);
     }
@@ -276,9 +274,9 @@ pub enum LocalLinkOutcome {
 
 /// `launchFile`: the canonical path when it needs the user's confirmation that `confirmed` does not give; a changed symlink needs a
 /// new answer because the path is resolved again.
-fn launch_decision(file: &Path, confirmed: Option<&str>) -> std::io::Result<Option<String>> {
-    let canonical = real_path(file)?;
-    let info = std::fs::metadata(&canonical)?;
+fn launch_decision(proof: &impl easyhub_fsio::ReadProof, file: &Path, confirmed: Option<&str>) -> std::io::Result<Option<String>> {
+    let canonical = real_path(proof, file)?;
+    let info = easyhub_fsio::metadata(proof, &canonical)?;
     let text = canonical.to_string_lossy().into_owned();
     #[cfg(unix)]
     let executable = {
@@ -298,7 +296,13 @@ fn io_error(path: &Path, error: &std::io::Error) -> CoreError {
 }
 
 /// `openLocalFileLink` up to the OS hand-off.
-pub fn decide_local_link(project: &str, href: &str, confirmed: Option<&str>, windows: bool) -> Result<LocalLinkOutcome, CoreError> {
+pub fn decide_local_link(
+    proof: &impl easyhub_fsio::ReadProof,
+    project: &str,
+    href: &str,
+    confirmed: Option<&str>,
+    windows: bool,
+) -> Result<LocalLinkOutcome, CoreError> {
     let root = lexical_resolve(Path::new(project), ".");
     let absolute = lexical_resolve(&root, &local_link_path(href, windows)?);
     let escapes = || type_error("The file path escapes the project directory.");
@@ -306,8 +310,8 @@ pub fn decide_local_link(project: &str, href: &str, confirmed: Option<&str>, win
         return Err(escapes());
     }
     // Real targets too: a directory junction or renamed symlink must not bypass the project boundary.
-    let real_root = real_path(&root).map_err(|error| io_error(&root, &error))?;
-    let real_target = match real_path(&absolute) {
+    let real_root = real_path(proof, &root).map_err(|error| io_error(&root, &error))?;
+    let real_target = match real_path(proof, &absolute) {
         Ok(path) => path,
         // A chat link outlives its file: working copies get renamed or removed after the reply is written.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -318,9 +322,9 @@ pub fn decide_local_link(project: &str, href: &str, confirmed: Option<&str>, win
     if !is_inside(&real_root, &real_target, windows) {
         return Err(escapes());
     }
-    let info = std::fs::metadata(&real_target).map_err(|error| io_error(&real_target, &error))?;
+    let info = easyhub_fsio::metadata(proof, &real_target).map_err(|error| io_error(&real_target, &error))?;
     let launch = |kind: &'static str| -> Result<LocalLinkOutcome, CoreError> {
-        Ok(match launch_decision(&real_target, confirmed).map_err(|error| io_error(&real_target, &error))? {
+        Ok(match launch_decision(proof, &real_target, confirmed).map_err(|error| io_error(&real_target, &error))? {
             Some(path) => LocalLinkOutcome::Confirm(path),
             None => LocalLinkOutcome::Open { kind, path: real_target.to_string_lossy().into_owned() },
         })
@@ -449,20 +453,19 @@ fn hex16(bytes: &[u8]) -> String {
 
 /// `writeAttachmentFile`: `<temp>/easyhub-attachments/<stem>-<digest16>.<extension>`, owner-only. Nothing touches the disk before the type
 /// is accepted.
-#[allow(clippy::disallowed_types, reason = "attachment writer is invoked by DesktopResidualB::on_lane before publication")]
-pub fn write_attachment_file(temp: &Path, data_url: &Value, name: &Value) -> Result<PathBuf, CoreError> {
+pub fn write_attachment_file(proof: &impl easyhub_fsio::WriteProof, temp: &Path, data_url: &Value, name: &Value) -> Result<PathBuf, CoreError> {
     let (bytes, base, extension) = required_attachment_file(data_url, name)?;
     if temp.as_os_str().is_empty() {
         return Err(type_error("Unable to open file: no temporary directory."));
     }
     let directory = temp.join("easyhub-attachments");
-    std::fs::create_dir_all(&directory).map_err(|error| io_error(&directory, &error))?;
+    easyhub_fsio::create_dir_all(proof, &directory).map_err(|error| io_error(&directory, &error))?;
     let file = directory.join(format!("{base}-{}.{extension}", hex16(&bytes)));
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = easyhub_fsio::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&file).and_then(|mut handle| handle.write_all(&bytes)).map_err(|error| io_error(&file, &error))?;
+    options.mode(0o600);
+    options.open(proof, &file).and_then(|mut handle| handle.write_all(&bytes)).map_err(|error| io_error(&file, &error))?;
     Ok(file)
 }
 
@@ -547,8 +550,8 @@ fn is_bare_version(text: &str) -> bool {
 
 /// A record a crash left empty or NUL-filled is no record (read as a version it would be 0.0.0, and every launch after it would
 /// announce an update), nor is truncated JSON or junk.
-fn read_launch_record(path: &Path) -> Option<LaunchRecord> {
-    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
+fn read_launch_record(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Option<LaunchRecord> {
+    let text = String::from_utf8_lossy(&easyhub_fsio::read(proof, path).ok()?).into_owned();
     if holds_no_data(&text) {
         return None;
     }
@@ -573,7 +576,7 @@ fn write_launch_record(lane: &InLane<DurabilityIo>, path: &Path, record: &Launch
 /// if any). An update is a strictly newer version than the recorded previous launch (a downgrade announces nothing) or, with no
 /// record, a relaunch after an update (`--updated`). The pending announcement survives later launches until acknowledged.
 pub fn record_launch_version(lane: &InLane<DurabilityIo>, path: &Path, version: &str, argv: &[String]) -> (bool, Option<String>) {
-    let previous = read_launch_record(path);
+    let previous = read_launch_record(lane, path);
     let updated = match &previous {
         Some(record) => compare_semver(version, &record.last_launched) == std::cmp::Ordering::Greater,
         None => argv.iter().any(|arg| arg == "--updated"),
@@ -586,7 +589,7 @@ pub fn record_launch_version(lane: &InLane<DurabilityIo>, path: &Path, version: 
 
 /// `acknowledgeAnnouncement`: the renderer showed (or could never show) `version`'s notice: stop retrying it.
 pub fn acknowledge_announcement(lane: &InLane<DurabilityIo>, path: &Path, version: &str) -> Option<String> {
-    let record = read_launch_record(path)?;
+    let record = read_launch_record(lane, path)?;
     if record.pending_announcement.as_deref() != Some(version) {
         return None;
     }
@@ -652,8 +655,8 @@ pub fn model_bootstrap_from_config(config: &Value) -> Option<Value> {
 }
 
 /// `readDesktopModelBootstrapSnapshot`: `None` when the file is missing, unreadable or not JSON.
-pub fn read_model_bootstrap(config_path: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(config_path).ok()?;
+pub fn read_model_bootstrap(proof: &impl easyhub_fsio::ReadProof, config_path: &Path) -> Option<Value> {
+    let text = easyhub_fsio::read_to_string(proof, config_path).ok()?;
     model_bootstrap_from_config(&json_parse(&text).ok()?)
 }
 
@@ -669,8 +672,8 @@ fn cache_directory(kind: &str) -> Option<&'static str> {
 }
 
 /// `rm -rf <dir>`: a folder that is not there is removed already.
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
+fn remove_tree(proof: &impl easyhub_fsio::WriteProof, path: &Path) -> std::io::Result<()> {
+    match easyhub_fsio::remove_dir_all(proof, path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
@@ -681,9 +684,8 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
 /// `writeUserFile`: an existing file is rewritten in place (it keeps its inode, links, ACLs and mode; a symlink stays a link) and
 /// flushed before the write returns, a longer old tail cut after the new bytes are down so it is never empty midway; a new file is created
 /// through a temp file. Never backed up or moved aside: user files belong to the user.
-#[allow(clippy::disallowed_types, reason = "user-file rewrite receives its existing lane proof and preserves the opened file inode and permissions")]
 pub fn write_user_file(lane: &InLane<DurabilityIo>, path: &Path, data: &[u8]) -> Result<(), String> {
-    let target = match std::fs::canonicalize(path) {
+    let target = match easyhub_fsio::canonicalize(lane, path) {
         Ok(target) => target,
         // A new file takes the ordinary creation mode (0o666 minus the umask), not the owner-only mode of a state file.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -695,10 +697,10 @@ pub fn write_user_file(lane: &InLane<DurabilityIo>, path: &Path, data: &[u8]) ->
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let write = || -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&target)?;
+        let mut file = easyhub_fsio::File::options().read(true).write(true).open(lane, &target)?;
         file.write_all(data)?;
-        file.set_len(data.len() as u64)?;
-        file.sync_all()
+        file.set_len(lane, data.len() as u64)?;
+        file.sync_all(lane)
     };
     write().map_err(|error| format!("{}: {error}", target.display()))
 }
@@ -749,9 +751,9 @@ pub enum PkexecStatus {
 pub trait InputAccessProbe: Send + Sync {
     fn platform(&self) -> &'static str;
     /// Effective access as the current user: the same write probe the Computer Use readiness check uses.
-    fn can_access(&self) -> bool;
+    fn can_access(&self, lane: &InLane<DurabilityIo>) -> bool;
     /// Whether the `/dev/uinput` node exists at all (separates a missing module from a missing permission).
-    fn device_exists(&self) -> bool;
+    fn device_exists(&self, lane: &InLane<DurabilityIo>) -> bool;
     async fn run_pkexec(&self, script: &str) -> PkexecStatus;
     /// A pause between access rechecks while udev applies the ACL.
     async fn wait(&self, millis: u64);
@@ -766,16 +768,19 @@ impl InputAccessProbe for SystemInputAccess {
         host_platform()
     }
 
-    #[allow(clippy::disallowed_types, reason = "the real permission probe runs only inside the input_probe durability-lane job")]
-    fn can_access(&self) -> bool {
-        std::fs::OpenOptions::new().write(true).open(UINPUT_DEVICE).is_ok()
+    fn can_access(&self, lane: &InLane<DurabilityIo>) -> bool {
+        easyhub_fsio::OpenOptions::new().write(true).open(lane, UINPUT_DEVICE).is_ok()
     }
 
-    fn device_exists(&self) -> bool {
-        Path::new(UINPUT_DEVICE).exists()
+    fn device_exists(&self, lane: &InLane<DurabilityIo>) -> bool {
+        easyhub_fsio::exists(lane, UINPUT_DEVICE).unwrap_or(false)
     }
 
-    #[allow(clippy::disallowed_types, reason = "pkexec is created and waited inside this method's dedicated worker thread, never on the awaiting runtime")]
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "pkexec is created and waited inside this method's dedicated worker thread, never on the awaiting runtime"
+    )]
     async fn run_pkexec(&self, script: &str) -> PkexecStatus {
         let script = script.to_owned();
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -803,7 +808,7 @@ impl InputAccessProbe for SystemInputAccess {
 
 /// None is a lane failure, never evidence that permission is missing: do not prompt on an unperformed probe.
 async fn input_probe(probe: Arc<dyn InputAccessProbe>, lane: DurabilityIo, device: bool) -> Option<bool> {
-    on_lane_wait(lane, &easyhub_rt::CancellationToken::new(), move |_| if device { probe.device_exists() } else { probe.can_access() }).await.ok()
+    on_lane_wait(lane, &easyhub_rt::CancellationToken::new(), move |lane| if device { probe.device_exists(lane) } else { probe.can_access(lane) }).await.ok()
 }
 
 async fn repair_input_access(probe: Arc<dyn InputAccessProbe>, lane: DurabilityIo) -> Value {
@@ -1360,14 +1365,19 @@ pub fn with_homebrew_path(path: Option<&str>, exists: impl Fn(&str) -> bool) -> 
 }
 
 /// The account's login shell (what `chsh` chose; a Dock launch's `$SHELL` comes from launchd, not the user), then the fixed system shells.
-#[allow(clippy::disallowed_types, reason = "login-shell adoption runs synchronously on daemon startup before boot_executors creates runtimes")]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "login-shell adoption runs synchronously on daemon startup before boot_executors creates runtimes"
+)]
 fn login_shell_candidates() -> Vec<String> {
     let account = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).ok().and_then(|user| {
         if cfg!(target_os = "macos") {
             let output = std::process::Command::new("dscl").args([".", "-read", &format!("/Users/{user}"), "UserShell"]).output().ok()?;
             String::from_utf8_lossy(&output.stdout).split_once(':').map(|(_, shell)| shell.trim().to_owned())
         } else {
-            let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+            // Unlaned: synchronous daemon startup before lane executors exist.
+            let passwd = easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, "/etc/passwd").ok()?;
             passwd.lines().find_map(|line| {
                 let fields: Vec<&str> = line.split(':').collect();
                 if fields.first() == Some(&user.as_str()) { fields.get(6).map(|shell| (*shell).to_owned()) } else { None }
@@ -1386,6 +1396,7 @@ fn login_shell_candidates() -> Vec<String> {
 #[cfg(unix)]
 #[allow(
     clippy::disallowed_types,
+    clippy::disallowed_methods,
     reason = "the login shell starts in a session of its own (pre_exec) and its read ends on a mark; the wait is bounded by `timeout`"
 )]
 fn read_shell(shell: &str, timeout: Duration) -> Result<BTreeMap<String, String>, String> {
@@ -1508,7 +1519,8 @@ pub fn login_shell_adoption(platform: &str, read: LoginShellRead, inherited: &BT
 /// terminal and tool call under it inherit the process environment). Synchronous, and it spawns a shell: the launcher calls it before the
 /// core's executors exist, never from one of their threads.
 pub fn adopt_login_shell_environment(platform: &str, inherited: &BTreeMap<String, String>, budget: Duration) -> LoginShellAdoption {
-    login_shell_adoption(platform, read_login_shell_environment(platform, None, budget), inherited, |dir| Path::new(dir).is_dir())
+    // Unlaned: synchronous daemon launcher call before core executors exist (see doc comment).
+    login_shell_adoption(platform, read_login_shell_environment(platform, None, budget), inherited, |dir| easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, dir))
 }
 
 // The service
@@ -1618,7 +1630,7 @@ impl DesktopResidualBService {
         let href = required_text(Some(&params.href), 4_096).ok_or_else(|| invalid("href", "a non-empty string of at most 4096 characters"))?.to_owned();
         let confirmed = params.confirmed_path.and_then(|value| value.as_str().map(str::to_owned));
         let windows = cfg!(windows);
-        let outcome = self.on_lane(req, move |_| decide_local_link(&project, &href, confirmed.as_deref(), windows)).await??;
+        let outcome = self.on_lane(req, move |lane| decide_local_link(lane, &project, &href, confirmed.as_deref(), windows)).await??;
         reply(match outcome {
             LocalLinkOutcome::Confirm(path) => json!({ "confirmationPath": path }),
             LocalLinkOutcome::Editor => json!({ "result": "editor" }),
@@ -1640,7 +1652,7 @@ impl DesktopResidualBService {
             let mut outcome = Ok(());
             for attempt in 0..=GC_RETRIES {
                 let target = path.clone();
-                outcome = self.on_lane(req, move |_| remove_tree(&target)).await?;
+                outcome = self.on_lane(req, move |lane| remove_tree(lane, &target)).await?;
                 if outcome.is_ok() || attempt == GC_RETRIES {
                     break;
                 }
@@ -1675,7 +1687,7 @@ impl DomainService for DesktopResidualBService {
             "desktop/attachment/write" => {
                 let params: AttachmentWriteParams = decode(&req)?;
                 let temp = self.temp.clone();
-                let path = self.on_lane(&req, move |_| write_attachment_file(&temp, &params.data_url, &params.name)).await??;
+                let path = self.on_lane(&req, move |lane| write_attachment_file(lane, &temp, &params.data_url, &params.name)).await??;
                 reply(json!({ "path": path.to_string_lossy() }))
             }
             "desktop/attachment/thumbnail" => {
@@ -1701,7 +1713,7 @@ impl DomainService for DesktopResidualBService {
             "desktop/modelBootstrap/read" => {
                 let _params: NoParams = decode(&req)?;
                 let path = self.data_dir.join("easyhub-config.json");
-                let snapshot = self.on_lane(&req, move |_| read_model_bootstrap(&path)).await?;
+                let snapshot = self.on_lane(&req, move |lane| read_model_bootstrap(lane, &path)).await?;
                 reply(json!({ "snapshot": snapshot }))
             }
             "desktop/nativeToolCache/gc" => self.native_tool_cache_gc(&req).await,

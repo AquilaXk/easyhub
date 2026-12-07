@@ -44,9 +44,10 @@ impl FeatureProbes for HostFeatureProbes {
             Some(present) => present,
             None => {
                 let env = HashMap::from([("PATH".to_owned(), path.clone())]);
-                let present = easyhub_core_base::support::on_lane_wait(self.lane, &easyhub_rt::CancellationToken::new(), move |_| git_on_path(Some(&env)))
-                    .await
-                    .map_err(|error| SurfaceFailure(format!("looking for git on PATH: {error}")))?;
+                let present =
+                    easyhub_core_base::support::on_lane_wait(self.lane, &easyhub_rt::CancellationToken::new(), move |lane| git_on_path(lane, Some(&env)))
+                        .await
+                        .map_err(|error| SurfaceFailure(format!("looking for git on PATH: {error}")))?;
                 *self.git.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, self.clock.now_ms(), present));
                 present
             }
@@ -174,7 +175,7 @@ mod tests {
     #[tokio::test]
     async fn git_presence_agrees_across_panel_value_and_tool_gate_without_exe_in_pathext() {
         let _restore_pathext = RestoreEnv::set("PATHEXT", ".PY;.JS");
-        assert!(easyhub_core_api::domain::command::which("git", None, None).is_none(), "shared which must stay unchanged");
+        assert!(easyhub_core_api::domain::command::which(&easyhub_fsio::Unlaned, "git", None, None).is_none(), "shared which must stay unchanged");
 
         let dir = tempfile::tempdir().unwrap();
         let tokens = easyhub_rt::testing::tokens();
@@ -186,7 +187,7 @@ mod tests {
         assert_eq!(cli["installed"], true, "panel Git CLI row finds git even without .EXE in PATHEXT");
 
         // `ServicesToolModulesHost::external` answers with this lookup over the process PATH.
-        let (modules, config) = modules_with(dir.path(), git_on_path(None), &cancel).await;
+        let (modules, config) = modules_with(dir.path(), git_on_path(&easyhub_fsio::Unlaned, None), &cancel).await;
         let settings = modules.set_builtin_tool_enabled("git", true).await.unwrap();
         assert_eq!(settings["git"]["enabled"], true);
         assert_eq!(settings["git"]["installed"], true);

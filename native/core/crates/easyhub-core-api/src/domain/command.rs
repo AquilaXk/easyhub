@@ -56,12 +56,11 @@ impl PathIndex {
         Self { dirs: path_dirs(env), listings: Mutex::default() }
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a lane job: every caller reaches `which` from a lane body")]
-    fn has(&self, dir: &Path, candidate: &str) -> bool {
+    fn has<P: easyhub_fsio::ReadProof>(&self, proof: &P, dir: &Path, candidate: &str) -> bool {
         let mut listings = self.listings.lock().unwrap();
         let names = listings.entry(dir.to_owned()).or_insert_with(|| {
             // Unlistable (no list permission, gone): probe it per candidate instead.
-            std::fs::read_dir(dir).ok().map(|rd| rd.filter_map(|e| e.ok()).map(|e| name_key(&e.file_name().to_string_lossy())).collect())
+            easyhub_fsio::read_dir(proof, dir).ok().map(|rd| rd.filter_map(|e| e.ok()).map(|e| name_key(&e.file_name().to_string_lossy())).collect())
         });
         names.as_ref().is_none_or(|n| n.contains(&name_key(candidate)))
     }
@@ -69,14 +68,13 @@ impl PathIndex {
 
 /// First match for `name` on PATH (`env`'s, else the process's), or `None`. A pure
 /// filesystem lookup, no spawn. Blocking: call it from a lane job.
-#[allow(clippy::disallowed_methods, reason = "runs as a lane job: every caller reaches `which` from a lane body")]
-pub fn which(name: &str, env: Option<&HashMap<String, String>>, index: Option<&PathIndex>) -> Option<PathBuf> {
+pub fn which<P: easyhub_fsio::ReadProof>(proof: &P, name: &str, env: Option<&HashMap<String, String>>, index: Option<&PathIndex>) -> Option<PathBuf> {
     let bin = easyhub_js::js_trim(name);
     if bin.is_empty() {
         return None;
     }
     if Path::new(bin).is_absolute() || bin.contains('/') || bin.contains('\\') {
-        return Path::new(bin).exists().then(|| PathBuf::from(bin));
+        return easyhub_fsio::exists(proof, Path::new(bin)).unwrap_or(false).then(|| PathBuf::from(bin));
     }
     let owned;
     let dirs = match index {
@@ -88,11 +86,11 @@ pub fn which(name: &str, env: Option<&HashMap<String, String>>, index: Option<&P
     };
     for dir in dirs {
         for candidate in executable_candidates(bin) {
-            if index.is_some_and(|i| !i.has(dir, &candidate)) {
+            if index.is_some_and(|i| !i.has(proof, dir, &candidate)) {
                 continue;
             }
             let full = dir.join(&candidate);
-            if std::fs::metadata(&full).is_ok_and(|m| m.is_file()) {
+            if easyhub_fsio::metadata(proof, &full).is_ok_and(|m| m.is_file()) {
                 return Some(full);
             }
         }
@@ -105,18 +103,17 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::disallowed_methods, reason = "test setup: builds a real PATH directory on the test thread")]
     fn which_finds_files_on_a_supplied_path_through_the_index() {
         let dir = std::env::temp_dir().join(format!("easyhub-which-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        easyhub_testkit::create_dir_all(&dir);
         let name = if cfg!(windows) { "tool.exe" } else { "tool" };
-        std::fs::write(dir.join(name), b"x").unwrap();
+        easyhub_testkit::write(dir.join(name), b"x");
         let env = HashMap::from([("PATH".to_owned(), dir.to_string_lossy().into_owned())]);
         let index = PathIndex::new(Some(&env));
-        assert_eq!(which("tool", Some(&env), Some(&index)), Some(dir.join(name)));
-        assert!(which("nothing-here", Some(&env), Some(&index)).is_none());
-        assert!(which("", Some(&env), None).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(which(&easyhub_fsio::Unlaned, "tool", Some(&env), Some(&index)), Some(dir.join(name)));
+        assert!(which(&easyhub_fsio::Unlaned, "nothing-here", Some(&env), Some(&index)).is_none());
+        assert!(which(&easyhub_fsio::Unlaned, "", Some(&env), None).is_none());
+        easyhub_testkit::remove_dir_all(&dir);
     }
 
     #[test]

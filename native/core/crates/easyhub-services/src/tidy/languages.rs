@@ -218,7 +218,7 @@ mod tests {
     #[tokio::test]
     async fn detection_counts_git_files_by_language() {
         let dir = tempfile::tempdir().unwrap();
-        if which("git", None, None).is_none() {
+        if which(&easyhub_fsio::Unlaned, "git", None, None).is_none() {
             return;
         }
         let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
@@ -238,7 +238,7 @@ mod tests {
     /// The listing is the only source of files: a directory git cannot list fails, by name.
     #[tokio::test]
     async fn a_directory_that_is_not_a_repository_fails_the_listing() {
-        if which("git", None, None).is_none() {
+        if which(&easyhub_fsio::Unlaned, "git", None, None).is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -257,7 +257,7 @@ mod tests {
     /// directory entry; a requested path that yields nothing says which of these it is.
     #[tokio::test]
     async fn deleted_entries_and_nested_repositories_are_not_files() {
-        if which("git", None, None).is_none() {
+        if which(&easyhub_fsio::Unlaned, "git", None, None).is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -301,7 +301,7 @@ mod tests {
     /// On Windows a requested path in another letter case lists its files under the disk's case.
     #[tokio::test]
     async fn a_requested_path_in_another_case_yields_its_files() {
-        if !cfg!(windows) || which("git", None, None).is_none() {
+        if !cfg!(windows) || which(&easyhub_fsio::Unlaned, "git", None, None).is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

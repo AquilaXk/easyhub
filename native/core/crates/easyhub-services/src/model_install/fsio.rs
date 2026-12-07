@@ -57,7 +57,8 @@ pub async fn remove_dir<L: LaneToken>(lane: L, path: &Path) -> io::Result<()> {
 /// Removes `path` and everything in it; a missing one is no error (`rmSync(path, { recursive: true, force: true })`).
 pub async fn remove_dir_all<L: LaneToken>(lane: L, path: &Path) -> io::Result<()> {
     let path = path.to_owned();
-    io_on_lane(lane, move || easyhub_core_base::support::remove_dir_all_forced(&path).map_err(|failure| failure.error)).await
+    // Generic over LaneToken (callers pass CpuBulk, which does not yet carry an easyhub_fsio WriteProof).
+    io_on_lane(lane, move || easyhub_core_base::support::remove_dir_all_forced(&easyhub_fsio::Unlaned, &path).map_err(|failure| failure.error)).await
 }
 
 /// The names directly inside `path`; a directory that cannot be read has none (`readdirSync` in a

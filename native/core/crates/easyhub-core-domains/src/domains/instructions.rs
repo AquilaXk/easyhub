@@ -190,9 +190,8 @@ enum Found {
     Text(String),
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of the lane jobs that read an item's state")]
-fn read_instruction_file(path: &Path) -> Found {
-    let meta = match std::fs::metadata(path) {
+fn read_instruction_file(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Found {
+    let meta = match easyhub_fsio::metadata(proof, path) {
         Ok(meta) => meta,
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             return Found::Absent;
@@ -202,7 +201,7 @@ fn read_instruction_file(path: &Path) -> Found {
     if !meta.is_file() {
         return Found::Problem("unreadable");
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = easyhub_fsio::read(proof, path) else {
         return Found::Problem("unreadable");
     };
     match decode_file(&bytes) {
@@ -238,13 +237,13 @@ impl Item {
     }
 
     /// `stateOf`.
-    fn state(&self) -> Value {
-        let shipped_text = match read_instruction_file(&self.shipped) {
+    fn state(&self, proof: &impl easyhub_fsio::ReadProof) -> Value {
+        let shipped_text = match read_instruction_file(proof, &self.shipped) {
             Found::Text(text) => text,
             _ => String::new(),
         };
         let default_body = self.body(&shipped_text);
-        let user = read_instruction_file(&self.user);
+        let user = read_instruction_file(proof, &self.user);
         let user_text = match &user {
             Found::Text(text) if !text.is_empty() => Some(text.as_str()),
             _ => None,
@@ -373,7 +372,7 @@ impl InstructionsService {
     }
 
     async fn state(&self, req: &CoreRequest, item: Item) -> Result<Value, CoreError> {
-        on_lane(self.interactive, &req.ctx.cancel, move |_| item.state()).await
+        on_lane(self.interactive, &req.ctx.cancel, move |lane| item.state(lane)).await
     }
 
     async fn list(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -384,7 +383,7 @@ impl InstructionsService {
         for (style, _) in STYLES {
             items.push(self.item("outputStyle", style)?);
         }
-        on_lane(self.interactive, &req.ctx.cancel, move |_| Value::Array(items.iter().map(Item::state).collect())).await
+        on_lane(self.interactive, &req.ctx.cancel, move |lane| Value::Array(items.iter().map(|item| item.state(lane)).collect())).await
     }
 
     async fn get(&self, req: &CoreRequest) -> Result<Value, CoreError> {
@@ -415,13 +414,13 @@ impl InstructionsService {
     /// The bytes that reach the disk must pass the reader's check, or the saved file would be ignored.
     fn write_override(item: &Item, body: &str, expected: Option<&Value>, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> Result<(), CoreError> {
         locked(&item.user, || {
-            let before = item.state();
+            let before = item.state(lane);
             Self::assert_current(expected, &before, &item.id)?;
             let default_body = before["defaultBody"].as_str().unwrap_or_default();
             if normalize_text(body) == normalize_text(default_body) {
-                return remove_file_forced(&item.user).map_err(|e| io_failure(DOMAIN, &e));
+                return remove_file_forced(lane, &item.user).map_err(|e| io_failure(DOMAIN, &e));
             }
-            let shipped_text = match read_instruction_file(&item.shipped) {
+            let shipped_text = match read_instruction_file(lane, &item.shipped) {
                 Found::Text(text) => text,
                 _ => String::new(),
             };
@@ -455,9 +454,9 @@ impl InstructionsService {
             move || async move {
                 on_lane(durability, &cancel, write).await??;
                 changed.changed().await;
-                on_lane(interactive, &cancel, move |_| item.state()).await
+                on_lane(interactive, &cancel, move |lane| item.state(lane)).await
             },
-            move || async move { on_lane(interactive, &replay_cancel, move |_| again.state()).await },
+            move || async move { on_lane(interactive, &replay_cancel, move |lane| again.state(lane)).await },
         )
         .await
     }
@@ -468,20 +467,19 @@ impl InstructionsService {
         // Read raw: the typed field folds `null` into absent, and `null` must stay distinct.
         let expected = req.params.get("expectedRevision").cloned();
         let target = item.clone();
-        self.write_then_state(req, item, move |_| Self::remove_override(&target, expected.as_ref())).await
+        self.write_then_state(req, item, move |lane| Self::remove_override(lane, &target, expected.as_ref())).await
     }
 
-    #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
-    fn remove_override(item: &Item, expected: Option<&Value>) -> Result<(), CoreError> {
+    fn remove_override(lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, item: &Item, expected: Option<&Value>) -> Result<(), CoreError> {
         locked(&item.user, || {
-            if !item.user.exists() {
+            if !easyhub_fsio::exists(lane, &item.user).unwrap_or(false) {
                 return Err(bad_argument(format!("\"{}\" has no user override to reset", item.id)));
             }
-            Self::assert_current(expected, &item.state(), &item.id)?;
-            remove_file_forced(&item.user).map_err(|e| io_failure(DOMAIN, &e))?;
+            Self::assert_current(expected, &item.state(lane), &item.id)?;
+            remove_file_forced(lane, &item.user).map_err(|e| io_failure(DOMAIN, &e))?;
             let mut backup = item.user.as_os_str().to_owned();
             backup.push(".bak");
-            remove_file_forced(Path::new(&backup)).map_err(|e| io_failure(DOMAIN, &e))
+            remove_file_forced(lane, Path::new(&backup)).map_err(|e| io_failure(DOMAIN, &e))
         })
     }
 

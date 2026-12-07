@@ -1714,7 +1714,9 @@ impl HostRunParts {
         // The image choices of this session, read afresh for every request (a choice made after a refusal applies to the next send).
         let (overlay_dir, overlay_thread) = (seams.data_dir(), thread.as_str().to_owned());
         config.image_overlay = Some(Arc::new(move || {
-            easyhub_core_session::session::image_overlay_store::load(&overlay_dir, &overlay_thread).map_err(|error| format!("{error:?}"))
+            // Read synchronously inside the agent-send turn closure outside any lane job.
+            easyhub_core_session::session::image_overlay_store::load(&easyhub_fsio::Unlaned, &overlay_dir, &overlay_thread)
+                .map_err(|error| format!("{error:?}"))
         }));
         // `loop-state.mjs`: a compaction between turns parked a one-shot intent; the turn's first send takes it and the record
         // drops it.

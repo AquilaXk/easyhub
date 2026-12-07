@@ -1,13 +1,12 @@
 //! The review store's files on the I/O lanes ([`ReviewDisk`]): reads on the interactive lane,
 //! writes and removals on the durability lane, as every other store of the core.
-// Every std::fs call here is the body of a lane job.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blocking file I/O inside lane jobs")]
 
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use easyhub_fsio::ReadProof;
 use easyhub_rt::InLane;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneToken;
@@ -107,8 +106,8 @@ fn missing(error: &std::io::Error) -> bool {
 }
 
 /// `realpath` without the `\\?\` prefix Windows' canonicalize adds.
-fn real_path(path: &Path) -> std::io::Result<PathBuf> {
-    let real = std::fs::canonicalize(path)?;
+fn real_path(proof: &impl ReadProof, path: &Path) -> std::io::Result<PathBuf> {
+    let real = easyhub_fsio::canonicalize(proof, path)?;
     let text = real.display().to_string();
     Ok(match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
@@ -128,10 +127,10 @@ pub(super) fn is_outside_path(path: &str) -> bool {
 
 /// `safeCurrentFile`: the recorded file's absolute path when it may be read; `Ok(None)` when
 /// absent, `Err(())` when it is reached through a link or cannot be told.
-fn safe_current_file(root: &str, path: &str) -> Result<Option<PathBuf>, ()> {
+fn safe_current_file(proof: &impl ReadProof, root: &str, path: &str) -> Result<Option<PathBuf>, ()> {
     let outside = is_outside_path(path);
     let file = if outside { nodepath::resolve_host(&[path]) } else { nodepath::resolve_host(&[root, path]) };
-    let meta = match std::fs::symlink_metadata(&file) {
+    let meta = match easyhub_fsio::symlink_metadata(proof, &file) {
         Ok(meta) => meta,
         Err(e) if missing(&e) => return Ok(None),
         Err(_) => return Err(()),
@@ -141,14 +140,14 @@ fn safe_current_file(root: &str, path: &str) -> Result<Option<PathBuf>, ()> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(());
         }
-        let real = real_path(Path::new(&file)).map_err(|_| ())?;
+        let real = real_path(proof, Path::new(&file)).map_err(|_| ())?;
         if change_path_key(&real.display().to_string()) != change_path_key(&file) {
             return Err(());
         }
     } else {
         // An in-root file is followed only while it stays inside the recorded root.
-        let real_root = real_path(Path::new(root)).map_err(|_| ())?;
-        let real_file = match real_path(Path::new(&file)) {
+        let real_root = real_path(proof, Path::new(root)).map_err(|_| ())?;
+        let real_file = match real_path(proof, Path::new(&file)) {
             Ok(f) => f,
             Err(e) if missing(&e) => return Ok(None),
             Err(_) => return Err(()),
@@ -162,9 +161,9 @@ fn safe_current_file(root: &str, path: &str) -> Result<Option<PathBuf>, ()> {
 
 /// `readBounded`: at most `max_bytes` of a regular file, sized by the file plus one byte so a
 /// file that grew since its stat is not read part-way; `None` when it is larger.
-fn bounded_read(file: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let mut handle = std::fs::File::open(file)?;
-    let meta = handle.metadata()?;
+fn bounded_read(proof: &impl ReadProof, file: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut handle = easyhub_fsio::File::open(proof, file)?;
+    let meta = handle.metadata(proof)?;
     if !meta.is_file() || meta.len() > max_bytes {
         return Ok(None);
     }
@@ -193,26 +192,26 @@ fn rm_recursive(lane: &InLane<easyhub_rt::DurabilityIo>, path: &Path) -> std::io
     }
 }
 
-struct ReadOnlyFs;
+struct ReadOnlyFs<'a>(&'a InLane<InteractiveIo>);
 
-fn fs_read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+fn fs_read(proof: &impl ReadProof, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match easyhub_fsio::read(proof, path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if missing(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn fs_stat(path: &Path) -> std::io::Result<Option<FileStamp>> {
-    match std::fs::metadata(path) {
+fn fs_stat(proof: &impl ReadProof, path: &Path) -> std::io::Result<Option<FileStamp>> {
+    match easyhub_fsio::metadata(proof, path) {
         Ok(meta) => Ok(Some(stamp(&meta))),
         Err(e) if missing(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn fs_list(path: &Path) -> std::io::Result<Vec<(String, bool, bool)>> {
-    let entries = match std::fs::read_dir(path) {
+fn fs_list(proof: &impl ReadProof, path: &Path) -> std::io::Result<Vec<(String, bool, bool)>> {
+    let entries = match easyhub_fsio::read_dir(proof, path) {
         Ok(entries) => entries,
         Err(e) if missing(&e) => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -220,33 +219,33 @@ fn fs_list(path: &Path) -> std::io::Result<Vec<(String, bool, bool)>> {
     let mut out = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let kind = entry.file_type()?;
+        let kind = entry.file_type(proof)?;
         out.push((entry.file_name().to_string_lossy().into_owned(), kind.is_file(), kind.is_dir()));
     }
     Ok(out)
 }
 
-impl ReadFs for ReadOnlyFs {
+impl ReadFs for ReadOnlyFs<'_> {
     fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-        fs_read(path)
+        fs_read(self.0, path)
     }
     fn stat(&self, path: &Path) -> std::io::Result<Option<FileStamp>> {
-        fs_stat(path)
+        fs_stat(self.0, path)
     }
     fn list(&self, path: &Path) -> std::io::Result<Vec<(String, bool, bool)>> {
-        fs_list(path)
+        fs_list(self.0, path)
     }
 }
 
 impl ReadFs for LaneFs<'_> {
     fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-        fs_read(path)
+        fs_read(self.lane, path)
     }
     fn stat(&self, path: &Path) -> std::io::Result<Option<FileStamp>> {
-        fs_stat(path)
+        fs_stat(self.lane, path)
     }
     fn list(&self, path: &Path) -> std::io::Result<Vec<(String, bool, bool)>> {
-        fs_list(path)
+        fs_list(self.lane, path)
     }
 }
 
@@ -259,7 +258,7 @@ impl BlockingFs for LaneFs<'_> {
     }
 
     fn remove(&self, path: &Path) -> std::io::Result<()> {
-        match std::fs::remove_file(path) {
+        match easyhub_fsio::remove_file(self.lane, path) {
             Ok(()) => Ok(()),
             Err(e) if missing(&e) => Ok(()),
             Err(e) => Err(e),
@@ -279,8 +278,8 @@ impl BlockingFs for LaneFs<'_> {
         use std::io::Write;
         #[cfg(test)]
         self.faults.before_write();
-        let mut handle = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
-        let prior = handle.metadata()?.len();
+        let mut handle = easyhub_fsio::OpenOptions::new().append(true).create(true).open(self.lane, path)?;
+        let prior = handle.metadata(self.lane)?.len();
         let landed = (|| -> std::io::Result<()> {
             #[cfg(test)]
             let bytes_written = if self.faults.short_append.load(std::sync::atomic::Ordering::SeqCst) { &bytes[..bytes.len() - 1] } else { bytes };
@@ -288,7 +287,7 @@ impl BlockingFs for LaneFs<'_> {
             let bytes_written = bytes;
             handle.write_all(bytes_written)?;
             let mut held = vec![0u8; bytes.len()];
-            let mut reader = std::fs::File::open(path)?;
+            let mut reader = easyhub_fsio::File::open(self.lane, path)?;
             reader.seek(std::io::SeekFrom::Start(prior))?;
             // A read-back that ends early is the line not whole, as Node's `bytesRead !== held.length`.
             if let Err(e) = reader.read_exact(&mut held) {
@@ -302,25 +301,25 @@ impl BlockingFs for LaneFs<'_> {
         drop(handle);
         if let Err(error) = landed {
             // By the path: Windows refuses to truncate through a handle opened to append.
-            let cut = std::fs::OpenOptions::new().write(true).open(path).and_then(|file| file.set_len(prior));
+            let cut = easyhub_fsio::OpenOptions::new().write(true).open(self.lane, path).and_then(|file| file.set_len(self.lane, prior));
             return Err(match cut {
                 Ok(()) => error,
                 Err(cut) => std::io::Error::new(error.kind(), format!("{error} (the file was not cut back: {cut})")),
             });
         }
-        Ok(Appended { prior_size: prior, stamp: stamp(&std::fs::metadata(path)?) })
+        Ok(Appended { prior_size: prior, stamp: stamp(&easyhub_fsio::metadata(self.lane, path)?) })
     }
 }
 
-fn fs_current_text(root: &str, path: &str) -> CurrentText {
-    let file = match safe_current_file(root, path) {
+fn fs_current_text(proof: &impl ReadProof, root: &str, path: &str) -> CurrentText {
+    let file = match safe_current_file(proof, root, path) {
         Ok(Some(file)) => file,
         Ok(None) => return CurrentText::Absent,
         Err(()) => return CurrentText::Unreadable,
     };
     let read = || -> std::io::Result<Option<Vec<u8>>> {
-        let mut handle = std::fs::File::open(&file)?;
-        let meta = handle.metadata()?;
+        let mut handle = easyhub_fsio::File::open(proof, &file)?;
+        let meta = handle.metadata(proof)?;
         if !meta.is_file() || meta.len() > NET_TEXT_MAX_BYTES {
             return Ok(None);
         }
@@ -344,7 +343,7 @@ fn fs_current_text(root: &str, path: &str) -> CurrentText {
 impl ReviewDisk for LaneDisk {
     async fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         let path = path.to_owned();
-        self.interactive(move |_| match std::fs::read(&path) {
+        self.interactive(move |lane| match easyhub_fsio::read(lane, &path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if missing(&e) => Ok(None),
             Err(e) => Err(e),
@@ -354,7 +353,7 @@ impl ReviewDisk for LaneDisk {
 
     async fn stat(&self, path: &Path) -> std::io::Result<Option<FileStamp>> {
         let path = path.to_owned();
-        self.interactive(move |_| match std::fs::metadata(&path) {
+        self.interactive(move |lane| match easyhub_fsio::metadata(lane, &path) {
             Ok(meta) => Ok(Some(stamp(&meta))),
             Err(e) if missing(&e) => Ok(None),
             Err(e) => Err(e),
@@ -366,7 +365,7 @@ impl ReviewDisk for LaneDisk {
         let path = path.to_owned();
         self.durable(move |lane| {
             if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
+                easyhub_fsio::create_dir_all(lane, dir)?;
             }
             easyhub_statefile::write_file(lane, &path, &bytes, &Opts::default()).map(|_| ()).map_err(|e| std::io::Error::other(e.to_string()))
         })
@@ -375,7 +374,7 @@ impl ReviewDisk for LaneDisk {
 
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
         let path = path.to_owned();
-        self.durable(move |_| match std::fs::remove_file(&path) {
+        self.durable(move |lane| match easyhub_fsio::remove_file(lane, &path) {
             Ok(()) => Ok(()),
             Err(e) if missing(&e) => Ok(()),
             Err(e) => Err(e),
@@ -385,11 +384,11 @@ impl ReviewDisk for LaneDisk {
 
     async fn list(&self, dir: &Path) -> std::io::Result<Vec<(String, FileStamp)>> {
         let dir = dir.to_owned();
-        self.interactive(move |_| {
+        self.interactive(move |lane| {
             let mut out = Vec::new();
-            for entry in std::fs::read_dir(&dir)? {
+            for entry in easyhub_fsio::read_dir(lane, &dir)? {
                 let entry = entry?;
-                if let Ok(meta) = entry.metadata() {
+                if let Ok(meta) = entry.metadata(lane) {
                     out.push((entry.file_name().to_string_lossy().into_owned(), stamp(&meta)));
                 }
             }
@@ -400,12 +399,12 @@ impl ReviewDisk for LaneDisk {
 
     async fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
         let dir = dir.to_owned();
-        self.durable(move |_| std::fs::create_dir_all(&dir)).await?
+        self.durable(move |lane| easyhub_fsio::create_dir_all(lane, &dir)).await?
     }
 
     async fn lstat(&self, path: &Path) -> std::io::Result<Option<LinkStat>> {
         let path = path.to_owned();
-        self.interactive(move |_| match std::fs::symlink_metadata(&path) {
+        self.interactive(move |lane| match easyhub_fsio::symlink_metadata(lane, &path) {
             Ok(meta) => Ok(Some(LinkStat {
                 is_file: meta.is_file(),
                 is_symlink: meta.file_type().is_symlink(),
@@ -420,7 +419,7 @@ impl ReviewDisk for LaneDisk {
     }
 
     async fn blocking_read(&self, job: ReadJob) -> std::io::Result<()> {
-        self.interactive(move |_| job(&ReadOnlyFs)).await
+        self.interactive(move |lane| job(&ReadOnlyFs(lane))).await
     }
 
     async fn blocking(&self, lock: Option<(&Path, std::time::Duration)>, job: BlockingJob) -> std::io::Result<()> {
@@ -451,13 +450,13 @@ impl ReviewDisk for LaneDisk {
 
     async fn current_file(&self, root: &str, path: &str) -> CurrentFile {
         let (root, path) = (root.to_owned(), path.to_owned());
-        self.interactive(move |_| {
-            let file = match safe_current_file(&root, &path) {
+        self.interactive(move |lane| {
+            let file = match safe_current_file(lane, &root, &path) {
                 Ok(Some(file)) => file,
                 Ok(None) => return CurrentFile::Absent,
                 Err(()) => return CurrentFile::Unsafe,
             };
-            match std::fs::metadata(&file) {
+            match easyhub_fsio::metadata(lane, &file) {
                 Ok(meta) if meta.is_file() => {
                     let sig = format!("{}:{}:{}", meta.len(), mtime_ms(&meta), change_ms(&meta));
                     CurrentFile::Present { file, size: meta.len(), sig }
@@ -473,15 +472,15 @@ impl ReviewDisk for LaneDisk {
 
     async fn read_bounded(&self, file: &Path, max_bytes: u64) -> Option<Vec<u8>> {
         let file = file.to_owned();
-        self.interactive(move |_| bounded_read(&file, max_bytes).ok().flatten()).await.ok().flatten()
+        self.interactive(move |lane| bounded_read(lane, &file, max_bytes).ok().flatten()).await.ok().flatten()
     }
 
     async fn file_digest(&self, file: &Path, max_bytes: u64) -> Option<String> {
         use sha2::Digest;
         let file = file.to_owned();
-        self.interactive(move |_| {
-            let mut handle = std::fs::File::open(&file).ok()?;
-            let meta = handle.metadata().ok()?;
+        self.interactive(move |lane| {
+            let mut handle = easyhub_fsio::File::open(lane, &file).ok()?;
+            let meta = handle.metadata(lane).ok()?;
             if !meta.is_file() || meta.len() > max_bytes {
                 return None;
             }
@@ -503,12 +502,12 @@ impl ReviewDisk for LaneDisk {
 
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         let (from, to) = (from.to_owned(), to.to_owned());
-        self.durable(move |_| std::fs::rename(&from, &to)).await?
+        self.durable(move |lane| easyhub_fsio::rename(lane, &from, &to)).await?
     }
 
     async fn copy_file(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         let (from, to) = (from.to_owned(), to.to_owned());
-        self.durable(move |_| std::fs::copy(&from, &to).map(|_| ())).await?
+        self.durable(move |lane| easyhub_fsio::copy(lane, &from, &to).map(|_| ())).await?
     }
 
     async fn remove_tree(&self, dir: &Path) -> std::io::Result<()> {
@@ -521,7 +520,7 @@ impl ReviewDisk for LaneDisk {
                     Ok(()) => return Ok(()),
                     Err(e) if missing(&e) => return Ok(()),
                     Err(e) if attempt == 5 => return Err(e),
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    Err(_) => easyhub_fsio::sleep(lane, std::time::Duration::from_millis(100)),
                 }
             }
             Ok(())
@@ -531,12 +530,12 @@ impl ReviewDisk for LaneDisk {
 
     async fn is_dir(&self, path: &Path) -> bool {
         let path = path.to_owned();
-        self.interactive(move |_| std::fs::metadata(&path).is_ok_and(|m| m.is_dir())).await.unwrap_or(false)
+        self.interactive(move |lane| easyhub_fsio::metadata(lane, &path).is_ok_and(|m| m.is_dir())).await.unwrap_or(false)
     }
 
     async fn current_text(&self, root: &str, path: &str) -> CurrentText {
         let (root, path) = (root.to_owned(), path.to_owned());
-        self.interactive(move |_| fs_current_text(&root, &path)).await.unwrap_or(CurrentText::Unreadable)
+        self.interactive(move |lane| fs_current_text(lane, &root, &path)).await.unwrap_or(CurrentText::Unreadable)
     }
 
     fn now_ms(&self) -> f64 {

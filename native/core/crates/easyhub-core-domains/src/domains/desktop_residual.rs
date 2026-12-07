@@ -10,11 +10,6 @@
 //!
 //! `PathFlavor` carries the platform's path rules, so both flavors are tested on any host.
 
-#![allow(
-    clippy::disallowed_methods,
-    reason = "file work runs as the body of a durability-io lane job; the font listing waits on its child with a channel timeout"
-)]
-
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
@@ -466,19 +461,18 @@ pub fn attachment_view_name(meta: &SessionAttachment) -> String {
 
 /// Writes the attachment to `<temp>/easyhub-attachments/<id16>-<name>` (the same temp convention as an opened data: attachment)
 /// and returns its path, so the file previews through the ordinary file preview paths.
-#[allow(clippy::disallowed_types, reason = "attachment staging is invoked inside DesktopResidual durability-lane publication")]
-pub fn stage_session_attachment(temp: &Path, meta: &SessionAttachment, bytes: &[u8]) -> Result<PathBuf, String> {
+pub fn stage_session_attachment(proof: &impl easyhub_fsio::WriteProof, temp: &Path, meta: &SessionAttachment, bytes: &[u8]) -> Result<PathBuf, String> {
     if temp.as_os_str().is_empty() {
         return Err("Unable to open file: no temporary directory.".to_owned());
     }
     let directory = temp.join("easyhub-attachments");
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    easyhub_fsio::create_dir_all(proof, &directory).map_err(|error| error.to_string())?;
     let file = directory.join(format!("{}-{}", &meta.id[..16], attachment_view_name(meta)));
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = easyhub_fsio::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(&file).map_err(|error| error.to_string())?, bytes).map_err(|error| error.to_string())?;
+    options.mode(0o600);
+    std::io::Write::write_all(&mut options.open(proof, &file).map_err(|error| error.to_string())?, bytes).map_err(|error| error.to_string())?;
     Ok(file)
 }
 
@@ -585,8 +579,8 @@ fn holds_no_data(text: &str) -> bool {
 /// The object a JSONC file holds; `None` when it is missing, or empty / NUL-filled (what a crash leaves of a user-edited
 /// file), which means "no settings". A file that is not an object also answers `None`; a parse failure or a read failure other
 /// than a missing file is an error.
-pub fn read_jsonc_file(path: &Path) -> Result<Option<Map<String, Value>>, String> {
-    let bytes = match std::fs::read(path) {
+pub fn read_jsonc_file(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let bytes = match easyhub_fsio::read(proof, path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -654,7 +648,11 @@ pub fn host_platform() -> &'static str {
 }
 
 /// The stdout of a listing command that exits 0 within the time limit and prints at most the buffer limit; any failure is `None`.
-#[allow(clippy::disallowed_types, reason = "font listing runs inside the desktop/fonts/list durability-lane job and bounds its child wait")]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "font listing runs inside the desktop/fonts/list durability-lane job and bounds its child wait"
+)]
 fn run_listing(file: &str, args: &[&str]) -> Option<String> {
     let mut command = std::process::Command::new(file);
     command.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
@@ -792,7 +790,7 @@ impl DomainService for DesktopResidualService {
                 let (meta, bytes) = self.attachment(&params).await?;
                 let temp = self.temp.clone();
                 let record = meta.clone();
-                let path = on_lane_wait(self.durability, &req.ctx.cancel, move |_| stage_session_attachment(&temp, &record, &bytes))
+                let path = on_lane_wait(self.durability, &req.ctx.cancel, move |lane| stage_session_attachment(lane, &temp, &record, &bytes))
                     .await?
                     .map_err(|error| failed(DOMAIN, error))?;
                 reply(json!({ "path": path.to_string_lossy(), "attachment": meta.to_json() }))
@@ -800,7 +798,8 @@ impl DomainService for DesktopResidualService {
             "desktop/workflowConfig/read" => {
                 let params: ConfigParams = decode(&req)?;
                 let path = PathBuf::from(params.path);
-                let config = on_lane_wait(self.durability, &req.ctx.cancel, move |_| read_jsonc_file(&path)).await?.map_err(|error| failed(DOMAIN, error))?;
+                let config =
+                    on_lane_wait(self.durability, &req.ctx.cancel, move |lane| read_jsonc_file(lane, &path)).await?.map_err(|error| failed(DOMAIN, error))?;
                 reply(json!({ "config": config }))
             }
             "desktop/fonts/list" => {

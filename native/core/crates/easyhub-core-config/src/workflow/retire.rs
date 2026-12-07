@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "lane job bodies: the service runs these functions on io lanes")]
-
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -38,26 +36,26 @@ fn hash_text(text: &str) -> String {
 }
 
 /// `fileHash(file)`: `None` when unreadable.
-fn file_hash(file: &Path) -> Option<String> {
-    std::fs::read(file).ok().map(|bytes| hash_text(&String::from_utf8_lossy(&bytes)))
+fn file_hash(proof: &impl easyhub_fsio::ReadProof, file: &Path) -> Option<String> {
+    easyhub_fsio::read(proof, file).ok().map(|bytes| hash_text(&String::from_utf8_lossy(&bytes)))
 }
 
 /// `readTreeFiles(dir)`: every regular file below, with its `/` path; any unreadable entry fails the whole read, and so does a
 /// link (symlink, junction, a broken one too): a tree holding one is no unmodified shipped copy.
-fn read_tree_files(dir: &Path, prefix: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+fn read_tree_files(proof: &impl easyhub_fsio::ReadProof, dir: &Path, prefix: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
+    for entry in easyhub_fsio::read_dir(proof, dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-        let kind = entry.file_type()?;
+        let kind = entry.file_type(proof)?;
         if kind.is_symlink() {
             return Err(std::io::Error::other(format!("{} is a link", entry.path().display())));
         }
         if kind.is_dir() {
-            files.extend(read_tree_files(&entry.path(), &rel)?);
+            files.extend(read_tree_files(proof, &entry.path(), &rel)?);
         } else if kind.is_file() {
-            files.push((rel, std::fs::read(entry.path())?));
+            files.push((rel, easyhub_fsio::read(proof, entry.path())?));
         }
     }
     Ok(files)
@@ -78,19 +76,20 @@ fn hash_tree(files: &[(String, Vec<u8>)]) -> String {
 }
 
 /// `treeHashFromDir(dir)`.
-fn tree_hash_from_dir(dir: &Path) -> Option<String> {
-    read_tree_files(dir, "").ok().map(|files| hash_tree(&files))
+fn tree_hash_from_dir(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> Option<String> {
+    read_tree_files(proof, dir, "").ok().map(|files| hash_tree(&files))
 }
 
 /// `loadShippedHistory(rootDir)`: `{ ...EMPTY_HISTORY, ...parsed }`; a missing or unparsable file is the empty history.
 ///
 /// A string-valued file spreads into one key per UTF-16 unit; such a unit may be a lone surrogate, which no Rust string holds, so
 /// the units come back beside the map and `history_stamp` writes them as `JSON.stringify` does. Only the stamp reads them.
-fn load_history(root: &Path) -> (History, Vec<u16>) {
+fn load_history(proof: &impl easyhub_fsio::ReadProof, root: &Path) -> (History, Vec<u16>) {
     let mut history: History = HISTORY_SECTIONS.iter().map(|section| ((*section).to_owned(), Value::Object(Map::new()))).collect();
     let mut spread = Vec::new();
-    let parsed =
-        std::fs::read(root.join("defaults").join("shipped-history.json")).ok().and_then(|bytes| easyhub_js::json_parse(&String::from_utf8_lossy(&bytes)).ok());
+    let parsed = easyhub_fsio::read(proof, root.join("defaults").join("shipped-history.json"))
+        .ok()
+        .and_then(|bytes| easyhub_js::json_parse(&String::from_utf8_lossy(&bytes)).ok());
     match parsed {
         Some(Value::Object(map)) => history.extend(map),
         Some(Value::Array(items)) => history.extend(items.into_iter().enumerate().map(|(at, item)| (at.to_string(), item))),
@@ -160,12 +159,12 @@ fn past_hashes(section: Option<&Value>, name: &str, site: &str) -> Result<Vec<St
 }
 
 /// `childNames(root, kind)`: the folders, or the `.md` files, below `root`.
-fn child_names(root: &Path, folders: bool) -> Vec<std::ffi::OsString> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+fn child_names(proof: &impl easyhub_fsio::ReadProof, root: &Path, folders: bool) -> Vec<std::ffi::OsString> {
+    let Ok(entries) = easyhub_fsio::read_dir(proof, root) else { return Vec::new() };
     entries
         .filter_map(Result::ok)
         .filter(|entry| {
-            let Ok(kind) = entry.file_type() else { return false };
+            let Ok(kind) = entry.file_type(proof) else { return false };
             if folders { kind.is_dir() } else { kind.is_file() && entry.file_name().to_string_lossy().to_lowercase().ends_with(".md") }
         })
         .map(|entry| entry.file_name())
@@ -173,40 +172,45 @@ fn child_names(root: &Path, folders: bool) -> Vec<std::ffi::OsString> {
 }
 
 /// `holdsOnlyEditorFiles(dir, allowed, entry)`: the copy holds the entry file and nothing but editor files and strays.
-fn holds_only_editor_files(dir: &Path, allowed: &[&str], entry: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+fn holds_only_editor_files(proof: &impl easyhub_fsio::ReadProof, dir: &Path, allowed: &[&str], entry: &str) -> bool {
+    let Ok(entries) = easyhub_fsio::read_dir(proof, dir) else { return false };
     let Ok(entries) = entries.collect::<Result<Vec<_>, _>>() else { return false };
-    let named = |item: &std::fs::DirEntry| item.file_name().to_string_lossy().into_owned();
-    let is_file = |item: &std::fs::DirEntry| item.file_type().is_ok_and(|kind| kind.is_file());
+    let named = |item: &easyhub_fsio::DirEntry| item.file_name().to_string_lossy().into_owned();
+    let is_file = |item: &easyhub_fsio::DirEntry| item.file_type(proof).is_ok_and(|kind| kind.is_file());
     entries.iter().any(|item| is_file(item) && named(item) == entry)
         && entries.iter().all(|item| is_file(item) && (allowed.contains(&named(item).as_str()) || is_stray(&named(item))))
 }
 
 /// Whether `path` is a directory itself, not a link (symlink, junction) to one.
-fn real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+fn real_dir(proof: &impl easyhub_fsio::ReadProof, path: &Path) -> bool {
+    easyhub_fsio::symlink_metadata(proof, path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// `retireSeededSkillCopies`: built-in skills (`<root>/defaults/skills/<name>/`) compared as a whole tree. Returns the names retired.
 /// A skills folder or a skill folder that is a link belongs to the tree it points into (people share skills with other tools
 /// that way): it is never retired.
-fn retire_skill_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &History) -> Result<Vec<String>, String> {
+fn retire_skill_copies(
+    lane: &InLane<MaintenanceIo>,
+    paths: &WorkflowPaths,
+    backup: &mut Backup<'_, InLane<MaintenanceIo>>,
+    history: &History,
+) -> Result<Vec<String>, String> {
     let target_root = paths.data.join("skills");
-    if !real_dir(&target_root) {
+    if !real_dir(lane, &target_root) {
         return Ok(Vec::new());
     }
     let section = history.get("skills");
     let mut retired = Vec::new();
     // The bundle is a plugin root; walk the same skill roots the collector reads.
     for bundled_dir in easyhub_mcp::plugins::skills_roots(lane, &paths.root.join("defaults")) {
-        for name in child_names(&bundled_dir, true) {
+        for name in child_names(lane, &bundled_dir, true) {
             let copy = target_root.join(&name);
-            if !real_dir(&copy) {
+            if !real_dir(lane, &copy) {
                 continue;
             }
-            let Some(copy_hash) = tree_hash_from_dir(&copy) else { continue };
+            let Some(copy_hash) = tree_hash_from_dir(lane, &copy) else { continue };
             let text = name.to_string_lossy();
-            let mut known = vec![tree_hash_from_dir(&bundled_dir.join(&name))];
+            let mut known = vec![tree_hash_from_dir(lane, &bundled_dir.join(&name))];
             known.extend(past_hashes(section, &text, "history[entry.name]")?.into_iter().map(Some));
             if !known.contains(&Some(copy_hash)) {
                 continue;
@@ -224,20 +228,25 @@ const PACK_KINDS: [(&str, &str, &[&str]); 2] = [("workflows", "WORKFLOW.md", &["
 
 /// `retireSeededPackCopies`: workflows, agents, output styles and orchestration modes. Returns what was retired as `<folder>/<name>`.
 /// A collection folder that is a link belongs to the tree it points into: nothing is retired out of it.
-fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &History) -> Result<Vec<String>, String> {
+fn retire_pack_copies(
+    lane: &InLane<MaintenanceIo>,
+    paths: &WorkflowPaths,
+    backup: &mut Backup<'_, InLane<MaintenanceIo>>,
+    history: &History,
+) -> Result<Vec<String>, String> {
     let mut retired = Vec::new();
     for (dir, entry, files) in PACK_KINDS {
-        if !real_dir(&paths.data.join(dir)) {
+        if !real_dir(lane, &paths.data.join(dir)) {
             continue;
         }
-        for name in child_names(&paths.data.join(dir), true) {
+        for name in child_names(lane, &paths.data.join(dir), true) {
             let text = name.to_string_lossy().into_owned();
             let copy = paths.data.join(dir).join(&name);
-            let Some(current) = pack_hash_from_dir(&paths.root.join(dir).join(&name), entry, &text) else { continue };
-            if !holds_only_editor_files(&copy, files, entry) {
+            let Some(current) = pack_hash_from_dir(lane, &paths.root.join(dir).join(&name), entry, &text) else { continue };
+            if !holds_only_editor_files(lane, &copy, files, entry) {
                 continue;
             }
-            let copy_hash = pack_hash_from_dir(&copy, entry, &text);
+            let copy_hash = pack_hash_from_dir(lane, &copy, entry, &text);
             let mut known = vec![current];
             known.extend(past_hashes(history.get(dir), &text, "history[kind.historyKey][name]")?);
             if !copy_hash.is_some_and(|hash| known.contains(&hash)) {
@@ -249,16 +258,16 @@ fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &
         }
     }
     for (dir, section) in [("output-styles", "outputStyles"), ("orchestration", "orchestration")] {
-        if !real_dir(&paths.data.join(dir)) {
+        if !real_dir(lane, &paths.data.join(dir)) {
             continue;
         }
-        for name in child_names(&paths.data.join(dir), false) {
+        for name in child_names(lane, &paths.data.join(dir), false) {
             let text = name.to_string_lossy().into_owned();
-            let Some(bundled) = file_hash(&paths.root.join(dir).join(&name)) else { continue };
+            let Some(bundled) = file_hash(lane, &paths.root.join(dir).join(&name)) else { continue };
             let copy = paths.data.join(dir).join(&name);
             let mut known = vec![bundled];
             known.extend(past_hashes(history.get(section), &text, &format!("history.{section}[name]"))?);
-            if !file_hash(&copy).is_some_and(|hash| known.contains(&hash)) {
+            if !file_hash(lane, &copy).is_some_and(|hash| known.contains(&hash)) {
                 continue;
             }
             if backup.move_target(&copy) {
@@ -273,17 +282,17 @@ fn retire_pack_copies(paths: &WorkflowPaths, backup: &mut Backup<'_>, history: &
 /// equal to the CURRENT shipped version are retired on every start, and the (larger) historical comparison runs once per stamp
 /// (separation version + history content), the stamp being written to the marker file when no move failed.
 pub fn retire_seeded_copies(lane: &InLane<MaintenanceIo>, paths: &WorkflowPaths, now: &dyn Fn() -> String) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.data).map_err(|error| error.to_string())?;
-    let mut backup = Backup::new(&paths.data, now);
+    easyhub_fsio::create_dir_all(lane, &paths.data).map_err(|error| error.to_string())?;
+    let mut backup = Backup::new(lane, &paths.data, now);
     let marker: PathBuf = paths.data.join(HISTORY_MARKER_FILE);
-    let (history, spread) = load_history(&paths.root);
+    let (history, spread) = load_history(lane, &paths.root);
     let stamp = history_stamp(&history, &spread);
-    let recorded = std::fs::read(&marker).map(|bytes| js_trim(&String::from_utf8_lossy(&bytes)).to_owned()).unwrap_or_default();
+    let recorded = easyhub_fsio::read(lane, &marker).map(|bytes| js_trim(&String::from_utf8_lossy(&bytes)).to_owned()).unwrap_or_default();
     let include_history = recorded != stamp;
     // `EMPTY_HISTORY` when the historical comparison is not due.
     let used = if include_history { history } else { HISTORY_SECTIONS.iter().map(|section| ((*section).to_owned(), Value::Object(Map::new()))).collect() };
     retire_skill_copies(lane, paths, &mut backup, &used)?;
-    retire_pack_copies(paths, &mut backup, &used)?;
+    retire_pack_copies(lane, paths, &mut backup, &used)?;
     if include_history && backup.failures == 0 {
         // The marker only saves repeating the sweep; a failed write is not an error.
         let _ = write_atomic(lane, &marker, format!("{stamp}\n").as_bytes(), false);

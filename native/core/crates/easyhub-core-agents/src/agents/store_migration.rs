@@ -11,7 +11,6 @@
 //! Both run under one cross-process lock beside the profile, after a user-data backup of `agents/` and `bots/`.
 //! Synchronous file work for a durability lane job: the evidence only the sessions know (a home thread's greeting,
 //! Mixy's thread route) and the config routes arrive in [`Facts`], read before the job.
-#![allow(clippy::disallowed_methods, reason = "lane job bodies: the service runs these functions on a durability lane")]
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -95,8 +94,8 @@ pub struct KindReport {
     pub restored: Vec<String>,
 }
 
-fn read_json(file: &Path) -> Option<Map<String, Value>> {
-    match serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()? {
+fn read_json(proof: &impl easyhub_fsio::ReadProof, file: &Path) -> Option<Map<String, Value>> {
+    match serde_json::from_slice::<Value>(&easyhub_fsio::read(proof, file).ok()?).ok()? {
         Value::Object(map) => Some(map),
         _ => None,
     }
@@ -123,32 +122,43 @@ fn complete_route(route: Option<&Value>) -> Option<Value> {
 }
 
 /// `definitionFile`: `AGENT.md`, or the archived copy of a deleted bot (its chat is kept, so it moves with the others).
-fn definition_file(dir: &Path) -> Option<PathBuf> {
-    if dir.join("AGENT.md").exists() {
+fn definition_file(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> Option<PathBuf> {
+    if easyhub_fsio::exists(proof, dir.join("AGENT.md")).unwrap_or(false) {
         return Some(dir.join("AGENT.md"));
     }
-    (dir.join(DELETED_MARKER).exists() && dir.join(ARCHIVED_FILE).exists()).then(|| dir.join(ARCHIVED_FILE))
+    (easyhub_fsio::exists(proof, dir.join(DELETED_MARKER)).unwrap_or(false) && easyhub_fsio::exists(proof, dir.join(ARCHIVED_FILE)).unwrap_or(false))
+        .then(|| dir.join(ARCHIVED_FILE))
 }
 
-fn read_text(file: &Path) -> String {
-    String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned()
+fn read_text(proof: &impl easyhub_fsio::ReadProof, file: &Path) -> String {
+    String::from_utf8_lossy(&easyhub_fsio::read(proof, file).unwrap_or_default()).into_owned()
 }
 
-fn sub_dirs(root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut names: Vec<String> =
-        entries.flatten().filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir())).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+fn sub_dirs(proof: &impl easyhub_fsio::ReadProof, root: &Path) -> Vec<String> {
+    let Ok(entries) = easyhub_fsio::read_dir(proof, root) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type(proof).is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
     names
 }
 
 /// `evidenceKind`: the explicit kind; else, for an unmarked user-made agent that is no shipped role, `bot` on the
 /// dialog's avatar and default body or the creation greeting of its home thread.
-fn evidence_kind(facts: &Facts, id: &str, frontmatter_kind: Option<&Value>, manifest: &Map<String, Value>, body: &str) -> Option<String> {
+fn evidence_kind(
+    proof: &impl easyhub_fsio::ReadProof,
+    facts: &Facts,
+    id: &str,
+    frontmatter_kind: Option<&Value>,
+    manifest: &Map<String, Value>,
+    body: &str,
+) -> Option<String> {
     if let Some(explicit) = explicit_kind(frontmatter_kind) {
         return Some(explicit);
     }
-    if id.is_empty() || id == "lead" || facts.shipped.join("agents").join(id).join("AGENT.md").exists() {
+    if id.is_empty() || id == "lead" || easyhub_fsio::exists(proof, facts.shipped.join("agents").join(id).join("AGENT.md")).unwrap_or(false) {
         return None;
     }
     if truthy(manifest.get("avatar")) && is_dialog_default_body(body) {
@@ -159,27 +169,27 @@ fn evidence_kind(facts: &Facts, id: &str, frontmatter_kind: Option<&Value>, mani
 
 /// The agent ids under `agents/` the evidence rule may need a home thread of: the caller asks the sessions about
 /// them before the lane job.
-pub fn evidence_candidates(data: &Path, shipped: &Path) -> Vec<String> {
+pub fn evidence_candidates(proof: &impl easyhub_fsio::ReadProof, data: &Path, shipped: &Path) -> Vec<String> {
     let root = data.join("agents");
-    sub_dirs(&root)
+    sub_dirs(proof, &root)
         .into_iter()
-        .filter(|id| id != "lead" && !id.starts_with('.') && !shipped.join("agents").join(id).join("AGENT.md").exists())
-        .filter(|id| definition_file(&root.join(id)).is_some())
+        .filter(|id| id != "lead" && !id.starts_with('.') && !easyhub_fsio::exists(proof, shipped.join("agents").join(id).join("AGENT.md")).unwrap_or(false))
+        .filter(|id| definition_file(proof, &root.join(id)).is_some())
         .collect()
 }
 
 /// `classifyBotIds`: the `agents/` ids the rule classifies as bots (Mixy's `lead` never).
-fn classify_bot_ids(data: &Path, facts: &Facts) -> Vec<String> {
+fn classify_bot_ids(proof: &impl easyhub_fsio::ReadProof, data: &Path, facts: &Facts) -> Vec<String> {
     let root = data.join("agents");
     let mut bots = Vec::new();
-    for id in sub_dirs(&root) {
+    for id in sub_dirs(proof, &root) {
         if id == "lead" {
             continue;
         }
         let dir = root.join(&id);
-        let Some(file) = definition_file(&dir) else { continue };
-        let (frontmatter, body) = read_document(&read_text(&file));
-        if evidence_kind(facts, &id, frontmatter.get("kind"), &manifest_of(&dir), &body).as_deref() == Some("bot") {
+        let Some(file) = definition_file(proof, &dir) else { continue };
+        let (frontmatter, body) = read_document(&read_text(proof, &file));
+        if evidence_kind(proof, facts, &id, frontmatter.get("kind"), &manifest_of(proof, &dir), &body).as_deref() == Some("bot") {
             bots.push(id);
         }
     }
@@ -188,34 +198,38 @@ fn classify_bot_ids(data: &Path, facts: &Facts) -> Vec<String> {
 }
 
 /// `mixyToMigrate`: whether `agents/lead` holds a Mixy the user made or used, never v1.3.0's untouched `{"created": true}`.
-fn mixy_to_migrate(data: &Path, facts: &Facts) -> bool {
+fn mixy_to_migrate(proof: &impl easyhub_fsio::ReadProof, data: &Path, facts: &Facts) -> bool {
     let dir = data.join("agents").join("lead");
-    let manifest = manifest_of(&dir);
+    let manifest = manifest_of(proof, &dir);
     if manifest.get("created") != Some(&Value::Bool(true)) {
         return false;
     }
     let named = manifest.get("name").is_some_and(|name| !easyhub_js::js_trim(&easyhub_js::value_to_string(name)).is_empty());
     let present = |key: &str| manifest.get(key).is_some_and(|value| !value.is_null());
-    let identity = named || present("avatar") || present("connectors") || dir.join("PERSONA.md").exists() || dir.join("AGENT.md").exists();
+    let identity = named
+        || present("avatar")
+        || present("connectors")
+        || easyhub_fsio::exists(proof, dir.join("PERSONA.md")).unwrap_or(false)
+        || easyhub_fsio::exists(proof, dir.join("AGENT.md")).unwrap_or(false);
     identity || facts.mixy_chatted
 }
 
 // --- Content fingerprints (the re-sync rule) ---
 
-fn folder_files(dir: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn folder_files(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> Vec<PathBuf> {
+    fn walk(proof: &impl easyhub_fsio::ReadProof, dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = easyhub_fsio::read_dir(proof, dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => walk(&path, out),
+            match entry.file_type(proof) {
+                Ok(kind) if kind.is_dir() => walk(proof, &path, out),
                 Ok(kind) if kind.is_file() && !path.to_string_lossy().ends_with(".lock") => out.push(path),
                 _ => {}
             }
         }
     }
     let mut files = Vec::new();
-    walk(dir, &mut files);
+    walk(proof, dir, &mut files);
     files.sort_by_key(|path| path.to_string_lossy().into_owned());
     files
 }
@@ -234,13 +248,13 @@ fn canonical(value: &Value) -> Value {
 
 /// A folder's files as one hash; `agent.json` without the keys only the store writes (a bot's route, Mixy's thread id
 /// and created flag), so changing a bot's model never counts as editing its definition.
-fn folder_hash(dir: &Path) -> String {
+fn folder_hash(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> String {
     let mut hash = Sha256::new();
-    for file in folder_files(dir) {
-        let mut bytes = std::fs::read(&file).unwrap_or_default();
+    for file in folder_files(proof, dir) {
+        let mut bytes = easyhub_fsio::read(proof, &file).unwrap_or_default();
         if file.file_name().is_some_and(|name| name == "agent.json")
             && file.parent() == Some(dir)
-            && let Some(mut manifest) = read_json(&file)
+            && let Some(mut manifest) = read_json(proof, &file)
         {
             for key in SPLIT_STORE_ONLY_KEYS {
                 manifest.shift_remove(key);
@@ -257,22 +271,22 @@ fn folder_hash(dir: &Path) -> String {
     hex[..24].to_owned()
 }
 
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
+fn copy_dir(proof: &impl easyhub_fsio::WriteProof, from: &Path, to: &Path) -> io::Result<()> {
+    easyhub_fsio::create_dir_all(proof, to)?;
+    for entry in easyhub_fsio::read_dir(proof, from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+        if entry.file_type(proof)?.is_dir() {
+            copy_dir(proof, &entry.path(), &target)?;
         } else {
-            std::fs::copy(entry.path(), &target)?;
+            easyhub_fsio::copy(proof, entry.path(), &target)?;
         }
     }
     Ok(())
 }
 
-fn remove_best_effort(path: &Path) {
-    let _ = std::fs::remove_dir_all(path);
+fn remove_best_effort(proof: &impl easyhub_fsio::WriteProof, path: &Path) {
+    let _ = easyhub_fsio::remove_dir_all(proof, path);
 }
 
 /// A staging or set-aside folder an earlier run left (`.<id>.<pid>-<time>.<kind>`): the id, the pid-time tag, the kind.
@@ -287,31 +301,31 @@ fn leftover(name: &str) -> Option<(&str, &str, &str)> {
 
 /// A staging folder goes; a set-aside `.old` the manifest names as retired is a committed swap's rest and goes; any
 /// other `.old` is the bot as it was before a run that never committed: it is put back.
-fn sweep_leftovers(bots_root: &Path, retired: &HashSet<String>) -> io::Result<()> {
-    let Ok(entries) = std::fs::read_dir(bots_root) else { return Ok(()) };
+fn sweep_leftovers(proof: &impl easyhub_fsio::WriteProof, bots_root: &Path, retired: &HashSet<String>) -> io::Result<()> {
+    let Ok(entries) = easyhub_fsio::read_dir(proof, bots_root) else { return Ok(()) };
     let names: Vec<String> = entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
     for name in names {
         let Some((id, tag, kind)) = leftover(&name) else { continue };
         let path = bots_root.join(&name);
         if kind == "staging" || retired.contains(&name) {
-            remove_best_effort(&path);
+            remove_best_effort(proof, &path);
             continue;
         }
         let target = bots_root.join(id);
-        if target.exists() {
+        if easyhub_fsio::exists(proof, &target).unwrap_or(false) {
             let pid = tag.split_once('-').map_or("0", |(pid, _)| pid);
             let aside = bots_root.join(format!(".{id}.{pid}-0.staging"));
-            std::fs::rename(&target, &aside)?;
-            remove_best_effort(&aside);
+            easyhub_fsio::rename(proof, &target, &aside)?;
+            remove_best_effort(proof, &aside);
         }
-        std::fs::rename(&path, &target)?;
+        easyhub_fsio::rename(proof, &path, &target)?;
     }
     Ok(())
 }
 
 /// The finished split's record as on disk now.
-fn read_manifest_now(bots_root: &Path) -> Option<Map<String, Value>> {
-    read_json(&bots_root.join(MANIFEST)).filter(|manifest| manifest.get("version").and_then(Value::as_i64) == Some(MANIFEST_VERSION))
+fn read_manifest_now(proof: &impl easyhub_fsio::ReadProof, bots_root: &Path) -> Option<Map<String, Value>> {
+    read_json(proof, &bots_root.join(MANIFEST)).filter(|manifest| manifest.get("version").and_then(Value::as_i64) == Some(MANIFEST_VERSION))
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -320,7 +334,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 
 /// A bot's `agent.json` in `staging`, with `route` (when complete) over what the copy carries.
 fn write_staged_manifest(lane: &InLane<DurabilityIo>, staging: &Path, route: Option<&Value>) -> io::Result<()> {
-    let mut manifest = read_json(&staging.join("agent.json")).unwrap_or_default();
+    let mut manifest = read_json(lane, &staging.join("agent.json")).unwrap_or_default();
     if let Some(route) = complete_route(route) {
         manifest.insert("route".into(), route);
     }
@@ -336,8 +350,8 @@ struct Change {
 // --- The kind stamp ---
 
 /// `delegatedAgentIds`: the agent ids a Lead delegated work to (`agent-workers.json`), lower-cased.
-fn delegated_agent_ids(data: &Path) -> HashSet<String> {
-    let workers = read_json(&data.join("agent-workers.json")).and_then(|doc| doc.get("workers").cloned());
+fn delegated_agent_ids(proof: &impl easyhub_fsio::ReadProof, data: &Path) -> HashSet<String> {
+    let workers = read_json(proof, &data.join("agent-workers.json")).and_then(|doc| doc.get("workers").cloned());
     let rows: Vec<Value> = match workers {
         Some(Value::Array(rows)) => rows,
         Some(Value::Object(map)) => map.into_iter().map(|(_, row)| row).collect(),
@@ -441,7 +455,7 @@ mod tests {
     type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
 
     fn no_leftovers(bots: &Path) {
-        let stray: Vec<String> = sub_dirs(bots).into_iter().filter(|name| name.starts_with('.')).collect();
+        let stray: Vec<String> = sub_dirs(&easyhub_fsio::Unlaned, bots).into_iter().filter(|name| name.starts_with('.')).collect();
         assert!(stray.is_empty(), "{stray:?}");
     }
 
@@ -457,11 +471,11 @@ mod tests {
         write(&bots.join(".d.7-8.old/f.txt"), "d as it was");
         write(&bots.join("d/f.txt"), "d half written");
         let retired: HashSet<String> = [".b.3-4.old".to_owned()].into();
-        sweep_leftovers(&bots, &retired).unwrap();
+        sweep_leftovers(&easyhub_fsio::Unlaned, &bots, &retired).unwrap();
         assert!(!bots.join(".a.1-2.staging").exists());
         assert!(!bots.join(".b.3-4.old").exists());
-        assert_eq!(read_text(&bots.join("c/f.txt")), "c as it was");
-        assert_eq!(read_text(&bots.join("d/f.txt")), "d as it was");
+        assert_eq!(read_text(&easyhub_fsio::Unlaned, &bots.join("c/f.txt")), "c as it was");
+        assert_eq!(read_text(&easyhub_fsio::Unlaned, &bots.join("d/f.txt")), "d as it was");
         no_leftovers(&bots);
     }
 
@@ -501,9 +515,9 @@ mod tests {
         assert_eq!(backups.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(path.join("agents/buddy/AGENT.md").exists(), "the original stays");
         assert!(!path.join("bots/worker-x").exists());
-        let copied = read_json(&path.join("bots/buddy/agent.json")).unwrap();
+        let copied = read_json(&easyhub_fsio::Unlaned, &path.join("bots/buddy/agent.json")).unwrap();
         assert_eq!(copied["route"]["model"], "m");
-        let manifest = read_json(&path.join("bots/migration.json")).unwrap();
+        let manifest = read_json(&easyhub_fsio::Unlaned, &path.join("bots/migration.json")).unwrap();
         assert_eq!(manifest["version"], 1);
         assert_eq!(manifest["bots"], serde_json::json!(["buddy"]));
         assert_eq!(manifest["completedAt"], TEST_NOW);
@@ -531,10 +545,10 @@ mod tests {
         })
         .await;
         assert_eq!(report.stamped, ["measurer"]);
-        assert!(read_text(&path.join("agents/measurer/AGENT.md")).contains("kind: agent"));
-        assert!(!read_text(&path.join("agents/greeted-bot/AGENT.md")).contains("kind:"));
-        assert!(read_text(&path.join("agents/marked/AGENT.md")).contains("kind: bot"));
-        assert!(!read_text(&path.join("agents/maintainer/AGENT.md")).contains("kind:"), "a role of the off roster is never stamped");
+        assert!(read_text(&easyhub_fsio::Unlaned, &path.join("agents/measurer/AGENT.md")).contains("kind: agent"));
+        assert!(!read_text(&easyhub_fsio::Unlaned, &path.join("agents/greeted-bot/AGENT.md")).contains("kind:"));
+        assert!(read_text(&easyhub_fsio::Unlaned, &path.join("agents/marked/AGENT.md")).contains("kind: bot"));
+        assert!(!read_text(&easyhub_fsio::Unlaned, &path.join("agents/maintainer/AGENT.md")).contains("kind:"), "a role of the off roster is never stamped");
         let (dir, with) = (path.clone(), facts);
         let again = run_on(move |lane| stamp_agent_kinds(lane, &dir, &with, &|_| unreachable!("it ran already"))).await;
         assert!(again.skipped);
@@ -559,7 +573,7 @@ mod tests {
         let seen = Seen::default();
         let report = split(&path, &buddy_facts(&path), &seen).await;
         assert_eq!(report.bots, ["buddy"]);
-        assert_eq!(read_text(&path.join("bots/buddy/AGENT.md")), "the bot as it was", "the set-aside copy is back, not a second copy");
+        assert_eq!(read_text(&easyhub_fsio::Unlaned, &path.join("bots/buddy/AGENT.md")), "the bot as it was", "the set-aside copy is back, not a second copy");
         assert!(seen.lock().unwrap().is_empty(), "nothing was copied, so nothing is backed up");
         assert!(path.join("bots/migration.json").exists());
         no_leftovers(&path.join("bots"));
@@ -579,8 +593,12 @@ mod tests {
         assert_eq!(again.changed, ["buddy"]);
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(seen.lock().unwrap()[1], (true, true));
-        assert!(read_text(&path.join("bots/buddy/AGENT.md")).contains("buddy2"));
-        assert_eq!(read_json(&path.join("bots/buddy/agent.json")).unwrap()["route"]["model"], "m", "the bot's own route survives the re-sync");
+        assert!(read_text(&easyhub_fsio::Unlaned, &path.join("bots/buddy/AGENT.md")).contains("buddy2"));
+        assert_eq!(
+            read_json(&easyhub_fsio::Unlaned, &path.join("bots/buddy/agent.json")).unwrap()["route"]["model"],
+            "m",
+            "the bot's own route survives the re-sync"
+        );
         no_leftovers(&path.join("bots"));
         // Edited in both places: the bots/ copy is kept and nothing is backed up.
         std::thread::sleep(Duration::from_millis(60));
@@ -589,7 +607,7 @@ mod tests {
         let kept = split(&path, &buddy_facts(&path), &seen).await;
         assert!(kept.skipped);
         assert_eq!(seen.lock().unwrap().len(), 2);
-        assert!(read_text(&path.join("bots/buddy/AGENT.md")).contains("name: mine"));
+        assert!(read_text(&easyhub_fsio::Unlaned, &path.join("bots/buddy/AGENT.md")).contains("name: mine"));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_runtimes_starting_together_copy_once_and_agree() {
@@ -603,7 +621,7 @@ mod tests {
         assert!(!first.failed && !second.failed && !first.busy && !second.busy);
         assert_eq!([first.skipped, second.skipped].iter().filter(|skipped| **skipped).count(), 1, "the one that waited reads the finished split");
         assert_eq!(seen.lock().unwrap().len(), 1, "one backup for the two");
-        assert_eq!(read_json(&path.join("bots/migration.json")).unwrap()["bots"], serde_json::json!(["buddy"]));
+        assert_eq!(read_json(&easyhub_fsio::Unlaned, &path.join("bots/migration.json")).unwrap()["bots"], serde_json::json!(["buddy"]));
         no_leftovers(&path.join("bots"));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -629,9 +647,9 @@ mod tests {
         let mut stamped: Vec<String> = first.stamped.into_iter().chain(second.stamped).collect();
         stamped.sort();
         assert_eq!(stamped, ["measurer"]);
-        assert_eq!(read_text(&path.join("agents/measurer/AGENT.md")).matches("kind: agent").count(), 1);
+        assert_eq!(read_text(&easyhub_fsio::Unlaned, &path.join("agents/measurer/AGENT.md")).matches("kind: agent").count(), 1);
         assert_eq!(backups.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(read_json(&path.join(KIND_RECORD)).unwrap()["version"], 1);
+        assert_eq!(read_json(&easyhub_fsio::Unlaned, &path.join(KIND_RECORD)).unwrap()["version"], 1);
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::disallowed_methods, reason = "the test links the definition to a second name")]
@@ -643,8 +661,8 @@ mod tests {
         std::fs::hard_link(&file, &held).unwrap();
         let dir = path.clone();
         run_on(move |lane| stamp_file(lane, &dir.join("agents/measurer/AGENT.md")).unwrap()).await;
-        assert!(read_text(&file).contains("kind: agent"));
-        assert_eq!(read_text(&held), "---\nname: m\n---\nMeasure.\n", "an in-place write would have changed every name of the file");
+        assert!(read_text(&easyhub_fsio::Unlaned, &file).contains("kind: agent"));
+        assert_eq!(read_text(&easyhub_fsio::Unlaned, &held), "---\nname: m\n---\nMeasure.\n", "an in-place write would have changed every name of the file");
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restore_the_last_run_stopped_in_the_middle_of_is_finished() {
@@ -672,13 +690,13 @@ mod tests {
         assert_eq!(report.restored, ["delegate"]);
         assert_eq!(backups.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!path.join("bots/delegate").exists(), "deleting the bot copy is what ends the restore");
-        let manifest = read_json(&path.join("bots/migration.json")).unwrap();
+        let manifest = read_json(&easyhub_fsio::Unlaned, &path.join("bots/migration.json")).unwrap();
         assert_eq!(manifest["bots"], serde_json::json!(["other"]));
         assert!(manifest["copies"].get("delegate").is_none());
-        assert_eq!(read_text(&path.join("agents/delegate/AGENT.md")).matches("kind: agent").count(), 1);
-        let kept = read_json(&path.join("agents/delegate/agent.json")).unwrap();
+        assert_eq!(read_text(&easyhub_fsio::Unlaned, &path.join("agents/delegate/AGENT.md")).matches("kind: agent").count(), 1);
+        let kept = read_json(&easyhub_fsio::Unlaned, &path.join("agents/delegate/agent.json")).unwrap();
         assert!(kept.get("route").is_none() && kept.get("homeSessionId").is_none(), "the store-only keys do not go back to agents/");
-        assert_eq!(read_json(&path.join(KIND_RECORD)).unwrap()["restored"], serde_json::json!(["delegate"]));
+        assert_eq!(read_json(&easyhub_fsio::Unlaned, &path.join(KIND_RECORD)).unwrap()["restored"], serde_json::json!(["delegate"]));
     }
 }
 
@@ -698,10 +716,10 @@ pub struct KindStage {
 fn write_json(lane: &InLane<DurabilityIo>, file: &Path, value: &Value) -> io::Result<()> {
     state::write_json(lane, file, value, &state::Opts { mode: 0o644, ..Default::default() }).map(|_| ()).map_err(|error| io::Error::other(error.to_string()))
 }
-fn newest_change(dir: &Path) -> f64 {
-    folder_files(dir)
+fn newest_change(proof: &impl easyhub_fsio::ReadProof, dir: &Path) -> f64 {
+    folder_files(proof, dir)
         .iter()
-        .filter_map(|file| std::fs::metadata(file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+        .filter_map(|file| easyhub_fsio::metadata(proof, file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|age| age.as_secs_f64() * 1000.0)
         .fold(0.0, f64::max)
 }
@@ -721,7 +739,7 @@ pub fn migrate_bots_to_own_store(
     match state::with_lock(lane, &data.join(LOCK_FILE), &opts, || migrate_locked(lane, data, facts, now_iso, backup)) {
         Ok(report) => report,
         Err(error) => {
-            let done = read_manifest_now(&data.join(BOTS_DIR));
+            let done = read_manifest_now(lane, &data.join(BOTS_DIR));
             tracing::warn!("[bot-split] another start is migrating; this one reads the profile as it is: {error}");
             SplitReport {
                 failed: true,
@@ -733,40 +751,40 @@ pub fn migrate_bots_to_own_store(
         }
     }
 }
-fn undo_run(bots_root: &Path, run_tag: &str, changes: Vec<Change>) {
+fn undo_run(lane: &InLane<DurabilityIo>, bots_root: &Path, run_tag: &str, changes: Vec<Change>) {
     for Change { target, old } in changes.into_iter().rev() {
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let aside = bots_root.join(format!(".{name}.{run_tag}.staging"));
-        if std::fs::rename(&target, &aside).is_ok() {
+        if easyhub_fsio::rename(lane, &target, &aside).is_ok() {
             if let Some(old) = old {
-                let _ = std::fs::rename(old, &target);
+                let _ = easyhub_fsio::rename(lane, old, &target);
             }
-            remove_best_effort(&aside);
+            remove_best_effort(lane, &aside);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(bots_root) {
+    if let Ok(entries) = easyhub_fsio::read_dir(lane, bots_root) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().ends_with(&format!(".{run_tag}.staging")) {
-                remove_best_effort(&entry.path());
+                remove_best_effort(lane, &entry.path());
             }
         }
     }
 }
-fn copy_lead_files(lead_dir: &Path, staging: &Path, first_copy: bool) -> io::Result<()> {
-    for file in folder_files(lead_dir) {
+fn copy_lead_files(proof: &impl easyhub_fsio::WriteProof, lead_dir: &Path, staging: &Path, first_copy: bool) -> io::Result<()> {
+    for file in folder_files(proof, lead_dir) {
         let name = file.strip_prefix(lead_dir).unwrap_or(&file).to_path_buf();
-        if name == Path::new("agent.json") || (staging.join(&name).exists() && first_copy) {
+        if name == Path::new("agent.json") || (easyhub_fsio::exists(proof, staging.join(&name)).unwrap_or(false) && first_copy) {
             continue;
         }
         if let Some(parent) = staging.join(&name).parent() {
-            std::fs::create_dir_all(parent)?;
+            easyhub_fsio::create_dir_all(proof, parent)?;
         }
-        std::fs::copy(&file, staging.join(&name))?;
+        easyhub_fsio::copy(proof, &file, staging.join(&name))?;
     }
     Ok(())
 }
-fn mixy_manifest(lead_dir: &Path, current: &Map<String, Value>, first_copy: bool, facts: &Facts) -> Map<String, Value> {
-    let lead = read_json(&lead_dir.join("agent.json")).unwrap_or_default();
+fn mixy_manifest(proof: &impl easyhub_fsio::ReadProof, lead_dir: &Path, current: &Map<String, Value>, first_copy: bool, facts: &Facts) -> Map<String, Value> {
+    let lead = read_json(proof, &lead_dir.join("agent.json")).unwrap_or_default();
     let mut manifest = Map::new();
     for key in MIXY_IDENTITY_KEYS {
         if let Some(value) = lead.get(key) {
@@ -789,7 +807,7 @@ fn mixy_manifest(lead_dir: &Path, current: &Map<String, Value>, first_copy: bool
 }
 fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_iso: &str, backup: &dyn Fn(&InLane<DurabilityIo>)) -> SplitReport {
     let bots_root = data.join(BOTS_DIR);
-    let done = read_manifest_now(&bots_root);
+    let done = read_manifest_now(lane, &bots_root);
     let run_tag = format!("{}-{}", std::process::id(), now_ms());
     let mut changes: Vec<Change> = Vec::new();
     let mut backed_up = false;
@@ -804,26 +822,26 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
         // folder set aside as `.old` until the commit.
         let stage = |id: &str, source: Option<&Path>| -> io::Result<PathBuf> {
             let staging = bots_root.join(format!(".{id}.{run_tag}.staging"));
-            remove_best_effort(&staging);
+            remove_best_effort(lane, &staging);
             match source {
-                Some(source) => copy_dir(source, &staging)?,
-                None => std::fs::create_dir_all(&staging)?,
+                Some(source) => copy_dir(lane, source, &staging)?,
+                None => easyhub_fsio::create_dir_all(lane, &staging)?,
             }
             Ok(staging)
         };
         let swap_in = |changes: &mut Vec<Change>, id: &str, staging: PathBuf, replace: bool| -> io::Result<()> {
             let target = bots_root.join(id);
             let mut old = None;
-            if replace && target.exists() {
+            if replace && easyhub_fsio::exists(lane, &target).unwrap_or(false) {
                 let aside = bots_root.join(format!(".{id}.{run_tag}.old"));
-                std::fs::rename(&target, &aside)?;
+                easyhub_fsio::rename(lane, &target, &aside)?;
                 old = Some(aside);
             }
-            if let Err(error) = std::fs::rename(&staging, &target) {
-                remove_best_effort(&staging);
+            if let Err(error) = easyhub_fsio::rename(lane, &staging, &target) {
+                remove_best_effort(lane, &staging);
                 // Should this fail too, the next start's sweep puts the `.old` back.
                 if let Some(old) = &old {
-                    std::fs::rename(old, &target)?;
+                    easyhub_fsio::rename(lane, old, &target)?;
                 }
                 return Err(error);
             }
@@ -831,25 +849,28 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
             Ok(())
         };
 
-        std::fs::create_dir_all(&bots_root)?;
+        easyhub_fsio::create_dir_all(lane, &bots_root)?;
         let retired_names: HashSet<String> = strings(done.as_ref().and_then(|m| m.get("retired"))).into_iter().collect();
-        sweep_leftovers(&bots_root, &retired_names)?;
+        sweep_leftovers(lane, &bots_root, &retired_names)?;
         // Committed set-asides the sweep could not remove stay named for a later start.
-        let mut retired: Vec<String> = retired_names.iter().filter(|name| bots_root.join(name).exists()).cloned().collect();
+        let mut retired: Vec<String> = retired_names.iter().filter(|name| easyhub_fsio::exists(lane, bots_root.join(name)).unwrap_or(false)).cloned().collect();
         let mut copies = done.as_ref().and_then(|m| m.get("copies")).and_then(Value::as_object).cloned().unwrap_or_default();
         let mut bots: BTreeSet<String> = strings(done.as_ref().and_then(|m| m.get("bots"))).into_iter().collect();
         let record = |copies: &mut Map<String, Value>, id: &str, source: &Path| {
-            copies.insert(id.to_owned(), serde_json::json!({ "source": folder_hash(source), "copy": folder_hash(&bots_root.join(id)), "at": now_ms() }));
+            copies.insert(
+                id.to_owned(),
+                serde_json::json!({ "source": folder_hash(lane, source), "copy": folder_hash(lane, &bots_root.join(id)), "at": now_ms() }),
+            );
         };
         let own_route = |id: &str| complete_route(facts.routes.get(id));
 
         // 1. Bots in agents/ not yet in the store.
-        for id in classify_bot_ids(data, facts) {
+        for id in classify_bot_ids(lane, data, facts) {
             if bots.contains(&id) {
                 continue;
             }
             let source = data.join("agents").join(&id);
-            if !bots_root.join(&id).exists() {
+            if !easyhub_fsio::exists(lane, bots_root.join(&id)).unwrap_or(false) {
                 before_copy();
                 let staging = stage(&id, Some(&source))?;
                 write_staged_manifest(lane, &staging, own_route(&id).as_ref())?;
@@ -863,20 +884,21 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
             let source = data.join("agents").join(&id);
             let target = bots_root.join(&id);
             let Some(entry) = copies.get(&id).cloned() else { continue };
-            if !target.exists() || !source.exists() {
+            if !easyhub_fsio::exists(lane, &target).unwrap_or(false) || !easyhub_fsio::exists(lane, &source).unwrap_or(false) {
                 continue;
             }
             let at = entry.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-            let source_changed = Some(folder_hash(&source)) != entry.get("source").and_then(Value::as_str).map(str::to_owned) && newest_change(&source) > at;
+            let source_changed =
+                Some(folder_hash(lane, &source)) != entry.get("source").and_then(Value::as_str).map(str::to_owned) && newest_change(lane, &source) > at;
             if !source_changed {
                 continue;
             }
-            if Some(folder_hash(&target)) != entry.get("copy").and_then(Value::as_str).map(str::to_owned) {
+            if Some(folder_hash(lane, &target)) != entry.get("copy").and_then(Value::as_str).map(str::to_owned) {
                 tracing::warn!("[bot-split] {id}: edited in both agents/ and bots/; the bots/ copy is kept");
                 continue;
             }
             before_copy();
-            let route = read_json(&target.join("agent.json")).and_then(|manifest| manifest.get("route").cloned());
+            let route = read_json(lane, &target.join("agent.json")).and_then(|manifest| manifest.get("route").cloned());
             let staging = stage(&id, Some(&source))?;
             write_staged_manifest(lane, &staging, route.as_ref())?;
             swap_in(&mut changes, &id, staging, true)?;
@@ -888,14 +910,18 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
         let mixy_dir = bots_root.join(MIXY_BOT_ID);
         let mixy_entry = copies.get(MIXY_BOT_ID).cloned();
         let lead_edited = mixy_entry.as_ref().is_some_and(|entry| {
-            mixy_dir.exists()
-                && Some(folder_hash(&lead_dir)) != entry.get("source").and_then(Value::as_str).map(str::to_owned)
-                && newest_change(&lead_dir) > entry.get("at").and_then(Value::as_f64).unwrap_or(0.0)
+            easyhub_fsio::exists(lane, &mixy_dir).unwrap_or(false)
+                && Some(folder_hash(lane, &lead_dir)) != entry.get("source").and_then(Value::as_str).map(str::to_owned)
+                && newest_change(lane, &lead_dir) > entry.get("at").and_then(Value::as_f64).unwrap_or(0.0)
         });
-        if mixy_to_migrate(data, facts) && (mixy_entry.is_none() || lead_edited) {
-            let current = if mixy_dir.exists() { read_json(&mixy_dir.join("agent.json")).unwrap_or_default() } else { Map::new() };
+        if mixy_to_migrate(lane, data, facts) && (mixy_entry.is_none() || lead_edited) {
+            let current = if easyhub_fsio::exists(lane, &mixy_dir).unwrap_or(false) {
+                read_json(lane, &mixy_dir.join("agent.json")).unwrap_or_default()
+            } else {
+                Map::new()
+            };
             let untouched =
-                mixy_entry.as_ref().is_some_and(|entry| Some(folder_hash(&mixy_dir)) == entry.get("copy").and_then(Value::as_str).map(str::to_owned));
+                mixy_entry.as_ref().is_some_and(|entry| Some(folder_hash(lane, &mixy_dir)) == entry.get("copy").and_then(Value::as_str).map(str::to_owned));
             if mixy_entry.is_some() && !untouched {
                 tracing::warn!("[bot-split] Mixy: edited in both agents/lead and bots/mixy; bots/mixy is kept");
             } else {
@@ -903,9 +929,9 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
                 // A first copy fills what bots/mixy lacks (the host may have written its flag or route there); a
                 // re-sync takes agents/lead's identity.
                 let first_copy = mixy_entry.is_none();
-                let staging = stage(MIXY_BOT_ID, (mixy_dir.exists() && first_copy).then_some(mixy_dir.as_path()))?;
-                copy_lead_files(&lead_dir, &staging, first_copy)?;
-                write_plain_json(lane, &staging.join("agent.json"), &mixy_manifest(&lead_dir, &current, first_copy, facts))?;
+                let staging = stage(MIXY_BOT_ID, (easyhub_fsio::exists(lane, &mixy_dir).unwrap_or(false) && first_copy).then_some(mixy_dir.as_path()))?;
+                copy_lead_files(lane, &lead_dir, &staging, first_copy)?;
+                write_plain_json(lane, &staging.join("agent.json"), &mixy_manifest(lane, &lead_dir, &current, first_copy, facts))?;
                 swap_in(&mut changes, MIXY_BOT_ID, staging, true)?;
                 record(&mut copies, MIXY_BOT_ID, &lead_dir);
                 mixy = true;
@@ -936,7 +962,7 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
     let next = match outcome {
         Ok(next) => next,
         Err(error) => {
-            undo_run(&bots_root, &run_tag, std::mem::take(&mut changes));
+            undo_run(lane, &bots_root, &run_tag, std::mem::take(&mut changes));
             tracing::warn!("[bot-split] migration failed; the profile is unchanged: {error}");
             return SplitReport {
                 failed: true,
@@ -949,7 +975,7 @@ fn migrate_locked(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, now_i
     // Committed. Removing the set-aside copies is best-effort: the manifest names them as retired.
     for change in &changes {
         if let Some(old) = &change.old {
-            remove_best_effort(old);
+            remove_best_effort(lane, old);
         }
     }
     let bots = strings(next.get("bots"));
@@ -979,28 +1005,28 @@ pub fn with_agent_kind_marker(text: &str) -> String {
     format!("{}{}{}{}", &text[..head_end], lines.join(eol), &text[close_start..close_end], &text[close_end..])
 }
 fn stamp_file(lane: &InLane<DurabilityIo>, file: &Path) -> io::Result<()> {
-    write_text_atomic(lane, file, &with_agent_kind_marker(&read_text(file)))
+    write_text_atomic(lane, file, &with_agent_kind_marker(&read_text(lane, file)))
 }
-fn plan_kind_stamps(data: &Path, facts: &Facts) -> (Vec<String>, Vec<String>) {
+fn plan_kind_stamps(proof: &impl easyhub_fsio::ReadProof, data: &Path, facts: &Facts) -> (Vec<String>, Vec<String>) {
     let agents_root = data.join("agents");
     let bots_root = data.join(BOTS_DIR);
-    let split = read_manifest_now(&bots_root);
-    let delegated = delegated_agent_ids(data);
+    let split = read_manifest_now(proof, &bots_root);
+    let delegated = delegated_agent_ids(proof, data);
     let (mut stamp, mut restore): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    for id in sub_dirs(&agents_root) {
+    for id in sub_dirs(proof, &agents_root) {
         if id.starts_with('.') || id == "lead" || facts.hidden.contains(&id) || STARTERS.contains(&id.as_str()) || OFF_ROSTER_EXTRA.contains(&id.as_str()) {
             continue;
         }
-        if facts.shipped.join("agents").join(&id).join("AGENT.md").exists() {
+        if easyhub_fsio::exists(proof, facts.shipped.join("agents").join(&id).join("AGENT.md")).unwrap_or(false) {
             continue;
         }
         let dir = agents_root.join(&id);
-        let Some(file) = definition_file(&dir) else { continue };
-        let (frontmatter, body) = read_document(&read_text(&file));
+        let Some(file) = definition_file(proof, &dir) else { continue };
+        let (frontmatter, body) = read_document(&read_text(proof, &file));
         // A split bot is judged on its bots/ copy, before the explicit-kind skip: an interrupted restore may
         // already have stamped agents/<id> while bots/<id> is still there, and the next run must finish it.
-        if split.is_some() && bots_root.join(&id).exists() {
-            let bot_kind = definition_file(&bots_root.join(&id)).map(|bot_file| read_document(&read_text(&bot_file)).0.get("kind").cloned());
+        if split.is_some() && easyhub_fsio::exists(proof, bots_root.join(&id)).unwrap_or(false) {
+            let bot_kind = definition_file(proof, &bots_root.join(&id)).map(|bot_file| read_document(&read_text(proof, &bot_file)).0.get("kind").cloned());
             if delegated.contains(&id) && !bot_kind.as_ref().is_some_and(|kind| truthy(kind.as_ref())) {
                 restore.push(id);
             }
@@ -1012,7 +1038,7 @@ fn plan_kind_stamps(data: &Path, facts: &Facts) -> (Vec<String>, Vec<String>) {
         if split.as_ref().is_some_and(|split| strings(split.get("bots")).contains(&id)) {
             continue;
         }
-        let bot = evidence_kind(facts, &id, frontmatter.get("kind"), &manifest_of(&dir), &body).as_deref() == Some("bot");
+        let bot = evidence_kind(proof, facts, &id, frontmatter.get("kind"), &manifest_of(proof, &dir), &body).as_deref() == Some("bot");
         if !bot || delegated.contains(&id) {
             stamp.push(id);
         }
@@ -1022,9 +1048,9 @@ fn plan_kind_stamps(data: &Path, facts: &Facts) -> (Vec<String>, Vec<String>) {
 /// The bot's files (edited since the split) are the definition to keep; its route is returned for the config.
 fn restore_bot(lane: &InLane<DurabilityIo>, bots_root: &Path, agents_root: &Path, id: &str) -> io::Result<Option<Value>> {
     let (source, target) = (bots_root.join(id), agents_root.join(id));
-    copy_dir(&source, &target)?;
-    let route = read_json(&source.join("agent.json")).and_then(|manifest| manifest.get("route").cloned());
-    if let Some(mut manifest) = read_json(&target.join("agent.json")) {
+    copy_dir(lane, &source, &target)?;
+    let route = read_json(lane, &source.join("agent.json")).and_then(|manifest| manifest.get("route").cloned());
+    if let Some(mut manifest) = read_json(lane, &target.join("agent.json")) {
         for key in KIND_STORE_ONLY_KEYS {
             manifest.shift_remove(key);
         }
@@ -1038,17 +1064,17 @@ fn restore_bot(lane: &InLane<DurabilityIo>, bots_root: &Path, agents_root: &Path
 pub fn stamp_agent_kinds(lane: &InLane<DurabilityIo>, data: &Path, facts: &Facts, backup: &dyn Fn(&InLane<DurabilityIo>)) -> KindStage {
     let opts = state::LockOpts { timeout: Some(LOCK_WAIT), ..Default::default() };
     let staged = state::with_lock(lane, &data.join(LOCK_FILE), &opts, || -> io::Result<KindStage> {
-        if read_json(&data.join(KIND_RECORD)).is_some_and(|record| record.get("version").and_then(Value::as_i64) == Some(KIND_VERSION)) {
+        if read_json(lane, &data.join(KIND_RECORD)).is_some_and(|record| record.get("version").and_then(Value::as_i64) == Some(KIND_VERSION)) {
             return Ok(KindStage { skipped: true, ..Default::default() });
         }
         let agents_root = data.join("agents");
         let bots_root = data.join(BOTS_DIR);
-        let (mut stamp, restore) = plan_kind_stamps(data, facts);
+        let (mut stamp, restore) = plan_kind_stamps(lane, data, facts);
         if !stamp.is_empty() || !restore.is_empty() {
             backup(lane);
         }
         for id in &stamp {
-            if let Some(file) = definition_file(&agents_root.join(id)) {
+            if let Some(file) = definition_file(lane, &agents_root.join(id)) {
                 stamp_file(lane, &file)?;
             }
         }
@@ -1079,7 +1105,7 @@ pub fn finish_kind_stamp(lane: &InLane<DurabilityIo>, data: &Path, stage: &KindS
     let opts = state::LockOpts { timeout: Some(LOCK_WAIT), ..Default::default() };
     let done = state::with_lock(lane, &data.join(LOCK_FILE), &opts, || -> io::Result<KindReport> {
         let (agents_root, bots_root) = (data.join("agents"), data.join(BOTS_DIR));
-        let mut split = read_manifest_now(&bots_root);
+        let mut split = read_manifest_now(lane, &bots_root);
         let mut restored = Vec::new();
         for (id, _) in &stage.restore {
             if let Some(split) = split.as_mut() {
@@ -1090,10 +1116,10 @@ pub fn finish_kind_stamp(lane: &InLane<DurabilityIo>, data: &Path, stage: &KindS
                 split.insert("copies".into(), Value::Object(copies));
                 write_json(lane, &bots_root.join(MANIFEST), &Value::Object(split.clone()))?;
             }
-            if let Some(file) = definition_file(&agents_root.join(id)) {
+            if let Some(file) = definition_file(lane, &agents_root.join(id)) {
                 stamp_file(lane, &file)?;
             }
-            remove_best_effort(&bots_root.join(id));
+            remove_best_effort(lane, &bots_root.join(id));
             restored.push(id.clone());
         }
         restored.sort();

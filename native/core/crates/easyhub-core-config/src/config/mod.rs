@@ -73,7 +73,6 @@ pub use storage::migrate_codex_route_over;
 pub use watch::ConfigWatcher;
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -460,11 +459,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[allow(clippy::disallowed_methods, reason = "an io-interactive job body: the proof says it runs there")]
-fn read_file(_lane: &InLane<InteractiveIo>, path: &Path) -> Result<Doc, ConfigError> {
+fn read_file(lane: &InLane<InteractiveIo>, path: &Path) -> Result<Doc, ConfigError> {
     #[cfg(feature = "count-work")]
     crate::work::file_read();
-    let bytes = match fs::read(path) {
+    let bytes = match easyhub_fsio::read(lane, path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Doc::new()),
         Err(error) => return Err(error.into()),

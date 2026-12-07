@@ -125,7 +125,7 @@ fn separate_agent_section(agent: &Doc) -> Doc {
 
 /// `removeLegacyKeys` (version 2): keys no current code reads, left behind by retired features. A
 /// stored route of a retired built-in agent is dead unless the user keeps an own definition under that id.
-fn remove_legacy_keys(root: &Doc, data_dir: &Path) -> Doc {
+fn remove_legacy_keys(proof: &impl easyhub_fsio::ReadProof, root: &Doc, data_dir: &Path) -> Doc {
     let mut next = root.clone();
     let Some(Value::Object(agent)) = next.get("agent") else { return next };
     let mut agent = agent.clone();
@@ -146,7 +146,7 @@ fn remove_legacy_keys(root: &Doc, data_dir: &Path) -> Doc {
     if let Some(Value::Object(routes)) = agent.get("agents") {
         let mut kept = routes.clone();
         for id in RETIRED_AGENT_IDS {
-            if kept.contains_key(id) && crate::workflow::pack::definition_from_dir(&data_dir.join("agents").join(id), "AGENT.md", "").is_none() {
+            if kept.contains_key(id) && crate::workflow::pack::definition_from_dir(proof, &data_dir.join("agents").join(id), "AGENT.md", "").is_none() {
                 kept.shift_remove(id);
             }
         }
@@ -399,7 +399,7 @@ fn separate_stored_agent(agent: &Doc) -> Doc {
 
 /// `separateDefaultsInConfig`: the config root with default-equal values removed, running only the
 /// steps newer than the stored marker. Does not set the marker.
-pub(super) fn separate_defaults_in_config(root: &Doc, data_dir: &Path) -> Doc {
+pub(super) fn separate_defaults_in_config(proof: &impl easyhub_fsio::ReadProof, root: &Doc, data_dir: &Path) -> Doc {
     let from = version_of(root);
     let mut next = root.clone();
     if from < 1.0 {
@@ -422,7 +422,7 @@ pub(super) fn separate_defaults_in_config(root: &Doc, data_dir: &Path) -> Doc {
         }
     }
     if from < 2.0 {
-        next = remove_legacy_keys(&next, data_dir);
+        next = remove_legacy_keys(proof, &next, data_dir);
         if let Some(Value::Object(agent)) = next.get("agent") {
             let mut stripped = agent.clone();
             strip_agent_section_defaults(&mut stripped);
@@ -501,7 +501,7 @@ impl Shared {
         let written = self.guard.locked(lane, |baseline| {
             let base = baseline.doc;
             let separating = needs_separation(&base);
-            let mut next = if separating { separate_defaults_in_config(&base, data_dir) } else { base.clone() };
+            let mut next = if separating { separate_defaults_in_config(lane, &base, data_dir) } else { base.clone() };
             if separating {
                 if !js_deep_equal(&Value::Object(next.clone()), &Value::Object(base.clone())) {
                     backup(lane, &self.path, data_dir, now_ms)?;

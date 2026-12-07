@@ -45,3 +45,4 @@ easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 # whatever packages are selected (<build-tools>\unify-test-features.py).
 easyhub-protocol = { workspace = true }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }

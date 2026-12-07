@@ -19,6 +19,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::lane::in_lane;
 use crate::lane::on_lane;
 
 use super::catalog::{engine_entry, engines};
@@ -60,8 +61,8 @@ fn existing_dir_bytes(dir: &Path) -> i64 {
 /// PSScriptAnalyzer is a PowerShell module: without a host there is nothing to install it into.
 async fn power_shell_host(lane: DurabilityIo, env: Option<&HashMap<String, String>>) -> bool {
     let env = env.cloned();
-    on_lane(lane, move || {
-        engine_entry("psscriptanalyzer").is_some_and(|e| std::iter::once(&e.bin).chain(e.alt_bins.iter()).any(|n| which(n, env.as_ref(), None).is_some()))
+    in_lane(lane, move |lane| {
+        engine_entry("psscriptanalyzer").is_some_and(|e| std::iter::once(&e.bin).chain(e.alt_bins.iter()).any(|n| which(lane, n, env.as_ref(), None).is_some()))
     })
     .await
     .unwrap_or(false)

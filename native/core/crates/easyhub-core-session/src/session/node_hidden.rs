@@ -53,13 +53,12 @@ where
 }
 
 /// `None` when nothing is to be imported.
-#[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
-fn unimported(_lane: &InLane<InteractiveIo>, data_dir: &Path) -> Option<Vec<HiddenSession>> {
-    if data_dir.join(IMPORTED_FILE).exists() {
+fn unimported(lane: &InLane<InteractiveIo>, data_dir: &Path) -> Option<Vec<HiddenSession>> {
+    if easyhub_fsio::exists(lane, data_dir.join(IMPORTED_FILE)).unwrap_or(false) {
         return None;
     }
     let file = data_dir.join(HIDDEN_FILE);
-    let bytes = match std::fs::read(&file) {
+    let bytes = match easyhub_fsio::read(lane, &file) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
@@ -91,7 +90,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::disallowed_methods, reason = "test setup writes the file")]
     async fn the_import_runs_once_and_keeps_the_file() {
         let data = tempfile::tempdir().expect("data");
         let io = easyhub_rt::testing::tokens().interactive_io;
@@ -106,12 +104,12 @@ mod tests {
             })
         };
         assert_eq!(run(seen.clone(), true).await.unwrap(), 0, "no file, nothing to import");
-        std::fs::write(data.path().join(HIDDEN_FILE), "{\"version\":1,\"hidden\":{\"sess_a\":5}}").unwrap();
+        easyhub_testkit::write(data.path().join(HIDDEN_FILE), "{\"version\":1,\"hidden\":{\"sess_a\":5}}");
         // A session that could not be read now (owing its sensitive rewrite) leaves the import pending.
         assert_eq!(run(seen.clone(), false).await.unwrap(), 1);
         assert_eq!(run(seen.clone(), true).await.unwrap(), 1, "the next start imports it again");
         assert_eq!(run(seen.clone(), true).await.unwrap(), 0, "the start after a complete import imports nothing");
         assert_eq!(*seen.lock().unwrap(), vec!["sess_a".to_owned(), "sess_a".to_owned()]);
-        assert!(data.path().join(HIDDEN_FILE).exists());
+        assert!(easyhub_testkit::exists(data.path().join(HIDDEN_FILE)));
     }
 }

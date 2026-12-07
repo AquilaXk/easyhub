@@ -16,6 +16,7 @@ base64 = { workspace = true }
 easyhub-ai = { workspace = true }
 easyhub-app-protocol = { workspace = true }
 easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-mcp = { workspace = true }
 easyhub-protocol = { workspace = true }

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use easyhub_core_api::domain::repo::InspectorKey;
 use easyhub_core_api::domain::repo::ObjectId;
 use easyhub_core_api::domain::repo::RepoOperation;
+use easyhub_rt::InLane;
 use easyhub_rt::JobHandle;
 use easyhub_rt::LaneToken;
 use easyhub_rt::MaintenanceIo;
@@ -32,6 +33,15 @@ pub struct RepoIdentity {
 /// Runs `job` on the maintenance lane; the caller's cancellation drops it at dequeue.
 pub async fn on_lane<R: Send + 'static>(lane: MaintenanceIo, cancel: &CancellationToken, job: impl FnOnce() -> R + Send + 'static) -> Result<R, ScmFailure> {
     admit(lane, cancel, job)?.await.map_err(|_| ScmFailure::Cancelled)
+}
+
+/// [`on_lane`] for a body that needs the lane proof for its file calls.
+pub async fn in_lane<R: Send + 'static>(
+    lane: MaintenanceIo,
+    cancel: &CancellationToken,
+    job: impl FnOnce(&InLane<MaintenanceIo>) -> R + Send + 'static,
+) -> Result<R, ScmFailure> {
+    lane.submit(cancel, job).map_err(|full| ScmFailure::QueueFull { queue: full.lane.name().to_owned() })?.await.map_err(|_| ScmFailure::Cancelled)
 }
 
 /// Queues `job` on the maintenance lane without waiting for it: a lane that refuses it answers `QueueFull` at once, so a
