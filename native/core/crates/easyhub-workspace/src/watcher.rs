@@ -1202,7 +1202,9 @@ mod tests {
     fn a_pathless_rescan_revokes_coverage_and_reaches_every_watch() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::pathguard::canonical(dir.path()).unwrap();
-        let (watcher, _rx) = watcher();
+        // Synthetic `Rescan` into a local `Batcher`: use the recording backend so macOS FSEvents
+        // cannot enqueue a creation event for `tempdir()` before `coverage("one")` is read.
+        let watcher = recording();
         watcher.watch("one", &root, true).unwrap();
         watcher.watch("two", &root, true).unwrap();
         let before = watcher.coverage("one").expect("initial coverage");

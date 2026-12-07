@@ -3219,6 +3219,17 @@ async fn promoted_background_shell_runs_below_normal_priority_unless_opted_out()
     if launched.low {
         assert_eq!(priority::inspect::priority_raw(job.pid), launched.raw, "a job launched at or below below-normal keeps its priority");
     } else {
+        #[cfg(target_os = "macos")]
+        {
+            // Wait past `/bin/sh`'s initial `execve` window so we verify the demotion survives
+            // XNU `exec_activate_image` (and receives `LocalProcessManager`'s macOS re-apply if
+            // the 1 ms promotion raced with `execve`), rather than observing a transient pre-exec nice.
+            easyhub_rt::time::sleep(std::time::Duration::from_millis(25)).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !priority::inspect::is_below_normal(job.pid) && std::time::Instant::now() < deadline {
+                easyhub_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         assert!(
             priority::inspect::is_below_normal(job.pid),
             "promoted job pid {} launched at {:?} should be below normal (raw={:?})",

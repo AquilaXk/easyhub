@@ -2010,7 +2010,32 @@ impl ProcessManager for LocalProcessManager {
     }
 
     fn lower_priority(&self, handle: &ProcessHandle) -> Result<(), ProcessError> {
-        self.inner.lookup(handle)?.lower_priority()
+        let proc = self.inner.lookup(handle)?;
+        proc.lower_priority()?;
+        #[cfg(target_os = "macos")]
+        {
+            // XNU `exec_activate_image` can reset `p_nice` to the pre-exec value when
+            // `setpriority(PRIO_PROCESS, pid, ...)` races with a shell trampoline's `execve`
+            // (for example `/bin/sh` exec'ing `/bin/bash` or the target command right after
+            // `BACKGROUND_START_HOLD_MS`). Re-apply idempotently after the exec window closes;
+            // `demote_unix_pid` never raises a process already at or below below-normal priority.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let weak = Arc::downgrade(&proc);
+                drop(easyhub_rt::spawn("process-demote-macos", easyhub_rt::TaskClass::Work, async move {
+                    // WHY: covers both fast `/bin/sh` -> `/bin/bash` -> leaf `execve` chains (~1-10 ms)
+                    // and slower loaded macOS CI runners without keeping a strong reference to `Proc`.
+                    const REAPPLY_DELAYS_MS: [u64; 3] = [15, 50, 150];
+                    for delay_ms in REAPPLY_DELAYS_MS {
+                        easyhub_rt::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let Some(proc) = weak.upgrade() else { break };
+                        if proc.lower_priority().is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+        Ok(())
     }
 }
 
