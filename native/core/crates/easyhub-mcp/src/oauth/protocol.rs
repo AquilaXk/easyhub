@@ -89,20 +89,17 @@ fn is_trusted_oauth_url(url: &Url, allow_loopback_http: bool) -> bool {
     }
 }
 
-/// Whether `endpoint` belongs to `issuer`'s origin (with the single built-in exception for
-/// Google's official OIDC issuer `https://accounts.google.com`, whose discovery document serves
-/// token/revocation endpoints on `https://oauth2.googleapis.com` and `https://openidconnect.googleapis.com`).
+/// Validates an OAuth endpoint URL advertised by `issuer`: requires `is_trusted_oauth_url`
+/// (HTTPS with public non-metadata host and no userinfo/fragment for normal issuers) and keeps
+/// same-origin enforcement when `issuer` itself is loopback HTTP (`allow_loopback_http`).
 fn is_trusted_oauth_endpoint(url: &Url, issuer: &Url, allow_loopback_http: bool) -> bool {
     if !is_trusted_oauth_url(url, allow_loopback_http) {
         return false;
     }
-    if url.origin() == issuer.origin() {
-        return true;
+    if allow_loopback_http {
+        return url.origin() == issuer.origin();
     }
-    let issuer_origin = issuer.origin().ascii_serialization();
-    let endpoint_origin = url.origin().ascii_serialization();
-    issuer_origin == "https://accounts.google.com"
-        && matches!(endpoint_origin.as_str(), "https://oauth2.googleapis.com" | "https://openidconnect.googleapis.com")
+    true
 }
 
 /// RFC 8414 §3.3 issuer identity comparison: exact origin and normalized path (tolerating a
@@ -115,14 +112,8 @@ fn issuers_match(advertised: &str, expected: &Url) -> bool {
     adv.origin() == expected.origin() && adv.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
 }
 
-/// RFC 6750 bearer token syntax (`b64token`): rejects empty tokens, whitespace, CRLF, and any
-/// header-injection characters for newly received OAuth tokens.
-pub fn is_valid_bearer_token(token: &str) -> bool {
-    !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
-}
-
-/// Safe HTTP `Authorization: Bearer` header value (visible ASCII `VCHAR` only: forbids empty
-/// values, whitespace, CRLF, and control characters) for stored keychain entries.
+/// Safe HTTP `Authorization: Bearer` header value (visible ASCII `VCHAR` `0x21..=0x7e` only:
+/// forbids empty values, whitespace, CRLF, and control characters) for received and stored tokens.
 pub fn is_safe_header_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
@@ -131,7 +122,7 @@ pub fn is_safe_header_token(token: &str) -> bool {
 fn validate_and_normalize_token_response(mut body: Value) -> Option<Value> {
     let obj = body.as_object_mut()?;
     let access_token = obj.get("access_token").and_then(Value::as_str)?;
-    if !is_valid_bearer_token(access_token) {
+    if !is_safe_header_token(access_token) {
         return None;
     }
     if let Some(raw_expires) = obj.get("expires_in")
@@ -601,20 +592,33 @@ mod tests {
         assert!(bad_discovery.token_endpoint().is_none());
         assert!(bad_discovery.revocation_endpoint().is_none());
 
-        // Cross-origin endpoints must be rejected for generic issuers, while Google OIDC's
-        // official oauth2.googleapis.com endpoints remain accepted for accounts.google.com.
-        let cross_origin = Discovery {
-            authorization_server_url: "https://as.example/".into(),
+        // Cross-origin public HTTPS endpoints (e.g., Dropbox, Vercel, Google) are accepted for
+        // HTTPS issuers, while HTTP downgrades, loopback, private/metadata hosts, and userinfo
+        // remain rejected.
+        let dropbox = Discovery {
+            authorization_server_url: "https://www.dropbox.com".into(),
             authorization_server_metadata: Some(json!({
-                "authorization_endpoint": "https://evil.example/auth",
-                "token_endpoint": "https://evil.example/token",
-                "revocation_endpoint": "https://evil.example/revoke",
+                "authorization_endpoint": "https://www.dropbox.com/oauth2/authorize",
+                "token_endpoint": "https://api.dropboxapi.com/oauth2/token",
+                "revocation_endpoint": "https://api.dropboxapi.com/2/auth/token/revoke",
             })),
             ..Discovery::default()
         };
-        assert!(cross_origin.authorization_endpoint().is_none());
-        assert!(cross_origin.token_endpoint().is_none());
-        assert!(cross_origin.revocation_endpoint().is_none());
+        assert_eq!(dropbox.authorization_endpoint().unwrap().as_str(), "https://www.dropbox.com/oauth2/authorize");
+        assert_eq!(dropbox.token_endpoint().unwrap().as_str(), "https://api.dropboxapi.com/oauth2/token");
+        assert_eq!(dropbox.revocation_endpoint().as_deref(), Some("https://api.dropboxapi.com/2/auth/token/revoke"));
+
+        let vercel = Discovery {
+            authorization_server_url: "https://vercel.com".into(),
+            authorization_server_metadata: Some(json!({
+                "authorization_endpoint": "https://vercel.com/oauth/authorize",
+                "token_endpoint": "https://api.vercel.com/v2/oauth/access_token",
+                "revocation_endpoint": "https://api.vercel.com/v2/oauth/revoke",
+            })),
+            ..Discovery::default()
+        };
+        assert_eq!(vercel.token_endpoint().unwrap().as_str(), "https://api.vercel.com/v2/oauth/access_token");
+        assert_eq!(vercel.revocation_endpoint().as_deref(), Some("https://api.vercel.com/v2/oauth/revoke"));
 
         let google = Discovery {
             authorization_server_url: "https://accounts.google.com".into(),
@@ -628,9 +632,41 @@ mod tests {
         assert_eq!(google.token_endpoint().unwrap().as_str(), "https://oauth2.googleapis.com/token");
         assert_eq!(google.revocation_endpoint().as_deref(), Some("https://oauth2.googleapis.com/revoke"));
 
+        let https_bad_endpoints = Discovery {
+            authorization_server_url: "https://as.example/".into(),
+            authorization_server_metadata: Some(json!({
+                "authorization_endpoint": "http://127.0.0.1:8080/auth",
+                "token_endpoint": "https://10.0.0.1/token",
+                "registration_endpoint": "http://api.as.example/register",
+                "revocation_endpoint": "https://localhost/revoke",
+            })),
+            ..Discovery::default()
+        };
+        assert!(https_bad_endpoints.authorization_endpoint().is_none());
+        assert!(https_bad_endpoints.token_endpoint().is_none());
+        assert!(https_bad_endpoints.registration_endpoint().is_none());
+        assert!(https_bad_endpoints.revocation_endpoint().is_none());
+
+        // Loopback HTTP issuers stay pinned to their exact loopback origin.
+        let loopback = Discovery {
+            authorization_server_url: "http://127.0.0.1:8080/".into(),
+            authorization_server_metadata: Some(json!({
+                "authorization_endpoint": "http://127.0.0.1:8080/auth",
+                "token_endpoint": "http://127.0.0.1:9999/token",
+                "revocation_endpoint": "https://evil.example/revoke",
+            })),
+            ..Discovery::default()
+        };
+        assert_eq!(loopback.authorization_endpoint().unwrap().as_str(), "http://127.0.0.1:8080/auth");
+        assert!(loopback.token_endpoint().is_none());
+        assert!(loopback.revocation_endpoint().is_none());
+
         assert!(validate_and_normalize_token_response(json!({"access_token": "abc.def_123~+/=-"})).is_some());
+        assert!(validate_and_normalize_token_response(json!({"access_token": "sl.B!opaque:token_123"})).is_some());
         assert!(validate_and_normalize_token_response(json!({"access_token": "tok\r\nX-Injected: 1"})).is_none());
         assert!(validate_and_normalize_token_response(json!({"access_token": "tok with space"})).is_none());
+        assert!(validate_and_normalize_token_response(json!({"access_token": "tok\x00nul"})).is_none());
+        assert!(validate_and_normalize_token_response(json!({"access_token": "tok\x7fdel"})).is_none());
         assert!(validate_and_normalize_token_response(json!({"access_token": ""})).is_none());
 
         let capped = validate_and_normalize_token_response(json!({"access_token": "ok", "expires_in": 999_999_999u64})).unwrap();

@@ -16,46 +16,171 @@ export const MAX_BLOCKQUOTE_DEPTH = 100;
 // whitespace at 200 columns bounds effective list nesting near 100 levels.
 export const MAX_LIST_INDENT = 200;
 
-const INDENTED_CODE_RE = /^(?: {4}|\t)/;
-const FENCE_MARKER_RE = /^ {0,3}(`{3,}|~{3,})/;
+const LINE_SPLIT_RE = /(\r\n|\r|\n)/;
 
-function isClosingFence(line: string, fence: string): boolean {
-  const trimmedLine = line.trimEnd();
-  const indentationLength = trimmedLine.length - trimmedLine.trimStart().length;
-  const fenceMarker = trimmedLine.slice(indentationLength);
-  const fenceChar = fence.charAt(0);
-  if (indentationLength > 3 || !fenceMarker.startsWith(fenceChar)) {
+type FenceState = {
+  marker: string;
+  // Minimum leading column required for subsequent non-blank lines to stay inside this fence
+  // (0 for top-level fences, enclosing list item content column for list-scoped fences).
+  scopeCol: number;
+};
+
+type ContainerState = {
+  fence: FenceState | null;
+  listIndentStack: number[];
+};
+
+type LineContext = {
+  inFenceOrBlank: boolean;
+  isIndentedCode: boolean;
+  wsLen: number;
+  cols: number;
+};
+
+function measureLeadingWhitespace(line: string): { wsLen: number; cols: number } {
+  let wsLen = 0;
+  let cols = 0;
+  while (wsLen < line.length) {
+    const code = line.charCodeAt(wsLen);
+    if (code === 32) {
+      cols += 1;
+    } else if (code === 9) {
+      cols += 4 - (cols % 4);
+    } else {
+      break;
+    }
+    wsLen += 1;
+  }
+  return { wsLen, cols };
+}
+
+function isClosingFence(line: string, wsLen: number, leadingCols: number, fence: FenceState): boolean {
+  if (leadingCols < fence.scopeCol || leadingCols - fence.scopeCol > 3) {
     return false;
   }
-  if (fenceMarker.length < fence.length) {
+  const fenceChar = fence.marker.charCodeAt(0);
+  let pos = wsLen;
+  let count = 0;
+  while (pos < line.length && line.charCodeAt(pos) === fenceChar) {
+    count += 1;
+    pos += 1;
+  }
+  if (count < fence.marker.length) {
     return false;
   }
-  for (let i = 0; i < fenceMarker.length; i++) {
-    if (fenceMarker.charAt(i) !== fenceChar) {
+  while (pos < line.length) {
+    const code = line.charCodeAt(pos);
+    if (code !== 32 && code !== 9) {
       return false;
     }
+    pos += 1;
   }
   return true;
 }
 
-function advanceFence(line: string, fenceMarker: string | null): { nextFence: string | null; isFenceLine: boolean } {
-  const match = FENCE_MARKER_RE.exec(line);
-  if (!match) {
-    return { nextFence: fenceMarker, isFenceLine: false };
+function tryOpenFence(line: string, wsLen: number, leadingCols: number, scopeCol: number): FenceState | null {
+  if (leadingCols < scopeCol || leadingCols - scopeCol > 3 || wsLen >= line.length) {
+    return null;
   }
-  const marker = match[1]!;
-  if (fenceMarker === null) {
-    // CommonMark §4.5: a backtick fence's info string cannot contain backticks;
-    // otherwise the line is ordinary inline code, not an opening fence.
-    if (marker.charCodeAt(0) === 96 && line.indexOf('`', match[0].length) !== -1) {
-      return { nextFence: null, isFenceLine: false };
+  const ch = line.charCodeAt(wsLen);
+  if (ch !== 96 && ch !== 126) {
+    return null;
+  }
+  let pos = wsLen;
+  while (pos < line.length && line.charCodeAt(pos) === ch) {
+    pos += 1;
+  }
+  if (pos - wsLen < 3) {
+    return null;
+  }
+  // CommonMark §4.5: a backtick fence's info string cannot contain backticks;
+  // otherwise the line is ordinary inline code, not an opening fence.
+  if (ch === 96 && line.indexOf('`', pos) !== -1) {
+    return null;
+  }
+  return { marker: line.slice(wsLen, pos), scopeCol };
+}
+
+/**
+ * Parses leading list item markers on a non-indented-code line and pushes their
+ * CommonMark §5.2 content columns onto `listIndentStack`.
+ */
+function pushListContentCols(line: string, wsLen: number, leadingCols: number, listIndentStack: number[]): void {
+  let pos = wsLen;
+  let col = leadingCols;
+  let pushed = 0;
+  const len = line.length;
+  while (pos < len && pushed < MAX_BLOCKQUOTE_DEPTH) {
+    const code = line.charCodeAt(pos);
+    let markerEnd = -1;
+    if (code === 45 || code === 42 || code === 43) {
+      if (pos + 1 === len || line.charCodeAt(pos + 1) === 32 || line.charCodeAt(pos + 1) === 9) {
+        markerEnd = pos + 1;
+      }
+    } else if (code >= 48 && code <= 57) {
+      let d = pos;
+      while (d < len && d - pos < 9 && line.charCodeAt(d) >= 48 && line.charCodeAt(d) <= 57) {
+        d += 1;
+      }
+      if (d < len && (line.charCodeAt(d) === 46 || line.charCodeAt(d) === 41)) {
+        if (d + 1 === len || line.charCodeAt(d + 1) === 32 || line.charCodeAt(d + 1) === 9) {
+          markerEnd = d + 1;
+        }
+      }
     }
-    return { nextFence: marker, isFenceLine: true };
+    if (markerEnd === -1) {
+      break;
+    }
+    const afterMarkerCol = col + (markerEnd - pos);
+    let nextPos = markerEnd;
+    let nextCol = afterMarkerCol;
+    while (nextPos < len) {
+      const ws = line.charCodeAt(nextPos);
+      if (ws === 32) {
+        nextCol += 1;
+      } else if (ws === 9) {
+        nextCol += 4 - (nextCol % 4);
+      } else {
+        break;
+      }
+      nextPos += 1;
+    }
+    const wsCols = nextCol - afterMarkerCol;
+    const contentCol = nextPos === len || wsCols >= 5 ? afterMarkerCol + 1 : nextCol;
+    listIndentStack.push(contentCol);
+    pushed += 1;
+    if (nextPos === len || wsCols >= 5) {
+      break;
+    }
+    pos = nextPos;
+    col = nextCol;
   }
-  if (isClosingFence(line, fenceMarker)) {
-    return { nextFence: null, isFenceLine: true };
+}
+
+function advanceContainerState(line: string, state: ContainerState): LineContext {
+  const { wsLen, cols } = measureLeadingWhitespace(line);
+  if (wsLen === line.length) {
+    return { inFenceOrBlank: true, isIndentedCode: false, wsLen, cols };
   }
-  return { nextFence: fenceMarker, isFenceLine: true };
+  if (state.fence !== null && cols < state.fence.scopeCol) {
+    state.fence = null;
+  }
+  if (state.fence !== null) {
+    if (isClosingFence(line, wsLen, cols, state.fence)) {
+      state.fence = null;
+    }
+    return { inFenceOrBlank: true, isIndentedCode: false, wsLen, cols };
+  }
+  while (state.listIndentStack.length > 0 && state.listIndentStack[state.listIndentStack.length - 1]! > cols) {
+    state.listIndentStack.pop();
+  }
+  const activeContentCol = state.listIndentStack.length > 0 ? state.listIndentStack[state.listIndentStack.length - 1]! : 0;
+  const opened = tryOpenFence(line, wsLen, cols, activeContentCol);
+  if (opened !== null) {
+    state.fence = opened;
+    return { inFenceOrBlank: true, isIndentedCode: false, wsLen, cols };
+  }
+  return { inFenceOrBlank: false, isIndentedCode: cols >= activeContentCol + 4, wsLen, cols };
 }
 
 /**
@@ -127,23 +252,23 @@ export function capBlockquoteNesting(markdown: string): string {
     return markdown;
   }
 
-  let fenceMarker: string | null = null;
+  const state: ContainerState = { fence: null, listIndentStack: [] };
   let changed = false;
-  const lines = markdown.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const fence = advanceFence(line, fenceMarker);
-    fenceMarker = fence.nextFence;
-    if (fence.isFenceLine || fenceMarker !== null || INDENTED_CODE_RE.test(line)) {
+  const parts = markdown.split(LINE_SPLIT_RE);
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i]!;
+    const ctx = advanceContainerState(line, state);
+    if (ctx.inFenceOrBlank || ctx.isIndentedCode) {
       continue;
     }
     const capped = capLineContainerPrefix(line);
+    pushListContentCols(capped, ctx.wsLen, ctx.cols, state.listIndentStack);
     if (capped !== line) {
-      lines[i] = capped;
+      parts[i] = capped;
       changed = true;
     }
   }
-  return changed ? lines.join('\n') : markdown;
+  return changed ? parts.join('') : markdown;
 }
 
 export function capListNesting(markdown: string): string {
@@ -151,36 +276,25 @@ export function capListNesting(markdown: string): string {
     return markdown;
   }
 
-  let fenceMarker: string | null = null;
+  const state: ContainerState = { fence: null, listIndentStack: [] };
   let changed = false;
-  const lines = markdown.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const fence = advanceFence(line, fenceMarker);
-    fenceMarker = fence.nextFence;
-    if (fence.isFenceLine || fenceMarker !== null) {
+  const parts = markdown.split(LINE_SPLIT_RE);
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i]!;
+    const ctx = advanceContainerState(line, state);
+    if (ctx.inFenceOrBlank) {
       continue;
     }
-    let wsLen = 0;
-    let cols = 0;
-    while (wsLen < line.length) {
-      const code = line.charCodeAt(wsLen);
-      if (code === 32) {
-        cols += 1;
-      } else if (code === 9) {
-        cols += 4 - (cols % 4);
-      } else {
-        break;
-      }
-      wsLen += 1;
+    if (!ctx.isIndentedCode) {
+      pushListContentCols(line, ctx.wsLen, ctx.cols, state.listIndentStack);
     }
-    if (cols <= MAX_LIST_INDENT) {
+    if (ctx.cols <= MAX_LIST_INDENT) {
       continue;
     }
-    lines[i] = ' '.repeat(MAX_LIST_INDENT) + line.slice(wsLen);
+    parts[i] = ' '.repeat(MAX_LIST_INDENT) + line.slice(ctx.wsLen);
     changed = true;
   }
-  return changed ? lines.join('\n') : markdown;
+  return changed ? parts.join('') : markdown;
 }
 
 export function capMarkdownNesting(markdown: string): string {

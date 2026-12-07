@@ -107,7 +107,8 @@ pub fn is_public(ip: IpAddr) -> bool {
 
 /// Extracts an embedded IPv4 address carried by IPv4-mapped (`::ffff:0:0/96`),
 /// IPv4-translated (`::ffff:0:0:0/96`), well-known NAT64 (`64:ff9b::/96`),
-/// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`, XOR-obfuscated client IPv4 in low 32 bits),
+/// local-use NAT64 (`64:ff9b:1::/48`, RFC 8215), 6to4 (`2002::/16`),
+/// Teredo (`2001:0000::/32`, XOR-obfuscated client IPv4 in low 32 bits),
 /// or deprecated IPv4-compatible (`::/96` excluding `::`/`::1`) IPv6 forms.
 pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let h = ip.segments();
@@ -115,7 +116,7 @@ pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if (h[..5] == [0; 5] && h[5] == 0xffff) || (h[..4] == [0; 4] && h[4] == 0xffff && h[5] == 0) {
         return Some(quad(h[6], h[7]));
     }
-    if h[0] == 0x64 && h[1] == 0xff9b && h[2..6] == [0; 4] {
+    if h[0] == 0x64 && h[1] == 0xff9b && (h[2..6] == [0; 4] || h[2] == 1) {
         return Some(quad(h[6], h[7]));
     }
     if h[0] == 0x2002 {
@@ -172,6 +173,10 @@ mod tests {
             assert!(!is_public(ip), "{addr} should be refused");
         }
         assert_eq!(public_refusal("::ffff:0:169.254.169.254".parse().unwrap()), Some(Refused::Embedded(Ipv4Addr::new(169, 254, 169, 254))));
+        assert_eq!(embedded_ipv4("64:ff9b::169.254.169.254".parse().unwrap()), Some(Ipv4Addr::new(169, 254, 169, 254)));
+        assert_eq!(embedded_ipv4("64:ff9b:1::169.254.169.254".parse().unwrap()), Some(Ipv4Addr::new(169, 254, 169, 254)));
+        assert_eq!(embedded_ipv4("64:ff9b:1:abcd::169.254.170.2".parse().unwrap()), Some(Ipv4Addr::new(169, 254, 170, 2)));
+        assert_eq!(embedded_ipv4("64:ff9b:2::169.254.169.254".parse().unwrap()), None);
         for allowed in ["2001:4860:4860::8888", "2606:4700:4700::1111", "::ffff:8.8.8.8", "2001:30::1"] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(is_public(ip), "{allowed} should be allowed");

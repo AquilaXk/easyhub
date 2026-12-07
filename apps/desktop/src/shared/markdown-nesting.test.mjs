@@ -54,6 +54,14 @@ test('fenced and indented code blocks are never altered', () => {
   // 4-space indented code preserves `>` runs verbatim.
   const indentedCode = `    ${deepQuotes}`;
   assert.equal(capBlockquoteNesting(indentedCode), indentedCode);
+
+  // Top-level fence is not prematurely closed by a tab-indented fence (4 columns > 3).
+  const tabInsideFence = `\`\`\`\n\t\`\`\`\n${deepQuotes}\n\`\`\``;
+  assert.equal(capMarkdownNesting(tabInsideFence), tabInsideFence);
+
+  // Top-level indented code after a terminated list stays verbatim.
+  const codeAfterList = `- item\n\nparagraph\n\n    ${deepQuotes}`;
+  assert.equal(capBlockquoteNesting(codeAfterList), codeAfterList);
 });
 
 test('pathological blockquote and list payloads do not overflow remark-parse or marked', () => {
@@ -94,4 +102,44 @@ test('inline nested containers, mixed list+blockquote chains, and invalid backti
 
   const exported = await inlineExportDocument({ kind: 'markdown', source: `${'> '.repeat(3000)}boom` });
   assert.ok(exported.files['index.html'].body.toString('utf8').includes('boom'));
+});
+
+test('CR line endings, list-indented containers, and list-scoped fences cannot bypass nesting caps', async () => {
+  const deepQuote = `${'> '.repeat(3000)}boom`;
+  const deepDash = `${'- '.repeat(2000)}boom`;
+  const deepList = Array.from({ length: 1200 }, (_, i) => `${'  '.repeat(i)}- x`).join('\n');
+  const crDeepList = Array.from({ length: 1200 }, (_, i) => `${'  '.repeat(i)}- x`).join('\r');
+
+  const crQuote = `hello\r${deepQuote}`;
+  const cappedCr = capBlockquoteNesting(crQuote);
+  assert.ok(cappedCr.includes('\r') && !cappedCr.includes('\n'), 'CR line endings are preserved');
+  assert.equal(hasExcessiveMarkdownNesting(crQuote), true);
+
+  const vectors = [
+    [crQuote, 'boom'],
+    [`hello\r${crDeepList}`, 'x'],
+    [`- a\n    ${deepQuote}`, 'boom'],
+    [`- a\n\t${deepQuote}`, 'boom'],
+    [`- a\n\n    ${deepQuote}`, 'boom'],
+    [`- a\n  - b\n    ${deepDash}`, 'boom'],
+    [`100. a\n     ${deepQuote}`, 'boom'],
+    [`- a\n  \`\`\`\n${deepQuote}`, 'boom'],
+    [`- a\n  ~~~\n${deepQuote}`, 'boom'],
+    [`1. a\n   \`\`\`\n${deepQuote}`, 'boom'],
+    [`- a\n  \`\`\`\n\t\`\`\`\n${deepQuote}`, 'boom'],
+    [`- a\n  \`\`\`\n${deepList}`, 'x'],
+  ];
+
+  for (const [payload, needle] of vectors) {
+    assert.equal(hasExcessiveMarkdownNesting(payload), true);
+    assert.equal(parseMarkdownToHast(payload).type, 'root');
+    assert.equal(richMarkdownBodySupport(payload).ok, false);
+    assert.equal(markdownBlockSpans(payload), null);
+    assert.ok(semanticMarkdown(payload).includes(needle));
+  }
+
+  for (const markedPayload of [crQuote, `- a\n    ${deepQuote}`, `- a\n  \`\`\`\n${deepQuote}`]) {
+    const exported = await inlineExportDocument({ kind: 'markdown', source: markedPayload });
+    assert.ok(exported.files['index.html'].body.toString('utf8').includes('boom'));
+  }
 });

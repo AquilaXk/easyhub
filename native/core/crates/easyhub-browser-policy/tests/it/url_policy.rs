@@ -127,6 +127,9 @@ fn cloud_metadata_endpoints_are_refused_even_when_private_networks_are_allowed()
         "https://metadata.goog/",
         "http://[fd00:ec2::254]/",
         "http://[::ffff:169.254.169.254]/",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b:1::169.254.169.254]/",
+        "http://[64:ff9b:1:abcd::169.254.170.2]/",
     ] {
         assert_eq!(agent(url, &local()), Err(METADATA_REFUSAL.into()), "{url}");
         assert_eq!(page(url, &open()), Err(METADATA_REFUSAL.into()), "page {url}");

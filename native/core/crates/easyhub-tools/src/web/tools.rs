@@ -143,8 +143,12 @@ pub(super) fn failure_text(message: &str, surface: &str) -> String {
     present_error_text(&ErrorView::message(crate::fs::normalize_error_message(message, None)), &options)
 }
 
+fn escape_if_needed(text: String) -> String {
+    if text.contains('<') { crate::exec::escape_harness_tags(&text) } else { text }
+}
+
 fn search_failure_text(error: &NativeSearchError) -> String {
-    format!("Web search failed: {}", failure_text(error.message(), "web_search"))
+    escape_if_needed(format!("Web search failed: {}", failure_text(error.message(), "web_search")))
 }
 
 fn failed(message: String) -> ToolError {
@@ -615,8 +619,7 @@ impl WebService {
             let parsed = self.loopback.parse_url(&url)?;
             let body = self.loopback.fetch_text(&parsed).await?;
             let window = paginate(&body, args.start_index, args.max_length);
-            let raw = format!("{url}\n\n{}{}", window.content, continuation(&window));
-            let safe = if raw.contains('<') { crate::exec::escape_harness_tags(&raw) } else { raw };
+            let safe = escape_if_needed(format!("{url}\n\n{}{}", window.content, continuation(&window)));
             Ok(vec![ToolPart::Text(safe)])
         })
         .await
@@ -658,9 +661,8 @@ impl WebService {
                     }
                     Err(error) if error.kind == FetchKind::Cancelled => return Err(error),
                     Err(error) => {
-                        let message = format!("Fetch failed: {}", failure_text(&error.message, surface));
-                        let raw = format!("[{url}] {message}");
-                        let safe = if raw.contains('<') { crate::exec::escape_harness_tags(&raw) } else { raw };
+                        let message = escape_if_needed(format!("Fetch failed: {}", failure_text(&error.message, surface)));
+                        let safe = escape_if_needed(format!("[{url}] {message}"));
                         parts.push(ToolPart::Text(safe));
                         errors.push(message);
                     }
@@ -689,7 +691,7 @@ impl WebService {
                 return Ok(ToolOutput { parts, ..ToolOutput::default() });
             }
             Err(error) if error.kind == FetchKind::Cancelled => ToolError::new(ToolErrorCode::Cancelled, "Fetch cancelled"),
-            Err(error) => failed(format!("Fetch failed: {}", failure_text(&error.message, surface))),
+            Err(error) => failed(escape_if_needed(format!("Fetch failed: {}", failure_text(&error.message, surface)))),
         };
         if successes > 0 {
             if stopped {
