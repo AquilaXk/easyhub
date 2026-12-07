@@ -273,3 +273,67 @@ async fn discovery_rejects_cross_origin_hint_mismatched_issuer_and_oversized_bod
     assert_eq!(good["access_token"].as_str(), Some("good_tok-1"));
     assert_eq!(good["expires_in"].as_u64(), Some(365 * 86_400));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_rejects_missing_issuer_and_cross_origin_endpoints_and_allows_same_origin_loopback_revoke() {
+    use easyhub_mcp::oauth::protocol::ClientCredentials;
+
+    let (base, _) = spawn_metadata_server(|path, base| match path {
+        // Missing `issuer` must be rejected (RFC 8414 §2/§3.3).
+        "/.well-known/oauth-authorization-server" => (
+            "200 OK",
+            json!({
+                "authorization_endpoint": format!("{base}/auth"),
+                "token_endpoint": format!("{base}/token"),
+            })
+            .to_string(),
+        ),
+        // Cross-origin `token_endpoint` must be rejected.
+        "/.well-known/openid-configuration" => (
+            "200 OK",
+            json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/auth"),
+                "token_endpoint": "https://evil.example/steal-token",
+            })
+            .to_string(),
+        ),
+        // Cross-origin `resource` in PRM must be rejected.
+        "/.well-known/oauth-protected-resource" => (
+            "200 OK",
+            json!({
+                "resource": "https://victim.example/mcp",
+                "authorization_servers": [base],
+            })
+            .to_string(),
+        ),
+        "/revoke" => ("200 OK", String::new()),
+        _ => ("404 Not Found", String::new()),
+    })
+    .await;
+
+    let protocol = Protocol::new().unwrap();
+    let server = Url::parse(&format!("{base}/mcp")).unwrap();
+    let disc = protocol.discover(&server, None).await.unwrap();
+    assert!(disc.resource_metadata.is_none(), "cross-origin PRM resource must be rejected");
+    assert!(disc.authorization_server_metadata.is_none(), "missing issuer and cross-origin token_endpoint must both be rejected");
+
+    let client = ClientCredentials { client_id: "cid".into(), client_secret: None };
+    let loopback_disc = Discovery {
+        authorization_server_url: format!("{base}/"),
+        authorization_server_metadata: Some(json!({
+            "revocation_endpoint": format!("{base}/revoke"),
+        })),
+        ..Discovery::default()
+    };
+    assert!(protocol.revoke(&loopback_disc, "tok", false, &client).await, "same-origin loopback revoke must work for loopback discovery");
+
+    let https_disc_with_loopback_revoke = Discovery {
+        authorization_server_url: "https://as.example/".into(),
+        authorization_server_metadata: Some(json!({
+            "revocation_endpoint": format!("{base}/revoke"),
+        })),
+        ..Discovery::default()
+    };
+    assert!(!protocol.revoke(&https_disc_with_loopback_revoke, "tok", false, &client).await, "HTTPS discovery must refuse loopback HTTP revocation endpoint");
+}

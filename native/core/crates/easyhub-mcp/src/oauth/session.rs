@@ -98,7 +98,7 @@ fn some_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option
 }
 
 fn access_token(entry: &Entry) -> Option<String> {
-    entry.tokens.as_ref()?.get("access_token")?.as_str().map(str::to_owned)
+    entry.tokens.as_ref()?.get("access_token")?.as_str().filter(|t| super::protocol::is_safe_header_token(t)).map(str::to_owned)
 }
 
 fn refresh_token(entry: &Entry) -> Option<String> {
@@ -582,10 +582,11 @@ impl McpOAuth {
         }
         let mut revoked = false;
         if revoke && let Some(entry) = &entry {
-            let endpoint = entry.discovery.as_ref().and_then(Discovery::revocation_endpoint);
             let token = refresh_token(entry).or_else(|| access_token(entry));
-            if let (Some(endpoint), Some(token), Some(client)) = (endpoint, token, entry.client_information.as_ref().and_then(ClientCredentials::from_info)) {
-                revoked = self.protocol.revoke(&endpoint, &token, refresh_token(entry).is_some(), &client).await;
+            if let (Some(discovery), Some(token), Some(client)) =
+                (entry.discovery.as_ref(), token, entry.client_information.as_ref().and_then(ClientCredentials::from_info))
+            {
+                revoked = self.protocol.revoke(discovery, &token, refresh_token(entry).is_some(), &client).await;
             }
         }
         self.credential.login_version.fetch_add(1, Ordering::Relaxed);
@@ -848,5 +849,22 @@ impl LoginSession for Session {
 
     fn cancel(&self) {
         self.control.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stored_access_token_rejects_crlf_and_invalid_bearer_syntax() {
+        let valid = Entry { tokens: Some(json!({"access_token": "tok_123.abc~+/=-"})), ..Entry::default() };
+        assert_eq!(access_token(&valid).as_deref(), Some("tok_123.abc~+/=-"));
+
+        for bad in ["tok\r\nX-Injected: 1", "tok with space", ""] {
+            let entry = Entry { tokens: Some(json!({"access_token": bad})), ..Entry::default() };
+            assert_eq!(access_token(&entry), None, "must reject stored access_token {bad:?}");
+        }
     }
 }

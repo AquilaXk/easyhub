@@ -12,6 +12,7 @@ import {
 import { parseMarkdownToHast } from '../renderer/markdown-ast.ts';
 import { richMarkdownBodySupport } from '../renderer/rich-markdown/rich-markdown-support.ts';
 import { markdownBlockSpans, semanticMarkdown } from '../renderer/rich-markdown/rich-markdown-codec.ts';
+import { inlineExportDocument } from '../main/visualize/export-offscreen.ts';
 
 test('normal markdown passes through unchanged by reference', () => {
   const normal = '> quote\n>> deeper\n- item\n  - nested\n    - leaf\n';
@@ -71,4 +72,26 @@ test('pathological blockquote and list payloads do not overflow remark-parse or 
   assert.equal(markdownBlockSpans(bombList), null);
   assert.ok(semanticMarkdown(bombQuote).includes('boom'));
   assert.ok(semanticMarkdown(bombList).includes('x'));
+});
+
+test('inline nested containers, mixed list+blockquote chains, and invalid backtick fences are capped', async () => {
+  const vectors = [
+    `\`\`\`x\`y\n${'> '.repeat(3000)}boom`,
+    `- ${'> '.repeat(3000)}boom`,
+    `1. ${'> '.repeat(3000)}boom`,
+    `${'- '.repeat(2000)}boom`,
+    `${'- > '.repeat(1500)}boom`,
+    `> ${'- '.repeat(2000)}boom`,
+    `${'\t'.repeat(100)}- boom`,
+  ];
+  for (const payload of vectors) {
+    assert.equal(hasExcessiveMarkdownNesting(payload), true);
+    assert.equal(parseMarkdownToHast(payload).type, 'root');
+    assert.equal(richMarkdownBodySupport(payload).ok, false);
+    assert.equal(markdownBlockSpans(payload), null);
+    assert.ok(semanticMarkdown(payload).includes('boom'));
+  }
+
+  const exported = await inlineExportDocument({ kind: 'markdown', source: `${'> '.repeat(3000)}boom` });
+  assert.ok(exported.files['index.html'].body.toString('utf8').includes('boom'));
 });

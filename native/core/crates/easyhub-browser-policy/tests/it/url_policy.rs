@@ -241,6 +241,7 @@ fn expanded_ipv6_and_metadata_spellings_cannot_bypass_resolved_address_checks() 
         "FD00:EC2:0:0:0:0:0:254",
         "::ffff:0:169.254.169.254",
         "64:ff9b::a9fe:a9fe",
+        "2001:0::5601:5601",
         "metadata.google.internal..",
         "metadata\u{3002}google\u{ff0e}internal",
     ] {

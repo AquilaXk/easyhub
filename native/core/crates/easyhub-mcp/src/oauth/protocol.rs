@@ -89,6 +89,22 @@ fn is_trusted_oauth_url(url: &Url, allow_loopback_http: bool) -> bool {
     }
 }
 
+/// Whether `endpoint` belongs to `issuer`'s origin (with the single built-in exception for
+/// Google's official OIDC issuer `https://accounts.google.com`, whose discovery document serves
+/// token/revocation endpoints on `https://oauth2.googleapis.com` and `https://openidconnect.googleapis.com`).
+fn is_trusted_oauth_endpoint(url: &Url, issuer: &Url, allow_loopback_http: bool) -> bool {
+    if !is_trusted_oauth_url(url, allow_loopback_http) {
+        return false;
+    }
+    if url.origin() == issuer.origin() {
+        return true;
+    }
+    let issuer_origin = issuer.origin().ascii_serialization();
+    let endpoint_origin = url.origin().ascii_serialization();
+    issuer_origin == "https://accounts.google.com"
+        && matches!(endpoint_origin.as_str(), "https://oauth2.googleapis.com" | "https://openidconnect.googleapis.com")
+}
+
 /// RFC 8414 §3.3 issuer identity comparison: exact origin and normalized path (tolerating a
 /// trailing slash difference), with no query or fragment.
 fn issuers_match(advertised: &str, expected: &Url) -> bool {
@@ -100,9 +116,15 @@ fn issuers_match(advertised: &str, expected: &Url) -> bool {
 }
 
 /// RFC 6750 bearer token syntax (`b64token`): rejects empty tokens, whitespace, CRLF, and any
-/// header-injection characters.
-fn is_valid_bearer_token(token: &str) -> bool {
+/// header-injection characters for newly received OAuth tokens.
+pub fn is_valid_bearer_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+}
+
+/// Safe HTTP `Authorization: Bearer` header value (visible ASCII `VCHAR` only: forbids empty
+/// values, whitespace, CRLF, and control characters) for stored keychain entries.
+pub fn is_safe_header_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 /// Validates `access_token` syntax and normalizes `expires_in` to `0..=MAX_EXPIRES_IN_SECS`.
@@ -146,20 +168,17 @@ async fn read_bounded_json(mut response: reqwest::Response) -> Option<Value> {
 }
 
 impl Discovery {
-    fn allow_loopback_http(&self) -> bool {
-        Url::parse(&self.authorization_server_url).is_ok_and(|u| is_loopback_http(&u))
-    }
-
     fn endpoint(&self, key: &str, fallback_path: &str) -> Option<Url> {
-        let allow_loopback = self.allow_loopback_http();
+        let issuer = Url::parse(&self.authorization_server_url).ok()?;
+        let allow_loopback = is_loopback_http(&issuer);
         let advertised = self.authorization_server_metadata.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str);
         let url = match advertised {
             Some(url) => Url::parse(url).ok()?,
             // A server with no metadata uses the legacy default paths.
-            None if self.authorization_server_metadata.is_none() => Url::parse(&self.authorization_server_url).ok()?.join(fallback_path).ok()?,
+            None if self.authorization_server_metadata.is_none() => issuer.join(fallback_path).ok()?,
             None => return None,
         };
-        is_trusted_oauth_url(&url, allow_loopback).then_some(url)
+        is_trusted_oauth_endpoint(&url, &issuer, allow_loopback).then_some(url)
     }
 
     pub fn authorization_endpoint(&self) -> Option<Url> {
@@ -175,10 +194,11 @@ impl Discovery {
     }
 
     pub fn revocation_endpoint(&self) -> Option<String> {
-        let allow_loopback = self.allow_loopback_http();
+        let issuer = Url::parse(&self.authorization_server_url).ok()?;
+        let allow_loopback = is_loopback_http(&issuer);
         let raw = self.authorization_server_metadata.as_ref()?.get("revocation_endpoint")?.as_str()?;
         let url = Url::parse(raw).ok()?;
-        is_trusted_oauth_url(&url, allow_loopback).then(|| url.to_string())
+        is_trusted_oauth_endpoint(&url, &issuer, allow_loopback).then(|| url.to_string())
     }
 
     pub fn authorization_endpoint_text(&self) -> Option<String> {
@@ -332,7 +352,18 @@ impl Protocol {
                 continue;
             }
             match self.get_json(&url).await {
-                MetadataFetch::Found(metadata) => return Some((metadata, candidate)),
+                MetadataFetch::Found(metadata) => {
+                    // RFC 9728: if the protected-resource document names a `resource`, it must belong to this server's origin.
+                    if let Some(advertised_resource) = metadata.get("resource") {
+                        let Some(res_url) = advertised_resource.as_str().and_then(|s| Url::parse(s).ok()) else {
+                            continue;
+                        };
+                        if res_url.origin() != server.origin() {
+                            continue;
+                        }
+                    }
+                    return Some((metadata, candidate));
+                }
                 MetadataFetch::Miss => continue,
                 MetadataFetch::ServerError => return None,
             }
@@ -360,14 +391,13 @@ impl Protocol {
             let Ok(url) = Url::parse(&candidate) else { continue };
             match self.get_json(&url).await {
                 MetadataFetch::Found(metadata) => {
-                    if let Some(advertised_issuer) = metadata.get("issuer") {
-                        let Some(adv_str) = advertised_issuer.as_str() else { continue };
-                        if !issuers_match(adv_str, issuer) {
-                            continue;
-                        }
+                    // RFC 8414 §2 & §3.3: `issuer` is REQUIRED and MUST match the discovered issuer identifier.
+                    let Some(adv_str) = metadata.get("issuer").and_then(Value::as_str) else { continue };
+                    if !issuers_match(adv_str, issuer) {
+                        continue;
                     }
                     let endpoint_ok = |key: &str, required: bool| match metadata.get(key) {
-                        Some(Value::String(raw)) => Url::parse(raw).is_ok_and(|u| is_trusted_oauth_url(&u, allow_loopback)),
+                        Some(Value::String(raw)) => Url::parse(raw).is_ok_and(|u| is_trusted_oauth_endpoint(&u, issuer, allow_loopback)),
                         Some(_) => false,
                         None => !required,
                     };
@@ -475,12 +505,10 @@ impl Protocol {
         }
     }
 
-    /// RFC 7009: revokes the grant at `endpoint`; true when the server confirmed it.
-    pub async fn revoke(&self, endpoint: &str, token: &str, is_refresh: bool, client: &ClientCredentials) -> bool {
-        let Ok(url) = Url::parse(endpoint) else { return false };
-        if !is_trusted_oauth_url(&url, false) {
-            return false;
-        }
+    /// RFC 7009: revokes the grant at `discovery`'s validated revocation endpoint; true when the server confirmed it.
+    pub async fn revoke(&self, discovery: &Discovery, token: &str, is_refresh: bool, client: &ClientCredentials) -> bool {
+        let Some(endpoint) = discovery.revocation_endpoint() else { return false };
+        let Ok(url) = Url::parse(&endpoint) else { return false };
         let mut form = vec![
             ("token", token.to_owned()),
             ("token_type_hint", if is_refresh { "refresh_token" } else { "access_token" }.to_owned()),
@@ -572,6 +600,33 @@ mod tests {
         assert!(bad_discovery.authorization_endpoint().is_none());
         assert!(bad_discovery.token_endpoint().is_none());
         assert!(bad_discovery.revocation_endpoint().is_none());
+
+        // Cross-origin endpoints must be rejected for generic issuers, while Google OIDC's
+        // official oauth2.googleapis.com endpoints remain accepted for accounts.google.com.
+        let cross_origin = Discovery {
+            authorization_server_url: "https://as.example/".into(),
+            authorization_server_metadata: Some(json!({
+                "authorization_endpoint": "https://evil.example/auth",
+                "token_endpoint": "https://evil.example/token",
+                "revocation_endpoint": "https://evil.example/revoke",
+            })),
+            ..Discovery::default()
+        };
+        assert!(cross_origin.authorization_endpoint().is_none());
+        assert!(cross_origin.token_endpoint().is_none());
+        assert!(cross_origin.revocation_endpoint().is_none());
+
+        let google = Discovery {
+            authorization_server_url: "https://accounts.google.com".into(),
+            authorization_server_metadata: Some(json!({
+                "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+                "token_endpoint": "https://oauth2.googleapis.com/token",
+                "revocation_endpoint": "https://oauth2.googleapis.com/revoke",
+            })),
+            ..Discovery::default()
+        };
+        assert_eq!(google.token_endpoint().unwrap().as_str(), "https://oauth2.googleapis.com/token");
+        assert_eq!(google.revocation_endpoint().as_deref(), Some("https://oauth2.googleapis.com/revoke"));
 
         assert!(validate_and_normalize_token_response(json!({"access_token": "abc.def_123~+/=-"})).is_some());
         assert!(validate_and_normalize_token_response(json!({"access_token": "tok\r\nX-Injected: 1"})).is_none());

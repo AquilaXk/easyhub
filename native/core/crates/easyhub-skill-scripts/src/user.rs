@@ -40,7 +40,7 @@ impl UserScriptRuntime {
 }
 
 fn scrubbed_env_keys(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<std::ffi::OsString> {
-    vars.into_iter().filter_map(|(key, _)| key.to_str().is_some_and(easyhub_js::env_scrub::is_scrubbed).then_some(key)).collect()
+    vars.into_iter().filter_map(|(key, _)| easyhub_js::env_scrub::is_scrubbed(&key.to_string_lossy()).then_some(key)).collect()
 }
 
 #[allow(

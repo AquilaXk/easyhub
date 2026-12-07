@@ -107,7 +107,8 @@ pub fn is_public(ip: IpAddr) -> bool {
 
 /// Extracts an embedded IPv4 address carried by IPv4-mapped (`::ffff:0:0/96`),
 /// IPv4-translated (`::ffff:0:0:0/96`), well-known NAT64 (`64:ff9b::/96`),
-/// 6to4 (`2002::/16`), or deprecated IPv4-compatible (`::/96` excluding `::`/`::1`) IPv6 forms.
+/// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`, XOR-obfuscated client IPv4 in low 32 bits),
+/// or deprecated IPv4-compatible (`::/96` excluding `::`/`::1`) IPv6 forms.
 pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let h = ip.segments();
     let quad = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
@@ -119,6 +120,9 @@ pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
     if h[0] == 0x2002 {
         return Some(quad(h[1], h[2]));
+    }
+    if h[0] == 0x2001 && h[1] == 0x0000 {
+        return Some(quad(!h[6], !h[7]));
     }
     if h[..6] == [0; 6] && ip != Ipv6Addr::UNSPECIFIED && ip != Ipv6Addr::LOCALHOST {
         return Some(quad(h[6], h[7]));

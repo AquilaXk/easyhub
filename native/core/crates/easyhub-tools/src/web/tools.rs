@@ -615,7 +615,9 @@ impl WebService {
             let parsed = self.loopback.parse_url(&url)?;
             let body = self.loopback.fetch_text(&parsed).await?;
             let window = paginate(&body, args.start_index, args.max_length);
-            Ok(vec![ToolPart::Text(format!("{url}\n\n{}{}", window.content, continuation(&window)))])
+            let raw = format!("{url}\n\n{}{}", window.content, continuation(&window));
+            let safe = if raw.contains('<') { crate::exec::escape_harness_tags(&raw) } else { raw };
+            Ok(vec![ToolPart::Text(safe)])
         })
         .await
     }
@@ -657,7 +659,9 @@ impl WebService {
                     Err(error) if error.kind == FetchKind::Cancelled => return Err(error),
                     Err(error) => {
                         let message = format!("Fetch failed: {}", failure_text(&error.message, surface));
-                        parts.push(ToolPart::Text(format!("[{url}] {message}")));
+                        let raw = format!("[{url}] {message}");
+                        let safe = if raw.contains('<') { crate::exec::escape_harness_tags(&raw) } else { raw };
+                        parts.push(ToolPart::Text(safe));
                         errors.push(message);
                     }
                 }

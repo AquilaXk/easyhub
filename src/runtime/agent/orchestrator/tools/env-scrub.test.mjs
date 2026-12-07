@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { scrubLoaderVars, scrubProviderSecrets, scrubRuntimeRootVars } from './env-scrub.mjs';
@@ -136,4 +137,26 @@ test('all scrubbers match case-insensitively and strip DB/DSN/PASS/ASKPASS crede
   };
   scrubRuntimeRootVars(runtimeEnv);
   assert.deepEqual(runtimeEnv, { HOME: '/home/u' });
+});
+
+test('JS env-scrub lists stay pinned to Rust easyhub-js/src/env_scrub.rs', () => {
+  const jsSource = readFileSync(new URL('./env-scrub.mjs', import.meta.url), 'utf8');
+  const rustSource = readFileSync(
+    new URL('../../../../../native/core/crates/easyhub-js/src/env_scrub.rs', import.meta.url),
+    'utf8'
+  );
+  const extractRustList = (name) => {
+    const match = new RegExp(`const ${name}:\\s*\\[&str;\\s*\\d+\\]\\s*=\\s*\\[([^\\]]+)\\]`, 's').exec(rustSource);
+    assert.ok(match, `Rust constant ${name} must exist`);
+    return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+  };
+  const extractJsSet = (name) => {
+    const match = new RegExp(`const ${name}\\s*=\\s*new Set\\(\\[([^\\]]+)\\]\\)`, 's').exec(jsSource);
+    assert.ok(match, `JS Set ${name} must exist`);
+    return [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort();
+  };
+
+  assert.deepEqual(extractJsSet('LOADER_VARS'), extractRustList('LOADER_VARS'));
+  assert.deepEqual(extractJsSet('SECRET_EXACT'), extractRustList('SECRET_EXACT'));
+  assert.deepEqual(extractJsSet('RUNTIME_VARS'), extractRustList('RUNTIME_VARS'));
 });

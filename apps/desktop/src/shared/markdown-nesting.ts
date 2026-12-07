@@ -18,9 +18,6 @@ export const MAX_LIST_INDENT = 200;
 
 const INDENTED_CODE_RE = /^(?: {4}|\t)/;
 const FENCE_MARKER_RE = /^ {0,3}(`{3,}|~{3,})/;
-const BLOCKQUOTE_PREFIX_RE = /^ {0,3}(?:[ \t]*>)+/;
-const DEEP_BLOCKQUOTE_HINT_RE = new RegExp(`^(?:[ \\t]*>){${MAX_BLOCKQUOTE_DEPTH + 1}}`, 'm');
-const DEEP_INDENT_HINT_RE = new RegExp(`^[ \\t]{${MAX_LIST_INDENT + 1},}`, 'm');
 
 function isClosingFence(line: string, fence: string): boolean {
   const trimmedLine = line.trimEnd();
@@ -48,6 +45,11 @@ function advanceFence(line: string, fenceMarker: string | null): { nextFence: st
   }
   const marker = match[1]!;
   if (fenceMarker === null) {
+    // CommonMark §4.5: a backtick fence's info string cannot contain backticks;
+    // otherwise the line is ordinary inline code, not an opening fence.
+    if (marker.charCodeAt(0) === 96 && line.indexOf('`', match[0].length) !== -1) {
+      return { nextFence: null, isFenceLine: false };
+    }
     return { nextFence: marker, isFenceLine: true };
   }
   if (isClosingFence(line, fenceMarker)) {
@@ -56,60 +58,129 @@ function advanceFence(line: string, fenceMarker: string | null): { nextFence: st
   return { nextFence: fenceMarker, isFenceLine: true };
 }
 
+/**
+ * Scans a line's leading CommonMark container prefix (any combination of
+ * blockquote `>` and list markers `- `, `* `, `+ `, `1. `, `1) `) and drops
+ * excess markers once nesting exceeds `MAX_BLOCKQUOTE_DEPTH`.
+ */
+function capLineContainerPrefix(line: string): string {
+  const len = line.length;
+  if (len <= MAX_BLOCKQUOTE_DEPTH) {
+    return line;
+  }
+  let pos = 0;
+  while (pos < len && pos < 3 && line.charCodeAt(pos) === 32) {
+    pos += 1;
+  }
+  let depth = 0;
+  let cutAt = -1;
+  let lastValidEnd = pos;
+
+  while (pos < len) {
+    while (pos < len && (line.charCodeAt(pos) === 32 || line.charCodeAt(pos) === 9)) {
+      pos += 1;
+    }
+    if (pos >= len) {
+      break;
+    }
+    const code = line.charCodeAt(pos);
+    let nextPos = -1;
+    if (code === 62) {
+      // `>` blockquote marker
+      nextPos = pos + 1;
+    } else if (code === 45 || code === 42 || code === 43) {
+      // `-`, `*`, `+` bullet list marker (must be followed by space, tab, or EOL)
+      if (pos + 1 === len || line.charCodeAt(pos + 1) === 32 || line.charCodeAt(pos + 1) === 9) {
+        nextPos = pos + 1;
+      }
+    } else if (code >= 48 && code <= 57) {
+      // Ordered list marker: 1..9 digits followed by `.` or `)` then space, tab, or EOL
+      let d = pos;
+      while (d < len && d - pos < 9 && line.charCodeAt(d) >= 48 && line.charCodeAt(d) <= 57) {
+        d += 1;
+      }
+      if (d < len && (line.charCodeAt(d) === 46 || line.charCodeAt(d) === 41)) {
+        if (d + 1 === len || line.charCodeAt(d + 1) === 32 || line.charCodeAt(d + 1) === 9) {
+          nextPos = d + 1;
+        }
+      }
+    }
+    if (nextPos === -1) {
+      break;
+    }
+    depth += 1;
+    if (depth === MAX_BLOCKQUOTE_DEPTH + 1) {
+      cutAt = pos;
+    }
+    pos = nextPos;
+    lastValidEnd = pos;
+  }
+
+  if (cutAt === -1) {
+    return line;
+  }
+  return line.slice(0, cutAt) + line.slice(lastValidEnd);
+}
+
 export function capBlockquoteNesting(markdown: string): string {
-  if (!DEEP_BLOCKQUOTE_HINT_RE.test(markdown)) {
+  if (markdown.length <= MAX_BLOCKQUOTE_DEPTH) {
     return markdown;
   }
 
   let fenceMarker: string | null = null;
-  return markdown
-    .split('\n')
-    .map((line) => {
-      const fence = advanceFence(line, fenceMarker);
-      fenceMarker = fence.nextFence;
-      if (fence.isFenceLine || fenceMarker !== null || INDENTED_CODE_RE.test(line)) {
-        return line;
-      }
-      const match = BLOCKQUOTE_PREFIX_RE.exec(line);
-      if (!match) {
-        return line;
-      }
-      const prefix = match[0];
-      let depth = 0;
-      for (let i = 0; i < prefix.length; i++) {
-        if (prefix.charAt(i) === '>') {
-          depth += 1;
-          if (depth > MAX_BLOCKQUOTE_DEPTH) {
-            return line.slice(0, i) + line.slice(prefix.length);
-          }
-        }
-      }
-      return line;
-    })
-    .join('\n');
+  let changed = false;
+  const lines = markdown.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fence = advanceFence(line, fenceMarker);
+    fenceMarker = fence.nextFence;
+    if (fence.isFenceLine || fenceMarker !== null || INDENTED_CODE_RE.test(line)) {
+      continue;
+    }
+    const capped = capLineContainerPrefix(line);
+    if (capped !== line) {
+      lines[i] = capped;
+      changed = true;
+    }
+  }
+  return changed ? lines.join('\n') : markdown;
 }
 
 export function capListNesting(markdown: string): string {
-  if (!DEEP_INDENT_HINT_RE.test(markdown)) {
+  if (markdown.length <= MAX_LIST_INDENT / 4) {
     return markdown;
   }
 
   let fenceMarker: string | null = null;
-  return markdown
-    .split('\n')
-    .map((line) => {
-      const fence = advanceFence(line, fenceMarker);
-      fenceMarker = fence.nextFence;
-      if (fence.isFenceLine || fenceMarker !== null) {
-        return line;
+  let changed = false;
+  const lines = markdown.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fence = advanceFence(line, fenceMarker);
+    fenceMarker = fence.nextFence;
+    if (fence.isFenceLine || fenceMarker !== null) {
+      continue;
+    }
+    let wsLen = 0;
+    let cols = 0;
+    while (wsLen < line.length) {
+      const code = line.charCodeAt(wsLen);
+      if (code === 32) {
+        cols += 1;
+      } else if (code === 9) {
+        cols += 4 - (cols % 4);
+      } else {
+        break;
       }
-      const whitespace = /^[ \t]*/.exec(line)![0];
-      if (whitespace.length <= MAX_LIST_INDENT) {
-        return line;
-      }
-      return ' '.repeat(MAX_LIST_INDENT) + line.slice(whitespace.length);
-    })
-    .join('\n');
+      wsLen += 1;
+    }
+    if (cols <= MAX_LIST_INDENT) {
+      continue;
+    }
+    lines[i] = ' '.repeat(MAX_LIST_INDENT) + line.slice(wsLen);
+    changed = true;
+  }
+  return changed ? lines.join('\n') : markdown;
 }
 
 export function capMarkdownNesting(markdown: string): string {
