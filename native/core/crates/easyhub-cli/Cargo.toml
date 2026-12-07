@@ -48,7 +48,6 @@ easyhub-core-domains = { workspace = true, optional = true }
 easyhub-core-review = { workspace = true, optional = true }
 easyhub-core-rooms = { workspace = true, optional = true }
 easyhub-core-run = { workspace = true, optional = true }
-easyhub-fsio = { workspace = true }
 easyhub-mcp = { workspace = true, optional = true }
 easyhub-scm = { workspace = true, optional = true }
 easyhub-secrets = { workspace = true, optional = true }
@@ -77,6 +76,7 @@ easyhub-tools = { workspace = true }
 easyhub-search-host = { workspace = true }
 easyhub-skill-scripts = { workspace = true }
 easyhub-migrate = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-rt = { workspace = true }
 # The warden of the core's children (`easyhubd warden`, src/main.rs).
 easyhub-spawn = { workspace = true, features = ["core"] }
