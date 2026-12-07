@@ -77,6 +77,44 @@ fn is_windows_root(path: &Path) -> bool {
     rest.split(['\\', '/']).all(|seg| seg.is_empty() || seg == ".")
 }
 
+// WHY: Keep scoped Windows AppContainer profile names well under Win32's 64-character limit (`19 + 32 = 51`).
+const APPCONTAINER_WORKSPACE_PREFIX: &str = "easyhub.sandbox.ws.";
+const APPCONTAINER_READONLY_PREFIX: &str = "easyhub.sandbox.ro.";
+
+/// Derives a deterministic, case-folded, separator-normalized 128-bit profile name per root set
+/// so distinct workspaces get distinct AppContainer SIDs and never share NTFS DACL grants.
+fn scoped_profile_name(prefix: &str, roots: &[PathBuf]) -> String {
+    let mut normalized: Vec<String> = roots
+        .iter()
+        .map(|p| {
+            let mut s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s
+        })
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+
+    // Two independent 64-bit FNV-1a lanes seeded with distinct offsets produce a 128-bit digest.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for entry in &normalized {
+        for &b in entry.as_bytes() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 ^= u64::from(b).wrapping_add(0x9e);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= 0x55;
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{prefix}{h1:016x}{h2:016x}")
+}
+
 /// Builds a Windows AppContainer + Job Object policy for `WorkspaceOnly` confinement.
 pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: &[PathBuf], allow_network: bool) -> Result<WindowsSandboxPolicy, SandboxError> {
     let ws = validate_windows_path(workspace_root)?;
@@ -97,8 +135,9 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
     if writable.len() > MAX_WINDOWS_ACL_ROOTS {
         return Err(SandboxError::PolicyBuildFailed { reason: format!("writable_roots count {} exceeds limit {MAX_WINDOWS_ACL_ROOTS}", writable.len()) });
     }
+    let profile_name = scoped_profile_name(APPCONTAINER_WORKSPACE_PREFIX, &writable);
     Ok(WindowsSandboxPolicy {
-        profile_name: "easyhub.sandbox.workspace".to_owned(),
+        profile_name,
         allow_network_capability: allow_network,
         read_only_roots: Vec::new(),
         writable_roots: writable,
@@ -109,10 +148,15 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
 /// Builds a Windows AppContainer + Job Object policy for `ReadOnly` confinement.
 pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Result<WindowsSandboxPolicy, SandboxError> {
     let ws = validate_windows_path(workspace_root)?;
+    if is_windows_root(&ws) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "read-only Windows workspace root must not be a drive or filesystem root".to_owned() });
+    }
+    let read_only_roots = vec![ws];
+    let profile_name = scoped_profile_name(APPCONTAINER_READONLY_PREFIX, &read_only_roots);
     Ok(WindowsSandboxPolicy {
-        profile_name: "easyhub.sandbox.readonly".to_owned(),
+        profile_name,
         allow_network_capability: allow_network,
-        read_only_roots: vec![ws],
+        read_only_roots,
         writable_roots: Vec::new(),
         job_limits: WindowsJobLimits::default(),
     })

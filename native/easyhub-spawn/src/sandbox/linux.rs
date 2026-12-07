@@ -146,6 +146,14 @@ pub(crate) enum LinuxArch {
 }
 
 impl LinuxArch {
+    pub(crate) fn from_arch_str(arch: &str) -> Option<Self> {
+        match arch {
+            "x86_64" => Some(Self::X86_64),
+            "aarch64" => Some(Self::Aarch64),
+            _ => None,
+        }
+    }
+
     const fn audit_arch(self) -> u32 {
         match self {
             Self::X86_64 => AUDIT_ARCH_X86_64,
@@ -252,6 +260,17 @@ pub(crate) fn is_optional_system_read_path(path: &Path) -> bool {
     path.to_str().is_some_and(|text| OPTIONAL_SYSTEM_READ_PATHS.contains(&text))
 }
 
+/// Returns true when `path` lexically names `/proc/self` (ignoring redundant `.` or trailing `/`).
+/// `/proc/self` must never be opened in the parent process before `fork()`, because the kernel
+/// resolves it to `/proc/<parent_pid>` and would expose the parent's procfs entry to the child.
+pub(crate) fn is_proc_self_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let mut segs = text.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    matches!((segs.next(), segs.next(), segs.next()), (Some("proc"), Some("self"), None))
+}
+
 fn validate_linux_path(path: &Path) -> io::Result<()> {
     let text = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Landlock rule path is not valid UTF-8"))?;
     if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
@@ -262,6 +281,16 @@ fn validate_linux_path(path: &Path) -> io::Result<()> {
     }
     if text.split('/').any(|seg| seg == "..") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Landlock rule path must not contain parent traversal"));
+    }
+    let mut segs = text.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    match (segs.next(), segs.next(), segs.next()) {
+        (Some("proc"), Some("self"), Some(_)) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Landlock rule subpaths under /proc/self are not permitted"));
+        }
+        (Some("proc"), Some("thread-self"), _) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Landlock rule paths under /proc/thread-self are not permitted"));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -367,12 +396,14 @@ pub(crate) fn compile_seccomp_bpf(arch: LinuxArch, denied_syscalls: &[String], a
 #[cfg(target_os = "linux")]
 pub(crate) struct PreparedLinuxSandbox {
     ruleset_fd: std::os::fd::OwnedFd,
+    proc_self_access: u64,
     bpf: Vec<SockFilter>,
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) struct PreExecLinuxSandbox {
     ruleset_fd: std::os::fd::OwnedFd,
+    proc_self_access: u64,
     bpf: Vec<SockFilter>,
 }
 
@@ -412,15 +443,23 @@ impl PreparedLinuxSandbox {
         if raw_ruleset < 0 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("landlock_create_ruleset failed: {}", io::Error::last_os_error())));
         }
+        let ruleset_raw_fd =
+            i32::try_from(raw_ruleset).map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "invalid Linux Landlock ruleset descriptor"))?;
         // SAFETY: `landlock_create_ruleset` returned a newly allocated file descriptor owned exclusively here.
-        let ruleset_fd = unsafe { OwnedFd::from_raw_fd(raw_ruleset as i32) };
+        let ruleset_fd = unsafe { OwnedFd::from_raw_fd(ruleset_raw_fd) };
         // SAFETY: `ruleset_fd` is a valid open FD and `F_SETFD`/`FD_CLOEXEC` takes scalar arguments only.
         if unsafe { libc::fcntl(ruleset_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
 
         let mut added_rules = 0usize;
+        let mut proc_self_access = 0u64;
         for rule in &policy.rules {
+            if is_proc_self_path(&rule.path) {
+                // Defer `/proc/self` to `pre_exec` so it resolves to `/proc/<child_pid>` instead of `/proc/<parent_pid>`.
+                proc_self_access |= rule_allowed_access(rule.access, true, false, handled_fs);
+                continue;
+            }
             let cpath = CString::new(rule.path.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Landlock rule path contains interior NUL"))?;
             // SAFETY: `cpath` is NUL-terminated and `O_PATH | O_CLOEXEC` opens a path descriptor without leaking across exec.
@@ -466,32 +505,52 @@ impl PreparedLinuxSandbox {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Landlock ruleset contains zero enforceable rules"));
         }
 
-        Ok(Self { ruleset_fd, bpf })
+        Ok(Self { ruleset_fd, proc_self_access, bpf })
     }
 
     pub(crate) fn clone_for_exec(&self) -> io::Result<PreExecLinuxSandbox> {
-        Ok(PreExecLinuxSandbox { ruleset_fd: self.ruleset_fd.try_clone()?, bpf: self.bpf.clone() })
+        Ok(PreExecLinuxSandbox { ruleset_fd: self.ruleset_fd.try_clone()?, proc_self_access: self.proc_self_access, bpf: self.bpf.clone() })
     }
 }
 
 #[cfg(target_os = "linux")]
 impl PreExecLinuxSandbox {
-    /// Applies `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`, and `PR_SET_SECCOMP` inside `pre_exec`.
+    /// Applies child-scoped `/proc/self` Landlock rule, `PR_SET_NO_NEW_PRIVS`,
+    /// `landlock_restrict_self`, and `PR_SET_SECCOMP` inside `pre_exec`.
     /// Strictly async-signal-safe: performs zero heap allocations and only invokes raw kernel syscalls.
     pub(crate) fn apply_in_child(&self) -> io::Result<()> {
         use std::os::fd::AsRawFd;
+
+        let fd = self.ruleset_fd.as_raw_fd();
+        if self.proc_self_access != 0 {
+            // SAFETY: Static NUL-terminated path `c"/proc/self"` opened in the child after `fork()` resolves to `/proc/<child_pid>`, never `/proc/<parent_pid>`.
+            let proc_fd = unsafe { libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if proc_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(err);
+                }
+            } else {
+                let beneath = LandlockPathBeneathAttr { allowed_access: self.proc_self_access, parent_fd: proc_fd };
+                // SAFETY: `fd` and `proc_fd` are live open FDs and `&beneath` matches packed UAPI `landlock_path_beneath_attr`.
+                let added = unsafe { libc::syscall(SYS_LANDLOCK_ADD_RULE, fd, LANDLOCK_RULE_PATH_BENEATH, std::ptr::addr_of!(beneath), 0u32) };
+                let add_err = (added < 0).then(io::Error::last_os_error);
+                // SAFETY: `proc_fd` was returned by `libc::open` above and is not owned by any RAII wrapper.
+                let _ = unsafe { libc::close(proc_fd) };
+                if let Some(err) = add_err {
+                    return Err(err);
+                }
+            }
+        }
 
         // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is an async-signal-safe kernel call taking scalar arguments only.
         if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let fd = self.ruleset_fd.as_raw_fd();
-        // SAFETY: `fd` is the prepared Landlock ruleset descriptor inherited across `fork()` (closed on `execve` via `FD_CLOEXEC`).
+        // SAFETY: `fd` is the prepared `FD_CLOEXEC` Landlock ruleset descriptor inherited across `fork()` and closed automatically on `execve`.
         if unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: Closing the child's inherited copy of `fd` immediately after `landlock_restrict_self` is async-signal-safe.
-        let _ = unsafe { libc::close(fd) };
 
         let len = u16::try_from(self.bpf.len()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
         let prog = SockFprog { len, filter: self.bpf.as_ptr() };
@@ -505,18 +564,8 @@ impl PreExecLinuxSandbox {
 
 #[cfg(target_os = "linux")]
 fn current_linux_arch() -> io::Result<LinuxArch> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        Ok(LinuxArch::X86_64)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        Ok(LinuxArch::Aarch64)
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        Err(io::Error::new(io::ErrorKind::PermissionDenied, "Linux seccomp-bpf sandbox is not supported on this CPU architecture"))
-    }
+    LinuxArch::from_arch_str(std::env::consts::ARCH)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Linux seccomp-bpf sandbox is not supported on this CPU architecture"))
 }
 
 #[cfg(test)]
@@ -725,5 +774,30 @@ mod tests {
         assert!(!is_optional_system_read_path(Path::new("/workspace/project")));
         assert!(!is_optional_system_read_path(Path::new("/dev/null")));
         assert!(!is_optional_system_read_path(Path::new("/dev/zero")));
+    }
+
+    #[test]
+    fn linux_arch_lookup_and_proc_self_guards_fail_closed() {
+        assert_eq!(LinuxArch::from_arch_str("x86_64"), Some(LinuxArch::X86_64));
+        assert_eq!(LinuxArch::from_arch_str("aarch64"), Some(LinuxArch::Aarch64));
+        assert_eq!(LinuxArch::from_arch_str("riscv64"), None);
+        assert_eq!(LinuxArch::from_arch_str("x86"), None);
+
+        assert!(is_proc_self_path(Path::new("/proc/self")));
+        assert!(is_proc_self_path(Path::new("/proc/self/")));
+        assert!(is_proc_self_path(Path::new("/proc/./self")));
+        assert!(!is_proc_self_path(Path::new("/proc/self/environ")));
+        assert!(!is_proc_self_path(Path::new("/proc/1")));
+
+        for bad_proc in ["/proc/self/environ", "/proc/self/fd", "/proc/thread-self", "/proc/thread-self/status"] {
+            let policy = LinuxProcessSandbox {
+                min_landlock_abi: 4,
+                no_new_privs: true,
+                allow_network: false,
+                rules: vec![LinuxLandlockRule { path: PathBuf::from(bad_proc), access: LinuxLandlockAccess::ReadOnly }],
+                denied_syscalls: vec!["ptrace".to_owned()],
+            };
+            assert_eq!(validate_linux_policy(&policy).unwrap_err().kind(), io::ErrorKind::InvalidInput, "path {bad_proc} must fail closed");
+        }
     }
 }

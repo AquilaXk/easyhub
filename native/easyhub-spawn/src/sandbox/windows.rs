@@ -78,7 +78,7 @@ fn is_windows_root(text: &str) -> bool {
     rest.split(['\\', '/']).all(|seg| seg.is_empty() || seg == ".")
 }
 
-fn validate_windows_path(path: &Path, reject_drive_root: bool) -> io::Result<()> {
+fn validate_windows_path(path: &Path) -> io::Result<()> {
     let text = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path is not valid UTF-8"))?;
     if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path contains NUL or control characters"));
@@ -92,8 +92,8 @@ fn validate_windows_path(path: &Path, reject_drive_root: bool) -> io::Result<()>
     if text[2..].contains(':') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path must not contain NTFS ADS colons"));
     }
-    if reject_drive_root && is_windows_root(text) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "writable Windows sandbox root must not be a drive root"));
+    if is_windows_root(text) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox ACL root must not be a drive root"));
     }
     Ok(())
 }
@@ -108,6 +108,9 @@ pub(crate) fn validate_windows_policy(policy: &WindowsProcessSandbox) -> io::Res
     if !policy.job_limits.kill_on_job_close || !policy.job_limits.disallow_breakaway {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows sandbox policy must enforce kill_on_job_close and disallow_breakaway"));
     }
+    if policy.job_limits.active_process_limit == 0 || policy.job_limits.memory_limit_bytes == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox policy must specify non-zero active_process_limit and memory_limit_bytes"));
+    }
     let total_roots = policy.read_only_roots.len().saturating_add(policy.writable_roots.len());
     if total_roots == 0 || total_roots > MAX_WINDOWS_ACL_ROOTS {
         return Err(io::Error::new(
@@ -116,10 +119,10 @@ pub(crate) fn validate_windows_policy(policy: &WindowsProcessSandbox) -> io::Res
         ));
     }
     for root in &policy.read_only_roots {
-        validate_windows_path(root, false)?;
+        validate_windows_path(root)?;
     }
     for root in &policy.writable_roots {
-        validate_windows_path(root, true)?;
+        validate_windows_path(root)?;
     }
     Ok(())
 }
@@ -255,13 +258,34 @@ mod imp {
         }
     }
 
+    struct OwnedRawBox<T>(*mut T);
+
+    impl<T> OwnedRawBox<T> {
+        fn new(value: T) -> Self {
+            Self(Box::into_raw(Box::new(value)))
+        }
+
+        fn as_ptr(&self) -> *mut T {
+            self.0
+        }
+    }
+
+    impl<T> Drop for OwnedRawBox<T> {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `Box::into_raw` in `OwnedRawBox::new` and is reclaimed once on drop after all structs referencing it have dropped.
+                drop(unsafe { Box::from_raw(self.0) });
+            }
+        }
+    }
+
     /// Prepared Windows AppContainer security descriptor and Job Object limits.
-    /// Heap-boxed backing buffers ensure pointers inside `SECURITY_CAPABILITIES` remain valid across moves.
+    /// Raw heap allocations (`OwnedRawBox`) keep Win32 pointer provenance valid across moves without `Box` `noalias` invalidation.
     pub(crate) struct PreparedWindowsSandbox {
-        // Declaration order ensures `capabilities` drops before the buffers it references.
-        capabilities: Box<SECURITY_CAPABILITIES>,
-        _capability_attr: Option<Box<SID_AND_ATTRIBUTES>>,
-        _capability_sid_storage: Option<Box<[u32; MAX_SID_WORDS]>>,
+        // Declaration order ensures `capabilities` drops before the backing buffers it points to.
+        capabilities: SECURITY_CAPABILITIES,
+        _capability_attr: Option<OwnedRawBox<SID_AND_ATTRIBUTES>>,
+        _capability_sid_storage: Option<OwnedRawBox<[u32; MAX_SID_WORDS]>>,
         _appcontainer_sid: OwnedSid,
         job_limits: WindowsJobLimitsSpec,
     }
@@ -336,6 +360,12 @@ mod imp {
                 format!("GetNamedSecurityInfoW failed for {}: {}", path.display(), io::Error::from_raw_os_error(get_err as i32)),
             ));
         }
+        if old_dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("GetNamedSecurityInfoW returned null DACL for {}; refusing to replace missing ACL", path.display()),
+            ));
+        }
 
         let access = ExplicitAccessW {
             grf_access_permissions: if writable { NTFS_READ_WRITE_EXECUTE_DELETE_MASK } else { NTFS_READ_EXECUTE_MASK },
@@ -394,26 +424,24 @@ mod imp {
             }
 
             let (cap_sid_storage, cap_attr, cap_ptr, cap_count) = if policy.allow_network_capability {
-                let mut storage = Box::new([0u32; MAX_SID_WORDS]);
+                let storage = OwnedRawBox::new([0u32; MAX_SID_WORDS]);
                 let mut sid_bytes = std::mem::size_of::<[u32; MAX_SID_WORDS]>() as u32;
-                // SAFETY: `storage` is 68 bytes (`SECURITY_MAX_SID_SIZE`) aligned to `u32` and `&mut sid_bytes` holds its byte capacity.
-                let ok =
-                    unsafe { CreateWellKnownSid(WinCapabilityInternetClientSid, std::ptr::null_mut(), storage.as_mut_ptr().cast::<c_void>(), &mut sid_bytes) };
+                // SAFETY: `storage.as_ptr()` is a 68-byte (`SECURITY_MAX_SID_SIZE`) `u32`-aligned heap allocation and `&mut sid_bytes` holds its byte capacity.
+                let ok = unsafe { CreateWellKnownSid(WinCapabilityInternetClientSid, std::ptr::null_mut(), storage.as_ptr().cast::<c_void>(), &mut sid_bytes) };
                 if ok == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("CreateWellKnownSid(WinCapabilityInternetClientSid) failed: {}", io::Error::last_os_error()),
                     ));
                 }
-                let mut attr = Box::new(SID_AND_ATTRIBUTES { Sid: storage.as_mut_ptr().cast::<c_void>(), Attributes: SE_GROUP_ENABLED });
-                let ptr = std::ptr::from_mut(attr.as_mut());
+                let attr = OwnedRawBox::new(SID_AND_ATTRIBUTES { Sid: storage.as_ptr().cast::<c_void>(), Attributes: SE_GROUP_ENABLED });
+                let ptr = attr.as_ptr();
                 (Some(storage), Some(attr), ptr, 1u32)
             } else {
                 (None, None, std::ptr::null_mut(), 0u32)
             };
 
-            let capabilities =
-                Box::new(SECURITY_CAPABILITIES { AppContainerSid: appcontainer_sid.0, Capabilities: cap_ptr, CapabilityCount: cap_count, Reserved: 0 });
+            let capabilities = SECURITY_CAPABILITIES { AppContainerSid: appcontainer_sid.0, Capabilities: cap_ptr, CapabilityCount: cap_count, Reserved: 0 };
 
             Ok(Self {
                 capabilities,
@@ -485,7 +513,7 @@ mod tests {
         };
         assert!(validate_windows_policy(&base).is_ok());
 
-        // Allowing breakaway or disabling kill-on-close fails closed.
+        // Allowing breakaway or disabling kill-on-close fails closed; zero process/memory caps fail closed.
         let mut bad_job = base.clone();
         bad_job.job_limits.disallow_breakaway = false;
         assert_eq!(validate_windows_policy(&bad_job).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
@@ -493,6 +521,14 @@ mod tests {
         let mut bad_kill = base.clone();
         bad_kill.job_limits.kill_on_job_close = false;
         assert_eq!(validate_windows_policy(&bad_kill).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let mut zero_procs = base.clone();
+        zero_procs.job_limits.active_process_limit = 0;
+        assert_eq!(validate_windows_policy(&zero_procs).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let mut zero_mem = base.clone();
+        zero_mem.job_limits.memory_limit_bytes = 0;
+        assert_eq!(validate_windows_policy(&zero_mem).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
         // Overlong or malicious profile names fail closed.
         let mut bad_name = base.clone();
@@ -503,11 +539,16 @@ mod tests {
         bad_chars.profile_name = "easyhub/escape".to_owned();
         assert_eq!(validate_windows_policy(&bad_chars).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
-        // Drive root, ADS colon, POSIX path, parent traversal, and unbounded roots fail closed.
+        // Drive root, ADS colon, POSIX path, parent traversal, and unbounded roots fail closed on both read-only and writable roots.
         for bad_root in [r"C:\", r"C:\.", r"C:\ws\evil:stream", "/tmp/ws", r"C:\ws\..\escape"] {
-            let mut bad = base.clone();
-            bad.writable_roots = vec![PathBuf::from(bad_root)];
-            assert_eq!(validate_windows_policy(&bad).unwrap_err().kind(), io::ErrorKind::InvalidInput, "root {bad_root} must fail");
+            let mut bad_w = base.clone();
+            bad_w.writable_roots = vec![PathBuf::from(bad_root)];
+            assert_eq!(validate_windows_policy(&bad_w).unwrap_err().kind(), io::ErrorKind::InvalidInput, "writable root {bad_root} must fail");
+
+            let mut bad_ro = base.clone();
+            bad_ro.writable_roots.clear();
+            bad_ro.read_only_roots = vec![PathBuf::from(bad_root)];
+            assert_eq!(validate_windows_policy(&bad_ro).unwrap_err().kind(), io::ErrorKind::InvalidInput, "read-only root {bad_root} must fail");
         }
 
         let mut too_many = base;

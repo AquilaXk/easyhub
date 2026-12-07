@@ -498,9 +498,21 @@ mod tests {
         assert!(!wp.allow_network_capability);
         assert_eq!(wp.writable_roots, vec![PathBuf::from(r"C:\workspace\project")]);
 
-        // Windows builder rejects NTFS ADS colons.
+        // Windows builder rejects NTFS ADS colons and ReadOnly drive roots (preventing recursive C:\ ACL mutation).
         let ads_policy = SandboxPolicy::workspace_only(r"C:\workspace\evil:stream");
         assert!(manager.build_os_policy(&ads_policy, HostPlatform::Windows).is_err());
+        assert!(matches!(manager.build_os_policy(&SandboxPolicy::read_only(r"C:\"), HostPlatform::Windows), Err(SandboxError::InvalidWorkspaceRoot { .. })));
+
+        // Distinct Windows workspaces receive distinct deterministic AppContainer profile names to prevent cross-workspace ACL reuse.
+        let win_other = manager.build_os_policy(&SandboxPolicy::workspace_only(r"C:\workspace\other"), HostPlatform::Windows).expect("other windows policy");
+        let Some(OsSandboxPolicy::WindowsAppContainerJob(wp_other)) = win_other else { panic!("expected windows policy") };
+        assert!(wp.profile_name.starts_with("easyhub.sandbox.ws."));
+        assert!(wp.profile_name.len() <= 64);
+        assert_ne!(wp.profile_name, wp_other.profile_name);
+        let win_case =
+            manager.build_os_policy(&SandboxPolicy::workspace_only("c:/workspace/project/"), HostPlatform::Windows).expect("case-folded windows policy");
+        let Some(OsSandboxPolicy::WindowsAppContainerJob(wp_case)) = win_case else { panic!("expected windows policy") };
+        assert_eq!(wp.profile_name, wp_case.profile_name);
 
         // Linux and Windows transforms attach native launcher policies; unsupported platforms still fail closed.
         let spec = CommandSpec { program: "sh".into(), args: vec![], cwd: PathBuf::from("/workspace/project"), env: BTreeMap::new() };

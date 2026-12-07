@@ -232,7 +232,8 @@ mod tests {
         let Some(ProcessSandbox::WindowsAppContainerJob(wp)) = out.sandbox else {
             panic!("expected WindowsAppContainerJob sandbox");
         };
-        assert_eq!(wp.profile_name, "easyhub.sandbox.workspace");
+        assert!(wp.profile_name.starts_with("easyhub.sandbox.ws."));
+        assert!(wp.profile_name.len() <= 64);
         assert!(!wp.allow_network_capability);
         assert_eq!(wp.writable_roots, vec![std::path::PathBuf::from(r"C:\workspace\project")]);
         assert!(wp.job_limits.kill_on_job_close);
@@ -245,13 +246,15 @@ mod tests {
         let Some(ProcessSandbox::WindowsAppContainerJob(ro_wp)) = ro_out.sandbox else {
             panic!("expected WindowsAppContainerJob readonly sandbox");
         };
+        assert!(ro_wp.profile_name.starts_with("easyhub.sandbox.ro."));
+        assert!(ro_wp.profile_name.len() <= 64);
+        assert_ne!(wp.profile_name, ro_wp.profile_name);
         assert!(ro_wp.writable_roots.is_empty());
         assert_eq!(ro_wp.read_only_roots, vec![std::path::PathBuf::from(r"C:\workspace\project")]);
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn mismatched_linux_and_windows_sandboxes_fail_closed_in_process_manager() {
+    async fn mismatched_os_sandboxes_fail_closed_in_process_manager() {
         use easyhub_core_api::domain::process::ProcessError;
         use easyhub_core_api::domain::process::ProcessManager;
 
@@ -260,23 +263,29 @@ mod tests {
         let tokens = easyhub_rt::testing::tokens();
         let manager = easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default());
 
-        let linux_req = apply_sandbox_for_platform(
-            sample_request(&workspace, ProcessCommandSpec::Shell { script: "echo should-not-run".to_owned(), shell: Some("/bin/sh".to_owned()) }),
-            &SandboxPolicy::workspace_only(&workspace),
-            HostPlatform::Linux,
-        )
-        .expect("build linux request");
-        let err_linux = manager.spawn(linux_req).await.unwrap_err();
-        assert!(matches!(err_linux, ProcessError::PermissionDenied { .. }), "expected fail-closed PermissionDenied, got {err_linux:?}");
+        #[cfg(not(target_os = "linux"))]
+        {
+            let linux_req = apply_sandbox_for_platform(
+                sample_request(&workspace, ProcessCommandSpec::Shell { script: "echo should-not-run".to_owned(), shell: None }),
+                &SandboxPolicy::workspace_only("/workspace/project"),
+                HostPlatform::Linux,
+            )
+            .expect("build linux request");
+            let err_linux = manager.spawn(linux_req).await.unwrap_err();
+            assert!(matches!(err_linux, ProcessError::PermissionDenied { .. }), "expected fail-closed PermissionDenied, got {err_linux:?}");
+        }
 
-        let win_req = apply_sandbox_for_platform(
-            sample_request(&workspace, ProcessCommandSpec::Shell { script: "echo should-not-run".to_owned(), shell: Some("/bin/sh".to_owned()) }),
-            &SandboxPolicy::workspace_only(r"C:\workspace\project"),
-            HostPlatform::Windows,
-        )
-        .expect("build windows request");
-        let err_win = manager.spawn(win_req).await.unwrap_err();
-        assert!(matches!(err_win, ProcessError::PermissionDenied { .. }), "expected fail-closed PermissionDenied, got {err_win:?}");
+        #[cfg(not(windows))]
+        {
+            let win_req = apply_sandbox_for_platform(
+                sample_request(&workspace, ProcessCommandSpec::Shell { script: "echo should-not-run".to_owned(), shell: Some("/bin/sh".to_owned()) }),
+                &SandboxPolicy::workspace_only(r"C:\workspace\project"),
+                HostPlatform::Windows,
+            )
+            .expect("build windows request");
+            let err_win = manager.spawn(win_req).await.unwrap_err();
+            assert!(matches!(err_win, ProcessError::PermissionDenied { .. }), "expected fail-closed PermissionDenied, got {err_win:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -351,7 +360,7 @@ mod tests {
         assert_ne!(exit_deny, Some(ExitStatus::Code(0)), "write outside workspace must be blocked by Landlock");
         assert!(!easyhub_testkit::exists(&outside_file));
 
-        // ReadOnly policy must deny writes even inside workspace.
+        // ReadOnly policy must deny writes even inside workspace, while still allowing `/dev/null` redirection.
         let ro_file = workspace.join("ro_blocked.txt");
         let ro_policy = SandboxPolicy::read_only(&workspace);
         let req_ro = build_req("sb-linux-ro", format!("echo nope > '{}'", ro_file.display()), &ro_policy);
@@ -365,6 +374,21 @@ mod tests {
         }
         assert_ne!(exit_ro, Some(ExitStatus::Code(0)), "write inside workspace must be blocked under ReadOnly");
         assert!(!easyhub_testkit::exists(&ro_file));
+
+        // Child must be able to read its own `/proc/self/stat` and write to `/dev/null`,
+        // but must NOT be able to read the parent daemon's `/proc/<parent_pid>/environ`.
+        let parent_pid = std::process::id();
+        let proc_script = format!("cat /proc/self/stat >/dev/null && ! cat /proc/{parent_pid}/environ >/dev/null 2>&1");
+        let req_proc = build_req("sb-linux-proc", proc_script, &ro_policy);
+        let (_, mut ev_proc) = manager.spawn_subscribed(req_proc).await.expect("spawn proc check");
+        let mut exit_proc = None;
+        while let Some(ev) = ev_proc.next().await {
+            if let ProcessEvent::Exited { exit, .. } = ev {
+                exit_proc = Some(exit.status);
+                break;
+            }
+        }
+        assert_eq!(exit_proc, Some(ExitStatus::Code(0)), "child /proc/self must be readable and parent /proc/<pid>/environ must be denied");
     }
 
     #[cfg(target_os = "macos")]
