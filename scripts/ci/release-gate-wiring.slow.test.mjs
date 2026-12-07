@@ -2231,14 +2231,36 @@ test('release lanes that sign or package on macOS use hosted runners, the x64 la
 });
 
 // Hosted macOS arm64 runners are capacity-constrained and abandoned after ~15-20 min in queue; pace waves so the gate and
-// release never fan out >5 concurrent macos-15 jobs or hold a macos-15 runner idle waiting for easyhubd.
+// release never fan out >5 concurrent macOS jobs, never collide coverage-gate with easyhubd/signing/npm/packaging on macOS,
+// and never hold a macos-15 runner idle waiting for easyhubd.
 test('macOS arm64 waves in release-gate.yml and release.yml are paced against hosted runner queue starvation', () => {
   const release = parse(read('.github/workflows/release.yml'));
-  assert.deepEqual(needsOf(gate.jobs['core-build-macos']), ['changes', 'core-lint']);
+  assert.deepEqual(needsOf(gate.jobs['core-build-macos']), [
+    'changes',
+    'runtime-macos',
+    'computer-backend',
+    'spawn',
+    'core-lint',
+  ]);
   assert.equal(gate.jobs['core-tests-macos'].strategy['max-parallel'], 1);
-  assert.ok(needsOf(release.jobs['coverage-gate']).includes('easyhubd'), 'coverage-gate waits for easyhubd macOS builds');
-  assert.ok(
-    needsOf(release.jobs['desktop-darwin-arm64']).includes('coverage-gate'),
-    'desktop-darwin-arm64 does not collide with coverage-gate on macos-15'
-  );
+  for (const dep of ['identity', 'easyhubd', 'server-cores', 'verify-npm-install']) {
+    assert.ok(
+      needsOf(release.jobs['coverage-gate']).includes(dep),
+      `coverage-gate waits for ${dep} before starting macOS gate jobs`
+    );
+    assert.equal(
+      release.jobs[dep].if,
+      undefined,
+      `coverage-gate prerequisite ${dep} is unconditional so coverage-gate cannot be skipped by transitive skip`
+    );
+  }
+  for (const darwinPkg of ['desktop-darwin-arm64', 'desktop-darwin-x64']) {
+    assert.ok(
+      needsOf(release.jobs[darwinPkg]).includes('coverage-gate'),
+      `${darwinPkg} does not consume a macOS concurrency slot while coverage-gate runs`
+    );
+  }
+  for (const name of Object.keys(release.jobs)) {
+    assert.ok(!ancestors(release.jobs, name).has(name), `release.yml ${name} is in a needs cycle`);
+  }
 });

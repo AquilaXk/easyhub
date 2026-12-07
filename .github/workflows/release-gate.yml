@@ -71,7 +71,7 @@ env:
 # parallel legs:
 #
 #   changes (includes rustfmt) ---> core-build-linux ---> core-tests-linux (N legs), core-list-linux, core-pg (a leg per profile), core-entry
-#      +--------------------------> core-build-macos ---> core-tests-macos (at most 3 legs), core-pg-macos (listing + both profiles)
+#      +--> runtime-macos, computer-backend, spawn, core-lint ---> core-build-macos ---> core-tests-macos (max-parallel: 1), core-pg-macos (listing + both profiles)
 #      +--------------------------> core-tests-windows (one job: build, listing, tests, hand-off)
 #      +--------------------------> easyhubd-linux ---> core-entry, runtime-slow;  easyhubd-windows ---> desktop-computer
 #      +--> core-lint (clippy + plain stable compile in one pass)   core-doctests   core-real ---> (with easyhubd-linux) core-real-dev
@@ -2270,12 +2270,13 @@ jobs:
             native/core/target
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
-  # The full gate's macOS archive, one build on its own runner as Linux's is (core-select.mjs build_matrix_<os>); a push and a
-  # pull request do not build it. Windows builds and tests in one job (core-tests-windows). Waits on core-lint so Wave 1 stays
-  # within the 5-job hosted macOS concurrency cap and never competes with core-lint (macos) for scarce macos-15 arm64 slots.
+  # The full gate's macOS archive, one build on its own runner as Linux's is (core-select.mjs build_matrix_<os>); a pull request
+  # does not build it (`core_macos` is true only on full runs, where `runtime-macos`, `computer-backend`, `spawn` and `core-lint`
+  # are all selected). Windows builds and tests in one job (core-tests-windows). Waits on those Wave-1 macOS jobs so Wave 1
+  # stays within the 5-job hosted macOS concurrency cap and never competes with core-build (macos) for scarce macos-15 slots.
   core-build-macos:
     name: core-build (${{ matrix.os }})
-    needs: [changes, core-lint]
+    needs: [changes, runtime-macos, computer-backend, spawn, core-lint]
     if: needs.changes.outputs.core_build == 'true' && needs.changes.outputs.core_macos == 'true'
     timeout-minutes: 90
     runs-on: ${{ matrix.runner }}
