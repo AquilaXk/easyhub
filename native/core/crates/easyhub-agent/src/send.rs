@@ -1089,6 +1089,9 @@ impl Run {
                     }
                 }
                 StreamEvent::ToolCallStart { id, name } => {
+                    if crate::barriers::is_user_interaction(name) {
+                        self.abort_eager_reads();
+                    }
                     if let Some(provisional) = provisional_tool_call(&mut provisional_ids, &mut in_flight_starts, id, name) {
                         provisional_tool_shown = true;
                         self.emit(RunEvent::ToolCallObserved { call: provisional, provisional: true, replaces: None });
@@ -1138,7 +1141,12 @@ impl Run {
                     && self.served_model.is_none()
                     && self.provider.served_model_may_change_coordinate_space(&self.model);
                 let has_in_flight_user_interaction = in_flight_starts.iter().any(|s| crate::barriers::is_user_interaction(&s.name));
-                if !awaiting_served_space && !has_in_flight_user_interaction {
+                if crate::barriers::is_user_interaction(&call.name)
+                    || step.projected_name(k).is_some_and(crate::barriers::is_user_interaction)
+                    || has_in_flight_user_interaction
+                {
+                    self.abort_eager_reads();
+                } else if !awaiting_served_space {
                     self.try_eager(&call, &started_in, &step, k, crate::batch::Decided::default(), None).await;
                 }
             }

@@ -713,6 +713,18 @@ impl Run {
         self.streamed_ids.clear();
     }
 
+    /// Aborts already-started read-only eager tasks when a user-interaction call
+    /// (`ask_user` / `handoff_user`) appears mid-stream, so wasted sibling reads
+    /// wind down immediately instead of finishing only to be superseded.
+    pub(crate) fn abort_eager_reads(&mut self) {
+        let read_ids: Vec<String> = self.eager_started.iter().filter(|e| e.read_only).map(|e| e.id.clone()).collect();
+        for id in read_ids {
+            if let Some(handle) = self.eager.remove(&id) {
+                handle.abort();
+            }
+        }
+    }
+
     /// The batch is over, or its turn was cancelled. A started call no listed call consumed (the provider ran a
     /// text-recovered call and then returned the native call that repeats it, or the cancel ended the batch first) is
     /// left to finish and tell the host it settled; its result is never stored.

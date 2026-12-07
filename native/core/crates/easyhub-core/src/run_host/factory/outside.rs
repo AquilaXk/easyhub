@@ -2059,4 +2059,42 @@ mod tests {
         assert!(summary.contains("[image omitted from summary: computer (image/jpeg); capture or read again if needed]"), "{summary}");
         assert!(!summary.contains("QUJDREVGRw=="), "raw image base64 must never appear in handover summary: {summary}");
     }
+
+    #[test]
+    fn limits_from_header_parses_token_budget_fields_and_bounds() {
+        let mut nested = Header::new();
+        nested.insert(
+            "turnLimits".into(),
+            json!({
+                "maxInputTokens": 40_000,
+                "maxOutputTokens": 8_000,
+                "maxTotalTokens": 45_000,
+                "tokenWarnPercent": 75
+            }),
+        );
+        assert_eq!(
+            limits_from_header(&nested, 1_000),
+            Some(TurnLimits {
+                max_input_tokens: Some(40_000),
+                max_output_tokens: Some(8_000),
+                max_total_tokens: Some(45_000),
+                token_warn_percent: Some(75),
+                ..TurnLimits::default()
+            })
+        );
+
+        let mut top_level = Header::new();
+        top_level.insert("maxTotalTokens".into(), json!(12_000));
+        top_level.insert("tokenWarnPercent".into(), json!(100)); // out of 1..=99 range -> ignored
+        top_level.insert("maxInputTokens".into(), json!(0)); // zero -> ignored
+        assert_eq!(
+            limits_from_header(&top_level, 1_000),
+            Some(TurnLimits { max_total_tokens: Some(12_000), token_warn_percent: None, ..TurnLimits::default() })
+        );
+
+        // Only warn percent without any budget axis returns None (no limits).
+        let mut warn_only = Header::new();
+        warn_only.insert("tokenWarnPercent".into(), json!(80));
+        assert_eq!(limits_from_header(&warn_only, 1_000), None);
+    }
 }

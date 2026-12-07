@@ -8,7 +8,6 @@
 
 use easyhub_core_api::domain::provider::Usage;
 
-use crate::boundary::prompt_tokens;
 use crate::message::AgentMessage;
 use crate::message::Source;
 use crate::message::ToolKind;
@@ -93,7 +92,11 @@ pub fn evaluate_token_budget(limits: Option<&TurnLimits>, usage: Option<&Usage>,
     if !limits.has_token_budget() {
         return TokenBudgetStatus::WithinBudget;
     }
-    let input_used = prompt_tokens(usage, input_excludes_cache);
+    let input_used = if input_excludes_cache {
+        usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens)
+    } else {
+        usage.input_tokens
+    };
     let output_used = usage.output_tokens;
     let total_used = input_used.saturating_add(output_used);
     if total_used == 0 {

@@ -1636,8 +1636,9 @@ fn outcome(provider: &str, end: TurnEnd, transcript: Option<&TurnTranscript>) ->
                 transcript.final_text(&text);
             }
             let termination = match stop_reason.as_deref() {
-                Some("refusal") => Some(Termination::Refusal),
+                Some("refusal" | "content_filter") => Some(Termination::Refusal),
                 Some("max_tokens" | "max_turn_requests") => Some(Termination::Truncated),
+                Some("token_capped") => Some(Termination::TokenCapped),
                 _ => None,
             };
             RunOutcome::Completed(Box::new(TurnResult {

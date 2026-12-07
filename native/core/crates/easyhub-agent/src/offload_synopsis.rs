@@ -124,6 +124,7 @@ pub struct ToolOutputSynopsis {
 /// Builds a typed synopsis for `content` using bounded single-pass Rust parsers.
 /// Returns `None` only when `content` is empty or whitespace-only.
 pub fn build_tool_output_synopsis(content: &str, tool_name: &str) -> Option<ToolOutputSynopsis> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     if content.trim().is_empty() {
         return None;
     }
@@ -213,7 +214,10 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     if cut_at == text.len() {
         return text.to_owned();
     }
-    let keep = max_chars.saturating_sub(3);
+    if max_chars <= 3 {
+        return text[..cut_at].to_owned();
+    }
+    let keep = max_chars - 3;
     let prefix_end = text.char_indices().nth(keep).map_or(text.len(), |(idx, _)| idx);
     format!("{}...", &text[..prefix_end])
 }
@@ -221,16 +225,19 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 fn one_line(text: &str, limit: usize) -> String {
     let mut collapsed = String::with_capacity(text.len().min(limit.saturating_mul(2)));
     let mut last_ws = true;
+    let mut char_count = 0usize;
     for ch in text.chars() {
         if ch.is_whitespace() {
             if !last_ws {
                 collapsed.push(' ');
+                char_count += 1;
                 last_ws = true;
             }
         } else {
             collapsed.push(ch);
+            char_count += 1;
             last_ws = false;
-            if collapsed.chars().count() > limit + 4 {
+            if char_count > limit + 4 {
                 break;
             }
         }
@@ -427,11 +434,11 @@ pub(crate) struct XmlSummary {
 }
 
 fn is_xml_name_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b':'
+    b.is_ascii_alphabetic() || b == b'_' || b == b':' || b >= 0x80
 }
 
 fn is_xml_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':') || b >= 0x80
 }
 
 /// Single-pass XML well-formedness & structure scanner.
@@ -492,9 +499,13 @@ pub(crate) fn scan_xml_structure(input: &str) -> Result<XmlSummary, String> {
             continue;
         }
 
-        // DOCTYPE / declaration: <!DOCTYPE ... > (skip safely without expanding entities)
+        // DOCTYPE declaration: <!DOCTYPE ... > (only before root; skip safely without expanding entities)
         if bytes.get(i..i + 2) == Some(b"<!") {
-            let mut j = i + 2;
+            let is_doctype = bytes.get(i..i + 9) == Some(b"<!DOCTYPE") && bytes.get(i + 9).is_some_and(u8::is_ascii_whitespace);
+            if !is_doctype || root_tag.is_some() {
+                return Err("invalid or misplaced XML declaration".to_owned());
+            }
+            let mut j = i + 9;
             let mut bracket_depth = 0usize;
             let mut quote: Option<u8> = None;
             let mut closed = false;
@@ -576,14 +587,17 @@ pub(crate) fn scan_xml_structure(input: &str) -> Result<XmlSummary, String> {
         }
         let tag_name = &text[name_start..j];
 
-        // Parse attributes strictly.
+        // Parse attributes strictly (whitespace required before each attribute, no duplicates).
         let mut attr_count = 0usize;
+        let mut seen_attrs: HashSet<&str> = HashSet::new();
         let mut self_closing = false;
         let mut tag_closed = false;
         while j < len {
+            let ws_start = j;
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
+            let had_ws = j > ws_start;
             if j >= len {
                 break;
             }
@@ -598,11 +612,19 @@ pub(crate) fn scan_xml_structure(input: &str) -> Result<XmlSummary, String> {
                 tag_closed = true;
                 break;
             }
+            if !had_ws {
+                return Err(format!("missing whitespace before attribute in <{tag_name}>"));
+            }
             if !is_xml_name_start(bytes[j]) {
                 return Err(format!("invalid attribute name in <{tag_name}>"));
             }
+            let attr_start = j;
             while j < len && is_xml_name_char(bytes[j]) {
                 j += 1;
+            }
+            let attr_name = &text[attr_start..j];
+            if !seen_attrs.insert(attr_name) {
+                return Err(format!("duplicate attribute '{attr_name}' in <{tag_name}>"));
             }
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -919,6 +941,36 @@ fn try_table(content: &str, delimiter: u8, kind: SynopsisKind) -> Option<ToolOut
 // ---------------------------------------------------------------------------
 
 fn yaml_key_split(trimmed: &str) -> Option<(&str, &str)> {
+    if let Some(quote) = trimmed.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') {
+        let rest = &trimmed[1..];
+        let mut escaped = false;
+        let mut end_quote = None;
+        for (idx, b) in rest.bytes().enumerate() {
+            if quote == b'"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if quote == b'"' && b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == quote {
+                end_quote = Some(idx);
+                break;
+            }
+        }
+        let end = end_quote?;
+        let key = &rest[..end];
+        if key.is_empty() {
+            return None;
+        }
+        let after_quote = &rest[end + 1..];
+        let after_colon = after_quote.strip_prefix(':')?;
+        if !after_colon.is_empty() && !after_colon.starts_with(' ') && !after_colon.starts_with('\t') {
+            return None;
+        }
+        return Some((key, after_colon.trim()));
+    }
     let colon = trimmed.find(':')?;
     let key = &trimmed[..colon];
     if key.is_empty() {
@@ -982,8 +1034,37 @@ fn strip_yaml_anchor_or_tag(mut val: &str) -> &str {
     }
 }
 
+fn strip_yaml_inline_comment(val: &str) -> &str {
+    let bytes = val.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if q == b'"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'#' && (idx == 0 || bytes[idx - 1] == b' ' || bytes[idx - 1] == b'\t') {
+            return val[..idx].trim_end();
+        }
+    }
+    val.trim_end()
+}
+
 fn infer_yaml_inline_kind(val: &str) -> &'static str {
-    let v = strip_yaml_anchor_or_tag(val).trim();
+    let v = strip_yaml_inline_comment(strip_yaml_anchor_or_tag(val)).trim();
+    if v.is_empty() {
+        return "null";
+    }
     if v.starts_with('{') {
         return "object";
     }
@@ -1049,8 +1130,11 @@ fn try_yaml(content: &str) -> Option<ToolOutputSynopsis> {
         }
 
         let (key, val) = yaml_key_split(trimmed)?;
-        let child_kind = if val.is_empty() {
+        let val_no_comment = strip_yaml_inline_comment(val).trim();
+        let child_kind = if val_no_comment.is_empty() {
             // Peek next non-empty, non-comment line to determine nested kind.
+            // YAML permits sequences under a mapping key at either greater or
+            // equal indentation (`ports:\n- 8080`).
             let mut next_kind = "null";
             for &next_line in &lines[idx..] {
                 let nt = next_line.trim();
@@ -1058,10 +1142,10 @@ fn try_yaml(content: &str) -> Option<ToolOutputSynopsis> {
                     continue;
                 }
                 let next_indent = next_line.len() - next_line.trim_start_matches(' ').len();
-                if next_indent > base {
-                    if nt.starts_with("- ") || nt == "-" {
-                        next_kind = "array";
-                    } else if yaml_key_split(nt).is_some() {
+                if next_indent >= base && (nt.starts_with("- ") || nt == "-") {
+                    next_kind = "array";
+                } else if next_indent > base {
+                    if yaml_key_split(nt).is_some() {
                         next_kind = "object";
                     } else {
                         next_kind = "string";
@@ -1070,10 +1154,10 @@ fn try_yaml(content: &str) -> Option<ToolOutputSynopsis> {
                 break;
             }
             next_kind
-        } else if matches!(val, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+        } else if matches!(val_no_comment, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
             "string"
         } else {
-            infer_yaml_inline_kind(val)
+            infer_yaml_inline_kind(val_no_comment)
         };
 
         total_keys += 1;
@@ -1312,5 +1396,44 @@ mod tests {
         let bin = "header\0\x01\x02\x03binary";
         let syn = build_tool_output_synopsis(bin, "shell").expect("binary synopsis");
         assert_eq!(syn.kind, SynopsisKind::Binary);
+    }
+
+    #[test]
+    fn handles_utf8_bom_strict_xml_yaml_comments_zero_indent_seq_and_tiny_clip() {
+        // UTF-8 BOM stripped cleanly for JSON and CSV.
+        let bom_json = "\u{FEFF}{\"ok\": true, \"items\": [1, 2]}";
+        assert_eq!(build_tool_output_synopsis(bom_json, "fetch").expect("bom json").kind, SynopsisKind::Json);
+
+        let mut bom_csv = String::from("\u{FEFF}id,name\n");
+        for i in 1..=6 {
+            bom_csv.push_str(&format!("{i},row{i}\n"));
+        }
+        let csv_syn = build_tool_output_synopsis(&bom_csv, "read").expect("bom csv");
+        assert_eq!(csv_syn.kind, SynopsisKind::Csv);
+        assert!(csv_syn.structure[0].contains("columns: id, name"), "{:?}", csv_syn.structure);
+
+        // Strict XML: reject bogus declarations, missing attr whitespace, duplicate attrs; allow Unicode tags.
+        assert!(scan_xml_structure("<root><!- broken --></root>").is_err());
+        assert!(scan_xml_structure("<root><!DOCTYPE x></root>").is_err());
+        assert!(scan_xml_structure("<root a=\"1\"b=\"2\"/>").is_err());
+        assert!(scan_xml_structure("<root a=\"1\" a=\"2\"/>").is_err());
+        let uni = scan_xml_structure("<항목 이름=\"값\"><자식/></항목>").expect("unicode xml");
+        assert_eq!(uni.root_tag, "항목");
+        assert_eq!(uni.root_attr_count, 1);
+
+        // YAML inline comments, zero-indent sequence under mapping key, and quoted keys.
+        let yaml = "replicas: 3 # prod\nenabled: true # flag\nports:\n- 8080\n- 8443\n\"/v1/health\":\n  ok: true\n";
+        let yaml_syn = build_tool_output_synopsis(yaml, "read").expect("yaml with comments");
+        assert_eq!(yaml_syn.kind, SynopsisKind::Yaml);
+        assert!(yaml_syn.structure.iter().any(|s| s == "replicas: number"), "{:?}", yaml_syn.structure);
+        assert!(yaml_syn.structure.iter().any(|s| s == "enabled: boolean"), "{:?}", yaml_syn.structure);
+        assert!(yaml_syn.structure.iter().any(|s| s == "ports: array"), "{:?}", yaml_syn.structure);
+        assert!(yaml_syn.structure.iter().any(|s| s == "/v1/health: object"), "{:?}", yaml_syn.structure);
+
+        // clip_chars never exceeds max_chars even for tiny limits <= 3.
+        assert_eq!(clip_chars("abcdef", 0), "");
+        assert_eq!(clip_chars("abcdef", 2), "ab");
+        assert_eq!(clip_chars("abcdef", 3), "abc");
+        assert_eq!(clip_chars("abcdef", 4), "a...");
     }
 }

@@ -161,10 +161,10 @@ async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str) -> Opti
     // keeps a head and tail large enough to answer from directly.
     let git = tool.eq_ignore_ascii_case("git");
     let (preview, truncated) = build_preview(text, if git { GIT_PREVIEW } else { PREVIEW });
-    let size_kb = js_round(u16_len(text) as f64 / 1024.0).max(1);
+    let text_u16 = u16_len(text);
+    let size_kb = js_round(text_u16 as f64 / 1024.0).max(1);
     let path = &artifact.display_path;
     let header = format!("{OFFLOAD_PREFIX} {tool} → {path} ({size_kb} KB, {} lines)]", artifact.lines);
-    let synopsis = if truncated { build_tool_output_synopsis(text, tool).map(|s| format_synopsis(&s, MAX_SYNOPSIS_CHARS)) } else { None };
     let suffix = if !truncated {
         String::new()
     } else if git {
@@ -174,9 +174,18 @@ async fn offload_text(store: &dyn ArtifactStore, tool: &str, text: &str) -> Opti
     } else {
         "\n[preview truncated; full output preserved at the artifact path above]".to_owned()
     };
+    let base = format!("{header}\n\n{preview}{suffix}");
+    let base_u16 = u16_len(&base);
+    // Only embed a synopsis when enough headroom remains so offloading never
+    // grows the replacement beyond the original text.
+    let synopsis_budget = text_u16.saturating_sub(base_u16.saturating_add(4)).min(MAX_SYNOPSIS_CHARS);
+    let synopsis = if truncated && synopsis_budget >= 80 { build_tool_output_synopsis(text, tool).map(|s| format_synopsis(&s, synopsis_budget)) } else { None };
     Some(match synopsis {
-        Some(synopsis) => format!("{header}\n\n{synopsis}\n\n{preview}{suffix}"),
-        None => format!("{header}\n\n{preview}{suffix}"),
+        Some(synopsis) => {
+            let candidate = format!("{header}\n\n{synopsis}\n\n{preview}{suffix}");
+            if u16_len(&candidate) < text_u16 { candidate } else { base }
+        }
+        None => base,
     })
 }
 
@@ -374,6 +383,30 @@ mod tests {
         // 245k > 200k: one forced offload, the latest of the equal results
         let offloaded: Vec<bool> = entries.iter().map(|e| matches!(&e.content, Content::Text(t) if is_offloaded(t))).collect();
         assert_eq!(offloaded, [false, false, false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn offload_with_synopsis_never_expands_text_near_min_part() {
+        struct LongPathStore;
+        #[async_trait]
+        impl ArtifactStore for LongPathStore {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                let long = format!("/very/long/{}/artifact.json", "nested/".repeat(40));
+                Some(Artifact { display_path: long.clone(), path: long, lines: content.lines().count(), sha256: "ab".repeat(32) })
+            }
+            async fn preview(&self, _: &str) -> Option<Artifact> {
+                None
+            }
+        }
+        // Build a ~2,050-unit JSON payload right above MIN_PART (2,000) with rich structure.
+        let mut map = serde_json::Map::new();
+        for i in 0..40 {
+            map.insert(format!("field_key_{i:02}"), serde_json::json!({ "nested": "value_".repeat(4), "idx": i }));
+        }
+        let body = serde_json::Value::Object(map).to_string();
+        assert!(u16_len(&body) >= MIN_PART);
+        let replaced = offload_text(&LongPathStore, "fetch_api", &body).await.expect("offloaded");
+        assert!(u16_len(&replaced) < u16_len(&body), "offloaded len {} must be strictly smaller than original {}", u16_len(&replaced), u16_len(&body));
     }
 }
 

@@ -918,17 +918,12 @@ impl Run {
                     self.drop_eager();
                     response.tool_calls.clear();
                     let notice = limits::token_budget_exceeded_text(hit);
-                    if easyhub_js::js_trim(&response.content).is_empty() {
-                        response.content = notice.clone();
-                    } else {
-                        response.content = format!("{}\n\n{notice}", easyhub_js::js_trim_end(&response.content));
-                    }
-                    self.emit(RunEvent::Stage(crate::env::Stage::Notice { message: notice, tone: crate::env::Tone::Warn }));
+                    self.emit(RunEvent::Stage(crate::env::Stage::Notice { message: notice.clone(), tone: crate::env::Tone::Warn }));
                     if !self.no_tool.stop_asked {
                         self.hold_stop(None).await?;
                     }
-                    let crate::no_tool::Outcome::Break(ended) = self.finish_turn(response) else {
-                        unreachable!("finish_turn always returns Outcome::Break");
+                    let crate::no_tool::Outcome::Break(ended) = self.finish_capped_turn(response, &notice) else {
+                        unreachable!("finish_capped_turn always returns Outcome::Break");
                     };
                     self.response = Some(*ended);
                     return Ok(());

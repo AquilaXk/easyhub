@@ -58,14 +58,16 @@ fn wire_text(msg: &easyhub_core_api::domain::provider::Message) -> String {
     }
 }
 
+type ToolReply = Box<dyn Fn(&Value, usize) -> ToolOutcome + Send + Sync>;
+
 struct CountingTool {
     spec: ToolSpec,
     runs: Arc<AtomicUsize>,
-    reply: Box<dyn Fn(&Value, usize) -> ToolOutcome + Send + Sync>,
+    reply: ToolReply,
 }
 
 impl CountingTool {
-    fn new(name: &str, read_only: bool, runs: Arc<AtomicUsize>, reply: impl Fn(&Value, usize) -> ToolOutcome + Send + Sync + 'static) -> Arc<dyn Tool> {
+    fn arc(name: &str, read_only: bool, runs: Arc<AtomicUsize>, reply: impl Fn(&Value, usize) -> ToolOutcome + Send + Sync + 'static) -> Arc<dyn Tool> {
         Arc::new(Self {
             spec: ToolSpec {
                 name: name.into(),
@@ -108,7 +110,7 @@ fn usage_step(input_tokens: u64, output_tokens: u64) -> Step {
 #[tokio::test]
 async fn max_tokens_with_tool_calls_suppresses_execution_and_recovers_cleanly() {
     let shell_runs = Arc::new(AtomicUsize::new(0));
-    let shell = CountingTool::new("shell", false, shell_runs.clone(), |_, _| tool_ok("ran"));
+    let shell = CountingTool::arc("shell", false, shell_runs.clone(), |_, _| tool_ok("ran"));
     let h = Harness::new(vec![
         turn(vec![
             text("partial plan"),
@@ -140,7 +142,7 @@ async fn max_tokens_with_tool_calls_suppresses_execution_and_recovers_cleanly() 
 #[tokio::test]
 async fn content_filter_with_partial_text_and_tool_calls_suppresses_tools_and_marks_refusal() {
     let write_runs = Arc::new(AtomicUsize::new(0));
-    let write_tool = CountingTool::new("write", false, write_runs.clone(), |_, _| tool_ok("wrote"));
+    let write_tool = CountingTool::arc("write", false, write_runs.clone(), |_, _| tool_ok("wrote"));
     let h = Harness::new(vec![
         turn(vec![
             text("some partial content"),
@@ -166,7 +168,7 @@ async fn content_filter_with_partial_text_and_tool_calls_suppresses_tools_and_ma
 #[tokio::test]
 async fn refusal_with_tool_calls_never_executes_tools() {
     let runs = Arc::new(AtomicUsize::new(0));
-    let tool = CountingTool::new("shell", false, runs.clone(), |_, _| tool_ok("boom"));
+    let tool = CountingTool::arc("shell", false, runs.clone(), |_, _| tool_ok("boom"));
     let h = Harness::new(vec![
         turn(vec![
             Step::Event(StreamEvent::ReturnedCalls(vec![ToolCall {
@@ -191,7 +193,7 @@ async fn refusal_with_tool_calls_never_executes_tools() {
 #[tokio::test]
 async fn no_progress_success_loop_stops_reexecution_after_five_unchanged_calls() {
     let runs = Arc::new(AtomicUsize::new(0));
-    let probe = CountingTool::new("probe", true, runs.clone(), |_, _| tool_ok("status: unchanged"));
+    let probe = CountingTool::arc("probe", true, runs.clone(), |_, _| tool_ok("status: unchanged"));
 
     let mut script: Vec<Attempt> =
         (1..=6).map(|i| turn(vec![call(&format!("c{i}"), "probe", json!({ "target": "svc" })), done(StopReason::ToolUse)])).collect();
@@ -208,7 +210,7 @@ async fn no_progress_success_loop_stops_reexecution_after_five_unchanged_calls()
 #[tokio::test]
 async fn failing_tool_gets_error_signature_hint_and_streak_warning() {
     let runs = Arc::new(AtomicUsize::new(0));
-    let runner = CountingTool::new("shell", false, runs.clone(), |_, _| {
+    let runner = CountingTool::arc("shell", false, runs.clone(), |_, _| {
         Err(ToolError::new(ToolErrorCode::Internal { incident_id: "test".into() }, "Traceback:\nModuleNotFoundError: No module named 'scipy.stats'"))
     });
     // Three DIFFERENT commands (so repeat-failure-guard does not fire), all hitting the same MODULE_NOT_FOUND:scipy signature.
@@ -231,7 +233,7 @@ async fn failing_tool_gets_error_signature_hint_and_streak_warning() {
 #[tokio::test]
 async fn write_syntax_guard_blocks_invalid_json_and_xml_before_tool_runs() {
     let runs = Arc::new(AtomicUsize::new(0));
-    let writer = CountingTool::new("write", false, runs.clone(), |args, _| tool_ok(format!("wrote {}", args["file_path"])));
+    let writer = CountingTool::arc("write", false, runs.clone(), |args, _| tool_ok(format!("wrote {}", args["file_path"])));
     let h = Harness::new(vec![
         turn(vec![
             call("w_bad_json", "write", json!({ "file_path": "cfg.json", "content": "{ \"k\": 1, }" })),
@@ -263,14 +265,14 @@ async fn ask_user_blocks_sibling_tools_before_and_after_in_same_turn() {
     let shell_runs = Arc::new(AtomicUsize::new(0));
     let edit_runs = Arc::new(AtomicUsize::new(0));
 
-    let ask = CountingTool::new("ask_user", false, ask_runs.clone(), |_, _| tool_ok("User answered: yes"));
-    let shell = CountingTool::new("shell", false, shell_runs.clone(), |_, _| tool_ok("shell ran"));
-    let edit = CountingTool::new("edit", false, edit_runs.clone(), |_, _| tool_ok("edit ran"));
+    let ask = CountingTool::arc("ask_user", false, ask_runs.clone(), |_, _| tool_ok("User answered: yes"));
+    let shell = CountingTool::arc("shell", false, shell_runs.clone(), |_, _| tool_ok("shell ran"));
+    let edit = CountingTool::arc("edit", false, edit_runs.clone(), |_, _| tool_ok("edit ran"));
 
     // Batch 1: [ask_user, shell]
     // Batch 2: [edit, handoff_user] delivered together via ReturnedCalls
     let handoff_runs = Arc::new(AtomicUsize::new(0));
-    let handoff = CountingTool::new("handoff_user", false, handoff_runs.clone(), |_, _| tool_ok("User confirmed"));
+    let handoff = CountingTool::arc("handoff_user", false, handoff_runs.clone(), |_, _| tool_ok("User confirmed"));
 
     let h = Harness::new(vec![
         turn(vec![
@@ -341,7 +343,7 @@ async fn offloaded_json_tool_output_includes_structured_synopsis_and_preserves_p
 
     let runs = Arc::new(AtomicUsize::new(0));
     let payload_for_tool = payload.clone();
-    let fetcher = CountingTool::new("fetch_api", true, runs, move |_, _| tool_ok(payload_for_tool.clone()));
+    let fetcher = CountingTool::arc("fetch_api", true, runs, move |_, _| tool_ok(payload_for_tool.clone()));
 
     let mut h = Harness::new(vec![
         turn(vec![call("c1", "fetch_api", json!({})), done(StopReason::ToolUse)]),
@@ -370,7 +372,7 @@ async fn offloaded_json_tool_output_includes_structured_synopsis_and_preserves_p
 #[tokio::test]
 async fn token_budget_defers_soft_warning_preserving_tool_pairing_and_hard_stops_with_token_capped() {
     let tool_runs = Arc::new(AtomicUsize::new(0));
-    let echo = CountingTool::new("echo", true, tool_runs.clone(), |args, _| tool_ok(format!("ok:{args}")));
+    let echo = CountingTool::arc("echo", true, tool_runs.clone(), |args, _| tool_ok(format!("ok:{args}")));
 
     let h = Harness::new(vec![
         // Turn 1: cumulative total = 850 / 1000 (85% >= 80% soft warning), WITH a tool call.
@@ -398,4 +400,104 @@ async fn token_budget_defers_soft_warning_preserving_tool_pairing_and_hard_stops
     assert!(output.response.content.contains("[token-budget]") && output.response.content.contains("1100"), "{}", output.response.content);
     // No dangling assistant tool_call for c2 in the transcript.
     assert!(output.transcript.iter().all(|m| m.tool_calls().iter().all(|tc| tc.id != "c2")));
+}
+
+#[tokio::test]
+async fn edit_and_write_alias_syntax_guard_end_to_end_with_file_service() {
+    use easyhub_core_api::domain::common::AbsPath;
+    use easyhub_core_api::domain::fs::FileService;
+    use easyhub_core_api::domain::fs::WritePrecondition;
+    use easyhub_core_api::domain::fs::WriteRequest;
+
+    let cwd = AbsPath::new(std::path::PathBuf::from("/work")).expect("abs cwd");
+    let files = Arc::new(MockFileService::default());
+    let tokens = easyhub_rt::testing::tokens();
+
+    let seed = |rel: &str, body: &str| {
+        let abs = AbsPath::new(cwd.as_path().join(rel)).expect("abs file");
+        let files = files.clone();
+        let lane = tokens.durability_io;
+        let bytes = body.as_bytes().to_vec();
+        async move {
+            files.write(lane, WriteRequest { path: abs, content: bytes, precondition: WritePrecondition::Unconditional }).await.unwrap();
+        }
+    };
+    seed("valid.json", "{\"a\": 1, \"b\": 1}").await;
+    seed("already_broken.json", "{\"a\": 1,}").await;
+    seed("expand.json", &format!("\"{}\"", "a".repeat(20_000))).await;
+
+    let edit_runs = Arc::new(AtomicUsize::new(0));
+    let write_runs = Arc::new(AtomicUsize::new(0));
+    let edit_tool = CountingTool::arc("edit", false, edit_runs.clone(), |args, _| tool_ok(format!("edited {}", args["file_path"])));
+    let write_tool = CountingTool::arc("write", false, write_runs.clone(), |args, _| tool_ok(format!("wrote {}", args["file_path"])));
+
+    let mut h = Harness::new(vec![
+        turn(vec![
+            // 1. Valid JSON -> broken single edit: BLOCKED.
+            call("e_bad", "edit", json!({ "file_path": "valid.json", "old_string": "\"a\": 1", "new_string": "\"a\": 1," })),
+            // 2. Valid JSON -> broken replace_all using string "true": BLOCKED.
+            call("e_bad_all", "edit", json!({ "file_path": "valid.json", "old_string": "1", "new_string": "1,", "replace_all": "true" })),
+            // 3. Missing JSON -> edit creation (old_string == "") with broken JSON: BLOCKED.
+            call("e_create_bad", "edit", json!({ "file_path": "new_bad.json", "old_string": "", "new_string": "{\"unclosed\": 1" })),
+            // 4. Already-broken JSON -> partial edit: ALLOWED so the model can repair it incrementally.
+            call("e_repair", "edit", json!({ "file_path": "already_broken.json", "old_string": "\"a\": 1,", "new_string": "\"a\": 2," })),
+            // 5. Amplification DoS (20k 'a's * 200 bytes = 4 MB > 2 MiB cap): skipped safely without OOM and passes through.
+            call("e_amp", "edit", json!({ "file_path": "expand.json", "old_string": "a", "new_string": "b".repeat(200), "replace_all": true })),
+            // 6. Write using `contents` / `file_text` keys (WriteTool aliases): BLOCKED on invalid JSON.
+            call("w_contents_bad", "write", json!({ "path": "c.json", "contents": "{\"bad\": }" })),
+            call("w_file_text_bad", "write", json!({ "file_path": "d.json", "file_text": "{\"bad\": }" })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("done"), done(StopReason::EndTurn)]),
+    ]);
+    h.sandbox = Some((cwd, files));
+
+    let output = finish(h.run(config(), vec![edit_tool, write_tool], vec![AgentMessage::user("edit json")])).await;
+    assert_eq!(edit_runs.load(Ordering::SeqCst), 2, "only e_repair and e_amp should execute");
+    assert_eq!(write_runs.load(Ordering::SeqCst), 0, "both invalid alias writes must be blocked");
+
+    for blocked_id in ["e_bad", "e_bad_all", "e_create_bad", "w_contents_bad", "w_file_text_bad"] {
+        let msg = output.transcript.iter().find(|m| m.tool_call_id() == Some(blocked_id)).expect(blocked_id);
+        assert!(msg.text().contains("[write-syntax-guard]"), "{blocked_id}: {}", msg.text());
+        assert_eq!(msg.tool_kind, Some(ToolKind::Error), "{blocked_id}");
+    }
+    for allowed_id in ["e_repair", "e_amp"] {
+        let msg = output.transcript.iter().find(|m| m.tool_call_id() == Some(allowed_id)).expect(allowed_id);
+        assert_eq!(msg.tool_kind, Some(ToolKind::Normal), "{allowed_id}: {}", msg.text());
+    }
+}
+
+#[tokio::test]
+async fn ask_user_streaming_start_and_done_prevent_eager_sibling_execution() {
+    let ask_runs = Arc::new(AtomicUsize::new(0));
+    let shell_runs = Arc::new(AtomicUsize::new(0));
+    let ask = CountingTool::arc("ask_user", false, ask_runs.clone(), |_, _| tool_ok("User answered: yes"));
+    let shell = CountingTool::arc("shell", false, shell_runs.clone(), |_, _| tool_ok("shell ran"));
+
+    let h = Harness::new(vec![
+        // Turn 1: streamed ToolCallDone(ask_user) followed by ToolCallDone(shell).
+        turn(vec![
+            call("a1", "ask_user", json!({ "question": "Confirm?" })),
+            call("s1", "shell", json!({ "command": "echo first" })),
+            done(StopReason::ToolUse),
+        ]),
+        // Turn 2: ToolCallStart(shell), then ToolCallStart(ask_user) BEFORE ToolCallDone(shell).
+        turn(vec![
+            Step::Event(StreamEvent::ToolCallStart { id: "s2".into(), name: "shell".into() }),
+            Step::Event(StreamEvent::ToolCallStart { id: "a2".into(), name: "ask_user".into() }),
+            call("s2", "shell", json!({ "command": "echo second" })),
+            call("a2", "ask_user", json!({ "question": "Confirm again?" })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("done"), done(StopReason::EndTurn)]),
+    ]);
+
+    let output = finish(h.run(config(), vec![ask, shell], vec![AgentMessage::user("go")])).await;
+    assert_eq!(ask_runs.load(Ordering::SeqCst), 2);
+    assert_eq!(shell_runs.load(Ordering::SeqCst), 0, "streaming ask_user must prevent eager sibling shell execution");
+    for skipped_id in ["s1", "s2"] {
+        let msg = output.transcript.iter().find(|m| m.tool_call_id() == Some(skipped_id)).expect(skipped_id);
+        assert!(msg.text().starts_with("[user-interaction-barrier]"), "{skipped_id}: {}", msg.text());
+        assert_eq!(msg.tool_kind, Some(ToolKind::Skipped), "{skipped_id}");
+    }
 }

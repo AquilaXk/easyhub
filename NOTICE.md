@@ -59,7 +59,12 @@ The subprocess secret environment-variable pattern set (`*PASS*`, `*DSN*`, `*CRE
 and database/credential-helper exact names) in `native/core/crates/easyhub-js/src/env_scrub.rs`
 and `src/runtime/agent/orchestrator/tools/env-scrub.mjs`, and the URL safety screening rules
 in `native/core/crates/easyhub-js/src/ssrf_guard.rs` and `native/core/crates/easyhub-tools/src/web/ssrf.rs`,
-draw from DeerFlow's `env_policy.py` and `url_safety.py`. Full license text: `LICENSES/MIT.txt`.
+draw from DeerFlow's `env_policy.py` and `url_safety.py`.
+The clean-room Rust tool-output synopsis extractor (`native/core/crates/easyhub-agent/src/offload_synopsis.rs`),
+cumulative token budget soft-warning/hard-stop policy (`native/core/crates/easyhub-agent/src/limits.rs`, `run.rs`),
+and user-interaction sibling call barrier (`native/core/crates/easyhub-agent/src/barriers.rs`, `batch.rs`)
+reference DeerFlow's `tool_output_synopsis.py`, `token_budget_middleware.py`, and `clarification_middleware.py` designs.
+Full license text: `LICENSES/MIT.txt`.
 
 ### Visual Studio Code — Copyright (c) Microsoft Corporation
 

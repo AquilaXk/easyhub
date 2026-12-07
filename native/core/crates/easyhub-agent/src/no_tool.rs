@@ -256,6 +256,33 @@ impl Run {
         Outcome::Break(Box::new(self.no_tool.finalize(aggregated)))
     }
 
+    /// Finalizes a token-budget-capped turn while distinguishing agent-written
+    /// text from the appended runtime notice so earlier carried answers are
+    /// preserved when the capped turn itself emitted no prose.
+    pub(crate) fn finish_capped_turn(&mut self, response: ModelResponse, notice: &str) -> Outcome {
+        let has_agent_content = response.has_content();
+        let terminal = if has_agent_content { format!("{}\n\n{notice}", easyhub_js::js_trim_end(&response.content)) } else { notice.to_owned() };
+        if self.no_tool.parts.is_empty() {
+            let ended = ModelResponse { content: terminal, ..response };
+            return Outcome::Break(Box::new(self.no_tool.finalize_as(ended, has_agent_content)));
+        }
+        let parts = &self.no_tool.parts;
+        let upto = parts.len();
+        let earlier = parts.join("");
+        let attempts = self.no_tool.max_output_recovery_count;
+        let after_reminded = self.no_tool.reminded_parts.iter().max().map_or(0, |last| last + 1).min(upto);
+        let answered = has_agent_content || parts[after_reminded..upto].iter().any(|part| !easyhub_js::js_trim(part).is_empty());
+        let report_content = if answered { self.no_tool.report_after_reminded(upto, &terminal) } else { None };
+        let aggregated = ModelResponse {
+            content: format!("{earlier}{terminal}"),
+            report_content,
+            history_content: Some(terminal),
+            max_output_recovery_attempts: (attempts > 0).then_some(attempts),
+            ..response
+        };
+        Outcome::Break(Box::new(self.no_tool.finalize_as(aggregated, answered)))
+    }
+
     pub(crate) async fn resolve_no_tool(&mut self, response: ModelResponse) -> Result<Outcome, AgentError> {
         let has_content = response.has_content();
         let output_limit = is_output_limit(response.stop.as_ref());

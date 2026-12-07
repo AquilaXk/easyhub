@@ -441,11 +441,11 @@ fn pattern_would_continue(history: &[String], signature: &str, limit: u32) -> us
 /// loop in `window`: either the same `(sig, latest_digest)` appeared `>= limit`
 /// times in the window, or a 2..=4-call `(sig, digest)` cycle repeated at least
 /// `REPEAT_FAIL_LIMIT` times at the tail and starts with `sig`.
-fn no_progress_would_continue(window: &[(String, [u8; 16])], sig: &str, limit: u32) -> (u32, usize) {
-    let Some((_, latest_digest)) = window.iter().rev().find(|(s, _)| s == sig) else {
+fn no_progress_would_continue(window: &[(String, [u8; 16], bool)], sig: &str, limit: u32) -> (u32, usize) {
+    let Some((_, latest_digest, _)) = window.iter().rev().find(|(s, _, _)| s == sig) else {
         return (0, 0);
     };
-    let same_count = window.iter().filter(|(s, d)| s == sig && d == latest_digest).count() as u32;
+    let same_count = window.iter().filter(|(s, d, _)| s == sig && d == latest_digest).count() as u32;
     if same_count >= limit {
         return (same_count, 1);
     }
@@ -458,7 +458,7 @@ fn no_progress_would_continue(window: &[(String, [u8; 16])], sig: &str, limit: u
         }
         let start = n - required;
         let cycle = &window[start..start + cycle_len];
-        if (0..required).all(|i| window[start + i] == cycle[i % cycle_len]) && cycle[0].0 == sig {
+        if (0..required).all(|i| window[start + i].0 == cycle[i % cycle_len].0 && window[start + i].1 == cycle[i % cycle_len].1) && cycle[0].0 == sig {
             return (REPEAT_FAIL_LIMIT, cycle_len);
         }
     }
@@ -574,9 +574,9 @@ pub struct RepeatGuards {
     last: Option<(String, u32)>,
     history: Vec<String>,
     shape: Option<(String, u32)>,
-    /// Bounded in-memory window of `(call_sig, output_digest)` for succeeding
-    /// calls; never persisted to session records.
-    no_progress: Vec<(String, [u8; 16])>,
+    /// Bounded in-memory window of `(call_sig, output_digest, mutates_workspace)`
+    /// for succeeding calls; never persisted to session records.
+    no_progress: Vec<(String, [u8; 16], bool)>,
     /// Consecutive identical classified error signatures across tool calls;
     /// cleared on any success.
     error_sig: Option<(String, u32)>,
@@ -655,13 +655,22 @@ impl RepeatGuards {
         if self.answer(sig, shape_sig).is_some() {
             return true;
         }
-        // Conservative check for the no-progress success guard: if earlier
-        // unrecorded calls with the same signature could push it to the limit,
-        // wait for serial batch recording instead of running eagerly.
-        if let Some((_, latest_digest)) = self.no_progress.iter().rev().find(|(s, _)| s == sig) {
-            let existing = self.no_progress.iter().filter(|(s, d)| s == sig && d == latest_digest).count() as u32;
-            let matching_earlier = earlier.iter().filter(|e| matches!(e, Earlier::Runs { sig: call_sig, .. } if call_sig == sig)).count() as u32;
-            if existing.saturating_add(matching_earlier) >= NO_PROGRESS_REPEAT_LIMIT {
+        // Conservative check for the no-progress success guard: simulate earlier
+        // unrecorded calls succeeding with their previously observed digests so
+        // both single-call streaks and 2..=4-call cycles wait for serial batch
+        // recording instead of racing eagerly.
+        if !self.no_progress.is_empty() || earlier.len() >= NO_PROGRESS_REPEAT_LIMIT as usize {
+            let mut simulated = self.no_progress.clone();
+            for call in earlier {
+                let Earlier::Runs { sig: call_sig, .. } = call else { continue };
+                let digest = simulated.iter().rev().find(|(s, _, _)| s == call_sig).map_or([0u8; 16], |(_, d, _)| *d);
+                simulated.push((call_sig.clone(), digest, false));
+                if simulated.len() > NO_PROGRESS_WINDOW {
+                    let excess = simulated.len() - NO_PROGRESS_WINDOW;
+                    simulated.drain(..excess);
+                }
+            }
+            if no_progress_would_continue(&simulated, sig, NO_PROGRESS_REPEAT_LIMIT).0 > 0 {
                 return true;
             }
         }
@@ -761,18 +770,23 @@ impl RepeatGuards {
         self.shape = None;
         self.error_sig = None;
         if let Some(digest) = output_digest {
-            let prev_same = self.no_progress.iter().rev().find(|(s, _)| s == &sig).map(|(_, d)| *d == digest);
+            let prev_same = self.no_progress.iter().rev().find(|(s, _, _)| s == &sig).map(|(_, d, _)| *d == digest);
             if mutates_workspace {
                 // A workspace mutation with new inputs/output invalidates prior
-                // read observations; an identical repeated write still counts.
+                // read observations, while retaining mutating observations so
+                // alternating mutating no-progress cycles (e.g. shell A <-> B)
+                // still get detected; an identical repeated write clears nothing.
                 if prev_same != Some(true) {
-                    self.no_progress.clear();
+                    self.no_progress.retain(|(_, _, was_mutating)| *was_mutating);
+                    if prev_same == Some(false) {
+                        self.no_progress.retain(|(s, _, _)| s != &sig);
+                    }
                 }
             } else if prev_same == Some(false) {
                 // Same call produced different output: real progress, reset its streak.
-                self.no_progress.retain(|(s, _)| s != &sig);
+                self.no_progress.retain(|(s, _, _)| s != &sig);
             }
-            self.no_progress.push((sig, digest));
+            self.no_progress.push((sig, digest, mutates_workspace));
             if self.no_progress.len() > NO_PROGRESS_WINDOW {
                 let excess = self.no_progress.len() - NO_PROGRESS_WINDOW;
                 self.no_progress.drain(..excess);
@@ -1002,24 +1016,45 @@ pub fn verify_written_syntax(file_path: &str, content: &str) -> Option<String> {
 }
 
 async fn check_write_syntax(execution_name: &str, args: &JsonValue, ctx: &ToolContext) -> Option<(String, String)> {
-    let raw_path = args.get("file_path").or_else(|| args.get("path")).or_else(|| args.get("file")).and_then(JsonValue::as_str)?;
+    let raw_path = ["file_path", "path", "file"].iter().find_map(|key| args.get(*key).filter(|v| !v.is_null())).and_then(JsonValue::as_str)?;
     let path = easyhub_js::js_trim(raw_path);
     if path.is_empty() || syntax_format_for_path(path).is_none() {
         return None;
     }
     match execution_name {
         "write" => {
-            let content = args.get("content").and_then(JsonValue::as_str)?;
+            // Match `WriteTool::call`, which accepts `contents`, `content`, or `file_text`.
+            let content = ["contents", "content", "file_text"].iter().find_map(|key| args.get(*key).filter(|v| !v.is_null())).and_then(JsonValue::as_str)?;
             verify_written_syntax(path, content).map(|err| (path.to_owned(), err))
         }
         "edit" => {
-            let old_str = args.get("old_string").or_else(|| args.get("old_str")).and_then(JsonValue::as_str)?;
-            let new_str = args.get("new_string").or_else(|| args.get("new_str")).and_then(JsonValue::as_str)?;
-            if old_str.is_empty() {
-                return None;
+            // Match `EditTool::string_args`: bail out on ambiguous canonical+alias
+            // mismatch so `EditTool` emits its own ambiguity diagnostic.
+            let mut chosen: [Option<&JsonValue>; 2] = [None, None];
+            for (slot, (canonical, alias)) in [("old_string", "old_str"), ("new_string", "new_str")].into_iter().enumerate() {
+                let (c, a) = (args.get(canonical), args.get(alias));
+                if let (Some(c), Some(a)) = (c, a)
+                    && c != a
+                {
+                    return None;
+                }
+                chosen[slot] = c.or(a);
             }
-            let replace_all = args.get("replace_all").and_then(JsonValue::as_bool).unwrap_or(false);
+            let [Some(JsonValue::String(old_str)), Some(JsonValue::String(new_str))] = chosen else {
+                return None;
+            };
             let abs = AbsPath::new(std::path::PathBuf::from(resolve_lexically(path, ctx.cwd.as_path())))?;
+            if old_str.is_empty() {
+                // `EditTool` creates a missing file from `new_string` when `old_string == ""`.
+                let missing =
+                    matches!(ctx.files.stat(ctx.io.interactive, abs).await, Err(err) if err.kind == easyhub_core_api::domain::fs::FsErrorKind::NotFound);
+                return if missing { verify_written_syntax(path, new_str).map(|err| (path.to_owned(), err)) } else { None };
+            }
+            let replace_all = match args.get("replace_all") {
+                Some(JsonValue::Bool(b)) => *b,
+                Some(JsonValue::String(s)) => s.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
             let file_bytes = ctx
                 .files
                 .read(ctx.io.interactive, abs, easyhub_core_api::domain::fs::ReadRange { offset: 0, max_len: Some((MAX_SYNTAX_CHECK_BYTES + 1) as u64) })
@@ -1034,7 +1069,15 @@ async fn check_write_syntax(execution_name: &str, args: &JsonValue, ctx: &ToolCo
                 return None;
             }
             let spliced = if replace_all {
-                if !current.contains(old_str) {
+                let match_count = current.match_indices(old_str).count();
+                if match_count == 0 {
+                    return None;
+                }
+                // Check expanded byte length before allocating to prevent amplification DoS.
+                let removed = match_count.saturating_mul(old_str.len());
+                let added = match_count.saturating_mul(new_str.len());
+                let predicted_len = current.len().saturating_sub(removed).saturating_add(added);
+                if predicted_len > MAX_SYNTAX_CHECK_BYTES {
                     return None;
                 }
                 current.replace(old_str, new_str)
@@ -1046,7 +1089,11 @@ async fn check_write_syntax(execution_name: &str, args: &JsonValue, ctx: &ToolCo
                 if matches.next().is_some() {
                     return None;
                 }
-                let mut out = String::with_capacity(current.len() - old_str.len() + new_str.len());
+                let predicted_len = current.len().saturating_sub(old_str.len()).saturating_add(new_str.len());
+                if predicted_len > MAX_SYNTAX_CHECK_BYTES {
+                    return None;
+                }
+                let mut out = String::with_capacity(predicted_len);
                 out.push_str(&current[..pos]);
                 out.push_str(new_str);
                 out.push_str(&current[pos + old_str.len()..]);
@@ -1763,6 +1810,69 @@ mod tests {
         let blocked = guards.skip("read", "read:a", "read:s").expect("2-call no-progress cycle blocked");
         assert!(blocked.contains("2-call no-progress loop"), "{blocked}");
         assert!(guards.skip("grep", "grep:b", "grep:s").is_none());
+
+        // Alternating mutating calls (e.g. shell cmd_a <-> cmd_b) must NOT wipe each other out.
+        let mut mut_guards = RepeatGuards::default();
+        for _ in 0..REPEAT_FAIL_LIMIT {
+            mut_guards.record_outcome(CallOutcome {
+                failed: false,
+                sig: "shell:cmd_a".into(),
+                shape_sig: "shell:s".into(),
+                arg_failure: false,
+                output_digest: Some(out_a),
+                mutates_workspace: true,
+                error_sig: None,
+            });
+            mut_guards.record_outcome(CallOutcome {
+                failed: false,
+                sig: "shell:cmd_b".into(),
+                shape_sig: "shell:s".into(),
+                arg_failure: false,
+                output_digest: Some(out_b),
+                mutates_workspace: true,
+                error_sig: None,
+            });
+        }
+        let mut_blocked = mut_guards.skip("shell", "shell:cmd_a", "shell:s").expect("alternating mutating no-progress cycle blocked");
+        assert!(mut_blocked.contains("2-call no-progress loop"), "{mut_blocked}");
+
+        // `could_answer` predicts a 2-call no-progress cycle when one earlier unrecorded call would complete it.
+        let mut partial = RepeatGuards::default();
+        for _ in 0..(REPEAT_FAIL_LIMIT - 1) {
+            partial.record_outcome(CallOutcome {
+                failed: false,
+                sig: "read:a".into(),
+                shape_sig: "read:s".into(),
+                arg_failure: false,
+                output_digest: Some(out_a),
+                mutates_workspace: false,
+                error_sig: None,
+            });
+            partial.record_outcome(CallOutcome {
+                failed: false,
+                sig: "grep:b".into(),
+                shape_sig: "grep:s".into(),
+                arg_failure: false,
+                output_digest: Some(out_b),
+                mutates_workspace: false,
+                error_sig: None,
+            });
+        }
+        partial.record_outcome(CallOutcome {
+            failed: false,
+            sig: "read:a".into(),
+            shape_sig: "read:s".into(),
+            arg_failure: false,
+            output_digest: Some(out_a),
+            mutates_workspace: false,
+            error_sig: None,
+        });
+        assert!(partial.skip("read", "read:a", "read:s").is_none());
+        assert!(partial.could_answer(
+            &[Earlier::Runs { sig: "grep:b".into(), shape_sig: "grep:s".into(), guarded: true, malformed: false }],
+            "read:a",
+            "read:s",
+        ));
     }
 
     #[test]
@@ -1792,6 +1902,11 @@ mod tests {
         // Adversarial deeply nested XML fails closed.
         let deep_xml = format!("{}x{}", "<a>".repeat(200), "</a>".repeat(200));
         assert!(verify_written_syntax("deep.xml", &deep_xml).is_some());
+        // Malformed declaration, missing attribute whitespace, duplicate attribute fail; Unicode XML passes.
+        assert!(verify_written_syntax("bad.xml", "<root><!- broken comment --></root>").is_some());
+        assert!(verify_written_syntax("bad.xml", "<root a=\"1\"b=\"2\"/>").is_some());
+        assert!(verify_written_syntax("bad.xml", "<root a=\"1\" a=\"2\"/>").is_some());
+        assert!(verify_written_syntax("unicode.xml", "<항목 이름=\"값\"/>").is_none());
     }
 
     #[test]
