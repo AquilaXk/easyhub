@@ -256,7 +256,7 @@ jobs:
           # integration tests (the core-test feature) are in no other job. The core crates it compiles are listed: the
           # path dependencies of its manifest and their workspace dependencies (native/easyhub-spawn/Cargo.lock), the patched
           # vendor crates and the build script's dev_only.rs.
-          SPAWN_CORE_CRATES='easyhub-(app-protocol|core-api|image-egress|js|protocol|rt|workspace-hack)'
+          SPAWN_CORE_CRATES='easyhub-(app-protocol|core-api|fsio|image-egress|js|protocol|rt|workspace-hack)'
           SPAWN_RE="^(native/easyhub-spawn/|${CORE_WORKSPACE}|native/core/crates/${SPAWN_CORE_CRATES}/|native/core/vendor/(icu_collator|regress)/|native/core/build-support/|apps/desktop/build/easyhub\.ico$|${STANDALONE_NEXTEST_INPUTS})"
           # What scripts/rust-core, benchmarks/token-lang and the terminal-bench harness's Rust-core suites test beyond the
           # crates' own suites (core-real runs them).

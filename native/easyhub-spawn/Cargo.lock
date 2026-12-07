@@ -605,6 +605,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "easyhub-app-protocol",
+ "easyhub-fsio",
  "easyhub-image-egress",
  "easyhub-js",
  "easyhub-protocol",
@@ -614,6 +615,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "easyhub-fsio"
+version = "0.1.0"
+dependencies = [
+ "easyhub-rt",
+ "easyhub-workspace-hack",
 ]
 
 [[package]]
