@@ -596,3 +596,222 @@ async fn established_client_frames_do_not_read_settings_from_disk() {
     assert_eq!(settings_reads.load(Ordering::SeqCst), 0, "established frames must not touch AccessSettings / durability lane");
     runtime.close().await;
 }
+
+/// A migrated user who saved `{"enabled":false}` must never have remote access started when
+/// `DurabilityIo` fails (fail closed) or is transiently full (waits via `submit_wait` and reads
+/// the real `disabled` state from disk).
+#[tokio::test]
+async fn migrated_disabled_user_does_not_start_when_durability_lane_fails_or_is_contended() {
+    let dir = tempfile::tempdir().unwrap();
+    easyhub_testkit::write(dir.path().join("settings.json"), r#"{"enabled":false}"#);
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability: easyhub_rt::testing::tokens().durability_io,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned())).with_migrated_activation(true)),
+            link: LegLink::default(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+
+    // Hard lane failure: control boundaries must fail closed without starting a leg.
+    {
+        let _refuse = easyhub_rt::testing::refuse_jobs_on_this_thread();
+        assert!(runtime.start(false).await.is_err(), "start(false) must fail closed when durability lane refuses reads");
+        assert!(runtime.inner.state().live.is_none(), "disabled migrated user must not bring up a leg on lane failure");
+        assert!(runtime.descriptor().await.is_err(), "descriptor() must fail closed when durability lane refuses reads");
+        assert!(runtime.prepare().await.is_err(), "prepare() must fail closed when durability lane refuses reads");
+    }
+
+    // Transient backpressure: `submit_wait` waits for room instead of falling back, then reads `disabled: true`.
+    let held = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::DurabilityIo);
+    let mut start = Box::pin(runtime.start(false));
+    assert!(futures::poll!(start.as_mut()).is_pending(), "start(false) must wait for durability lane room instead of falling back");
+    drop(held);
+    start.await.unwrap();
+    assert!(runtime.inner.state().live.is_none(), "disabled migrated user stays off once durability lane frees");
+    runtime.close().await;
+}
+
+/// When remote access is disabled on disk, `revoke_client` must fail closed if the durability
+/// settings read fails rather than falling back to `disabled: false` and silently returning `null`.
+#[tokio::test]
+async fn revoke_client_fails_closed_when_disabled_and_durability_lane_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    easyhub_testkit::write(dir.path().join("settings.json"), r#"{"enabled":false}"#);
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability: easyhub_rt::testing::tokens().durability_io,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned())).with_migrated_activation(true)),
+            link: LegLink::default(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+
+    // Case 1: first settings read in `start(true)` fails -> fails closed.
+    {
+        let _refuse = easyhub_rt::testing::refuse_jobs_on_this_thread();
+        assert!(runtime.revoke_client(CRED).await.is_err(), "revoke_client must fail closed when start's settings read fails");
+    }
+
+    // Case 2: `start(true)` reads `disabled: true` (attempt 0), then `revoke_client`'s own
+    // `settings_snapshot_checked()` fails (attempt 1) -> must still fail closed, not return `Ok(Null)`.
+    {
+        let _refuse = easyhub_rt::testing::refuse_nth_job_on_this_thread(1);
+        assert!(runtime.revoke_client(CRED).await.is_err(), "revoke_client must fail closed on settings read failure instead of skipping queue_revoke");
+    }
+
+    // Case 3: lane healthy -> queues the revocation durably while disabled.
+    runtime.revoke_client(CRED).await.unwrap();
+    let roster = runtime.inner.roster().await.unwrap();
+    assert!(lock(&roster).pending().iter().any(|id| id == CRED), "revocation queued when disabled");
+    runtime.close().await;
+}
+
+/// If `close_leg()` + rotation replaces `state.live` and `cfg.link` while an old leg's `on_open`
+/// is in flight across the durability-lane settings read, the old leg must not resurrect
+/// `connected`, flip `link_up`, or send its stale `pairing_token` onto the rotated leg's link.
+#[tokio::test]
+async fn stale_leg_on_open_after_rotation_cannot_corrupt_new_leg_state_or_send_old_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = LegLink::default();
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability: easyhub_rt::testing::tokens().durability_io,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned()))),
+            link: link.clone(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+
+    let make_live = |id: &str, token: &str| {
+        let cancel = CancellationToken::new();
+        Arc::new(Live {
+            identity: Arc::new(ServerIdentity::generate()),
+            pairing_token: token.into(),
+            device: DeviceIdentity { device_id: id.into(), device_secret: format!("sec-{id}") },
+            controls: Arc::new(ControlRequests::default()),
+            cancel: cancel.clone(),
+            connection: Mutex::new(cancel.child_token()),
+        })
+    };
+
+    let (tx1, mut rx1) = mpsc::channel(16);
+    let live1 = make_live("dev-old", "old-token");
+    {
+        let mut state = runtime.inner.state();
+        state.live = Some(live1.clone());
+        link.set(Some(tx1));
+    }
+
+    // Pause `on_open(&live1)` while it awaits the durability lane.
+    let held = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::DurabilityIo);
+    let mut open1 = Box::pin(runtime.on_open(&live1));
+    assert!(futures::poll!(open1.as_mut()).is_pending());
+
+    // Close the old leg atomically (as `suspend()` / `rotate()` does) and install a rotated leg.
+    runtime.close_leg();
+    assert!(live1.cancel.is_cancelled(), "close_leg must cancel the taken leg under state lock");
+    assert!(!*runtime.inner.link_up.borrow(), "close_leg must clear link_up");
+    assert!(!link.send(&json!({ "type": "probe" })), "close_leg must clear cfg.link");
+
+    let (tx2, mut rx2) = mpsc::channel(16);
+    let live2 = make_live("dev-new", "new-token");
+    {
+        let mut state = runtime.inner.state();
+        state.live = Some(live2.clone());
+        link.set(Some(tx2));
+    }
+
+    drop(held);
+    open1.await;
+
+    assert!(!runtime.inner.state().connected, "stale leg on_open must not mark rotated leg connected");
+    assert!(!*runtime.inner.link_up.borrow(), "stale leg on_open must not flip link_up true");
+    assert!(rx1.try_recv().is_err(), "closed old leg must receive no open envelopes");
+    assert!(rx2.try_recv().is_err(), "stale leg must never send old pairing_token onto rotated leg's link");
+
+    // Even an uncancelled non-current `Arc<Live>` fails the `Arc::ptr_eq` check under state lock.
+    let foreign = make_live("dev-foreign", "foreign-token");
+    runtime.on_open(&foreign).await;
+    assert!(!runtime.inner.state().connected, "non-current leg must not mark runtime connected");
+    assert!(!*runtime.inner.link_up.borrow(), "non-current leg must not flip link_up true");
+    assert!(rx2.try_recv().is_err(), "non-current leg must not send open envelopes onto current link");
+    runtime.close().await;
+}
+
+/// A stale leg's `on_lost` or `on_client_open` arriving after rotation must not disconnect the
+/// active leg, close its clients, or open/send challenges on the rotated leg's link.
+#[tokio::test]
+async fn stale_leg_on_lost_and_on_client_open_do_not_affect_rotated_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = LegLink::default();
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability: easyhub_rt::testing::tokens().durability_io,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned()))),
+            link: link.clone(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+    runtime.prepare().await.unwrap();
+
+    let make_live = |id: &str| {
+        let cancel = CancellationToken::new();
+        Arc::new(Live {
+            identity: Arc::new(ServerIdentity::generate()),
+            pairing_token: format!("tok-{id}"),
+            device: DeviceIdentity { device_id: id.into(), device_secret: format!("sec-{id}") },
+            controls: Arc::new(ControlRequests::default()),
+            cancel: cancel.clone(),
+            connection: Mutex::new(cancel.child_token()),
+        })
+    };
+
+    let stale = make_live("dev-old");
+    let current = make_live("dev-new");
+    let (tx2, mut rx2) = mpsc::channel(16);
+    {
+        let mut state = runtime.inner.state();
+        state.live = Some(current);
+        state.connected = true;
+        runtime.inner.link_up.send_replace(true);
+        link.set(Some(tx2));
+    }
+
+    runtime.on_lost(&stale).await;
+    assert!(runtime.inner.state().connected, "stale leg on_lost must not drop active leg connected state");
+    assert!(*runtime.inner.link_up.borrow(), "stale leg on_lost must not drop active leg link_up");
+
+    runtime.on_client_open(&stale, "stale-phone", CRED).await;
+    assert!(runtime.inner.state().table.generation_of("stale-phone").is_none(), "stale leg must not open client on active leg");
+    assert!(rx2.try_recv().is_err(), "stale leg must not send challenge onto active leg's link");
+    runtime.close().await;
+}

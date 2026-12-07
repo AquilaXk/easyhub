@@ -83,17 +83,16 @@ impl AccessSettings {
         easyhub_js::slice_utf16(&(self.default_name)(), MAX_REMOTE_PC_NAME_LENGTH)
     }
 
+    /// Conservative fallback used only for UI/display paths before any lane read has succeeded:
+    /// assumes remote access is off and disabled so an unread disk state can never appear active.
     pub fn fallback_snapshot(&self) -> SettingsSnapshot {
         let name = self.default_name();
-        SettingsSnapshot {
-            view: SettingsView { enabled: self.migrated_activation, name: name.clone(), default_name: name },
-            disabled: false,
-            aliases: BTreeMap::new(),
-        }
+        SettingsSnapshot { view: SettingsView { enabled: false, name: name.clone(), default_name: name }, disabled: true, aliases: BTreeMap::new() }
     }
 
     /// The last coherent snapshot observed on a lane, or [`Self::fallback_snapshot`] before any lane
-    /// read/write has run.
+    /// read/write has run. Restricted to UI/display and synchronous hold paths; control boundaries
+    /// must read through the durability lane and fail closed on error.
     pub fn cached_snapshot(&self) -> SettingsSnapshot {
         let cached = self.writes.lock().unwrap_or_else(PoisonError::into_inner).clone();
         cached.unwrap_or_else(|| self.fallback_snapshot())
@@ -270,9 +269,13 @@ mod tests {
         let settings = AccessSettings::new(dir.path(), Arc::new(|| "HOST".to_owned()));
         let lane = &easyhub_fsio::Unlaned;
 
-        // Before any lane read/write, cached_snapshot falls back cleanly.
+        // Before any lane read/write, cached_snapshot falls back conservatively (off and disabled),
+        // even for a migrated install whose disk settings have not been read yet.
         let initial = settings.cached_snapshot();
-        assert!(!initial.view.enabled && !initial.disabled && initial.view.name == "HOST" && initial.aliases.is_empty());
+        assert!(!initial.view.enabled && initial.disabled && initial.view.name == "HOST" && initial.aliases.is_empty());
+        let migrated = AccessSettings::new(dir.path(), Arc::new(|| "HOST".to_owned())).with_migrated_activation(true);
+        let migrated_fallback = migrated.cached_snapshot();
+        assert!(!migrated_fallback.view.enabled && migrated_fallback.disabled);
 
         // Activation updates the cached snapshot under the write lock without deadlocking.
         settings.activate(lane).unwrap();

@@ -1005,3 +1005,29 @@ async fn a_second_owner_keeps_the_code_served_until_it_too_closes() {
     rt.connection_closed(b.id);
     assert_eq!(frames(&seen), ["pair-code-request", "pair-code-request", "pair-code-clear"]);
 }
+
+#[tokio::test]
+async fn ensure_takes_hold_synchronously_before_release_even_when_durability_lane_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, seen) = pair_runtime(dir.path());
+    let owner = owner_of(1);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Hold `DurabilityIo` full so any `.await` on the durability lane before taking the hold would
+    // yield `Poll::Pending` and let a concurrent `release` run ahead of `ensure`.
+    let held = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::DurabilityIo);
+    let mut ensure = Box::pin(rt.pair_code_after("ensure", Some(owner.clone()), startup_of(rx)));
+    assert!(futures::poll!(ensure.as_mut()).is_pending(), "startup is suspended");
+    assert_eq!(frames(&seen), ["pair-code-request"], "hold must be taken synchronously before any await");
+    rt.pair_code_after("release", Some(owner.clone()), async { Err(easyhub_remote::access::runtime::RemoteError::Failed("startup ran".into())) })
+        .await
+        .unwrap();
+    assert_eq!(frames(&seen), ["pair-code-request", "pair-code-clear"], "release must clear the hold already taken by ensure");
+    drop(held);
+    tx.send(Ok(())).unwrap();
+    ensure.await.unwrap();
+    assert_eq!(
+        frames(&seen),
+        ["pair-code-request", "pair-code-clear"],
+        "completing startup after release must not create a stale hold or second pair-code-request"
+    );
+}
