@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_BACKOFF, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, InboundChannelEvent, InboundEventSink,
     MAX_CHANNEL_BACKOFF, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client, classify_channel_send_error, read_bounded_response,
-    validate_http_base_url, wait_backoff_or_cancel,
+    validate_http_base_url_with, wait_backoff_or_cancel,
 };
 
 // WHY: Telegram Bot API caps plain sendMessage text at 4096 UTF-16 code units.
@@ -32,6 +32,8 @@ pub struct TelegramConfig {
     pub poll_interval: Duration,
     pub poll_timeout_secs: u64,
     pub allowed_chat_ids: Vec<String>,
+    /// Explicit test-only opt-in permitting plaintext loopback `http` Bot API URLs.
+    pub allow_insecure_loopback: bool,
 }
 
 impl std::fmt::Debug for TelegramConfig {
@@ -43,6 +45,7 @@ impl std::fmt::Debug for TelegramConfig {
             .field("poll_interval", &self.poll_interval)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
             .field("allowed_chat_ids", &self.allowed_chat_ids)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
             .finish()
     }
 }
@@ -56,6 +59,7 @@ impl TelegramConfig {
             poll_interval: Duration::from_millis(250),
             poll_timeout_secs: TELEGRAM_POLL_TIMEOUT_SECS,
             allowed_chat_ids: Vec::new(),
+            allow_insecure_loopback: false,
         }
     }
 
@@ -67,7 +71,11 @@ impl TelegramConfig {
         if self.http_timeout.is_zero() || self.poll_interval.is_zero() {
             return Err(ChannelError::InvalidConfig("telegram timeouts and poll_interval must be non-zero"));
         }
-        validate_http_base_url(&self.api_base_url, "telegram api_base_url must use http:// or https://")?;
+        validate_http_base_url_with(
+            &self.api_base_url,
+            self.allow_insecure_loopback,
+            "telegram api_base_url must use https (or http loopback when allow_insecure_loopback is enabled)",
+        )?;
         Ok(())
     }
 }
@@ -407,6 +415,7 @@ mod tests {
         let (base_url, server_handle) = start_mock_telegram().await;
         let mut cfg = TelegramConfig::new("123456:TEST_TOKEN");
         cfg.api_base_url = base_url;
+        cfg.allow_insecure_loopback = true;
         let channel = TelegramOutboundChannel::new(cfg).unwrap();
 
         // Stopped channel fails with ChannelUnavailable (retry budget untouched).
@@ -510,6 +519,7 @@ mod tests {
         // Empty allowlist must fail closed and drop everything.
         let mut cfg_empty = TelegramConfig::new("123456:TEST_TOKEN");
         cfg_empty.api_base_url = format!("http://{addr}");
+        cfg_empty.allow_insecure_loopback = true;
         cfg_empty.poll_interval = Duration::from_millis(10);
         cfg_empty.poll_timeout_secs = 0;
         let sink_empty = Arc::new(CollectingSink(Mutex::default(), tokio::sync::Notify::new()));
@@ -519,9 +529,19 @@ mod tests {
         ch_empty.stop(Duration::from_secs(2)).await.unwrap();
         assert!(sink_empty.0.lock().unwrap().is_empty(), "empty allowlist must fail closed");
 
+        // Non-loopback or non-opted-in http api_base_url must fail closed.
+        let mut cfg_no_loopback = TelegramConfig::new("123456:TEST_TOKEN");
+        cfg_no_loopback.api_base_url = format!("http://{addr}");
+        assert!(matches!(cfg_no_loopback.validate(), Err(ChannelError::InvalidConfig(_))));
+        let mut cfg_remote_http = TelegramConfig::new("123456:TEST_TOKEN");
+        cfg_remote_http.api_base_url = "http://api.telegram.org".to_owned();
+        cfg_remote_http.allow_insecure_loopback = true;
+        assert!(matches!(cfg_remote_http.validate(), Err(ChannelError::InvalidConfig(_))));
+
         // Allowlist ["1001"] delivers ONLY "hello allowed" + "follow up" while advancing offset 13 -> 16.
         let mut cfg = TelegramConfig::new("123456:TEST_TOKEN");
         cfg.api_base_url = format!("http://{addr}");
+        cfg.allow_insecure_loopback = true;
         cfg.poll_interval = Duration::from_millis(10);
         cfg.poll_timeout_secs = 0;
         cfg.allowed_chat_ids = vec!["1001".to_owned()];

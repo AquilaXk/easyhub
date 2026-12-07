@@ -1856,14 +1856,20 @@ async fn durable_context_compaction_rescues_active_blocks_drops_superseded_and_r
     assert!(durable_texts[1].contains("active-delta"));
     assert!(!durable_texts.iter().any(|t| t.contains("Superseded delta")));
 
-    // 2. Full Run compaction pass rescues durable blocks and resets leading prefix cleanly without PrefixMutation.
-    struct FixedDurableSource;
+    // 2. Full Run compaction pass rescues durable blocks, sets durable_history_start = 0, and ensures
+    // post-compaction goal changes/clears emit AFTER rescued blocks so newer state always wins.
+    let dynamic_goal: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(Some("Finish compaction cleanly".into())));
+    let dynamic_summary: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new("Post-compaction fresh state".into()));
+    struct DynamicDurableSource {
+        goal: Arc<std::sync::Mutex<Option<String>>>,
+        summary: Arc<std::sync::Mutex<String>>,
+    }
     #[async_trait]
-    impl DurableContextSource for FixedDurableSource {
+    impl DurableContextSource for DynamicDurableSource {
         async fn collect(&self) -> DurableContextInput {
             DurableContextInput {
-                active_goal_objective: Some("Finish compaction cleanly".into()),
-                summary_text: Some("Post-compaction fresh state".into()),
+                active_goal_objective: self.goal.lock().unwrap().clone(),
+                summary_text: Some(self.summary.lock().unwrap().clone()),
                 ..DurableContextInput::default()
             }
         }
@@ -1900,7 +1906,7 @@ async fn durable_context_compaction_rescues_active_blocks_drops_superseded_and_r
 
     let mut cfg = config();
     cfg.durable_context_enabled = true;
-    cfg.durable_context_source = Some(Arc::new(FixedDurableSource));
+    cfg.durable_context_source = Some(Arc::new(DynamicDurableSource { goal: Arc::clone(&dynamic_goal), summary: Arc::clone(&dynamic_summary) }));
     cfg.compact = Some(compact_settings);
 
     let filler = "details ".repeat(1_600);
@@ -1916,12 +1922,12 @@ async fn durable_context_compaction_rescues_active_blocks_drops_superseded_and_r
         ),
         AgentMessage::sourced(
             Source::DurableContext,
-            "<durable_context_data>\n## Conversation summary so far\nKept pre-compact baseline\n</durable_context_data>",
+            "<durable_context_data>\n<active_goal>\nOld rescued goal\n</active_goal>\n\n## Conversation summary so far\nKept pre-compact baseline\n</durable_context_data>",
         ),
         AgentMessage::assistant(format!("Old reply {filler}"), Vec::new()),
         AgentMessage::user("Final question"),
     ];
-    let out = finish(h.run(cfg, vec![], run_msgs)).await;
+    let out = finish(h.run(cfg.clone(), vec![], run_msgs)).await;
     assert!(out.carry.guard_events.is_empty(), "compaction + re-freeze must NOT emit unexpected prefix breaks: {:?}", out.carry.guard_events);
     let kept_durable: Vec<String> = out.transcript.iter().filter(|m| m.source == Some(Source::DurableContext)).map(AgentMessage::text).collect();
     assert!(kept_durable.iter().any(|t| t.contains("Kept pre-compact baseline")), "compacted transcript must keep rescued refresh: {kept_durable:?}");
@@ -1929,4 +1935,53 @@ async fn durable_context_compaction_rescues_active_blocks_drops_superseded_and_r
     let req_wire = h.provider.requests()[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
     assert!(req_wire.contains(DATA_BLOCK_OPEN));
     assert!(req_wire.contains("Post-compaction fresh state"));
+
+    // 3. Regression: Simulate post-compaction Run restart (is_rewrite_intent + rescued durable block in history +
+    // stale saved carry fields), then clear <active_goal>: trailing refresh MUST follow the rescued block
+    // so newer cleared state overrides the rescued stale goal, and cleared carry keys are listed for unset.
+    let stale_saved = serde_json::json!({
+        "durableContextSnapshot": { "content": "<durable_context_data/>", "sectionDigests": {} },
+        "durableContextPrefix": { "authorityContract": "old", "leadingAnchor": "old", "contractInTail": false },
+        "durableContextHistoryStart": 99
+    });
+    let stale_carry = RunCarry::from_saved(stale_saved.as_object().unwrap());
+    *dynamic_goal.lock().unwrap() = None;
+    *dynamic_summary.lock().unwrap() = "Post-compaction goal cleared".into();
+
+    let mut cfg_restart = cfg.clone();
+    cfg_restart.compact = None;
+    cfg_restart.cache_break_intent = Some("manual_compaction".into());
+    let h_restart = Harness::new(vec![turn(vec![text("Goal cleared confirmed."), done(StopReason::EndTurn)])]);
+    let rescued_msgs = vec![
+        AgentMessage::sourced(
+            Source::DurableContext,
+            "<durable_context_data>\n<active_goal>\nStale rescued goal\n</active_goal>\n\n## Conversation summary so far\nRescued before restart\n</durable_context_data>",
+        ),
+        AgentMessage::user("Continue after compaction"),
+    ];
+    let out_restart = finish(Run::new(
+        h_restart.run_env(),
+        h_restart.cancel.clone(),
+        h_restart.provider.clone(),
+        ToolSet::new(Vec::new()),
+        h_restart.tool_env(),
+        cfg_restart,
+        rescued_msgs,
+        stale_carry,
+    ))
+    .await;
+    let restart_wire = h_restart.provider.requests()[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
+    let rescued_pos = restart_wire.rfind("Stale rescued goal").expect("rescued block present");
+    let cleared_pos = restart_wire.rfind("Post-compaction goal cleared").expect("trailing cleared block present");
+    assert!(cleared_pos > rescued_pos, "newer cleared state MUST appear AFTER rescued block so it wins under later-block-wins: {restart_wire}");
+    let last_block = restart_wire[cleared_pos..].to_owned();
+    assert!(!last_block.contains("<active_goal>"), "trailing cleared block must omit <active_goal>: {last_block}");
+    assert!(!out_restart.carry.to_saved().contains_key("durableContextHistoryStart") || out_restart.carry.durable_history_start == 0);
+
+    // Cleared RunCarry returns all 3 durableContext* header keys for explicit HeaderChange unset.
+    let empty_carry = RunCarry::default();
+    let unset = empty_carry.cleared_saved_keys();
+    assert!(unset.iter().any(|k| k == "durableContextSnapshot"));
+    assert!(unset.iter().any(|k| k == "durableContextPrefix"));
+    assert!(unset.iter().any(|k| k == "durableContextHistoryStart"));
 }

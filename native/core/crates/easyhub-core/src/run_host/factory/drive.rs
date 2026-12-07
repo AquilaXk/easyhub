@@ -1218,7 +1218,7 @@ async fn drive(
             }
             // The turn's result as its owner gets it, whether or not its last reply has text: what the stored readers return.
             // A turn that did not finish leaves none, so they fall back to its rows.
-            let mut unset = Vec::new();
+            let mut unset = carry.cleared_saved_keys();
             match &result {
                 Ok(output) => {
                     let report = output.response.report_content.as_deref().unwrap_or(&output.response.content);

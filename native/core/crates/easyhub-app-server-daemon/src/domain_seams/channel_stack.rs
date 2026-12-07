@@ -213,9 +213,9 @@ impl HostOutboundServices {
 
 #[async_trait]
 impl OutboundServices for HostOutboundServices {
-    async fn sync(&self, _reload: bool) -> Result<(), String> {
+    async fn sync(&self, _reload: bool, epoch: &tokio_util::sync::CancellationToken) -> Result<(), String> {
         let cfg = OutboundChannelsConfig::from_channels_section(self.config.get("channels").as_ref(), &*self.env);
-        self.manager.sync(&cfg, Some(self.sink.clone())).await
+        self.manager.sync_with_epoch(epoch, &cfg, Some(self.sink.clone())).await
     }
 
     async fn stop(&self) {

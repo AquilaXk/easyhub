@@ -42,6 +42,12 @@ pub const DEFAULT_CHANNEL_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 // WHY: Initial transient reconnect delay for polling / WebSocket loops before exponential backoff.
 pub const DEFAULT_CHANNEL_BACKOFF: Duration = Duration::from_millis(250);
 
+// WHY: Minimum delay after protocol-requested reconnects (disconnect / Op 7 / Op 9) to prevent zero-delay spin loops.
+pub const MIN_CHANNEL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
+
+// WHY: Bounds WebSocket Close frame writes so broken sockets cannot stall shutdown to StopTimeout.
+pub const CHANNEL_WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+
 // WHY: Bounds exponential reconnect backoff ceiling to 30s so channels recover quickly after outages.
 pub const MAX_CHANNEL_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -317,17 +323,22 @@ pub async fn deliver_outbox_row(channel: &dyn OutboundChannel, row: &mut OutboxR
     }
 }
 
-/// Validates that an untrimmed channel API base URL parses as `http://` or `https://` with a host,
-/// without whitespace, control characters, query strings, or fragments.
-pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result<(), ChannelError> {
+/// Validates that an untrimmed channel API base URL parses as `https` (or `http` ONLY when
+/// `allow_insecure_loopback` is true and the host is a loopback address), with a host and without
+/// whitespace, control characters, userinfo, query strings, or fragments.
+pub(crate) fn validate_http_base_url_with(url: &str, allow_insecure_loopback: bool, err_msg: &'static str) -> Result<(), ChannelError> {
     if url.is_empty() || url.chars().any(char::is_whitespace) || has_control_chars(url) {
         return Err(ChannelError::InvalidConfig(err_msg));
     }
     let parsed = reqwest::Url::parse(url).map_err(|_| ChannelError::InvalidConfig(err_msg))?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() || parsed.query().is_some() || parsed.fragment().is_some() {
+    if !parsed.has_host() || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(ChannelError::InvalidConfig(err_msg));
     }
-    Ok(())
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_insecure_loopback && parsed.host_str().is_some_and(is_loopback_host) => Ok(()),
+        _ => Err(ChannelError::InvalidConfig(err_msg)),
+    }
 }
 
 pub(crate) fn is_loopback_host(host: &str) -> bool {
@@ -361,13 +372,49 @@ pub(crate) fn channel_ws_config() -> tokio_tungstenite::tungstenite::protocol::W
         .max_frame_size(Some(MAX_CHANNEL_WS_FRAME_BYTES))
 }
 
-pub(crate) async fn wait_backoff_or_cancel(cancel: &CancellationToken, backoff: &mut Duration, max_backoff: Duration) -> bool {
-    let delay = (*backoff).max(Duration::from_millis(1)).min(max_backoff);
-    *backoff = delay.saturating_mul(2).min(max_backoff);
+pub(crate) type ChannelWsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub(crate) async fn connect_channel_ws(cancel: &CancellationToken, url: &str, handshake_timeout: Duration) -> Result<Option<ChannelWsStream>, String> {
     tokio::select! {
-        () = cancel.cancelled() => false,
-        () = easyhub_rt::time::sleep(delay) => true,
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        res = easyhub_rt::time::timeout(
+            handshake_timeout,
+            tokio_tungstenite::connect_async_with_config(url, Some(channel_ws_config()), false),
+        ) => match res {
+            Ok(Ok((stream, _))) => Ok(Some(stream)),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!("WebSocket handshake timed out after {}ms", handshake_timeout.as_millis())),
+        },
     }
+}
+
+pub(crate) async fn send_ws_msg_bounded<S, E>(write: &mut S, msg: tokio_tungstenite::tungstenite::Message, timeout: Duration) -> bool
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = E> + Unpin,
+{
+    matches!(easyhub_rt::time::timeout(timeout, futures::SinkExt::send(write, msg)).await, Ok(Ok(())))
+}
+
+pub(crate) async fn send_ws_close_bounded<S, E>(write: &mut S)
+where
+    S: futures::Sink<tokio_tungstenite::tungstenite::Message, Error = E> + Unpin,
+{
+    let _ = send_ws_msg_bounded(write, tokio_tungstenite::tungstenite::Message::Close(None), CHANNEL_WS_CLOSE_TIMEOUT).await;
+}
+
+pub(crate) async fn sleep_backoff_or_cancel(cancel: &CancellationToken, delay: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        () = easyhub_rt::time::sleep(delay.max(Duration::from_millis(1))) => true,
+    }
+}
+
+pub(crate) async fn wait_backoff_or_cancel(cancel: &CancellationToken, backoff: &mut Duration, max_backoff: Duration) -> bool {
+    let delay = (*backoff).max(MIN_CHANNEL_RECONNECT_BACKOFF).min(max_backoff);
+    *backoff = delay.saturating_mul(2).min(max_backoff);
+    sleep_backoff_or_cancel(cancel, delay).await
 }
 
 /// Classifies a `reqwest` send failure: builder/non-transport request errors reflect invalid
@@ -679,10 +726,14 @@ mod tests {
             "https://",
             "https://api.example.com?q=1",
             "https://api.example.com#frag",
+            "https://user:pass@api.example.com",
         ] {
-            assert!(matches!(validate_http_base_url(bad, "bad url"), Err(ChannelError::InvalidConfig(_))), "expected rejection for {bad:?}");
+            assert!(matches!(validate_http_base_url_with(bad, true, "bad url"), Err(ChannelError::InvalidConfig(_))), "expected rejection for {bad:?}");
         }
-        assert!(validate_http_base_url("https://api.example.com/v1", "bad url").is_ok());
+        assert!(validate_http_base_url_with("https://api.example.com/v1", false, "bad url").is_ok());
+        assert!(validate_http_base_url_with("http://127.0.0.1:8080", false, "bad url").is_err(), "insecure loopback http must fail without opt-in");
+        assert!(validate_http_base_url_with("http://127.0.0.1:8080", true, "bad url").is_ok(), "explicit loopback opt-in allows localhost http");
+        assert!(validate_http_base_url_with("http://remote.example.com/v1", true, "bad url").is_err(), "non-loopback http must ALWAYS fail closed");
         assert!(!validate_ws_url_with("wss://example.com/path with space", false));
         let loopback_ws = format!("{}://{}:9000/socket", "ws", "127.0.0.1");
         assert!(!validate_ws_url_with(&loopback_ws, false), "insecure loopback ws must stay disabled by default");

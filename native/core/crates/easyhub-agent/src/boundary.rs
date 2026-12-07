@@ -735,7 +735,7 @@ impl Run {
                 self.durable_planner = crate::durable_context::DurableContextPlanner::new();
                 self.carry.durable_prefix = None;
                 self.carry.durable_snapshot = None;
-                self.carry.durable_history_start = self.messages.len();
+                self.carry.durable_history_start = 0;
             }
         }
         // The rewritten transcript is a cold point whether or not the prompt moved: the run's tools are frozen anew for it.
@@ -805,7 +805,7 @@ impl Run {
         self.durable_planner = crate::durable_context::DurableContextPlanner::new();
         self.carry.durable_prefix = None;
         self.carry.durable_snapshot = None;
-        self.carry.durable_history_start = self.messages.len();
+        self.carry.durable_history_start = 0;
     }
 
     /// The store's history replaces the run's transcript, which a rewrite this run did not make retired: what the old
@@ -834,7 +834,7 @@ impl Run {
         self.durable_planner = crate::durable_context::DurableContextPlanner::new();
         self.carry.durable_prefix = None;
         self.carry.durable_snapshot = None;
-        self.carry.durable_history_start = self.messages.len();
+        self.carry.durable_history_start = 0;
     }
 
     /// The history the next request carries is one the run rewrote, or took from another writer that rewrote it: the send is

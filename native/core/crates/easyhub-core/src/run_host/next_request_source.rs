@@ -220,13 +220,7 @@ impl NextMainRequest for NextRequestSource {
         let Some((directory, parts)) = self.bound.get() else {
             return Ok(());
         };
-        let Some(directory) = directory.upgrade() else {
-            return Ok(());
-        };
-        let Some(handle) = directory.handle(thread) else {
-            return Ok(());
-        };
-        let header = handle.live_header().header();
+        let header = directory.upgrade().and_then(|dir| dir.handle(thread)).map(|handle| handle.live_header().header()).unwrap_or_default();
         if let Some(pii) = parts.pii_redaction(thread, &header).filter(|cfg| cfg.enabled) {
             let redactor = easyhub_agent::compact::pii::PiiRedactor::new(pii).map_err(|err| format!("Opt-in PII redaction failed closed: {err}"))?;
             redactor.redact_wire_messages(&mut request.messages).map_err(|err| format!("Opt-in PII redaction failed closed: {err}"))?;

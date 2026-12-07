@@ -304,6 +304,9 @@ pub(crate) fn committed_header(facts: &CommitFacts, header: &Header, appended: &
         // rewritten history) rebuilds the system text from current sources (`surface_host` `fold_prompt`).
         working.insert("promptFoldPending".into(), json!(true));
         working.insert("compactionFoldPending".into(), json!(true));
+        working.shift_remove("durableContextSnapshot");
+        working.shift_remove("durableContextPrefix");
+        working.shift_remove("durableContextHistoryStart");
         // The compacted history no longer holds the late-tool announcements nor the settings notices.
         let _ = rearm_late_deferred_tools(&mut working, facts.now as i64);
         rearm_prompt_settings_notice(&mut working);

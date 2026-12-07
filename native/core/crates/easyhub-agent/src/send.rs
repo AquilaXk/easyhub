@@ -437,7 +437,9 @@ impl Run {
                 leading_anchor: plan.leading_anchor.as_ref().map(|b| b.content.clone()),
                 contract_in_tail: false,
             });
-            self.carry.durable_history_start = self.messages.len();
+            let first_durable =
+                self.messages.iter().enumerate().find(|(i, m)| *i >= start && m.source == Some(crate::message::Source::DurableContext)).map(|(i, _)| i);
+            self.carry.durable_history_start = first_durable.unwrap_or(self.messages.len());
         }
         self.carry.durable_snapshot = self.durable_planner.snapshot().cloned();
 

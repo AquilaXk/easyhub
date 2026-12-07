@@ -6,15 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_BACKOFF, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, InboundChannelEvent, InboundEventSink,
-    MAX_CHANNEL_BACKOFF, MAX_CHANNEL_WS_FRAME_BYTES, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client, channel_ws_config,
-    classify_channel_send_error, read_bounded_response, validate_http_base_url, validate_ws_url_with, wait_backoff_or_cancel,
+    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, InboundChannelEvent, InboundEventSink, MAX_CHANNEL_BACKOFF,
+    MAX_CHANNEL_WS_FRAME_BYTES, MIN_CHANNEL_RECONNECT_BACKOFF, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
+    classify_channel_send_error, connect_channel_ws, read_bounded_response, send_ws_close_bounded, send_ws_msg_bounded, validate_http_base_url_with,
+    validate_ws_url_with, wait_backoff_or_cancel,
 };
 
 // WHY: Bounds 429 Retry-After waits inline on outbound workers to 15 seconds.
@@ -74,7 +75,11 @@ impl SlackConfig {
         if self.http_timeout.is_zero() || self.heartbeat_interval.is_zero() {
             return Err(ChannelError::InvalidConfig("slack timeouts and heartbeat_interval must be non-zero"));
         }
-        validate_http_base_url(&self.api_base_url, "slack api_base_url must use http:// or https://")?;
+        validate_http_base_url_with(
+            &self.api_base_url,
+            self.allow_insecure_loopback,
+            "slack api_base_url must use https (or http loopback when allow_insecure_loopback is enabled)",
+        )?;
         Ok(())
     }
 }
@@ -198,6 +203,7 @@ struct SlackLoopParams {
     client: reqwest::Client,
     api_base_url: String,
     app_token: String,
+    http_timeout: Duration,
     allow_insecure_loopback: bool,
     allowed_channel_ids: Vec<String>,
     socket_url: Arc<Mutex<Option<String>>>,
@@ -207,7 +213,7 @@ struct SlackLoopParams {
 
 async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParams) {
     let mut next_url = Some(params.initial_url);
-    let mut backoff = DEFAULT_CHANNEL_BACKOFF;
+    let mut backoff = MIN_CHANNEL_RECONNECT_BACKOFF;
 
     loop {
         if cancel.is_cancelled() {
@@ -236,12 +242,9 @@ async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParam
             }
         };
 
-        let connected = tokio::select! {
-            () = cancel.cancelled() => break,
-            res = tokio_tungstenite::connect_async_with_config(&ws_url, Some(channel_ws_config()), false) => res,
-        };
-        let (ws_stream, _) = match connected {
-            Ok(pair) => pair,
+        let ws_stream = match connect_channel_ws(&cancel, &ws_url, params.http_timeout).await {
+            Ok(Some(stream)) => stream,
+            Ok(None) => break,
             Err(err) => {
                 tracing::debug!(channel = "slack", error = %err, "Socket Mode connect failed; backing off");
                 if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
@@ -251,12 +254,12 @@ async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParam
             }
         };
 
+        let round_started = easyhub_rt::time::Instant::now();
         let (mut write, mut read) = ws_stream.split();
-        let mut disconnect_requested = false;
         loop {
             let next_msg = tokio::select! {
                 () = cancel.cancelled() => {
-                    let _ = write.send(WsMessage::Close(None)).await;
+                    send_ws_close_bounded(&mut write).await;
                     return;
                 }
                 msg = read.next() => msg,
@@ -267,7 +270,7 @@ async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParam
             match frame {
                 WsMessage::Text(txt) => {
                     if txt.len() > MAX_CHANNEL_WS_FRAME_BYTES {
-                        let _ = write.send(WsMessage::Close(None)).await;
+                        send_ws_close_bounded(&mut write).await;
                         break;
                     }
                     let Ok(payload) = serde_json::from_str::<Value>(&txt) else {
@@ -275,17 +278,22 @@ async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParam
                     };
                     if let Some(envelope_id) = payload.get("envelope_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         let ack = json!({ "envelope_id": envelope_id }).to_string();
-                        if write.send(WsMessage::Text(ack.into())).await.is_err() {
+                        let sent = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                send_ws_close_bounded(&mut write).await;
+                                return;
+                            }
+                            ok = send_ws_msg_bounded(&mut write, WsMessage::Text(ack.into()), params.http_timeout) => ok,
+                        };
+                        if !sent {
                             break;
                         }
                     }
                     match payload.get("type").and_then(Value::as_str) {
-                        Some("hello") => {
-                            backoff = DEFAULT_CHANNEL_BACKOFF;
-                        }
+                        Some("hello") => {}
                         Some("disconnect") => {
-                            disconnect_requested = true;
-                            let _ = write.send(WsMessage::Close(None)).await;
+                            send_ws_close_bounded(&mut write).await;
                             break;
                         }
                         Some("events_api") => {
@@ -299,7 +307,15 @@ async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParam
                     }
                 }
                 WsMessage::Ping(data) => {
-                    if write.send(WsMessage::Pong(data)).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            send_ws_close_bounded(&mut write).await;
+                            return;
+                        }
+                        ok = send_ws_msg_bounded(&mut write, WsMessage::Pong(data), params.http_timeout) => ok,
+                    };
+                    if !sent {
                         break;
                     }
                 }
@@ -311,9 +327,10 @@ async fn run_slack_socket_loop(cancel: CancellationToken, params: SlackLoopParam
         if cancel.is_cancelled() {
             break;
         }
-        if disconnect_requested {
-            backoff = DEFAULT_CHANNEL_BACKOFF;
-        } else if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
+        if round_started.elapsed() >= Duration::from_secs(5) {
+            backoff = MIN_CHANNEL_RECONNECT_BACKOFF;
+        }
+        if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
             break;
         }
     }
@@ -342,6 +359,7 @@ impl OutboundChannel for SlackOutboundChannel {
             client: self.client.clone(),
             api_base_url: self.config.api_base_url.clone(),
             app_token: self.config.app_token.clone(),
+            http_timeout: self.config.http_timeout,
             allow_insecure_loopback: self.config.allow_insecure_loopback,
             allowed_channel_ids: self.config.allowed_channel_ids.clone(),
             socket_url: Arc::clone(&self.socket_url),
@@ -419,6 +437,7 @@ impl OutboundChannel for SlackOutboundChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::SinkExt;
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper::server::conn::http1;
@@ -471,6 +490,7 @@ mod tests {
         let (base_url, server_handle) = start_mock_slack().await;
         let mut cfg = SlackConfig::new("xoxb-test", "xapp-test");
         cfg.api_base_url = base_url;
+        cfg.allow_insecure_loopback = true;
         let channel = SlackOutboundChannel::new(cfg).unwrap();
 
         channel.start().await.expect("start");
@@ -556,6 +576,7 @@ mod tests {
 
         let mut cfg = SlackConfig::new("xoxb-test", "xapp-test");
         cfg.api_base_url = format!("http://{addr}");
+        cfg.allow_insecure_loopback = true;
         let channel = Arc::new(SlackOutboundChannel::new(cfg).unwrap());
 
         // Concurrent start() calls must not leak a duplicate worker.
@@ -613,6 +634,7 @@ mod tests {
         });
         let mut slow_cfg = SlackConfig::new("xoxb-test", "xapp-test");
         slow_cfg.api_base_url = format!("http://{slow_addr}");
+        slow_cfg.allow_insecure_loopback = true;
         let race_channel = Arc::new(SlackOutboundChannel::new(slow_cfg).unwrap());
         let start_chan = Arc::clone(&race_channel);
         let start_task = tokio::spawn(async move { start_chan.start().await });
@@ -785,5 +807,144 @@ mod tests {
         assert_eq!(events[0].text, "ping 1");
         assert_eq!(events[0].thread_ts.as_deref(), Some("100.0"));
         assert_eq!(events[1].text, "ping 2");
+    }
+
+    #[tokio::test]
+    async fn slack_bounds_hung_ws_handshake_close_and_enforces_nonzero_disconnect_backoff() {
+        // 1. Hung WebSocket handshake stops cleanly within short budget (no 4s StopTimeout).
+        let hung_ws = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let hung_ws_addr = hung_ws.local_addr().expect("addr");
+        let (ws_accepted_tx, ws_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let hung_ws_task = tokio::spawn(async move {
+            let mut tx = Some(ws_accepted_tx);
+            loop {
+                let Ok((_stream, _)) = hung_ws.accept().await else {
+                    break;
+                };
+                if let Some(t) = tx.take() {
+                    let _ = t.send(());
+                }
+                // Hold TCP socket open without completing HTTP Upgrade.
+                easyhub_rt::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let ws_hung_url = format!("{}://{hung_ws_addr}/socket", "ws");
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let url_clone = ws_hung_url.clone();
+        let http_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let url_inner = url_clone.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let body = json!({ "ok": true, "url": url_inner }).to_string();
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut cfg = SlackConfig::new("xoxb-test", "xapp-test");
+        cfg.api_base_url = format!("http://{http_addr}");
+        cfg.http_timeout = Duration::from_millis(120);
+        cfg.allow_insecure_loopback = true;
+        let ch = SlackOutboundChannel::new(cfg).unwrap();
+        ch.start().await.expect("start");
+        ws_accepted_rx.await.expect("WS TCP connected");
+        ch.stop(Duration::from_millis(500)).await.expect("hung WS handshake must cancel promptly within 500ms");
+        hung_ws_task.abort();
+        http_task.abort();
+
+        // 2. Repeated immediate `disconnect` frames must enforce non-zero bounded backoff (no spin loop).
+        let spin_ws = TcpListener::bind("127.0.0.1:0").await.expect("bind spin ws");
+        let spin_ws_addr = spin_ws.local_addr().expect("addr");
+        let times: Arc<Mutex<Vec<easyhub_rt::time::Instant>>> = Arc::default();
+        let times_ref = Arc::clone(&times);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_srv = Arc::clone(&notify);
+        let spin_ws_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((stream, _)) = spin_ws.accept().await else {
+                    break;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    break;
+                };
+                times_ref.lock().unwrap().push(easyhub_rt::time::Instant::now());
+                notify_srv.notify_waiters();
+                let _ = ws.send(WsMessage::Text(json!({ "type": "hello", "num_connections": 1 }).to_string().into())).await;
+                let _ = ws.send(WsMessage::Text(json!({ "type": "disconnect", "reason": "warning" }).to_string().into())).await;
+                let _ = ws.close(None).await;
+            }
+        });
+
+        let spin_ws_url = format!("{}://{spin_ws_addr}/socket", "ws");
+        let spin_http = TcpListener::bind("127.0.0.1:0").await.expect("bind spin http");
+        let spin_http_addr = spin_http.local_addr().expect("addr");
+        let spin_url_clone = spin_ws_url.clone();
+        let spin_http_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((stream, _)) = spin_http.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let u = spin_url_clone.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let body = json!({ "ok": true, "url": u }).to_string();
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut spin_cfg = SlackConfig::new("xoxb-test", "xapp-test");
+        spin_cfg.api_base_url = format!("http://{spin_http_addr}");
+        spin_cfg.http_timeout = Duration::from_secs(2);
+        spin_cfg.allow_insecure_loopback = true;
+        let spin_ch = SlackOutboundChannel::new(spin_cfg).unwrap();
+        spin_ch.start().await.expect("start");
+        easyhub_rt::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if times.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("expected 3 socket connections");
+        spin_ch.stop(Duration::from_secs(1)).await.expect("stop");
+        spin_ws_task.abort();
+        spin_http_task.abort();
+
+        let stamps = times.lock().unwrap().clone();
+        let gap1 = stamps[1].duration_since(stamps[0]);
+        let gap2 = stamps[2].duration_since(stamps[1]);
+        assert!(gap1 >= Duration::from_millis(80), "first disconnect backoff must be >= ~100ms: {gap1:?}");
+        assert!(gap2 >= Duration::from_millis(160), "repeated rapid disconnect must double backoff: {gap2:?}");
     }
 }

@@ -163,9 +163,9 @@ impl ChannelRuntime {
         let _ = self.outbound.set(outbound);
     }
 
-    async fn sync_outbound(&self, reload: bool) -> Result<(), String> {
+    async fn sync_outbound(&self, reload: bool, epoch: &CancellationToken) -> Result<(), String> {
         if let Some(outbound) = self.outbound.get() {
-            outbound.sync(reload).await?;
+            outbound.sync(reload, epoch).await?;
         }
         Ok(())
     }
@@ -250,7 +250,7 @@ impl ChannelRuntime {
 
     async fn start_automation_under(&self, epoch: &CancellationToken) -> Result<(), String> {
         // A start a stop cut short has nothing left to do: the stop tears everything down.
-        self.start_gate.run(epoch, self.start_automation_turn()).await.unwrap_or(Ok(()))
+        self.start_gate.run(epoch, self.start_automation_turn(epoch)).await.unwrap_or(Ok(()))
     }
 
     /// Returns at once and starts the automation afterwards, when `active` (asked when the deferred
@@ -314,11 +314,11 @@ impl ChannelRuntime {
         self.scheduled_start_settled().await;
     }
 
-    async fn start_automation_turn(&self) -> Result<(), String> {
+    async fn start_automation_turn(&self, epoch: &CancellationToken) -> Result<(), String> {
         let running = self.state.lock().unwrap().automation_running;
         if running {
             self.services.sync(false).await?;
-            return self.sync_outbound(false).await;
+            return self.sync_outbound(false, epoch).await;
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -341,12 +341,12 @@ impl ChannelRuntime {
         self.state.lock().unwrap().automation_running = true;
         easyhub_rt::node_stderr!("easyhub: automation runtime up");
         self.services.sync(false).await?;
-        self.sync_outbound(false).await
+        self.sync_outbound(false, epoch).await
     }
 
     /// Activation after an automation-only start must not double-arm the scheduler; the
     /// webhook sync is idempotent.
-    async fn arm_automation(&self) -> Result<(), String> {
+    async fn arm_automation(&self, epoch: &CancellationToken) -> Result<(), String> {
         let already = self.state.lock().unwrap().automation_running;
         if !already {
             let rows = self.armed_schedules().await.map_err(|e| e.to_string())?;
@@ -356,10 +356,10 @@ impl ChannelRuntime {
         }
         self.services.sync(false).await?;
         self.state.lock().unwrap().automation_running = true;
-        self.sync_outbound(false).await
+        self.sync_outbound(false, epoch).await
     }
 
-    async fn activate_bridge(&self) -> Result<(), String> {
+    async fn activate_bridge(&self, epoch: &CancellationToken) -> Result<(), String> {
         self.state.lock().unwrap().bridge_connected = true;
         // Reached only on a not-connected -> connected transition (owned-start.mjs:53-57).
         if let Some(notify) = self.connected.get() {
@@ -374,10 +374,10 @@ impl ChannelRuntime {
                 return Ok(());
             }
         }
-        self.arm_automation().await
+        self.arm_automation(epoch).await
     }
 
-    async fn start_bridge_turn(&self) -> Result<(), String> {
+    async fn start_bridge_turn(&self, epoch: &CancellationToken) -> Result<(), String> {
         {
             let mut st = self.state.lock().unwrap();
             if st.bridge_connected || st.bridge_starting || !st.bridge_active {
@@ -389,7 +389,7 @@ impl ChannelRuntime {
         let mut flag = StartFlag { state: &self.state, finished: false };
         // A start error is non-fatal: it rolls back the connected state and degrades to
         // automation-only mode.
-        if let Err(error) = self.activate_bridge().await {
+        if let Err(error) = self.activate_bridge(epoch).await {
             easyhub_rt::node_stderr!("easyhub: bridge start failed (non-fatal): {error}");
             self.state.lock().unwrap().bridge_connected = false;
         }
@@ -425,7 +425,7 @@ impl ChannelRuntime {
             })
         };
         match live {
-            Some(live) => match epoch.run_until_cancelled(self.sync_after_reload(live)).await {
+            Some(live) => match epoch.run_until_cancelled(self.sync_after_reload(live, &epoch)).await {
                 None => Ok(()),
                 Some(result) => settle.with(result),
             },
@@ -453,13 +453,15 @@ impl ChannelRuntime {
         live
     }
 
-    async fn sync_after_reload(&self, live: bool) -> Result<(), String> {
+    async fn sync_after_reload(&self, live: bool, epoch: &CancellationToken) -> Result<(), String> {
         if live {
             self.services.sync(true).await?;
+            self.sync_outbound(true, epoch).await?;
         } else {
             self.services.stop().await;
+            self.stop_outbound().await;
         }
-        self.sync_outbound(true).await
+        Ok(())
     }
 }
 
@@ -475,33 +477,37 @@ impl ChannelLifecycle for ChannelRuntime {
 
     async fn start_bridge(&self) -> Result<(), String> {
         // A start a stop cut short has nothing left to do: the stop tears everything down.
-        self.start_gate.run(&self.epoch(), self.start_bridge_turn()).await.unwrap_or(Ok(()))
+        let epoch = self.epoch();
+        self.start_gate.run(&epoch, self.start_bridge_turn(&epoch)).await.unwrap_or(Ok(()))
     }
 
     async fn stop_owned_runtime(&self, reason: &str) -> Result<(), String> {
-        self.stop_outbound().await;
-        let epoch = {
+        let (epoch, active) = {
             let mut st = self.state.lock().unwrap();
-            if !st.bridge_connected && !st.bridge_starting && !st.automation_running && !st.automation_starting {
-                return Ok(());
-            }
+            let active = st.bridge_connected || st.bridge_starting || st.automation_running || st.automation_starting;
             // Signal an in-flight start to abort at its next checkpoint.
             if st.bridge_starting || st.automation_starting {
                 st.stop_requested = true;
             }
-            if st.automation_starting {
+            let epoch = if st.automation_starting {
                 // Node awaits `automationStartPromise` before tearing down (`owned-stop.mjs`, the
                 // `await state.automationStartPromise`): the start sees `stop_requested` at its next
                 // checkpoint and arms nothing, and the teardown below queues behind it on the start gate.
                 st.epoch.clone()
             } else {
-                // Cut short every start and reload in flight, stuck or not, so the teardown never
-                // waits behind one.
+                // Always cut short every start and reload in flight (even when `!active` while
+                // reload_runtime awaits `armed_schedules()`), so teardown never waits behind one
+                // and nothing starts after stop.
                 st.epoch.cancel();
                 st.epoch = CancellationToken::new();
                 st.epoch.clone()
-            }
+            };
+            (epoch, active)
         };
+        if !active {
+            self.stop_outbound().await;
+            return Ok(());
+        }
         let Ok(_start) = self.start_gate.enter(&epoch).await else {
             // A later stop superseded this one and does the teardown.
             return Ok(());

@@ -157,7 +157,7 @@ pub trait AutomationServices: Send + Sync {
 /// Lifecycle controller for opt-in outbound IM channels (Telegram, Slack, Discord).
 #[async_trait]
 pub trait OutboundServices: Send + Sync {
-    async fn sync(&self, reload: bool) -> Result<(), String>;
+    async fn sync(&self, reload: bool, epoch: &tokio_util::sync::CancellationToken) -> Result<(), String>;
     async fn stop(&self);
 }
 

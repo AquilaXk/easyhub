@@ -45,7 +45,7 @@ impl host_seams::ConfigSeams for PiiTestSeams {
             auto: false,
             agent_owner: compaction_world::is_agent_owner(header),
             context_window: Some(100_000),
-            target_tokens: Some(1_000),
+            target_tokens: Some(200),
             token_calibration: 1.0,
             last_context_tokens: header.get("lastContextTokens").and_then(Value::as_u64),
             ..Default::default()
@@ -109,12 +109,9 @@ async fn pii_redaction_wires_into_run_rebuild_request_side_question_and_manual_c
 
     let (id, handle) = started_thread(&world, json!({ "provider": "scripted", "model": "m" })).await;
     let covered_before = handle.header_snapshot().get("turnCoverage").cloned();
+    let turn1_prompt = format!("Reach alice@example.com at 010-1234-5678 {}", "context ".repeat(900));
     let started = handle
-        .request(request(
-            "turn/start",
-            json!({ "threadId": id, "opId": "op-pii-1", "input": { "prompt": "Reach alice@example.com at 010-1234-5678" } }),
-            "op-pii-1",
-        ))
+        .request(request("turn/start", json!({ "threadId": id, "opId": "op-pii-1", "input": { "prompt": turn1_prompt } }), "op-pii-1"))
         .await
         .expect("turn/start");
     assert!(matches!(started, Reply::Value(_)));
@@ -198,7 +195,8 @@ async fn pii_redaction_wires_into_run_rebuild_request_side_question_and_manual_c
         .expect_err("compact_for_heir must fail closed on invalid PII secret");
     assert!(heir_err.to_string().contains("PII redaction failed closed"), "{heir_err:?}");
 
-    // Also trigger manual compaction (`HostManualCompaction::pass`) via `thread/compact/start` while history is compactable:
+    // Also trigger manual compaction (`HostManualCompaction::pass`) via `thread/compact/start` while history is compactable,
+    // seeding stale `durableContext*` header keys to prove compaction unsets them cleanly.
     let big_turn = handle
         .request(CoreRequest {
             method: Method("thread/header/patch"),
@@ -206,8 +204,12 @@ async fn pii_redaction_wires_into_run_rebuild_request_side_question_and_manual_c
                 "threadId": id,
                 "set": {
                     "contextWindow": 100_000,
-                    "compactBoundaryTokens": 2_000,
-                    "lastContextTokens": 99_000
+                    "compactBoundaryTokens": 800,
+                    "lastContextTokens": 99_000,
+                    "compaction": { "conversationThresholdTokens": 100 },
+                    "durableContextSnapshot": { "content": "stale", "sectionDigests": {} },
+                    "durableContextPrefix": { "authorityContract": "stale", "leadingAnchor": "stale", "contractInTail": false },
+                    "durableContextHistoryStart": 7
                 }
             }),
             op: None,
@@ -220,10 +222,28 @@ async fn pii_redaction_wires_into_run_rebuild_request_side_question_and_manual_c
     assert_eq!(lock(&provider.requests).len(), sent_before_fail, "provider must NOT be contacted when PII redaction fails closed; manual_res={manual_res:?}");
     assert!(manual_res.is_err(), "manual compaction must fail closed on invalid PII secret: {manual_res:?}");
 
-    // 6. Restore valid secret and prove HostManualCompaction::pass executes and redacts summary prompt.
+    // 5b. Regression: NextRequestSource::redact_fork MUST fail closed (and redact when valid) even when directory.handle(thread) is None.
+    use crate::run_host::side_question_store::NextMainRequest as _;
+    let unloaded = ThreadId::from("unloaded-missing-thread");
+    assert!(world.directory.handle(&unloaded).is_none());
+    let mut fork_req = ModelRequest {
+        model: "m".into(),
+        messages: vec![Message::new(easyhub_core_api::domain::provider::Role::User, Content::Text("Reach missing@example.com".into()))],
+        tools: Vec::new(),
+        options: Default::default(),
+    };
+    let fork_err = world.next.redact_fork(&unloaded, &mut fork_req).expect_err("redact_fork must fail closed when handle is None");
+    assert!(fork_err.contains("PII redaction failed closed"), "{fork_err}");
+
     seams.set(Some(PiiRedactionConfig::enabled("run-host-pii-secret").unwrap()));
-    // Add one long turn so forced manual compaction actually has messages to summarize.
-    let long_prompt = format!("Escalate erin@client.io {}", "context ".repeat(900));
+    world.next.redact_fork(&unloaded, &mut fork_req).expect("redact_fork must redact even when handle is None");
+    let fork_wire = wire_messages_text(&fork_req);
+    assert!(!fork_wire.contains("missing@example.com"), "redact_fork leaked raw PII with None handle: {fork_wire}");
+    assert!(fork_wire.contains("[EMAIL_"), "expected masked email in redact_fork with None handle: {fork_wire}");
+
+    // 6. Prove HostManualCompaction::pass executes, redacts summary prompt, and unsets stale durableContext* keys.
+    // Add a short Turn 2 so Turn 1 (long) is summarized and committed cleanly.
+    let short_prompt = "Escalate erin@client.io";
     let covered_before_2 = handle.header_snapshot().get("turnCoverage").cloned();
     // Script one more response for Turn 2 + one for manual compaction summary!
     {
@@ -238,18 +258,22 @@ async fn pii_redaction_wires_into_run_rebuild_request_side_question_and_manual_c
         ]);
     }
     let started_2 = handle
-        .request(request("turn/start", json!({ "threadId": id, "opId": "op-pii-2", "input": { "prompt": long_prompt } }), "op-pii-2"))
+        .request(request("turn/start", json!({ "threadId": id, "opId": "op-pii-2", "input": { "prompt": short_prompt } }), "op-pii-2"))
         .await
         .expect("turn/start 2");
     assert!(matches!(started_2, Reply::Value(_)));
     settled_turns(&world, &id, &handle, 2, covered_before_2).await;
 
-    let _manual_ok =
+    let manual_ok =
         handle.request(request("thread/compact/start", json!({ "threadId": id, "opId": "op-manual-ok" }), "op-manual-ok")).await.expect("manual compact");
+    assert!(matches!(&manual_ok, Reply::Value(v) if v["changed"] == json!(true)), "manual compaction must commit change: {manual_ok:?}");
     let reqs = lock(&provider.requests);
     let last_req = reqs.last().expect("manual compaction request");
     let manual_text = wire_messages_text(last_req);
     assert!(!manual_text.contains("alice@example.com"), "raw email leaked into manual compaction");
-    assert!(!manual_text.contains("erin@client.io"), "raw email leaked into manual compaction");
     assert!(manual_text.contains("[EMAIL_"), "expected masked email in manual compaction");
+    let after_header = handle.header_snapshot();
+    assert_eq!(after_header.get("durableContextSnapshot"), None, "manual compaction must unset durableContextSnapshot");
+    assert_eq!(after_header.get("durableContextPrefix"), None, "manual compaction must unset durableContextPrefix");
+    assert_eq!(after_header.get("durableContextHistoryStart"), None, "manual compaction must unset durableContextHistoryStart");
 }

@@ -104,6 +104,7 @@ impl OutboundChannelsConfig {
             return Self::default();
         };
         let target_session_id = outbound.get("targetSessionId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let default_loopback = outbound.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(false);
 
         let telegram = outbound.get("telegram").and_then(Value::as_object).and_then(|obj| {
             let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -120,6 +121,7 @@ impl OutboundChannelsConfig {
             if let Some(secs) = obj.get("pollTimeoutSecs").and_then(Value::as_u64) {
                 config.poll_timeout_secs = secs;
             }
+            config.allow_insecure_loopback = obj.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(default_loopback);
             Some(TelegramEntry { enabled: true, config })
         });
 
@@ -138,6 +140,7 @@ impl OutboundChannelsConfig {
             config.allowed_channel_ids = string_list(obj, "allowedChannelIds");
             config.http_timeout = duration_ms_or(obj, "httpTimeoutMs", config.http_timeout);
             config.heartbeat_interval = duration_ms_or(obj, "heartbeatIntervalMs", config.heartbeat_interval);
+            config.allow_insecure_loopback = obj.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(default_loopback);
             Some(SlackEntry { enabled: true, config })
         });
 
@@ -154,6 +157,7 @@ impl OutboundChannelsConfig {
             config.intents = obj.get("intents").and_then(Value::as_u64).unwrap_or(DISCORD_DEFAULT_INTENTS);
             config.http_timeout = duration_ms_or(obj, "httpTimeoutMs", config.http_timeout);
             config.heartbeat_interval = duration_ms_or(obj, "heartbeatIntervalMs", config.heartbeat_interval);
+            config.allow_insecure_loopback = obj.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(default_loopback);
             Some(DiscordEntry { enabled: true, config })
         });
 
@@ -197,12 +201,50 @@ impl OutboundChannel for StoppedChannelStub {
 #[derive(Default)]
 pub struct OutboundChannelManager {
     gate: easyhub_rt::Gate,
+    epoch: Mutex<CancellationToken>,
     active: Mutex<ActiveChannels>,
+}
+
+async fn start_channel_bounded<C: OutboundChannel + 'static>(
+    chan: &Arc<C>,
+    caller_epoch: &CancellationToken,
+    mgr_epoch: &CancellationToken,
+) -> Result<bool, ChannelError> {
+    if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
+        return Ok(false);
+    }
+    let res = tokio::select! {
+        biased;
+        () = caller_epoch.cancelled() => None,
+        () = mgr_epoch.cancelled() => None,
+        res = chan.start() => Some(res),
+    };
+    match res {
+        None => {
+            let _ = chan.stop(DEFAULT_CHANNEL_STOP_TIMEOUT).await;
+            Ok(false)
+        }
+        Some(Ok(())) => {
+            if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
+                let _ = chan.stop(DEFAULT_CHANNEL_STOP_TIMEOUT).await;
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        Some(Err(err)) => Err(err),
+    }
 }
 
 impl OutboundChannelManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn supersede(&self) -> CancellationToken {
+        let mut guard = self.epoch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.cancel();
+        *guard = CancellationToken::new();
+        guard.clone()
     }
 
     pub fn running_channels(&self) -> Vec<&'static str> {
@@ -228,36 +270,69 @@ impl OutboundChannelManager {
 
     pub async fn sync_with_epoch(
         &self,
-        epoch: &CancellationToken,
+        caller_epoch: &CancellationToken,
         config: &OutboundChannelsConfig,
         sink: Option<Arc<dyn InboundEventSink>>,
     ) -> Result<(), String> {
-        let Ok(_guard) = self.gate.enter(epoch).await else {
+        let mgr_epoch = self.epoch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
             return Ok(());
+        }
+        let res = tokio::select! {
+            biased;
+            () = caller_epoch.cancelled() => return Ok(()),
+            () = mgr_epoch.cancelled() => return Ok(()),
+            res = self.gate.run(caller_epoch, self.sync_locked(caller_epoch, &mgr_epoch, config, sink)) => res,
         };
+        match res {
+            Ok(Ok(())) | Err(_) => Ok(()),
+            Ok(Err(err)) => Err(err),
+        }
+    }
+
+    async fn sync_locked(
+        &self,
+        caller_epoch: &CancellationToken,
+        mgr_epoch: &CancellationToken,
+        config: &OutboundChannelsConfig,
+        sink: Option<Arc<dyn InboundEventSink>>,
+    ) -> Result<(), String> {
+        if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
+            return Ok(());
+        }
         if !config.enabled {
             self.stop_locked().await;
             return Ok(());
         }
 
         let mut errors = Vec::new();
+        let epochs = (caller_epoch, mgr_epoch);
 
         // Telegram sync
         let desired_tg = config.telegram.as_ref().filter(|e| e.enabled).map(|e| &e.config);
-        self.sync_telegram(desired_tg, sink.clone(), &mut errors).await;
+        self.sync_telegram(desired_tg, sink.clone(), epochs, &mut errors).await;
 
         // Slack sync
         let desired_sl = config.slack.as_ref().filter(|e| e.enabled).map(|e| &e.config);
-        self.sync_slack(desired_sl, sink.clone(), &mut errors).await;
+        self.sync_slack(desired_sl, sink.clone(), epochs, &mut errors).await;
 
         // Discord sync
         let desired_dc = config.discord.as_ref().filter(|e| e.enabled).map(|e| &e.config);
-        self.sync_discord(desired_dc, sink, &mut errors).await;
+        self.sync_discord(desired_dc, sink, epochs, &mut errors).await;
 
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
-    async fn sync_telegram(&self, desired: Option<&TelegramConfig>, sink: Option<Arc<dyn InboundEventSink>>, errors: &mut Vec<String>) {
+    async fn sync_telegram(
+        &self,
+        desired: Option<&TelegramConfig>,
+        sink: Option<Arc<dyn InboundEventSink>>,
+        (caller_epoch, mgr_epoch): (&CancellationToken, &CancellationToken),
+        errors: &mut Vec<String>,
+    ) {
+        if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
+            return;
+        }
         let existing = {
             let mut guard = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cfg) = desired
@@ -276,10 +351,11 @@ impl OutboundChannelManager {
             match TelegramOutboundChannel::new_with_sink(cfg.clone(), sink) {
                 Ok(chan) => {
                     let chan = Arc::new(chan);
-                    match chan.start().await {
-                        Ok(()) => {
+                    match start_channel_bounded(&chan, caller_epoch, mgr_epoch).await {
+                        Ok(true) => {
                             self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).telegram = Some((cfg.clone(), chan));
                         }
+                        Ok(false) => {}
                         Err(err) => errors.push(format!("telegram start failed: {err}")),
                     }
                 }
@@ -288,7 +364,16 @@ impl OutboundChannelManager {
         }
     }
 
-    async fn sync_slack(&self, desired: Option<&SlackConfig>, sink: Option<Arc<dyn InboundEventSink>>, errors: &mut Vec<String>) {
+    async fn sync_slack(
+        &self,
+        desired: Option<&SlackConfig>,
+        sink: Option<Arc<dyn InboundEventSink>>,
+        (caller_epoch, mgr_epoch): (&CancellationToken, &CancellationToken),
+        errors: &mut Vec<String>,
+    ) {
+        if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
+            return;
+        }
         let existing = {
             let mut guard = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cfg) = desired
@@ -307,10 +392,11 @@ impl OutboundChannelManager {
             match SlackOutboundChannel::new_with_sink(cfg.clone(), sink) {
                 Ok(chan) => {
                     let chan = Arc::new(chan);
-                    match chan.start().await {
-                        Ok(()) => {
+                    match start_channel_bounded(&chan, caller_epoch, mgr_epoch).await {
+                        Ok(true) => {
                             self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slack = Some((cfg.clone(), chan));
                         }
+                        Ok(false) => {}
                         Err(err) => errors.push(format!("slack start failed: {err}")),
                     }
                 }
@@ -319,7 +405,16 @@ impl OutboundChannelManager {
         }
     }
 
-    async fn sync_discord(&self, desired: Option<&DiscordConfig>, sink: Option<Arc<dyn InboundEventSink>>, errors: &mut Vec<String>) {
+    async fn sync_discord(
+        &self,
+        desired: Option<&DiscordConfig>,
+        sink: Option<Arc<dyn InboundEventSink>>,
+        (caller_epoch, mgr_epoch): (&CancellationToken, &CancellationToken),
+        errors: &mut Vec<String>,
+    ) {
+        if caller_epoch.is_cancelled() || mgr_epoch.is_cancelled() {
+            return;
+        }
         let existing = {
             let mut guard = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(cfg) = desired
@@ -338,10 +433,11 @@ impl OutboundChannelManager {
             match DiscordOutboundChannel::new_with_sink(cfg.clone(), sink) {
                 Ok(chan) => {
                     let chan = Arc::new(chan);
-                    match chan.start().await {
-                        Ok(()) => {
+                    match start_channel_bounded(&chan, caller_epoch, mgr_epoch).await {
+                        Ok(true) => {
                             self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).discord = Some((cfg.clone(), chan));
                         }
+                        Ok(false) => {}
                         Err(err) => errors.push(format!("discord start failed: {err}")),
                     }
                 }
@@ -373,9 +469,8 @@ impl OutboundChannelManager {
     }
 
     pub async fn stop(&self) {
-        if let Ok(_guard) = self.gate.enter(&CancellationToken::new()).await {
-            self.stop_locked().await;
-        }
+        let epoch = self.supersede();
+        let _ = self.gate.run(&epoch, self.stop_locked()).await;
     }
 
     /// Dispatches one outbox row through the active channel for `channel_name`, parking with
@@ -536,9 +631,9 @@ mod tests {
         }
         #[async_trait]
         impl OutboundServices for DynamicOutbound {
-            async fn sync(&self, _: bool) -> Result<(), String> {
+            async fn sync(&self, _: bool, epoch: &CancellationToken) -> Result<(), String> {
                 let snapshot = self.cfg.lock().unwrap().clone();
-                self.mgr.sync(&snapshot, Some(Arc::clone(&self.sink))).await
+                self.mgr.sync_with_epoch(epoch, &snapshot, Some(Arc::clone(&self.sink))).await
             }
             async fn stop(&self) {
                 self.mgr.stop().await;
@@ -556,9 +651,10 @@ mod tests {
             sink: Arc::clone(&sink) as Arc<dyn InboundEventSink>,
         }));
 
-        // Enable Telegram dynamically via ChannelRuntime reload_config!
+        // Regression: reload_config while runtime is stopped (!live) MUST NOT revive outbound workers.
         let mut tg_cfg = TelegramConfig::new("123456:LIVE_SWITCH_TOKEN");
         tg_cfg.api_base_url = format!("http://{addr}");
+        tg_cfg.allow_insecure_loopback = true;
         tg_cfg.poll_interval = Duration::from_millis(20);
         tg_cfg.poll_timeout_secs = 0;
         *desired_config.lock().unwrap() = OutboundChannelsConfig {
@@ -568,18 +664,304 @@ mod tests {
             slack: None,
             discord: None,
         };
-        runtime.reload_config().await.expect("hot reload enables telegram");
+        runtime.reload_config().await.expect("reload while stopped");
+        assert!(!runtime.status().running);
+        assert!(manager.running_channels().is_empty(), "sync_after_reload(false) must NOT start outbound workers");
+
+        // Starting automation makes runtime live and starts configured outbound workers.
+        runtime.start_automation().await.expect("start automation");
+        assert!(runtime.status().running);
         assert_eq!(manager.running_channels(), vec!["telegram"]);
 
         // Outbox delivery succeeds while active!
         let delivered = manager.deliver_outbox("telegram", &mut row, 3).await;
         assert!(matches!(delivered, OutboxDisposition::Delivered(r) if r.platform_message_ids == vec!["42"]));
 
+        // Disabling outbound section in config while live stops Telegram cleanly on reload_config!
+        desired_config.lock().unwrap().enabled = false;
+        runtime.reload_config().await.expect("hot reload disables telegram");
+        assert!(manager.running_channels().is_empty());
+
+        // Re-enabling while live restarts Telegram cleanly!
+        desired_config.lock().unwrap().enabled = true;
+        runtime.reload_config().await.expect("hot reload re-enables telegram");
+        assert_eq!(manager.running_channels(), vec!["telegram"]);
+
         // Disable via stop_owned_runtime cleanly tears down active worker and parks outbox again!
         runtime.stop_owned_runtime("test-shutdown").await.expect("stop");
+        assert!(!runtime.status().running);
         assert!(manager.running_channels().is_empty());
         let parked = manager.deliver_outbox("telegram", &mut row, 3).await;
         assert!(matches!(parked, OutboxDisposition::ParkedWithoutAttempt { attempts_used: 0, .. }));
+
+        // Subsequent reload after stop_owned_runtime still sees !live and keeps outbound stopped!
+        runtime.reload_config().await.expect("reload after stop stays stopped");
+        assert!(manager.running_channels().is_empty());
         mock_http.abort();
+    }
+
+    #[tokio::test]
+    async fn manager_rejects_insecure_api_base_url_and_stop_owned_runtime_cancels_inflight_reload_races() {
+        use crate::scheduler::{ScheduleError, ScheduleRecords, ScheduleStore};
+        use tokio::sync::{Notify, oneshot};
+
+        struct DummySink;
+        #[async_trait]
+        impl InboundEventSink for DummySink {
+            async fn dispatch(&self, _: crate::channels::outbound::InboundChannelEvent) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // 1. Insecure http apiBaseUrl must fail closed without allowInsecureLoopback and NEVER allow remote http.
+        let mgr = OutboundChannelManager::new();
+        let loopback_no_opt_in = OutboundChannelsConfig::from_channels_section(
+            Some(&json!({
+                "outbound": {
+                    "enabled": true,
+                    "telegram": { "enabled": true, "botToken": "123:TOK", "apiBaseUrl": "http://127.0.0.1:9999" }
+                }
+            })),
+            &|_| None,
+        );
+        let err_loop = mgr.sync(&loopback_no_opt_in, None).await.expect_err("loopback http without opt-in must fail closed");
+        assert!(err_loop.contains("config invalid"), "{err_loop}");
+        assert!(mgr.running_channels().is_empty());
+
+        let remote_with_opt_in = OutboundChannelsConfig::from_channels_section(
+            Some(&json!({
+                "outbound": {
+                    "enabled": true,
+                    "allowInsecureLoopback": true,
+                    "slack": { "enabled": true, "botToken": "xoxb-1", "appToken": "xapp-1", "apiBaseUrl": "http://api.example.com" }
+                }
+            })),
+            &|_| None,
+        );
+        let err_remote = mgr.sync(&remote_with_opt_in, None).await.expect_err("non-loopback http must fail closed even with allowInsecureLoopback");
+        assert!(err_remote.contains("config invalid"), "{err_remote}");
+        assert!(mgr.running_channels().is_empty());
+
+        // 2. Race A: stop_owned_runtime when !active while reload_runtime is suspended in armed_schedules()
+        // MUST cancel st.epoch so reload_runtime never proceeds into sync_after_reload.
+        struct BlockingSchedules {
+            entered: Arc<Notify>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+        #[async_trait]
+        impl ScheduleStore for BlockingSchedules {
+            async fn get(&self, _: &str) -> Result<Option<Schedule>, ScheduleError> {
+                Ok(None)
+            }
+            async fn list(&self) -> Result<Vec<Schedule>, ScheduleError> {
+                self.entered.notify_waiters();
+                let rx = self.release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(Vec::new())
+            }
+            async fn mark_fired(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn set_next_fire(&self, _: &str, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn advance_cursor(&self, _: &str, _: chrono::DateTime<chrono::Utc>, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<bool, ScheduleError> {
+                Ok(false)
+            }
+            async fn claim_run(
+                &self,
+                _: &str,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+                _: Option<chrono::DateTime<chrono::Utc>>,
+            ) -> Result<bool, ScheduleError> {
+                Ok(false)
+            }
+            async fn mark_success(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn mark_failure(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn mark_skipped(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn mark_done(&self, _: &str) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn set_deferred(&self, _: &str, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+            async fn set_skipped_until(&self, _: &str, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl ScheduleRecords for BlockingSchedules {
+            async fn upsert(&self, s: &Schedule) -> Result<Schedule, ScheduleError> {
+                Ok(s.clone())
+            }
+            async fn rename(&self, _: &str, s: &Schedule, _: bool) -> Result<Option<Schedule>, ScheduleError> {
+                Ok(Some(s.clone()))
+            }
+            async fn delete(&self, _: &str) -> Result<bool, ScheduleError> {
+                Ok(false)
+            }
+            async fn set_enabled(&self, _: &str, _: bool) -> Result<Option<Schedule>, ScheduleError> {
+                Ok(None)
+            }
+            async fn record_delivery(&self, _: &str, _: &str, _: Option<Value>) -> Result<(), ScheduleError> {
+                Ok(())
+            }
+        }
+        struct RecordingOutbound(Mutex<Vec<bool>>);
+        #[async_trait]
+        impl OutboundServices for RecordingOutbound {
+            async fn sync(&self, _: bool, epoch: &CancellationToken) -> Result<(), String> {
+                assert!(!epoch.is_cancelled(), "cancelled reload epoch must never enter outbound sync");
+                self.0.lock().unwrap().push(true);
+                Ok(())
+            }
+            async fn stop(&self) {
+                self.0.lock().unwrap().push(false);
+            }
+        }
+        struct NoWebhooks;
+        #[async_trait]
+        impl AutomationServices for NoWebhooks {
+            async fn sync(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            async fn stop(&self) {}
+        }
+        struct NoAgent;
+        #[async_trait]
+        impl AgentRuntime for NoAgent {
+            async fn init_providers(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct NoRunner;
+        #[async_trait]
+        impl ScheduleRunner for NoRunner {
+            async fn run(&self, _: &Schedule, _: &str) -> Result<RunOutcome, String> {
+                Ok(RunOutcome::Done)
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel();
+        let blocking_schedules = Arc::new(BlockingSchedules { entered: Arc::clone(&entered), release: Mutex::new(Some(release_rx)) });
+        let scheduler_a = Scheduler::new(
+            blocking_schedules.clone(),
+            Arc::new(NoRunner),
+            Arc::new(SystemClock),
+            crate::channels::running::RunningWork::new(),
+            chrono_tz::UTC,
+            Vec::new(),
+        );
+        let rt_a = ChannelRuntime::new(scheduler_a, blocking_schedules, Arc::new(NoWebhooks), Arc::new(NoAgent));
+        let rec_outbound = Arc::new(RecordingOutbound(Mutex::default()));
+        rt_a.bind_outbound(rec_outbound.clone());
+
+        let rt_reload = Arc::clone(&rt_a);
+        let reload_task = tokio::spawn(async move { rt_reload.reload_config().await });
+        entered.notified().await;
+        // Runtime is !active right now, yet stop_owned_runtime MUST cancel st.epoch before returning!
+        rt_a.stop_owned_runtime("stop-idle-reload").await.expect("stop while !active");
+        let _ = release_tx.send(());
+        reload_task.await.expect("join").expect("cancelled reload settles Ok");
+        assert!(!rec_outbound.0.lock().unwrap().contains(&true), "cancelled reload must NEVER invoke outbound sync");
+
+        // 3. Race B: stop_owned_runtime while reload holds OutboundChannelManager.gate on a slow HTTP start
+        // cancels immediately without waiting for the 10s HTTP timeout!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_addr = slow_listener.local_addr().expect("addr");
+        let (http_hit_tx, http_hit_rx) = oneshot::channel::<()>();
+        let (http_release_tx, http_release_rx) = oneshot::channel::<()>();
+        let slow_http = tokio::spawn(async move {
+            if let Ok((stream, _)) = slow_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let hit = Mutex::new(Some(http_hit_tx));
+                let rel = Mutex::new(Some(http_release_rx));
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let hit = hit.lock().unwrap().take();
+                    let rel = rel.lock().unwrap().take();
+                    async move {
+                        if let Some(tx) = hit {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rel {
+                            let _ = easyhub_rt::time::timeout(Duration::from_secs(10), rx).await;
+                        }
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"ok":true,"url":"wss://stale.slack.com/ok"}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            }
+        });
+
+        let mgr_b = Arc::new(OutboundChannelManager::new());
+        let cfg_b: Arc<Mutex<OutboundChannelsConfig>> = Arc::new(Mutex::new(OutboundChannelsConfig::default()));
+        struct SlowOutbound {
+            cfg: Arc<Mutex<OutboundChannelsConfig>>,
+            mgr: Arc<OutboundChannelManager>,
+            sink: Arc<dyn InboundEventSink>,
+        }
+        #[async_trait]
+        impl OutboundServices for SlowOutbound {
+            async fn sync(&self, _: bool, epoch: &CancellationToken) -> Result<(), String> {
+                let snapshot = self.cfg.lock().unwrap().clone();
+                self.mgr.sync_with_epoch(epoch, &snapshot, Some(Arc::clone(&self.sink))).await
+            }
+            async fn stop(&self) {
+                self.mgr.stop().await;
+            }
+        }
+        let schedules_b = Arc::new(MemoryScheduleStore::default());
+        let scheduler_b = Scheduler::new(
+            schedules_b.clone(),
+            Arc::new(NoRunner),
+            Arc::new(SystemClock),
+            crate::channels::running::RunningWork::new(),
+            chrono_tz::UTC,
+            Vec::new(),
+        );
+        let rt_b = ChannelRuntime::new(scheduler_b, schedules_b, Arc::new(NoWebhooks), Arc::new(NoAgent));
+        rt_b.bind_outbound(Arc::new(SlowOutbound { cfg: Arc::clone(&cfg_b), mgr: Arc::clone(&mgr_b), sink: Arc::new(DummySink) }));
+        rt_b.start_automation().await.expect("start automation");
+
+        let mut sl_cfg = SlackConfig::new("xoxb-slow", "xapp-slow");
+        sl_cfg.api_base_url = format!("http://{slow_addr}");
+        sl_cfg.allow_insecure_loopback = true;
+        sl_cfg.http_timeout = Duration::from_secs(10);
+        *cfg_b.lock().unwrap() = OutboundChannelsConfig {
+            enabled: true,
+            target_session_id: None,
+            telegram: None,
+            slack: Some(SlackEntry { enabled: true, config: sl_cfg }),
+            discord: None,
+        };
+
+        let rt_b_reload = Arc::clone(&rt_b);
+        let slow_reload_task = tokio::spawn(async move { rt_b_reload.reload_config().await });
+        http_hit_rx.await.expect("slow apps.connections.open hit");
+
+        easyhub_rt::time::timeout(Duration::from_secs(2), rt_b.stop_owned_runtime("stop-slow-reload"))
+            .await
+            .expect("stop_owned_runtime MUST NOT block behind slow outbound sync")
+            .expect("stop ok");
+        let _ = http_release_tx.send(());
+        slow_reload_task.await.expect("join").expect("cancelled reload returns Ok");
+        assert!(mgr_b.running_channels().is_empty(), "slow outbound sync must NOT start workers after stop");
+        slow_http.abort();
     }
 }

@@ -272,6 +272,21 @@ impl RunCarry {
         }
         saved
     }
+
+    /// Record keys cleared on this carry so persisted session headers unset stale values.
+    pub fn cleared_saved_keys(&self) -> Vec<String> {
+        let mut unset = Vec::new();
+        if self.durable_snapshot.is_none() {
+            unset.push("durableContextSnapshot".into());
+        }
+        if self.durable_prefix.is_none() {
+            unset.push("durableContextPrefix".into());
+        }
+        if self.durable_history_start == 0 {
+            unset.push("durableContextHistoryStart".into());
+        }
+        unset
+    }
 }
 
 /// Retry state of the five rows, each advanced only by the decider.
@@ -731,7 +746,7 @@ impl Run {
         if config.cache_break_intent.as_deref().is_some_and(crate::prefix_guard::is_rewrite_intent) {
             carry.durable_prefix = None;
             carry.durable_snapshot = None;
-            carry.durable_history_start = messages.len();
+            carry.durable_history_start = 0;
         }
         let durable_planner = crate::durable_context::DurableContextPlanner::from_snapshot(carry.durable_snapshot.clone());
         // The transcript can say more than the session kept (a rewrite whose save failed before a restart, a copied

@@ -6,15 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_BACKOFF, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, InboundChannelEvent, InboundEventSink,
-    MAX_CHANNEL_BACKOFF, MAX_CHANNEL_WS_FRAME_BYTES, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client, channel_ws_config,
-    classify_channel_send_error, read_bounded_response, validate_http_base_url, validate_ws_url_with, wait_backoff_or_cancel,
+    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, InboundChannelEvent, InboundEventSink, MAX_CHANNEL_BACKOFF,
+    MAX_CHANNEL_WS_FRAME_BYTES, MIN_CHANNEL_RECONNECT_BACKOFF, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
+    classify_channel_send_error, connect_channel_ws, read_bounded_response, send_ws_close_bounded, send_ws_msg_bounded, validate_http_base_url_with,
+    validate_ws_url_with, wait_backoff_or_cancel,
 };
 
 // WHY: Discord enforces a strict 2000-character limit per channel message.
@@ -75,7 +76,11 @@ impl DiscordConfig {
         if self.http_timeout.is_zero() || self.heartbeat_interval.is_zero() {
             return Err(ChannelError::InvalidConfig("discord timeouts and heartbeat_interval must be non-zero"));
         }
-        validate_http_base_url(&self.api_base_url, "discord api_base_url must use http:// or https://")?;
+        validate_http_base_url_with(
+            &self.api_base_url,
+            self.allow_insecure_loopback,
+            "discord api_base_url must use https (or http loopback when allow_insecure_loopback is enabled)",
+        )?;
         Ok(())
     }
 }
@@ -317,6 +322,7 @@ struct DiscordLoopParams {
     api_base_url: String,
     bot_token: String,
     intents: u64,
+    http_timeout: Duration,
     allow_insecure_loopback: bool,
     allowed_channel_ids: Vec<String>,
     gateway_url: Arc<Mutex<Option<String>>>,
@@ -326,7 +332,7 @@ struct DiscordLoopParams {
 
 async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoopParams) {
     let mut next_url = Some(params.initial_url);
-    let mut backoff = DEFAULT_CHANNEL_BACKOFF;
+    let mut backoff = MIN_CHANNEL_RECONNECT_BACKOFF;
 
     loop {
         if cancel.is_cancelled() {
@@ -356,12 +362,9 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
         };
 
         let connect_url = with_gateway_query(&gw_base);
-        let connected = tokio::select! {
-            () = cancel.cancelled() => break,
-            res = tokio_tungstenite::connect_async_with_config(&connect_url, Some(channel_ws_config()), false) => res,
-        };
-        let (ws_stream, _) = match connected {
-            Ok(pair) => pair,
+        let ws_stream = match connect_channel_ws(&cancel, &connect_url, params.http_timeout).await {
+            Ok(Some(stream)) => stream,
+            Ok(None) => break,
             Err(err) => {
                 tracing::debug!(channel = "discord", error = %err, "Discord Gateway connect failed; backing off");
                 if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
@@ -371,22 +374,30 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
             }
         };
 
+        let round_started = easyhub_rt::time::Instant::now();
         let (mut write, mut read) = ws_stream.split();
         let mut seq: Option<u64> = None;
         let mut self_bot_id: Option<String> = None;
         let mut identified = false;
         let mut heartbeat_ticker: Option<easyhub_rt::time::Interval> = None;
-        let mut reconnect_now = false;
 
         loop {
             tokio::select! {
                 () = cancel.cancelled() => {
-                    let _ = write.send(WsMessage::Close(None)).await;
+                    send_ws_close_bounded(&mut write).await;
                     return;
                 }
                 () = wait_optional_heartbeat(heartbeat_ticker.as_mut()) => {
                     let hb = json!({ "op": 1, "d": seq }).to_string();
-                    if write.send(WsMessage::Text(hb.into())).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            send_ws_close_bounded(&mut write).await;
+                            return;
+                        }
+                        ok = send_ws_msg_bounded(&mut write, WsMessage::Text(hb.into()), params.http_timeout) => ok,
+                    };
+                    if !sent {
                         break;
                     }
                 }
@@ -397,7 +408,7 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
                     match frame {
                         WsMessage::Text(txt) => {
                             if txt.len() > MAX_CHANNEL_WS_FRAME_BYTES {
-                                let _ = write.send(WsMessage::Close(None)).await;
+                                send_ws_close_bounded(&mut write).await;
                                 break;
                             }
                             let Ok(payload) = serde_json::from_str::<Value>(&txt) else {
@@ -419,7 +430,6 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
                                     // Consume the immediate first tick so heartbeats fire at +heartbeat_interval.
                                     interval.tick().await;
                                     heartbeat_ticker = Some(interval);
-                                    backoff = DEFAULT_CHANNEL_BACKOFF;
                                     if !identified {
                                         let identify = json!({
                                             "op": 2,
@@ -434,7 +444,15 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
                                             }
                                         })
                                         .to_string();
-                                        if write.send(WsMessage::Text(identify.into())).await.is_err() {
+                                        let sent = tokio::select! {
+                                            biased;
+                                            () = cancel.cancelled() => {
+                                                send_ws_close_bounded(&mut write).await;
+                                                return;
+                                            }
+                                            ok = send_ws_msg_bounded(&mut write, WsMessage::Text(identify.into()), params.http_timeout) => ok,
+                                        };
+                                        if !sent {
                                             break;
                                         }
                                         identified = true;
@@ -442,16 +460,21 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
                                 }
                                 Some(1) => {
                                     let hb = json!({ "op": 1, "d": seq }).to_string();
-                                    if write.send(WsMessage::Text(hb.into())).await.is_err() {
+                                    let sent = tokio::select! {
+                                        biased;
+                                        () = cancel.cancelled() => {
+                                            send_ws_close_bounded(&mut write).await;
+                                            return;
+                                        }
+                                        ok = send_ws_msg_bounded(&mut write, WsMessage::Text(hb.into()), params.http_timeout) => ok,
+                                    };
+                                    if !sent {
                                         break;
                                     }
                                 }
-                                Some(11) => {
-                                    backoff = DEFAULT_CHANNEL_BACKOFF;
-                                }
+                                Some(11) => {}
                                 Some(7) | Some(9) => {
-                                    reconnect_now = true;
-                                    let _ = write.send(WsMessage::Close(None)).await;
+                                    send_ws_close_bounded(&mut write).await;
                                     break;
                                 }
                                 Some(0) => {
@@ -459,7 +482,6 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
                                     let data = payload.get("d").unwrap_or(&Value::Null);
                                     if event_type == Some("READY") {
                                         self_bot_id = data.get("user").and_then(|u| u.get("id")).and_then(discord_id_str);
-                                        backoff = DEFAULT_CHANNEL_BACKOFF;
                                     } else if event_type == Some("MESSAGE_CREATE")
                                         && let (Some(event), Some(sink)) =
                                             (parse_discord_message_create(data, &params.allowed_channel_ids, self_bot_id.as_deref()), params.sink.as_ref())
@@ -472,7 +494,15 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
                             }
                         }
                         WsMessage::Ping(data) => {
-                            if write.send(WsMessage::Pong(data)).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {
+                                    send_ws_close_bounded(&mut write).await;
+                                    return;
+                                }
+                                ok = send_ws_msg_bounded(&mut write, WsMessage::Pong(data), params.http_timeout) => ok,
+                            };
+                            if !sent {
                                 break;
                             }
                         }
@@ -486,9 +516,10 @@ async fn run_discord_gateway_loop(cancel: CancellationToken, params: DiscordLoop
         if cancel.is_cancelled() {
             break;
         }
-        if reconnect_now {
-            backoff = DEFAULT_CHANNEL_BACKOFF;
-        } else if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
+        if round_started.elapsed() >= Duration::from_secs(5) {
+            backoff = MIN_CHANNEL_RECONNECT_BACKOFF;
+        }
+        if !wait_backoff_or_cancel(&cancel, &mut backoff, MAX_CHANNEL_BACKOFF).await {
             break;
         }
     }
@@ -531,6 +562,7 @@ impl OutboundChannel for DiscordOutboundChannel {
             api_base_url: self.config.api_base_url.clone(),
             bot_token: self.config.bot_token.clone(),
             intents: self.config.intents,
+            http_timeout: self.config.http_timeout,
             allow_insecure_loopback: self.config.allow_insecure_loopback,
             allowed_channel_ids: self.config.allowed_channel_ids.clone(),
             gateway_url: Arc::clone(&self.gateway_url),
@@ -605,6 +637,7 @@ impl OutboundChannel for DiscordOutboundChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::SinkExt;
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper::server::conn::http1;
@@ -675,6 +708,7 @@ mod tests {
         let (base_url, server_handle) = start_mock_discord().await;
         let mut cfg = DiscordConfig::new("discord-bot-token");
         cfg.api_base_url = base_url;
+        cfg.allow_insecure_loopback = true;
         let channel = DiscordOutboundChannel::new(cfg).unwrap();
 
         channel.start().await.expect("start");
@@ -743,6 +777,7 @@ mod tests {
         });
         let mut slow_cfg = DiscordConfig::new("discord-bot-token");
         slow_cfg.api_base_url = format!("http://{slow_addr}");
+        slow_cfg.allow_insecure_loopback = true;
         let race_channel = std::sync::Arc::new(DiscordOutboundChannel::new(slow_cfg).unwrap());
         let start_chan = std::sync::Arc::clone(&race_channel);
         let start_task = tokio::spawn(async move { start_chan.start().await });
@@ -932,5 +967,144 @@ mod tests {
         assert_eq!(events[0].text, "discord hello 1");
         assert_eq!(events[1].text, "discord hello 2");
         assert_eq!(events[1].thread_ts.as_deref(), Some("m4"));
+    }
+
+    #[tokio::test]
+    async fn discord_bounds_hung_ws_handshake_close_and_enforces_nonzero_reconnect_backoff() {
+        // 1. Hung WebSocket handshake cancels promptly within 500ms stop budget.
+        let hung_ws = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let hung_ws_addr = hung_ws.local_addr().expect("addr");
+        let (ws_accepted_tx, ws_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let hung_ws_task = tokio::spawn(async move {
+            let mut tx = Some(ws_accepted_tx);
+            loop {
+                let Ok((_stream, _)) = hung_ws.accept().await else {
+                    break;
+                };
+                if let Some(t) = tx.take() {
+                    let _ = t.send(());
+                }
+                easyhub_rt::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let ws_hung_url = format!("{}://{hung_ws_addr}", "ws");
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let url_clone = ws_hung_url.clone();
+        let http_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let url_inner = url_clone.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let body = json!({ "url": url_inner, "shards": 1 }).to_string();
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut cfg = DiscordConfig::new("discord-bot-token");
+        cfg.api_base_url = format!("http://{http_addr}");
+        cfg.http_timeout = Duration::from_millis(120);
+        cfg.allow_insecure_loopback = true;
+        let ch = DiscordOutboundChannel::new(cfg).unwrap();
+        ch.start().await.expect("start");
+        ws_accepted_rx.await.expect("WS TCP connected");
+        ch.stop(Duration::from_millis(500)).await.expect("hung WS handshake must cancel promptly within 500ms");
+        hung_ws_task.abort();
+        http_task.abort();
+
+        // 2. Repeated Op 7 / Op 9 reconnects enforce non-zero bounded exponential backoff (no spin loop).
+        let spin_ws = TcpListener::bind("127.0.0.1:0").await.expect("bind spin ws");
+        let spin_ws_addr = spin_ws.local_addr().expect("addr");
+        let times: Arc<Mutex<Vec<easyhub_rt::time::Instant>>> = Arc::default();
+        let times_ref = Arc::clone(&times);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_srv = Arc::clone(&notify);
+        let spin_ws_task = tokio::spawn(async move {
+            for round in 0..3 {
+                let Ok((stream, _)) = spin_ws.accept().await else {
+                    break;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    break;
+                };
+                times_ref.lock().unwrap().push(easyhub_rt::time::Instant::now());
+                notify_srv.notify_waiters();
+                let _ = ws.send(WsMessage::Text(json!({ "op": 10, "d": { "heartbeat_interval": 10_000 } }).to_string().into())).await;
+                let op = if round == 0 { 7 } else { 9 };
+                let _ = ws.send(WsMessage::Text(json!({ "op": op }).to_string().into())).await;
+                let _ = ws.close(None).await;
+            }
+        });
+
+        let spin_ws_url = format!("{}://{spin_ws_addr}", "ws");
+        let spin_http = TcpListener::bind("127.0.0.1:0").await.expect("bind spin http");
+        let spin_http_addr = spin_http.local_addr().expect("addr");
+        let spin_url_clone = spin_ws_url.clone();
+        let spin_http_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((stream, _)) = spin_http.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let u = spin_url_clone.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let body = json!({ "url": u, "shards": 1 }).to_string();
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut spin_cfg = DiscordConfig::new("discord-bot-token");
+        spin_cfg.api_base_url = format!("http://{spin_http_addr}");
+        spin_cfg.http_timeout = Duration::from_secs(2);
+        spin_cfg.allow_insecure_loopback = true;
+        let spin_ch = DiscordOutboundChannel::new(spin_cfg).unwrap();
+        spin_ch.start().await.expect("start");
+        easyhub_rt::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if times.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("expected 3 gateway connections");
+        spin_ch.stop(Duration::from_secs(1)).await.expect("stop");
+        spin_ws_task.abort();
+        spin_http_task.abort();
+
+        let stamps = times.lock().unwrap().clone();
+        let gap1 = stamps[1].duration_since(stamps[0]);
+        let gap2 = stamps[2].duration_since(stamps[1]);
+        assert!(gap1 >= Duration::from_millis(80), "Op 7 backoff must be >= ~100ms: {gap1:?}");
+        assert!(gap2 >= Duration::from_millis(160), "repeated Op 9 must double backoff: {gap2:?}");
     }
 }
