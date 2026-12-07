@@ -269,7 +269,8 @@ mod windows {
     }
 
     pub(crate) fn spawn_with_ownership(spec: super::PtySpawn<'_>) -> io::Result<PtyParts> {
-        let super::PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned, ownership: _ } = spec;
+        let super::PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned, ownership } = spec;
+        let _ = ownership;
         // SAFETY: Each Win32 pipe and ConPTY handle created here is either closed on error or transferred into an RAII owner (`DirectPty`, `File`).
         unsafe {
             let (in_read, in_write) = pipe()?;
@@ -353,7 +354,8 @@ mod unix {
     }
 
     pub(crate) fn spawn_with_ownership(spec: super::PtySpawn<'_>) -> io::Result<PtyParts> {
-        let super::PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned: _, ownership } = spec;
+        let super::PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned, ownership } = spec;
+        let _ = abandoned;
         #[cfg(target_os = "linux")]
         let linux_sandbox = sandbox.clone_linux_exec()?;
         #[cfg(not(target_os = "linux"))]
