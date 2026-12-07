@@ -66,6 +66,7 @@ pub mod skill_state;
 pub mod skills;
 pub mod skills_service;
 pub mod skills_watch;
+pub mod skillscan;
 pub mod sse;
 pub mod stdio;
 pub mod tools;

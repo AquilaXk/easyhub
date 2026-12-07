@@ -501,3 +501,40 @@ async fn ask_user_streaming_start_and_done_prevent_eager_sibling_execution() {
         assert_eq!(msg.tool_kind, Some(ToolKind::Skipped), "{skipped_id}");
     }
 }
+
+#[tokio::test]
+async fn run_records_deterministic_tool_receipts_and_verifies_citations() {
+    let read_runs = Arc::new(AtomicUsize::new(0));
+    let fail_runs = Arc::new(AtomicUsize::new(0));
+    let read_tool = CountingTool::arc("read", true, read_runs.clone(), |_, _| tool_ok("verified payload"));
+    let fail_tool = CountingTool::arc("shell", false, fail_runs.clone(), |_, _| {
+        Err(ToolError::new(ToolErrorCode::Internal { incident_id: "test".into() }, "exit status 1"))
+    });
+
+    let h = Harness::new(vec![
+        turn(vec![call("tc_ok", "read", json!({ "path": "Cargo.toml" })), call("tc_err", "shell", json!({ "command": "false" })), done(StopReason::ToolUse)]),
+        turn(vec![text("Observed [r1] succeeded and [r2] failed."), done(StopReason::EndTurn)]),
+    ]);
+
+    let output = finish(h.run(config(), vec![read_tool, fail_tool], vec![AgentMessage::user("check")])).await;
+    assert_eq!(output.receipts.len(), 2, "expected 2 receipts, got {:?}", output.receipts);
+    assert_eq!(output.receipts[0].id, "r1");
+    assert_eq!(output.receipts[0].tool_call_id, "tc_ok");
+    assert_eq!(output.receipts[0].tool_name, "read");
+    assert_eq!(output.receipts[0].status, easyhub_tools::orch::receipts::ReceiptStatus::Success);
+    assert_eq!(output.receipts[0].output_bytes, "verified payload".len());
+    assert_eq!(output.receipts[0].args_sha256.len(), easyhub_tools::orch::receipts::RECEIPT_HASH_LEN);
+    assert_eq!(output.receipts[0].output_sha256.len(), easyhub_tools::orch::receipts::RECEIPT_HASH_LEN);
+
+    assert_eq!(output.receipts[1].id, "r2");
+    assert_eq!(output.receipts[1].tool_call_id, "tc_err");
+    assert_eq!(output.receipts[1].tool_name, "shell");
+    assert_eq!(output.receipts[1].status, easyhub_tools::orch::receipts::ReceiptStatus::Error);
+
+    let verification = easyhub_tools::orch::receipts::verify_receipt_citations("Observed [r1] succeeded and [r2] failed.", &output.receipts);
+    assert!(!verification.citation_resolved, "citing an errored receipt must not resolve cleanly");
+    assert_eq!(verification.resolved, vec!["r1".to_owned()]);
+    assert_eq!(verification.failed.len(), 1);
+    assert_eq!(verification.failed[0].id, "r2");
+    assert!(verification.unknown.is_empty());
+}

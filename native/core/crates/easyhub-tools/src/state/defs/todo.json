@@ -48,6 +48,13 @@
                     "completed",
                     "abandoned"
                   ]
+                },
+                "depends_on": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Step wordings that must complete before this step (acyclic DAG)."
                 }
               },
               "required": [
@@ -59,7 +66,7 @@
         },
         "minItems": 1,
         "maxItems": 50,
-        "description": "set/init/append: steps as wording or {content, status}."
+        "description": "set/init/append: steps as wording or {content, status?, depends_on?}."
       },
       "done": {
         "type": "integer",
@@ -129,6 +136,12 @@
                           "completed",
                           "abandoned"
                         ]
+                      },
+                      "depends_on": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
                       }
                     },
                     "required": [

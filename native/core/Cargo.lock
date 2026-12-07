@@ -3489,6 +3489,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

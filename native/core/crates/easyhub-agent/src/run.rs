@@ -481,6 +481,8 @@ pub struct RunOutput {
     /// The tail reminder the terminal request carried: the host commits the terminal answer with it as its
     /// `turnReminder` (Node's `turnReminderField`).
     pub last_reminder: Option<String>,
+    /// Deterministic execution receipts stamped for each tool call executed during the run (`r1..rN`).
+    pub receipts: Vec<easyhub_tools::orch::receipts::ToolReceipt>,
 }
 
 pub struct Run {
@@ -621,6 +623,8 @@ pub struct Run {
     /// The stream of the last exchange, kept while its provider's run waits for the batch's results
     /// ([`crate::send::keeps_its_run`]): the next exchange writes them back on that run, and the run ends with this turn.
     pub(crate) open_run: std::sync::Mutex<Option<Box<dyn easyhub_core_api::domain::provider::ModelStream>>>,
+    /// Append-only tool execution receipt ledger for this run.
+    pub(crate) receipts: easyhub_tools::orch::receipts::ReceiptLedger,
 }
 
 /// ``reasoningUsage(usage)``: the generation tokens the provider reported, ``None`` when it reported
@@ -769,6 +773,7 @@ impl Run {
             computer_coordinate_space: None,
             served_model: None,
             skipped_fallbacks: Vec::new(),
+            receipts: easyhub_tools::orch::receipts::ReceiptLedger::new(),
         }
     }
 
@@ -1160,6 +1165,7 @@ impl Run {
             provider_state: self.provider_state_changed.then_some(self.provider_state).flatten(),
             usage_segments,
             last_reminder: self.last_reminder,
+            receipts: self.receipts.into_vec(),
             response,
         }
     }

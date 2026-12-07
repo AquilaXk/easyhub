@@ -274,10 +274,10 @@ fn received_keys(map: &serde_json::Map<String, Value>, skip: &[&str]) -> String 
     if keys.is_empty() { "{}".to_owned() } else { format!("keys [{}]", keys.join(", ")) }
 }
 
-/// A step of a plan as sent: its wording, or an object of `content` and the `status` it already has.
-fn plan_step(raw: &Value) -> Result<(String, Option<TodoStatus>), String> {
+/// A step of a plan as sent: its wording, or an object of `content`, optional `status`, and optional `depends_on`.
+fn plan_step(raw: &Value) -> Result<(String, Option<TodoStatus>, Vec<String>), String> {
     let Value::Object(step) = raw else {
-        return Ok((item_text(raw, "step")?, None));
+        return Ok((item_text(raw, "step")?, None, Vec::new()));
     };
     if step.get("content").is_none_or(Value::is_null) {
         let got = received_keys(step, &[]);
@@ -296,7 +296,32 @@ fn plan_step(raw: &Value) -> Result<(String, Option<TodoStatus>), String> {
             other => return Err(format!("todo: step \"{content}\" has status \"{other}\"; use pending, in_progress, completed or abandoned")),
         }),
     };
-    Ok((content, status))
+    let depends_on = match step.get("depends_on") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut deps = Vec::with_capacity(items.len());
+            for dep in items {
+                let text = item_text(dep, "dependency")?;
+                deps.push(text);
+            }
+            deps
+        }
+        Some(_) => return Err(format!("todo: step \"{content}\" depends_on must be an array of step wordings")),
+    };
+    Ok((content, status, depends_on))
+}
+
+/// Computes deterministic parallel execution waves for a `todo` plan carrying `depends_on` edges.
+pub fn plan_execution_waves(args: &Value) -> Result<Vec<Vec<String>>, String> {
+    let source = plan_source(args)?;
+    let mut nodes = Vec::new();
+    for (_, items) in source {
+        for raw in items {
+            let (content, _, depends_on) = plan_step(raw)?;
+            nodes.push(crate::orch::dag::DagNode { key: content, depends_on });
+        }
+    }
+    crate::orch::dag::resolve_dependency_waves(&nodes).map_err(|err| format!("todo: {err}"))
 }
 
 fn plan_source(args: &Value) -> Result<Vec<(String, &Vec<Value>)>, String> {
@@ -363,20 +388,37 @@ fn set_list(args: &Value, now_ms: i64) -> Result<TodoList, String> {
     };
     let mut seen = HashSet::new();
     let mut phases = Vec::with_capacity(source.len());
+    let mut dag_nodes = Vec::with_capacity(total);
+    let mut has_deps = false;
     let mut at = 0;
     for (name, items) in source {
         let mut tasks = Vec::with_capacity(items.len());
         for raw in items {
-            let (content, said) = plan_step(raw)?;
+            let (content, said, depends_on) = plan_step(raw)?;
             if !seen.insert(content.clone()) {
                 return Err(format!("todo: duplicate step \"{content}\""));
             }
+            if !depends_on.is_empty() {
+                has_deps = true;
+            }
+            dag_nodes.push(crate::orch::dag::DagNode { key: content.clone(), depends_on });
             let mut task = TodoTask::pending(content);
             task.status = said.unwrap_or(if at < finished { TodoStatus::Completed } else { TodoStatus::Pending });
             at += 1;
             tasks.push(task);
         }
         phases.push(TodoPhase { name, tasks });
+    }
+    if has_deps {
+        let ordered = crate::orch::dag::topological_sort(&dag_nodes).map_err(|err| format!("todo: {err}"))?;
+        if phases.len() == 1 {
+            let mut by_name: std::collections::HashMap<String, TodoTask> = phases[0].tasks.drain(..).map(|task| (task.content.clone(), task)).collect();
+            for key in ordered {
+                if let Some(task) = by_name.remove(&key) {
+                    phases[0].tasks.push(task);
+                }
+            }
+        }
     }
     let mut list = TodoList { phases, updated_at_ms: now_ms };
     list.normalize();
@@ -399,13 +441,20 @@ fn append_steps(list: &mut TodoList, args: &Value) -> Result<String, String> {
         }
     };
     let mut existing: HashSet<String> = list.tasks().map(|task| task.content.clone()).collect();
+    let mut dag_nodes: Vec<crate::orch::dag::DagNode> =
+        list.tasks().map(|task| crate::orch::dag::DagNode { key: task.content.clone(), depends_on: Vec::new() }).collect();
+    let mut has_deps = false;
     let mut added = Vec::with_capacity(items.len());
     let mut tasks = Vec::with_capacity(items.len());
     for raw in &items {
-        let (content, said) = plan_step(raw)?;
+        let (content, said, depends_on) = plan_step(raw)?;
         if !existing.insert(content.clone()) {
             return Err(format!("todo: step \"{content}\" already exists"));
         }
+        if !depends_on.is_empty() {
+            has_deps = true;
+        }
+        dag_nodes.push(crate::orch::dag::DagNode { key: content.clone(), depends_on });
         added.push(content.clone());
         let mut task = TodoTask::pending(content);
         if let Some(status) = said {
@@ -415,6 +464,9 @@ fn append_steps(list: &mut TodoList, args: &Value) -> Result<String, String> {
     }
     if existing.len() > MAX_TODO_ITEMS {
         return Err(format!("todo: at most {MAX_TODO_ITEMS} steps"));
+    }
+    if has_deps {
+        crate::orch::dag::topological_sort(&dag_nodes).map_err(|err| format!("todo: {err}"))?;
     }
     let named = arg_line(args, "phase");
     let name = if !named.is_empty() { named } else { list.phases.last().map_or_else(|| DEFAULT_TODO_PHASE.to_owned(), |phase| phase.name.clone()) };
@@ -800,6 +852,41 @@ mod tests {
         commit(&TodoList::default(), json!({"op":"set","items":[astral]}));
         let over = "😀".repeat(MAX_TODO_TEXT_LENGTH + 1);
         assert!(run(&TodoList::default(), &json!({"op":"set","items":[over]}), 7).is_err());
+    }
+
+    #[test]
+    fn depends_on_dag_topologically_orders_steps_and_rejects_cycles() {
+        let plan = json!({
+            "op": "set",
+            "items": [
+                {"content": "Deploy", "depends_on": ["Test", "Build"]},
+                {"content": "Test", "depends_on": ["Build"]},
+                {"content": "Build"}
+            ]
+        });
+        let (list, _) = commit(&TodoList::default(), plan.clone());
+        let ordered: Vec<&str> = list.phases[0].tasks.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(ordered, vec!["Build", "Test", "Deploy"]);
+
+        let waves = plan_execution_waves(&plan).expect("waves");
+        assert_eq!(waves, vec![vec!["Build"], vec!["Test"], vec!["Deploy"]]);
+
+        let cyclic = json!({
+            "op": "set",
+            "items": [
+                {"content": "A", "depends_on": ["B"]},
+                {"content": "B", "depends_on": ["A"]}
+            ]
+        });
+        let err = run(&TodoList::default(), &cyclic, 7).unwrap_err();
+        assert!(err.contains("cycle"), "expected cycle error, got: {err}");
+
+        let unknown = json!({
+            "op": "set",
+            "items": [{"content": "A", "depends_on": ["Missing"]}]
+        });
+        let err = run(&TodoList::default(), &unknown, 7).unwrap_err();
+        assert!(err.contains("unknown"), "expected unknown dep error, got: {err}");
     }
 
     #[test]

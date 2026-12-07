@@ -20,6 +20,7 @@ mod hygiene;
 mod invocation;
 mod jobs;
 mod psfix;
+pub mod sandbox;
 pub(crate) mod scan;
 pub(crate) mod settle;
 mod shell;

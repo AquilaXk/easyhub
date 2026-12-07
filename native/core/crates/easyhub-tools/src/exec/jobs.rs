@@ -1192,6 +1192,7 @@ pub struct ExecRuntime {
     cleanups: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub(crate) standby: Arc<super::standby::Standby>,
     admission: Mutex<Arc<dyn ShellAdmission>>,
+    sandbox_policy: Mutex<easyhub_sandboxing::SandboxPolicy>,
     weak: std::sync::Weak<Self>,
     expiry_wake: Arc<tokio::sync::Notify>,
 }
@@ -2442,9 +2443,20 @@ impl ExecRuntime {
             cleanups: Mutex::new(Vec::new()),
             standby: Arc::default(),
             admission: Mutex::new(admission),
+            sandbox_policy: Mutex::new(easyhub_sandboxing::SandboxPolicy::Unrestricted),
             weak: weak.clone(),
             expiry_wake: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Replaces the OS sandbox policy applied to newly spawned shell jobs.
+    pub fn set_sandbox_policy(&self, policy: easyhub_sandboxing::SandboxPolicy) {
+        *lock(&self.sandbox_policy) = policy;
+    }
+
+    /// Returns the active OS sandbox policy for this runtime.
+    pub fn sandbox_policy(&self) -> easyhub_sandboxing::SandboxPolicy {
+        lock(&self.sandbox_policy).clone()
     }
 
     /// Replaces the foreground shell admission pool (used by the daemon to share one `ResourceAdmission` across agents and shells).
@@ -2589,6 +2601,7 @@ pub enum StartError {
     Cancelled,
     TimedOut { timeout_ms: u64, program: Option<String>, is_shell: bool },
     Spawn { error: ProcessError, program: Option<String>, is_shell: bool },
+    Sandbox(easyhub_sandboxing::SandboxError),
 }
 
 fn request_target(command: &CommandSpec) -> (Option<String>, bool) {
@@ -2633,6 +2646,16 @@ impl ExecRuntime {
         let [stdout_log, stderr_log] = spill::log_paths(&self.config.spill_dir, &task_id);
         let logs = spill::LogWriter::new(self.config.lanes.pty, &stdout_log, &stderr_log);
         self.ensure_log_sweep();
+        let policy = self.sandbox_policy();
+        let standby = if policy.is_restricted() {
+            if let Some(parked) = standby {
+                let _ = processes.kill(&parked);
+            }
+            None
+        } else {
+            standby
+        };
+        let request = super::sandbox::apply_sandbox_to_spawn_request(request, &policy).map_err(StartError::Sandbox)?;
         let (handle, source, pid) = Self::spawn_or_claim(processes, request, standby, cancel, spawn_limit).await?;
         let (settled, _) = watch::channel(false);
         let started_ms = self.now_ms();
@@ -2747,6 +2770,8 @@ impl ExecRuntime {
         cancel: &CancellationToken,
         spawn_limit: Option<(Duration, u64)>,
     ) -> Result<(), StartError> {
+        let policy = self.sandbox_policy();
+        let request = super::sandbox::apply_sandbox_to_spawn_request(request, &policy).map_err(StartError::Sandbox)?;
         let (handle, source, pid) = Self::spawn_or_claim(processes, request, None, cancel, spawn_limit).await?;
         let _ = self.config.tasks.attach_process(&job.id, handle.clone());
         let cancelled = {

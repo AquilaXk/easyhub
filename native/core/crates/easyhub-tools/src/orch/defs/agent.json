@@ -94,6 +94,22 @@
       "recover": {
         "type": "boolean",
         "description": "list/send/close/cleanup: rescan disk sessions."
+      },
+      "acceptance_criteria": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "description": "spawn/send: optional deterministic checks verified in code on completion (file:<path> exists|non-empty|json-valid|json-keys:[...]|csv-columns:[...], file_written:<path>, tests_passed:<command>)."
+      },
+      "depends_on": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 32,
+        "description": "spawn: optional upstream task/tag keys in this batch that must complete before this agent starts (must be acyclic)."
       }
     },
     "required": [

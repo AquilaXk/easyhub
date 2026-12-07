@@ -2958,6 +2958,7 @@ impl Run {
         let tools_started_ms = self.env.clock.now_ms();
         let results_from = self.messages.len();
         self.process_tool_batch(&calls, allowed).await?;
+        self.record_batch_receipts(&calls, results_from);
         // A turn recovered from a stream cut that dropped an in-flight tool
         // call carries a notice for the model, delivered after its results.
         if let Some(notice) = response.recovery_notice {
@@ -2980,5 +2981,35 @@ impl Run {
         self.trace("rows-committed", format_args!("rows={} calls={} batch_ms={elapsed_ms}", self.messages.len().saturating_sub(results_from), calls.len()));
         self.emit(RunEvent::ToolPhase(crate::env::ToolPhase::Completed { iteration: self.iterations, calls: calls.len(), elapsed_ms }));
         Ok(())
+    }
+
+    /// Stamps deterministic [`easyhub_tools::orch::receipts::ToolReceipt`] records for every tool result
+    /// committed during the batch just completed.
+    fn record_batch_receipts(&mut self, calls: &[ToolCall], results_from: usize) {
+        let now_ms = u64::try_from(self.env.clock.now_ms()).unwrap_or(0);
+        let calls_by_id: std::collections::HashMap<&str, &ToolCall> = calls.iter().map(|c| (c.id.as_str(), c)).collect();
+        for entry in &self.messages[results_from..] {
+            if entry.message.role != easyhub_core_api::domain::provider::Role::Tool {
+                continue;
+            }
+            let Some(call_id) = entry.message.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some(call) = calls_by_id.get(call_id) else {
+                continue;
+            };
+            let status = match entry.tool_kind {
+                Some(ToolKind::Error | ToolKind::Skipped) => easyhub_tools::orch::receipts::ReceiptStatus::Error,
+                Some(ToolKind::Normal | ToolKind::CacheHit) | None => {
+                    if entry.message.is_error {
+                        easyhub_tools::orch::receipts::ReceiptStatus::Error
+                    } else {
+                        easyhub_tools::orch::receipts::ReceiptStatus::Success
+                    }
+                }
+            };
+            let output_text = crate::message::content_text(&entry.message.content);
+            self.receipts.record(call.id.clone(), call.name.clone(), status, &call.arguments, &output_text, now_ms);
+        }
     }
 }

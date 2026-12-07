@@ -149,3 +149,25 @@ test('the validator accepts explicit tool dependencies and rejects malformed dep
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('all bundled ported skills validate with zero errors and zero warnings', () => {
+  const portedSkills = [
+    'deep-research',
+    'academic-paper-review',
+    'code-documentation',
+    'newsletter-generation',
+    'consulting-analysis',
+    'frontend-design',
+    'skill-reviewer',
+    'github-deep-research',
+    'systematic-literature-review',
+  ];
+  for (const name of portedSkills) {
+    const dir = join(repoRoot, 'src', 'defaults', 'skills', name);
+    const result = validateSkillDirectory(dir);
+    assert.equal(result.ok, true, `${name}: ${JSON.stringify(result.errors)}`);
+    assert.deepEqual(result.errors, [], `${name} errors`);
+    assert.deepEqual(result.warnings, [], `${name} warnings`);
+    assert.equal(result.skill.name, name);
+  }
+});

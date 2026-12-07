@@ -1,12 +1,15 @@
 //! Orchestration tool front ends: `session`, `agent`, `explore`, `Skill`, `load_tool`,
 //! `call_tool`, `setup`, `media`, `tidy`, `office`.
 
+pub mod acceptance;
 pub mod agent;
 pub mod bridge;
+pub mod dag;
 pub mod explore;
 pub mod office;
 pub mod office_writes;
 pub mod ports;
+pub mod receipts;
 pub mod register;
 pub mod schema;
 pub mod service;

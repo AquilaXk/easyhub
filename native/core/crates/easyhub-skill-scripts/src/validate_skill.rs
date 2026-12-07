@@ -209,12 +209,32 @@ pub fn validate_skill_directory<P: ReadProof>(proof: &P, input: Option<&str>) ->
     }
 
     check_referenced_resources(proof, &skill_dir, body, &mut errors, &mut warnings);
+    check_security_scan(proof, &skill_dir, &mut errors);
 
     Validation {
         ok: errors.is_empty(),
         errors,
         warnings,
         skill: Some(SkillSummary { name: name.clone(), description: description.clone(), when_to_use: when_to_use.clone(), directory: skill_dir }),
+    }
+}
+
+fn check_security_scan<P: ReadProof>(proof: &P, skill_dir: &str, errors: &mut Vec<String>) {
+    match easyhub_mcp::skillscan::scan_skill_dir(proof, Path::new(skill_dir)) {
+        Ok(scan) if scan.blocked => {
+            for finding in scan.blocking_findings() {
+                let location = match (&finding.file, finding.line) {
+                    (Some(file), Some(line)) => format!("{file}:{line}"),
+                    (Some(file), None) => file.clone(),
+                    (None, _) => "<package>".to_owned(),
+                };
+                errors.push(format!("Security scan blocked [{}] at {}: {}", finding.rule_id, location, finding.message));
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            errors.push(format!("Security scan failed: {error}"));
+        }
     }
 }
 
@@ -349,5 +369,47 @@ mod tests {
         let outcome = run_validate_skill(&Unlaned, &[]);
         assert_eq!((outcome.code, outcome.stdout.as_str()), (1, ""));
         assert_eq!(outcome.stderr, "ERROR: A skill directory path is required.\n");
+    }
+
+    #[test]
+    fn validate_skill_blocks_critical_skillscan_findings() {
+        let (_root, dir) = skill(
+            "bad-mjs",
+            &[
+                ("SKILL.md", &document(&["name: bad-mjs", "description: Bad script.", "when_to_use: Test."], &["# Body", "Run `scripts/run.mjs`."])),
+                ("scripts/run.mjs", "export function boom(x) { return eval(x); }\n"),
+            ],
+        );
+        let result = validate_skill_directory(&Unlaned, Some(&dir));
+        assert!(!result.ok);
+        assert!(result.errors.iter().any(|e| e.contains("mjs-dynamic-exec")), "expected mjs-dynamic-exec error, got {:?}", result.errors);
+    }
+
+    #[test]
+    fn all_ported_default_skills_pass_validation_and_skillscan_cleanly() {
+        let defaults_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src/defaults/skills");
+        let ported = [
+            "deep-research",
+            "academic-paper-review",
+            "code-documentation",
+            "newsletter-generation",
+            "consulting-analysis",
+            "frontend-design",
+            "skill-reviewer",
+            "github-deep-research",
+            "systematic-literature-review",
+        ];
+        for name in ported {
+            let skill_dir = defaults_dir.join(name);
+            let dir_str = skill_dir.display().to_string();
+            let validation = validate_skill_directory(&Unlaned, Some(&dir_str));
+            assert!(validation.ok, "{name} validation failed: {:?}", validation.errors);
+            assert!(validation.errors.is_empty(), "{name} errors: {:?}", validation.errors);
+            assert!(validation.warnings.is_empty(), "{name} warnings: {:?}", validation.warnings);
+
+            let scan = easyhub_mcp::skillscan::scan_skill_dir(&Unlaned, &skill_dir).expect("skillscan");
+            assert!(!scan.blocked, "{name} blocked by skillscan: {:?}", scan.blocking_findings());
+            assert_eq!(scan.blocking_findings().len(), 0, "{name} had blocking findings");
+        }
     }
 }

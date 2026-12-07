@@ -62,8 +62,17 @@ in `native/core/crates/easyhub-js/src/ssrf_guard.rs` and `native/core/crates/eas
 draw from DeerFlow's `env_policy.py` and `url_safety.py`.
 The clean-room Rust tool-output synopsis extractor (`native/core/crates/easyhub-agent/src/offload_synopsis.rs`),
 cumulative token budget soft-warning/hard-stop policy (`native/core/crates/easyhub-agent/src/limits.rs`, `run.rs`),
-and user-interaction sibling call barrier (`native/core/crates/easyhub-agent/src/barriers.rs`, `batch.rs`)
-reference DeerFlow's `tool_output_synopsis.py`, `token_budget_middleware.py`, and `clarification_middleware.py` designs.
+user-interaction sibling call barrier (`native/core/crates/easyhub-agent/src/barriers.rs`, `batch.rs`),
+static skill security scanner (`native/core/crates/easyhub-mcp/src/skillscan/`, wired into
+`easyhub-mcp/src/skills.rs` and `easyhub-skill-scripts/src/validate_skill.rs`), and
+tool execution receipts, `[rN]` citation verification, deterministic acceptance criteria, and DAG
+dependency scheduling (`native/core/crates/easyhub-tools/src/orch/receipts.rs`, `acceptance.rs`, `dag.rs`,
+`state/todo.rs`, and `easyhub-agent/src/agent_tool/flow/result.rs`) reference DeerFlow's
+`tool_output_synopsis.py`, `token_budget_middleware.py`, `clarification_middleware.py`,
+`skills/skillscan/`, `tool_receipt.py`, `receipt_verification.py`, `delegation_ledger.py`,
+`subagents/acceptance_checks.py`, and `subagents/batch_dependencies.py` designs.
+Eight bundled default skills (`src/defaults/skills/{deep-research,academic-paper-review,code-documentation,newsletter-generation,consulting-analysis,skill-reviewer,github-deep-research,systematic-literature-review}/`)
+are adapted from DeerFlow's MIT-licensed `skills/public/` collection for EasyHub's tool and validation conventions.
 Full license text: `LICENSES/MIT.txt`.
 
 ### Visual Studio Code — Copyright (c) Microsoft Corporation
@@ -345,6 +354,20 @@ beside the crates; the Apache-2.0 text is `LICENSES/Apache-2.0.txt`.
 
 Statement of changes (Apache-2.0 section 4(b)): translated from JavaScript to
 Rust; no pdf.js source file is distributed.
+
+### frontend-design skill (DeerFlow `skills/public/frontend-design`) — Apache License 2.0
+
+<https://github.com/bytedance/deer-flow>
+
+`src/defaults/skills/frontend-design/SKILL.md` is adapted from the Apache-2.0
+`frontend-design` skill distributed with DeerFlow. The unmodified Apache License 2.0
+text is kept beside it in `src/defaults/skills/frontend-design/LICENSE.txt` and in
+`LICENSES/Apache-2.0.txt`.
+
+Statement of changes (Apache-2.0 section 4(b)): removed third-party branding/link
+requirements and model-specific closing text, shortened frontmatter `description` and
+added `when_to_use` to fit EasyHub's skill listing budget, and adapted output guidance
+for EasyHub workspaces.
 
 ### shiguredo_libvpx 2026.2.0-canary.3 — Shiguredo (libvpx-rs authors)
 

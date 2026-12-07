@@ -491,6 +491,7 @@ pub(super) fn start_failure(error: StartError, fallback_shell: &str) -> ToolErro
             let program = program.as_deref().unwrap_or(fallback_shell);
             spawn_failure(error, program, is_shell)
         }
+        StartError::Sandbox(error) => failed(ToolErrorCode::PermissionDenied, format!("Error: [shell-tool-failed] [sandbox failed]\n\n{error}")),
     }
 }
 
