@@ -19,18 +19,18 @@ use async_trait::async_trait;
 use super::rustfmt_modules::{Verdict, check_alone, select};
 use super::shared::*;
 use super::stdin::{LineEndings, configured, format_each};
-use crate::lane::on_lane;
+use crate::lane::in_lane;
+use easyhub_fsio::ReadProof;
 
 /// A manifest by directory: `None` where there is none, the reason where it cannot be used.
 type Manifests = HashMap<PathBuf, Result<Option<toml::Table>, String>>;
 
-fn manifest(cache: &mut Manifests, dir: &Path) -> Result<Option<toml::Table>, String> {
-    cache.entry(dir.to_owned()).or_insert_with(|| read_manifest(&dir.join("Cargo.toml"))).clone()
+fn manifest<P: ReadProof>(lane: &P, cache: &mut Manifests, dir: &Path) -> Result<Option<toml::Table>, String> {
+    cache.entry(dir.to_owned()).or_insert_with(|| read_manifest(lane, &dir.join("Cargo.toml"))).clone()
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_manifest(path: &Path) -> Result<Option<toml::Table>, String> {
-    match std::fs::read_to_string(path) {
+fn read_manifest<P: ReadProof>(lane: &P, path: &Path) -> Result<Option<toml::Table>, String> {
+    match easyhub_fsio::read_to_string(lane, path) {
         Ok(text) => text.parse().map(Some).map_err(|e: toml::de::Error| format!("{} does not parse: {}", path.display(), e.message())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{} could not be read: {e}", path.display())),
@@ -40,9 +40,9 @@ fn read_manifest(path: &Path) -> Result<Option<toml::Table>, String> {
 /// The edition `cargo fmt` would give `file`: that of its nearest package manifest, read through
 /// the workspace manifest when the package inherits it. `None` leaves it to rustfmt's own
 /// configuration; a manifest that cannot be read is an error, never a reason to guess.
-fn package_edition(cache: &mut Manifests, file: &Path) -> Result<Option<String>, String> {
+fn package_edition<P: ReadProof>(lane: &P, cache: &mut Manifests, file: &Path) -> Result<Option<String>, String> {
     for dir in file.ancestors().skip(1) {
-        let Some(table) = manifest(cache, dir)? else { continue };
+        let Some(table) = manifest(lane, cache, dir)? else { continue };
         let Some(package) = table.get("package").and_then(toml::Value::as_table) else { continue };
         let Some(edition) = package.get("edition") else { return Ok(None) };
         if let Some(edition) = edition.as_str() {
@@ -51,20 +51,20 @@ fn package_edition(cache: &mut Manifests, file: &Path) -> Result<Option<String>,
         if edition.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
             return Ok(None);
         }
-        return workspace_edition(cache, dir, package.get("workspace").and_then(toml::Value::as_str));
+        return workspace_edition(lane, cache, dir, package.get("workspace").and_then(toml::Value::as_str));
     }
     Ok(None)
 }
 
 /// `workspace.package.edition` of the workspace a member belongs to: the one its `package.workspace`
 /// names, else the nearest manifest at or above it that has a `[workspace]` table.
-fn workspace_edition(cache: &mut Manifests, member: &Path, named: Option<&str>) -> Result<Option<String>, String> {
+fn workspace_edition<P: ReadProof>(lane: &P, cache: &mut Manifests, member: &Path, named: Option<&str>) -> Result<Option<String>, String> {
     let roots: Vec<PathBuf> = match named {
         Some(root) => vec![member.join(root)],
         None => member.ancestors().map(Path::to_owned).collect(),
     };
     for root in roots {
-        let Some(table) = manifest(cache, &root)? else { continue };
+        let Some(table) = manifest(lane, cache, &root)? else { continue };
         if let Some(workspace) = table.get("workspace").and_then(toml::Value::as_table) {
             return Ok(workspace.get("package").and_then(|p| p.get("edition")).and_then(toml::Value::as_str).map(str::to_owned));
         }
@@ -77,10 +77,12 @@ const CONFIG_NAMES: [&str; 2] = ["rustfmt.toml", ".rustfmt.toml"];
 /// The directory of the configuration rustfmt would find from `file` and does not find from
 /// `cwd`, where it runs: the nearest one below `cwd`, at or above the file, that has one.
 /// Named as a directory, rustfmt picks the configuration file in it as it would on its own.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn config_dir(cwd: &Path, file: &Path) -> Option<String> {
-    let dir =
-        file.ancestors().skip(1).take_while(|dir| *dir != cwd && dir.starts_with(cwd)).find(|dir| CONFIG_NAMES.iter().any(|name| dir.join(name).is_file()))?;
+fn config_dir<P: ReadProof>(lane: &P, cwd: &Path, file: &Path) -> Option<String> {
+    let dir = file
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != cwd && dir.starts_with(cwd))
+        .find(|dir| CONFIG_NAMES.iter().any(|name| easyhub_fsio::is_file(lane, dir.join(name))))?;
     Some(to_rel(cwd, &dir.to_string_lossy()))
 }
 
@@ -92,12 +94,12 @@ struct Place {
 }
 
 /// What is not already said by the project's arguments (`given`: the edition, the configuration).
-fn places_of(cwd: &Path, files: &[String], given: (bool, bool)) -> Vec<Result<Place, String>> {
+fn places_of<P: ReadProof>(lane: &P, cwd: &Path, files: &[String], given: (bool, bool)) -> Vec<Result<Place, String>> {
     let mut cache = Manifests::new();
     let place = |file: &String| {
         let path = cwd.join(file);
-        let edition = if given.0 { None } else { package_edition(&mut cache, &path)? };
-        Ok(Place { edition, config_dir: if given.1 { None } else { config_dir(cwd, &path) } })
+        let edition = if given.0 { None } else { package_edition(lane, &mut cache, &path)? };
+        Ok(Place { edition, config_dir: if given.1 { None } else { config_dir(lane, cwd, &path) } })
     };
     files.iter().map(place).collect()
 }
@@ -131,7 +133,7 @@ async fn check(req: &RunRequest) -> RunnerResult {
     }
     if !alone.is_empty() {
         let (cwd, files, given) = (req.cwd.clone(), alone.clone(), configured(req, "--edition"));
-        let Ok(places) = on_lane(req.lane, move || places_of(&cwd, &files, (given, true))).await else {
+        let Ok(places) = in_lane(req.lane, move |lane| places_of(lane, &cwd, &files, (given, true))).await else {
             return engine_stopped("rustfmt could not run: its lane did not read the package manifests".to_owned());
         };
         let mut runnable = Vec::new();
@@ -168,7 +170,7 @@ async fn check(req: &RunRequest) -> RunnerResult {
 async fn format_files(req: &RunRequest, write: bool) -> RunnerResult {
     let (cwd, files) = (req.cwd.clone(), req.files.clone());
     let given = (configured(req, "--edition"), configured(req, "--config-path"));
-    let Ok(places) = on_lane(req.lane, move || places_of(&cwd, &files, given)).await else {
+    let Ok(places) = in_lane(req.lane, move |lane| places_of(lane, &cwd, &files, given)).await else {
         return engine_stopped("rustfmt could not run: its lane did not read the package manifests".to_owned());
     };
     let plan = |index: usize| -> Result<Vec<String>, String> {

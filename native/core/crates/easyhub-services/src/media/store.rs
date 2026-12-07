@@ -8,16 +8,17 @@
 //! set aside as `<file>.corrupt-<ts>` and the last good copy restored; any other read failure
 //! propagates, so a mutation never writes an empty catalog over an unreadable one.
 
-use std::fs;
 use std::io::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use easyhub_core_base::support::{FsFailure, FsStep};
-use easyhub_rt::DurabilityIo;
+use easyhub_fsio::{ReadProof, WriteProof};
+use easyhub_rt::{DurabilityIo, InLane};
 use serde_json::{Map, Value, json};
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use unicode_normalization::UnicodeNormalization;
 
 pub const MEDIA_KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -193,35 +194,34 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
-    write_atomic_stepped(path, bytes, backup).map_err(|failure| failure.error)
+pub(crate) fn write_atomic<P: WriteProof>(lane: &P, path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
+    write_atomic_stepped(lane, path, bytes, backup).map_err(|failure| failure.error)
 }
 
 /// `writeFileAtomicSync` / `updateJsonAtomicSync`'s publication: a sibling temp file
 /// `<name>.easyhub-tmp-<16 hex>`, synced, then renamed over the file (the replaced copy kept as
 /// `<file>.bak` when asked). A failure names the call that failed, as Node's error text does; the
 /// temp file of a failed publication is removed.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-pub(crate) fn write_atomic_stepped(path: &Path, bytes: &[u8], backup: bool) -> Result<(), FsFailure> {
+pub(crate) fn write_atomic_stepped<P: WriteProof>(lane: &P, path: &Path, bytes: &[u8], backup: bool) -> Result<(), FsFailure> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| FsFailure { error, step: FsStep::Mkdir(parent.to_owned()) })?;
+        easyhub_fsio::create_dir_all(lane, parent).map_err(|error| FsFailure { error, step: FsStep::Mkdir(parent.to_owned()) })?;
     }
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".easyhub-tmp-{:016x}", uuid::Uuid::new_v4().as_u64_pair().0));
     let tmp = path.with_file_name(name);
     let written = (|| {
-        let mut file = fs::File::create(&tmp).map_err(|error| FsFailure { error, step: FsStep::Open(tmp.clone()) })?;
+        let mut file = easyhub_fsio::File::create(lane, &tmp).map_err(|error| FsFailure { error, step: FsStep::Open(tmp.clone()) })?;
         file.write_all(bytes).map_err(|error| FsFailure { error, step: FsStep::Write })?;
-        file.sync_all().map_err(|error| FsFailure { error, step: FsStep::Fsync })
+        file.sync_all(lane).map_err(|error| FsFailure { error, step: FsStep::Fsync })
     })();
     let published = written.and_then(|()| {
-        if backup && path.exists() {
-            let _ = fs::copy(path, backup_path(path));
+        if backup && easyhub_fsio::exists(lane, path).unwrap_or(false) {
+            let _ = easyhub_fsio::copy(lane, path, backup_path(path));
         }
-        fs::rename(&tmp, path).map_err(|error| FsFailure { error, step: FsStep::Rename(tmp.clone(), path.to_owned()) })
+        easyhub_fsio::rename(lane, &tmp, path).map_err(|error| FsFailure { error, step: FsStep::Rename(tmp.clone(), path.to_owned()) })
     });
     if published.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = easyhub_fsio::remove_file(lane, &tmp);
     }
     published
 }
@@ -234,22 +234,21 @@ fn backup_path(path: &Path) -> PathBuf {
 
 /// Reads a JSON state file. Absent → `None`. Damaged (unparsable or failing `valid`) → set
 /// aside, the backup restored when it is good, else `None`. Other failures propagate.
-pub(crate) fn read_state(path: &Path, valid: impl Fn(&Value) -> bool) -> Result<Option<Value>, MediaError> {
-    read_state_at(path, valid, now_ms())
+pub(crate) fn read_state<P: WriteProof>(lane: &P, path: &Path, valid: impl Fn(&Value) -> bool) -> Result<Option<Value>, MediaError> {
+    read_state_at(lane, path, valid, now_ms())
 }
 
 /// [`read_state`] whose set-aside copy is stamped `now` (`.corrupt-<Date.now()>`).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_state_at(path: &Path, valid: impl Fn(&Value) -> bool, now: i64) -> Result<Option<Value>, MediaError> {
+fn read_state_at<P: WriteProof>(lane: &P, path: &Path, valid: impl Fn(&Value) -> bool, now: i64) -> Result<Option<Value>, MediaError> {
     let parse = |p: &Path| -> std::io::Result<Option<Value>> {
-        match fs::read(p) {
+        match easyhub_fsio::read(lane, p) {
             // Node cuts a prompt (4000 units) and a board name (120) inside an emoji: half of one is U+FFFD here.
             Ok(bytes) => Ok(serde_json::from_slice::<Value>(&easyhub_js::json_well_formed(&bytes)).ok().filter(|v| valid(v))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     };
-    if !path.exists() {
+    if !easyhub_fsio::exists(lane, path).unwrap_or(false) {
         return Ok(None);
     }
     if let Some(value) = parse(path)? {
@@ -257,10 +256,10 @@ fn read_state_at(path: &Path, valid: impl Fn(&Value) -> bool, now: i64) -> Resul
     }
     let mut aside = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     aside.push(format!(".corrupt-{now}"));
-    let _ = fs::rename(path, path.with_file_name(aside));
+    let _ = easyhub_fsio::rename(lane, path, path.with_file_name(aside));
     let restored = parse(&backup_path(path))?;
     if let Some(value) = &restored {
-        write_atomic(path, &serde_json::to_vec(value)?, false)?;
+        write_atomic(lane, path, &serde_json::to_vec(value)?, false)?;
     }
     Ok(restored)
 }
@@ -286,6 +285,33 @@ fn has_array(key: &'static str) -> impl Fn(&Value) -> bool {
     move |v| v.get(key).is_some_and(Value::is_array)
 }
 
+/// A [`MediaStore`] paired with proof that the caller runs on a write lane.
+///
+/// Obtained inside [`MediaStore::run`] (carrying the real `DurabilityIo` lane proof) or
+/// explicitly via [`MediaStore::with_proof`].
+pub struct MediaStoreLane<'a, P: WriteProof = InLane<DurabilityIo>> {
+    store: &'a MediaStore,
+    lane: &'a P,
+}
+
+impl<'a, P: WriteProof> MediaStoreLane<'a, P> {
+    pub fn lane(&self) -> &'a P {
+        self.lane
+    }
+
+    pub fn store(&self) -> &'a MediaStore {
+        self.store
+    }
+}
+
+impl<P: WriteProof> Deref for MediaStoreLane<'_, P> {
+    type Target = MediaStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.store
+    }
+}
+
 impl MediaStore {
     pub fn new(data_dir: &Path, lane: DurabilityIo) -> Self {
         Self::with_marks(data_dir, lane, Marks::default())
@@ -304,59 +330,13 @@ impl MediaStore {
         }
     }
 
+    /// Pairs this store with an explicit write proof for synchronous callers and test fixtures.
+    pub fn with_proof<'a, P: WriteProof>(&'a self, lane: &'a P) -> MediaStoreLane<'a, P> {
+        MediaStoreLane { store: self, lane }
+    }
+
     fn now(&self) -> i64 {
         (self.marks.now)()
-    }
-
-    /// `ensureDirs()`: the assets folder exists once the catalog is touched.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-    fn ensure_dirs(&self) -> Result<(), MediaError> {
-        fs::create_dir_all(self.assets_dir())?;
-        Ok(())
-    }
-
-    /// `migrateAssetLayout`: flat v1 assets move into their kind/provider/model/date folders, once
-    /// per store, on the first save (a write-side task: a read never waits on it). An asset whose
-    /// file is already in place is renamed in the index only; one that cannot move stays as it is.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-    fn migrate_asset_layout(&self) -> Result<(), MediaError> {
-        use std::sync::atomic::Ordering;
-        if self.layout_checked.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let now = self.now();
-        self.mutate_assets(|current| {
-            let mut changed = false;
-            let assets: Vec<Value> = current
-                .into_iter()
-                .map(|entry| {
-                    let target_file = organized_asset_file(&entry, now);
-                    let source = self.stored_asset_path(str_field(&entry, "file"));
-                    let Some(target) = self.stored_asset_path(&target_file) else { return entry };
-                    if str_field(&entry, "file").replace('\\', "/") == target_file {
-                        return entry;
-                    }
-                    let moved = |mut entry: Value| {
-                        entry["file"] = json!(target_file);
-                        entry
-                    };
-                    if target.exists() {
-                        changed = true;
-                        return moved(entry);
-                    }
-                    let Some(source) = source.filter(|source| source.exists()) else { return entry };
-                    let renamed = target.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::rename(&source, &target));
-                    if renamed.is_err() {
-                        return entry;
-                    }
-                    changed = true;
-                    moved(entry)
-                })
-                .collect();
-            (changed.then_some(assets), ())
-        })?;
-        self.layout_checked.store(true, Ordering::Release);
-        Ok(())
     }
 
     /// The clock and ids the jobs over this store stamp with.
@@ -364,11 +344,25 @@ impl MediaStore {
         &self.marks
     }
 
-    /// Runs one store operation as a job on the durability lane. The methods below read and
-    /// write files, so an async caller never calls them directly.
-    pub async fn run<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce(&MediaStore) -> T + Send + 'static) -> Result<T, MediaError> {
+    /// Derived tile/detail renditions: a rebuildable cache beside the assets, never inside them.
+    pub fn renditions_dir(&self) -> PathBuf {
+        self.dir.join("renditions")
+    }
+
+    /// Base64 of a file for the inline path; larger files belong on the file route.
+    pub fn inline_base64<P: ReadProof>(lane: &P, path: &Path) -> Result<String, MediaError> {
+        use base64::Engine;
+        if easyhub_fsio::metadata(lane, path)?.len() > MAX_INLINE_BYTES {
+            return Err(MediaError::TooLarge);
+        }
+        Ok(base64::engine::general_purpose::STANDARD.encode(easyhub_fsio::read(lane, path)?))
+    }
+
+    /// Runs one store operation as a job on the durability lane. The file-touching methods live
+    /// on [`MediaStoreLane`], so an async caller never invokes them directly.
+    pub async fn run<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce(&MediaStoreLane<'_>) -> T + Send + 'static) -> Result<T, MediaError> {
         let this = self.clone();
-        Ok(on_lane(self.lane, move || work(&this)).await?)
+        Ok(in_lane(self.lane, move |lane| work(&this.with_proof(lane))).await?)
     }
 
     fn assets_dir(&self) -> PathBuf {
@@ -409,10 +403,64 @@ impl MediaStore {
         // there (a download answers `not-a-file`), and a discard's `remove_file` cannot remove a folder.
         path.starts_with(&root).then_some(path)
     }
+}
+
+impl<P: WriteProof> MediaStoreLane<'_, P> {
+    /// `ensureDirs()`: the assets folder exists once the catalog is touched.
+    fn ensure_dirs(&self) -> Result<(), MediaError> {
+        easyhub_fsio::create_dir_all(self.lane, self.assets_dir())?;
+        Ok(())
+    }
+
+    /// `migrateAssetLayout`: flat v1 assets move into their kind/provider/model/date folders, once
+    /// per store, on the first save (a write-side task: a read never waits on it). An asset whose
+    /// file is already in place is renamed in the index only; one that cannot move stays as it is.
+    fn migrate_asset_layout(&self) -> Result<(), MediaError> {
+        use std::sync::atomic::Ordering;
+        if self.layout_checked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let now = self.now();
+        self.mutate_assets(|current| {
+            let mut changed = false;
+            let assets: Vec<Value> = current
+                .into_iter()
+                .map(|entry| {
+                    let target_file = organized_asset_file(&entry, now);
+                    let source = self.stored_asset_path(str_field(&entry, "file"));
+                    let Some(target) = self.stored_asset_path(&target_file) else { return entry };
+                    if str_field(&entry, "file").replace('\\', "/") == target_file {
+                        return entry;
+                    }
+                    let moved = |mut entry: Value| {
+                        entry["file"] = json!(target_file);
+                        entry
+                    };
+                    if easyhub_fsio::exists(self.lane, &target).unwrap_or(false) {
+                        changed = true;
+                        return moved(entry);
+                    }
+                    let Some(source) = source.filter(|source| easyhub_fsio::exists(self.lane, source).unwrap_or(false)) else { return entry };
+                    let renamed = target
+                        .parent()
+                        .map_or(Ok(()), |parent| easyhub_fsio::create_dir_all(self.lane, parent))
+                        .and_then(|()| easyhub_fsio::rename(self.lane, &source, &target));
+                    if renamed.is_err() {
+                        return entry;
+                    }
+                    changed = true;
+                    moved(entry)
+                })
+                .collect();
+            (changed.then_some(assets), ())
+        })?;
+        self.layout_checked.store(true, Ordering::Release);
+        Ok(())
+    }
 
     /// The catalog from disk, a damaged file set aside.
     fn read_assets(&self) -> Result<Vec<Value>, MediaError> {
-        Ok(read_state_at(&self.index_path(), has_array("assets"), self.now())?
+        Ok(read_state_at(self.lane, &self.index_path(), has_array("assets"), self.now())?
             .and_then(|v| v.get("assets").and_then(Value::as_array).cloned())
             .unwrap_or_default())
     }
@@ -448,7 +496,7 @@ impl MediaStore {
     }
 
     fn write_assets(&self, assets: &[Value]) -> Result<(), MediaError> {
-        write_atomic_stepped(&self.index_path(), &serde_json::to_vec(&json!({"version": 2, "assets": assets}))?, true).map_err(MediaError::Fs)
+        write_atomic_stepped(self.lane, &self.index_path(), &serde_json::to_vec(&json!({"version": 2, "assets": assets}))?, true).map_err(MediaError::Fs)
     }
 
     /// The one catalog read-modify-write (`mutateIndex`); `mutate` returning `None` writes nothing.
@@ -479,7 +527,7 @@ impl MediaStore {
     }
 
     fn read_boards(&self) -> Result<Vec<Value>, MediaError> {
-        Ok(read_state_at(&self.boards_path(), has_array("boards"), self.now())?
+        Ok(read_state_at(self.lane, &self.boards_path(), has_array("boards"), self.now())?
             .and_then(|v| v.get("boards").and_then(Value::as_array).cloned())
             .unwrap_or_default())
     }
@@ -489,7 +537,7 @@ impl MediaStore {
         let _held = file_lock(&self.boards_path())?;
         let (next, out) = mutate(self.read_boards()?);
         if let Some(next) = next {
-            write_atomic_stepped(&self.boards_path(), &serde_json::to_vec(&json!({"version": 1, "boards": next}))?, true).map_err(MediaError::Fs)?;
+            write_atomic_stepped(self.lane, &self.boards_path(), &serde_json::to_vec(&json!({"version": 1, "boards": next}))?, true).map_err(MediaError::Fs)?;
         }
         Ok(out)
     }
@@ -522,7 +570,7 @@ impl MediaStore {
         let file = organized_asset_file(&entry, now);
         let path = self.stored_asset_path(&file).ok_or_else(|| invalid("invalid media asset path"))?;
         // Durable before the index names it.
-        write_atomic(&path, bytes, false)?;
+        write_atomic(self.lane, &path, bytes, false)?;
         easyhub_workspace::killpoint::hit("media-save:before-index");
         entry["file"] = json!(file);
         let saved = entry.clone();
@@ -554,14 +602,13 @@ impl MediaStore {
 
     /// The original of a video or audio asset with its bytes, for a job that works from it. `None` when
     /// the asset or its file is gone; a file past `max_bytes` is refused before it is read.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn read_original(&self, id: &str, max_bytes: u64) -> Result<Option<(Value, Vec<u8>)>, MediaError> {
         let Some(Located::Readable(entry)) = self.locate_file(id)? else { return Ok(None) };
         let path = PathBuf::from(str_field(&entry, "path"));
-        if fs::metadata(&path)?.len() > max_bytes {
+        if easyhub_fsio::metadata(self.lane, &path)?.len() > max_bytes {
             return Err(MediaError::TooLarge);
         }
-        let bytes = fs::read(&path)?;
+        let bytes = easyhub_fsio::read(self.lane, &path)?;
         Ok(Some((entry, bytes)))
     }
 
@@ -584,11 +631,6 @@ impl MediaStore {
         let mut made: Vec<Value> = self.read_index()?.iter().filter(|e| str_field(e, "jobId") == job_id).cloned().collect();
         made.sort_by_key(|e| e.get("outputIndex").and_then(Value::as_u64).unwrap_or(0));
         Ok(made)
-    }
-
-    /// Derived tile/detail renditions: a rebuildable cache beside the assets, never inside them.
-    pub fn renditions_dir(&self) -> PathBuf {
-        self.dir.join("renditions")
     }
 
     /// Persists a duration probed while building a rendition, so the gallery badge survives a
@@ -616,18 +658,7 @@ impl MediaStore {
         })
     }
 
-    /// Base64 of a file for the inline path; larger files belong on the file route.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-    pub fn inline_base64(path: &Path) -> Result<String, MediaError> {
-        use base64::Engine;
-        if fs::metadata(path)?.len() > MAX_INLINE_BYTES {
-            return Err(MediaError::TooLarge);
-        }
-        Ok(base64::engine::general_purpose::STANDARD.encode(fs::read(path)?))
-    }
-
     /// The asset's original as a file. `None` when unknown or its bytes are gone.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn resolve_file(&self, id: &str) -> Result<Option<Value>, MediaError> {
         Ok(match self.locate_file(id)? {
             Some(Located::Readable(entry)) => Some(entry),
@@ -637,11 +668,10 @@ impl MediaStore {
 
     /// [`resolve_file`](Self::resolve_file) that says why a file that exists is not served: a FIFO,
     /// device or socket behind an asset name would hang the reader, so it is reported, never opened.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn locate_file(&self, id: &str) -> Result<Option<Located>, MediaError> {
         let Some(mut entry) = self.get_asset(id)? else { return Ok(None) };
         let Some(path) = self.stored_asset_path(str_field(&entry, "file")) else { return Ok(None) };
-        let Ok(meta) = fs::metadata(&path) else { return Ok(None) };
+        let Ok(meta) = easyhub_fsio::metadata(self.lane, &path) else { return Ok(None) };
         entry["variant"] = json!("original");
         entry["path"] = json!(path.to_string_lossy());
         entry["available"] = json!(true);
@@ -649,21 +679,18 @@ impl MediaStore {
     }
 
     /// Base64 for the inline path; larger files belong on the file route.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn read_asset(&self, id: &str) -> Result<Option<Value>, MediaError> {
         let Some(mut file) = self.resolve_file(id)? else { return Ok(None) };
-        file["base64"] = json!(Self::inline_base64(Path::new(str_field(&file, "path")))?);
+        file["base64"] = json!(MediaStore::inline_base64(self.lane, Path::new(str_field(&file, "path")))?);
         Ok(Some(file))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn asset_path(&self, id: &str) -> Result<Option<PathBuf>, MediaError> {
-        Ok(self.get_asset(id)?.and_then(|e| self.stored_asset_path(str_field(&e, "file"))).filter(|p| p.exists()))
+        Ok(self.get_asset(id)?.and_then(|e| self.stored_asset_path(str_field(&e, "file"))).filter(|p| easyhub_fsio::exists(self.lane, p).unwrap_or(false)))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn assets_root(&self) -> PathBuf {
-        let _ = fs::create_dir_all(self.assets_dir());
+        let _ = easyhub_fsio::create_dir_all(self.lane, self.assets_dir());
         self.assets_dir()
     }
 
@@ -679,17 +706,15 @@ impl MediaStore {
         Ok(json!({"id": id, "removed": removed}))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     fn discard(&self, entry: &Value) {
         if let Some(path) = self.stored_asset_path(str_field(entry, "file")) {
-            let _ = fs::remove_file(path);
+            let _ = easyhub_fsio::remove_file(self.lane, path);
         }
-        super::renditions::remove_renditions(&self.renditions_dir(), str_field(entry, "id"));
+        super::renditions::remove_renditions(self.lane, &self.renditions_dir(), str_field(entry, "id"));
     }
 
     /// Bulk cleanup. Filters AND together; one selector (ids, before, missing, all) is required
     /// so an empty request can never wipe the gallery. `dry_run` answers the matching ids.
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     pub fn delete_assets(&self, p: &Value) -> Result<Value, MediaError> {
         let ids: Option<Vec<String>> =
             p.get("ids").and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect());
@@ -713,7 +738,7 @@ impl MediaStore {
                 && (board.is_empty() || str_field(e, "boardId") == board)
                 && ids.as_ref().is_none_or(|ids| ids.iter().any(|i| i == str_field(e, "id")))
                 && before.is_none_or(|b| (e.get("createdAt").and_then(Value::as_f64).unwrap_or(0.0)) < b)
-                && (!missing || self.stored_asset_path(str_field(e, "file")).is_none_or(|p| !p.exists()))
+                && (!missing || self.stored_asset_path(str_field(e, "file")).is_none_or(|p| !easyhub_fsio::exists(self.lane, p).unwrap_or(false)))
         };
         if dry_run {
             let ids: Vec<String> = self.read_index()?.iter().filter(|e| matches(e)).map(|e| str_field(e, "id").to_owned()).collect();
@@ -878,9 +903,8 @@ impl MediaStore {
 
     // ---- Remembered selection and user pins (`defaults.json`).
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
     fn read_defaults(&self) -> Map<String, Value> {
-        fs::read(self.defaults_path())
+        easyhub_fsio::read(self.lane, self.defaults_path())
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| if let Value::Object(o) = v { Some(o) } else { None })
@@ -888,7 +912,7 @@ impl MediaStore {
     }
 
     fn write_defaults(&self, all: Map<String, Value>) -> Result<(), MediaError> {
-        write_atomic(&self.defaults_path(), &serde_json::to_vec(&Value::Object(all))?, false)?;
+        write_atomic(self.lane, &self.defaults_path(), &serde_json::to_vec(&Value::Object(all))?, false)?;
         Ok(())
     }
 
@@ -956,6 +980,8 @@ impl MediaStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn store() -> (tempfile::TempDir, MediaStore) {
@@ -965,12 +991,16 @@ mod tests {
     }
 
     fn save(store: &MediaStore, kind: &str) -> Value {
-        store.save_asset(kind, "gemini", "m/1", "p", json!({}), if kind == "video" { "video/mp4" } else { "image/png" }, b"bytes", Map::new()).unwrap()
+        store
+            .with_proof(&easyhub_fsio::Unlaned)
+            .save_asset(kind, "gemini", "m/1", "p", json!({}), if kind == "video" { "video/mp4" } else { "image/png" }, b"bytes", Map::new())
+            .unwrap()
     }
 
     #[test]
     fn assets_are_organized_listed_newest_first_and_deleted_with_their_file() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         let b = save(&s, "video");
         assert!(str_field(&a, "file").starts_with("images/gemini/m-1/"));
@@ -987,7 +1017,8 @@ mod tests {
 
     #[test]
     fn a_job_finds_every_asset_it_saved_in_the_order_it_made_them() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let saved = |index: u64| {
             let meta = Map::from_iter([("jobId".to_owned(), json!("job-1")), ("outputIndex".to_owned(), json!(index))]);
             s.save_asset("image", "gemini", "m/1", "p", json!({}), "image/png", b"bytes", meta).unwrap()
@@ -1001,7 +1032,8 @@ mod tests {
 
     #[test]
     fn a_file_is_readable_gone_or_special_and_only_the_readable_one_resolves() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         let id = str_field(&a, "id");
         assert!(matches!(s.locate_file(id).unwrap(), Some(Located::Readable(_))));
@@ -1023,7 +1055,8 @@ mod tests {
 
     #[test]
     fn inline_read_returns_base64_and_unknown_ids_are_none() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         let read = s.read_asset(str_field(&a, "id")).unwrap().unwrap();
         assert_eq!(read["base64"], "Ynl0ZXM=");
@@ -1032,7 +1065,8 @@ mod tests {
 
     #[test]
     fn inline_read_rejects_assets_that_exceed_the_link_frame_cap_as_too_large() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "video");
         let id = str_field(&a, "id");
         let path = s.asset_path(id).unwrap().unwrap();
@@ -1054,7 +1088,8 @@ mod tests {
 
     #[test]
     fn bulk_delete_needs_a_selector_and_dry_run_deletes_nothing() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         save(&s, "video");
         assert!(s.delete_assets(&json!({})).is_err());
@@ -1069,7 +1104,8 @@ mod tests {
     /// `Number(before)` (store.mjs): a numeric string is a cutoff like a number; one that is not a positive number is none.
     #[test]
     fn a_numeric_string_before_is_a_cutoff() {
-        let (_dir, s) = store();
+        let (_dir, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         let far = "99999999999999";
         assert_eq!(s.delete_assets(&json!({"before": far, "dryRun": true})).unwrap()["ids"], json!([a["id"]]));
@@ -1080,7 +1116,8 @@ mod tests {
 
     #[test]
     fn boards_group_results_and_deleting_one_keeps_them() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         let id = str_field(&a, "id").to_owned();
         let board = s.create_board(Some(&json!("  My   board "))).unwrap();
@@ -1100,7 +1137,8 @@ mod tests {
 
     #[test]
     fn defaults_and_pins_round_trip_independently() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         assert_eq!(s.get_default(Some(&json!("image"))), Value::Null);
         s.set_default(&json!({"kind": "image", "lane": "gemini", "model": "m"})).unwrap();
         s.set_pin(&json!({"kind": "video", "lane": "xai", "account": "a"})).unwrap();
@@ -1117,7 +1155,8 @@ mod tests {
 
     #[test]
     fn a_damaged_index_is_set_aside_and_the_backup_restored() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         save(&s, "image");
         save(&s, "image");
         fs::write(s.index_path(), b"\0\0\0").unwrap();
@@ -1139,7 +1178,8 @@ mod tests {
     /// `indexSignature` includes: the next read sees it.
     #[test]
     fn an_outside_rewrite_of_the_same_size_with_the_mtime_restored_is_seen() {
-        let (_d, s) = store();
+        let (_d, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let a = save(&s, "image");
         assert_eq!(s.list_assets(None, None, None, "").unwrap()["assets"][0]["prompt"], "p");
         let path = s.index_path();
@@ -1216,7 +1256,7 @@ mod tests {
     fn save_child() {
         let Ok(dir) = std::env::var("EASYHUB_MEDIA_SAVE_DIR") else { return };
         let s = MediaStore::new(Path::new(&dir), easyhub_rt::testing::tokens().durability_io);
-        let saved = s.save_asset("image", "gemini", "m/1", "p", json!({}), "image/png", b"bytes", Map::new());
+        let saved = s.with_proof(&easyhub_fsio::Unlaned).save_asset("image", "gemini", "m/1", "p", json!({}), "image/png", b"bytes", Map::new());
         let outcome = match saved {
             Ok(entry) => json!({"id": entry["id"]}),
             Err(error) => json!({"error": error.to_string()}),
@@ -1259,7 +1299,10 @@ mod tests {
         assert_eq!(fs::read(&orphans[0]).unwrap(), b"bytes");
         // The next process reads the index whole; the orphan is not in it.
         let next = MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io);
-        assert_eq!(next.list_assets(None, None, None, "").unwrap(), json!({"total": 1, "assets": [kept], "counts": {"image": 1, "video": 0, "audio": 0}}));
+        assert_eq!(
+            next.with_proof(&easyhub_fsio::Unlaned).list_assets(None, None, None, "").unwrap(),
+            json!({"total": 1, "assets": [kept], "counts": {"image": 1, "video": 0, "audio": 0}})
+        );
         assert!(!fs::read_dir(&next.dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(".corrupt-")), "nothing was set aside");
     }
 
@@ -1269,7 +1312,8 @@ mod tests {
     /// lost). With the lock free, the same save waits its turn, and all three are in the catalog.
     #[test]
     fn a_save_in_another_process_cannot_write_the_index_this_one_is_changing() {
-        let (dir, s) = store();
+        let (dir, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let first = save(&s, "image");
         let during = Arc::new(Mutex::new(None));
         *s.holding_index.lock().unwrap() = Some(Arc::new({
@@ -1293,12 +1337,13 @@ mod tests {
     /// It does not force an interleaving; the exclusion itself is shown across processes above.
     #[test]
     fn two_stores_over_one_folder_saving_at_once_keep_both() {
-        let (dir, s) = store();
+        let (dir, raw) = store();
+        let s = raw.with_proof(&easyhub_fsio::Unlaned);
         save(&s, "image");
         let first = s.list_assets(None, None, None, "").unwrap()["assets"][0].clone();
         let other = MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io);
         let (a, b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| save(&s, "image"));
+            let a = scope.spawn(|| save(&raw, "image"));
             let b = scope.spawn(|| save(&other, "video"));
             (a.join().unwrap(), b.join().unwrap())
         });
@@ -1311,7 +1356,7 @@ mod tests {
         want.sort();
         assert_eq!(ids(s.list_assets(None, None, None, "").unwrap()), want);
         let next = MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io);
-        assert_eq!(ids(next.list_assets(None, None, None, "").unwrap()), want, "both are on disk");
+        assert_eq!(ids(next.with_proof(&easyhub_fsio::Unlaned).list_assets(None, None, None, "").unwrap()), want, "both are on disk");
     }
 
     #[test]

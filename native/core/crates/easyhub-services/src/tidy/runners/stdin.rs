@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::shared::*;
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::tidy::process::map_limit;
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -52,14 +52,12 @@ pub enum LineEndings {
     Engine,
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
+fn read_source<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> std::io::Result<Vec<u8>> {
+    easyhub_fsio::read(lane, path)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_source(path: &Path, text: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, text)
+fn write_source<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path, text: &[u8]) -> std::io::Result<()> {
+    easyhub_fsio::write(lane, path, text)
 }
 
 /// The arguments, after the engine's configured ones, for the file at an index of the request's
@@ -85,9 +83,9 @@ enum One {
 async fn one(req: &RunRequest, id: &str, index: usize, write: bool, endings: LineEndings, plan: Plan<'_>) -> One {
     let lane = || One::Stopped(format!("{id} could not run: its lane did not do the file work"));
     let path = req.cwd.join(&req.files[index]);
-    let source = match on_lane(req.lane, {
+    let source = match in_lane(req.lane, {
         let path = path.clone();
-        move || read_source(&path)
+        move |lane| read_source(lane, &path)
     })
     .await
     {
@@ -131,7 +129,7 @@ async fn one(req: &RunRequest, id: &str, index: usize, write: bool, endings: Lin
     }
     if write {
         let whole = [mark, &formatted[..]].concat();
-        match on_lane(req.lane, move || write_source(&path, &whole)).await {
+        match in_lane(req.lane, move |lane| write_source(lane, &path, &whole)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return One::Unprocessed(format!("could not be written: {e}")),
             Err(_) => return lane(),

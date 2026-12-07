@@ -160,16 +160,16 @@ fn a_file_is_data_only_when_its_first_block_is_not_all_zeros() {
         std::fs::write(&path, bytes).unwrap();
         path
     };
-    assert!(!file_has_data(&dir.path().join("missing")));
-    assert!(!file_has_data(&write("empty", b"")));
-    assert!(!file_has_data(&write("zeros", &[0u8; 10_000])), "a preallocated file is not data");
-    assert!(file_has_data(&write("data", b"GGUF")));
+    assert!(!file_has_data(&easyhub_fsio::Unlaned, &dir.path().join("missing")));
+    assert!(!file_has_data(&easyhub_fsio::Unlaned, &write("empty", b"")));
+    assert!(!file_has_data(&easyhub_fsio::Unlaned, &write("zeros", &[0u8; 10_000])), "a preallocated file is not data");
+    assert!(file_has_data(&easyhub_fsio::Unlaned, &write("data", b"GGUF")));
     let mut late = vec![0u8; 4096];
     late.push(1);
-    assert!(!file_has_data(&write("late", &late)), "only the first 4096 bytes are looked at");
+    assert!(!file_has_data(&easyhub_fsio::Unlaned, &write("late", &late)), "only the first 4096 bytes are looked at");
     let mut early = vec![0u8; 4095];
     early.push(1);
-    assert!(file_has_data(&write("early", &early)));
+    assert!(file_has_data(&easyhub_fsio::Unlaned, &write("early", &early)));
 }
 
 #[test]
@@ -177,10 +177,10 @@ fn an_exact_file_has_the_announced_size_and_data() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.gguf");
     std::fs::write(&path, b"GGUFdata").unwrap();
-    assert!(exact_file(&path, 8));
-    assert!(!exact_file(&path, 9));
-    assert!(!exact_file(&dir.path().join("missing"), 0));
+    assert!(exact_file(&easyhub_fsio::Unlaned, &path, 8));
+    assert!(!exact_file(&easyhub_fsio::Unlaned, &path, 9));
+    assert!(!exact_file(&easyhub_fsio::Unlaned, &dir.path().join("missing"), 0));
     std::fs::write(&path, [0u8; 8]).unwrap();
-    assert!(!exact_file(&path, 8), "the right size but no data");
-    assert!(!exact_file(dir.path(), 0), "a folder is no file");
+    assert!(!exact_file(&easyhub_fsio::Unlaned, &path, 8), "the right size but no data");
+    assert!(!exact_file(&easyhub_fsio::Unlaned, dir.path(), 0), "a folder is no file");
 }

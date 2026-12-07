@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use easyhub_fsio::ReadProof;
 use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::lane::in_lane;
-use crate::lane::on_lane;
 
 use super::catalog::{EngineEntry, engine_entry, engines_for_languages};
 use super::install::{managed_engine_binary, manifest_asset, read_engines_manifest};
@@ -63,25 +63,24 @@ pub struct TidyConfig {
 /// Reads `.easyhub/tidy.json` on the lane; a file that cannot be honoured comes back with `error`.
 async fn read_tidy_config(lane: DurabilityIo, cwd: &Path) -> TidyConfig {
     let owned = cwd.to_owned();
-    on_lane(lane, move || read_tidy_config_blocking(&owned))
+    in_lane(lane, move |lane| read_tidy_config_blocking(lane, &owned))
         .await
         .unwrap_or_else(|e| TidyConfig { error: format!("cannot read {TIDY_CONFIG_RELATIVE_PATH}: {e}"), ..Default::default() })
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_tidy_config_blocking(cwd: &Path) -> TidyConfig {
+fn read_tidy_config_blocking<P: ReadProof>(lane: &P, cwd: &Path) -> TidyConfig {
     let path = cwd.join(".easyhub").join("tidy.json");
     // Absent means no entry at that path; a link to nothing is an entry that cannot be read.
-    match std::fs::symlink_metadata(&path) {
+    match easyhub_fsio::symlink_metadata(lane, &path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TidyConfig::default(),
         Err(e) => return TidyConfig { present: true, error: format!("cannot read {TIDY_CONFIG_RELATIVE_PATH}: {e}"), ..Default::default() },
         Ok(_) => {}
     }
-    let text = match std::fs::read_to_string(&path) {
+    let text = match easyhub_fsio::read_to_string(lane, &path) {
         Ok(text) => text,
         Err(e) => return TidyConfig { present: true, error: format!("cannot read {TIDY_CONFIG_RELATIVE_PATH}: {e}"), ..Default::default() },
     };
-    match parse_tidy_config(&text, cwd) {
+    match parse_tidy_config(lane, &text, cwd) {
         Ok(config) => TidyConfig { present: true, ..config },
         Err(e) => TidyConfig { present: true, error: format!("{TIDY_CONFIG_RELATIVE_PATH}: {e}"), ..Default::default() },
     }
@@ -89,8 +88,7 @@ fn read_tidy_config_blocking(cwd: &Path) -> TidyConfig {
 
 /// Parses the project config, refusing anything it could only honour by guessing. Blocking: an
 /// engine `cwd` is checked on disk.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn parse_tidy_config(text: &str, root: &Path) -> Result<TidyConfig, String> {
+fn parse_tidy_config<P: ReadProof>(lane: &P, text: &str, root: &Path) -> Result<TidyConfig, String> {
     let parsed: Value = serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
     let obj = parsed.as_object().ok_or("the top level must be a JSON object")?;
     let mut config = TidyConfig::default();
@@ -98,7 +96,7 @@ fn parse_tidy_config(text: &str, root: &Path) -> Result<TidyConfig, String> {
         None | Some(Value::Null) => {}
         Some(Value::Object(engines)) => {
             for (id, entry) in engines {
-                config.engines.insert(id.clone(), configured_engine(id, entry, root)?);
+                config.engines.insert(id.clone(), configured_engine(lane, id, entry, root)?);
             }
         }
         Some(_) => return Err("engines must be an object of engine id to {command, args?, cwd?}".into()),
@@ -156,8 +154,7 @@ fn structural_config(s: &serde_json::Map<String, Value>) -> Result<StructuralCon
     Ok(StructuralConfig { disable, exclude })
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn configured_engine(id: &str, entry: &Value, root: &Path) -> Result<ConfiguredEngine, String> {
+fn configured_engine<P: ReadProof>(lane: &P, id: &str, entry: &Value, root: &Path) -> Result<ConfiguredEngine, String> {
     if engine_entry(id).is_none() {
         return Err(format!("engines.{id} is not an engine tidy knows"));
     }
@@ -182,9 +179,9 @@ fn configured_engine(id: &str, entry: &Value, root: &Path) -> Result<ConfiguredE
             // Containment and the engine's file arguments come from where the directory really
             // is: a link or junction inside the project can lead anywhere, at any depth.
             let full = if Path::new(d).is_absolute() { PathBuf::from(d) } else { root.join(d) };
-            let real_root = std::fs::canonicalize(root).map_err(|e| format!("the project root cannot be resolved: {e}"))?;
-            let real = std::fs::canonicalize(&full).map_err(|e| format!("engines.{id}.cwd {d} cannot be resolved: {e}"))?;
-            if !real.is_dir() {
+            let real_root = easyhub_fsio::canonicalize(lane, root).map_err(|e| format!("the project root cannot be resolved: {e}"))?;
+            let real = easyhub_fsio::canonicalize(lane, &full).map_err(|e| format!("engines.{id}.cwd {d} cannot be resolved: {e}"))?;
+            if !easyhub_fsio::is_dir(lane, &real) {
                 return Err(format!("engines.{id}.cwd {d} is not a directory"));
             }
             let rel = project_relative(&real_root, &real)
@@ -232,9 +229,8 @@ fn bin_names(name: &str) -> Vec<String> {
 }
 
 /// First on-disk file name `name` takes inside `dir`. Blocking: a lane job's body.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn first_existing(dir: &Path, name: &str) -> Option<PathBuf> {
-    bin_names(name).into_iter().map(|c| dir.join(c)).find(|p| p.exists())
+pub fn first_existing<P: ReadProof>(lane: &P, dir: &Path, name: &str) -> Option<PathBuf> {
+    bin_names(name).into_iter().map(|c| dir.join(c)).find(|p| easyhub_fsio::exists(lane, p).unwrap_or(false))
 }
 
 /// Why a lookup has no answer: its lane job never ran. That says nothing about the project, so the
@@ -250,21 +246,23 @@ fn unavailable(base: Resolved, why: String) -> Resolved {
 async fn project_local_binary(lane: DurabilityIo, cwd: &Path, entry: &'static EngineEntry) -> Result<Option<PathBuf>, String> {
     // The entry is looked up again inside the job: the job owns only an id.
     let (cwd, id) = (cwd.to_owned(), entry.id.clone());
-    on_lane(lane, move || engine_entry(&id).and_then(|entry| project_local_binary_blocking(&cwd, entry))).await.map_err(|_| unrun("The project-local binary"))
+    in_lane(lane, move |lane| engine_entry(&id).and_then(|entry| project_local_binary_blocking(lane, &cwd, entry)))
+        .await
+        .map_err(|_| unrun("The project-local binary"))
 }
 
-fn project_local_binary_blocking(cwd: &Path, entry: &EngineEntry) -> Option<PathBuf> {
+fn project_local_binary_blocking<P: ReadProof>(lane: &P, cwd: &Path, entry: &EngineEntry) -> Option<PathBuf> {
     let venv_bins: [&str; 2] = if cfg!(windows) { ["Scripts", "bin"] } else { ["bin", "Scripts"] };
     for root in &entry.project_local {
         if root == "node"
-            && let Some(f) = first_existing(&cwd.join("node_modules").join(".bin"), &entry.bin)
+            && let Some(f) = first_existing(lane, &cwd.join("node_modules").join(".bin"), &entry.bin)
         {
             return Some(f);
         }
         if root == "venv" {
             for venv in [".venv", "venv"] {
                 for bin_dir in venv_bins {
-                    if let Some(f) = first_existing(&cwd.join(venv).join(bin_dir), &entry.bin) {
+                    if let Some(f) = first_existing(lane, &cwd.join(venv).join(bin_dir), &entry.bin) {
                         return Some(f);
                     }
                 }
@@ -279,10 +277,10 @@ fn project_local_binary_blocking(cwd: &Path, entry: &EngineEntry) -> Option<Path
 /// looks upward from where it runs would find it.
 async fn project_config_file_for(lane: DurabilityIo, cwd: &Path, engine_dir: &Path, entry: &'static EngineEntry) -> Result<Option<String>, String> {
     let (cwd, dir, id) = (cwd.to_owned(), engine_dir.to_owned(), entry.id.clone());
-    on_lane(lane, move || {
+    in_lane(lane, move |lane| {
         let entry = engine_entry(&id)?;
         dir.ancestors().take_while(|at| at.starts_with(&cwd)).find_map(|at| {
-            let file = project_config_file_blocking(at, entry)?;
+            let file = project_config_file_blocking(lane, at, entry)?;
             let below = at.strip_prefix(&cwd).ok()?.to_string_lossy().replace('\\', "/");
             Some(if below.is_empty() { file } else { format!("{below}/{file}") })
         })
@@ -293,10 +291,9 @@ async fn project_config_file_for(lane: DurabilityIo, cwd: &Path, engine_dir: &Pa
 
 /// The catalog languages of the plugins a dprint configuration lists, `extends` followed the way
 /// dprint follows it for local files (remote ones cannot be read here and add nothing).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn dprint_languages_blocking(file: &Path, depth: usize) -> Vec<String> {
+fn dprint_languages_blocking<P: ReadProof>(lane: &P, file: &Path, depth: usize) -> Vec<String> {
     let mut claimed: Vec<String> = Vec::new();
-    let Ok(text) = std::fs::read_to_string(file) else { return claimed };
+    let Ok(text) = easyhub_fsio::read_to_string(lane, file) else { return claimed };
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) else { return claimed };
     for plugin in config.get("plugins").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| p.as_str()) {
         let name = plugin.rsplit('/').next().unwrap_or(plugin).to_ascii_lowercase();
@@ -321,7 +318,7 @@ fn dprint_languages_blocking(file: &Path, depth: usize) -> Vec<String> {
         };
         let base = file.parent().unwrap_or(Path::new(""));
         for target in extends.iter().filter(|t| !t.starts_with("http://") && !t.starts_with("https://")) {
-            claimed.extend(dprint_languages_blocking(&base.join(target), depth + 1));
+            claimed.extend(dprint_languages_blocking(lane, &base.join(target), depth + 1));
         }
     }
     claimed
@@ -373,13 +370,12 @@ fn strip_jsonc(text: &str) -> String {
     out
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn project_config_file_blocking(cwd: &Path, entry: &EngineEntry) -> Option<String> {
-    if let Some(f) = entry.config_files.iter().find(|f| cwd.join(f).exists()) {
+fn project_config_file_blocking<P: ReadProof>(lane: &P, cwd: &Path, entry: &EngineEntry) -> Option<String> {
+    if let Some(f) = entry.config_files.iter().find(|f| easyhub_fsio::exists(lane, cwd.join(f)).unwrap_or(false)) {
         return Some(f.clone());
     }
     let toml = entry.toml_config.as_ref()?;
-    std::fs::read_to_string(cwd.join(&toml.file)).ok().filter(|t| t.contains(&toml.section)).map(|_| toml.file.clone())
+    easyhub_fsio::read_to_string(lane, cwd.join(&toml.file)).ok().filter(|t| t.contains(&toml.section)).map(|_| toml.file.clone())
 }
 
 /// The engine's binary on PATH; the lookups list directories, so they run as one lane job.
@@ -727,7 +723,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         std::fs::create_dir_all(root.join("web")).unwrap();
-        let error = |text: &str| parse_tidy_config(text, root).err().unwrap_or_default();
+        let error = |text: &str| parse_tidy_config(&easyhub_fsio::Unlaned, text, root).err().unwrap_or_default();
         assert!(error("{\"engines\":").contains("not valid JSON"));
         assert!(error("[]").contains("top level must be a JSON object"));
         assert!(error(r#"{"engines":{"ruff":{"command":""}}}"#).contains("engines.ruff.command must be a non-empty string"));
@@ -739,25 +735,29 @@ mod tests {
         write(root, "file.txt", "");
         assert!(error(r#"{"engines":{"ruff":{"command":"ruff","cwd":"file.txt"}}}"#).contains("not a directory"));
         assert!(error(r#"{"policy":{"downloads":"sometimes"}}"#).contains("policy.downloads"));
-        let config =
-            parse_tidy_config(r#"{"engines":{"ruff":{"command":"tools/ruff","args":["--x"],"cwd":"web"}},"policy":{"downloads":"Never"}}"#, root).unwrap();
+        let config = parse_tidy_config(
+            &easyhub_fsio::Unlaned,
+            r#"{"engines":{"ruff":{"command":"tools/ruff","args":["--x"],"cwd":"web"}},"policy":{"downloads":"Never"}}"#,
+            root,
+        )
+        .unwrap();
         assert_eq!(
             config.engines["ruff"],
             ConfiguredEngine { command: Some(root.join("tools/ruff").to_string_lossy().into_owned()), args: vec!["--x".into()], cwd: Some(root.join("web")) }
         );
         assert_eq!(config.downloads, "never");
         assert_eq!(
-            parse_tidy_config(r#"{"engines":{"ruff":{"command":"ruff"}}}"#, root).unwrap().engines["ruff"].command.as_deref(),
+            parse_tidy_config(&easyhub_fsio::Unlaned, r#"{"engines":{"ruff":{"command":"ruff"}}}"#, root).unwrap().engines["ruff"].command.as_deref(),
             Some("ruff"),
             "a bare name is looked up on PATH"
         );
         assert_eq!(
-            parse_tidy_config(r#"{"engines":{"ruff":{"args":["--x"]}}}"#, root).unwrap().engines["ruff"].command,
+            parse_tidy_config(&easyhub_fsio::Unlaned, r#"{"engines":{"ruff":{"args":["--x"]}}}"#, root).unwrap().engines["ruff"].command,
             None,
             "an entry may leave the binary to resolution"
         );
         write(root, ".easyhub/tidy.json", "{oops");
-        let read = read_tidy_config_blocking(root);
+        let read = read_tidy_config_blocking(&easyhub_fsio::Unlaned, root);
         assert!(read.present && read.error.starts_with(".easyhub/tidy.json: not valid JSON"), "{}", read.error);
     }
 
@@ -767,9 +767,13 @@ mod tests {
     fn structural_settings_name_shipped_rules_and_paths_inside_the_project() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
-        let error = |text: &str| parse_tidy_config(text, root).err().unwrap_or_default();
-        let config =
-            parse_tidy_config(r#"{"structural":{"disable":["no-debug-statement","tsx/no-any-cast"],"exclude":["./scripts\\live/","gen.ts"]}}"#, root).unwrap();
+        let error = |text: &str| parse_tidy_config(&easyhub_fsio::Unlaned, text, root).err().unwrap_or_default();
+        let config = parse_tidy_config(
+            &easyhub_fsio::Unlaned,
+            r#"{"structural":{"disable":["no-debug-statement","tsx/no-any-cast"],"exclude":["./scripts\\live/","gen.ts"]}}"#,
+            root,
+        )
+        .unwrap();
         assert_eq!(
             config.structural,
             StructuralConfig { disable: vec!["no-debug-statement".into(), "tsx/no-any-cast".into()], exclude: vec!["scripts/live".into(), "gen.ts".into()] }
@@ -1012,9 +1016,9 @@ mod tests {
         if !link(outside.path(), "out") || !link(&root.join("a").join("b"), "inner") {
             return eprintln!("skipped: cannot create a link here");
         }
-        let error = parse_tidy_config(r#"{"engines":{"ruff":{"command":"ruff","cwd":"out"}}}"#, root).err().unwrap_or_default();
+        let error = parse_tidy_config(&easyhub_fsio::Unlaned, r#"{"engines":{"ruff":{"command":"ruff","cwd":"out"}}}"#, root).err().unwrap_or_default();
         assert!(error.contains("not inside the project"), "{error}");
-        let inner = parse_tidy_config(r#"{"engines":{"ruff":{"command":"ruff","cwd":"inner"}}}"#, root).unwrap();
+        let inner = parse_tidy_config(&easyhub_fsio::Unlaned, r#"{"engines":{"ruff":{"command":"ruff","cwd":"inner"}}}"#, root).unwrap();
         assert_eq!(inner.engines["ruff"].cwd, Some(root.join("a/b")));
     }
 
@@ -1024,7 +1028,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         std::fs::create_dir_all(root.join(".easyhub")).unwrap();
-        assert!(read_tidy_config_blocking(root).error.is_empty() && !read_tidy_config_blocking(root).present);
+        assert!(read_tidy_config_blocking(&easyhub_fsio::Unlaned, root).error.is_empty() && !read_tidy_config_blocking(&easyhub_fsio::Unlaned, root).present);
         let gone = root.join("gone");
         #[cfg(windows)]
         let linked = std::process::Command::new("cmd")
@@ -1038,7 +1042,7 @@ mod tests {
         if !linked {
             return eprintln!("skipped: cannot create a link here");
         }
-        let read = read_tidy_config_blocking(root);
+        let read = read_tidy_config_blocking(&easyhub_fsio::Unlaned, root);
         assert!(read.present && read.error.starts_with("cannot read .easyhub/tidy.json"), "{read:?}");
     }
     #[tokio::test]
@@ -1120,7 +1124,7 @@ pub async fn resolve_engines(processes: &Processes, cwd: &Path, options: Resolve
         }
         if let (true, Some(file)) = (entry.id == "dprint", r.config_file.clone()) {
             let path = cwd.join(file);
-            if let Ok(claimed) = on_lane(processes.durability(), move || dprint_languages_blocking(&path, 0)).await {
+            if let Ok(claimed) = in_lane(processes.durability(), move |lane| dprint_languages_blocking(lane, &path, 0)).await {
                 r.languages.retain(|l| claimed.contains(l));
             }
         }

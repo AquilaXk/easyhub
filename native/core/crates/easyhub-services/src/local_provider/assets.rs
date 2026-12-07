@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use easyhub_rt::{DurabilityIo, LaneToken};
+use easyhub_rt::{DurabilityIo, InLane, LaneToken};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -116,13 +115,12 @@ fn check_asset(asset: &Value) -> Result<(i64, String, String), AssetError> {
 
 /// Hashes `path` as one job on the durability lane (the lane its partial files are written on);
 /// a cancel ends the wait at once and stops the read at its next 1 MiB block.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the file is read inside a durability-lane job")]
 pub async fn sha256_file(lane: DurabilityIo, path: &Path, cancel: &CancellationToken) -> Result<String, AssetError> {
     let path = path.to_owned();
     let job_cancel = cancel.clone();
-    let hashed = on_durability_lane(lane, cancel, move || {
+    let hashed = on_durability_lane(lane, cancel, move |lane| {
         use std::io::Read;
-        let mut file = fs::File::open(&path)?;
+        let mut file = easyhub_fsio::File::open(lane, &path)?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
@@ -200,69 +198,60 @@ impl DownloadOptions {
 async fn on_durability_lane<T: Send + 'static>(
     lane: DurabilityIo,
     cancel: &CancellationToken,
-    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    work: impl FnOnce(&InLane<DurabilityIo>) -> std::io::Result<T> + Send + 'static,
 ) -> Result<T, AssetError> {
     let aborted = |e: &dyn std::fmt::Display| if cancel.is_cancelled() { AssetError::Aborted } else { AssetError::Other(e.to_string()) };
-    let job = lane.submit_wait(cancel, move |_| work()).await.map_err(|e| aborted(&e))?;
+    let job = lane.submit_wait(cancel, work).await.map_err(|e| aborted(&e))?;
     let done = job.await.map_err(|e| aborted(&e))?;
     Ok(done?)
 }
 
 /// Quick file work that must finish even when the download was cancelled (cleanup, the final
 /// rename): it never observes a cancel.
-async fn settled<T: Send + 'static>(lane: DurabilityIo, work: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T, AssetError> {
+async fn settled<T: Send + 'static>(
+    lane: DurabilityIo,
+    work: impl FnOnce(&InLane<DurabilityIo>) -> std::io::Result<T> + Send + 'static,
+) -> Result<T, AssetError> {
     on_durability_lane(lane, &CancellationToken::new(), work).await
 }
 
-async fn settled_in_lane<T: Send + 'static>(
-    lane: DurabilityIo,
-    work: impl FnOnce(&easyhub_rt::InLane<DurabilityIo>) -> std::io::Result<T> + Send + 'static,
-) -> Result<T, AssetError> {
-    let job = lane.submit_wait(&CancellationToken::new(), work).await.map_err(|e| AssetError::Other(e.to_string()))?;
-    let done = job.await.map_err(|e| AssetError::Other(e.to_string()))?;
-    Ok(done?)
-}
-
-#[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
 async fn create_dir_all(lane: DurabilityIo, path: &Path) -> Result<(), AssetError> {
     let path = path.to_owned();
-    settled(lane, move || fs::create_dir_all(path)).await
+    settled(lane, move |lane| easyhub_fsio::create_dir_all(lane, path)).await
 }
 
 /// Length of `path`, 0 when it does not exist.
-#[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
 async fn file_len(lane: DurabilityIo, path: &Path) -> Result<i64, AssetError> {
     let path = path.to_owned();
-    settled(lane, move || Ok(fs::metadata(path).map_or(0, |m| m.len() as i64))).await
+    settled(lane, move |lane| Ok(easyhub_fsio::metadata(lane, path).map_or(0, |m| m.len() as i64))).await
 }
 
 async fn remove_file(lane: DurabilityIo, path: &Path) -> Result<(), AssetError> {
     let path = path.to_owned();
-    settled_in_lane(lane, move |lane| remove_forced(lane, &path, false)).await
+    settled(lane, move |lane| remove_forced(lane, &path, false)).await
 }
 
 /// `rmSync(path, { force: true })` (`{ recursive: true, force: true }` for a directory), as
 /// `asset-installer.mjs` lets it throw: the shared forced removals of `easyhub-core-base`.
-fn remove_forced(lane: &easyhub_rt::InLane<DurabilityIo>, path: &Path, directory: bool) -> std::io::Result<()> {
+fn remove_forced(lane: &InLane<DurabilityIo>, path: &Path, directory: bool) -> std::io::Result<()> {
     use easyhub_core_base::support::{remove_dir_all_forced, remove_file_forced};
     if directory { remove_dir_all_forced(lane, path) } else { remove_file_forced(lane, path) }.map_err(|failure| failure.error)
 }
 
 async fn remove_dir_all(lane: DurabilityIo, path: &Path) -> Result<(), AssetError> {
     let path = path.to_owned();
-    settled_in_lane(lane, move |lane| remove_forced(lane, &path, true)).await
+    settled(lane, move |lane| remove_forced(lane, &path, true)).await
 }
 
-#[allow(clippy::disallowed_methods, reason = "the call is a durability-lane job")]
 async fn rename(lane: DurabilityIo, from: &Path, to: &Path) -> Result<(), AssetError> {
     let (from, to) = (from.to_owned(), to.to_owned());
-    settled(lane, move || fs::rename(from, to)).await
+    settled(lane, move |lane| easyhub_fsio::rename(lane, from, to)).await
 }
 
 /// Runs any blocking job (a probe, a read, a short write) of the provider on the lane; it never
 /// observes a cancel. Every file-system call of the provider's async paths goes through here.
-pub(super) async fn probe<T: Send + 'static>(lane: DurabilityIo, work: impl FnOnce() -> T + Send + 'static) -> Result<T, AssetError> {
-    settled(lane, move || Ok(work())).await
+pub(super) async fn probe<T: Send + 'static>(lane: DurabilityIo, work: impl FnOnce(&InLane<DurabilityIo>) -> T + Send + 'static) -> Result<T, AssetError> {
+    settled(lane, move |lane| Ok(work(lane))).await
 }
 
 async fn check_disk(lane: DurabilityIo, enabled: bool, dir: &Path, need: i64) -> Result<(), AssetError> {
@@ -270,7 +259,7 @@ async fn check_disk(lane: DurabilityIo, enabled: bool, dir: &Path, need: i64) ->
         return Ok(());
     }
     let dir = dir.to_owned();
-    probe(lane, move || ensure_disk_space(&dir, need).map_err(AssetError::Other)).await?
+    probe(lane, move |lane| ensure_disk_space(lane, &dir, need).map_err(AssetError::Other)).await?
 }
 
 /// One owner per partial file: a download holds its destination's lock from its first file
@@ -346,7 +335,7 @@ async fn settle_existing(
     let lane = options.durability;
     if !options.force {
         let (path, expected) = (destination.to_owned(), size);
-        if probe(lane, move || exact_file(&path, expected)).await? && sha256_file(lane, destination, deadline).await? == sha256 {
+        if probe(lane, move |lane| exact_file(lane, &path, expected)).await? && sha256_file(lane, destination, deadline).await? == sha256 {
             report(&options.on_progress, None, size, size, 100);
             return Ok(Existing::Complete);
         }
@@ -369,7 +358,6 @@ async fn settle_existing(
 }
 
 /// Downloads `asset` (`url`, `size`, `sha256`, optional `name`) to `destination`.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the file calls are durability-lane jobs")]
 pub async fn download_verified_asset(fetcher: &dyn Fetcher, asset: &Value, destination: &Path, options: DownloadOptions) -> Result<PathBuf, AssetError> {
     let (size, url, sha256) = check_asset(asset)?;
     let name = asset["name"].as_str().map_or_else(|| destination.display().to_string(), str::to_owned);
@@ -413,7 +401,10 @@ pub async fn download_verified_asset(fetcher: &dyn Fetcher, asset: &Value, desti
     }
     let opened = {
         let partial = partial.clone();
-        on_durability_lane(lane, &deadline, move || fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&partial)).await?
+        on_durability_lane(lane, &deadline, move |lane| {
+            easyhub_fsio::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(lane, &partial)
+        })
+        .await?
     };
     let mut file = Some(opened);
     let mut total = received;
@@ -439,7 +430,7 @@ pub async fn download_verified_asset(fetcher: &dyn Fetcher, asset: &Value, desti
                 #[cfg(test)]
                 let gate = options.write_gate.clone();
                 file = Some(
-                    on_durability_lane(lane, &deadline, move || {
+                    on_durability_lane(lane, &deadline, move |_| {
                         #[cfg(test)]
                         if let Some(gate) = gate {
                             gate();
@@ -454,19 +445,19 @@ pub async fn download_verified_asset(fetcher: &dyn Fetcher, asset: &Value, desti
         let last = std::mem::take(&mut pending);
         #[cfg(test)]
         let gate = options.write_gate.clone();
-        on_durability_lane(lane, &deadline, move || {
+        on_durability_lane(lane, &deadline, move |lane| {
             #[cfg(test)]
             if let Some(gate) = gate {
                 gate();
             }
             open.write_all(&last)?;
-            open.sync_all()
+            open.sync_all(lane)
         })
         .await
     }
     .await;
     if let Some(open) = file.take() {
-        let _ = settled(lane, move || {
+        let _ = settled(lane, move |_| {
             drop(open);
             Ok(())
         })
@@ -562,7 +553,6 @@ fn runtime_receipt(entry: &Value, version: &str, digest: &str) -> Value {
 
 /// Only the managed installer writes this receipt, after verifying all pinned
 /// archives and extracting them together. Reuse also checks the current binary.
-#[allow(clippy::disallowed_methods, reason = "receipt IO runs on the durability lane")]
 async fn verified_runtime(
     lane: DurabilityIo,
     dir: &Path,
@@ -574,11 +564,11 @@ async fn verified_runtime(
     let path = dir.join(RUNTIME_RECEIPT);
     let server = dir.join(executable);
     let check_server = server.clone();
-    let receipt = on_durability_lane(lane, cancel, move || {
-        if !file_has_data(&check_server) {
+    let receipt = on_durability_lane(lane, cancel, move |lane| {
+        if !file_has_data(lane, &check_server) {
             return Ok(None);
         }
-        match fs::read(path) {
+        match easyhub_fsio::read(lane, path) {
             Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes).ok()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -593,7 +583,6 @@ async fn verified_runtime(
     Ok(sha256_file(lane, &server, cancel).await? == digest)
 }
 
-#[allow(clippy::disallowed_methods, reason = "receipt IO runs on the durability lane")]
 async fn record_runtime_verification(
     lane: DurabilityIo,
     staging: &Path,
@@ -604,13 +593,13 @@ async fn record_runtime_verification(
 ) -> Result<(), AssetError> {
     let server = staging.join(executable);
     let check_server = server.clone();
-    if !on_durability_lane(lane, cancel, move || Ok(file_has_data(&check_server))).await? {
+    if !on_durability_lane(lane, cancel, move |lane| Ok(file_has_data(lane, &check_server))).await? {
         return Err(AssetError::Other(format!("[local-provider] runtime archive did not produce a usable {executable}")));
     }
     let digest = sha256_file(lane, &server, cancel).await?;
     let receipt = runtime_receipt(entry, version, &digest).to_string();
     let path = staging.join(RUNTIME_RECEIPT);
-    on_durability_lane(lane, cancel, move || fs::write(path, receipt)).await
+    on_durability_lane(lane, cancel, move |lane| easyhub_fsio::write(lane, path, receipt)).await
 }
 
 /// Installs the runtime build for this host; reuse requires verified evidence.
@@ -744,10 +733,10 @@ fn paused_entry(phase: &str, model_id: Option<&str>, received: i64, total: i64) 
 /// Live installations plus the paused ones the partial files on disk prove after a restart.
 pub async fn resumable_installations(catalog: &Arc<Catalog>, status: &Value, live: Vec<Value>) -> Result<Vec<Value>, AssetError> {
     let (job_catalog, job_status) = (catalog.clone(), status.clone());
-    probe(catalog.lane(), move || resumable_blocking(&job_catalog, &job_status, live)).await
+    probe(catalog.lane(), move |lane| resumable_blocking(lane, &job_catalog, &job_status, live)).await
 }
 
-fn resumable_blocking(catalog: &Catalog, status: &Value, live: Vec<Value>) -> Vec<Value> {
+fn resumable_blocking(lane: &InLane<DurabilityIo>, catalog: &Catalog, status: &Value, live: Vec<Value>) -> Vec<Value> {
     let mut entries = live;
     for model in status["models"].as_array().into_iter().flatten() {
         let size = model["sizeBytes"].as_i64().unwrap_or(0);
@@ -764,7 +753,7 @@ fn resumable_blocking(catalog: &Catalog, status: &Value, live: Vec<Value>) -> Ve
             .map(|a| {
                 let path = catalog.runtime_root().join(".downloads").join(a["name"].as_str().unwrap_or(""));
                 let size = a["size"].as_i64().unwrap_or(0);
-                if exact_file(&path, size) { size } else { partial_asset_bytes(&path, size) }
+                if exact_file(lane, &path, size) { size } else { partial_asset_bytes(lane, &path, size) }
             })
             .sum();
         if received > 0 {
@@ -790,12 +779,12 @@ pub enum DiscardError {
 /// untouched; a failed verification only forgets its row (the caller forgets the row).
 pub async fn discard_downloads(catalog: &Arc<Catalog>, phase: &str, model_id: Option<&str>) -> Result<(), DiscardError> {
     let (job_catalog, phase, model_id) = (catalog.clone(), phase.to_owned(), model_id.map(str::to_owned));
-    settled_in_lane(catalog.lane(), move |lane| Ok(discard_blocking(lane, &job_catalog, &phase, model_id.as_deref())))
+    settled(catalog.lane(), move |lane| Ok(discard_blocking(lane, &job_catalog, &phase, model_id.as_deref())))
         .await
         .map_err(|e| DiscardError::Lane(e.to_string()))?
 }
 
-fn discard_blocking(lane: &easyhub_rt::InLane<DurabilityIo>, catalog: &Catalog, phase: &str, model_id: Option<&str>) -> Result<(), DiscardError> {
+fn discard_blocking(lane: &InLane<DurabilityIo>, catalog: &Catalog, phase: &str, model_id: Option<&str>) -> Result<(), DiscardError> {
     match phase {
         "runtime" => {
             for asset in catalog.runtime_platform_entry(super::hardware::host_platform_key()).and_then(|e| e["assets"].as_array().cloned()).unwrap_or_default()
@@ -818,6 +807,7 @@ fn discard_blocking(lane: &easyhub_rt::InLane<DurabilityIo>, catalog: &Catalog, 
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -899,10 +889,10 @@ mod tests {
     async fn partial_file_io_goes_through_the_lane_with_cancellation_and_batches() {
         let dir = tempfile::tempdir().unwrap();
         let lane = easyhub_rt::testing::tokens().durability_io;
-        assert_eq!(on_durability_lane(lane, &CancellationToken::new(), || Ok(7)).await.unwrap(), 7);
+        assert_eq!(on_durability_lane(lane, &CancellationToken::new(), |_| Ok(7)).await.unwrap(), 7);
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        assert!(matches!(on_durability_lane(lane, &cancelled, || Ok(())).await, Err(AssetError::Aborted)));
+        assert!(matches!(on_durability_lane(lane, &cancelled, |_| Ok(())).await, Err(AssetError::Aborted)));
         // A body spanning many write batches is written through the lane and verified.
         let content = vec![7u8; 100];
         let dest = dir.path().join("big.bin");

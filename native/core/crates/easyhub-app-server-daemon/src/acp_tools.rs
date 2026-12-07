@@ -684,8 +684,11 @@ impl RegistryDownloads {
     }
 
     /// Runs `job` on the durability lane.
-    async fn on_lane<R: Send + 'static>(&self, job: impl FnOnce() -> std::io::Result<R> + Send + 'static) -> Result<R, String> {
-        on_lane_wait(self.lane, &CancellationToken::new(), move |_| job()).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+    async fn on_lane<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> std::io::Result<R> + Send + 'static,
+    ) -> Result<R, String> {
+        on_lane_wait(self.lane, &CancellationToken::new(), job).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
     }
 
     /// The answer to `build`'s archive, each redirect followed only to one of the build's hosts.
@@ -709,11 +712,10 @@ impl RegistryDownloads {
     /// Writes `block` at the end of `file`, a new file where `first`.
     async fn write(&self, file: &std::path::Path, block: Vec<u8>, first: bool, unpacking: easyhub_acp::registry::Unpacking) -> Result<(), String> {
         let file = file.to_path_buf();
-        #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "a durability-lane job")]
-        let job = move || {
+        let job = move |lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>| {
             let _unpacking = unpacking;
             use std::io::Write;
-            std::fs::OpenOptions::new().create(true).write(true).append(!first).truncate(first).open(&file)?.write_all(&block)
+            easyhub_fsio::OpenOptions::new().create(true).write(true).append(!first).truncate(first).open(lane, &file)?.write_all(&block)
         };
         self.on_lane(job).await
     }
@@ -765,23 +767,22 @@ impl easyhub_acp::registry::RegistryFetcher for RegistryDownloads {
         let programs: Vec<String> = std::iter::once(&build.cmd).chain(&build.helpers).cloned().collect();
         let from = build.archive.clone();
         // The job holds the unpack's gate to its end, which a dropped future does not cut short.
-        #[allow(clippy::disallowed_methods, reason = "a durability-lane job")]
-        let job = move || {
+        let job = move |lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>| {
             let _unpacking = unpacking;
-            std::fs::create_dir_all(&into)?;
-            easyhub_services::tidy::extract::extract_zip(&archive, &into, |_| false).map_err(std::io::Error::other)?;
+            easyhub_fsio::create_dir_all(lane, &into)?;
+            easyhub_services::tidy::extract::extract_zip(lane, &archive, &into, |_| false).map_err(std::io::Error::other)?;
             for program in &programs {
                 let path = into.join(program);
-                if !path.is_file() {
+                if !easyhub_fsio::is_file(lane, &path) {
                     return Err(std::io::Error::other(format!("the archive of {from} holds no {program}")));
                 }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+                    easyhub_fsio::set_permissions(lane, &path, std::fs::Permissions::from_mode(0o755))?;
                 }
             }
-            std::fs::remove_file(&archive)
+            easyhub_fsio::remove_file(lane, &archive)
         };
         self.on_lane(job).await
     }
@@ -1514,13 +1515,14 @@ mod tests {
             })
             .await
             .expect("image kept");
-        let entry = media.resolve_file(&first.asset_id).expect("resolve").expect("asset exists in MediaStore");
+        let media_io = media.with_proof(&easyhub_fsio::Unlaned);
+        let entry = media_io.resolve_file(&first.asset_id).expect("resolve").expect("asset exists in MediaStore");
         assert_eq!(entry["id"], first.asset_id);
         assert_eq!(entry["kind"], "image");
         assert_eq!(entry["lane"], "acp-antigravity");
         assert_eq!(entry["model"], "gemini-4-neon");
         assert_eq!(entry["prompt"], "a red fox");
-        let on_disk = media.asset_path(&first.asset_id).expect("asset path").expect("path exists");
+        let on_disk = media_io.asset_path(&first.asset_id).expect("asset path").expect("path exists");
         #[allow(clippy::disallowed_methods, reason = "test verifies persisted bytes on disk")]
         let written = std::fs::read(&on_disk).expect("read asset");
         assert_eq!(written, png);
@@ -1546,8 +1548,8 @@ mod tests {
             })
             .await
             .expect("second image kept after recovery");
-        assert!(media.resolve_file(&first.asset_id).expect("resolve first").is_some(), "prior asset recovered from .bak");
-        assert!(media.resolve_file(&second.asset_id).expect("resolve second").is_some(), "new asset persisted");
+        assert!(media_io.resolve_file(&first.asset_id).expect("resolve first").is_some(), "prior asset recovered from .bak");
+        assert!(media_io.resolve_file(&second.asset_id).expect("resolve second").is_some(), "new asset persisted");
         #[allow(clippy::disallowed_methods, reason = "test verifies quarantine file exists")]
         let quarantined = std::fs::read_dir(&media_dir)
             .expect("list media dir")

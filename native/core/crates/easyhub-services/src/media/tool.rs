@@ -26,7 +26,7 @@ use super::dreamina::{self, DREAMINA_LANE, Dreamina};
 use super::jobs::{MAX_GENERATED_MEDIA_BYTES, MAX_REFERENCE_BYTES, MediaFailure, MediaJobs};
 use super::lanes::MEDIA_KINDS;
 use super::store::MediaStore;
-use crate::lane::{in_lane, io_in_lane, on_lane};
+use crate::lane::{in_lane, io_in_lane};
 
 pub const MEDIA_ACTIONS: [&str; 14] = [
     "list",
@@ -289,7 +289,6 @@ pub(super) fn namespaced(path: &Path) -> PathBuf {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 fn read_file(lane: &easyhub_rt::InLane<DurabilityIo>, path: &Path, most: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     easyhub_fsio::File::open(lane, namespaced(path))?.take(most as u64 + 1).read_to_end(&mut bytes)?;
@@ -402,9 +401,8 @@ fn same_file_bytes(lane: &easyhub_rt::InLane<DurabilityIo>, a: &Path, b: &Path) 
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn path_exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(namespaced(path)).is_ok()
+fn path_exists<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> bool {
+    easyhub_fsio::symlink_metadata(lane, namespaced(path)).is_ok()
 }
 
 /// `mkdir(dirname(to), { recursive: true })` then copy `from` to `to`, refusing to overwrite an
@@ -1544,7 +1542,8 @@ impl MediaToolService {
             // Several results are written as name-1, name-2, …: each must be free before a paid run starts.
             let count = request.options.get("count").map_or(1, |count| to_number(count) as usize);
             let targets: Vec<PathBuf> = if count > 1 { (1..=count).map(|index| numbered(target, index)).collect() } else { vec![target.clone()] };
-            let taken = on_lane(self.io, move || targets.into_iter().find(|path| path_exists(path))).await.map_err(|e| ToolFailure::new(e.to_string()))?;
+            let taken =
+                in_lane(self.io, move |lane| targets.into_iter().find(|path| path_exists(lane, path))).await.map_err(|e| ToolFailure::new(e.to_string()))?;
             if let Some(path) = taken {
                 return Err(ToolFailure::new(format!("target \"{}\" already exists; choose a different path or pass overwrite:true", path.display()))
                     .with_code("MEDIA_TARGET_EXISTS"));

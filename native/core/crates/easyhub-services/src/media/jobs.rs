@@ -409,14 +409,12 @@ fn pending_mask_path(media_dir: &Path, id: &str) -> PathBuf {
     media_dir.join(PENDING_DIR).join(format!("{id}.png"))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_pending_mask_file(media_dir: &Path, id: &str) -> Option<Vec<u8>> {
-    std::fs::read(pending_mask_path(media_dir, id)).ok().filter(|bytes| !bytes.is_empty())
+fn read_pending_mask_file<P: easyhub_fsio::ReadProof>(lane: &P, media_dir: &Path, id: &str) -> Option<Vec<u8>> {
+    easyhub_fsio::read(lane, pending_mask_path(media_dir, id)).ok().filter(|bytes| !bytes.is_empty())
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn remove_pending_mask_file(media_dir: &Path, id: &str) {
-    let _ = std::fs::remove_file(pending_mask_path(media_dir, id));
+fn remove_pending_mask_file<P: easyhub_fsio::WriteProof>(lane: &P, media_dir: &Path, id: &str) {
+    let _ = easyhub_fsio::remove_file(lane, pending_mask_path(media_dir, id));
 }
 
 struct JobSubmissionHook {
@@ -447,18 +445,18 @@ fn lock_jobs_file(file: &Path) -> std::io::Result<easyhub_statefile::LockHold> {
     }
 }
 
-fn read_persisted_jobs(media_dir: &Path) -> Vec<PersistedJob> {
+fn read_persisted_jobs<P: easyhub_fsio::WriteProof>(lane: &P, media_dir: &Path) -> Vec<PersistedJob> {
     let path = jobs_file(media_dir);
-    let Ok(Some(Value::Object(map))) = super::store::read_state(&path, Value::is_object) else {
+    let Ok(Some(Value::Object(map))) = super::store::read_state(lane, &path, Value::is_object) else {
         return Vec::new();
     };
     map.into_values().filter_map(|value| serde_json::from_value::<PersistedJob>(value).ok()).collect()
 }
 
-fn mutate_persisted_jobs(media_dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> std::io::Result<()> {
+fn mutate_persisted_jobs<P: easyhub_fsio::WriteProof>(lane: &P, media_dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> std::io::Result<()> {
     let path = jobs_file(media_dir);
     let _hold = lock_jobs_file(&path)?;
-    let mut map = match super::store::read_state(&path, Value::is_object) {
+    let mut map = match super::store::read_state(lane, &path, Value::is_object) {
         Ok(Some(Value::Object(map))) => map,
         Ok(_) => Map::new(),
         Err(error) => return Err(std::io::Error::other(error.to_string())),
@@ -467,7 +465,7 @@ fn mutate_persisted_jobs(media_dir: &Path, change: impl FnOnce(&mut Map<String, 
         return Ok(());
     }
     let bytes = serde_json::to_vec(&Value::Object(map)).map_err(std::io::Error::other)?;
-    super::store::write_atomic(&path, &bytes, true)
+    super::store::write_atomic(lane, &path, &bytes, true)
 }
 
 fn strip_internal_options(options: &mut Value) {
@@ -560,8 +558,9 @@ impl MediaJobs {
         ledger: Option<Arc<dyn MediaUsageLedger>>,
     ) -> Arc<Self> {
         let dir = media_dir_of(&store);
-        let persisted = read_persisted_jobs(&dir);
-        let submissions = if persisted.is_empty() { std::collections::HashMap::new() } else { dreamina::read_submissions(&dir) };
+        let boot = store.with_proof(&easyhub_fsio::Unlaned);
+        let persisted = read_persisted_jobs(boot.lane(), &dir);
+        let submissions = if persisted.is_empty() { std::collections::HashMap::new() } else { dreamina::read_submissions(boot.lane(), &dir) };
         let mut initial_jobs = IndexMap::new();
         let mut to_resume = Vec::new();
         let mut stale_jobs = Vec::new();
@@ -569,7 +568,7 @@ impl MediaJobs {
         for record in persisted {
             let expected =
                 record.expected_count.or_else(|| record.options.get("count").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())).unwrap_or(1).max(1);
-            let already_saved = store.assets_of_job(&record.id).is_ok_and(|assets| assets.len() >= expected);
+            let already_saved = boot.assets_of_job(&record.id).is_ok_and(|assets| assets.len() >= expected);
             if already_saved {
                 stale_jobs.push(record.id.clone());
                 saved_submissions.push(record.id);
@@ -610,7 +609,7 @@ impl MediaJobs {
                         .run(move |store| {
                             let dir = media_dir_of(store);
                             if !stale_jobs.is_empty() {
-                                let _ = mutate_persisted_jobs(&dir, |map| {
+                                let _ = mutate_persisted_jobs(store.lane(), &dir, |map| {
                                     let mut changed = false;
                                     for id in &stale_jobs {
                                         changed |= map.shift_remove(id).is_some();
@@ -618,11 +617,11 @@ impl MediaJobs {
                                     changed
                                 });
                                 for id in &stale_jobs {
-                                    remove_pending_mask_file(&dir, id);
+                                    remove_pending_mask_file(store.lane(), &dir, id);
                                 }
                             }
                             if !saved_submissions.is_empty() {
-                                let _ = dreamina::mutate_submissions(&dir, |map| {
+                                let _ = dreamina::mutate_submissions(store.lane(), &dir, |map| {
                                     let mut changed = false;
                                     for id in &saved_submissions {
                                         changed |= map.shift_remove(id).is_some();
@@ -858,7 +857,7 @@ impl MediaJobs {
         self.store
             .run(move |store| {
                 let path = pending_mask_path(&media_dir_of(store), &id);
-                super::store::write_atomic(&path, &mask, false)
+                super::store::write_atomic(store.lane(), &path, &mask, false)
             })
             .await
             .map_err(|e| MediaFailure::new(format!("Could not save area edit mask before running: {e}"), e.code()))?
@@ -867,12 +866,12 @@ impl MediaJobs {
 
     async fn remove_pending_mask(&self, id: &str) {
         let id = id.to_owned();
-        let _ = self.store.run(move |store| remove_pending_mask_file(&media_dir_of(store), &id)).await;
+        let _ = self.store.run(move |store| remove_pending_mask_file(store.lane(), &media_dir_of(store), &id)).await;
     }
 
     async fn read_pending_mask(&self, id: &str) -> Option<Vec<u8>> {
         let id = id.to_owned();
-        self.store.run(move |store| read_pending_mask_file(&media_dir_of(store), &id)).await.ok().flatten()
+        self.store.run(move |store| read_pending_mask_file(store.lane(), &media_dir_of(store), &id)).await.ok().flatten()
     }
 
     async fn persist_job(&self, record: PersistedJob) -> Result<(), MediaFailure> {
@@ -881,7 +880,7 @@ impl MediaJobs {
                 let dir = media_dir_of(store);
                 let id = record.id.clone();
                 let value = serde_json::to_value(&record).map_err(|e| std::io::Error::other(e.to_string()))?;
-                mutate_persisted_jobs(&dir, |map| {
+                mutate_persisted_jobs(store.lane(), &dir, |map| {
                     map.insert(id, value);
                     true
                 })
@@ -896,7 +895,7 @@ impl MediaJobs {
         self.store
             .run(move |store| {
                 let dir = media_dir_of(store);
-                mutate_persisted_jobs(&dir, |map| {
+                mutate_persisted_jobs(store.lane(), &dir, |map| {
                     let Some(Value::Object(entry)) = map.get_mut(&id) else {
                         return false;
                     };
@@ -914,7 +913,10 @@ impl MediaJobs {
 
     async fn read_submission(&self, id: &str) -> Result<Option<dreamina::DreaminaSubmission>, String> {
         let id = id.to_owned();
-        self.store.run(move |store| dreamina::read_submissions_checked(&media_dir_of(store)).map(|mut map| map.remove(&id))).await.map_err(|e| e.to_string())?
+        self.store
+            .run(move |store| dreamina::read_submissions_checked(store.lane(), &media_dir_of(store)).map(|mut map| map.remove(&id)))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     async fn clear_persisted_job(&self, id: &str) {
@@ -923,9 +925,9 @@ impl MediaJobs {
             .store
             .run(move |store| {
                 let dir = media_dir_of(store);
-                let _ = mutate_persisted_jobs(&dir, |map| map.shift_remove(&id).is_some());
-                let _ = dreamina::mutate_submissions(&dir, |map| map.shift_remove(&id).is_some());
-                remove_pending_mask_file(&dir, &id);
+                let _ = mutate_persisted_jobs(store.lane(), &dir, |map| map.shift_remove(&id).is_some());
+                let _ = dreamina::mutate_submissions(store.lane(), &dir, |map| map.shift_remove(&id).is_some());
+                remove_pending_mask_file(store.lane(), &dir, &id);
             })
             .await;
     }
@@ -936,8 +938,8 @@ impl MediaJobs {
             .store
             .run(move |store| {
                 let dir = media_dir_of(store);
-                let _ = mutate_persisted_jobs(&dir, |map| map.shift_remove(&id).is_some());
-                remove_pending_mask_file(&dir, &id);
+                let _ = mutate_persisted_jobs(store.lane(), &dir, |map| map.shift_remove(&id).is_some());
+                remove_pending_mask_file(store.lane(), &dir, &id);
             })
             .await;
     }
@@ -1565,8 +1567,9 @@ mod tests {
         let done = settled(&jobs, &id).await;
         assert_eq!(done["status"], "done");
         assert_eq!(done["progress"], 100);
-        assert_eq!(store.list_assets(None, None, None, "").unwrap()["assets"][0]["id"], done["assetId"]);
-        assert_eq!(store.get_default(Some(&json!("image")))["lane"], "gemini");
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
+        assert_eq!(store_io.list_assets(None, None, None, "").unwrap()["assets"][0]["id"], done["assetId"]);
+        assert_eq!(store_io.get_default(Some(&json!("image")))["lane"], "gemini");
     }
 
     #[tokio::test]
@@ -1611,7 +1614,11 @@ mod tests {
         assert!(ended.iter().all(|s| s["status"] == "done"), "{ended:?}");
         assert!(ended[1]["startedAt"].as_i64() >= ended[0]["endedAt"].as_i64(), "the second waits for the first: {ended:?}");
         assert!(ended[2]["startedAt"].as_i64() >= ended[1]["endedAt"].as_i64(), "the third waits for the second: {ended:?}");
-        assert_eq!(store.list_assets(None, None, None, "").unwrap()["assets"].as_array().unwrap().len(), 4, "the canceled one never ran");
+        assert_eq!(
+            store.with_proof(&easyhub_fsio::Unlaned).list_assets(None, None, None, "").unwrap()["assets"].as_array().unwrap().len(),
+            4,
+            "the canceled one never ran"
+        );
         assert_eq!(jobs.get(&ids[3]).unwrap()["status"], "canceled");
     }
 
@@ -1705,7 +1712,7 @@ mod tests {
         let ids = done["assetIds"].as_array().unwrap();
         assert_eq!(ids.len(), 2);
         assert_eq!(done["assetId"], ids[0]);
-        let listed = jobs.store.list_assets(None, None, None, "").unwrap()["assets"].as_array().unwrap().clone();
+        let listed = jobs.store.with_proof(&easyhub_fsio::Unlaned).list_assets(None, None, None, "").unwrap()["assets"].as_array().unwrap().clone();
         for asset_id in ids {
             let asset = listed.iter().find(|asset| asset["id"] == *asset_id).unwrap();
             assert_eq!((asset["jobId"].as_str(), asset["credits"].as_f64()), (Some(id.as_str()), Some(6.0)));
@@ -1812,8 +1819,9 @@ mod tests {
         use base64::Engine as _;
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io));
-        let video = store.save_asset("video", "xai", "m", "p", json!({}), "video/mp4", b"source", Map::new()).unwrap();
-        let picture = store.save_asset("image", "xai", "m", "p", json!({}), "image/png", b"png", Map::new()).unwrap();
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
+        let video = store_io.save_asset("video", "xai", "m", "p", json!({}), "video/mp4", b"source", Map::new()).unwrap();
+        let picture = store_io.save_asset("image", "xai", "m", "p", json!({}), "image/png", b"png", Map::new()).unwrap();
         let run = |controls: Value| {
             let generator = Arc::new(Clipped { controls, got: Mutex::new(Vec::new()) });
             (MediaJobs::new(store.clone(), generator.clone(), Some(4)), generator)
@@ -1879,8 +1887,9 @@ mod tests {
         assert_eq!(done["status"], "done");
         assert_eq!(done["revisedPrompt"], "refined draw");
         let asset_id = done["assetId"].as_str().unwrap();
-        let by_job = store.find_asset_by_job_or_id(&job_id).unwrap().unwrap();
-        let by_id = store.find_asset_by_job_or_id(asset_id).unwrap().unwrap();
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
+        let by_job = store_io.find_asset_by_job_or_id(&job_id).unwrap().unwrap();
+        let by_id = store_io.find_asset_by_job_or_id(asset_id).unwrap().unwrap();
         assert_eq!(by_job["id"], asset_id);
         assert_eq!(by_id["jobId"], job_id);
     }
@@ -1964,7 +1973,8 @@ mod tests {
         let painter = Arc::new(Painter { asked: Mutex::new(Vec::new()) });
         let jobs = MediaJobs::new(store.clone(), painter.clone(), Some(4));
         let red = png_of(64, 64, |_| [255, 0, 0, 255]);
-        let source = store.save_asset("image", "gemini", "m", "a red square", json!({}), "image/png", &red, Map::new()).unwrap();
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
+        let source = store_io.save_asset("image", "gemini", "m", "a red square", json!({}), "image/png", &red, Map::new()).unwrap();
         let left_half = png_of(64, 64, |x| if x < 32 { [255, 255, 255, 255] } else { [0, 0, 0, 0] });
         let edit = json!({
             "id": "area", "assetId": source["id"], "instruction": "make it blue",
@@ -1979,7 +1989,7 @@ mod tests {
         assert!(ask.contains("make it blue"), "{ask}");
         assert_eq!((options, pictures), (json!({ "aspectRatio": "1:1" }), 2), "the picture and its highlighted copy, framed like it");
 
-        let (saved, bytes) = store.read_original(done["assetId"].as_str().unwrap(), u64::MAX).unwrap().unwrap();
+        let (saved, bytes) = store_io.read_original(done["assetId"].as_str().unwrap(), u64::MAX).unwrap().unwrap();
         assert_eq!(saved["prompt"], "a red square");
         assert_eq!(saved["edit"], json!({ "id": "area", "assetId": source["id"], "instruction": "make it blue" }));
         let picture = image::load_from_memory(&bytes).unwrap().to_rgba8();
@@ -1998,13 +2008,14 @@ mod tests {
         easyhub_core_api::domain::image_supply::install(Arc::new(Vault));
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io));
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
         let painter = Arc::new(Painter { asked: Mutex::new(Vec::new()) });
         let jobs = MediaJobs::new(store.clone(), painter, Some(4));
 
         // Text-only run omits both counts (matches pre-change assets).
         let text_only = jobs.start(&json!({ "lane": "gemini", "kind": "image", "model": "m", "prompt": "a tree" })).await.unwrap();
         let done = settled(&jobs, text_only["id"].as_str().unwrap()).await;
-        let saved = store.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
+        let saved = store_io.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
         assert!(saved.get("referenceCount").is_none());
         assert!(saved.get("clipCount").is_none());
 
@@ -2024,7 +2035,7 @@ mod tests {
             .await
             .unwrap();
         let done = settled(&jobs, with_refs["id"].as_str().unwrap()).await;
-        let saved = store.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
+        let saved = store_io.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
         assert_eq!(saved["referenceCount"], 2);
         assert!(saved.get("clipCount").is_none());
 
@@ -2046,12 +2057,12 @@ mod tests {
             .await
             .unwrap();
         let done = settled(&clip_jobs, with_clips["id"].as_str().unwrap()).await;
-        let saved = store.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
+        let saved = store_io.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
         assert!(saved.get("referenceCount").is_none());
         assert_eq!(saved["clipCount"], 2);
 
         // An image edit prepares synthetic reference pictures internally; it must not record referenceCount.
-        let source = store.save_asset("image", "gemini", "m", "red", json!({}), "image/png", &png_of(32, 32, |_| [255, 0, 0, 255]), Map::new()).unwrap();
+        let source = store_io.save_asset("image", "gemini", "m", "red", json!({}), "image/png", &png_of(32, 32, |_| [255, 0, 0, 255]), Map::new()).unwrap();
         let edited = jobs
             .start(&json!({
                 "lane": "gemini",
@@ -2063,7 +2074,7 @@ mod tests {
             .await
             .unwrap();
         let done = settled(&jobs, edited["id"].as_str().unwrap()).await;
-        let saved = store.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
+        let saved = store_io.find_asset_by_job_or_id(done["assetId"].as_str().unwrap()).unwrap().unwrap();
         assert!(saved.get("referenceCount").is_none());
         assert!(saved.get("clipCount").is_none());
     }
@@ -2303,7 +2314,7 @@ mod tests {
         assert_eq!(done["status"], "failed", "{done}");
         assert_eq!(done["assetId"], "id-1", "saved assetId must be preserved: {done}");
         assert_eq!(done["assetIds"], json!(["id-1"]), "saved assetIds must be reported: {done}");
-        assert!(store.find_asset_by_job_or_id("id-1").unwrap().is_some());
+        assert!(store.with_proof(&easyhub_fsio::Unlaned).find_asset_by_job_or_id("id-1").unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2338,13 +2349,14 @@ mod tests {
     #[tokio::test]
     async fn agent_tool_runs_do_not_overwrite_studio_defaults() {
         let (_d, store, jobs, fake) = jobs(false, 4);
-        store.set_default(&json!({ "kind": "image", "lane": "openai-oauth", "model": "gpt-image-2" })).unwrap();
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
+        store_io.set_default(&json!({ "kind": "image", "lane": "openai-oauth", "model": "gpt-image-2" })).unwrap();
 
         let started = jobs.start_for_tool(&json!({ "lane": "xai", "kind": "image", "model": "grok-imagine-image", "prompt": "cat" })).await.unwrap();
         fake.gate.add_permits(1);
         assert_eq!(settled(&jobs, started["id"].as_str().unwrap()).await["status"], "done");
         assert_eq!(
-            store.get_default(Some(&json!("image"))),
+            store_io.get_default(Some(&json!("image"))),
             json!({ "kind": "image", "lane": "openai-oauth", "model": "gpt-image-2" }),
             "start_for_tool must leave Studio's remembered default untouched"
         );
@@ -2353,6 +2365,6 @@ mod tests {
             jobs.start(&json!({ "lane": "xai", "kind": "video", "model": "grok-imagine-video", "prompt": "cat", "sessionId": "sess-1" })).await.unwrap();
         fake.gate.add_permits(1);
         assert_eq!(settled(&jobs, with_session["id"].as_str().unwrap()).await["status"], "done");
-        assert!(store.get_default(Some(&json!("video"))).is_null(), "an agent session run must not seed defaults.json");
+        assert!(store_io.get_default(Some(&json!("video"))).is_null(), "an agent session run must not seed defaults.json");
     }
 }

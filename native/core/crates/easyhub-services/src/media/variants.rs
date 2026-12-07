@@ -124,7 +124,7 @@ pub async fn read_media_asset(store: &Arc<MediaStore>, renditions: &StillRenditi
 }
 
 async fn inline(store: &Arc<MediaStore>, path: PathBuf) -> Result<String, MediaError> {
-    store.run(move |_| MediaStore::inline_base64(&path)).await?
+    store.run(move |store| MediaStore::inline_base64(store.lane(), &path)).await?
 }
 
 /// `Buffer.from(text, 'base64')`: both alphabets, characters outside them skipped, `=` ends it.

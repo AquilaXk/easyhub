@@ -11,7 +11,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::Value;
 
 use super::shared::*;
-use crate::lane::{in_lane, io_on_lane, on_lane};
+use crate::lane::{in_lane, io_in_lane};
 
 pub const ID: &str = "dotnet-format";
 pub const INSTALL_HINT: &str = "install the .NET SDK (dotnet format)";
@@ -60,13 +60,14 @@ fn unsupported(r: &crate::tidy::process::ProcessResult) -> RunnerResult {
 /// The report a spawn wrote, read on the lane; empty when there is none.
 async fn read_report(lane: DurabilityIo, path: &Path) -> Result<String, String> {
     let path = path.to_owned();
-    on_lane(lane, move || read_report_blocking(&path)).await.map_err(|_| "the dotnet format report could not be read: its lane did not run the read".to_owned())
+    in_lane(lane, move |lane| read_report_blocking(lane, &path))
+        .await
+        .map_err(|_| "the dotnet format report could not be read: its lane did not run the read".to_owned())
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_report_blocking(path: &Path) -> String {
-    let try_dir = |p: &Path| std::fs::read_to_string(p.join("format-report.json")).ok();
-    if path.is_dir() { try_dir(path) } else { std::fs::read_to_string(path).ok().or_else(|| try_dir(path)) }.unwrap_or_default()
+fn read_report_blocking<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> String {
+    let try_dir = |p: &Path| easyhub_fsio::read_to_string(lane, p.join("format-report.json")).ok();
+    if easyhub_fsio::is_dir(lane, path) { try_dir(path) } else { easyhub_fsio::read_to_string(lane, path).ok().or_else(|| try_dir(path)) }.unwrap_or_default()
 }
 
 pub struct Spawn1 {
@@ -125,9 +126,8 @@ fn with_cleanup(outcome: RunnerResult, removed: Result<(), String>) -> RunnerRes
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn create_report_dir(root: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(root)
+fn create_report_dir<P: easyhub_fsio::WriteProof>(lane: &P, root: &Path) -> std::io::Result<()> {
+    easyhub_fsio::create_dir_all(lane, root)
 }
 
 pub struct DotnetFormat;
@@ -232,7 +232,7 @@ async fn invoke(req: &RunRequest, verify: bool) -> RunnerResult {
     }
     let root = std::env::temp_dir().join(format!("easyhub-dotnet-format-{}", uuid::Uuid::new_v4().simple()));
     let (lane, made) = (req.lane, root.clone());
-    if io_on_lane(lane, move || create_report_dir(&made)).await.is_err() {
+    if io_in_lane(lane, move |lane| create_report_dir(lane, &made)).await.is_err() {
         return engine_stopped(format!("{ID} could not run: cannot create a report directory"));
     }
     let outcome = run_spawns(req, verify, &spawns, &root).await;

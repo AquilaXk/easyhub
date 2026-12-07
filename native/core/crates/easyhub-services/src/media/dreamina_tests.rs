@@ -1721,7 +1721,7 @@ async fn submitted_run_survives_restart_and_resumes_or_reports_canvas_location()
     let settled = settle_job(&restarted_jobs, &job_id).await;
     assert_eq!(settled["status"], "done", "resumed job must finish and save its result: {settled}");
     let asset_id = settled["assetId"].as_str().expect("resumed job saved an asset");
-    assert!(restarted_store.find_asset_by_job_or_id(asset_id).unwrap().is_some());
+    assert!(restarted_store.with_proof(&easyhub_fsio::Unlaned).find_asset_by_job_or_id(asset_id).unwrap().is_some());
     assert!(restarted_cli.steps().contains(&"operation wait".to_owned()), "resumed run observed the existing submit id");
     assert!(!restarted_cli.steps().contains(&"node run".to_owned()), "resumed run must not submit or charge a second time");
     assert!(restarted_dreamina.pending_submissions().await.is_empty(), "persisted submission cleared once saved");
@@ -1748,7 +1748,7 @@ async fn submitted_run_survives_restart_and_resumes_or_reports_canvas_location()
         .unwrap();
     let job_id2 = started2["id"].as_str().unwrap().to_owned();
     wait_started2.notified().await;
-    let sub2 = read_submissions(&dir2.path().join("media")).get(&job_id2).cloned().unwrap();
+    let sub2 = read_submissions(&easyhub_fsio::Unlaned, &dir2.path().join("media")).get(&job_id2).cloned().unwrap();
 
     let missing_cli = Arc::new(HoldWaitCli {
         inner: FakeCli::new(12),
@@ -2090,7 +2090,10 @@ async fn submitted_flag_and_cancel_already_submitted_apply_to_generate_rework_an
     let mut draft_meta = serde_json::Map::new();
     draft_meta.insert("dreaminaDraft".into(), json!({ "projectId": "project-1", "nodeId": "node_draft", "resolutions": ["1080p"] }));
     draft_meta.insert("durationSeconds".into(), json!(5));
-    let draft_asset = store.save_asset("video", DREAMINA_LANE, "seedance_2.5_draft", "draft", json!({}), "video/mp4", b"video-bytes", draft_meta).unwrap();
+    let draft_asset = store
+        .with_proof(&easyhub_fsio::Unlaned)
+        .save_asset("video", DREAMINA_LANE, "seedance_2.5_draft", "draft", json!({}), "video/mp4", b"video-bytes", draft_meta)
+        .unwrap();
     let draft_id = draft_asset["id"].as_str().unwrap().to_owned();
 
     let cases = [
@@ -2352,7 +2355,7 @@ async fn cancelling_recovered_job_before_resume_and_cutout_failure_report_canvas
         .unwrap();
     let job_id = started["id"].as_str().unwrap().to_owned();
     wait_started.notified().await;
-    let sub = read_submissions(&dir.path().join("media")).get(&job_id).cloned().unwrap();
+    let sub = read_submissions(&easyhub_fsio::Unlaned, &dir.path().join("media")).get(&job_id).cloned().unwrap();
 
     // Restart and cancel immediately before the spawned `resume` task executes `run_inner`.
     let restarted_cli = FakeCli::new(6);
@@ -2500,7 +2503,7 @@ async fn save_failure_preserves_canvas_node_and_partial_bundle_recovers_remainin
     let asset_ids = recovered["assetIds"].as_array().unwrap();
     assert_eq!(asset_ids.len(), 2, "all 2 outputs must be reported: {recovered}");
     assert_eq!(asset_ids[0], "id-1", "already-saved output 0 must be reused without duplicate save");
-    assert_eq!(restarted_store.assets_of_job(&job_id).unwrap().len(), 2, "must not duplicate already-saved outputs");
+    assert_eq!(restarted_store.with_proof(&easyhub_fsio::Unlaned).assets_of_job(&job_id).unwrap().len(), 2, "must not duplicate already-saved outputs");
     assert!(!restarted_inner.steps().contains(&"node run".to_owned()), "recovery must not re-run generation");
     assert_eq!(deleted_nodes(&restarted_inner), vec![created_node], "remote canvas node is deleted only after all outputs save");
     assert!(restarted_dreamina.pending_submissions().await.is_empty(), "submission record cleared once all outputs save");
@@ -2950,7 +2953,10 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     // Part A: Restarted `area` edit with persisted mask intact blends cleanly and cleans up the pending mask file.
     let dir1 = tempfile::tempdir().unwrap();
     let store1 = Arc::new(MediaStore::new(dir1.path(), io));
-    let src1 = store1.save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default()).unwrap();
+    let src1 = store1
+        .with_proof(&easyhub_fsio::Unlaned)
+        .save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default())
+        .unwrap();
     let src1_id = src1["id"].as_str().unwrap().to_owned();
     let wait1 = Arc::new(tokio::sync::Notify::new());
     let dreamina1 = Dreamina::new(Arc::new(PngResultCli { inner: FakeCli::new(6), png: model_red.clone(), hold_wait: Some(wait1.clone()) }), dir1.path(), io);
@@ -2978,7 +2984,7 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     assert_eq!(done1["status"], "done", "{done1}");
     assert!(done1.get("warning").is_none(), "clean area recovery should have no warning: {done1}");
     let saved1_id = done1["assetId"].as_str().unwrap();
-    let (saved1_entry, saved1_bytes) = restarted1_store.read_original(saved1_id, 10_000_000).unwrap().unwrap();
+    let (saved1_entry, saved1_bytes) = restarted1_store.with_proof(&easyhub_fsio::Unlaned).read_original(saved1_id, 10_000_000).unwrap().unwrap();
     assert!(saved1_entry.get("warning").is_none(), "{saved1_entry}");
     let blended = image::load_from_memory(&saved1_bytes).unwrap().to_rgba8();
     assert_eq!(blended.get_pixel(2, 8).0, [255, 0, 0, 255], "painted left half must take model output");
@@ -2988,7 +2994,10 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     // Part B: Restarted `area` edit when pending mask file is missing attaches a clear warning.
     let dir2 = tempfile::tempdir().unwrap();
     let store2 = Arc::new(MediaStore::new(dir2.path(), io));
-    let src2 = store2.save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default()).unwrap();
+    let src2 = store2
+        .with_proof(&easyhub_fsio::Unlaned)
+        .save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default())
+        .unwrap();
     let src2_id = src2["id"].as_str().unwrap().to_owned();
     let wait2 = Arc::new(tokio::sync::Notify::new());
     let dreamina2 = Dreamina::new(Arc::new(PngResultCli { inner: FakeCli::new(6), png: model_red.clone(), hold_wait: Some(wait2.clone()) }), dir2.path(), io);
@@ -3014,13 +3023,16 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     let done2 = settle_job(&restarted2_jobs, &job2_id).await;
     assert_eq!(done2["status"], "done", "{done2}");
     assert_eq!(done2["warning"], RECOVERY_AREA_UNBLENDED_WARNING, "{done2}");
-    let saved2 = restarted2_store.find_asset_by_job_or_id(done2["assetId"].as_str().unwrap()).unwrap().unwrap();
+    let saved2 = restarted2_store.with_proof(&easyhub_fsio::Unlaned).find_asset_by_job_or_id(done2["assetId"].as_str().unwrap()).unwrap().unwrap();
     assert_eq!(saved2["warning"], RECOVERY_AREA_UNBLENDED_WARNING, "{saved2}");
 
     // Part C: Restarted `expand` edit when original source picture was deleted attaches a clear warning.
     let dir3 = tempfile::tempdir().unwrap();
     let store3 = Arc::new(MediaStore::new(dir3.path(), io));
-    let src3 = store3.save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default()).unwrap();
+    let src3 = store3
+        .with_proof(&easyhub_fsio::Unlaned)
+        .save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default())
+        .unwrap();
     let src3_id = src3["id"].as_str().unwrap().to_owned();
     let wait3 = Arc::new(tokio::sync::Notify::new());
     let dreamina3 = Dreamina::new(Arc::new(PngResultCli { inner: FakeCli::new(6), png: model_red.clone(), hold_wait: Some(wait3.clone()) }), dir3.path(), io);
@@ -3038,7 +3050,7 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
         .unwrap();
     let job3_id = started3["id"].as_str().unwrap().to_owned();
     wait3.notified().await;
-    store3.delete_asset(&src3_id).unwrap();
+    store3.with_proof(&easyhub_fsio::Unlaned).delete_asset(&src3_id).unwrap();
 
     let restarted3_dreamina = Dreamina::new(Arc::new(PngResultCli { inner: FakeCli::new(6), png: model_red, hold_wait: None }), dir3.path(), io);
     let restarted3_store = Arc::new(MediaStore::new(dir3.path(), io));
@@ -3046,7 +3058,7 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     let done3 = settle_job(&restarted3_jobs, &job3_id).await;
     assert_eq!(done3["status"], "done", "{done3}");
     assert_eq!(done3["warning"], RECOVERY_EXPAND_UNBLENDED_WARNING, "{done3}");
-    let saved3 = restarted3_store.find_asset_by_job_or_id(done3["assetId"].as_str().unwrap()).unwrap().unwrap();
+    let saved3 = restarted3_store.with_proof(&easyhub_fsio::Unlaned).find_asset_by_job_or_id(done3["assetId"].as_str().unwrap()).unwrap().unwrap();
     assert_eq!(saved3["warning"], RECOVERY_EXPAND_UNBLENDED_WARNING, "{saved3}");
 }
 
@@ -3137,5 +3149,5 @@ fn append_submission_location_preserves_canvas_location_even_on_500_char_diagnos
     let dir = tempfile::tempdir().unwrap();
     let media_dir = dir.path().join("media");
     std::fs::create_dir_all(super::dreamina::submissions_path(&media_dir)).unwrap();
-    assert!(super::dreamina::read_submissions_checked(&media_dir).is_err(), "journal I/O error must surface Err instead of empty");
+    assert!(super::dreamina::read_submissions_checked(&easyhub_fsio::Unlaned, &media_dir).is_err(), "journal I/O error must surface Err instead of empty");
 }

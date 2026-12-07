@@ -3,11 +3,11 @@
 //! renders. Layout under `<data>/local-provider/`: `runtime/<version>`, `models/<filename>`,
 //! `context/`, `registered-models.json`.
 
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use easyhub_fsio::{ReadProof, WriteProof};
 use easyhub_rt::DurabilityIo;
 use serde_json::{Map, Value, json};
 
@@ -25,9 +25,8 @@ pub const LOCAL_PROVIDER_BUILTIN_ID: &str = "localProvider";
 /// An install check for a downloaded binary or model: false when `path` is absent or its first
 /// bytes hold no data (empty, or NUL-filled by a crash that committed the size but not the
 /// bytes). A file that exists but cannot be read right now still counts as present.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-pub fn file_has_data(path: &Path) -> bool {
-    let mut file = match fs::File::open(path) {
+pub fn file_has_data<P: ReadProof>(lane: &P, path: &Path) -> bool {
+    let mut file = match easyhub_fsio::File::open(lane, path) {
         Ok(f) => f,
         Err(e) => return !matches!(e.kind(), std::io::ErrorKind::NotFound) && e.raw_os_error() != Some(20),
     };
@@ -38,17 +37,15 @@ pub fn file_has_data(path: &Path) -> bool {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn exact_file(path: &Path, size: i64) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() as i64 == size) && file_has_data(path)
+pub fn exact_file<P: ReadProof>(lane: &P, path: &Path, size: i64) -> bool {
+    easyhub_fsio::metadata(lane, path).is_ok_and(|m| m.is_file() && m.len() as i64 == size) && file_has_data(lane, path)
 }
 
 /// Free bytes on the volume that holds `path` (or its nearest existing parent).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn available_bytes(path: &Path) -> Option<i64> {
+pub fn available_bytes<P: ReadProof>(lane: &P, path: &Path) -> Option<i64> {
     let mut candidate = path.to_path_buf();
     loop {
-        if candidate.exists() {
+        if easyhub_fsio::exists(lane, &candidate).unwrap_or(false) {
             return free_space(&candidate);
         }
         if !candidate.pop() {
@@ -77,10 +74,9 @@ fn free_space(path: &Path) -> Option<i64> {
     (ok != 0).then_some(free.min(i64::MAX as u64) as i64)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn ensure_disk_space(path: &Path, required: i64) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| e.to_string())?;
-    match available_bytes(path) {
+pub fn ensure_disk_space<P: WriteProof>(lane: &P, path: &Path, required: i64) -> Result<(), String> {
+    easyhub_fsio::create_dir_all(lane, path).map_err(|e| e.to_string())?;
+    match available_bytes(lane, path) {
         Some(available) if available < required + DISK_HEADROOM_BYTES => {
             Err(format!("[local-provider] not enough free disk space: requires {} bytes", required + DISK_HEADROOM_BYTES))
         }
@@ -88,11 +84,10 @@ pub fn ensure_disk_space(path: &Path, required: i64) -> Result<(), String> {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn partial_asset_bytes(destination: &Path, size: i64) -> i64 {
+pub fn partial_asset_bytes<P: ReadProof>(lane: &P, destination: &Path, size: i64) -> i64 {
     let mut name = destination.as_os_str().to_owned();
     name.push(".part");
-    fs::metadata(PathBuf::from(name)).ok().filter(|m| m.is_file() && m.len() as i64 <= size).map_or(0, |m| m.len() as i64)
+    easyhub_fsio::metadata(lane, PathBuf::from(name)).ok().filter(|m| m.is_file() && m.len() as i64 <= size).map_or(0, |m| m.len() as i64)
 }
 
 pub struct Catalog {
@@ -104,12 +99,14 @@ pub struct Catalog {
     lane: DurabilityIo,
 }
 
-fn local_local_context(entry: &Value, data_dir: &Path) -> Result<Value, super::context::ContextError> {
-    local_context_settings(&Catalog::context_limits(entry), data_dir)
+fn local_local_context<P: ReadProof>(lane: &P, entry: &Value, data_dir: &Path) -> Result<Value, super::context::ContextError> {
+    local_context_settings(lane, &Catalog::context_limits(entry), data_dir)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -117,11 +114,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("w.gguf");
         fs::write(&p, vec![0u8; 100]).unwrap();
-        assert!(!exact_file(&p, 100));
+        assert!(!exact_file(&easyhub_fsio::Unlaned, &p, 100));
         fs::write(&p, vec![1u8; 100]).unwrap();
-        assert!(exact_file(&p, 100) && !exact_file(&p, 99));
-        assert!(!file_has_data(&dir.path().join("missing")));
-        assert!(available_bytes(&dir.path().join("a/b/c")).is_some());
+        assert!(exact_file(&easyhub_fsio::Unlaned, &p, 100) && !exact_file(&easyhub_fsio::Unlaned, &p, 99));
+        assert!(!file_has_data(&easyhub_fsio::Unlaned, &dir.path().join("missing")));
+        assert!(available_bytes(&easyhub_fsio::Unlaned, &dir.path().join("a/b/c")).is_some());
     }
 
     pub(crate) fn catalog(dir: &Path) -> Arc<Catalog> {
@@ -238,8 +235,7 @@ impl Catalog {
             .and_then(|e| e["id"].as_str().map(str::to_owned))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-    fn public_model(&self, entry: &Value, hardware: &Hardware) -> Value {
+    fn public_model<P: ReadProof>(&self, lane: &P, entry: &Value, hardware: &Hardware) -> Value {
         let id = entry["id"].as_str().unwrap_or("");
         let state = self.state.get(id);
         let weights = self.model_path(entry);
@@ -254,10 +250,10 @@ impl Catalog {
         put("name", entry["name"].clone());
         put("description", entry["description"].clone());
         put("sizeBytes", json!(size));
-        put("remainingDownloadBytes", json!(size - partial_asset_bytes(&weights, size)));
+        put("remainingDownloadBytes", json!(size - partial_asset_bytes(lane, &weights, size)));
         put("estimatedVramBytes", entry["estimatedVramBytes"].clone());
         put("minimumVramBytes", entry["minimumVramBytes"].clone());
-        if let Ok(Value::Object(ctx)) = local_local_context(entry, &self.data_dir) {
+        if let Ok(Value::Object(ctx)) = local_local_context(lane, entry, &self.data_dir) {
             ctx.into_iter().for_each(|(k, v)| put(&k, v));
         }
         let tools = state.pointer("/capabilities/tools").filter(|v| !v.is_null()).cloned();
@@ -275,8 +271,8 @@ impl Catalog {
         put("source", entry["source"].clone());
         put("recommended", json!(self.recommendation(hardware).as_deref() == Some(id)));
         put("compatible", json!(vram >= minimum));
-        put("installed", json!(exact_file(&weights, size)));
-        put("present", json!(weights.exists()));
+        put("installed", json!(exact_file(lane, &weights, size)));
+        put("present", json!(easyhub_fsio::exists(lane, &weights).unwrap_or(false)));
         Value::Object(row)
     }
 
@@ -284,14 +280,14 @@ impl Catalog {
     /// context settings and free disk space, so it runs as one job on the durability lane.
     pub async fn status(self: &Arc<Self>, platform_key: Option<&str>) -> Result<Value, AssetError> {
         let (this, key) = (self.clone(), platform_key.map(str::to_owned));
-        probe(self.lane, move || this.status_blocking(key.as_deref())).await
+        probe(self.lane, move |lane| this.status_blocking(lane, key.as_deref())).await
     }
 
-    fn status_blocking(&self, platform_key: Option<&str>) -> Value {
+    fn status_blocking<P: ReadProof>(&self, lane: &P, platform_key: Option<&str>) -> Value {
         let key = platform_key.unwrap_or_else(|| host_platform_key());
         let hardware = self.hardware.status();
         let platform = self.runtime_platform_entry(key);
-        let models: Vec<Value> = self.model_entries().iter().map(|e| self.public_model(e, &hardware)).collect();
+        let models: Vec<Value> = self.model_entries().iter().map(|e| self.public_model(lane, e, &hardware)).collect();
         let executable = self.runtime_executable(key);
         let runtime = &self.manifest["runtime"];
         let recommendation = models.iter().find(|m| m["recommended"] == true).cloned().unwrap_or(Value::Null);
@@ -299,13 +295,13 @@ impl Catalog {
             "platformSupported": platform.is_some(),
             "available": platform.is_some() && hardware.supported && models.iter().any(|m| m["compatible"] == true),
             "runtime": {
-                "installed": executable.as_deref().is_some_and(file_has_data),
+                "installed": executable.as_deref().is_some_and(|path| file_has_data(lane, path)),
                 "version": runtime["version"], "downloadBytes": platform.as_ref().map_or(json!(0), |p| p["downloadBytes"].clone()),
                 "source": runtime["source"], "license": runtime["license"],
                 "backend": platform.as_ref().map_or(json!(""), |p| p["backend"].clone()),
             },
             "hardware": hardware.to_json(),
-            "disk": {"availableBytes": available_bytes(&self.data_dir)},
+            "disk": {"availableBytes": available_bytes(lane, &self.data_dir)},
             "models": models,
             "recommendation": recommendation,
         })

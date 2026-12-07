@@ -36,7 +36,7 @@ use super::structural::{
     load_rule_packs, packs_for_languages, probe_graph_langs_within, resolve_structural_adapter_within, structural_unavailable_message,
 };
 use super::worktree::{list_working_tree_changes, split_findings_by_worktree};
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::local_provider::assets::Fetcher;
 
 pub const TIDY_ACTIONS: [&str; 6] = ["scan", "check", "fix", "install", "rules", "results"];
@@ -511,9 +511,8 @@ fn normalize_scope(paths: &[String], cwd: &Path) -> Result<Vec<String>, ToolErro
         .collect()
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn missing_paths_blocking(cwd: &Path, scope: &[String]) -> Vec<String> {
-    scope.iter().filter(|p| !cwd.join(p).exists()).cloned().collect()
+fn missing_paths_blocking<P: easyhub_fsio::ReadProof>(lane: &P, cwd: &Path, scope: &[String]) -> Vec<String> {
+    scope.iter().filter(|p| !easyhub_fsio::exists(lane, cwd.join(p)).unwrap_or(false)).cloned().collect()
 }
 
 fn policy_json(p: &DownloadPolicy) -> Value {
@@ -1431,7 +1430,7 @@ impl TidyTool {
                 return Err(ToolError(format!("unknown engine \"{id}\"")));
             }
             let (lane, root, paths) = (self.processes.durability(), cwd.to_owned(), scope.clone());
-            let missing = on_lane(lane, move || missing_paths_blocking(&root, &paths))
+            let missing = in_lane(lane, move |lane| missing_paths_blocking(lane, &root, &paths))
                 .await
                 .map_err(|_| ToolError("the paths could not be checked: their lane did not run the check".into()))?;
             if let Some(path) = missing.first() {

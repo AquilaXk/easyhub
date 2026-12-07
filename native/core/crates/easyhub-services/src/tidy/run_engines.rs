@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 use super::apply::{FileChange, WriteHost, full_path_for, guard_tidy_write_path};
 use super::languages::files_for_languages;
@@ -31,14 +31,13 @@ fn put(r: &mut Value, k: &str, v: Value) {
 /// never ran: an empty map there would read as "every file is gone" and make an engine's in-place
 /// rewrite look like no change, or go unrecorded.
 async fn read_files(lane: DurabilityIo, paths: Vec<PathBuf>) -> Result<HashMap<PathBuf, Vec<u8>>, String> {
-    on_lane(lane, move || read_files_blocking(paths)).await.map_err(|_| UNREAD.to_owned())
+    in_lane(lane, move |lane| read_files_blocking(lane, paths)).await.map_err(|_| UNREAD.to_owned())
 }
 
 const UNREAD: &str = "the files could not be read: their lane did not run the read";
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_files_blocking(paths: Vec<PathBuf>) -> HashMap<PathBuf, Vec<u8>> {
-    paths.into_iter().filter_map(|p| std::fs::read(&p).ok().map(|b| (p, b))).collect()
+fn read_files_blocking<P: easyhub_fsio::ReadProof>(lane: &P, paths: Vec<PathBuf>) -> HashMap<PathBuf, Vec<u8>> {
+    paths.into_iter().filter_map(|p| easyhub_fsio::read(lane, &p).ok().map(|b| (p, b))).collect()
 }
 
 /// SHA-256 of each file in `files` by name; an unreadable file digests as empty.

@@ -8,7 +8,6 @@
 //! frame past the black lead-in, as the tile-sized JPEG, cached like a still.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,15 +15,16 @@ use std::time::Duration;
 
 use easyhub_core_api::domain::ext::ExtError;
 use easyhub_exthost::{ExtImageCodec, RenditionVariant};
+use easyhub_fsio::{ReadProof, WriteProof};
 use easyhub_protocol::ThreadId;
-use easyhub_rt::{DurabilityIo, TaskClass};
+use easyhub_rt::{DurabilityIo, InLane, TaskClass};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::tidy::process::{Processes, RunOptions};
 
 use super::store::write_atomic;
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 /// Probe order when reading a cached rendition (`EXTENSION_MIME`).
 const EXTENSION_MIME: [(&str, &str); 3] = [(".webp", "image/webp"), (".png", "image/png"), (".jpg", "image/jpeg")];
@@ -218,9 +218,8 @@ fn holds_no_data(bytes: &[u8]) -> bool {
 }
 
 /// `fileHasData`: absent or data-less is false; a file that cannot be read right now still counts.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn file_has_data(path: &Path) -> bool {
-    let mut file = match fs::File::open(path) {
+fn file_has_data<P: ReadProof>(lane: &P, path: &Path) -> bool {
+    let mut file = match easyhub_fsio::File::open(lane, path) {
         Ok(file) => file,
         Err(e) => return !matches!(e.kind(), std::io::ErrorKind::NotFound) && e.raw_os_error() != Some(20),
     };
@@ -233,20 +232,19 @@ fn file_has_data(path: &Path) -> bool {
 
 /// `pruneRenditionCache`: evicts the oldest files (then by path) until the tree fits `max_bytes`,
 /// sparing `protected`.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn prune_cache(cache_dir: &Path, max_bytes: u64, protected: &Path) {
+pub fn prune_cache<P: WriteProof>(lane: &P, cache_dir: &Path, max_bytes: u64, protected: &Path) {
     let mut rows = Vec::new();
     let mut total: u64 = 0;
     for variant in VARIANTS {
         let dir = cache_dir.join(variant_name(variant));
-        let Ok(names) = fs::read_dir(&dir) else { continue };
+        let Ok(names) = easyhub_fsio::read_dir(lane, &dir) else { continue };
         for entry in names.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !EXTENSION_MIME.iter().any(|(extension, _)| name.ends_with(extension)) {
                 continue;
             }
             let path = dir.join(&name);
-            let Ok(stat) = fs::metadata(&path) else { continue };
+            let Ok(stat) = easyhub_fsio::metadata(lane, &path) else { continue };
             if !stat.is_file() {
                 continue;
             }
@@ -262,41 +260,43 @@ pub fn prune_cache(cache_dir: &Path, max_bytes: u64, protected: &Path) {
         if path == protected {
             continue;
         }
-        if fs::remove_file(&path).is_ok() {
+        if easyhub_fsio::remove_file(lane, &path).is_ok() {
             total -= bytes;
         }
     }
 }
 
 /// `removeRenditions`: every cached rendition of one asset, in every variant and format.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn remove_renditions(cache_dir: &Path, id: &str) {
+pub fn remove_renditions<P: WriteProof>(lane: &P, cache_dir: &Path, id: &str) {
     for variant in VARIANTS {
         for (extension, _) in EXTENSION_MIME {
-            let _ = fs::remove_file(rendition_path(cache_dir, variant, id, extension));
+            let _ = easyhub_fsio::remove_file(lane, rendition_path(cache_dir, variant, id, extension));
         }
     }
 }
 
 /// Runs one ffmpeg command for a poster and answers its result (see `Posters::run`).
 type PosterRun = Arc<dyn Fn(String, Vec<String>, PathBuf) -> tokio::task::JoinHandle<crate::tidy::process::ProcessResult> + Send + Sync>;
+/// Resolves the managed or explicit ffmpeg executable inside a durability-lane job.
+type FfmpegResolver = Arc<dyn Fn(&InLane<DurabilityIo>) -> Option<PathBuf> + Send + Sync>;
 
 /// What a video poster is made with: the ffmpeg run and where ffmpeg is now.
 struct Posters {
     /// Runs ffmpeg as a work task. Processes owns spawn-lane admission, async event collection and kill-on-drop cleanup.
     run: PosterRun,
-    ffmpeg: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    ffmpeg: FfmpegResolver,
 }
 
 /// `resolveFfmpeg`: the binary `EASYHUB_FFMPEG_PATH` (`explicit`) names when it exists, else the
 /// ffmpeg of the managed voice runtime under `data_dir`; none when neither is there. Blocking: run
 /// it on a lane.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn managed_ffmpeg(explicit: Option<&str>, data_dir: &Path, manifest: &crate::voice::RuntimeManifest) -> Option<PathBuf> {
-    if let Some(path) = explicit.map(easyhub_js::js_trim).filter(|path| !path.is_empty()).map(PathBuf::from).filter(|path| path.exists()) {
+pub fn managed_ffmpeg<P: ReadProof>(lane: &P, explicit: Option<&str>, data_dir: &Path, manifest: &crate::voice::RuntimeManifest) -> Option<PathBuf> {
+    if let Some(path) =
+        explicit.map(easyhub_js::js_trim).filter(|path| !path.is_empty()).map(PathBuf::from).filter(|path| easyhub_fsio::exists(lane, path).unwrap_or(false))
+    {
         return Some(path);
     }
-    crate::voice::resolve_voice_runtime(data_dir, manifest).ffmpeg_path.filter(|path| path.exists())
+    crate::voice::resolve_voice_runtime(data_dir, manifest).ffmpeg_path.filter(|path| easyhub_fsio::exists(lane, path).unwrap_or(false))
 }
 
 /// `POSTER_TIMEOUT_MS`.
@@ -331,9 +331,8 @@ fn parse_duration_seconds(text: &str) -> i64 {
     0
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
-    fs::read(path)
+fn read_source<P: ReadProof>(lane: &P, path: &Path) -> std::io::Result<Vec<u8>> {
+    easyhub_fsio::read(lane, path)
 }
 
 #[cfg(test)]
@@ -451,9 +450,9 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         // Empty and over-cap buffers are not rendered.
-        assert_eq!(write_rendition(cache, RenditionVariant::Thumb, "e", ".webp", &[]).unwrap(), None);
+        assert_eq!(write_rendition(&easyhub_fsio::Unlaned, cache, RenditionVariant::Thumb, "e", ".webp", &[]).unwrap(), None);
         let too_big = vec![1u8; MAX_CACHED_RENDITION_BYTES as usize + 1];
-        assert_eq!(write_rendition(cache, RenditionVariant::Thumb, "big", ".webp", &too_big).unwrap(), None);
+        assert_eq!(write_rendition(&easyhub_fsio::Unlaned, cache, RenditionVariant::Thumb, "big", ".webp", &too_big).unwrap(), None);
         assert!(!cache.join("thumb").join("big.webp").exists());
         // Oldest first, until the tree fits; the protected file is spared.
         for (name, mtime) in [("old", 1_000_000_000u64), ("mid", 1_100_000_000), ("new", 1_200_000_000)] {
@@ -462,12 +461,12 @@ pub(super) mod tests {
             std::fs::write(&path, [7u8; 10]).unwrap();
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime)).unwrap();
         }
-        prune_cache(cache, 15, &cache.join("thumb").join("old.webp"));
+        prune_cache(&easyhub_fsio::Unlaned, cache, 15, &cache.join("thumb").join("old.webp"));
         let left: Vec<bool> = ["old", "mid", "new"].iter().map(|n| cache.join("thumb").join(format!("{n}.webp")).exists()).collect();
         assert_eq!(left, [true, false, false], "evicts mid then new (oldest unprotected first) until it fits");
         // A rendition a crash left NUL-filled is dropped, and the miss is a miss.
         std::fs::write(cache.join("thumb").join("nul.webp"), [0u8; 64]).unwrap();
-        assert_eq!(cached_rendition(cache, RenditionVariant::Thumb, "nul"), None);
+        assert_eq!(cached_rendition(&easyhub_fsio::Unlaned, cache, RenditionVariant::Thumb, "nul"), None);
         assert!(!cache.join("thumb").join("nul.webp").exists());
     }
 
@@ -487,12 +486,12 @@ pub(super) mod tests {
         }
         // A file that is no rendition format is neither counted nor evicted.
         aged(&cache.join("thumb").join("notes.txt"), 0);
-        prune_cache(cache, 25, Path::new(""));
+        prune_cache(&easyhub_fsio::Unlaned, cache, 25, Path::new(""));
         let left: Vec<bool> = files.iter().map(|(variant, name, _)| cache.join(variant).join(name).exists()).collect();
         assert_eq!(left, [false, false, true, true], "40 bytes over a 25 byte budget: the two oldest go, one from each variant");
         assert!(cache.join("thumb").join("notes.txt").exists());
         // Within the budget nothing is evicted.
-        prune_cache(cache, 20, Path::new(""));
+        prune_cache(&easyhub_fsio::Unlaned, cache, 20, Path::new(""));
         assert!(cache.join("thumb").join("t3.png").exists() && cache.join("display").join("d4.jpg").exists());
     }
 
@@ -505,10 +504,10 @@ pub(super) mod tests {
         for (variant, name) in mine.iter().chain(&others) {
             aged(&cache.join(variant).join(name), 1);
         }
-        remove_renditions(cache, "a");
+        remove_renditions(&easyhub_fsio::Unlaned, cache, "a");
         assert!(mine.iter().all(|(variant, name)| !cache.join(variant).join(name).exists()));
         assert!(others.iter().all(|(variant, name)| cache.join(variant).join(name).exists()));
-        remove_renditions(cache, "never-existed");
+        remove_renditions(&easyhub_fsio::Unlaned, cache, "never-existed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -641,7 +640,7 @@ mod poster_tests {
         let (_dir, _host, renditions, source) = tests::rig(Ok(serde_json::json!({"ok": null})));
         for (variant, enabled) in [(RenditionVariant::Thumb, false), (RenditionVariant::Display, true)] {
             if enabled {
-                renditions.enable_video_posters(Processes::for_tests(), || Some(PathBuf::from("no-such-ffmpeg")));
+                renditions.enable_video_posters(Processes::for_tests(), |_| Some(PathBuf::from("no-such-ffmpeg")));
             }
             let request = Request {
                 thread: ThreadId("t".into()),
@@ -676,16 +675,15 @@ pub fn cache_max_bytes() -> u64 {
 }
 /// `cachedRendition`: the first of webp, png, jpg that is a file with data. A data-less file a
 /// crash left is dropped so the miss rebuilds it.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn cached_rendition(cache_dir: &Path, variant: RenditionVariant, id: &str) -> Option<Rendition> {
+pub fn cached_rendition<P: WriteProof>(lane: &P, cache_dir: &Path, variant: RenditionVariant, id: &str) -> Option<Rendition> {
     for (extension, mime) in EXTENSION_MIME {
         let path = rendition_path(cache_dir, variant, id, extension);
-        let Ok(info) = fs::metadata(&path) else { continue };
+        let Ok(info) = easyhub_fsio::metadata(lane, &path) else { continue };
         if !info.is_file() {
             continue;
         }
-        if !file_has_data(&path) {
-            let _ = fs::remove_file(&path);
+        if !file_has_data(lane, &path) {
+            let _ = easyhub_fsio::remove_file(lane, &path);
             continue;
         }
         return Some(Rendition { path, mime, bytes: info.len(), duration_seconds: None });
@@ -695,20 +693,26 @@ pub fn cached_rendition(cache_dir: &Path, variant: RenditionVariant, id: &str) -
 /// `writeRendition`: nothing for an empty or over-cap buffer; otherwise published whole (stage,
 /// then rename), then the cache pruned around it. A failed write is forgiven when the file exists
 /// (another writer won the same publication).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn write_rendition(cache_dir: &Path, variant: RenditionVariant, id: &str, extension: &str, bytes: &[u8]) -> std::io::Result<Option<Rendition>> {
+pub fn write_rendition<P: WriteProof>(
+    lane: &P,
+    cache_dir: &Path,
+    variant: RenditionVariant,
+    id: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> std::io::Result<Option<Rendition>> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_CACHED_RENDITION_BYTES {
         return Ok(None);
     }
     let Some((_, mime)) = EXTENSION_MIME.iter().find(|(known, _)| *known == extension) else { return Ok(None) };
     let path = rendition_path(cache_dir, variant, id, extension);
-    if let Err(error) = write_atomic(&path, bytes, false)
-        && !path.exists()
+    if let Err(error) = write_atomic(lane, &path, bytes, false)
+        && !easyhub_fsio::exists(lane, &path).unwrap_or(false)
     {
         return Err(error);
     }
-    let size = fs::metadata(&path).map_or(bytes.len() as u64, |m| m.len());
-    prune_cache(cache_dir, cache_max_bytes(), &path);
+    let size = easyhub_fsio::metadata(lane, &path).map_or(bytes.len() as u64, |m| m.len());
+    prune_cache(lane, cache_dir, cache_max_bytes(), &path);
     Ok(Some(Rendition { path, mime, bytes: size, duration_seconds: None }))
 }
 /// One `ensureRendition` call.
@@ -781,7 +785,7 @@ impl StillRenditions {
 
     /// Lets videos have a poster: `ffmpeg` answers where the ffmpeg binary is at the time (none while
     /// it is not installed), `processes` runs it. Set once; a second call changes nothing.
-    pub fn enable_video_posters(&self, processes: Processes, ffmpeg: impl Fn() -> Option<PathBuf> + Send + Sync + 'static) {
+    pub fn enable_video_posters(&self, processes: Processes, ffmpeg: impl Fn(&InLane<DurabilityIo>) -> Option<PathBuf> + Send + Sync + 'static) {
         let run: PosterRun = Arc::new(move |program: String, arguments: Vec<String>, dir: PathBuf| {
             let processes = processes.clone();
             easyhub_rt::spawn("media.poster.process", TaskClass::Work, async move {
@@ -805,7 +809,7 @@ impl StillRenditions {
     pub async fn ensure_request(&self, request: Request) -> Outcome {
         let inner = &self.0;
         let (cache_dir, id, variant) = (inner.cache_dir.clone(), request.id.clone(), request.variant);
-        if let Some(cached) = on_lane(inner.lane, move || cached_rendition(&cache_dir, variant, &id)).await? {
+        if let Some(cached) = in_lane(inner.lane, move |lane| cached_rendition(lane, &cache_dir, variant, &id)).await? {
             return Ok(Some(cached));
         }
         if !request.generate {
@@ -836,7 +840,7 @@ impl StillRenditions {
     pub async fn cache(&self, id: &str, variant: RenditionVariant, mime: &str, bytes: Vec<u8>) -> Result<Option<Rendition>, RenditionError> {
         let Some(extension) = self.0.admit_cached(id, variant, mime, bytes.len()).map(str::to_owned) else { return Ok(None) };
         let (cache_dir, id) = (self.0.cache_dir.clone(), id.to_owned());
-        Ok(on_lane(self.0.lane, move || write_rendition(&cache_dir, variant, &id, &extension, &bytes)).await??)
+        Ok(in_lane(self.0.lane, move |lane| write_rendition(lane, &cache_dir, variant, &id, &extension, &bytes)).await??)
     }
 }
 impl Inner {
@@ -895,10 +899,10 @@ async fn generate(inner: &Inner, request: &Request) -> Outcome {
     let variant = request.variant;
     let source = request.source.clone();
     // A source `sharp` cannot open is "not a decodable image" to Node: no rendition.
-    let Ok(bytes) = on_lane(inner.lane, move || read_source(&source)).await? else { return Ok(None) };
+    let Ok(bytes) = in_lane(inner.lane, move |lane| read_source(lane, &source)).await? else { return Ok(None) };
     let Some(still) = inner.codec.still_rendition(&request.thread, &bytes, variant).await.map_err(RenditionError::Host)? else { return Ok(None) };
     let (cache_dir, id) = (inner.cache_dir.clone(), request.id.clone());
-    Ok(on_lane(inner.lane, move || write_rendition(&cache_dir, variant, &id, &still.extension, &still.bytes)).await??)
+    Ok(in_lane(inner.lane, move |lane| write_rendition(lane, &cache_dir, variant, &id, &still.extension, &still.bytes)).await??)
 }
 /// `videoPosterArguments`, writing the JPEG to `out` instead of a pipe.
 fn poster_arguments(source: &Path, out: &Path) -> Vec<String> {
@@ -930,10 +934,9 @@ fn poster_arguments(source: &Path, out: &Path) -> Vec<String> {
 /// `generate` for a video: only the tile-sized poster is worth extracting (a "display" frame would
 /// be a still pretending to be a clip). No ffmpeg, a clip ffmpeg cannot read, a run past its limit or
 /// a frame over the cap is no rendition.
-#[allow(clippy::disallowed_methods, reason = "its file work runs as durability-lane jobs")]
 async fn poster(
     run: PosterRun,
-    resolve: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    resolve: FfmpegResolver,
     lane: DurabilityIo,
     cache_root: PathBuf,
     variant: RenditionVariant,
@@ -943,27 +946,27 @@ async fn poster(
     if variant != RenditionVariant::Thumb {
         return Ok(None);
     }
-    let found = on_lane(lane, move || {
-        let path = resolve()?;
-        path.is_file().then_some(path)
+    let found = in_lane(lane, move |lane| {
+        let path = resolve(lane)?;
+        easyhub_fsio::is_file(lane, &path).then_some(path)
     })
     .await?;
     let Some(ffmpeg) = found else { return Ok(None) };
     let out = rendition_path(&cache_root, variant, &id, ".poster-tmp.jpg");
     let dir = out.parent().map(Path::to_owned).unwrap_or_default();
     let made = dir.clone();
-    if on_lane(lane, move || fs::create_dir_all(&made)).await?.is_err() {
+    if in_lane(lane, move |lane| easyhub_fsio::create_dir_all(lane, &made)).await?.is_err() {
         return Ok(None);
     }
     let (program, arguments) = (ffmpeg.to_string_lossy().into_owned(), poster_arguments(&source, &out));
     let Ok(ran) = run(program, arguments, dir).await else { return Ok(None) };
-    let read = on_lane(lane, move || {
-        let small = match fs::metadata(&out) {
+    let read = in_lane(lane, move |lane| {
+        let small = match easyhub_fsio::metadata(lane, &out) {
             Ok(meta) => meta.len() <= MAX_POSTER_BYTES,
             Err(_) => false,
         };
-        let bytes = if small { fs::read(&out).ok() } else { None };
-        let _ = fs::remove_file(&out);
+        let bytes = if small { easyhub_fsio::read(lane, &out).ok() } else { None };
+        let _ = easyhub_fsio::remove_file(lane, &out);
         bytes
     })
     .await?;
@@ -973,6 +976,6 @@ async fn poster(
     };
     let seconds = parse_duration_seconds(&ran.stderr);
     let (cache_dir, id) = (cache_root, id.clone());
-    let written = on_lane(lane, move || write_rendition(&cache_dir, variant, &id, ".jpg", &bytes)).await??;
+    let written = in_lane(lane, move |lane| write_rendition(lane, &cache_dir, variant, &id, ".jpg", &bytes)).await??;
     Ok(written.map(|rendition| Rendition { duration_seconds: (seconds != 0).then_some(seconds), ..rendition }))
 }

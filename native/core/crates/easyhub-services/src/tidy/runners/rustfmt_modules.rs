@@ -11,16 +11,16 @@
 //! only for a requested file none of those reached, since another target can still declare it. A
 //! file of a package cargo can load that rustfmt does not name is not formatted; a file outside any
 //! such package is checked alone, as `rustfmt --check <file>` checks it.
-#![allow(clippy::disallowed_methods, reason = "the file work runs as durability-lane jobs")]
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use easyhub_fsio::ReadProof;
 use serde_json::Value;
 
 use super::shared::*;
 use super::stdin::configured;
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::tidy::process::map_limit;
 
 /// What `cargo fmt` does with a requested file.
@@ -53,24 +53,23 @@ struct Located {
 
 /// Whether a manifest is a package's: a virtual workspace's is not. One tidy cannot read is left
 /// to cargo, which says why.
-fn declares_package(manifest: &Path) -> bool {
-    std::fs::read_to_string(manifest).ok().and_then(|text| text.parse::<toml::Table>().ok()).is_none_or(|table| table.contains_key("package"))
+fn declares_package<P: ReadProof>(lane: &P, manifest: &Path) -> bool {
+    easyhub_fsio::read_to_string(lane, manifest).ok().and_then(|text| text.parse::<toml::Table>().ok()).is_none_or(|table| table.contains_key("package"))
 }
 
 /// The requested files that lie in a package, and the canonical `cwd` they are shown relative to.
-fn locate(cwd: &Path, files: &[String]) -> (PathBuf, Vec<Option<Located>>) {
+fn locate<P: ReadProof>(lane: &P, cwd: &Path, files: &[String]) -> (PathBuf, Vec<Option<Located>>) {
     let mut packages: HashMap<PathBuf, bool> = HashMap::new();
     let mut one = |file: &String| {
-        let file = std::fs::canonicalize(cwd.join(file)).ok()?;
-        let manifest = file
-            .ancestors()
-            .skip(1)
-            .map(|dir| dir.join("Cargo.toml"))
-            .find(|manifest| *packages.entry(manifest.clone()).or_insert_with(|| manifest.is_file() && declares_package(manifest)))?;
+        let file = easyhub_fsio::canonicalize(lane, cwd.join(file)).ok()?;
+        let manifest =
+            file.ancestors().skip(1).map(|dir| dir.join("Cargo.toml")).find(|manifest| {
+                *packages.entry(manifest.clone()).or_insert_with(|| easyhub_fsio::is_file(lane, manifest) && declares_package(lane, manifest))
+            })?;
         Some(Located { file, manifest })
     };
     let located = files.iter().map(&mut one).collect();
-    (std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned()), located)
+    (easyhub_fsio::canonicalize(lane, cwd).unwrap_or_else(|_| cwd.to_owned()), located)
 }
 
 /// A target root: its file, the edition of the first target that names it (as cargo fmt keeps
@@ -97,24 +96,25 @@ struct Package {
     path_deps: Vec<(String, PathBuf)>,
 }
 
-fn canonical(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+fn canonical<P: ReadProof>(lane: &P, path: &str) -> PathBuf {
+    easyhub_fsio::canonicalize(lane, path).unwrap_or_else(|_| PathBuf::from(path))
 }
 
 /// The packages of one `cargo metadata --no-deps` and the workspace manifest they share.
-fn packages(json: &str) -> Result<(PathBuf, Vec<Package>), String> {
+fn packages<P: ReadProof>(lane: &P, json: &str) -> Result<(PathBuf, Vec<Package>), String> {
     let metadata: Value = serde_json::from_str(json).map_err(|e| format!("cargo metadata printed something other than its JSON: {e}"))?;
     let listed = metadata["packages"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let manifests: HashSet<PathBuf> = listed.iter().filter_map(|p| p["manifest_path"].as_str()).map(canonical).collect();
+    let manifests: HashSet<PathBuf> = listed.iter().filter_map(|p| p["manifest_path"].as_str()).map(|p| canonical(lane, p)).collect();
     let package = |p: &Value| {
-        let roots = p["targets"].as_array().into_iter().flatten().filter_map(|t| Some((canonical(t["src_path"].as_str()?), t["edition"].as_str()?.to_owned())));
+        let roots =
+            p["targets"].as_array().into_iter().flatten().filter_map(|t| Some((canonical(lane, t["src_path"].as_str()?), t["edition"].as_str()?.to_owned())));
         let path_deps = p["dependencies"].as_array().into_iter().flatten().filter_map(|d| {
-            let manifest = std::fs::canonicalize(Path::new(d["path"].as_str()?).join("Cargo.toml")).ok()?;
+            let manifest = easyhub_fsio::canonicalize(lane, Path::new(d["path"].as_str()?).join("Cargo.toml")).ok()?;
             (!manifests.contains(&manifest)).then(|| (d["name"].as_str().unwrap_or_default().to_owned(), manifest))
         });
-        Package { manifest: canonical(p["manifest_path"].as_str().unwrap_or_default()), roots: roots.collect(), path_deps: path_deps.collect() }
+        Package { manifest: canonical(lane, p["manifest_path"].as_str().unwrap_or_default()), roots: roots.collect(), path_deps: path_deps.collect() }
     };
-    let root = canonical(&format!("{}/Cargo.toml", metadata["workspace_root"].as_str().unwrap_or_default()));
+    let root = canonical(lane, &format!("{}/Cargo.toml", metadata["workspace_root"].as_str().unwrap_or_default()));
     Ok((root, listed.iter().map(package).collect()))
 }
 
@@ -158,7 +158,7 @@ async fn load(req: &RunRequest, manifest: &Path) -> Result<Load, String> {
             return Ok(Load::Refused(format!("cargo metadata {}", said(&r))));
         }
         let stdout = r.stdout;
-        let (root, packages) = match on_lane(req.lane, move || packages(&stdout)).await.map_err(|_| lane_lost())? {
+        let (root, packages) = match in_lane(req.lane, move |lane| packages(lane, &stdout)).await.map_err(|_| lane_lost())? {
             Ok(read) => read,
             Err(why) => return Ok(Load::Unknown(why)),
         };
@@ -247,12 +247,10 @@ async fn run_once(req: &RunRequest, edition: Option<&str>, roots: &[PathBuf]) ->
         return Ok(Run::Incomplete(said(&r)));
     }
     let (reached, changed, line_endings) = read_check(&r.stdout);
-    let canonical = |paths: Vec<String>| paths.into_iter().map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p))).collect::<HashSet<_>>();
-    let walked = on_lane(req.lane, move || Walked {
-        reached: canonical(reached),
-        changed: canonical(changed),
-        line_endings: canonical(line_endings),
-        failed: Vec::new(),
+    let walked = in_lane(req.lane, move |lane| {
+        let canonical =
+            |paths: Vec<String>| paths.into_iter().map(|p| easyhub_fsio::canonicalize(lane, &p).unwrap_or_else(|_| PathBuf::from(p))).collect::<HashSet<_>>();
+        Walked { reached: canonical(reached), changed: canonical(changed), line_endings: canonical(line_endings), failed: Vec::new() }
     })
     .await
     .map_err(|_| lane_lost())?;
@@ -317,9 +315,10 @@ fn by_edition<'a>(index: usize, roots: impl Iterator<Item = &'a Root>) -> Vec<(u
 /// by what rustfmt said over them: canonical paths, one group per edition.
 pub async fn check_alone(req: &RunRequest, files: &[(String, Option<String>)]) -> Result<(Vec<PathBuf>, Walked), String> {
     let (cwd, names) = (req.cwd.clone(), files.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>());
-    let paths: Vec<PathBuf> = on_lane(req.lane, move || names.iter().map(|f| std::fs::canonicalize(cwd.join(f)).unwrap_or_else(|_| cwd.join(f))).collect())
-        .await
-        .map_err(|_| lane_lost())?;
+    let paths: Vec<PathBuf> =
+        in_lane(req.lane, move |lane| names.iter().map(|f| easyhub_fsio::canonicalize(lane, cwd.join(f)).unwrap_or_else(|_| cwd.join(f))).collect())
+            .await
+            .map_err(|_| lane_lost())?;
     let mut jobs: Vec<(usize, Option<String>, Vec<PathBuf>)> = Vec::new();
     for (path, (_, edition)) in paths.iter().zip(files) {
         match jobs.iter_mut().find(|(_, e, _)| e == edition) {
@@ -335,7 +334,7 @@ pub async fn check_alone(req: &RunRequest, files: &[(String, Option<String>)]) -
 /// why cargo or rustfmt could not be asked at all.
 pub async fn select(req: &RunRequest) -> Result<Selection, String> {
     let (cwd, files) = (req.cwd.clone(), req.files.clone());
-    let (cwd, located) = on_lane(req.lane, move || locate(&cwd, &files)).await.map_err(|_| lane_lost())?;
+    let (cwd, located) = in_lane(req.lane, move |lane| locate(lane, &cwd, &files)).await.map_err(|_| lane_lost())?;
     let shown =
         |path: &Path| path.strip_prefix(&cwd).map_or_else(|_| to_rel(&req.cwd, &path.to_string_lossy()), |rel| rel.to_string_lossy().replace('\\', "/"));
     let mut notes = Vec::new();

@@ -13,7 +13,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::{in_lane, on_lane};
+use crate::lane::in_lane;
 use crate::tidy::process::{ProcessResult, Processes, RunOptions};
 
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -416,11 +416,10 @@ struct ByLineEnding {
 
 /// `files` that end all their lines one way; a file that ends them both ways, or cannot be read,
 /// is in neither group.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn sort_by_line_ending(cwd: &Path, files: Vec<String>) -> ByLineEnding {
+fn sort_by_line_ending<P: easyhub_fsio::ReadProof>(lane: &P, cwd: &Path, files: Vec<String>) -> ByLineEnding {
     let mut sorted = ByLineEnding::default();
     for file in files {
-        let Ok(text) = std::fs::read(cwd.join(&file)) else { continue };
+        let Ok(text) = easyhub_fsio::read(lane, cwd.join(&file)) else { continue };
         let crlf = text.windows(2).filter(|pair| *pair == b"\r\n").count();
         let lf = text.iter().filter(|b| **b == b'\n').count();
         if crlf == 0 {
@@ -452,8 +451,9 @@ where
         return Ok(Vec::new());
     }
     let (cwd, files) = (req.cwd.clone(), changed.to_vec());
-    let sorted =
-        on_lane(req.lane, move || sort_by_line_ending(&cwd, files)).await.map_err(|_| format!("{id} could not run: its lane did not read the files"))?;
+    let sorted = in_lane(req.lane, move |lane| sort_by_line_ending(lane, &cwd, files))
+        .await
+        .map_err(|_| format!("{id} could not run: its lane did not read the files"))?;
     let mut only = Vec::new();
     for (group, line_ending) in [(sorted.lf, flags.lf), (sorted.crlf, flags.crlf)] {
         if group.is_empty() {

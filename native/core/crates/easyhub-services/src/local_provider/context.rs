@@ -2,9 +2,9 @@
 //! `<data>/local-provider/context/<sha256(id)>.json`. Agent sessions carry tool schemas and a
 //! system prompt before any dialogue, so a smaller window cannot hold one turn.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
+use easyhub_fsio::{ReadProof, WriteProof};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -44,11 +44,10 @@ pub fn validate_local_context(limits: &ContextLimits, value: Option<i64>) -> Res
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn local_context_settings(limits: &ContextLimits, data_dir: &Path) -> Result<Value, ContextError> {
+pub fn local_context_settings<P: ReadProof>(lane: &P, limits: &ContextLimits, data_dir: &Path) -> Result<Value, ContextError> {
     // Absent, corrupt or out-of-range settings fall back to the model default; an I/O failure
     // still surfaces.
-    let configured = match fs::read(settings_path(limits.id, data_dir)) {
+    let configured = match easyhub_fsio::read(lane, settings_path(limits.id, data_dir)) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v.get("tokens").and_then(Value::as_i64))
@@ -71,19 +70,20 @@ pub fn local_context_settings(limits: &ContextLimits, data_dir: &Path) -> Result
 }
 
 /// Saves the window; `None` returns the model to its default.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn save_local_context(limits: &ContextLimits, value: Option<i64>, data_dir: &Path) -> Result<(), ContextError> {
+pub fn save_local_context<P: WriteProof>(lane: &P, limits: &ContextLimits, value: Option<i64>, data_dir: &Path) -> Result<(), ContextError> {
     validate_local_context(limits, value)?;
     let path = settings_path(limits.id, data_dir);
-    fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
+    easyhub_fsio::create_dir_all(lane, path.parent().expect("settings path has a parent"))?;
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    fs::write(&tmp, serde_json::to_vec(&json!({"tokens": value})).expect("json serializes"))?;
-    fs::rename(&tmp, &path)?;
+    easyhub_fsio::write(lane, &tmp, serde_json::to_vec(&json!({"tokens": value})).expect("json serializes"))?;
+    easyhub_fsio::rename(lane, &tmp, &path)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn limits(window: i64, max: Option<i64>) -> ContextLimits<'static> {
@@ -94,25 +94,25 @@ mod tests {
     fn settings_default_save_and_reset() {
         let dir = tempfile::tempdir().unwrap();
         let l = limits(512, Some(131_072));
-        let initial = local_context_settings(&l, dir.path()).unwrap();
+        let initial = local_context_settings(&easyhub_fsio::Unlaned, &l, dir.path()).unwrap();
         assert_eq!((initial["configuredContextWindow"].clone(), initial["contextWindow"].clone()), (Value::Null, json!(16_384)));
-        save_local_context(&l, Some(65_536), dir.path()).unwrap();
-        assert_eq!(local_context_settings(&l, dir.path()).unwrap()["runtimeContextWindow"], 65_536);
-        save_local_context(&l, None, dir.path()).unwrap();
-        assert_eq!(local_context_settings(&l, dir.path()).unwrap()["configuredContextWindow"], Value::Null);
+        save_local_context(&easyhub_fsio::Unlaned, &l, Some(65_536), dir.path()).unwrap();
+        assert_eq!(local_context_settings(&easyhub_fsio::Unlaned, &l, dir.path()).unwrap()["runtimeContextWindow"], 65_536);
+        save_local_context(&easyhub_fsio::Unlaned, &l, None, dir.path()).unwrap();
+        assert_eq!(local_context_settings(&easyhub_fsio::Unlaned, &l, dir.path()).unwrap()["configuredContextWindow"], Value::Null);
     }
 
     #[test]
     fn out_of_range_values_are_rejected_and_stale_files_fall_back() {
         let dir = tempfile::tempdir().unwrap();
         let l = limits(32_768, None);
-        assert!(save_local_context(&l, Some(1000), dir.path()).is_err());
-        assert!(save_local_context(&l, Some(32_769), dir.path()).is_err());
-        save_local_context(&l, Some(32_768), dir.path()).unwrap();
+        assert!(save_local_context(&easyhub_fsio::Unlaned, &l, Some(1000), dir.path()).is_err());
+        assert!(save_local_context(&easyhub_fsio::Unlaned, &l, Some(32_769), dir.path()).is_err());
+        save_local_context(&easyhub_fsio::Unlaned, &l, Some(32_768), dir.path()).unwrap();
         // The model's window shrank after saving: the stale value no longer applies.
         let smaller = limits(16_384, None);
-        assert_eq!(local_context_settings(&smaller, dir.path()).unwrap()["configuredContextWindow"], Value::Null);
+        assert_eq!(local_context_settings(&easyhub_fsio::Unlaned, &smaller, dir.path()).unwrap()["configuredContextWindow"], Value::Null);
         fs::write(settings_path("m/1", dir.path()), b"{not json").unwrap();
-        assert_eq!(local_context_settings(&l, dir.path()).unwrap()["contextWindow"], 32_768);
+        assert_eq!(local_context_settings(&easyhub_fsio::Unlaned, &l, dir.path()).unwrap()["contextWindow"], 32_768);
     }
 }

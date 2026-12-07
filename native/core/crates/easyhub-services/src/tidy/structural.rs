@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 use super::apply::sha256_hex;
 use super::history_comment::refine_history_comment_matches;
@@ -297,7 +297,7 @@ pub(crate) async fn probe_graph_langs_within(
     cancel: Option<&CancellationToken>,
 ) -> Option<super::languages::GraphLangs> {
     let bin_path = bin.to_owned();
-    if !on_lane(processes.durability(), move || binary_exists(&bin_path)).await.unwrap_or(false) {
+    if !in_lane(processes.durability(), move |lane| binary_exists(lane, &bin_path)).await.unwrap_or(false) {
         return None;
     }
     let mut options = RunOptions::new(cwd);
@@ -343,14 +343,12 @@ pub fn structural_unavailable_message(bin: &str) -> String {
     )
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn binary_exists(bin: &Path) -> bool {
-    bin.exists()
+fn binary_exists<P: easyhub_fsio::ReadProof>(lane: &P, bin: &Path) -> bool {
+    easyhub_fsio::exists(lane, bin).unwrap_or(false)
 }
 
 /// Reads a file the scan reported. Blocking: used only inside a durability-lane job.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn scan_source_reader(cwd: PathBuf) -> impl Fn(&str) -> Option<Vec<u8>> {
+fn scan_source_reader<'a, P: easyhub_fsio::ReadProof>(lane: &'a P, cwd: PathBuf) -> impl Fn(&str) -> Option<Vec<u8>> + 'a {
     // The scan may report a file absolute, cwd-relative, or with either slash style.
     move |file: &str| {
         let rel = file.replace('\\', "/");
@@ -363,7 +361,7 @@ fn scan_source_reader(cwd: PathBuf) -> impl Fn(&str) -> Option<Vec<u8>> {
             candidates.push(cwd.join(&rel));
             candidates.push(cwd.join(file));
         }
-        candidates.into_iter().find_map(|c| std::fs::read(c).ok())
+        candidates.into_iter().find_map(|c| easyhub_fsio::read(lane, c).ok())
     }
 }
 
@@ -447,8 +445,9 @@ impl GraphStructuralAdapter {
         if parsed.get("error").is_none() {
             let matches = parsed["matches"].as_array().cloned().unwrap_or_default();
             let (owned_cwd, owned_matches) = (cwd.to_owned(), matches.clone());
-            let refined =
-                on_lane(self.processes.durability(), move || refine_scanned(owned_matches, fix, &scan_source_reader(owned_cwd))).await.unwrap_or(matches);
+            let refined = in_lane(self.processes.durability(), move |lane| refine_scanned(owned_matches, fix, &scan_source_reader(lane, owned_cwd)))
+                .await
+                .unwrap_or(matches);
             let files = refined.iter().filter_map(|m| m["file"].as_str()).collect::<std::collections::HashSet<_>>().len();
             parsed["summary"]["matches"] = json!(refined.len());
             parsed["summary"]["files"] = json!(files);

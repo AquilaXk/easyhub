@@ -470,9 +470,9 @@ pub(super) fn submissions_path(media_dir: &Path) -> PathBuf {
     media_dir.join(RUNS_FILE)
 }
 
-pub(super) fn read_submissions_checked(media_dir: &Path) -> Result<HashMap<String, DreaminaSubmission>, String> {
+pub(super) fn read_submissions_checked<P: easyhub_fsio::WriteProof>(lane: &P, media_dir: &Path) -> Result<HashMap<String, DreaminaSubmission>, String> {
     let path = submissions_path(media_dir);
-    match super::store::read_state(&path, Value::is_object) {
+    match super::store::read_state(lane, &path, Value::is_object) {
         Ok(Some(Value::Object(map))) => {
             Ok(map.into_iter().filter_map(|(key, value)| serde_json::from_value::<DreaminaSubmission>(value).ok().map(|sub| (key, sub))).collect())
         }
@@ -482,14 +482,18 @@ pub(super) fn read_submissions_checked(media_dir: &Path) -> Result<HashMap<Strin
     }
 }
 
-pub(super) fn read_submissions(media_dir: &Path) -> HashMap<String, DreaminaSubmission> {
-    read_submissions_checked(media_dir).unwrap_or_default()
+pub(super) fn read_submissions<P: easyhub_fsio::WriteProof>(lane: &P, media_dir: &Path) -> HashMap<String, DreaminaSubmission> {
+    read_submissions_checked(lane, media_dir).unwrap_or_default()
 }
 
-pub(super) fn mutate_submissions(media_dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> std::io::Result<()> {
+pub(super) fn mutate_submissions<P: easyhub_fsio::WriteProof>(
+    lane: &P,
+    media_dir: &Path,
+    change: impl FnOnce(&mut Map<String, Value>) -> bool,
+) -> std::io::Result<()> {
     let path = submissions_path(media_dir);
     let _hold = lock_state_file(&path)?;
-    let mut map = match super::store::read_state(&path, Value::is_object) {
+    let mut map = match super::store::read_state(lane, &path, Value::is_object) {
         Ok(Some(Value::Object(map))) => map,
         Ok(_) => Map::new(),
         Err(error) => return Err(std::io::Error::other(error.to_string())),
@@ -498,7 +502,7 @@ pub(super) fn mutate_submissions(media_dir: &Path, change: impl FnOnce(&mut Map<
         return Ok(());
     }
     let bytes = serde_json::to_vec(&Value::Object(map)).map_err(std::io::Error::other)?;
-    super::store::write_atomic(&path, &bytes, true)
+    super::store::write_atomic(lane, &path, &bytes, true)
 }
 
 /// Process-wide set of live per-run scratch folders so another `Dreamina` instance on the same data directory
@@ -1563,8 +1567,8 @@ impl Dreamina {
         let (dir, key) = (self.media_dir(), key.to_owned());
         let value = serde_json::to_value(submission)
             .map_err(|error| MediaFailure::new(bound_message(format!("Could not record Dreamina recovery state: {error}")), "MEDIA_STORAGE_ERROR"))?;
-        on_disk(self.io, move |_| {
-            mutate_submissions(&dir, |map| {
+        on_disk(self.io, move |lane| {
+            mutate_submissions(lane, &dir, |map| {
                 map.insert(key, value);
                 true
             })
@@ -1575,13 +1579,13 @@ impl Dreamina {
 
     async fn forget_submission(&self, key: &str) {
         let (dir, key) = (self.media_dir(), key.to_owned());
-        let _ = on_disk(self.io, move |_| mutate_submissions(&dir, |map| map.shift_remove(&key).is_some())).await;
+        let _ = on_disk(self.io, move |lane| mutate_submissions(lane, &dir, |map| map.shift_remove(&key).is_some())).await;
     }
 
     #[cfg(test)]
     pub(super) async fn pending_submissions(&self) -> HashMap<String, DreaminaSubmission> {
         let dir = self.media_dir();
-        on_disk(self.io, move |_| Ok(read_submissions(&dir))).await.unwrap_or_default()
+        on_disk(self.io, move |lane| Ok(read_submissions(lane, &dir))).await.unwrap_or_default()
     }
 
     async fn call(&self, args: &[&str]) -> CliReply {

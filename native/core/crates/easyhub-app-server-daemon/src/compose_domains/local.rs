@@ -237,8 +237,8 @@ pub(super) async fn build(inputs: &DomainInputs, config: &Config) -> Result<Loca
     let manifest = voice_manifest(inputs)?;
     // A video's poster is ffmpeg's frame: `EASYHUB_FFMPEG_PATH`, else the ffmpeg of the managed voice runtime.
     let (poster_dir, poster_manifest, poster_env) = (data_dir.to_owned(), manifest.clone(), inputs.env.clone());
-    renditions.enable_video_posters(processes.clone(), move || {
-        easyhub_services::media::managed_ffmpeg(poster_env("EASYHUB_FFMPEG_PATH").as_deref(), &poster_dir, &poster_manifest)
+    renditions.enable_video_posters(processes.clone(), move |lane| {
+        easyhub_services::media::managed_ffmpeg(lane, poster_env("EASYHUB_FFMPEG_PATH").as_deref(), &poster_dir, &poster_manifest)
     });
     let pipeline = Arc::new(VoicePipeline::new(
         data_dir.to_owned(),

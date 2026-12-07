@@ -6,13 +6,11 @@
 //! as `sanitizedFileName` offers it, the type the asset's own MIME type (else the extension's).
 //! `media-download-twin.json` holds Node's answer for every case.
 
-// The transfer contract hands the workspace an open `File`; every open here runs as a durability-lane job.
-#[allow(clippy::disallowed_types, reason = "SourceFile carries an std File; opened on a lane job")]
-use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use easyhub_fsio::{File, ReadProof};
 use easyhub_js::{js_trim, utf16_len};
 use easyhub_workspace::error::{Reason, WsError, WsResult};
 use easyhub_workspace::fsops::mime_type;
@@ -22,7 +20,7 @@ use easyhub_workspace::transfer::{SourceFile, TransferSource};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::store::{Located, MediaStore};
+use super::store::{Located, MediaStore, MediaStoreLane};
 
 /// Largest downloadable file, inclusive (`FILE_DOWNLOAD_MAX_BYTES`).
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -64,8 +62,7 @@ fn asset_id(source: &Value) -> WsResult<String> {
 }
 
 /// `authorizeMediaAsset` over the host's answer for the asset: `None` is Node's `null`.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn open_entry(entry: Option<&Value>) -> WsResult<SourceFile> {
+fn open_entry<P: ReadProof>(lane: &P, entry: Option<&Value>) -> WsResult<SourceFile> {
     let unavailable = || error(Reason::NotFound, "This media file is not available.");
     let entry = entry.filter(|e| e.get("available") != Some(&Value::Bool(false))).ok_or_else(unavailable)?;
     let path = PathBuf::from(entry.get("path").and_then(Value::as_str).ok_or_else(unavailable)?);
@@ -79,16 +76,16 @@ fn open_entry(entry: Option<&Value>) -> WsResult<SourceFile> {
     if is_network(&real) {
         return Err(not_local());
     }
-    if !std::fs::metadata(&real).map_err(missing)?.is_file() {
+    if !easyhub_fsio::metadata(lane, &real).map_err(missing)?.is_file() {
         return Err(not_local());
     }
-    let file = File::open(&real).map_err(missing)?;
-    let meta = file.metadata()?;
+    let file = File::open(lane, &real).map_err(missing)?;
+    let meta = file.metadata(lane)?;
     if !meta.is_file() {
         return Err(not_local());
     }
     // The open handle must be the file at that path: a link swapped in between reaches nothing.
-    if path_id(&real).ok() != Some(file_id(&file)?) {
+    if path_id(&real).ok() != Some(file_id(file.as_std())?) {
         return Err(WsError::changed());
     }
     if meta.len() > MAX_BYTES {
@@ -97,7 +94,7 @@ fn open_entry(entry: Option<&Value>) -> WsResult<SourceFile> {
     // The transfer layer sanitizes the name and owns the extension rule; this is the stored name and type.
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mime = entry.get("mime").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or_else(|| mime_type(&real)).to_owned();
-    Ok(SourceFile { file, name, mime_type: mime, cleanup: None })
+    Ok(SourceFile { file: file.into_std(), name, mime_type: mime, cleanup: None })
 }
 
 #[cfg(test)]
@@ -174,13 +171,12 @@ impl MediaAssetSource {
         Self { store }
     }
 }
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn open_asset(store: &MediaStore, id: &str) -> WsResult<SourceFile> {
+fn open_asset(store: &MediaStoreLane<'_>, id: &str) -> WsResult<SourceFile> {
     match store.locate_file(id).map_err(|e| WsError::new(Reason::Io, e.to_string()))? {
-        Some(Located::Readable(entry)) => open_entry(Some(&entry)),
+        Some(Located::Readable(entry)) => open_entry(store.lane(), Some(&entry)),
         // Node would open it; the guard refuses without touching it, with Node's own text for a non-regular file.
         Some(Located::Special(_)) => Err(not_local()),
-        None => open_entry(None),
+        None => open_entry(store.lane(), None),
     }
 }
 #[async_trait::async_trait]

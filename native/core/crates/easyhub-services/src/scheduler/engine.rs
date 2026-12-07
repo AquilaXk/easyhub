@@ -67,9 +67,8 @@ struct State {
 }
 
 /// `tryRead`: the file's text, trimmed; none when it cannot be read.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_prompt(path: &std::path::Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| easyhub_js::js_trim(&String::from_utf8_lossy(&bytes)).to_owned())
+fn read_prompt(lane: &impl easyhub_fsio::ReadProof, path: &std::path::Path) -> Option<String> {
+    easyhub_fsio::read(lane, path).ok().map(|bytes| easyhub_js::js_trim(&String::from_utf8_lossy(&bytes)).to_owned())
 }
 
 struct Inner {
@@ -729,7 +728,7 @@ impl Inner {
         let Some((dir, lane)) = prompts else { return inline };
         let path = std::path::Path::new(&reference);
         let full = if path.is_absolute() { path.to_path_buf() } else { dir.join(path) };
-        match crate::lane::on_lane(lane, move || read_prompt(&full)).await.ok().flatten() {
+        match crate::lane::in_lane(lane, move |lane| read_prompt(lane, &full)).await.ok().flatten() {
             Some(text) if !text.is_empty() => text,
             _ => inline,
         }

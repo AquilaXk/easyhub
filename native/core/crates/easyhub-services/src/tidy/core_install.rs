@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::lane::in_lane;
-use crate::lane::on_lane;
 
 use super::catalog::{engine_entry, engines};
 use super::install::{OnProgress, install_engines, managed_engine_dir, managed_tools_dir, manifest_asset, read_engines_manifest};
@@ -32,12 +31,11 @@ use crate::local_provider::assets::Fetcher;
 
 const HOST_MODULE_PROBE_TTL: Duration = Duration::from_secs(60);
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn dir_bytes(dir: &Path) -> i64 {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+fn dir_bytes<P: easyhub_fsio::ReadProof>(lane: &P, dir: &Path) -> i64 {
+    let Ok(rd) = easyhub_fsio::read_dir(lane, dir) else { return 0 };
     rd.flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+        .map(|e| match e.metadata(lane) {
+            Ok(m) if m.is_dir() => dir_bytes(lane, &e.path()),
             Ok(m) => m.len() as i64,
             Err(_) => 0,
         })
@@ -50,12 +48,11 @@ pub async fn managed_engine_bytes(lane: DurabilityIo, plugin_data: &Path, id: &s
         return 0;
     }
     let dir = managed_engine_dir(plugin_data, id, version);
-    on_lane(lane, move || existing_dir_bytes(&dir)).await.unwrap_or(0)
+    in_lane(lane, move |lane| existing_dir_bytes(lane, &dir)).await.unwrap_or(0)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn existing_dir_bytes(dir: &Path) -> i64 {
-    if dir.exists() { dir_bytes(dir) } else { 0 }
+fn existing_dir_bytes<P: easyhub_fsio::ReadProof>(lane: &P, dir: &Path) -> i64 {
+    if easyhub_fsio::exists(lane, dir).unwrap_or(false) { dir_bytes(lane, dir) } else { 0 }
 }
 
 /// PSScriptAnalyzer is a PowerShell module: without a host there is nothing to install it into.

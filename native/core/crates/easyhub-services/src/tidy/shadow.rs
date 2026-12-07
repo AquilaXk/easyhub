@@ -72,7 +72,7 @@ fn candidates_for(
         found.push(Candidate { via: "path", path: first.clone() });
     }
     for dir in npx_dirs {
-        if let Some(hit) = first_existing(dir, &entry.bin).map(|p| p.to_string_lossy().into_owned()).filter(|h| !uses_path(engine, h)) {
+        if let Some(hit) = first_existing(proof, dir, &entry.bin).map(|p| p.to_string_lossy().into_owned()).filter(|h| !uses_path(engine, h)) {
             found.push(Candidate { via: "npx-cache", path: hit });
         }
     }

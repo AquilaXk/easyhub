@@ -6,11 +6,11 @@
 //! zig fmt, ...) are never downloadable.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use easyhub_fsio::{ReadProof, WriteProof};
 use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ use super::extract::extract_archive;
 use super::process::Processes;
 #[cfg(windows)]
 use super::process::RunOptions;
-use crate::lane::{io_on_lane, on_lane};
+use crate::lane::{in_lane, io_in_lane};
 use crate::local_provider::assets::{Fetcher, sha256_file};
 use crate::local_provider::catalog::file_has_data;
 
@@ -90,37 +90,32 @@ fn verified() -> &'static Mutex<HashMap<PathBuf, String>> {
 
 async fn stamp(lane: DurabilityIo, path: &Path) -> Option<String> {
     let path = path.to_owned();
-    on_lane(lane, move || stamp_blocking(&path)).await.ok().flatten()
+    in_lane(lane, move |lane| stamp_blocking(lane, &path)).await.ok().flatten()
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn stamp_blocking(path: &Path) -> Option<String> {
-    let m = fs::metadata(path).ok()?;
+fn stamp_blocking<P: ReadProof>(lane: &P, path: &Path) -> Option<String> {
+    let m = easyhub_fsio::metadata(lane, path).ok()?;
     let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     Some(format!("{}:{mtime}", m.len()))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_text(path: &Path) -> std::io::Result<String> {
-    fs::read_to_string(path)
+fn read_text<P: ReadProof>(lane: &P, path: &Path) -> std::io::Result<String> {
+    easyhub_fsio::read_to_string(lane, path)
 }
 
 /// Writes `contents` beside `to` and renames it into place; the temp file does not survive a failure.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_replacing(tmp: &Path, to: &Path, contents: &str) {
-    if fs::write(tmp, contents).and_then(|()| fs::rename(tmp, to)).is_err() {
-        let _ = fs::remove_file(tmp);
+fn write_replacing<P: WriteProof>(lane: &P, tmp: &Path, to: &Path, contents: &str) {
+    if easyhub_fsio::write(lane, tmp, contents).and_then(|()| easyhub_fsio::rename(lane, tmp, to)).is_err() {
+        let _ = easyhub_fsio::remove_file(lane, tmp);
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn remove_tree(path: &Path) {
-    let _ = fs::remove_dir_all(path);
+fn remove_tree<P: WriteProof>(lane: &P, path: &Path) {
+    let _ = easyhub_fsio::remove_dir_all(lane, path);
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn create_dirs(path: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(path)
+fn create_dirs<P: WriteProof>(lane: &P, path: &Path) -> std::io::Result<()> {
+    easyhub_fsio::create_dir_all(lane, path)
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -139,7 +134,7 @@ pub async fn engine_binary_intact(processes: &Processes, dir: &Path, full: &Path
     let digest_file = dir.join(ENGINE_DIGEST_FILE);
     let read = {
         let digest_file = digest_file.clone();
-        io_on_lane(lane, move || read_text(&digest_file)).await
+        io_in_lane(lane, move |lane| read_text(lane, &digest_file)).await
     };
     let mut recorded = match read {
         Ok(s) => Some(easyhub_js::js_trim(&s).to_lowercase()),
@@ -148,7 +143,7 @@ pub async fn engine_binary_intact(processes: &Processes, dir: &Path, full: &Path
     };
     if recorded.is_none() {
         let probed = full.to_owned();
-        if !on_lane(lane, move || file_has_data(&probed)).await.unwrap_or(false) {
+        if !in_lane(lane, move |lane| file_has_data(lane, &probed)).await.unwrap_or(false) {
             return false;
         }
     }
@@ -157,7 +152,7 @@ pub async fn engine_binary_intact(processes: &Processes, dir: &Path, full: &Path
         // Trust on first use: record the digest beside the binary.
         let tmp = digest_file.with_extension(format!("tmp-{}", std::process::id()));
         let digest = actual.clone();
-        let _ = on_lane(lane, move || write_replacing(&tmp, &digest_file, &digest)).await;
+        let _ = in_lane(lane, move |lane| write_replacing(lane, &tmp, &digest_file, &digest)).await;
         recorded = Some(actual.clone());
     }
     let recorded = recorded.expect("set above");
@@ -289,9 +284,8 @@ async fn pid_alive(processes: &Processes, pid: u32) -> bool {
 }
 
 /// The `.tmp-<pid>-<ms>-…` staging dirs under an engine root, as `(path, owner pid, started ms)`.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn staging_dirs(engine_root: &Path) -> Vec<(PathBuf, u32, i64)> {
-    let Ok(rd) = fs::read_dir(engine_root) else { return Vec::new() };
+fn staging_dirs<P: ReadProof>(lane: &P, engine_root: &Path) -> Vec<(PathBuf, u32, i64)> {
+    let Ok(rd) = easyhub_fsio::read_dir(lane, engine_root) else { return Vec::new() };
     rd.flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -307,7 +301,7 @@ fn staging_dirs(engine_root: &Path) -> Vec<(PathBuf, u32, i64)> {
 async fn reclaim_stale_staging(processes: &Processes, engine_root: &Path) {
     let lane = processes.durability();
     let root = engine_root.to_owned();
-    let Ok(staged) = on_lane(lane, move || staging_dirs(&root)).await else { return };
+    let Ok(staged) = in_lane(lane, move |lane| staging_dirs(lane, &root)).await else { return };
     let now = crate::media::store::now_ms();
     let mut stale = Vec::new();
     for (path, pid, ms) in staged {
@@ -316,17 +310,15 @@ async fn reclaim_stale_staging(processes: &Processes, engine_root: &Path) {
             stale.push(path);
         }
     }
-    let _ = on_lane(lane, move || stale.iter().for_each(|p| remove_tree(p))).await;
+    let _ = in_lane(lane, move |lane| stale.iter().for_each(|p| remove_tree(lane, p))).await;
 }
 
 /// The archive being written; every call is a lane job, the file passes through by value.
-#[allow(clippy::disallowed_types, reason = "touched only by durability-lane jobs")]
-struct Partial(fs::File);
+struct Partial(easyhub_fsio::File);
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
 impl Partial {
-    fn create(path: &Path) -> std::io::Result<Self> {
-        fs::File::create(path).map(Self)
+    fn create<P: WriteProof>(lane: &P, path: &Path) -> std::io::Result<Self> {
+        easyhub_fsio::File::create(lane, path).map(Self)
     }
 
     fn append(mut self, chunk: &[u8]) -> std::io::Result<Self> {
@@ -334,40 +326,36 @@ impl Partial {
         Ok(self)
     }
 
-    fn finish(self) -> std::io::Result<()> {
-        self.0.sync_all()
+    fn finish<P: WriteProof>(self, lane: &P) -> std::io::Result<()> {
+        self.0.sync_all(lane)
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    fs::write(path, contents)
+fn write_file<P: WriteProof>(lane: &P, path: &Path, contents: &str) -> std::io::Result<()> {
+    easyhub_fsio::write(lane, path, contents)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn path_exists(path: &Path) -> bool {
-    path.exists()
+fn path_exists<P: ReadProof>(lane: &P, path: &Path) -> bool {
+    easyhub_fsio::exists(lane, path).unwrap_or(false)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn rename_path(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(from, to)
+fn rename_path<P: WriteProof>(lane: &P, from: &Path, to: &Path) -> std::io::Result<()> {
+    easyhub_fsio::rename(lane, from, to)
 }
 
 /// Sizes the archive, unpacks it into `stage` and makes the binary executable; the archive's
 /// byte count.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn stage_archive(target: &Target, archive_file: &Path, stage: &Path) -> Result<u64, String> {
-    let bytes = fs::metadata(archive_file).map_err(|e| e.to_string())?.len();
-    extract_archive(&target.archive, archive_file, stage, &target.bin_path).map_err(|e| e.to_string())?;
+fn stage_archive<P: WriteProof>(lane: &P, target: &Target, archive_file: &Path, stage: &Path) -> Result<u64, String> {
+    let bytes = easyhub_fsio::metadata(lane, archive_file).map_err(|e| e.to_string())?.len();
+    extract_archive(lane, &target.archive, archive_file, stage, &target.bin_path).map_err(|e| e.to_string())?;
     let staged_bin = stage.join(&target.bin_path);
-    if !staged_bin.exists() {
+    if !easyhub_fsio::exists(lane, &staged_bin).unwrap_or(false) {
         return Err(format!("{LABEL} {}: archive has no {}", target.id, target.bin_path));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+        let _ = easyhub_fsio::set_permissions(lane, &staged_bin, std::fs::Permissions::from_mode(0o755));
     }
     Ok(bytes)
 }
@@ -390,7 +378,7 @@ async fn download_asset(
         return Err(format!("{LABEL} {}: download exceeds the size limit", target.id));
     }
     let created = archive_file.to_owned();
-    let mut file = io_on_lane(lane, move || Partial::create(&created)).await.map_err(|e| e.to_string())?;
+    let mut file = io_in_lane(lane, move |lane| Partial::create(lane, &created)).await.map_err(|e| e.to_string())?;
     let mut downloaded = 0i64;
     loop {
         // Any bytes prove the connection is alive; silence for `stall` ends the install.
@@ -406,12 +394,12 @@ async fn download_asset(
         if downloaded > MAX_NATIVE_BINARY_DOWNLOAD_BYTES {
             return Err(format!("{LABEL} {}: download exceeds the size limit", target.id));
         }
-        file = io_on_lane(lane, move || file.append(&chunk)).await.map_err(|e| e.to_string())?;
+        file = io_in_lane(lane, move |_| file.append(&chunk)).await.map_err(|e| e.to_string())?;
         if let Some(cb) = on_progress {
             cb(&target.id, downloaded, total);
         }
     }
-    io_on_lane(lane, move || file.finish()).await.map_err(|e| e.to_string())
+    io_in_lane(lane, move |lane| file.finish(lane)).await.map_err(|e| e.to_string())
 }
 
 /// Downloads, verifies and extracts one engine into its versioned managed dir.
@@ -434,30 +422,30 @@ pub async fn install_engine(
     }
     let lane = processes.durability();
     let root = engine_root.clone();
-    io_on_lane(lane, move || create_dirs(&root)).await.map_err(|e| e.to_string())?;
+    io_in_lane(lane, move |lane| create_dirs(lane, &root)).await.map_err(|e| e.to_string())?;
     reclaim_stale_staging(processes, &engine_root).await;
     let tmp = engine_root.join(format!(".tmp-{}-{}-{}", std::process::id(), crate::media::store::now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..6]));
     let made = tmp.clone();
-    io_on_lane(lane, move || create_dirs(&made)).await.map_err(|e| e.to_string())?;
+    io_in_lane(lane, move |lane| create_dirs(lane, &made)).await.map_err(|e| e.to_string())?;
     let result = async {
         let archive_file = tmp.join(format!("asset-{}", target.id));
         download_asset(lane, target, &archive_file, fetcher, cancel, &on_progress, stall.unwrap_or(DEFAULT_STALL_TIMEOUT)).await?;
         verify_download_digest(processes, &archive_file, &target.sha256).await?;
         let stage = tmp.join("stage");
         let (job_target, job_archive, job_stage) = (target.clone(), archive_file.clone(), stage.clone());
-        let bytes = on_lane(lane, move || stage_archive(&job_target, &job_archive, &job_stage)).await.map_err(|e| e.to_string())??;
+        let bytes = in_lane(lane, move |lane| stage_archive(lane, &job_target, &job_archive, &job_stage)).await.map_err(|e| e.to_string())??;
         let staged_bin = stage.join(&target.bin_path);
         let digest = sha256_file(lane, &staged_bin, cancel).await.map_err(|e| e.to_string())?;
         let digest_path = stage.join(ENGINE_DIGEST_FILE);
-        io_on_lane(lane, move || write_file(&digest_path, &digest)).await.map_err(|e| e.to_string())?;
+        io_in_lane(lane, move |lane| write_file(lane, &digest_path, &digest)).await.map_err(|e| e.to_string())?;
         let existing = final_dir.clone();
-        if on_lane(lane, move || path_exists(&existing)).await.unwrap_or(false) && !engine_binary_intact(processes, &final_dir, &bin_full).await {
+        if in_lane(lane, move |lane| path_exists(lane, &existing)).await.unwrap_or(false) && !engine_binary_intact(processes, &final_dir, &bin_full).await {
             verified().lock().unwrap().remove(&bin_full);
             let stale = final_dir.clone();
-            let _ = on_lane(lane, move || remove_tree(&stale)).await;
+            let _ = in_lane(lane, move |lane| remove_tree(lane, &stale)).await;
         }
         let (from, to) = (stage.clone(), final_dir.clone());
-        if let Err(error) = io_on_lane(lane, move || rename_path(&from, &to)).await {
+        if let Err(error) = io_in_lane(lane, move |lane| rename_path(lane, &from, &to)).await {
             // A concurrent install won the race only if the surviving copy verifies.
             if !engine_binary_intact(processes, &final_dir, &bin_full).await {
                 return Err(error.to_string());
@@ -466,7 +454,7 @@ pub async fn install_engine(
         Ok(json!({"id": target.id, "version": target.version, "path": bin_full.to_string_lossy(), "bytes": bytes, "status": "installed"}))
     }
     .await;
-    let _ = on_lane(lane, move || remove_tree(&tmp)).await;
+    let _ = in_lane(lane, move |lane| remove_tree(lane, &tmp)).await;
     result
 }
 
@@ -507,6 +495,8 @@ pub async fn install_engines(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use async_trait::async_trait;
     use sha2::{Digest, Sha256};
 

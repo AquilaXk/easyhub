@@ -2,7 +2,6 @@
 //! and a gzipped executable, no shelling out to tar/unzip. Absolute paths, drive letters and `..` segments are
 //! refused.
 
-use std::fs;
 use std::io::Read;
 use std::path::Path;
 
@@ -144,35 +143,33 @@ pub fn parse_ustar_checked(buffer: &[u8], max_entries: usize, max_bytes: u64) ->
     Ok(entries)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_entry(dest: &Path, name: &str, data: &[u8], mode: u32) -> Result<String, ExtractError> {
+fn write_entry<P: easyhub_fsio::WriteProof>(lane: &P, dest: &Path, name: &str, data: &[u8], mode: u32) -> Result<String, ExtractError> {
     let target = dest.join(name);
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+        easyhub_fsio::create_dir_all(lane, parent)?;
     }
-    fs::write(&target, data)?;
+    easyhub_fsio::write(lane, &target, data)?;
     #[cfg(unix)]
     if mode != 0 {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+        let _ = easyhub_fsio::set_permissions(lane, &target, std::fs::Permissions::from_mode(mode & 0o777));
     }
     let _ = mode;
     Ok(name.to_owned())
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-pub fn extract_tar_gz(src: &Path, dest: &Path) -> Result<Vec<String>, ExtractError> {
-    let raw = gunzip_bounded(src, MAX_ARCHIVE_BYTES)?;
+pub fn extract_tar_gz<P: easyhub_fsio::WriteProof>(lane: &P, src: &Path, dest: &Path) -> Result<Vec<String>, ExtractError> {
+    let raw = gunzip_bounded(lane, src, MAX_ARCHIVE_BYTES)?;
     let mut written = Vec::new();
     for entry in parse_ustar_checked(&raw, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)? {
         if !is_safe_entry_path(&entry.name) {
             return Err(ExtractError::Unsafe(entry.name));
         }
         if entry.dir {
-            fs::create_dir_all(dest.join(&entry.name))?;
+            easyhub_fsio::create_dir_all(lane, dest.join(&entry.name))?;
             continue;
         }
-        written.push(write_entry(dest, &entry.name, &entry.data, entry.mode)?);
+        written.push(write_entry(lane, dest, &entry.name, &entry.data, entry.mode)?);
     }
     Ok(written)
 }
@@ -204,14 +201,19 @@ fn entry_name(raw: &[u8], flags: u16) -> String {
     }
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-pub fn extract_zip(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool) -> Result<Vec<String>, ExtractError> {
-    extract_zip_bounded(src, dest, skip, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)
+pub fn extract_zip<P: easyhub_fsio::WriteProof>(lane: &P, src: &Path, dest: &Path, skip: impl Fn(&str) -> bool) -> Result<Vec<String>, ExtractError> {
+    extract_zip_bounded(lane, src, dest, skip, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn extract_zip_bounded(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool, max_entries: usize, max_bytes: u64) -> Result<Vec<String>, ExtractError> {
-    let mut archive = zip::ZipArchive::new(fs::File::open(src)?).map_err(|e| ExtractError::Other(e.to_string()))?;
+fn extract_zip_bounded<P: easyhub_fsio::WriteProof>(
+    lane: &P,
+    src: &Path,
+    dest: &Path,
+    skip: impl Fn(&str) -> bool,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<Vec<String>, ExtractError> {
+    let mut archive = zip::ZipArchive::new(easyhub_fsio::File::open(lane, src)?).map_err(|e| ExtractError::Other(e.to_string()))?;
     if archive.len() > max_entries {
         return Err(ExtractError::Other(format!("zip archive exceeds entry count limit ({} > {max_entries})", archive.len())));
     }
@@ -227,7 +229,7 @@ fn extract_zip_bounded(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool, max
             return Err(ExtractError::Unsafe(name));
         }
         if file.is_dir() {
-            fs::create_dir_all(dest.join(&name))?;
+            easyhub_fsio::create_dir_all(lane, dest.join(&name))?;
             continue;
         }
         let mode = file.unix_mode().unwrap_or(0);
@@ -241,7 +243,7 @@ fn extract_zip_bounded(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool, max
             return Err(ExtractError::Other(format!("zip archive exceeds unpacked size limit ({max_bytes} bytes)")));
         }
         total_bytes = total_bytes.saturating_add(data.len() as u64);
-        written.push(write_entry(dest, &name, &data, mode)?);
+        written.push(write_entry(lane, dest, &name, &data, mode)?);
     }
     Ok(written)
 }
@@ -249,38 +251,34 @@ fn extract_zip_bounded(src: &Path, dest: &Path, skip: impl Fn(&str) -> bool, max
 /// Extracts by manifest archive kind; `none` copies the single downloaded file to `bin_path`
 /// and `gz` decompresses it there.
 /// Blocking: the body of a durability-lane job.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn extract_archive(archive: &str, src: &Path, dest: &Path, bin_path: &str) -> Result<Vec<String>, ExtractError> {
-    fs::create_dir_all(dest)?;
+pub fn extract_archive<P: easyhub_fsio::WriteProof>(lane: &P, archive: &str, src: &Path, dest: &Path, bin_path: &str) -> Result<Vec<String>, ExtractError> {
+    easyhub_fsio::create_dir_all(lane, dest)?;
     match archive {
-        "nupkg" => extract_zip(src, dest, is_nupkg_metadata),
-        "zip" => extract_zip(src, dest, |_| false),
-        "tar.gz" | "tgz" => extract_tar_gz(src, dest),
-        "gz" => write_binary(dest, bin_path, &gunzip(src)?),
-        "none" | "" => write_binary(dest, bin_path, &read_bounded(src, MAX_ARCHIVE_BYTES)?),
+        "nupkg" => extract_zip(lane, src, dest, is_nupkg_metadata),
+        "zip" => extract_zip(lane, src, dest, |_| false),
+        "tar.gz" | "tgz" => extract_tar_gz(lane, src, dest),
+        "gz" => write_binary(lane, dest, bin_path, &gunzip(lane, src)?),
+        "none" | "" => write_binary(lane, dest, bin_path, &read_bounded(lane, src, MAX_ARCHIVE_BYTES)?),
         other => Err(ExtractError::Unsupported(other.to_owned())),
     }
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn gunzip(src: &Path) -> Result<Vec<u8>, ExtractError> {
-    gunzip_bounded(src, MAX_ARCHIVE_BYTES)
+fn gunzip<P: easyhub_fsio::ReadProof>(lane: &P, src: &Path) -> Result<Vec<u8>, ExtractError> {
+    gunzip_bounded(lane, src, MAX_ARCHIVE_BYTES)
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn gunzip_bounded(src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
+fn gunzip_bounded<P: easyhub_fsio::ReadProof>(lane: &P, src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
     let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(fs::File::open(src)?).take(max_bytes.saturating_add(1)).read_to_end(&mut raw)?;
+    flate2::read::GzDecoder::new(easyhub_fsio::File::open(lane, src)?).take(max_bytes.saturating_add(1)).read_to_end(&mut raw)?;
     if raw.len() as u64 > max_bytes {
         return Err(ExtractError::Other(format!("gzip archive exceeds unpacked size limit ({max_bytes} bytes)")));
     }
     Ok(raw)
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-fn read_bounded(src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
+fn read_bounded<P: easyhub_fsio::ReadProof>(lane: &P, src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
     let mut raw = Vec::new();
-    fs::File::open(src)?.take(max_bytes.saturating_add(1)).read_to_end(&mut raw)?;
+    easyhub_fsio::File::open(lane, src)?.take(max_bytes.saturating_add(1)).read_to_end(&mut raw)?;
     if raw.len() as u64 > max_bytes {
         return Err(ExtractError::Other(format!("binary exceeds size limit ({max_bytes} bytes)")));
     }
@@ -288,12 +286,12 @@ fn read_bounded(src: &Path, max_bytes: u64) -> Result<Vec<u8>, ExtractError> {
 }
 
 /// A download that is the executable itself, bare or gzipped: written as `bin_path`.
-fn write_binary(dest: &Path, bin_path: &str, data: &[u8]) -> Result<Vec<String>, ExtractError> {
+fn write_binary<P: easyhub_fsio::WriteProof>(lane: &P, dest: &Path, bin_path: &str, data: &[u8]) -> Result<Vec<String>, ExtractError> {
     let name = bin_path.replace('\\', "/");
     if !is_safe_entry_path(&name) {
         return Err(ExtractError::UnsafeBinPath(bin_path.to_owned()));
     }
-    Ok(vec![write_entry(dest, &name, data, 0o755)?])
+    Ok(vec![write_entry(lane, dest, &name, data, 0o755)?])
 }
 
 #[cfg(test)]
@@ -343,10 +341,10 @@ mod tests {
         let archive = dir.path().join("a.tar.gz");
         std::fs::write(&archive, gz(&tar(&[("d/", b"", b'5'), ("d/bin", b"hello", b'0')]))).unwrap();
         let out = dir.path().join("out");
-        assert_eq!(extract_archive("tar.gz", &archive, &out, "").unwrap(), ["d/bin"]);
+        assert_eq!(extract_archive(&easyhub_fsio::Unlaned, "tar.gz", &archive, &out, "").unwrap(), ["d/bin"]);
         assert_eq!(std::fs::read(out.join("d/bin")).unwrap(), b"hello");
         std::fs::write(&archive, gz(&tar(&[("../evil", b"x", b'0')]))).unwrap();
-        assert!(matches!(extract_archive("tar.gz", &archive, &dir.path().join("o2"), ""), Err(ExtractError::Unsafe(_))));
+        assert!(matches!(extract_archive(&easyhub_fsio::Unlaned, "tar.gz", &archive, &dir.path().join("o2"), ""), Err(ExtractError::Unsafe(_))));
         assert!(!dir.path().join("evil").exists());
     }
 
@@ -364,18 +362,18 @@ mod tests {
             w.finish().unwrap();
         }
         let out = dir.path().join("o");
-        assert_eq!(extract_archive("nupkg", &archive, &out, "").unwrap(), ["Mod/m.psd1"]);
+        assert_eq!(extract_archive(&easyhub_fsio::Unlaned, "nupkg", &archive, &out, "").unwrap(), ["Mod/m.psd1"]);
         let single = dir.path().join("tool");
         std::fs::write(&single, b"bin").unwrap();
         let out = dir.path().join("o3");
-        assert_eq!(extract_archive("none", &single, &out, "bin/tool").unwrap(), ["bin/tool"]);
-        assert!(matches!(extract_archive("none", &single, &out, "../tool"), Err(ExtractError::UnsafeBinPath(_))));
+        assert_eq!(extract_archive(&easyhub_fsio::Unlaned, "none", &single, &out, "bin/tool").unwrap(), ["bin/tool"]);
+        assert!(matches!(extract_archive(&easyhub_fsio::Unlaned, "none", &single, &out, "../tool"), Err(ExtractError::UnsafeBinPath(_))));
         let zipped = dir.path().join("tool.gz");
         std::fs::write(&zipped, gz(b"bin")).unwrap();
-        assert_eq!(extract_archive("gz", &zipped, &out, "tool").unwrap(), ["tool"]);
+        assert_eq!(extract_archive(&easyhub_fsio::Unlaned, "gz", &zipped, &out, "tool").unwrap(), ["tool"]);
         assert_eq!(std::fs::read(out.join("tool")).unwrap(), b"bin");
-        assert!(matches!(extract_archive("gz", &zipped, &out, "/tool"), Err(ExtractError::UnsafeBinPath(_))));
-        assert!(matches!(extract_archive("rar", &single, &out, ""), Err(ExtractError::Unsupported(_))));
+        assert!(matches!(extract_archive(&easyhub_fsio::Unlaned, "gz", &zipped, &out, "/tool"), Err(ExtractError::UnsafeBinPath(_))));
+        assert!(matches!(extract_archive(&easyhub_fsio::Unlaned, "rar", &single, &out, ""), Err(ExtractError::Unsupported(_))));
     }
 
     #[test]
@@ -395,7 +393,7 @@ mod tests {
         }
         std::fs::write(&archive, bytes).unwrap();
         let out = dir.path().join("o");
-        assert_eq!(extract_archive("zip", &archive, &out, "").unwrap(), ["\u{251C}\u{2310}x.txt", "\u{E9}x.txt"]);
+        assert_eq!(extract_archive(&easyhub_fsio::Unlaned, "zip", &archive, &out, "").unwrap(), ["\u{251C}\u{2310}x.txt", "\u{E9}x.txt"]);
         assert_eq!(std::fs::read(out.join("\u{251C}\u{2310}x.txt")).unwrap(), b"first");
         assert_eq!(std::fs::read(out.join("\u{E9}x.txt")).unwrap(), b"other");
     }
@@ -430,7 +428,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gz_path = dir.path().join("bomb.gz");
         std::fs::write(&gz_path, gz(&vec![b'0'; 8192])).unwrap();
-        assert!(gunzip_bounded(&gz_path, 1024).is_err());
+        assert!(gunzip_bounded(&easyhub_fsio::Unlaned, &gz_path, 1024).is_err());
 
         // Zip bomb & entry count cap fail closed.
         let zip_path = dir.path().join("bomb.zip");
@@ -443,7 +441,7 @@ mod tests {
             }
             w.finish().unwrap();
         }
-        assert!(extract_zip_bounded(&zip_path, &dir.path().join("z1"), |_| false, 2, 1024 * 1024).is_err());
-        assert!(extract_zip_bounded(&zip_path, &dir.path().join("z2"), |_| false, 10, 4096).is_err());
+        assert!(extract_zip_bounded(&easyhub_fsio::Unlaned, &zip_path, &dir.path().join("z1"), |_| false, 2, 1024 * 1024).is_err());
+        assert!(extract_zip_bounded(&easyhub_fsio::Unlaned, &zip_path, &dir.path().join("z2"), |_| false, 10, 4096).is_err());
     }
 }

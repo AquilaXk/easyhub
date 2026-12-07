@@ -48,7 +48,6 @@ impl From<QueueError> for ProviderError {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 fn llama_server_args(port: u16, api_key: &str, model: &str, alias: &str, context_window: i64) -> Vec<String> {
     let mut args: Vec<String> = ["--host", "127.0.0.1", "--port"].map(String::from).to_vec();
     args.push(port.to_string());
@@ -72,9 +71,8 @@ fn llama_server_args(port: u16, api_key: &str, model: &str, alias: &str, context
     args
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of a durability lane job")]
-fn remove_blocking(path: PathBuf) -> std::io::Result<()> {
-    std::fs::remove_file(path)
+fn remove_blocking<P: easyhub_fsio::WriteProof>(lane: &P, path: PathBuf) -> std::io::Result<()> {
+    easyhub_fsio::remove_file(lane, path)
 }
 
 struct ServerUnloader(Arc<ServerProcess>);
@@ -389,11 +387,10 @@ pub(crate) mod tests {
 }
 
 /// The model's weights and partial file as they are on disk; a link or a non-regular file is refused.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn model_files_blocking(path: &std::path::Path) -> Result<Value, ProviderError> {
+fn model_files_blocking<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::path::Path) -> Result<Value, ProviderError> {
     let mut files = Vec::new();
     for file in [path.to_path_buf(), PathBuf::from(format!("{}.part", path.display()))] {
-        let meta = match std::fs::symlink_metadata(&file) {
+        let meta = match easyhub_fsio::symlink_metadata(lane, &file) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return failed(e.to_string()),
@@ -513,7 +510,7 @@ impl LocalProvider {
     /// The model's context settings, read on the durability lane.
     async fn context_settings(&self, entry: &Value) -> Result<Value, ProviderError> {
         let (entry, data_dir) = (entry.clone(), self.catalog.data_dir.clone());
-        probe(self.durability, move || local_context_settings(&Catalog::context_limits(&entry), &data_dir))
+        probe(self.durability, move |lane| local_context_settings(lane, &Catalog::context_limits(&entry), &data_dir))
             .await?
             .map_err(|e| ProviderError::Failed(e.to_string()))
     }
@@ -521,7 +518,7 @@ impl LocalProvider {
     /// Saves the model's context window on the durability lane.
     async fn save_context(&self, entry: &Value, tokens: Option<i64>) -> Result<(), ProviderError> {
         let (entry, data_dir) = (entry.clone(), self.catalog.data_dir.clone());
-        probe(self.durability, move || save_local_context(&Catalog::context_limits(&entry), tokens, &data_dir))
+        probe(self.durability, move |lane| save_local_context(lane, &Catalog::context_limits(&entry), tokens, &data_dir))
             .await?
             .map_err(|e| ProviderError::Failed(e.to_string()))
     }
@@ -544,7 +541,7 @@ impl LocalProvider {
         let context_window = ctx["contextWindow"].as_i64().unwrap_or(0);
         let candidate = self.catalog.runtime_executable(&self.platform_key);
         let executable = match candidate {
-            Some(path) => probe(self.durability, move || file_has_data(&path).then_some(path)).await?,
+            Some(path) => probe(self.durability, move |lane| file_has_data(lane, &path).then_some(path)).await?,
             None => None,
         };
         let Some(executable) = executable else { return failed("[local-provider] runtime is not installed") };
@@ -552,7 +549,7 @@ impl LocalProvider {
         let size = entry["size"].as_i64().unwrap_or(0);
         let installed = {
             let weights = weights.clone();
-            probe(self.durability, move || exact_file(&weights, size)).await?
+            probe(self.durability, move |lane| exact_file(lane, &weights, size)).await?
         };
         if !installed {
             return failed(format!("[local-provider] model is not installed: {}", entry["name"].as_str().unwrap_or("")));
@@ -714,7 +711,7 @@ impl LocalProvider {
         if path.parent() != Some(root.as_path()) {
             return failed("[local-provider] model path escapes managed storage");
         }
-        probe(self.durability, move || model_files_blocking(&path)).await?
+        probe(self.durability, move |lane| model_files_blocking(lane, &path)).await?
     }
 
     fn loaded(&self, entry: &Value) -> bool {
@@ -849,7 +846,7 @@ impl LocalProvider {
                 for f in current.as_array().into_iter().flatten() {
                     let p = f["path"].as_str().unwrap_or("");
                     let path = PathBuf::from(p);
-                    probe(this.durability, move || remove_blocking(path)).await?.map_err(|e| ProviderError::Failed(e.to_string()))?;
+                    probe(this.durability, move |lane| remove_blocking(lane, path)).await?.map_err(|e| ProviderError::Failed(e.to_string()))?;
                     deleted.push(p.to_owned());
                     this.signal.notify();
                 }

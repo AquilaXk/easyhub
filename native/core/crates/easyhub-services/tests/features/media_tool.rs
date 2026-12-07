@@ -1256,7 +1256,7 @@ async fn agent_generate_leaves_studio_defaults_alone_and_empty_area_mask_tells_a
     let project_dir = tempfile::tempdir().unwrap();
     let io = easyhub_rt::testing::tokens().durability_io;
     let store = Arc::new(MediaStore::new(data_dir.path(), io));
-    store.set_default(&json!({ "kind": "image", "lane": "openai-oauth", "model": "gpt-image-2" })).unwrap();
+    store.with_proof(&easyhub_fsio::Unlaned).set_default(&json!({ "kind": "image", "lane": "openai-oauth", "model": "gpt-image-2" })).unwrap();
 
     let catalog = Value::Array(vec![
         json!({
@@ -1285,7 +1285,7 @@ async fn agent_generate_leaves_studio_defaults_alone_and_empty_area_mask_tells_a
     let generated: Value = serde_json::from_str(env["content"][0]["text"].as_str().unwrap()).unwrap();
     let asset_id = generated["assetId"].as_str().unwrap().to_owned();
     assert_eq!(
-        store.get_default(Some(&json!("image"))),
+        store.with_proof(&easyhub_fsio::Unlaned).get_default(Some(&json!("image"))),
         json!({ "kind": "image", "lane": "openai-oauth", "model": "gpt-image-2" }),
         "agent media generate must never overwrite Studio's defaults.json"
     );
@@ -1460,12 +1460,13 @@ async fn boards_action_pages_through_media_store_and_generate_finds_boards_past_
         },
     ));
     let mut created_ids = Vec::with_capacity(210);
+    let store_io = store.with_proof(&easyhub_fsio::Unlaned);
     for i in 0..210 {
-        let board = store.create_board(Some(&json!(format!("Board {i}")))).unwrap();
+        let board = store_io.create_board(Some(&json!(format!("Board {i}")))).unwrap();
         created_ids.push(board["id"].as_str().unwrap().to_owned());
     }
     // Studio's unpaged list_boards stays intact (total = asset count, every board returned).
-    let studio_boards = store.list_boards().unwrap();
+    let studio_boards = store_io.list_boards().unwrap();
     assert_eq!((studio_boards["total"].as_u64(), studio_boards["boards"].as_array().map(Vec::len)), (Some(0), Some(210)));
 
     let jobs = MediaJobs::new(store.clone(), Arc::new(StubGen { lanes: Value::Array(lanes()) }), Some(4));

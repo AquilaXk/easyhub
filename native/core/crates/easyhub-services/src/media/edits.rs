@@ -769,8 +769,10 @@ mod tests {
         easyhub_core_api::domain::image_supply::install(Arc::new(TestVault));
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io));
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
         let source_bytes = png(&solid(256, 144, [255, 255, 255, 255]));
-        let source = store.save_asset("image", DREAMINA_LANE, "seedream_5.0_lite", "a blue teapot", json!({}), "image/png", &source_bytes, Map::new()).unwrap();
+        let source =
+            store_io.save_asset("image", DREAMINA_LANE, "seedream_5.0_lite", "a blue teapot", json!({}), "image/png", &source_bytes, Map::new()).unwrap();
         let source_id = source["id"].as_str().unwrap().to_owned();
 
         // Model leaves slightly drifted magenta marker in the added 40px bands: paid result is kept and saved with a warning.
@@ -780,9 +782,9 @@ mod tests {
         assert_eq!(warned_run["warning"], EXPAND_MARKER_WARNING, "{warned_run}");
         let warned_id = warned_run["assetId"].as_str().expect("paid expand result must still be saved");
         assert_ne!(warned_id, source_id);
-        let warned_asset = store.find_asset_by_job_or_id(warned_id).unwrap().unwrap();
+        let warned_asset = store_io.find_asset_by_job_or_id(warned_id).unwrap().unwrap();
         assert_eq!(warned_asset["warning"], EXPAND_MARKER_WARNING);
-        assert_eq!(store.list_assets(None, None, None, "").unwrap()["total"], 2);
+        assert_eq!(store_io.list_assets(None, None, None, "").unwrap()["total"], 2);
 
         // Model paints only the inner part of each band and leaves a 19px marker strip on the outer edges (47.5% of
         // each band): paid result is still kept and saved with a warning.
@@ -799,9 +801,9 @@ mod tests {
         assert_eq!(strip_run["status"], "done", "{strip_run}");
         assert_eq!(strip_run["warning"], EXPAND_MARKER_WARNING, "{strip_run}");
         let strip_id = strip_run["assetId"].as_str().expect("strip expand result must still be saved");
-        let strip_asset = store.find_asset_by_job_or_id(strip_id).unwrap().unwrap();
+        let strip_asset = store_io.find_asset_by_job_or_id(strip_id).unwrap().unwrap();
         assert_eq!(strip_asset["warning"], EXPAND_MARKER_WARNING);
-        assert_eq!(store.list_assets(None, None, None, "").unwrap()["total"], 3);
+        assert_eq!(store_io.list_assets(None, None, None, "").unwrap()["total"], 3);
 
         // Model paints over the marker, including a legitimate magenta detail (~15% of the left band): succeeds cleanly with no warning.
         let painted = RgbaImage::from_fn(336, 144, |x, y| {
@@ -818,10 +820,10 @@ mod tests {
         assert!(ok_run.get("warning").is_none(), "clean expand must not warn: {ok_run}");
         let saved_id = ok_run["assetId"].as_str().unwrap();
         assert_ne!(saved_id, source_id);
-        let saved_asset = store.find_asset_by_job_or_id(saved_id).unwrap().unwrap();
+        let saved_asset = store_io.find_asset_by_job_or_id(saved_id).unwrap().unwrap();
         assert!(saved_asset.get("warning").is_none(), "clean expand asset must not carry warning: {saved_asset}");
-        assert_eq!(store.list_assets(None, None, None, "").unwrap()["total"], 4, "painted expand is saved as a new asset");
-        let (_, saved_bytes) = store.read_original(saved_id, u64::MAX).unwrap().unwrap();
+        assert_eq!(store_io.list_assets(None, None, None, "").unwrap()["total"], 4, "painted expand is saved as a new asset");
+        let (_, saved_bytes) = store_io.read_original(saved_id, u64::MAX).unwrap().unwrap();
         let saved = image::load_from_memory(&saved_bytes).unwrap().to_rgba8();
         assert_eq!(saved.dimensions(), (336, 144));
         assert_eq!(saved.get_pixel(10, 40), &Rgba([255, 0, 255, 255]), "legitimate magenta detail in new area is kept");

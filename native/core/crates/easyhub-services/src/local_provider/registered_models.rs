@@ -179,35 +179,33 @@ pub(crate) mod tests {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_blocking(path: &Path) -> Result<Vec<Value>, RegistryError> {
-    if !path.exists() {
+fn read_blocking<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path) -> Result<Vec<Value>, RegistryError> {
+    if !easyhub_fsio::exists(lane, path).unwrap_or(false) {
         return Ok(Vec::new());
     }
-    if std::fs::metadata(path).map_err(|e| RegistryError::Io(e.to_string()))?.len() > MAX_REGISTRY_BYTES {
+    if easyhub_fsio::metadata(lane, path).map_err(|e| RegistryError::Io(e.to_string()))?.len() > MAX_REGISTRY_BYTES {
         return Err(RegistryError::TooLarge);
     }
     // A newer schema parses as "valid" for read_state so it is left in place, then reads as empty.
-    let state = read_state(path, |v| parse_registry(v).is_ok() || v.get("schema").and_then(Value::as_i64).is_some_and(|s| s > 1))
+    let state = read_state(lane, path, |v| parse_registry(v).is_ok() || v.get("schema").and_then(Value::as_i64).is_some_and(|s| s > 1))
         .map_err(|e| RegistryError::Io(e.to_string()))?;
     Ok(match state {
         Some(v) => parse_registry(&v).unwrap_or_default(),
         None => Vec::new(),
     })
 }
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_blocking(path: &Path, models: &[Value]) -> Result<(), RegistryError> {
+fn write_blocking<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path, models: &[Value]) -> Result<(), RegistryError> {
     // A newer build's index makes the write refuse instead of replacing it.
-    if let Ok(bytes) = std::fs::read(path)
+    if let Ok(bytes) = easyhub_fsio::read(lane, path)
         && let Some(schema) = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.get("schema").and_then(Value::as_i64)).filter(|s| *s > 1)
     {
         return Err(RegistryError::NewerSchema(schema));
     }
     let bytes = serde_json::to_vec(&json!({"schema": 1, "models": models})).map_err(|e| RegistryError::Io(e.to_string()))?;
-    write_atomic(path, &bytes, true).map_err(|e| RegistryError::Io(e.to_string()))
+    write_atomic(lane, path, &bytes, true).map_err(|e| RegistryError::Io(e.to_string()))
 }
-fn register_blocking(path: &Path, entry: &Value) -> Result<(Value, Vec<Value>), RegistryError> {
-    let mut models = read_blocking(path)?;
+fn register_blocking<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path, entry: &Value) -> Result<(Value, Vec<Value>), RegistryError> {
+    let mut models = read_blocking(lane, path)?;
     let id = entry.get("id");
     if let Some(existing) = models.iter().find(|m| m.get("id") == id) {
         if existing.get("contextWindow") != entry.get("contextWindow") {
@@ -219,16 +217,16 @@ fn register_blocking(path: &Path, entry: &Value) -> Result<(Value, Vec<Value>), 
         return Err(RegistryError::LimitReached);
     }
     models.push(entry.clone());
-    write_blocking(path, &models)?;
+    write_blocking(lane, path, &models)?;
     Ok((entry.clone(), models))
 }
-fn forget_blocking(path: &Path, model_id: &str) -> Result<Vec<Value>, RegistryError> {
-    let models = read_blocking(path)?;
+fn forget_blocking<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path, model_id: &str) -> Result<Vec<Value>, RegistryError> {
+    let models = read_blocking(lane, path)?;
     if !models.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(model_id)) {
         return Ok(models);
     }
     let kept: Vec<Value> = models.into_iter().filter(|m| m.get("id").and_then(Value::as_str) != Some(model_id)).collect();
-    write_blocking(path, &kept)?;
+    write_blocking(lane, path, &kept)?;
     Ok(kept)
 }
 /// The registry. `list` answers from memory (loaded when the registry is built and replaced by
@@ -244,7 +242,7 @@ impl RegisteredModels {
     /// Loads the index once, at construction (boot), before any async work depends on it.
     pub fn new(data_dir: &Path, lane: DurabilityIo) -> Self {
         let path = data_dir.join("local-provider").join("registered-models.json");
-        let models = read_blocking(&path).unwrap_or_default();
+        let models = read_blocking(&easyhub_fsio::Unlaned, &path).unwrap_or_default();
         Self { path, lane, models: Mutex::new(models), writes: tokio::sync::Semaphore::new(1) }
     }
 
@@ -256,7 +254,7 @@ impl RegisteredModels {
     pub async fn reload(&self) {
         let _writer = self.writes.acquire().await;
         let path = self.path.clone();
-        if let Ok(models) = probe(self.lane, move || read_blocking(&path).unwrap_or_default()).await {
+        if let Ok(models) = probe(self.lane, move |lane| read_blocking(lane, &path).unwrap_or_default()).await {
             *self.models.lock().unwrap() = models;
         }
     }
@@ -266,7 +264,7 @@ impl RegisteredModels {
         validate_model(entry)?;
         let _writer = self.writes.acquire().await;
         let (path, entry) = (self.path.clone(), entry.clone());
-        let (out, models) = probe(self.lane, move || register_blocking(&path, &entry)).await.map_err(|e| RegistryError::Io(e.to_string()))??;
+        let (out, models) = probe(self.lane, move |lane| register_blocking(lane, &path, &entry)).await.map_err(|e| RegistryError::Io(e.to_string()))??;
         *self.models.lock().unwrap() = models;
         Ok(out)
     }
@@ -274,7 +272,7 @@ impl RegisteredModels {
     pub async fn forget(&self, model_id: &str) -> Result<(), RegistryError> {
         let _writer = self.writes.acquire().await;
         let (path, id) = (self.path.clone(), model_id.to_owned());
-        let models = probe(self.lane, move || forget_blocking(&path, &id)).await.map_err(|e| RegistryError::Io(e.to_string()))??;
+        let models = probe(self.lane, move |lane| forget_blocking(lane, &path, &id)).await.map_err(|e| RegistryError::Io(e.to_string()))??;
         *self.models.lock().unwrap() = models;
         Ok(())
     }

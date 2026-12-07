@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 #[cfg(test)]
 use super::process::which;
@@ -292,9 +292,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "x").unwrap();
         std::fs::write(dir.path().join("plain"), "x").unwrap();
-        let listing = classify_entries(dir.path(), vec!["a.rs".into(), "gone.rs".into(), "plain/under.rs".into()]).unwrap();
+        let listing = classify_entries(&easyhub_fsio::Unlaned, dir.path(), vec!["a.rs".into(), "gone.rs".into(), "plain/under.rs".into()]).unwrap();
         assert_eq!(listing.files, ["a.rs"], "a deleted file and one under what is now a file are absent");
-        let why = classify_entries(dir.path(), vec!["a.rs".into(), "bad\u{0}name.rs".into()]).unwrap_err();
+        let why = classify_entries(&easyhub_fsio::Unlaned, dir.path(), vec!["a.rs".into(), "bad\u{0}name.rs".into()]).unwrap_err();
         assert!(why.contains("bad\u{0}name.rs could not be checked on disk"), "{why}");
     }
 
@@ -363,8 +363,7 @@ fn absent(e: &std::io::Error) -> bool {
 /// Sorts listed entries by what the working tree holds. An index entry whose file was deleted (or
 /// a link to nothing) is not a file and is dropped; any other failure to look fails the listing.
 /// Blocking: a lane job's body.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn classify_entries(cwd: &Path, entries: Vec<String>) -> Result<Listing, String> {
+fn classify_entries(lane: &impl easyhub_fsio::ReadProof, cwd: &Path, entries: Vec<String>) -> Result<Listing, String> {
     let mut listing = Listing::default();
     let failed = |entry: &str, e: std::io::Error| format!("the listed file {entry} could not be checked on disk: {e}");
     for entry in entries {
@@ -374,7 +373,7 @@ fn classify_entries(cwd: &Path, entries: Vec<String>) -> Result<Listing, String>
             continue;
         }
         let full = cwd.join(&entry);
-        let meta = match std::fs::symlink_metadata(&full) {
+        let meta = match easyhub_fsio::symlink_metadata(lane, &full) {
             Ok(meta) => meta,
             Err(e) if absent(&e) => continue,
             Err(e) => return Err(failed(&entry, e)),
@@ -382,7 +381,7 @@ fn classify_entries(cwd: &Path, entries: Vec<String>) -> Result<Listing, String>
         if meta.is_dir() {
             listing.directories.push(entry);
         } else if meta.file_type().is_symlink() {
-            match std::fs::metadata(&full) {
+            match easyhub_fsio::metadata(lane, &full) {
                 Ok(target) if target.is_file() => {
                     listing.links.push(entry.clone());
                     listing.files.push(entry);
@@ -402,11 +401,11 @@ fn classify_entries(cwd: &Path, entries: Vec<String>) -> Result<Listing, String>
 /// git does not), so a path typed in another case lists its files. Each name is taken from the
 /// listing of the directory it is in, so a link is spelled as the link is, not as what it points
 /// to; a name no listing has stays as given. Blocking: a lane job's body.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn disk_case(cwd: &Path, paths: Vec<String>) -> Vec<String> {
+fn disk_case(lane: &impl easyhub_fsio::ReadProof, cwd: &Path, paths: Vec<String>) -> Vec<String> {
     let spelled = |dir: &Path, name: &str| {
-        let names: Vec<String> =
-            std::fs::read_dir(dir).map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        let names: Vec<String> = easyhub_fsio::read_dir(lane, dir)
+            .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
         if names.iter().any(|n| n == name) {
             return name.to_owned();
         }
@@ -429,7 +428,7 @@ pub async fn requested_paths_on_disk(processes: &Processes, cwd: &Path, paths: &
         return Ok(paths.to_vec());
     }
     let (root, owned) = (cwd.to_owned(), paths.to_vec());
-    on_lane(processes.durability(), move || disk_case(&root, owned))
+    in_lane(processes.durability(), move |lane| disk_case(lane, &root, owned))
         .await
         .map_err(|_| "the requested paths could not be checked on disk: their lane did not run the check".to_owned())
 }
@@ -457,7 +456,7 @@ pub async fn list_scoped_files(processes: &Processes, cwd: &Path, paths: &[Strin
     entries.sort();
     entries.dedup();
     let root = cwd.to_owned();
-    on_lane(processes.durability(), move || classify_entries(&root, entries))
+    in_lane(processes.durability(), move |lane| classify_entries(lane, &root, entries))
         .await
         .map_err(|_| "the listed files could not be checked on disk: their lane did not run the check".to_owned())?
 }
@@ -483,15 +482,14 @@ pub fn project_relative(root: &Path, path: &Path) -> Option<String> {
 }
 
 /// Why a requested path yields no file, as far as the tree can tell. Blocking: a lane job's body.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn empty_path_reason(cwd: &Path, path: &str, listing: &Listing, listed: usize, filtered: bool) -> String {
+fn empty_path_reason(lane: &impl easyhub_fsio::ReadProof, cwd: &Path, path: &str, listing: &Listing, listed: usize, filtered: bool) -> String {
     let scope = [path.to_owned()];
     if let Some(dir) = listing.directories.iter().find(|d| within_scope(d, &scope)) {
         return format!("{dir} is a nested repository or submodule: git lists it as one entry, not the files inside it");
     }
     let rel = normalize_rel(path);
     let parts: Vec<&str> = rel.trim_end_matches('/').split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    if let Some(n) = (1..=parts.len()).find(|n| cwd.join(parts[..*n].join("/")).join(".git").exists()) {
+    if let Some(n) = (1..=parts.len()).find(|n| easyhub_fsio::exists(lane, cwd.join(parts[..*n].join("/")).join(".git")).unwrap_or(false)) {
         return format!("{} is a nested repository or submodule: git lists none of the files inside it", parts[..n].join("/"));
     }
     match (listed, filtered) {
@@ -537,11 +535,11 @@ async fn empty_path_reasons(
         return Ok(Vec::new());
     }
     let (root, filter) = (cwd.to_owned(), !language_filter.is_empty());
-    on_lane(processes.durability(), move || {
+    in_lane(processes.durability(), move |lane| {
         empty
             .into_iter()
             .map(|(p, n)| {
-                let why = empty_path_reason(&root, &p, &listing, n, filter);
+                let why = empty_path_reason(lane, &root, &p, &listing, n, filter);
                 (p, why)
             })
             .collect()

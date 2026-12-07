@@ -57,6 +57,6 @@ pub use probe::{AccountedProbe, AgentKeys, AgentSettings, FileAccountProbe, Prob
 pub use public_fetch::RoutedPublicFetch;
 pub use renditions::{Rendition, RenditionError, StillRenditions, managed_ffmpeg};
 pub use service::MediaService;
-pub use store::{MediaError, MediaStore};
+pub use store::{MediaError, MediaStore, MediaStoreLane};
 pub use tool::{MediaGraph, MediaToolService, PinnedAccounts, StudioGraph};
 pub use transfer_source::MediaAssetSource;

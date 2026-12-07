@@ -11,7 +11,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::{io_on_lane, on_lane};
+use crate::lane::{in_lane, io_in_lane};
 
 /// A write the turn review should show: exact bytes before and after.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,16 +56,14 @@ pub fn full_path_for(cwd: &Path, file_path: &str) -> PathBuf {
 }
 
 /// The project root as the file system resolves it. Blocking: a lane job's body.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn real_root(root: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(root).map_err(|e| format!("the project root cannot be resolved ({e}), so no write target can be checked"))
+fn real_root<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path) -> Result<PathBuf, String> {
+    easyhub_fsio::canonicalize(lane, root).map_err(|e| format!("the project root cannot be resolved ({e}), so no write target can be checked"))
 }
 
 /// Why `path` is not a write target: its real path (symbolic links and junctions followed) leaves
 /// the project. Blocking: a lane job's body.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn outside_project(real_root: &Path, path: &Path) -> Option<String> {
-    match std::fs::canonicalize(path) {
+fn outside_project<P: easyhub_fsio::ReadProof>(lane: &P, real_root: &Path, path: &Path) -> Option<String> {
+    match easyhub_fsio::canonicalize(lane, path) {
         Ok(real) if real.starts_with(real_root) => None,
         Ok(real) => Some(format!("its real path {} is outside the project, so it is not a write target", real.display())),
         Err(e) => Some(format!("its real path cannot be resolved ({e}), so it is not a write target")),
@@ -77,8 +75,8 @@ fn outside_project(real_root: &Path, path: &Path) -> Option<String> {
 /// file is never handed to an engine's apply pass.
 pub async fn escaping_write_targets(lane: DurabilityIo, cwd: &Path, files: &[String], links: &[String]) -> Result<Vec<(String, String)>, String> {
     let (root, files, links) = (cwd.to_owned(), files.to_vec(), links.iter().cloned().collect::<std::collections::HashSet<_>>());
-    on_lane(lane, move || {
-        let real = real_root(&root)?;
+    in_lane(lane, move |lane| {
+        let real = real_root(lane, &root)?;
         let mut dirs: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
         Ok(files
             .into_iter()
@@ -87,10 +85,14 @@ pub async fn escaping_write_targets(lane: DurabilityIo, cwd: &Path, files: &[Str
                 let dir = dirs
                     .entry(parent.clone())
                     .or_insert_with(|| {
-                        if parent.is_empty() { None } else { outside_project(&real, &root.join(&parent)).map(|why| format!("its directory {parent}: {why}")) }
+                        if parent.is_empty() {
+                            None
+                        } else {
+                            outside_project(lane, &real, &root.join(&parent)).map(|why| format!("its directory {parent}: {why}"))
+                        }
                     })
                     .clone();
-                let why = dir.or_else(|| if links.contains(&f) { outside_project(&real, &full_path_for(&root, &f)) } else { None });
+                let why = dir.or_else(|| if links.contains(&f) { outside_project(lane, &real, &full_path_for(&root, &f)) } else { None });
                 why.map(|why| (f, why))
             })
             .collect())
@@ -191,13 +193,12 @@ pub struct StructuralResult {
 }
 
 /// The current bytes of a write target whose real path stays inside the project.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_write_target(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    let real = real_root(root).map_err(std::io::Error::other)?;
-    if let Some(why) = outside_project(&real, path) {
+fn read_write_target<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    let real = real_root(lane, root).map_err(std::io::Error::other)?;
+    if let Some(why) = outside_project(lane, &real, path) {
         return Err(std::io::Error::other(why));
     }
-    std::fs::read(path)
+    easyhub_fsio::read(lane, path)
 }
 
 fn fixes_of(matches: &[Value]) -> Vec<Value> {
@@ -238,9 +239,9 @@ async fn write_planned(
     session_id: Option<&str>,
     cancel: Option<&CancellationToken>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let current = io_on_lane(lane, {
+    let current = io_in_lane(lane, {
         let (root, full) = (cwd.to_owned(), full.to_owned());
-        move || read_write_target(&root, &full)
+        move |lane| read_write_target(lane, &root, &full)
     })
     .await
     .map_err(|e| e.to_string())?;
