@@ -1150,6 +1150,35 @@
     },
     {
       "properties": {
+        "clientVersion": {
+          "type": "string"
+        },
+        "missingFeatures": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "enum": [
+            "unsupportedFeature"
+          ],
+          "type": "string"
+        },
+        "serverVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "clientVersion",
+        "missingFeatures",
+        "reason",
+        "serverVersion"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
         "drainReason": {
           "$ref": "#/definitions/DrainReason"
         },

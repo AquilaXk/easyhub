@@ -610,11 +610,12 @@ pub(crate) fn server_config(limits: Limits, defaults_separation: easyhub_app_pro
         },
         native_push: Arc::new(|| false),
         limits,
+        server_features: easyhub_app_protocol::v1::DEFAULT_SERVER_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
         version_gate: Arc::new(move |client| match compat::parse(&client.version) {
-            Ok(client) => match compat::order(&client, &server) {
-                compat::Order::Equal => VersionOrder::Equal,
-                compat::Order::ClientNewer => VersionOrder::ClientNewer,
-                compat::Order::ClientOlder => VersionOrder::ClientOlder,
+            Ok(client) => match compat::compatibility(&client, &server) {
+                compat::Compatibility::Compatible => VersionOrder::Equal,
+                compat::Compatibility::ServerOutdated => VersionOrder::ClientNewer,
+                compat::Compatibility::ClientOutdated => VersionOrder::ClientOlder,
             },
             Err(_) => VersionOrder::ClientOlder,
         }),

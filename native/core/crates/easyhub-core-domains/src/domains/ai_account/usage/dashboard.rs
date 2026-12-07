@@ -338,6 +338,7 @@ fn provider_description(id: &str, group: &str) -> &'static str {
         "openai" => "OpenAI API billing",
         "anthropic" => "Anthropic API billing",
         "deepseek" => "DeepSeek API billing",
+        "openrouter" => "OpenRouter API billing",
         "gemini" => "Gemini API billing",
         "xai" => "xAI API billing",
         "easyhub-local" => "EasyHub Local Provider",
@@ -373,6 +374,8 @@ fn api_unavailable_detail(id: &str, snapshot: Option<&Value>) -> String {
         "xai" => "xAI balance needs XAI_MANAGEMENT_API_KEY and XAI_TEAM_ID".into(),
         "deepseek" if !message.is_empty() => format!("DeepSeek balance unavailable: {message}"),
         "deepseek" => "DeepSeek balance unavailable".into(),
+        "openrouter" if !message.is_empty() => format!("OpenRouter balance unavailable: {message}"),
+        "openrouter" => "OpenRouter balance unavailable".into(),
         _ if !message.is_empty() => message,
         _ => "Usage not exposed".into(),
     }

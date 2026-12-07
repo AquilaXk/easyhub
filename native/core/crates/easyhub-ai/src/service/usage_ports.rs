@@ -98,8 +98,9 @@ impl RoutedUsageHttp {
         };
         let head = self.http.send(request, exchange).await.map_err(failed)?;
         let status = head.status;
+        let response_headers = head.headers.clone();
         let whole = head.read_all().await.map_err(failed)?;
-        Ok(UsageResponse { status, body: String::from_utf8_lossy(&whole.body).into_owned() })
+        Ok(UsageResponse { status, body: String::from_utf8_lossy(&whole.body).into_owned(), headers: response_headers })
     }
 }
 
@@ -142,7 +143,7 @@ impl GrokClient for GrokVersionHeaders {
 }
 
 fn failure(error: ProviderError) -> UsageError {
-    UsageError { status: error.status, message: error.into_message() }
+    UsageError { status: error.status, message: error.into_message(), retry_after_ms: None }
 }
 
 #[derive(Clone)]
@@ -300,7 +301,7 @@ const MUSE_SIGNED_OUT: &str = "Muse Code credentials not found — sign in first
 
 /// `reauthError(detail, status)` of `muse-code-oauth.mjs`.
 fn muse_reauth(detail: &str, status: u16) -> UsageError {
-    UsageError { status: Some(status), message: format!("Muse Code: {detail} — sign in again in Providers") }
+    UsageError { status: Some(status), message: format!("Muse Code: {detail} — sign in again in Providers"), retry_after_ms: None }
 }
 
 /// `ensureAuth()` of the OpenCode Go provider: no file, an unreadable one, or a pair with a blank token.
@@ -309,15 +310,17 @@ const OPENCODE_SIGNED_OUT: &str = "OpenCode Go OAuth credentials not found — s
 /// `openCodeGoReauthError(detail, status)`.
 fn opencode_reauth(detail: &str, status: u16) -> UsageError {
     let shown = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
-    UsageError { status: Some(status), message: format!("OpenCode Go OAuth sign-in expired{shown} — sign in again in Providers") }
+    UsageError { status: Some(status), message: format!("OpenCode Go OAuth sign-in expired{shown} — sign in again in Providers"), retry_after_ms: None }
 }
 
 fn opencode_failure(error: RefreshError) -> UsageError {
     match error {
         RefreshError::Reauth(detail, status) => opencode_reauth(&detail, status),
-        RefreshError::Failed(message, status) => UsageError { status, message: format!("OpenCode Go OAuth: {message}") },
-        RefreshError::Lasting(message) => UsageError { status: None, message: format!("OpenCode Go OAuth: {message}") },
-        RefreshError::Unreached(error) => UsageError { status: error.status, message: format!("OpenCode Go OAuth: token refresh: {}", error.message) },
+        RefreshError::Failed(message, status) => UsageError { status, message: format!("OpenCode Go OAuth: {message}"), retry_after_ms: None },
+        RefreshError::Lasting(message) => UsageError { status: None, message: format!("OpenCode Go OAuth: {message}"), retry_after_ms: None },
+        RefreshError::Unreached(error) => {
+            UsageError { status: error.status, message: format!("OpenCode Go OAuth: token refresh: {}", error.message), retry_after_ms: None }
+        }
     }
 }
 
@@ -467,7 +470,7 @@ impl ProviderUsageSource {
         let file = self.file(usage_opencode_go::PROVIDER_ID, account_id)?;
         match file.load::<OpenCodeGoCredentials>().await {
             Probe::Present(stored) if !js_trim(&stored.access_token).is_empty() && !js_trim(&stored.refresh_token).is_empty() => {}
-            _ => return Err(UsageError { status: Some(401), message: OPENCODE_SIGNED_OUT.into() }),
+            _ => return Err(UsageError { status: Some(401), message: OPENCODE_SIGNED_OUT.into(), retry_after_ms: None }),
         }
         let Some(Held::OpenCode(auth)) = self.held(usage_opencode_go::PROVIDER_ID, account_id)? else { unreachable!("the provider is held") };
         auth.ensure_fresh(false).await.map_err(opencode_failure)
@@ -492,7 +495,8 @@ impl ProviderUsageSource {
             } else {
                 format!("OpenCode Go usage fetch failed ({})", reply.status)
             };
-            return Err(UsageError { status: Some(reply.status), message });
+            let retry_after_ms = super::usage_infra::parse_retry_after_ms(&reply.headers, now_ms());
+            return Err(UsageError { status: Some(reply.status), message, retry_after_ms });
         }
         let body: Value = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
         usage_opencode_go::snapshot_from_status(&body).ok_or_else(|| UsageError::new("OpenCode Go subscription meters were not found"))
@@ -548,7 +552,8 @@ impl ProviderUsageSource {
             } else {
                 format!("Command Code billing credits request failed ({}){detail}", reply.status)
             };
-            return Err(UsageError { status: Some(reply.status), message });
+            let retry_after_ms = super::usage_infra::parse_retry_after_ms(&reply.headers, now_ms());
+            return Err(UsageError { status: Some(reply.status), message, retry_after_ms });
         }
         let body: Value = serde_json::from_str(&reply.body).map_err(|_| UsageError::new("Command Code billing credits response was not valid JSON"))?;
         Ok(usage_command_code::snapshot(&body, js_trim(&stored.user_id), now_ms()))

@@ -300,6 +300,7 @@ pub(crate) fn config() -> ServerConfig {
         },
         native_push: Arc::new(|| false),
         limits: Limits::default(),
+        server_features: easyhub_app_protocol::v1::DEFAULT_SERVER_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
         version_gate: Arc::new(|client| match client.version.as_str() {
             VERSION => VersionOrder::Equal,
             "1.4.5" => VersionOrder::ClientOlder,

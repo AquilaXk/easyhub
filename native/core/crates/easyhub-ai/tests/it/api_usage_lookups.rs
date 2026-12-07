@@ -38,7 +38,7 @@ impl UsageHttp for Net {
         self.seen.lock().unwrap().push((url.to_owned(), headers.to_vec()));
         let (status, body) =
             self.rules.iter().find(|(prefix, ..)| url.starts_with(prefix)).map_or((404, "{}".to_owned()), |(_, status, body)| (*status, body.clone()));
-        Ok(UsageResponse { status, body })
+        Ok(UsageResponse { status, body, headers: Vec::new() })
     }
 
     async fn post_json(&self, _url: &str, _headers: &[(String, String)], _body: &Value, _timeout: Duration) -> Result<UsageResponse, UsageError> {

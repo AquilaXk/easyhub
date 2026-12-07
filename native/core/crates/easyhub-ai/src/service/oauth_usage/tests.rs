@@ -32,7 +32,7 @@ impl UsageHttp for FakeHttp {
         self.calls.lock().unwrap().push((url.to_owned(), headers.to_vec()));
         let reply = self.replies.lock().unwrap().get_mut(url).and_then(VecDeque::pop_front);
         match reply.unwrap_or(Err("no reply scripted".into())) {
-            Ok((status, body)) => Ok(UsageResponse { status, body }),
+            Ok((status, body)) => Ok(UsageResponse { status, body, headers: Vec::new() }),
             Err(e) => Err(UsageError::new(e)),
         }
     }
@@ -1882,4 +1882,33 @@ async fn multi_window_snapshot_expires_when_any_window_resets_while_preserving_s
     let third = r.usage.fetch_snapshot(&codex_route, false).await.unwrap();
     assert_eq!(wham_calls(), 2);
     assert_eq!(third["quotaWindows"][0]["usedPct"], 0.0);
+}
+
+#[tokio::test]
+async fn oauth_usage_observes_response_headers_and_falls_back_to_last_successful_during_backoff() {
+    let r = rig().await;
+    let rt = route();
+
+    // Seed a real successful measurement first.
+    r.http.queue(ANTHROPIC_URL, Ok((200, five_hour(35))));
+    let first = r.usage.fetch_snapshot(&rt, false).await.expect("initial reading");
+    assert_eq!(first["quotaWindows"][0]["usedPct"], 35);
+    assert_eq!(r.http.urls().len(), 1);
+
+    // Passive header observation updates quota windows and sets retryAt without hitting the network.
+    let stamp = first[CREDENTIAL_STAMP].as_str().map(str::to_owned);
+    let observed = r
+        .usage
+        .observe_usage(&rt, &[("anthropic-ratelimit-unified-5h-utilization".into(), "0.61".into()), ("Retry-After".into(), "30".into())], stamp.as_deref())
+        .expect("observed header snapshot");
+    assert_eq!(observed["quotaWindows"][0]["usedPct"], 61.0);
+    assert!(r.usage.retry_at(&rt).is_some());
+    assert_eq!(r.http.urls().len(), 1);
+
+    // Forced fetch hitting 503 records backoff and falls back to lastSuccessful (instead of returning None).
+    r.http.queue(ANTHROPIC_URL, Ok((503, String::new())));
+    let fallback = r.usage.fetch_snapshot(&rt, true).await.expect("fallback to lastSuccessful on 503");
+    assert_eq!(fallback["quotaWindows"][0]["usedPct"], 61.0);
+    assert_eq!(r.http.urls().len(), 2);
+    assert!(r.usage.retry_at(&rt).is_some());
 }

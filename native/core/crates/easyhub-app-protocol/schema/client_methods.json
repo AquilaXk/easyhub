@@ -2071,7 +2071,7 @@
           ]
         },
         "version": {
-          "description": "Must equal the core's `serverVersion` (version gate, no ranges).",
+          "description": "Semantic version checked for major-compatible range against `serverVersion`.",
           "type": "string"
         }
       },
@@ -7076,6 +7076,16 @@
             "null"
           ]
         },
+        "requiredFeatures": {
+          "description": "Protocol feature flags this client requires the server to advertise in `serverInfo.features`. Unknown or unsupported required features are refused fail-closed during `initialize`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "toolOutput": {
           "anyOf": [
             {
@@ -7144,6 +7154,17 @@
         },
         "serverBuild": {
           "type": "string"
+        },
+        "serverInfo": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ServerInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server identity and negotiated protocol capability flags (`serverInfo.features`). Absent from older cores predating capability negotiation."
         },
         "serverInstanceId": {
           "description": "Changes on every core start; a different value means every held epoch is stale.",
@@ -15907,6 +15928,29 @@
         "jsSkills",
         "office",
         "voice"
+      ],
+      "type": "object"
+    },
+    "ServerInfo": {
+      "description": "Server identity and advertised protocol feature flags (`serverInfo.features`).",
+      "properties": {
+        "features": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
       ],
       "type": "object"
     },

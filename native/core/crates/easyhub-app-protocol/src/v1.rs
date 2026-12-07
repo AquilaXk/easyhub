@@ -7,6 +7,23 @@ use serde::Serialize;
 use crate::common::Origin;
 use crate::limits::Limits;
 
+// WHY: Bound client-requested protocol capability flags during `initialize` (Fail-Closed).
+pub const MAX_REQUIRED_FEATURES: usize = 64;
+// WHY: Keep protocol feature identifiers compact and ASCII-safe.
+pub const MAX_FEATURE_NAME_BYTES: usize = 64;
+
+/// Default protocol feature flags advertised by `easyhubd` in `initialize` (`serverInfo.features`).
+pub const DEFAULT_SERVER_FEATURES: &[&str] =
+    &["capability-negotiation", "feed-ranges", "remote-e2ee-strict", "semantic-permissions", "tool-output-display", "window-scope"];
+
+/// Validates a protocol capability feature flag name (`[a-z0-9][a-z0-9._-]{0,63}`).
+pub fn is_valid_feature_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=MAX_FEATURE_NAME_BYTES).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -15,7 +32,7 @@ pub struct ClientInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Must equal the core's `serverVersion` (version gate, no ranges).
+    /// Semantic version checked for major-compatible range against `serverVersion`.
     pub version: String,
     pub kind: ConnectionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +106,10 @@ pub struct InitializeCapabilities {
     /// the output was (`meta.ext.remoteOutputTruncated`); `thread/items/read` answers the item whole. Absent: every row whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_output: Option<ToolOutputDisplay>,
+    /// Protocol feature flags this client requires the server to advertise in `serverInfo.features`.
+    /// Unknown or unsupported required features are refused fail-closed during `initialize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_features: Option<Vec<String>>,
 }
 
 /// The size a client shows a tool's output at: its first lines lines, at most chars characters.
@@ -231,6 +252,17 @@ impl Default for DefaultsSeparation {
     }
 }
 
+/// Server identity and advertised protocol feature flags (`serverInfo.features`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -247,6 +279,11 @@ pub struct InitializeResponse {
     pub server_build: String,
     /// Changes on every core start; a different value means every held epoch is stale.
     pub server_instance_id: String,
+    /// Server identity and negotiated protocol capability flags (`serverInfo.features`).
+    /// Absent from older cores predating capability negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub server_info: Option<ServerInfo>,
     pub core_state: CoreState,
     pub limits: Limits,
     pub capabilities: ServerCapabilities,

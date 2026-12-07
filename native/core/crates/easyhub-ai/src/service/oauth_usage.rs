@@ -21,6 +21,11 @@ use futures::future::BoxFuture;
 use futures::future::Shared;
 use serde_json::Value;
 
+use super::usage_infra::MAX_USAGE_RESPONSE_BYTES;
+use super::usage_infra::RetryBackoffState;
+use super::usage_infra::merge_observed_windows;
+use super::usage_infra::observe_usage_headers;
+use super::usage_infra::parse_retry_after_ms;
 use super::usage_normalize as norm;
 use super::usage_normalize::Obj;
 use super::usage_normalize::clean;
@@ -61,15 +66,20 @@ pub fn now_ms() -> i64 {
 pub struct UsageError {
     pub status: Option<u16>,
     pub message: String,
+    pub retry_after_ms: Option<i64>,
 }
 
 impl UsageError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { status: None, message: message.into() }
+        Self { status: None, message: message.into(), retry_after_ms: None }
     }
 
     fn with_status(message: String, status: u16) -> Self {
-        Self { status: Some(status), message }
+        Self { status: Some(status), message, retry_after_ms: None }
+    }
+
+    fn with_status_and_retry_after(message: String, status: u16, retry_after_ms: Option<i64>) -> Self {
+        Self { status: Some(status), message, retry_after_ms }
     }
 
     /// The server refused the credential: refresh it and ask again.
@@ -81,6 +91,7 @@ impl UsageError {
 pub struct UsageResponse {
     pub status: u16,
     pub body: String,
+    pub headers: Vec<(String, String)>,
 }
 
 impl UsageResponse {
@@ -89,6 +100,9 @@ impl UsageResponse {
     }
 
     fn json(&self) -> Result<Value, UsageError> {
+        if self.body.len() > MAX_USAGE_RESPONSE_BYTES {
+            return Err(UsageError::new(format!("usage response exceeded {MAX_USAGE_RESPONSE_BYTES} bytes")));
+        }
         serde_json::from_str(&self.body).map_err(|e| UsageError::new(e.to_string()))
     }
 }
@@ -243,6 +257,11 @@ struct Caches {
     last_warn: HashMap<String, i64>,
     /// The sign-in each slot's empty answer was measured under: another sign-in's empty answer says nothing about this one.
     negative_stamps: HashMap<String, Option<String>>,
+    /// Per-slot `retryAt` backoff state after transient / 429 failures.
+    backoff: HashMap<String, RetryBackoffState>,
+    /// Per-slot last known successful snapshot (stamped with `CREDENTIAL_STAMP`) used as fallback
+    /// during backoff or transient/429 failures.
+    last_successful: HashMap<String, Value>,
     cursor_key: Option<[u8; 32]>,
     cursor_generation: u64,
 }
@@ -652,10 +671,54 @@ impl OAuthUsage {
         if provider_only.is_empty() {
             return;
         }
-        self.caches().memory.retain(|key, _| !key.starts_with(&format!("{provider_only}\u{2}")));
+        {
+            let mut caches = self.caches();
+            caches.memory.retain(|key, _| !key.starts_with(&format!("{provider_only}\u{2}")));
+            caches.backoff.retain(|slot, _| slot != &provider_only && !slot.starts_with(&format!("{provider_only}\u{2}")));
+            caches.last_successful.retain(|slot, _| slot != &provider_only && !slot.starts_with(&format!("{provider_only}\u{2}")));
+        }
         // The readings are gone from here on; the file's erase is awaited but decides nothing (a failure is said by
         // the task, and stays owed to the file).
         let _ = self.cache.invalidate_provider(&provider_only).await;
+    }
+
+    /// Passively merges rate-limit / quota response headers observed on an ordinary model call
+    /// into this slot's cached usage snapshot and `retryAt` backoff state, without issuing a poll.
+    pub fn observe_usage(&self, route: &RouteInfo, headers: &[(String, String)], credential_stamp: Option<&str>) -> Option<Value> {
+        let provider = provider_key(route);
+        if provider.is_empty() {
+            return None;
+        }
+        let now = now_ms();
+        let observed = observe_usage_headers(headers, now);
+        if observed.is_empty() {
+            return None;
+        }
+        let slot = cache_provider_key(route);
+        let mut caches = self.caches();
+        if let Some(retry_after_ms) = observed.retry_after_ms {
+            caches.backoff.entry(slot.clone()).or_default().record_failure(now, Some(retry_after_ms));
+        }
+        if observed.quota_windows.is_empty() {
+            return None;
+        }
+        let existing = caches.last_successful.get(&slot);
+        let mut merged = merge_observed_windows(existing, &provider, &observed.quota_windows, now);
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert("accountId".into(), Value::String(route.account_id.clone()));
+            if let Some(stamp) = credential_stamp {
+                obj.insert(CREDENTIAL_STAMP.into(), Value::String(stamp.to_owned()));
+            }
+        }
+        caches.last_successful.insert(slot, merged.clone());
+        Some(merged)
+    }
+
+    /// Returns the `retryAt` epoch timestamp (ms) if this route's slot is currently backing off.
+    pub fn retry_at(&self, route: &RouteInfo) -> Option<i64> {
+        let slot = cache_provider_key(route);
+        let now = now_ms();
+        self.caches().backoff.get(&slot).filter(|b| b.is_backing_off(now)).and_then(RetryBackoffState::retry_at)
     }
 
     // Codex
@@ -747,7 +810,8 @@ impl OAuthUsage {
         let (res, credits) = futures::future::join(usage_request, self.reset_credits_with_auth(&auth)).await;
         let res = res?;
         if !res.ok() {
-            return Err(status_error("openai-oauth usage", res.status));
+            let retry_after_ms = parse_retry_after_ms(&res.headers, now_ms());
+            return Err(UsageError::with_status_and_retry_after(format!("openai-oauth usage failed ({})", res.status), res.status, retry_after_ms));
         }
         let data = res.json()?;
         let now = now_ms();
@@ -782,7 +846,8 @@ impl OAuthUsage {
         ];
         let res = self.deps.http.get("https://api.anthropic.com/api/oauth/usage", &headers, FETCH_TIMEOUT).await?;
         if !res.ok() {
-            return Err(status_error("anthropic oauth usage", res.status));
+            let retry_after_ms = parse_retry_after_ms(&res.headers, now_ms());
+            return Err(UsageError::with_status_and_retry_after(format!("anthropic oauth usage failed ({})", res.status), res.status, retry_after_ms));
         }
         Ok(normalize_anthropic_usage(&res.json()?, "anthropic-oauth", now_ms()))
     }
@@ -1023,6 +1088,19 @@ impl OAuthUsage {
                     return None;
                 }
             }
+            // Honor `retryAt` backoff on non-forced reads, serving `lastSuccessful` fallback if valid.
+            let backing_off = {
+                let now = now_ms();
+                let caches = self.caches();
+                caches.backoff.get(&provider_only).is_some_and(|b| b.is_backing_off(now))
+            };
+            if backing_off {
+                let fallback = self.caches().last_successful.get(&provider_only).cloned();
+                if let Some(snapshot) = fallback {
+                    return self.belongs(route, snapshot).await;
+                }
+                return None;
+            }
         }
         let (ticket, measuring) = {
             let this = Arc::clone(self);
@@ -1056,9 +1134,21 @@ impl OAuthUsage {
         // The answer is of the sign-in its request was sent with, as its source handed that credential over, whatever was
         // refreshed or stored on the way.
         let stamp = sent.as_ref().and_then(|auth| auth.doc.as_object()).and_then(|doc| credential_stamp(provider, doc));
+        let mut transient_failure = false;
         let snapshot = match measured {
             Ok(s) => s,
-            Err(e) => self.usage_after_failure(&e, provider, &route.account_id).await,
+            Err(e) => {
+                if e.auth_rejection() {
+                    let mut caches = self.caches();
+                    caches.last_successful.remove(provider_only);
+                    caches.backoff.remove(provider_only);
+                } else {
+                    transient_failure = true;
+                    let now = now_ms();
+                    self.caches().backoff.entry(provider_only.to_owned()).or_default().record_failure(now, e.retry_after_ms);
+                }
+                self.usage_after_failure(&e, provider, &route.account_id).await
+            }
         };
         let snapshot = snapshot.map(|mut reading| {
             stamp_reading(&mut reading, stamp.clone());
@@ -1082,9 +1172,18 @@ impl OAuthUsage {
         // Whose answer this is for the slot is decided by the sign-in in force when the measurement ends.
         let current = self.current_stamp(route).await;
         let Some(snapshot) = snapshot.filter(contentful) else {
+            if transient_failure
+                && let Some(last_ok) = self.caches().last_successful.get(provider_only).cloned()
+                && reading_belongs(provider, &last_ok, current.as_deref())
+            {
+                return Some(last_ok);
+            }
             // Nothing measured stands for the sign-in it was sent with (the one in force, when no credential went out),
             // and for that sign-in alone.
-            if stamp.as_ref().is_none_or(|own| Some(own) == current.as_ref()) && !crate::accounts::rotation::uses_bound_plan_evidence(provider) {
+            if !transient_failure
+                && stamp.as_ref().is_none_or(|own| Some(own) == current.as_ref())
+                && !crate::accounts::rotation::uses_bound_plan_evidence(provider)
+            {
                 self.caches().negative_stamps.insert(provider_only.to_owned(), current);
                 self.cache.put_negative(ticket, &[&key, provider_only]);
             }
@@ -1103,7 +1202,15 @@ impl OAuthUsage {
             return None;
         }
         self.record_quota_history(provider, &route.account_id, &snapshot).await;
-        Some(self.cache_snapshot(ticket, &snapshot, route, provider, provider_only))
+        let cached = self.cache_snapshot(ticket, &snapshot, route, provider, provider_only);
+        {
+            let mut caches = self.caches();
+            if let Some(backoff) = caches.backoff.get_mut(provider_only) {
+                backoff.record_success();
+            }
+            caches.last_successful.insert(provider_only.to_owned(), cached.clone());
+        }
+        Some(cached)
     }
 }
 

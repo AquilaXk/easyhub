@@ -461,6 +461,29 @@
         "voice"
       ],
       "type": "object"
+    },
+    "ServerInfo": {
+      "description": "Server identity and advertised protocol feature flags (`serverInfo.features`).",
+      "properties": {
+        "features": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
     }
   },
   "properties": {
@@ -495,6 +518,17 @@
     },
     "serverBuild": {
       "type": "string"
+    },
+    "serverInfo": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ServerInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Server identity and negotiated protocol capability flags (`serverInfo.features`). Absent from older cores predating capability negotiation."
     },
     "serverInstanceId": {
       "description": "Changes on every core start; a different value means every held epoch is stale.",

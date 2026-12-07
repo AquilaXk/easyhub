@@ -34,6 +34,9 @@ async fn initialize_reports_the_core_and_latches() {
     let result = &response["result"];
     assert_eq!(result["serverVersion"], json!(VERSION));
     assert_eq!(result["serverInstanceId"], json!("instance-1"));
+    assert_eq!(result["serverInfo"]["name"], json!("easyhubd"));
+    assert_eq!(result["serverInfo"]["version"], json!(VERSION));
+    assert!(result["serverInfo"]["features"].as_array().is_some_and(|f| f.iter().any(|item| item == "capability-negotiation")), "{}", result["serverInfo"]);
     assert_eq!(result["coreState"], json!({ "state": "serving" }));
     assert_eq!(result["connection"]["origin"], json!("ssh"));
     // Node caps no call's start per client (`EASYHUB_SESSION_ACTIVE_CALLS` is unset: `call-lanes.mjs:41`), so the handshake offers no
@@ -97,6 +100,28 @@ async fn a_version_mismatch_is_refused_and_closes_with_4002() {
         client.request(1, "thread/list", json!({}));
         assert_eq!(reason(&client.response(1).await), "notInitialized");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn required_features_succeed_when_supported_and_fail_closed_when_unknown_or_invalid() {
+    let rig = Rig::new();
+    let ok_client = rig.connect(1, Origin::Local);
+    assert!(matches!(ok_client.initialize(VERSION, json!({ "requiredFeatures": ["capability-negotiation", "feed-ranges"] })), Inbound::Continue));
+    assert!(ok_client.response(0).await.get("result").is_some());
+
+    let missing_client = rig.connect(2, Origin::Local);
+    let Inbound::Close(code) = missing_client.initialize(VERSION, json!({ "requiredFeatures": ["capability-negotiation", "unknown-future-feature"] })) else {
+        panic!("unknown required feature must refuse and close");
+    };
+    assert_eq!(code, CloseCode::VersionRefused);
+    let refusal = missing_client.response(0).await;
+    assert_eq!(reason(&refusal), "unsupportedFeature");
+    assert_eq!(refusal["error"]["data"]["missingFeatures"], json!(["unknown-future-feature"]));
+
+    let bad_client = rig.connect(3, Origin::Local);
+    assert!(matches!(bad_client.initialize(VERSION, json!({ "requiredFeatures": ["INVALID FEATURE!"] })), Inbound::Continue));
+    let invalid = bad_client.response(0).await;
+    assert_eq!(reason(&invalid), "invalidParams");
 }
 
 #[tokio::test(start_paused = true)]

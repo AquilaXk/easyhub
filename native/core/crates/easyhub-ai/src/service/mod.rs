@@ -17,6 +17,7 @@ pub mod quota_usable;
 pub mod routes;
 pub mod usage_command_code;
 pub mod usage_cursor;
+pub mod usage_infra;
 pub mod usage_muse_code;
 pub mod usage_normalize;
 pub mod usage_opencode_go;

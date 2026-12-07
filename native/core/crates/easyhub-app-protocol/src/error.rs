@@ -45,6 +45,12 @@ pub enum ErrorData {
         client_version: String,
     },
     #[serde(rename_all = "camelCase")]
+    UnsupportedFeature {
+        server_version: String,
+        client_version: String,
+        missing_features: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
     ServerShuttingDown {
         drain_reason: DrainReason,
     },
@@ -251,6 +257,7 @@ impl ErrorData {
             | Self::AlreadyInitialized
             | Self::ClientOutdated { .. }
             | Self::ServerOutdated { .. }
+            | Self::UnsupportedFeature { .. }
             | Self::ServerShuttingDown { .. }
             | Self::CoreMigrating { .. }
             | Self::CatalogRebuilding { .. }

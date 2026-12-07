@@ -37,5 +37,8 @@ pub struct ServerConfig {
     pub native_push: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Checked at construction ([`Limits::check`]); the per-class caps are the admission caps.
     pub limits: Limits,
+    /// Protocol capability feature flags advertised in `initialize` (`serverInfo.features`) and
+    /// checked against client `capabilities.requiredFeatures`.
+    pub server_features: Vec<String>,
     pub version_gate: VersionGate,
 }

@@ -639,7 +639,19 @@ impl GhClient {
 
     /// Runs `gh` with plain arguments (pane operations).
     pub async fn run_args(&self, cwd: &Path, cancel: &CancellationToken, args: &[&str], mutation: bool) -> Result<String, ScmFailure> {
-        let mut command = GhCommand::read(args.iter().map(|arg| (*arg).to_owned()).collect(), None);
+        self.run_args_for_host(cwd, cancel, args, None, mutation).await
+    }
+
+    /// Runs `gh` with plain arguments targeting an optional explicit `GH_HOST`.
+    pub async fn run_args_for_host(
+        &self,
+        cwd: &Path,
+        cancel: &CancellationToken,
+        args: &[&str],
+        hostname: Option<String>,
+        mutation: bool,
+    ) -> Result<String, ScmFailure> {
+        let mut command = GhCommand::read(args.iter().map(|arg| (*arg).to_owned()).collect(), hostname);
         command.json = false;
         command.mutation = mutation;
         run_text(self.runner.as_ref(), &command, cwd, cancel).await

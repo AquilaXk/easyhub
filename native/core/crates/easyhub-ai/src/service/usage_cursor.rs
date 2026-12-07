@@ -644,7 +644,7 @@ pub struct CursorUsage {
 }
 
 fn failure(error: ProviderError) -> UsageError {
-    UsageError { status: error.status, message: error.into_message() }
+    UsageError { status: error.status, message: error.into_message(), retry_after_ms: None }
 }
 
 fn encode_uri_component(input: &str) -> String {

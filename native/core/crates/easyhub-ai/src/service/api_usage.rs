@@ -7,6 +7,7 @@
 //! refuses (401, 403, 404) is an "unavailable" snapshot that is not cached; any other failure is the
 //! caller's error.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,11 +20,17 @@ use serde_json::Map;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio::sync::watch;
 
 use super::oauth_usage::UsageError;
 use super::oauth_usage::UsageHttp;
 use super::oauth_usage::read_json_file;
 use super::oauth_usage::update_json_atomic;
+use super::usage_infra::MAX_USAGE_RESPONSE_BYTES;
+use super::usage_infra::RetryBackoffState;
+use super::usage_infra::merge_observed_windows;
+use super::usage_infra::observe_usage_headers;
+use super::usage_infra::parse_retry_after_ms;
 use super::usage_normalize::jn;
 use super::usage_normalize::num;
 use super::usage_normalize::num_or;
@@ -49,11 +56,12 @@ pub struct ApiError {
     pub status: Option<u16>,
     pub message: String,
     pub body: Option<Value>,
+    pub retry_after_ms: Option<i64>,
 }
 
 impl ApiError {
     fn plain(message: &str) -> Self {
-        Self { status: None, message: message.to_owned(), body: None }
+        Self { status: None, message: message.to_owned(), body: None, retry_after_ms: None }
     }
 
     /// 401, 403 and 404 end a lookup as "unavailable".
@@ -64,6 +72,40 @@ impl ApiError {
 
 type Lookup = Result<Option<Value>, ApiError>;
 
+#[derive(Default)]
+struct RuntimeState {
+    /// Single-flight deduplication map: concurrent callers for the same provider await one request.
+    inflight: HashMap<String, watch::Receiver<Option<Lookup>>>,
+    /// Per-provider `retryAt` backoff state after transient / 429 failures.
+    backoff: HashMap<String, RetryBackoffState>,
+    /// Last successful snapshot per provider, paired with its credential digest.
+    last_successful: HashMap<String, (String, Value)>,
+}
+
+struct InflightGuard<'a> {
+    state: &'a Mutex<RuntimeState>,
+    key: String,
+    tx: Option<watch::Sender<Option<Lookup>>>,
+}
+
+impl InflightGuard<'_> {
+    fn finish(mut self, result: Lookup) -> Lookup {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result.clone()));
+        }
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).inflight.remove(&self.key);
+        result
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).inflight.remove(&self.key);
+        }
+    }
+}
+
 pub struct ApiUsageService {
     http: Arc<dyn UsageHttp>,
     keys: ApiKeyStore,
@@ -73,6 +115,7 @@ pub struct ApiUsageService {
     data_dir: PathBuf,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     memo: Mutex<Option<(i64, Value)>>,
+    runtime: Mutex<RuntimeState>,
 }
 
 fn cache_key(provider: &str) -> String {
@@ -207,7 +250,44 @@ impl ApiUsageService {
         data_dir: PathBuf,
         now: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Self { http, keys, vault, env, io, data_dir, now, memo: Mutex::new(None) }
+        Self { http, keys, vault, env, io, data_dir, now, memo: Mutex::new(None), runtime: Mutex::new(RuntimeState::default()) }
+    }
+
+    fn runtime(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
+        self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Passively merges rate-limit / quota response headers observed on an ordinary API call
+    /// into this provider's `lastSuccessful` snapshot and `retryAt` backoff state.
+    pub async fn observe_usage(&self, provider: &str, headers: &[(String, String)]) -> Option<Value> {
+        let id = cache_key(provider);
+        if id.is_empty() {
+            return None;
+        }
+        let now = self.now();
+        let observed = observe_usage_headers(headers, now);
+        if observed.is_empty() {
+            return None;
+        }
+        let digest = self.credential_digest(&id).await;
+        let mut runtime = self.runtime();
+        if let Some(retry_after_ms) = observed.retry_after_ms {
+            runtime.backoff.entry(id.clone()).or_default().record_failure(now, Some(retry_after_ms));
+        }
+        if observed.quota_windows.is_empty() {
+            return None;
+        }
+        let existing = runtime.last_successful.get(&id).filter(|(d, _)| d == &digest).map(|(_, v)| v);
+        let merged = merge_observed_windows(existing, &id, &observed.quota_windows, now);
+        runtime.last_successful.insert(id, (digest, merged.clone()));
+        Some(merged)
+    }
+
+    /// Returns the `retryAt` epoch timestamp (ms) if `provider` is currently backing off.
+    pub fn retry_at(&self, provider: &str) -> Option<i64> {
+        let id = cache_key(provider);
+        let now = self.now();
+        self.runtime().backoff.get(&id).filter(|b| b.is_backing_off(now)).and_then(RetryBackoffState::retry_at)
     }
 
     fn now(&self) -> i64 {
@@ -278,7 +358,7 @@ impl ApiUsageService {
     /// A digest of every credential the lookup of `id` is made with: a reading belongs to the keys it was measured under.
     async fn credential_digest(&self, id: &str) -> String {
         let parts: Vec<Option<String>> = match id {
-            "deepseek" | "gemini" => vec![self.agent_key(id).await],
+            "deepseek" | "gemini" | "openrouter" => vec![self.agent_key(id).await],
             "openai" => vec![self.agent_key(id).await, self.usage_session_key().await],
             "anthropic" => vec![
                 self.env_text("ANTHROPIC_ADMIN_API_KEY"),
@@ -344,13 +424,27 @@ impl ApiUsageService {
     // one request
 
     /// `fetchJson`: the parsed body (null when empty or not JSON); a non-2xx answer is an error
-    /// carrying its status and parsed body.
+    /// carrying its status, parsed body, and optional `Retry-After` delay.
     async fn fetch_json(&self, url: &str, headers: Vec<(String, String)>) -> Result<Value, ApiError> {
         // The deadline is an `AbortController`; the transport's `Surface::FetchAborted` words its abort.
-        let reply = self.http.get(url, &headers, FETCH_TIMEOUT).await.map_err(|UsageError { message, .. }| ApiError { status: None, message, body: None })?;
+        let reply = self.http.get(url, &headers, FETCH_TIMEOUT).await.map_err(|UsageError { message, retry_after_ms, .. }| ApiError {
+            status: None,
+            message,
+            body: None,
+            retry_after_ms,
+        })?;
+        if reply.body.len() > MAX_USAGE_RESPONSE_BYTES {
+            return Err(ApiError {
+                status: Some(reply.status),
+                message: format!("usage response exceeded {MAX_USAGE_RESPONSE_BYTES} bytes"),
+                body: None,
+                retry_after_ms: None,
+            });
+        }
+        let retry_after_ms = parse_retry_after_ms(&reply.headers, self.now());
         let data = if reply.body.is_empty() { Value::Null } else { serde_json::from_str(&reply.body).unwrap_or(Value::Null) };
         if !(200..300).contains(&reply.status) {
-            return Err(ApiError { status: Some(reply.status), message: format!("usage fetch failed ({})", reply.status), body: Some(data) });
+            return Err(ApiError { status: Some(reply.status), message: format!("usage fetch failed ({})", reply.status), body: Some(data), retry_after_ms });
         }
         Ok(data)
     }
@@ -690,32 +784,169 @@ impl ApiUsageService {
         })
     }
 
+    // OpenRouter (official public REST endpoints: /api/v1/key and /api/v1/credits)
+
+    fn parse_openrouter_usage(&self, key_data: Option<&Value>, credits_data: Option<&Value>) -> Option<Value> {
+        let key_obj = key_data.and_then(|v| v.get("data").filter(|d| d.is_object()).or(Some(v))).filter(|v| v.is_object());
+        let credits_obj = credits_data.and_then(|v| v.get("data").filter(|d| d.is_object()).or(Some(v))).filter(|v| v.is_object());
+
+        let total_credits = credits_obj.and_then(|c| num(first_present(c, &["total_credits", "totalCredits"]), None));
+        let total_usage = credits_obj.and_then(|c| num(first_present(c, &["total_usage", "totalUsage"]), None));
+        let credits_remaining = match (total_credits, total_usage) {
+            (Some(total), Some(used)) => Some((total - used).max(0.0)),
+            _ => None,
+        };
+
+        let key_limit = key_obj.and_then(|k| num(first_present(k, &["limit"]), None));
+        let key_remaining = key_obj.and_then(|k| num(first_present(k, &["limit_remaining", "limitRemaining"]), None));
+        let key_usage = key_obj.and_then(|k| num(first_present(k, &["usage"]), None));
+
+        let remaining = key_remaining.or(credits_remaining);
+        let limit = key_limit.or(total_credits);
+        let used = key_usage.or(total_usage);
+        if remaining.is_none() && limit.is_none() && used.is_none() {
+            return None;
+        }
+
+        let mut balance = Map::new();
+        if let Some(remaining) = remaining {
+            balance.insert("remainingUsd".into(), jn(round(remaining, 4)));
+        }
+        if let Some(used) = used {
+            balance.insert("usedUsd".into(), jn(round(used, 4)));
+        }
+        if let Some(limit) = limit {
+            balance.insert("limitUsd".into(), jn(round(limit, 4)));
+        }
+        balance.insert("currency".into(), "USD".into());
+        balance.insert("source".into(), "openrouter-api".into());
+
+        let mut out = vec![
+            ("provider", Value::from("openrouter")),
+            ("source", "openrouter-api".into()),
+            ("balance", Value::Object(balance)),
+            ("cachedAt", self.now().into()),
+        ];
+        if let Some(is_free) = key_obj.and_then(|k| first_present(k, &["is_free_tier", "isFreeTier"])).and_then(Value::as_bool) {
+            out.push(("isFreeTier", Value::Bool(is_free)));
+        }
+        Some(object(out))
+    }
+
+    async fn openrouter(&self) -> Lookup {
+        let Some(key) = self.agent_key("openrouter").await else { return Ok(None) };
+        let headers = auth_headers(&key, accept());
+        let (key_res, credits_res) = futures::future::join(
+            self.fetch_json("https://openrouter.ai/api/v1/key", headers.clone()),
+            self.fetch_json("https://openrouter.ai/api/v1/credits", headers),
+        )
+        .await;
+        let key_ok = key_res.as_ref().ok();
+        let credits_ok = credits_res.as_ref().ok();
+        if key_ok.is_some() || credits_ok.is_some() {
+            return Ok(self.parse_openrouter_usage(key_ok, credits_ok));
+        }
+        // Both failed: propagate the first error (refusals become `unavailable`; transient errors trigger backoff/fallback).
+        match (key_res, credits_res) {
+            (Err(err), _) => Err(err),
+            (_, Err(err)) => Err(err),
+            (Ok(_), Ok(_)) => Ok(None),
+        }
+    }
+
     // the entry point
 
-    /// `fetchApiUsageSnapshot`.
+    /// `fetchApiUsageSnapshot` with single-flight deduplication, `retryAt` backoff, and `lastSuccessful` fallback.
     pub async fn fetch(&self, provider: &str, force: bool) -> Lookup {
         let id = cache_key(provider);
         if !force && let Some(fresh) = self.cached(&id, false).await {
             return Ok(Some(fresh));
         }
         let digest = self.credential_digest(&id).await;
+
+        // Honor `retryAt` backoff on non-forced requests by returning `lastSuccessful` if matching.
+        if !force {
+            let now = self.now();
+            let runtime = self.runtime();
+            if runtime.backoff.get(&id).is_some_and(|b| b.is_backing_off(now)) {
+                if let Some((saved_digest, snap)) = runtime.last_successful.get(&id)
+                    && saved_digest == &digest
+                {
+                    return Ok(Some(snap.clone()));
+                }
+                return Ok(None);
+            }
+        }
+
+        // Single-flight deduplication: join an already-running lookup for the same provider.
+        let (guard, mut join_rx) = {
+            let mut runtime = self.runtime();
+            if !force && let Some(rx) = runtime.inflight.get(&id) {
+                (None, Some(rx.clone()))
+            } else {
+                let (tx, rx) = watch::channel(None);
+                runtime.inflight.insert(id.clone(), rx);
+                (Some(InflightGuard { state: &self.runtime, key: id.clone(), tx: Some(tx) }), None)
+            }
+        };
+
+        if let Some(ref mut rx) = join_rx {
+            let _ = rx.wait_for(Option::is_some).await;
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
+        }
+
         let looked_up = match id.as_str() {
             "deepseek" => self.deepseek().await,
             "openai" => self.openai().await,
             "anthropic" => self.anthropic().await,
             "gemini" => self.gemini().await,
             "xai" => self.xai().await,
+            "openrouter" => self.openrouter().await,
             _ => Ok(None),
         };
-        let snapshot = match looked_up {
-            Ok(snapshot) => snapshot,
-            Err(error) if error.refused() => return Ok(Some(self.unavailable(&id, &error))),
-            Err(error) => return Err(error),
+        let outcome = match looked_up {
+            Ok(snapshot) => {
+                if let Some(snap) = &snapshot {
+                    let is_unavailable = snap.get("unavailable").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+                    if !is_unavailable {
+                        let mut runtime = self.runtime();
+                        if let Some(backoff) = runtime.backoff.get_mut(&id) {
+                            backoff.record_success();
+                        }
+                        runtime.last_successful.insert(id.clone(), (digest.clone(), snap.clone()));
+                    }
+                    self.write_cache(&id, snap, digest).await;
+                }
+                Ok(snapshot)
+            }
+            Err(error) if error.refused() => {
+                {
+                    let mut runtime = self.runtime();
+                    runtime.last_successful.remove(&id);
+                    runtime.backoff.remove(&id);
+                }
+                Ok(Some(self.unavailable(&id, &error)))
+            }
+            Err(error) => {
+                let now = self.now();
+                let fallback = {
+                    let mut runtime = self.runtime();
+                    runtime.backoff.entry(id.clone()).or_default().record_failure(now, error.retry_after_ms);
+                    runtime.last_successful.get(&id).filter(|(d, _)| d == &digest).map(|(_, snap)| snap.clone())
+                };
+                match fallback {
+                    Some(last_ok) => Ok(Some(last_ok)),
+                    None => Err(error),
+                }
+            }
         };
-        if let Some(snapshot) = &snapshot {
-            self.write_cache(&id, snapshot, digest).await;
+
+        match guard {
+            Some(g) => g.finish(outcome),
+            None => outcome,
         }
-        Ok(snapshot)
     }
 }
 

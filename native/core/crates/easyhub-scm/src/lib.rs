@@ -7,6 +7,7 @@ pub mod engine;
 pub mod error;
 pub mod exec;
 pub mod feeds;
+pub mod forge;
 pub mod gh;
 pub mod git;
 pub mod git_launch;

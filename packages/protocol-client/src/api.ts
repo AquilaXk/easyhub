@@ -132,12 +132,13 @@ export type ClientErrorDetail =
   /** Non-mutation request in flight when the socket closed. Never retried by the library. */
   | { readonly kind: 'connectionLost' }
   | { readonly kind: 'clientClosed' }
-  /** initialize refused by the version gate; terminal, no ladder (protocol.md §4.4). */
+  /** initialize refused by the version/capability gate; terminal, no ladder (protocol.md §4.4). */
   | {
       readonly kind: 'versionRefused';
-      readonly reason: 'clientOutdated' | 'serverOutdated';
+      readonly reason: 'clientOutdated' | 'serverOutdated' | 'unsupportedFeature';
       readonly serverVersion: string;
       readonly clientVersion: string;
+      readonly missingFeatures?: readonly string[];
     }
   | { readonly kind: 'unknownMethod'; readonly method: string }
   /** The call's pre-send bound (`requestTimeoutMs`) or an explicit CallOptions.timeoutMs passed with no answer. sent: its request had been
@@ -161,6 +162,11 @@ export type ClientErrorDetail =
 
 export interface ClientError extends Error {
   readonly detail: ClientErrorDetail;
+}
+
+/** Returns true when `server.serverInfo.features` advertises `feature`. */
+export function hasServerFeature(server: InitializeResponse | undefined, feature: string): boolean {
+  return Boolean(server?.serverInfo?.features?.includes(feature));
 }
 
 // ───────────────────────────── feeds, store, fold ─────────────────────────────

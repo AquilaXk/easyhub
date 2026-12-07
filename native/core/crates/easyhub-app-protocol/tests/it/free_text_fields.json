@@ -5810,6 +5810,7 @@
     "notification host/browser/page/facts /facts/refusedRequests/*/reason",
     "notification host/browser/userInput /reason",
     "request initialize /capabilities/host/browserEngine/features/*",
+    "request initialize /capabilities/requiredFeatures/*",
     "request test/browserEngine/run /tool",
     "answer host/browser/ref/mint /facts/actor",
     "answer host/browser/ref/mint /facts/dismissedDialog/type",

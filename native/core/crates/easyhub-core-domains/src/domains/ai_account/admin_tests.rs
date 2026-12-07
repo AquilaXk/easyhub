@@ -200,9 +200,13 @@ struct SignedIn;
 impl UsageHttp for SignedIn {
     async fn get(&self, url: &str, _: &[(String, String)], _: Duration) -> Result<UsageResponse, UsageError> {
         if url.ends_with("/wham/usage") {
-            Ok(UsageResponse { status: 200, body: r#"{"rate_limit":{"primary_window":{"used_percent":40,"reset_at":4070908800}}}"#.into() })
+            Ok(UsageResponse {
+                status: 200,
+                body: r#"{"rate_limit":{"primary_window":{"used_percent":40,"reset_at":4070908800}}}"#.into(),
+                headers: Vec::new(),
+            })
         } else {
-            Ok(UsageResponse { status: 404, body: String::new() })
+            Ok(UsageResponse { status: 404, body: String::new(), headers: Vec::new() })
         }
     }
     async fn post_json(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration) -> Result<UsageResponse, UsageError> {

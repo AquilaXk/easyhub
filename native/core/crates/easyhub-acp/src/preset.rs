@@ -340,6 +340,16 @@ impl Login {
     }
 }
 
+/// When an agent's CLI quota report is queried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageRefreshPolicy {
+    /// Queried automatically on initial load, account readiness, and while a session runs.
+    #[default]
+    Automatic,
+    /// Queried only when explicitly refreshed by the user (`refresh: true`); never polled on background timers.
+    Manual,
+}
+
 /// Where the signed-in account's quota is read. None asks a model or starts a conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UsageReport {
@@ -356,6 +366,8 @@ pub enum UsageReport {
         /// to their real executable in upkeep), preventing a failed refresh from launching a browser.
         /// macOS stays as it is because `agy`'s keychain read runs `/usr/bin/security` as a child process.
         no_child_processes: bool,
+        /// Whether this CLI report may be polled automatically in the background or only on explicit user refresh.
+        refresh: UsageRefreshPolicy,
     },
     /// Another preset's report: reads the shared account's quota through the preset whose id is `preset_id`.
     FromPreset { preset_id: String },
@@ -955,10 +967,13 @@ pub fn builtin() -> Vec<AgentPreset> {
         // Scoop shims on disk) so it cannot launch `rundll32.exe`, Linux drops `DISPLAY` and `WAYLAND_DISPLAY` so
         // `agy` prints its link only, and macOS stays as it is because `agy`'s keychain read (`zalando/go-keyring`)
         // runs `/usr/bin/security` as a child process.
+        // Per Google CLI maintainer guidance, `/usage` runs only on explicit user refresh (`Manual`)
+        // rather than background polling timers.
         usage: Some(UsageReport::Command {
             args: vec!["--print".into(), "/usage".into(), "--output-format".into(), "json".into()],
             env_remove: if cfg!(target_os = "linux") { vec!["DISPLAY".into(), "WAYLAND_DISPLAY".into()] } else { Vec::new() },
             no_child_processes: cfg!(windows),
+            refresh: UsageRefreshPolicy::Manual,
         }),
         // Measured: agy_acp_server 1.5.2 lists `usage` among its commands and answers it itself in under a second;
         // `agy acp` 1.5.21 does not list it and hands the same text to its model (a 25 s turn of about 49k tokens).
@@ -1008,6 +1023,7 @@ mod tests {
                 args: vec!["--print".into(), "/usage".into(), "--output-format".into(), "json".into()],
                 env_remove: if cfg!(target_os = "linux") { vec!["DISPLAY".into(), "WAYLAND_DISPLAY".into()] } else { Vec::new() },
                 no_child_processes: cfg!(windows),
+                refresh: UsageRefreshPolicy::Manual,
             })
         );
         assert_eq!(cli.usage_server, Some(UsageServer { preset_id: "antigravity".into(), command: "usage".into() }));

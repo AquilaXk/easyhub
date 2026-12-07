@@ -75,6 +75,42 @@ test('a version refusal before the first connection is not tried again', async (
   );
 });
 
+test('an unsupportedFeature refusal is terminal and carries missingFeatures', async () => {
+  const { hasServerFeature } = await import('../src/index.ts');
+  assert.equal(
+    hasServerFeature(
+      { serverInfo: { name: 'easyhubd', version: '0.1.0', features: ['capability-negotiation'] } } as never,
+      'capability-negotiation'
+    ),
+    true
+  );
+  assert.equal(hasServerFeature(undefined, 'capability-negotiation'), false);
+
+  const r = rig({ firstConnectDeadlineMs: 60_000 });
+  const conn = await r.net.accept();
+  const init = JSON.parse(await conn.nextSent());
+  conn.serverSend({
+    id: init.id,
+    error: {
+      code: -32600,
+      message: 'unsupported feature',
+      data: {
+        reason: 'unsupportedFeature',
+        serverVersion: '0.1.0',
+        clientVersion: '0.1.2',
+        missingFeatures: ['future-flag'],
+      },
+    },
+  });
+  await assert.rejects(
+    r.connecting,
+    (error: { detail?: { kind?: string; reason?: string; missingFeatures?: readonly string[] } }) =>
+      error.detail?.kind === 'versionRefused' &&
+      error.detail.reason === 'unsupportedFeature' &&
+      error.detail.missingFeatures?.[0] === 'future-flag'
+  );
+});
+
 test('a deadline the caller passes on purpose fails a sent read, and the late answer is no protocol violation', async () => {
   const r = rig();
   const conn = await r.handshake();

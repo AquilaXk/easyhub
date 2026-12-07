@@ -1712,7 +1712,7 @@
           ]
         },
         "version": {
-          "description": "Must equal the core's `serverVersion` (version gate, no ranges).",
+          "description": "Semantic version checked for major-compatible range against `serverVersion`.",
           "type": "string"
         }
       },
@@ -5692,6 +5692,16 @@
         },
         "optOutNotificationMethods": {
           "description": "Exact notification methods suppressed for this connection.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "requiredFeatures": {
+          "description": "Protocol feature flags this client requires the server to advertise in `serverInfo.features`. Unknown or unsupported required features are refused fail-closed during `initialize`.",
           "items": {
             "type": "string"
           },

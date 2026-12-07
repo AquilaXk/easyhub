@@ -46,6 +46,7 @@ fn server_config() -> ServerConfig {
         },
         native_push: Arc::new(|| false),
         limits: Limits::default(),
+        server_features: easyhub_app_protocol::v1::DEFAULT_SERVER_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
         version_gate: Arc::new(|_| VersionOrder::Equal),
     }
 }

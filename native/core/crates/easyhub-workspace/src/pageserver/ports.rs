@@ -15,7 +15,12 @@ pub const FETCH_BLOCKED_PORTS: &[u16] = &[
     1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ];
 
-/// How many more OS-assigned ports are taken after a blocked one.
+/// True when `port` is in [`FETCH_BLOCKED_PORTS`] (WHATWG Fetch "bad port").
+pub fn is_fetch_blocked_port(port: u16) -> bool {
+    FETCH_BLOCKED_PORTS.binary_search(&port).is_ok()
+}
+
+// WHY: Retry OS ephemeral port assignment up to 16 extra times if the OS hands out a WHATWG-blocked port.
 const FETCH_SAFE_ATTEMPTS: usize = 16;
 
 fn bind(port: u16) -> std::io::Result<TcpListener> {
@@ -25,7 +30,7 @@ fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// A listener on 127.0.0.1. The preferred port is used when it is free and fetch-safe; a busy, refused or blocked one falls back to an
 /// OS-assigned port, taken again (at most 16 more times) until it is not fetch-blocked. A foreign listener is never reused.
 pub fn bind_loopback(preferred: Option<u16>) -> std::io::Result<TcpListener> {
-    if let Some(port) = preferred.filter(|port| !FETCH_BLOCKED_PORTS.contains(port)) {
+    if let Some(port) = preferred.filter(|port| !is_fetch_blocked_port(*port)) {
         match bind(port) {
             Ok(listener) => return Ok(listener),
             Err(error) if matches!(error.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {}
@@ -34,7 +39,7 @@ pub fn bind_loopback(preferred: Option<u16>) -> std::io::Result<TcpListener> {
     }
     for _ in 0..=FETCH_SAFE_ATTEMPTS {
         let listener = bind(0)?;
-        if !FETCH_BLOCKED_PORTS.contains(&listener.local_addr()?.port()) {
+        if !is_fetch_blocked_port(listener.local_addr()?.port()) {
             return Ok(listener);
         }
     }
@@ -60,10 +65,11 @@ mod tests {
 
     #[test]
     fn blocked_list_has_the_spec_ports() {
-        for port in [1, 22, 25, 6000, 6697, 10080] {
-            assert!(FETCH_BLOCKED_PORTS.contains(&port), "{port}");
+        assert!(FETCH_BLOCKED_PORTS.windows(2).all(|pair| pair[0] < pair[1]), "FETCH_BLOCKED_PORTS must stay strictly sorted for binary_search");
+        for port in [0, 1, 22, 25, 6000, 6697, 10080] {
+            assert!(is_fetch_blocked_port(port), "{port}");
         }
-        assert!(!FETCH_BLOCKED_PORTS.contains(&8080));
+        assert!(!is_fetch_blocked_port(8080));
     }
 
     #[test]

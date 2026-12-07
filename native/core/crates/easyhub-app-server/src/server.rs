@@ -926,6 +926,37 @@ impl Shared {
             return Inbound::Close(CloseCode::VersionRefused);
         }
         let capabilities = params.capabilities.unwrap_or_default();
+        if let Some(required) = capabilities.required_features.as_ref() {
+            if required.len() > v1::MAX_REQUIRED_FEATURES || required.iter().any(|feature| !v1::is_valid_feature_name(feature)) {
+                self.reject(
+                    conn,
+                    id,
+                    &ErrorData::InvalidParams {
+                        path: "/capabilities/requiredFeatures".into(),
+                        expected: format!("at most {} valid ASCII feature flag names", v1::MAX_REQUIRED_FEATURES),
+                    },
+                );
+                return Inbound::Continue;
+            }
+            let mut missing_features = Vec::new();
+            for feature in required {
+                if !config.server_features.iter().any(|supported| supported == feature) && !missing_features.contains(feature) {
+                    missing_features.push(feature.clone());
+                }
+            }
+            if !missing_features.is_empty() {
+                self.reject(
+                    conn,
+                    id,
+                    &ErrorData::UnsupportedFeature {
+                        server_version: config.server_version.clone(),
+                        client_version: params.client_info.version.clone(),
+                        missing_features,
+                    },
+                );
+                return Inbound::Close(CloseCode::VersionRefused);
+            }
+        }
         let feed_ranges = capabilities.feed_ranges == Some(true);
         let client = params.client_info;
         let device = client.title.clone().unwrap_or_else(|| client.name.clone());
@@ -963,6 +994,7 @@ impl Shared {
             server_version: config.server_version.clone(),
             server_build: config.server_build.clone(),
             server_instance_id: config.server_instance_id.clone(),
+            server_info: Some(v1::ServerInfo { name: "easyhubd".to_owned(), version: config.server_version.clone(), features: config.server_features.clone() }),
             core_state,
             limits: config.limits.clone(),
             capabilities: {

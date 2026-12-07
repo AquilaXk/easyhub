@@ -14,6 +14,7 @@ use easyhub_acp::agents::AccountTold;
 use easyhub_acp::agents::Agents;
 use easyhub_acp::agents::report_windows;
 use easyhub_acp::preset::AgentPreset;
+use easyhub_acp::preset::UsageRefreshPolicy;
 use easyhub_acp::preset::UsageReport;
 use easyhub_ai::service::oauth_usage::QuotaHistory;
 use easyhub_ai::service::oauth_usage::QuotaSample;
@@ -138,6 +139,13 @@ fn reports_own_usage(preset: &AgentPreset) -> bool {
     matches!(preset.usage, Some(UsageReport::Command { .. }))
 }
 
+fn usage_refresh_policy(preset: &AgentPreset) -> UsageRefreshPolicy {
+    match preset.usage.as_ref() {
+        Some(UsageReport::Command { refresh, .. }) => *refresh,
+        Some(UsageReport::FromPreset { .. }) | None => UsageRefreshPolicy::Automatic,
+    }
+}
+
 /// The dashboard windows of a CLI's quota report, read as the provider that meters the same quota reads the
 /// gateway's own summary: the report names each bucket's fields in its own spelling.
 fn windows_of(report: &Value) -> Vec<Value> {
@@ -218,6 +226,7 @@ impl AgentUsage {
         }
         if event != AccountEvent::Left
             && let Some(preset) = self.quotas.presets().into_iter().find(|preset| preset.id == id)
+            && usage_refresh_policy(&preset) == UsageRefreshPolicy::Automatic
         {
             self.retake(&preset);
         }
@@ -317,12 +326,15 @@ impl AgentUsage {
             let known = known.entry(preset.id.clone()).or_default();
             // What is held belongs to the account until an event says it left (`account_changed`): a CLI that cannot
             // be asked for a moment leaves the entry as it was, and only a CLI that can be asked is read.
+            let policy = usage_refresh_policy(preset);
             let wanted = reports
-                && match ask {
-                    Ask::Nobody => false,
-                    Ask::Once => known.reading.is_none() && known.failure.is_none(),
-                    Ask::InUse => in_use || (known.reading.is_none() && known.failure.is_none()),
-                    Ask::Again => true,
+                && match (policy, ask) {
+                    (UsageRefreshPolicy::Manual, Ask::Again) => true,
+                    (UsageRefreshPolicy::Manual, Ask::Nobody | Ask::Once | Ask::InUse) => false,
+                    (UsageRefreshPolicy::Automatic, Ask::Nobody) => false,
+                    (UsageRefreshPolicy::Automatic, Ask::Once) => known.reading.is_none() && known.failure.is_none(),
+                    (UsageRefreshPolicy::Automatic, Ask::InUse) => in_use || (known.reading.is_none() && known.failure.is_none()),
+                    (UsageRefreshPolicy::Automatic, Ask::Again) => true,
                 };
             let start = wanted && !known.asking;
             known.asking |= start;
@@ -509,6 +521,8 @@ mod tests {
         signed_in: AtomicBool,
         /// A session of the agent runs.
         in_use: AtomicBool,
+        /// Refresh policy applied to the test preset (`None` keeps shipped builtin defaults).
+        refresh_override: Option<UsageRefreshPolicy>,
         report: Mutex<Result<Value, String>>,
         /// Reads asked, each counted once it has taken the report it answers.
         asked: watch::Sender<usize>,
@@ -520,7 +534,15 @@ mod tests {
     #[async_trait]
     impl AgentQuotas for Cli {
         fn presets(&self) -> Vec<AgentPreset> {
-            crate::acp_tools::builtin_presets()
+            let mut presets = crate::acp_tools::builtin_presets();
+            if let Some(policy) = self.refresh_override {
+                for preset in &mut presets {
+                    if let Some(UsageReport::Command { refresh, .. }) = &mut preset.usage {
+                        *refresh = policy;
+                    }
+                }
+            }
+            presets
         }
 
         fn reports(&self, preset: &AgentPreset) -> bool {
@@ -602,11 +624,12 @@ mod tests {
         section: Arc<Section>,
     }
 
-    fn rig(providers: Vec<Value>) -> Rig {
+    fn rig_with_policy(providers: Vec<Value>, refresh_override: Option<UsageRefreshPolicy>) -> Rig {
         easyhub_rt::testing::tokens();
         let cli = Arc::new(Cli {
             signed_in: AtomicBool::new(true),
             in_use: AtomicBool::new(false),
+            refresh_override,
             report: Mutex::new(Ok(report())),
             asked: watch::channel(0).0,
             answers: watch::channel(true).0,
@@ -617,6 +640,10 @@ mod tests {
         let providers = Arc::new(Providers(Mutex::new(json!({ "rows": providers }))));
         let usage = AgentUsage::new(providers.clone(), cli.clone(), history.clone(), Arc::new(|| 42), section.clone());
         Rig { usage, providers, cli, history, section }
+    }
+
+    fn rig(providers: Vec<Value>) -> Rig {
+        rig_with_policy(providers, Some(UsageRefreshPolicy::Automatic))
     }
 
     impl Rig {
@@ -921,5 +948,44 @@ mod tests {
         rig.cli.signed_in.store(false, Ordering::SeqCst);
         rig.account_changed(AccountEvent::Left);
         assert!(rig.section.nth(3).await.is_empty(), "signed-out CLI surfaces no error row in usage");
+    }
+
+    /// Shipped `antigravity-cli` uses `UsageRefreshPolicy::Manual`: background ticks, passive dashboard
+    /// opens, and account readiness events never invoke `/usage`; only an explicit user refresh does.
+    #[tokio::test]
+    async fn shipped_antigravity_cli_uses_manual_refresh_policy_and_never_polls_in_background() {
+        let rig = rig_with_policy(Vec::new(), None);
+        struct Fed;
+        #[async_trait]
+        impl SectionSource for Fed {
+            async fn read(&self, _: &Clock) -> Result<Value, String> {
+                Ok(json!({ "rows": [] }))
+            }
+        }
+        let feed = WithAgents { providers: Arc::new(Fed), usage: rig.usage.clone() };
+        let clock: Clock = Arc::new(|| 42);
+
+        // Background timer ticks (even while a session runs) and passive dashboard opens ask nothing.
+        rig.cli.in_use.store(true, Ordering::SeqCst);
+        feed.read(&clock).await.expect("tick 1");
+        feed.read(&clock).await.expect("tick 2");
+        dashboard(&rig.usage, json!({})).await;
+        rig.account_changed(AccountEvent::Askable);
+        rig.account_changed(AccountEvent::SignedIn);
+        assert_eq!(rig.asked(), 0, "manual policy must not auto-poll antigravity-cli /usage");
+        assert!(!rig.asking());
+
+        // Explicit user refresh triggers /usage and publishes the row.
+        dashboard(&rig.usage, json!({ "refresh": true, "refreshProviders": ["acp-antigravity"] })).await;
+        let rows = rig.section.nth(1).await;
+        assert_eq!(agent_row(&rows).and_then(five_hour_used), Some(50.0));
+        assert_eq!(rig.asked(), 1);
+
+        // Another background tick still does not re-poll, while SignedIn withdraws stale data without auto-polling.
+        feed.read(&clock).await.expect("tick 3");
+        assert_eq!(rig.asked(), 1);
+        rig.account_changed(AccountEvent::SignedIn);
+        assert!(agent_row(&rig.section.nth(2).await).is_none());
+        assert_eq!(rig.asked(), 1);
     }
 }

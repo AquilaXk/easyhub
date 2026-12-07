@@ -1617,11 +1617,11 @@ impl Agents {
     /// The preset whose CLI runs the quota report for `preset`, its arguments, and the launch restrictions it carries.
     fn usage_command<'a>(&'a self, preset: &'a AgentPreset) -> Option<(&'a AgentPreset, &'a [String], &'a [String], bool)> {
         match preset.usage.as_ref()? {
-            UsageReport::Command { args, env_remove, no_child_processes } => Some((preset, args.as_slice(), env_remove.as_slice(), *no_child_processes)),
+            UsageReport::Command { args, env_remove, no_child_processes, .. } => Some((preset, args.as_slice(), env_remove.as_slice(), *no_child_processes)),
             UsageReport::FromPreset { preset_id } => {
                 let source = self.parts.presets.iter().find(|other| other.id == *preset_id)?;
                 match source.usage.as_ref()? {
-                    UsageReport::Command { args, env_remove, no_child_processes } => {
+                    UsageReport::Command { args, env_remove, no_child_processes, .. } => {
                         Some((source, args.as_slice(), env_remove.as_slice(), *no_child_processes))
                     }
                     UsageReport::FromPreset { .. } => None,
@@ -2309,6 +2309,7 @@ mod tests {
                 args: vec!["--print".into(), "/usage".into(), "--output-format".into(), "json".into()],
                 env_remove: env_remove.clone(),
                 no_child_processes,
+                refresh: crate::preset::UsageRefreshPolicy::Manual,
             });
             let processes = Arc::new(AgyProbeProcesses::default());
             let cwd = std::env::temp_dir();

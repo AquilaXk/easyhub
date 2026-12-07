@@ -674,6 +674,15 @@ class Engine implements ProtocolClient<Json> {
           clientVersion: d.data.clientVersion,
         });
       }
+      if (d.kind === 'rpc' && d.data?.reason === 'unsupportedFeature') {
+        throw fail({
+          kind: 'versionRefused',
+          reason: 'unsupportedFeature',
+          serverVersion: d.data.serverVersion,
+          clientVersion: d.data.clientVersion,
+          missingFeatures: d.data.missingFeatures,
+        });
+      }
       throw e;
     }
     this.server = result as unknown as InitializeResponse;

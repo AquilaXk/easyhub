@@ -541,6 +541,10 @@ fn handshake_refusals_on_the_wire() {
         (ErrorData::AlreadyInitialized, json!({"reason": "alreadyInitialized"})),
         (ErrorData::ClientOutdated { server_version: "2.0.0".into(), client_version: "1.4.6".into() }, outdated("clientOutdated")),
         (ErrorData::ServerOutdated { server_version: "2.0.0".into(), client_version: "1.4.6".into() }, outdated("serverOutdated")),
+        (
+            ErrorData::UnsupportedFeature { server_version: "2.0.0".into(), client_version: "2.1.0".into(), missing_features: vec!["future-cap".into()] },
+            json!({"reason": "unsupportedFeature", "serverVersion": "2.0.0", "clientVersion": "2.1.0", "missingFeatures": ["future-cap"]}),
+        ),
     ] {
         assert_eq!(data.code(), -32600);
         assert_eq!(serde_json::to_value(&data).unwrap(), wire);

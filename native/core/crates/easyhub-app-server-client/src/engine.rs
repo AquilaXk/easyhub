@@ -1295,6 +1295,9 @@ impl Driver {
                     Some(ErrorData::ServerOutdated { server_version, client_version }) => {
                         ClientError::VersionRefused { reason: "serverOutdated".into(), server_version, client_version }
                     }
+                    Some(ErrorData::UnsupportedFeature { server_version, client_version, .. }) => {
+                        ClientError::VersionRefused { reason: "unsupportedFeature".into(), server_version, client_version }
+                    }
                     _ => e,
                 });
             }

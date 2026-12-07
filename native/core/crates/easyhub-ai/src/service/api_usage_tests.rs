@@ -222,3 +222,161 @@ async fn any_other_failure_is_the_callers_error() {
     let error = l.service.fetch("deepseek", false).await.expect_err("a server error");
     assert_eq!((error.message.as_str(), error.status), ("usage fetch failed (500)", Some(500)));
 }
+
+#[tokio::test]
+async fn openrouter_fetches_key_and_credits_and_handles_partial_refusal_and_oversized_body() {
+    let env = [("OPENROUTER_API_KEY", "or-test-key")];
+    let l = lookups(
+        vec![
+            Reply {
+                url: "https://openrouter.ai/api/v1/key".into(),
+                status: 200,
+                text: r#"{"data":{"usage":12.5,"limit":50.0,"limit_remaining":37.5,"is_free_tier":false}}"#.into(),
+                fail: false,
+                used: false,
+            },
+            Reply {
+                url: "https://openrouter.ai/api/v1/credits".into(),
+                status: 200,
+                text: r#"{"data":{"total_credits":100.0,"total_usage":20.0}}"#.into(),
+                fail: false,
+                used: false,
+            },
+        ],
+        &env,
+    );
+    let snap = l.service.fetch("openrouter", false).await.unwrap().expect("openrouter snapshot");
+    assert_eq!(snap["provider"], "openrouter");
+    assert_eq!(snap["source"], "openrouter-api");
+    assert_eq!(snap["balance"]["remainingUsd"], 37.5);
+    assert_eq!(snap["balance"]["usedUsd"], 12.5);
+    assert_eq!(snap["balance"]["limitUsd"], 50.0);
+    assert_eq!(snap["isFreeTier"], false);
+
+    // Partial refusal: /credits returns 403 while /key succeeds -> still produces snapshot.
+    let partial = lookups(
+        vec![
+            Reply {
+                url: "https://openrouter.ai/api/v1/key".into(),
+                status: 200,
+                text: r#"{"data":{"usage":4.25,"limit":10.0,"limit_remaining":5.75}}"#.into(),
+                fail: false,
+                used: false,
+            },
+            Reply {
+                url: "https://openrouter.ai/api/v1/credits".into(),
+                status: 403,
+                text: r#"{"error":{"message":"provisioning key required"}}"#.into(),
+                fail: false,
+                used: false,
+            },
+        ],
+        &env,
+    );
+    let snap = partial.service.fetch("openrouter", false).await.unwrap().expect("partial openrouter snapshot");
+    assert_eq!(snap["balance"]["remainingUsd"], 5.75);
+
+    // Oversized response fails closed.
+    let oversized = lookups(
+        vec![
+            Reply { url: "https://openrouter.ai/api/v1/key".into(), status: 200, text: " ".repeat(MAX_USAGE_RESPONSE_BYTES + 1), fail: false, used: false },
+            Reply { url: "https://openrouter.ai/api/v1/credits".into(), status: 200, text: " ".repeat(MAX_USAGE_RESPONSE_BYTES + 1), fail: false, used: false },
+        ],
+        &env,
+    );
+    assert!(oversized.service.fetch("openrouter", true).await.is_err());
+}
+
+#[tokio::test]
+async fn retry_backoff_last_successful_fallback_and_passive_observe_usage() {
+    let l = lookups(vec![reply(200, BALANCE), reply(429, "{}"), reply(200, BALANCE)], &KEY);
+    // Initial success populates lastSuccessful.
+    let first = l.service.fetch("deepseek", false).await.unwrap().expect("first reading");
+    assert_eq!(first["balance"]["remainingUsd"], 12.3457);
+    assert_eq!(l.asked(), 1);
+
+    // Expire live TTL (5 min + 1 ms), next fetch hits 429 -> sets retryAt backoff and returns lastSuccessful.
+    l.now.fetch_add(5 * 60_000 + 1, Ordering::SeqCst);
+    let fallback = l.service.fetch("deepseek", false).await.unwrap().expect("fallback to lastSuccessful");
+    assert_eq!(fallback["balance"]["remainingUsd"], 12.3457);
+    assert_eq!(l.asked(), 2);
+    assert!(l.service.retry_at("deepseek").is_some());
+
+    // Inside retryAt backoff window, non-forced fetch does not hit the network and serves lastSuccessful.
+    let during_backoff = l.service.fetch("deepseek", false).await.unwrap().expect("served during backoff");
+    assert_eq!(during_backoff["balance"]["remainingUsd"], 12.3457);
+    assert_eq!(l.asked(), 2);
+
+    // Passive header observation updates quotaWindows without any network call.
+    let observed = l
+        .service
+        .observe_usage("deepseek", &[("x-ratelimit-limit-requests".into(), "100".into()), ("x-ratelimit-remaining-requests".into(), "40".into())])
+        .await
+        .expect("observed snapshot");
+    assert_eq!(observed["quotaWindows"][0]["label"], "Requests");
+    assert_eq!(observed["quotaWindows"][0]["usedPct"], 60.0);
+    assert_eq!(l.asked(), 2);
+
+    // After backoff expires, a non-forced fetch queries the network again and clears backoff.
+    l.now.fetch_add(60_000, Ordering::SeqCst);
+    let recovered = l.service.fetch("deepseek", false).await.unwrap().expect("recovered");
+    assert_eq!(recovered["balance"]["remainingUsd"], 12.3457);
+    assert_eq!(l.asked(), 3);
+    assert_eq!(l.service.retry_at("deepseek"), None);
+}
+
+#[tokio::test]
+async fn concurrent_fetches_are_deduplicated_into_a_single_flight() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct GatedHttp {
+        calls: AtomicUsize,
+        gate: Arc<tokio::sync::Notify>,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl UsageHttp for GatedHttp {
+        async fn get(&self, _url: &str, _headers: &[(String, String)], _timeout: Duration) -> Result<super::super::oauth_usage::UsageResponse, UsageError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            self.gate.notified().await;
+            Ok(super::super::oauth_usage::UsageResponse { status: 200, body: BALANCE.into(), headers: Vec::new() })
+        }
+
+        async fn post_json(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration) -> Result<super::super::oauth_usage::UsageResponse, UsageError> {
+            Err(UsageError::new("unused"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemoryVault::default());
+    let env: Arc<dyn Environment> = Arc::new(Env(HashMap::from([("DEEPSEEK_API_KEY".into(), "k".into())])));
+    let tokens = easyhub_rt::testing::tokens();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let http = Arc::new(GatedHttp { calls: AtomicUsize::new(0), gate: gate.clone(), started: started.clone() });
+    let service = Arc::new(ApiUsageService::new(
+        http.clone(),
+        ApiKeyStore::new(vault.clone(), env.clone(), false),
+        vault,
+        env,
+        CredentialIo { read: tokens.interactive_io, write: tokens.durability_io },
+        dir.path().to_path_buf(),
+        Arc::new(|| 1_700_000_000_000),
+    ));
+
+    let s1 = service.clone();
+    let s2 = service.clone();
+    let t1 = tokio::spawn(async move { s1.fetch("deepseek", false).await });
+    started.notified().await;
+    let t2 = tokio::spawn(async move { s2.fetch("deepseek", false).await });
+    tokio::task::yield_now().await;
+    gate.notify_waiters();
+
+    let r1 = t1.await.unwrap().unwrap().expect("r1");
+    let r2 = t2.await.unwrap().unwrap().expect("r2");
+    assert_eq!(r1["balance"]["remainingUsd"], 12.3457);
+    assert_eq!(r2["balance"]["remainingUsd"], 12.3457);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 1, "concurrent fetches must share one flight");
+}

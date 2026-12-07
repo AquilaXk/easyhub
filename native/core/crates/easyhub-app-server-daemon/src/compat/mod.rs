@@ -1,7 +1,15 @@
-//! `compat::order`: the one version comparison behind the `initialize` gate (P §4.4) and the
-//! SSH install decision (LR §8.1). Both ask the same question — is the caller newer, equal or
-//! older than the core — so they share this function and nothing else compares versions.
+//! Protocol version comparison and capability negotiation (`initialize` gate, P §4.4, and the
+//! SSH install decision, LR §8.1).
+//!
+//! - [`order`] reports strict semantic-version precedence for installer/upgrade decisions.
+//! - [`compatibility`] implements major-compatible protocol range negotiation (`0.minor` boundary
+//!   for `0.x`, `major` boundary for `>= 1.x`), paired with fail-closed required-feature checks
+//!   against `serverInfo.features`.
 
+pub mod expiry;
+
+use easyhub_app_protocol::v1::MAX_REQUIRED_FEATURES;
+use easyhub_app_protocol::v1::is_valid_feature_name;
 use semver::Version;
 
 /// Where the client (or the installing desktop) stands relative to the core.
@@ -29,6 +37,24 @@ impl Order {
     }
 }
 
+/// Protocol version compatibility outcome for `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compatibility {
+    Compatible,
+    ClientOutdated,
+    ServerOutdated,
+}
+
+/// Full handshake compatibility outcome combining semver range + required capability flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeDecision {
+    Compatible,
+    ClientOutdated,
+    ServerOutdated,
+    InvalidRequiredFeatures,
+    UnsupportedFeature { missing_features: Vec<String> },
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("not a semantic version: {0:?}")]
 pub struct VersionParseError(pub String);
@@ -45,6 +71,45 @@ pub fn order(client: &Version, server: &Version) -> Order {
         std::cmp::Ordering::Equal => Order::Equal,
         std::cmp::Ordering::Less => Order::ClientOlder,
     }
+}
+
+/// Major-compatible protocol range check used by `initialize`:
+/// - For `>= 1.0.0`, the major version must match (`1.4.5` <-> `1.9.0` compatible; `1.x` vs `2.x` refused).
+/// - For `0.x.y`, SemVer treats `minor` as the breaking line (`0.1.0` <-> `0.1.9` compatible; `0.0.1` < `0.1.0` < `0.2.0` refused).
+pub fn compatibility(client: &Version, server: &Version) -> Compatibility {
+    let client_line = if client.major == 0 { (0, client.minor) } else { (client.major, 0) };
+    let server_line = if server.major == 0 { (0, server.minor) } else { (server.major, 0) };
+    match client_line.cmp(&server_line) {
+        std::cmp::Ordering::Equal => Compatibility::Compatible,
+        std::cmp::Ordering::Less => Compatibility::ClientOutdated,
+        std::cmp::Ordering::Greater => Compatibility::ServerOutdated,
+    }
+}
+
+/// Evaluates both semver major compatibility and required `serverInfo.features` flags fail-closed.
+pub fn negotiate(client_version: &str, server: &Version, required_features: Option<&[String]>, supported_features: &[String]) -> HandshakeDecision {
+    let Ok(client) = parse(client_version) else {
+        return HandshakeDecision::ClientOutdated;
+    };
+    match compatibility(&client, server) {
+        Compatibility::Compatible => {}
+        Compatibility::ClientOutdated => return HandshakeDecision::ClientOutdated,
+        Compatibility::ServerOutdated => return HandshakeDecision::ServerOutdated,
+    }
+    // COMPAT(legacy-initialize-no-required-features): added in v0.1, remove after 2027-06-30
+    let Some(required) = required_features else {
+        return HandshakeDecision::Compatible;
+    };
+    if required.len() > MAX_REQUIRED_FEATURES || required.iter().any(|feature| !is_valid_feature_name(feature)) {
+        return HandshakeDecision::InvalidRequiredFeatures;
+    }
+    let mut missing_features = Vec::new();
+    for feature in required {
+        if !supported_features.iter().any(|supported| supported == feature) && !missing_features.contains(feature) {
+            missing_features.push(feature.clone());
+        }
+    }
+    if missing_features.is_empty() { HandshakeDecision::Compatible } else { HandshakeDecision::UnsupportedFeature { missing_features } }
 }
 
 #[cfg(test)]
@@ -81,17 +146,48 @@ mod tests {
         assert!(parse("1.4").is_err());
     }
 
-    /// The `initialize` gate of the daemon's server: what each client version is told by the core it meets.
     #[test]
-    fn the_initialize_gate_orders_a_client_by_precedence_and_refuses_what_it_cannot_read() {
+    fn major_compatible_ranges_allow_minor_and_patch_drift_and_reject_major_mismatch() {
+        assert_eq!(compatibility(&v("1.4.5"), &v("1.4.6")), Compatibility::Compatible);
+        assert_eq!(compatibility(&v("1.9.0"), &v("1.4.6")), Compatibility::Compatible);
+        assert_eq!(compatibility(&v("1.9.0"), &v("2.0.0")), Compatibility::ClientOutdated);
+        assert_eq!(compatibility(&v("2.0.0"), &v("1.9.0")), Compatibility::ServerOutdated);
+        // Zero-major SemVer boundary uses minor version.
+        assert_eq!(compatibility(&v("0.1.0"), &v("0.1.5")), Compatibility::Compatible);
+        assert_eq!(compatibility(&v("0.1.5"), &v("0.1.0")), Compatibility::Compatible);
+        assert_eq!(compatibility(&v("0.0.9"), &v("0.1.0")), Compatibility::ClientOutdated);
+        assert_eq!(compatibility(&v("0.2.0"), &v("0.1.0")), Compatibility::ServerOutdated);
+    }
+
+    #[test]
+    fn negotiate_rejects_unknown_or_invalid_required_features_fail_closed() {
+        let supported = vec!["capability-negotiation".into(), "feed-ranges".into()];
+        let server = v("1.4.6");
+        assert_eq!(negotiate("1.5.0", &server, Some(&["feed-ranges".into()]), &supported), HandshakeDecision::Compatible);
+        assert_eq!(negotiate("1.5.0", &server, None, &supported), HandshakeDecision::Compatible);
+        assert_eq!(
+            negotiate("1.5.0", &server, Some(&["future-flag".into()]), &supported),
+            HandshakeDecision::UnsupportedFeature { missing_features: vec!["future-flag".into()] }
+        );
+        assert_eq!(negotiate("1.5.0", &server, Some(&["INVALID FLAG!".into()]), &supported), HandshakeDecision::InvalidRequiredFeatures);
+        assert_eq!(negotiate("2.0.0", &server, Some(&["feed-ranges".into()]), &supported), HandshakeDecision::ServerOutdated);
+    }
+
+    /// The `initialize` gate of the daemon's server: major-compatible versions pass, incompatible
+    /// major/0.minor lines and unreadable versions are refused fail-closed.
+    #[test]
+    fn the_initialize_gate_orders_a_client_by_major_compatibility_and_refuses_what_it_cannot_read() {
         use easyhub_app_server::VersionOrder;
         let core = env!("CARGO_PKG_VERSION");
+        let parsed = v(core);
+        let patch_newer = format!("{}.{}.{}", parsed.major, parsed.minor, parsed.patch + 5);
         let gate = crate::server::server_config(Default::default(), Default::default()).version_gate;
         let order = |version: &str| gate(&serde_json::from_value(serde_json::json!({ "name": "t", "version": version, "kind": "cli" })).unwrap());
         assert!(matches!(order(core), VersionOrder::Equal), "the same version");
+        assert!(matches!(order(&patch_newer), VersionOrder::Equal), "patch drift within the compatible line is accepted");
         assert!(matches!(order(&format!("{core}+another.build")), VersionOrder::Equal), "a build-only difference is not a difference");
-        assert!(matches!(order("0.0.1"), VersionOrder::ClientOlder), "an older client is told to update");
-        assert!(matches!(order("999.0.0"), VersionOrder::ClientNewer), "a newer client is told the server is outdated");
+        assert!(matches!(order("0.0.1"), VersionOrder::ClientOlder), "an older compatibility line is told to update");
+        assert!(matches!(order("999.0.0"), VersionOrder::ClientNewer), "a newer major version is told the server is outdated");
         assert!(matches!(order("1.4"), VersionOrder::ClientOlder), "a version that is not semver is treated as outdated");
     }
 }
