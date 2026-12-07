@@ -146,6 +146,7 @@ impl JobStarter {
         let label =
             meta.tag.clone().filter(|t| !t.is_empty()).or_else(|| meta.session_id.clone().filter(|s| !s.is_empty())).unwrap_or_else(|| operation.to_owned());
         let has_deps = !meta.depends_on.is_empty();
+        let hop = context.hop.as_ref().and_then(|h| h.as_u64()).map_or(0, |h| u32::try_from(h).unwrap_or(u32::MAX));
         let admission_cancel = Cancel::new();
         let session = meta.session_id.clone().filter(|s| !s.is_empty());
         let handle: Arc<OnceLock<Arc<JobHandle>>> = Arc::default();
@@ -169,6 +170,7 @@ impl JobStarter {
                     cancel: Some(cancel),
                     started_at_ms: None,
                     cwd: None,
+                    hop,
                     render: None,
                 },
                 move |id| {
@@ -218,7 +220,6 @@ impl JobStarter {
                 None => String::new(),
             }),
         );
-        self.board.set_hop(&id, context.hop.as_ref().and_then(|h| h.as_u64()).map_or(0, |h| u32::try_from(h).unwrap_or(u32::MAX)));
         if let Some(call) = non_empty(&context.tool_call_id) {
             self.starts.record(&call, &id);
         }

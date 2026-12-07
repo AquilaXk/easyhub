@@ -364,7 +364,7 @@ fn single_call_firsts(calls: &[ToolCall]) -> Vec<Option<String>> {
 }
 
 fn is_agent_spawn_call(call: &ToolCall) -> bool {
-    call.name == "agent" && call.arguments.get("type").and_then(|v| v.as_str()) == Some("spawn")
+    call.name == "agent" && call.arguments.get("type").and_then(|v| v.as_str()).map(str::trim) == Some("spawn")
 }
 
 #[derive(Default)]
@@ -1041,6 +1041,7 @@ impl Run {
         let mut finished = vec![false; n];
         let mut started = vec![false; n];
         let mut skipped = vec![false; n];
+        let mut failed_or_unrun = vec![false; n];
         let mut ready: Vec<bool> = vec![false; n];
         let mut recorded = 0usize;
         let mut was_executed = vec![false; n];
@@ -1077,6 +1078,7 @@ impl Run {
                     staged[j] = Some(refusal);
                     evaluated[j] = true;
                     finished[j] = true;
+                    failed_or_unrun[j] = true;
                     continue;
                 }
                 let (sig, shape_sig) = guard_keys(call, &cwd);
@@ -1101,6 +1103,7 @@ impl Run {
                         staged[j] = Some(message);
                         finished[j] = true;
                         skipped[j] = true;
+                        failed_or_unrun[j] = true;
                     }
                     Decision::Run => {
                         sigs[j] = (sig, shape_sig);
@@ -1169,6 +1172,7 @@ impl Run {
                 reach_tx.send_replace(recorded);
             }
             // 3. Start what is ready.
+            let mut progressed = false;
             let runs: Vec<Option<bool>> = (0..n).map(|i| evaluated[i].then_some(ready[i])).collect();
             for j in 0..n {
                 if !ready[j] || started[j] {
@@ -1214,6 +1218,30 @@ impl Run {
                     !(0..j).all(|i| finished[i])
                 };
                 if !kept && held_by_earlier {
+                    continue;
+                }
+                if let Some(dag_deps) = step.agent_dag.upstream.get(&j)
+                    && let Some(&failed_u) = dag_deps.iter().find(|&&u| failed_or_unrun[u])
+                {
+                    let dep_name = calls[failed_u]
+                        .arguments
+                        .get("tag")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(calls[failed_u].id.as_str());
+                    let msg = AgentMessage::tool_text(
+                        &call.id,
+                        format!("[agent-batch-dag] upstream spawn \"{dep_name}\" in this batch did not succeed; dependent spawn aborted fail-closed."),
+                        ToolKind::Error,
+                    );
+                    self.pass(&call.id, &msg);
+                    staged[j] = Some(msg);
+                    started[j] = true;
+                    finished[j] = true;
+                    skipped[j] = true;
+                    failed_or_unrun[j] = true;
+                    progressed = true;
                     continue;
                 }
                 started[j] = true;
@@ -1280,9 +1308,9 @@ impl Run {
                 }
             }
             if running.is_empty() {
-                // Everything decided so far was answered without a run; the calls after it are decided next,
-                // once the outcomes before them are recorded.
-                if (0..n).all(|k| !evaluated[k] || finished[k]) {
+                // Everything decided so far was answered without a run (or an intra-batch DAG cascade
+                // aborted a dependent); the next pass records finished calls and advances dependents.
+                if progressed || (0..n).all(|k| !evaluated[k] || finished[k]) {
                     continue;
                 }
                 break;
@@ -1301,6 +1329,7 @@ impl Run {
                         );
                         self.emit(RunEvent::EarlyResult(early_result(&calls[idx].id, &result)));
                     }
+                    failed_or_unrun[idx] = result.failed;
                     executed[idx] = Some(result);
                     finished[idx] = true;
                 }

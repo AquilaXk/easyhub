@@ -92,6 +92,7 @@ impl Clock for SteppingClock {
 #[derive(Default)]
 struct NoticeCollector {
     records: Mutex<Vec<(String, String, String, String)>>,
+    hops: Mutex<Vec<(String, u32)>>,
     arrived: Notify,
 }
 
@@ -100,6 +101,11 @@ impl TaskNotifier for NoticeCollector {
     async fn finished(&self, owner: &ThreadId, _surface: &str, task_id: &str, status: &str, notification: String) {
         self.records.lock().unwrap().push((owner.as_str().to_owned(), task_id.to_owned(), status.to_owned(), notification));
         self.arrived.notify_waiters();
+    }
+
+    async fn finished_at_hop(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, notification: String, hop: u32) {
+        self.hops.lock().unwrap().push((task_id.to_owned(), hop));
+        self.finished(owner, surface, task_id, status, notification).await;
     }
 }
 
@@ -122,6 +128,10 @@ impl NoticeCollector {
     fn snapshot(&self) -> Vec<(String, String, String, String)> {
         self.records.lock().unwrap().clone()
     }
+
+    fn hop_of(&self, task_id: &str) -> Option<u32> {
+        self.hops.lock().unwrap().iter().find(|(id, _)| id == task_id).map(|(_, hop)| *hop)
+    }
 }
 
 struct Gate {
@@ -136,6 +146,8 @@ struct DagWorld {
     started_notify: Notify,
     sessions_by_tag: Mutex<HashMap<String, String>>,
     tags_by_session: Mutex<HashMap<String, String>>,
+    revealed: Mutex<Vec<String>>,
+    tag_seq: AtomicUsize,
     seq: AtomicUsize,
     active_waiters: AtomicUsize,
 }
@@ -148,6 +160,8 @@ impl Default for DagWorld {
             started_notify: Notify::new(),
             sessions_by_tag: Mutex::default(),
             tags_by_session: Mutex::default(),
+            revealed: Mutex::default(),
+            tag_seq: AtomicUsize::new(0),
             seq: AtomicUsize::new(0),
             active_waiters: AtomicUsize::new(0),
         }
@@ -261,7 +275,7 @@ impl SpawnWorld for TestHost {
         Ok(vec![json!({ "provider": "openai", "model": "gpt-5" })])
     }
     fn next_tag(&self, agent: &str, _: &SpawnContext) -> String {
-        let n = self.world.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let n = self.world.tag_seq.fetch_add(1, Ordering::SeqCst) + 1;
         format!("{agent}-{n}")
     }
     fn resolve_runtime_spec(&self, _: &Value, _: &str) -> Value {
@@ -452,7 +466,9 @@ impl Sessions for TestHost {
     async fn hide_sessions(&self, _: &[easyhub_agent::agent_tool::host::Hide]) -> Vec<easyhub_tools::orch::agent::HideFailed> {
         Vec::new()
     }
-    async fn reveal_session(&self, _: &str) {}
+    async fn reveal_session(&self, id: &str) {
+        self.world.revealed.lock().unwrap().push(id.to_owned());
+    }
     async fn is_hidden(&self, _: &str) -> bool {
         false
     }
@@ -932,4 +948,99 @@ async fn invalid_unknown_self_duplicate_and_cross_scope_dependencies_fail_closed
     let _ = h.runtime.handle(&json!({ "type": "cancel", "task_id": id_b }), &lead1).await;
     tx_a.send(Ok("done".to_owned())).unwrap();
     assert_eq!(h.board.wait_terminal(&id_a).await.unwrap().status, "completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_open_tag_waits_for_depends_on_and_rejects_invalid_deps_without_side_effects() {
+    let h = build_harness(2);
+    let lead = caller("lead");
+    let (_, tx_reuse_1) = h.world.arm("reuse-w");
+    let (_, tx_dep) = h.world.arm("upstream-w");
+
+    // Wave 1: spawn open worker `reuse-w` and let it complete (session remains open).
+    let r1 = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "reuse-w", "prompt": "turn 1" }), &lead).await;
+    let id1 = expect_task_id(&r1);
+    h.world.wait_started("reuse-w").await;
+    tx_reuse_1.send(Ok("turn 1 ok".to_owned())).unwrap();
+    assert_eq!(h.board.wait_terminal(&id1).await.unwrap().status, "completed");
+    let open_session = h.world.sessions_by_tag.lock().unwrap().get("reuse-w").cloned().expect("open session");
+
+    // Invalid `depends_on` on reused open tag must fail closed BEFORE reveal_session / session mutation.
+    h.world.revealed.lock().unwrap().clear();
+    let bad = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "reuse-w", "prompt": "bad", "depends_on": ["missing-dep"] }), &lead).await;
+    assert!(matches!(&bad, AgentReply::Text(t) if t.contains("unknown dependency")), "{bad:?}");
+    assert!(h.world.revealed.lock().unwrap().is_empty(), "invalid depends_on must not reveal/mutate reused open session");
+
+    // Start another running upstream (`upstream-w`) and reuse `reuse-w` depending on BOTH its tag and task_id.
+    let r_up = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "upstream-w", "prompt": "up" }), &lead).await;
+    let id_up = expect_task_id(&r_up);
+    h.world.wait_started("upstream-w").await;
+
+    let (_, tx_reuse_2) = h.world.arm("reuse-w");
+    let r2 = h
+        .runtime
+        .handle(&json!({ "type": "spawn", "agent": "worker", "tag": "reuse-w", "prompt": "turn 2", "depends_on": ["upstream-w", id_up] }), &lead)
+        .await;
+    let id2 = expect_task_id(&r2);
+    assert!(matches!(&r2, AgentReply::Task { view, .. } if view.status.as_deref() == Some("pending") && view.reused), "{r2:?}");
+    assert_eq!(h.board.get(&id2, &lead.scope).unwrap().meta.session_id.as_deref(), Some(open_session.as_str()));
+
+    // Complete upstream -> reused worker wakes up on the same session and completes turn 2.
+    tx_dep.send(Ok("up ok".to_owned())).unwrap();
+    assert_eq!(h.board.wait_terminal(&id_up).await.unwrap().status, "completed");
+    tx_reuse_2.send(Ok("turn 2 ok".to_owned())).unwrap();
+    assert_eq!(h.board.wait_terminal(&id2).await.unwrap().status, "completed");
+    assert_eq!(h.world.started().iter().filter(|t| t.as_str() == "reuse-w").count(), 2);
+
+    // Unbind `reuse-w` from registry while a reused pending job holds `session_id` on the board,
+    // and verify `agent(type="cancel", tag="reuse-w")` still cancels it cleanly.
+    let (_, tx_up2) = h.world.arm("upstream-2");
+    let r_up2 = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "upstream-2", "prompt": "up2" }), &lead).await;
+    let id_up2 = expect_task_id(&r_up2);
+    h.world.wait_started("upstream-2").await;
+    let r3 = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "reuse-w", "prompt": "turn 3", "depends_on": ["upstream-2"] }), &lead).await;
+    let id3 = expect_task_id(&r3);
+    assert_eq!(h.board.get(&id3, &lead.scope).unwrap().status, "pending");
+    h.world.sessions_by_tag.lock().unwrap().remove("reuse-w");
+
+    let cancelled = h.runtime.handle(&json!({ "type": "cancel", "tag": "reuse-w" }), &lead).await;
+    assert!(matches!(&cancelled, AgentReply::Closed(view) if view.closed), "{cancelled:?}");
+    assert_eq!(h.board.wait_terminal(&id3).await.unwrap().status, "cancelled");
+    tx_up2.send(Ok("up2 ok".to_owned())).unwrap();
+    assert_eq!(h.board.wait_terminal(&id_up2).await.unwrap().status, "completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unnamed_spawns_chain_by_task_id_and_cascaded_failure_preserves_caller_hop() {
+    let h = build_harness(2);
+    let mut lead = caller("lead");
+    lead.hop = 2;
+    let (_, tx_1) = h.world.arm("worker-1");
+    let (_, tx_2) = h.world.arm("worker-2");
+
+    // Spawn unnamed worker-1 (no `tag`), then unnamed worker-2 depending on worker-1's `task_id`.
+    let r1 = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "prompt": "unnamed 1" }), &lead).await;
+    let id1 = expect_task_id(&r1);
+    let r2 = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "prompt": "unnamed 2", "depends_on": [id1] }), &lead).await;
+    let id2 = expect_task_id(&r2);
+    assert!(matches!(&r2, AgentReply::Task { view, .. } if view.status.as_deref() == Some("pending")), "{r2:?}");
+
+    h.world.wait_started("worker-1").await;
+    tx_1.send(Ok("u1 ok".to_owned())).unwrap();
+    h.world.wait_started("worker-2").await;
+    tx_2.send(Ok("u2 ok".to_owned())).unwrap();
+    assert_eq!(h.board.wait_terminal(&id2).await.unwrap().status, "completed");
+
+    // Verify hop preservation on cascaded failure: fail upstream immediately while downstream is pending.
+    let (_, tx_fail) = h.world.arm("hop-a");
+    let ra = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "hop-a", "prompt": "fail me" }), &lead).await;
+    let id_a = expect_task_id(&ra);
+    let rb = h.runtime.handle(&json!({ "type": "spawn", "agent": "worker", "tag": "hop-b", "prompt": "cascade", "depends_on": ["hop-a"] }), &lead).await;
+    let id_b = expect_task_id(&rb);
+    h.world.wait_started("hop-a").await;
+    tx_fail.send(Err("boom".to_owned())).unwrap();
+    assert_eq!(h.board.wait_terminal(&id_a).await.unwrap().status, "failed");
+    assert_eq!(h.board.wait_terminal(&id_b).await.unwrap().status, "failed");
+    h.notices.wait_count(4).await;
+    assert_eq!(h.notices.hop_of(&id_b), Some(2), "cascaded failure notification must preserve caller hop");
 }

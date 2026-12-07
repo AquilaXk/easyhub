@@ -112,6 +112,8 @@ pub struct NewJob {
     /// The directory the work ran in (`task.input.cwd || task.meta.cwd`): its end is a command
     /// boundary for the review (see [`JobBoard::on_command_settled`]).
     pub cwd: Option<String>,
+    /// The bot-chain hop at which completion notifications are delivered.
+    pub hop: u32,
     /// `renderResult`: reads a structured result as its body.
     pub render: Option<RenderFn>,
 }
@@ -215,6 +217,25 @@ struct DepRef {
     task_id: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpstreamOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Withdrawn,
+}
+
+impl UpstreamOutcome {
+    fn from_terminal_status(status: &str) -> Option<Self> {
+        match status {
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CancelState {
     Pending,
@@ -305,6 +326,18 @@ fn matches_scope(task: &Record, scope: &Scope, include_unattributed: bool) -> bo
         return wanted == owner;
     }
     scope.host_pid.is_some() && task.host_pid == scope.host_pid
+}
+
+/// Whether `task` is visible as a dependency target in `scope` (fail-closed across owners:
+/// an attributed scope never matches unattributed tasks or another owner's tasks).
+fn dep_visible_in_scope(task: &Record, scope: &Scope) -> bool {
+    if scope.caller_session_id.is_none() && scope.host_pid.is_none() {
+        return true;
+    }
+    if let Some(wanted) = scope.caller_session_id.as_deref() {
+        return task.notify_session.as_deref() == Some(wanted) || task.session_id.as_deref() == Some(wanted);
+    }
+    scope.host_pid.is_some() && task.session_id.is_none() && task.notify_session.is_none() && task.host_pid == scope.host_pid
 }
 
 /// An active (running or pending) job `session_id` started (its caller, else its owner).
@@ -724,12 +757,13 @@ impl JobBoard {
             }
         }
         let mut pending_deps = Vec::new();
+        let mut seen_pending_ids = HashSet::new();
         for dep in &normalized {
             if self_tag.is_some_and(|tag| tag == dep) {
                 return Err(format!("agent spawn: item \"{dep}\" cannot depend on itself"));
             }
-            let upstream = state.tasks.iter().find(|t| t.task_id == dep.as_str() && matches_scope(t, scope, true)).or_else(|| {
-                state.tasks.iter().rev().find(|t| matches_scope(t, scope, true) && !t.tag_superseded && t.meta.tag.as_deref() == Some(dep.as_str()))
+            let upstream = state.tasks.iter().find(|t| t.task_id == dep.as_str() && dep_visible_in_scope(t, scope)).or_else(|| {
+                state.tasks.iter().rev().find(|t| dep_visible_in_scope(t, scope) && !t.tag_superseded && t.meta.tag.as_deref() == Some(dep.as_str()))
             });
             let Some(upstream) = upstream else {
                 return Err(format!("agent spawn: unknown dependency \"{dep}\""));
@@ -750,11 +784,31 @@ impl JobBoard {
                     {
                         return Err(format!("agent spawn: dependency cycle detected involving \"{tag}\" and \"{dep}\""));
                     }
-                    pending_deps.push(DepRef { key: dep.clone(), task_id: upstream.task_id.clone() });
+                    if seen_pending_ids.insert(upstream.task_id.clone()) {
+                        pending_deps.push(DepRef { key: dep.clone(), task_id: upstream.task_id.clone() });
+                    }
                 }
             }
         }
         Ok((normalized, pending_deps))
+    }
+
+    /// Pre-validates `depends_on` and pending-tag uniqueness against the live board before any
+    /// session/tag mutation runs in `AgentRuntime::spawn`. `JobBoard::register` repeats this
+    /// check atomically under the board mutex.
+    pub fn validate_dependencies(&self, self_tag: Option<&str>, depends_on: &[String], scope: &Scope) -> Result<(), String> {
+        let mut state = self.lock();
+        self.prune(&mut state, &Scope::default(), false);
+        let tag = self_tag.map(js_trim).filter(|t| !t.is_empty());
+        if let Some(tag) = tag
+            && state.tasks.iter().any(|t| t.status == "pending" && dep_visible_in_scope(t, scope) && t.meta.tag.as_deref() == Some(tag))
+        {
+            return Err(format!("agent spawn: tag \"{tag}\" already has a pending spawn"));
+        }
+        if !depends_on.is_empty() {
+            let _ = Self::resolve_dependencies_locked(&state, tag, depends_on, scope)?;
+        }
+        Ok(())
     }
 
     pub fn register(&self, mut job: NewJob) -> Result<String, String> {
@@ -763,10 +817,10 @@ impl JobBoard {
         let session_id = job.owner.caller_session_id.clone().filter(|s| !s.is_empty());
         let notify_session = session_id.clone().or_else(|| job.owner.owner_session_id.clone().filter(|s| !s.is_empty()));
         let host_pid = job.owner.host_pid.filter(|p| *p > 0);
-        let dep_scope = Scope { caller_session_id: session_id.clone(), host_pid };
+        let dep_scope = Scope { caller_session_id: notify_session.clone(), host_pid };
         let self_tag = job.meta.tag.as_deref().map(js_trim).filter(|t| !t.is_empty()).map(str::to_owned);
         if let Some(tag) = self_tag.as_deref()
-            && state.tasks.iter().any(|t| t.status == "pending" && matches_scope(t, &dep_scope, true) && t.meta.tag.as_deref() == Some(tag))
+            && state.tasks.iter().any(|t| t.status == "pending" && dep_visible_in_scope(t, &dep_scope) && t.meta.tag.as_deref() == Some(tag))
         {
             return Err(format!("agent spawn: tag \"{tag}\" already has a pending spawn"));
         }
@@ -804,7 +858,7 @@ impl JobBoard {
             cancel: job.cancel,
             cancel_state: None,
             cancel_timer: None,
-            hop: 0,
+            hop: job.hop,
             appendix: None,
             cwd: job.cwd.filter(|c| !c.is_empty()),
             terminal_reason: None,
@@ -1100,21 +1154,21 @@ impl JobBoard {
     }
 
     /// Updates all `pending` jobs depending on `settled_id`:
-    /// - When `settled_status == "completed"`, removes `settled_id` from each dependent's
-    ///   `pending_deps` and transitions dependents whose dependencies are now all satisfied to `"running"`.
-    /// - When `settled_status` is `"failed"`, `"cancelled"`, or `"withdrawn"`, cascades fail-closed
-    ///   across the transitive closure of pending dependents, returning their cancel hooks to invoke
-    ///   after releasing `state`.
+    /// - [`UpstreamOutcome::Completed`]: removes `settled_id` from each dependent's `pending_deps`
+    ///   and transitions dependents whose dependencies are now all satisfied to `"running"`.
+    /// - [`UpstreamOutcome::Failed`], [`UpstreamOutcome::Cancelled`], or
+    ///   [`UpstreamOutcome::Withdrawn`]: cascades fail-closed across the transitive closure of
+    ///   pending dependents, returning their cancel hooks to invoke after releasing `state`.
     fn settle_dependents_locked(
         &self,
         state: &mut State,
         settled_id: &str,
-        settled_status: &str,
+        outcome: UpstreamOutcome,
         settled_error: Option<&str>,
         notify_cascade: bool,
         effects: &mut Effects,
     ) -> Vec<Arc<dyn Fn() + Send + Sync>> {
-        if settled_status == "completed" {
+        if matches!(outcome, UpstreamOutcome::Completed) {
             for task in state.tasks.iter_mut() {
                 if task.status != "pending" {
                     continue;
@@ -1128,10 +1182,10 @@ impl JobBoard {
             }
             return Vec::new();
         }
-        let mut queue: VecDeque<(String, String, Option<String>)> = VecDeque::new();
-        queue.push_back((settled_id.to_owned(), settled_status.to_owned(), settled_error.map(str::to_owned)));
+        let mut queue: VecDeque<(String, UpstreamOutcome, Option<String>)> = VecDeque::new();
+        queue.push_back((settled_id.to_owned(), outcome, settled_error.map(str::to_owned)));
         let mut cancel_hooks = Vec::new();
-        while let Some((failed_id, cause_status, cause_error)) = queue.pop_front() {
+        while let Some((failed_id, cause, cause_error)) = queue.pop_front() {
             let matching: Vec<(usize, String)> = state
                 .tasks
                 .iter()
@@ -1144,13 +1198,26 @@ impl JobBoard {
                 })
                 .collect();
             for (idx, dep_key) in matching {
-                let (next_status, terminal_reason, error_msg) = if cause_status == "cancelled" {
-                    let detail = cause_error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
-                    ("cancelled", "upstream-dependency-cancelled", format!("upstream dependency \"{dep_key}\" ({failed_id}) was cancelled{detail}"))
-                } else {
-                    let verb = if cause_status == "withdrawn" { "was withdrawn" } else { "failed" };
-                    let detail = cause_error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
-                    ("failed", "upstream-dependency-failed", format!("upstream dependency \"{dep_key}\" ({failed_id}) {verb}{detail}"))
+                let detail = cause_error.as_deref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default();
+                let (next_outcome, next_status, terminal_reason, error_msg) = match cause {
+                    UpstreamOutcome::Cancelled => (
+                        UpstreamOutcome::Cancelled,
+                        "cancelled",
+                        "upstream-dependency-cancelled",
+                        format!("upstream dependency \"{dep_key}\" ({failed_id}) was cancelled{detail}"),
+                    ),
+                    UpstreamOutcome::Withdrawn => (
+                        UpstreamOutcome::Failed,
+                        "failed",
+                        "upstream-dependency-failed",
+                        format!("upstream dependency \"{dep_key}\" ({failed_id}) was withdrawn{detail}"),
+                    ),
+                    UpstreamOutcome::Failed | UpstreamOutcome::Completed => (
+                        UpstreamOutcome::Failed,
+                        "failed",
+                        "upstream-dependency-failed",
+                        format!("upstream dependency \"{dep_key}\" ({failed_id}) failed{detail}"),
+                    ),
                 };
                 state.tasks[idx].pending_deps.clear();
                 if !notify_cascade {
@@ -1172,7 +1239,7 @@ impl JobBoard {
                 if let Some(hook) = state.tasks[idx].cancel.clone() {
                     cancel_hooks.push(hook);
                 }
-                queue.push_back((state.tasks[idx].task_id.clone(), next_status.to_owned(), state.tasks[idx].error.clone()));
+                queue.push_back((state.tasks[idx].task_id.clone(), next_outcome, state.tasks[idx].error.clone()));
             }
         }
         cancel_hooks
@@ -1188,7 +1255,10 @@ impl JobBoard {
                     if self.complete_locked(&mut state.tasks[pos], completion, &mut effects) {
                         let status = state.tasks[pos].status.clone();
                         let error = state.tasks[pos].error.clone();
-                        let hooks = self.settle_dependents_locked(&mut state, task_id, &status, error.as_deref(), true, &mut effects);
+                        let hooks = match UpstreamOutcome::from_terminal_status(&status) {
+                            Some(outcome) => self.settle_dependents_locked(&mut state, task_id, outcome, error.as_deref(), true, &mut effects),
+                            None => Vec::new(),
+                        };
                         (true, hooks)
                     } else {
                         (false, Vec::new())
@@ -1220,7 +1290,7 @@ impl JobBoard {
                 }
             }
             effects.changed.push(task.session_id.unwrap_or_default());
-            self.settle_dependents_locked(&mut state, task_id, "withdrawn", None, true, &mut effects)
+            self.settle_dependents_locked(&mut state, task_id, UpstreamOutcome::Withdrawn, None, true, &mut effects)
         };
         for hook in cascaded_hooks {
             hook();
@@ -1245,7 +1315,10 @@ impl JobBoard {
                 if self.complete_locked(&mut state.tasks[pos], Completion { terminal_reason, ..completion }, &mut effects) {
                     let status = state.tasks[pos].status.clone();
                     let error = state.tasks[pos].error.clone();
-                    self.settle_dependents_locked(&mut state, task_id, &status, error.as_deref(), true, &mut effects)
+                    match UpstreamOutcome::from_terminal_status(&status) {
+                        Some(outcome) => self.settle_dependents_locked(&mut state, task_id, outcome, error.as_deref(), true, &mut effects),
+                        None => Vec::new(),
+                    }
                 } else {
                     Vec::new()
                 }
@@ -1359,11 +1432,20 @@ impl JobBoard {
                 }
                 return Some(AgentTaskCancellation::AlreadySettled { status: state.tasks[pos].status.clone() });
             }
-            let completion =
-                Completion { error: Some(reason.to_owned()), notify: notice == CancelNotice::Now, terminal_reason, ..Completion::new("cancelled") };
+            let was_pending = state.tasks[pos].status == "pending";
+            let notify_now = notice == CancelNotice::Now || (was_pending && notice == CancelNotice::Default && state.tasks[pos].notify_on_cancel);
+            let completion = Completion { error: Some(reason.to_owned()), notify: notify_now, terminal_reason, ..Completion::new("cancelled") };
             state.tasks[pos].pending_deps.clear();
             self.complete_locked(&mut state.tasks[pos], completion, &mut effects);
-            if state.tasks[pos].notify_on_cancel && notice != CancelNotice::Now && state.tasks[pos].cancel_state.is_none() {
+            if was_pending {
+                // A pending wave job never started and can never produce partial output:
+                // settle its cancel notice state immediately without arming a grace timer.
+                state.tasks[pos].cancel_state = Some(match notice {
+                    CancelNotice::Now => CancelState::Delivered,
+                    CancelNotice::Default if state.tasks[pos].notify_on_cancel => CancelState::Delivered,
+                    CancelNotice::Default | CancelNotice::PartialOnly | CancelNotice::Never => CancelState::Silent,
+                });
+            } else if state.tasks[pos].notify_on_cancel && notice != CancelNotice::Now && state.tasks[pos].cancel_state.is_none() {
                 if notice == CancelNotice::Never {
                     state.tasks[pos].cancel_state = Some(CancelState::Silent);
                 } else {
@@ -1379,8 +1461,14 @@ impl JobBoard {
             let hook = state.tasks[pos].cancel.clone();
             let operation = state.tasks[pos].operation.clone();
             let cancelled_error = state.tasks[pos].error.clone();
-            let cascaded_hooks =
-                self.settle_dependents_locked(&mut state, task_id, "cancelled", cancelled_error.as_deref(), notice != CancelNotice::Never, &mut effects);
+            let cascaded_hooks = self.settle_dependents_locked(
+                &mut state,
+                task_id,
+                UpstreamOutcome::Cancelled,
+                cancelled_error.as_deref(),
+                notice != CancelNotice::Never,
+                &mut effects,
+            );
             (hook, operation, cascaded_hooks)
         };
         if let Some(hook) = hook {
@@ -1439,13 +1527,13 @@ impl Tasks for JobBoard {
     fn forget_lost(&self, session_id: &str, tag: &str, owner: &str) {
         JobBoard::forget_lost(self, session_id, tag, owner);
     }
-    fn has_pending_tag(&self, tag: &str, scope: &Scope) -> bool {
-        self.list_jobs(scope).into_iter().any(|t| t.status == "pending" && t.meta.tag.as_deref() == Some(tag))
+    fn validate_dependencies(&self, self_tag: Option<&str>, depends_on: &[String], scope: &Scope) -> Result<(), String> {
+        JobBoard::validate_dependencies(self, self_tag, depends_on, scope)
     }
-    fn active_unbound_tasks_for_tag(&self, tag: &str, scope: &Scope) -> Vec<TaskFacts> {
+    fn active_tasks_for_tag(&self, tag: &str, scope: &Scope) -> Vec<TaskFacts> {
         self.list_jobs(scope)
             .into_iter()
-            .filter(|t| !t.is_terminal() && t.meta.session_id.as_deref().is_none_or(str::is_empty) && t.meta.tag.as_deref() == Some(tag))
+            .filter(|t| !t.is_terminal() && t.meta.tag.as_deref() == Some(tag))
             .map(|t| TaskFacts { task_id: t.task_id, session_id: t.meta.session_id, tag: t.meta.tag })
             .collect()
     }

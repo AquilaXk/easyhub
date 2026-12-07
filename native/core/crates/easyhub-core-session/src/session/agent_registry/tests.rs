@@ -5034,5 +5034,66 @@ async fn owner_close_all_and_teardown_cancel_pending_dependency_wave_jobs() {
     assert_eq!(board.running_count("lead"), 0);
 }
 
+#[test]
+fn job_status_row_renders_pending_dependency_wave_for_fresh_and_reused_sessions() {
+    use super::status_rows::{JobStatus, job_status_row};
+    use easyhub_agent::agent_tool::board::{JobBoard, JobMeta, JobOwner, NewJob};
+    use easyhub_agent::agent_tool::views::WorkerLive;
+
+    struct FixedBoardClock;
+    impl easyhub_agent::env::Clock for FixedBoardClock {
+        fn now_ms(&self) -> i64 {
+            NOW as i64
+        }
+    }
+
+    let board = JobBoard::new(Arc::new(FixedBoardClock), None, None);
+    let owner = JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None };
+    let _up = board
+        .register(NewJob {
+            operation: "spawn".into(),
+            owner: owner.clone(),
+            meta: JobMeta { tag: Some("wave-a".into()), ..JobMeta::default() },
+            ..NewJob::default()
+        })
+        .expect("register wave-a");
+    let fresh_id = board
+        .register(NewJob {
+            operation: "spawn".into(),
+            owner: owner.clone(),
+            meta: JobMeta { tag: Some("wave-b".into()), depends_on: vec!["wave-a".into()], ..JobMeta::default() },
+            ..NewJob::default()
+        })
+        .expect("register fresh pending");
+    let reused_id = board
+        .register(NewJob {
+            operation: "send".into(),
+            owner,
+            meta: JobMeta { tag: Some("wave-c".into()), session_id: Some("sess_idle".into()), depends_on: vec!["wave-a".into()], ..JobMeta::default() },
+            ..NewJob::default()
+        })
+        .expect("register reused pending");
+
+    let fresh_snap = board.get(&fresh_id, &lead("lead")).expect("fresh snap");
+    let fresh_row = job_status_row(&JobStatus { job: &fresh_snap, session: None, live: &WorkerLive::default(), awaiting_user: None, now: NOW as i64 });
+    assert_eq!(fresh_row["status"], json!("pending"));
+    assert_eq!(fresh_row["workerStatus"], json!("pending"));
+    assert_eq!(fresh_row["stage"], json!("waiting-for-dependencies"));
+    assert_eq!(fresh_row["worker_stage"], json!("waiting-for-dependencies"));
+    assert_eq!(fresh_row["depends_on"], json!(["wave-a"]));
+
+    // Reused tag whose existing session is currently `idle` must still show `pending` / `waiting-for-dependencies`.
+    let idle_session = obj(json!({ "id": "sess_idle", "status": "idle", "clientHostPid": PID }));
+    let reused_snap = board.get(&reused_id, &lead("lead")).expect("reused snap");
+    let reused_row =
+        job_status_row(&JobStatus { job: &reused_snap, session: Some(&idle_session), live: &WorkerLive::default(), awaiting_user: None, now: NOW as i64 });
+    assert_eq!(reused_row["status"], json!("pending"));
+    assert_eq!(reused_row["workerStatus"], json!("pending"));
+    assert_eq!(reused_row["stage"], json!("waiting-for-dependencies"));
+    assert_eq!(reused_row["worker_stage"], json!("waiting-for-dependencies"));
+    assert_eq!(reused_row["depends_on"], json!(["wave-a"]));
+    assert_eq!(reused_row["clientHostPid"], json!(PID));
+}
+
 #[path = "release_receipt_tests.rs"]
 mod release_receipt_tests;

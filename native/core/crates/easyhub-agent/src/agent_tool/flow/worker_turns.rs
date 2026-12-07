@@ -220,10 +220,10 @@ fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<
             cancel: None,
             started_at_ms: Some(started_at_ms),
             cwd: None,
+            hop: followup.hop,
             render: None,
         })
         .ok()?;
-    followup.board.set_hop(&id, followup.hop);
     Some(id)
 }
 

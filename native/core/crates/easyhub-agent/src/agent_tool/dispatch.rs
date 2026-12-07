@@ -890,10 +890,10 @@ impl AgentRuntime {
             .await?
         else {
             if !target.starts_with("sess_") {
-                let unbound = self.deps.tasks.active_unbound_tasks_for_tag(&target, &scope);
-                if !unbound.is_empty() || task.as_ref().is_some_and(|t| t.session_id.as_deref().is_none_or(str::is_empty)) {
+                let active = self.deps.tasks.active_tasks_for_tag(&target, &scope);
+                if !active.is_empty() || task.as_ref().is_some_and(|t| t.session_id.as_deref().is_none_or(str::is_empty)) {
                     let mut cancelled_id = task_id_out.clone();
-                    for row in &unbound {
+                    for row in &active {
                         if cancelled_id.is_none() {
                             cancelled_id = Some(row.task_id.clone());
                         }
@@ -904,7 +904,7 @@ impl AgentRuntime {
                         }
                     }
                     if let Some(id) = &task_id_out
-                        && !unbound.iter().any(|row| row.task_id == *id)
+                        && !active.iter().any(|row| row.task_id == *id)
                     {
                         if !keep_row {
                             self.deps.tasks.cancel_owner_close(id, CLOSE_REASON);
@@ -1221,14 +1221,13 @@ impl AgentRuntime {
         // this call instead of failing the background job.
         let (args, route_note) = resolve_requested_model(request_args, self.deps.catalog.as_deref()).await?;
         let tag = clean(args.get("tag"));
-        if !tag.is_empty() {
-            if depends_on.iter().any(|dep| dep == &tag) {
-                return Err(format!("agent spawn: item \"{tag}\" cannot depend on itself"));
-            }
-            if self.deps.tasks.has_pending_tag(&tag, scope) {
-                return Err(format!("agent spawn: tag \"{tag}\" already has a pending spawn"));
-            }
+        if !tag.is_empty() && depends_on.iter().any(|dep| dep == &tag) {
+            return Err(format!("agent spawn: item \"{tag}\" cannot depend on itself"));
         }
+        // Fail closed before `resolve_explicit_tag_spawn` can reveal/adopt/re-route a reused
+        // session or reap a terminal trace / consume a tombstone. `JobBoard::register` repeats
+        // this validation atomically under the board mutex.
+        self.deps.tasks.validate_dependencies((!tag.is_empty()).then_some(tag.as_str()), &depends_on, scope)?;
         let (spawn_args, respawned) = if tag.is_empty() {
             (args, false)
         } else {

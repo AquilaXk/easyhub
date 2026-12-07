@@ -265,6 +265,9 @@ pub fn job_status_row(input: &JobStatus<'_>) -> Map<String, Value> {
     row.insert("fast".into(), meta.fast.map_or(Value::Null, Value::Bool));
     row.insert("startedAt".into(), json!(iso_from_ms(job.started_ms)));
     row.insert("finishedAt".into(), job.finished_ms.map_or(Value::Null, |ms| json!(iso_from_ms(ms))));
+    if !meta.depends_on.is_empty() {
+        row.insert("depends_on".into(), json!(meta.depends_on));
+    }
     row.insert("error".into(), present(&job.error));
     // A finished job is frozen history: its own status, never the live session's.
     if is_terminal(&job.status) {
@@ -272,6 +275,14 @@ pub fn job_status_row(input: &JobStatus<'_>) -> Map<String, Value> {
         row.insert("workerStatus".into(), json!(progress.worker_stage));
         row.insert("stage".into(), json!(progress.worker_stage));
         row.insert("clientHostPid".into(), Value::Null);
+        put_progress(&mut row, &progress);
+        return row;
+    }
+    if job.status == "pending" {
+        let progress = Progress { worker_stage: "waiting-for-dependencies".to_owned(), ..Progress::default() };
+        row.insert("workerStatus".into(), json!("pending"));
+        row.insert("stage".into(), json!("waiting-for-dependencies"));
+        row.insert("clientHostPid".into(), input.session.map_or(Value::Null, |s| or_null(s, "clientHostPid")));
         put_progress(&mut row, &progress);
         return row;
     }

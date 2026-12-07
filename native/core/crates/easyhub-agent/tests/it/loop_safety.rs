@@ -670,6 +670,65 @@ async fn agent_batch_reorders_reversed_dag_spawns_and_allows_cross_turn_depends_
 }
 
 #[tokio::test]
+async fn agent_batch_aborts_downstream_spawns_fail_closed_when_intra_batch_upstream_fails_or_hits_budget() {
+    // 1. Intra-batch upstream failure (`wave-a` fails) cascades fail-closed across reversed `wave-c -> wave-b -> wave-a`
+    //    so neither `wave-b` nor `wave-c` executes.
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let log = order.clone();
+    let agent_tool = CountingTool::arc("agent", false, runs.clone(), move |args, _| {
+        let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        log.lock().unwrap().push(tag.clone());
+        if tag == "wave-a" {
+            Err(ToolError::new(ToolErrorCode::Internal { incident_id: "test".into() }, "upstream spawn failed"))
+        } else {
+            tool_ok(&format!("spawned {tag}"))
+        }
+    });
+
+    let h_fail = Harness::new(vec![
+        turn(vec![
+            call("c0", "agent", json!({ "type": "spawn", "tag": "wave-c", "depends_on": ["wave-b"] })),
+            call("c1", "agent", json!({ "type": "spawn", "tag": "wave-b", "depends_on": ["wave-a"] })),
+            call("c2", "agent", json!({ "type": "spawn", "tag": "wave-a" })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("Handled batch failure."), done(StopReason::EndTurn)]),
+    ]);
+    let out_fail = finish(h_fail.run(config(), vec![agent_tool], vec![AgentMessage::user("cascade fail")])).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "only wave-a may execute when it fails");
+    assert_eq!(*order.lock().unwrap(), vec!["wave-a"]);
+    for id in ["c0", "c1"] {
+        let msg = out_fail.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert_eq!(msg.tool_kind, Some(ToolKind::Error), "{id}");
+        assert!(msg.text().contains("[agent-batch-dag]"), "{id}: {}", msg.text());
+    }
+
+    // 2. Budget cap (`max_tool_calls = 2`) cuts off later-emitted upstream `wave-a` (index 2):
+    //    reversed dependents `wave-c` (index 0) and `wave-b` (index 1) must abort fail-closed without executing.
+    let cap_runs = Arc::new(AtomicUsize::new(0));
+    let cap_tool = CountingTool::arc("agent", false, cap_runs.clone(), |_, _| tool_ok("spawned"));
+    let mut cfg = config();
+    cfg.limits = Some(TurnLimits { max_tool_calls: Some(2), ..TurnLimits::default() });
+    let h_cap = Harness::new(vec![
+        turn(vec![
+            call("b0", "agent", json!({ "type": "spawn", "tag": "wave-c", "depends_on": ["wave-b"] })),
+            call("b1", "agent", json!({ "type": "spawn", "tag": "wave-b", "depends_on": ["wave-a"] })),
+            call("b2", "agent", json!({ "type": "spawn", "tag": "wave-a" })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("Budget reached."), done(StopReason::EndTurn)]),
+    ]);
+    let out_cap = finish(h_cap.run(cfg, vec![cap_tool], vec![AgentMessage::user("budget cap")])).await;
+    assert_eq!(cap_runs.load(Ordering::SeqCst), 0, "dependents must not execute when upstream is refused by tool budget");
+    for id in ["b0", "b1"] {
+        let msg = out_cap.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert_eq!(msg.tool_kind, Some(ToolKind::Error), "{id}");
+        assert!(msg.text().contains("[agent-batch-dag]"), "{id}: {}", msg.text());
+    }
+}
+
+#[tokio::test]
 async fn recorded_shell_command_preserves_head_and_tail_for_large_test_output() {
     let shell_runs = Arc::new(AtomicUsize::new(0));
     let huge_output = format!("HEAD-BANNER\n{}\ntest result: ok. 9 passed; 0 failed; 0 ignored\n", "log line padding\n".repeat(5000));

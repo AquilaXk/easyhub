@@ -573,13 +573,15 @@ pub trait Tasks: Send + Sync {
     /// The agent `session_id` was closed or is gone (`lostResults.delete(sessionId)`): no result is lost by it or to it
     /// any more, nor by `owner`'s `tag` (either may be empty).
     fn forget_lost(&self, _session_id: &str, _tag: &str, _owner: &str) {}
-    /// Whether `tag` currently has a dependency-waiting (`pending`) job in `scope`.
-    fn has_pending_tag(&self, _tag: &str, _scope: &Scope) -> bool {
-        false
+    /// Pre-validates `depends_on` and pending-tag uniqueness against the live board before any
+    /// session/tag mutation runs in `AgentRuntime::spawn`.
+    fn validate_dependencies(&self, _self_tag: Option<&str>, _depends_on: &[String], _scope: &Scope) -> Result<(), String> {
+        Ok(())
     }
-    /// Active (non-terminal) tasks matching `tag` in `scope` that do not yet have a bound worker session,
-    /// so `agent(type="cancel"|"close", tag=...)` can cancel pending or still-spawning jobs cleanly.
-    fn active_unbound_tasks_for_tag(&self, _tag: &str, _scope: &Scope) -> Vec<TaskFacts> {
+    /// Active (non-terminal) tasks matching `tag` in `scope`, used when `registry.resolve_tag`
+    /// found no live session so `agent(type="cancel"|"close", tag=...)` cancels pending or
+    /// unbound wave jobs cleanly.
+    fn active_tasks_for_tag(&self, _tag: &str, _scope: &Scope) -> Vec<TaskFacts> {
         Vec::new()
     }
 }

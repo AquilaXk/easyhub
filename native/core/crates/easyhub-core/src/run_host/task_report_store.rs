@@ -92,7 +92,10 @@ impl AgentRegistry for DaemonReportAgents {
         self.board
             .list_jobs(&Scope::default())
             .into_iter()
-            .map(|job| AgentTask { task_id: job.task_id, session_id: job.meta.session_id.filter(|id| !id.is_empty()), running: job.status == "running" })
+            .map(|job| {
+                let running = !job.is_terminal();
+                AgentTask { task_id: job.task_id, session_id: job.meta.session_id.filter(|id| !id.is_empty()), running }
+            })
             .collect()
     }
 
