@@ -145,6 +145,10 @@ impl LegLink {
         *self.slot() = out;
     }
 
+    fn current_tx(&self) -> Option<mpsc::Sender<Outgoing>> {
+        self.slot().clone()
+    }
+
     /// Queues one envelope; false when no leg is open or its queue is full.
     pub fn send(&self, envelope: &Value) -> bool {
         self.send_out(Outgoing::Text(envelope.to_string()))
@@ -542,8 +546,7 @@ impl Inner {
 
     /// The leg's form of a sealed frame: binary relay frames when the relay takes them, otherwise JSON text frames, which carry
     /// `droppable: true` only when it is (Node's `...(droppable ? { droppable: true } : {})`, remote-relay-delivery.ts).
-    fn outgoing(&self, client_id: &str, sealed: Sealed, droppable: bool) -> Outgoing {
-        let binary_frames = self.state().caps.binary_frames();
+    fn outgoing_with(binary_frames: bool, client_id: &str, sealed: Sealed, droppable: bool) -> Outgoing {
         let text_frame = |mut frame: Value| {
             if droppable {
                 frame["droppable"] = json!(true);
@@ -561,6 +564,10 @@ impl Inner {
                 }
             },
         }
+    }
+
+    fn outgoing(&self, client_id: &str, sealed: Sealed, droppable: bool) -> Outgoing {
+        Self::outgoing_with(self.state().caps.binary_frames(), client_id, sealed, droppable)
     }
 
     /// The write gate of the live view's writes to `peer_id` on its transport session.
@@ -717,10 +724,10 @@ impl Inner {
         self.gate.acquire().await.unwrap_or_else(|_| unreachable!("the gate is never closed"))
     }
 
-    /// Runs `job` on the durability lane (the secret files and the roster live there).
+    /// Runs `job` on the durability lane (the secret files and the roster live there), waiting for
+    /// lane room under transient contention and failing closed if the lane cannot admit the job.
     async fn durable<R: Send + 'static>(&self, job: impl FnOnce(&InLane<DurabilityIo>) -> R + Send + 'static) -> Result<R, RemoteError> {
-        let handle = self.cfg.durability.submit(&CancellationToken::new(), job).map_err(|_| RemoteError::Failed("The durability lane is full.".into()))?;
-        handle.await.map_err(|_| RemoteError::Failed("The durability lane dropped the job.".into()))
+        self.durable_wait(&CancellationToken::new(), job).await
     }
 
     /// Like [`Self::durable`], waiting for lane room under transient contention and failing closed
@@ -739,12 +746,12 @@ impl Inner {
         handle.await.map_err(|_| RemoteError::Failed("The durability lane dropped the job.".into()))
     }
 
-    async fn roster(&self) -> Result<Arc<Mutex<Roster>>, RemoteError> {
+    async fn roster_with(&self, cancel: &CancellationToken) -> Result<Arc<Mutex<Roster>>, RemoteError> {
         self.roster
             .get_or_try_init(|| async {
                 let dir = self.cfg.dir.clone();
                 let loaded = self
-                    .durable(move |lane| {
+                    .durable_wait(cancel, move |lane| {
                         let mut roster = Roster::load(lane, &dir)?;
                         // The desktop's old pending revokes join the owed access, once (the file is renamed to `.folded`).
                         // `dir` is `<data dir>/remote` (compose_flip.rs: `b.data_dir.join("remote")`); the record is under `<data dir>/desktop`.
@@ -760,20 +767,22 @@ impl Inner {
             .cloned()
     }
 
+    async fn roster(&self) -> Result<Arc<Mutex<Roster>>, RemoteError> {
+        self.roster_with(&CancellationToken::new()).await
+    }
+
     /// Runs a roster mutation on the durability lane.
     async fn with_roster<R: Send + 'static>(&self, job: impl FnOnce(&mut Roster, &InLane<DurabilityIo>) -> R + Send + 'static) -> Result<R, RemoteError> {
         let roster = self.roster().await?;
         self.durable(move |lane| job(&mut lock(&roster), lane)).await
     }
 
-    /// Publishes the whole `remote` section from the current state and `snap`.
-    fn publish_section(&self, snap: &SettingsSnapshot) {
-        let (running, connected, claims, live, online) = {
-            let state = self.state();
-            let now = now_ms();
-            let claims: Vec<Value> = state.pending_claims.values().filter(|p| p.request.expires_at > now).map(|p| claim_value(&p.request)).collect();
-            (state.live.is_some(), state.connected && state.listed, claims, state.live.clone(), state.online.clone())
-        };
+    /// Publishes the whole `remote` section from `state` and `snap` while holding `state`, so
+    /// concurrent leg close/open transitions can never publish section snapshots out of order.
+    fn publish_section_locked(&self, state: &State, snap: &SettingsSnapshot) {
+        let now = now_ms();
+        let claims: Vec<Value> = state.pending_claims.values().filter(|p| p.request.expires_at > now).map(|p| claim_value(&p.request)).collect();
+        let (running, connected, live, online) = (state.live.is_some(), state.connected && state.listed, state.live.as_deref(), &state.online);
         let (clients, controller_keys, owed_keys) = match self.roster.get() {
             Some(roster) => {
                 let roster = lock(roster);
@@ -782,9 +791,9 @@ impl Inner {
             }
             None => (Vec::new(), Vec::new(), OwedAccess { keys: Vec::new(), unknown: 0 }),
         };
-        let info = self.info(&snap.view, running, connected, live.as_deref(), &clients);
+        let info = self.info(&snap.view, running, connected, live, &clients);
         let settings_value = serde_json::to_value(&snap.view).unwrap_or(Value::Null);
-        let push_registered = self.native_push_clients();
+        let push_registered = Self::native_push_clients_locked(state);
         self.cfg.section.update(|value| {
             value.push_registered = push_registered;
             value.info = info;
@@ -795,6 +804,12 @@ impl Inner {
             value.owed_keys = owed_keys;
             value.disabled = snap.disabled;
         });
+    }
+
+    /// Publishes the whole `remote` section from the current state and `snap`.
+    fn publish_section(&self, snap: &SettingsSnapshot) {
+        let state = self.state();
+        self.publish_section_locked(&state, snap);
     }
 
     /// Publishes the whole `remote` section from the current state, reading settings on the durability lane.
@@ -810,9 +825,8 @@ impl Inner {
     }
 
     /// The clients with a native push registration, sorted.
-    fn native_push_clients(&self) -> Vec<String> {
-        let store = self.state().native.clone();
-        let mut ids: Vec<String> = store.map(|store| lock(&store).list().iter().map(|row| row.client_id.clone()).collect()).unwrap_or_default();
+    fn native_push_clients_locked(state: &State) -> Vec<String> {
+        let mut ids: Vec<String> = state.native.as_ref().map(|store| lock(store).list().iter().map(|row| row.client_id.clone()).collect()).unwrap_or_default();
         ids.sort();
         ids.dedup();
         ids
@@ -1193,6 +1207,8 @@ impl RemoteRuntime {
             }
             self.inner.link_up.send_replace(false);
             self.inner.cfg.link.set(None);
+            self.inner.media_lane.destroy_all();
+            self.inner.bridge.close_all();
             (live, state.table.close_all(), std::mem::take(&mut state.pending_claims))
         };
         for prompt in prompts.into_values() {
@@ -1201,7 +1217,6 @@ impl RemoteRuntime {
         if let Some(live) = live {
             live.controls.reject_all(&ControlError::Failed("Relay client is closed.".into()));
         }
-        self.inner.bridge.close_all();
         for (peer, generation) in peers {
             self.inner.cfg.registry.detach_peer_in(generation, &peer);
         }
@@ -1525,7 +1540,12 @@ impl RemoteRuntime {
             // the device's first connection is not refused as unpaired.
             let _ = self.inner.with_roster(move |roster, lane| roster.repaired(lane, &client)).await;
         }
-        self.inner.cfg.link.send(&answer);
+        if let Some(live) = &live {
+            let state = self.inner.state();
+            if is_current_leg(&state, live) {
+                self.inner.cfg.link.send(&answer);
+            }
+        }
         self.inner.refresh().await;
         Ok(true)
     }
@@ -1903,6 +1923,7 @@ impl RemoteRuntime {
         let name = easyhub_js::slice_utf16(&snap.view.name, HOST_NAME_MAX);
         let version = self.inner.cfg.app_version.as_ref().map(|(v, r)| (v.as_str(), r.as_deref()));
         let now = now_ms();
+        let connection = live.cancel.child_token();
         {
             let mut state = self.inner.state();
             if !is_current_leg(&state, live) {
@@ -1916,17 +1937,15 @@ impl RemoteRuntime {
             if let Some(web) = state.web.as_mut() {
                 web.reset();
             }
+            *lock(&live.connection) = connection.clone();
             self.inner.link_up.send_replace(true);
             for frame in open_envelopes(&name, version, &live.pairing_token) {
                 self.inner.cfg.link.send(&frame);
             }
             // A fresh leg holds no code of ours: ask for a new one if the screen is open.
             self.inner.pair_effects_call_locked(&mut state, |code, fx| code.on_connected(fx, &name, now));
+            self.inner.publish_section_locked(&state, &snap);
         }
-        if live.cancel.is_cancelled() {
-            return;
-        }
-        self.inner.publish_section(&snap);
         let runtime = self.clone();
         let cancel = live.cancel.clone();
         // The receive loop must remain free to settle these requests. Draining already lists when there
@@ -1943,8 +1962,7 @@ impl RemoteRuntime {
         });
         // An exchange the relay leaves unanswered holds the drain no longer than this connection; what is still queued is the
         // next open's.
-        let (runtime, connection, leg) = (self.clone(), live.cancel.child_token(), live.clone());
-        *lock(&live.connection) = connection.clone();
+        let (runtime, leg) = (self.clone(), live.clone());
         tokio::spawn(async move {
             tokio::select! {
                 biased;
@@ -1983,10 +2001,13 @@ impl RemoteRuntime {
             state.listed = false;
             state.online.clear();
             self.inner.link_up.send_replace(false);
-            state.table.close_all()
+            self.inner.media_lane.destroy_all();
+            let peers = state.table.close_all();
+            for (peer, generation) in &peers {
+                self.inner.bridge.close_peer(peer, *generation);
+            }
+            peers
         };
-        self.inner.media_lane.destroy_all();
-        self.inner.bridge.close_all();
         for (peer, generation) in peers {
             self.inner.cfg.registry.detach_peer_in(generation, &peer);
         }
@@ -2075,11 +2096,17 @@ impl RemoteRuntime {
             Inbound::FrameTooLarge(envelope) => self.on_frame_too_large(live, &envelope).await,
             Inbound::NativePushResult(result) => {
                 if let Some(token) = invalid_token_of(&result).map(str::to_owned) {
-                    let store = lock(&self.inner.state).native.clone();
+                    let store = {
+                        let state = self.inner.state();
+                        if !is_current_leg(&state, live) {
+                            return;
+                        }
+                        state.native.clone()
+                    };
                     if let Some(store) = store {
                         // A lane that refuses the job leaves the dead token in place; the next
                         // refusal from the push service names it again.
-                        let _ = self.inner.durable(move |lane| lock(&store).remove_token(lane, &token)).await;
+                        let _ = self.inner.durable_wait(&live.cancel, move |lane| lock(&store).remove_token(lane, &token)).await;
                     }
                 }
             }
@@ -2096,7 +2123,7 @@ impl RemoteRuntime {
             }
             // Media and the phone ICE are served by their own modules over the same leg; the
             // envelopes are theirs. A Web Push result only feeds diagnostics, which are not shown.
-            Inbound::Media(envelope) => self.on_media(&envelope),
+            Inbound::Media(envelope) => self.on_media(live, &envelope),
             Inbound::WebPushResult(_) | Inbound::Ignored => {}
         }
     }
@@ -2133,11 +2160,17 @@ impl RemoteRuntime {
     }
 
     /// A `media-*` envelope of the relay's HTTP media lane.
-    fn on_media(&self, envelope: &Value) {
+    fn on_media(&self, live: &Arc<Live>, envelope: &Value) {
         use crate::media::{MediaCommand, MediaSession};
         match crate::media::route_media_envelope(envelope) {
             MediaCommand::Serve(request) => {
-                let grant = self.inner.state().table.media_grant(&request.sid);
+                let grant = {
+                    let state = self.inner.state();
+                    if !is_current_leg(&state, live) {
+                        return;
+                    }
+                    state.table.media_grant(&request.sid)
+                };
                 let session = match grant {
                     Some(grant) => MediaSession { media_key: grant.key, device: grant.device, revocation: grant.revocation },
                     None => MediaSession { media_key: None, device: None, revocation: Default::default() },
@@ -2145,17 +2178,52 @@ impl RemoteRuntime {
                 let inner = self.inner.clone();
                 tokio::spawn(async move { inner.media_lane.serve(request, session).await });
             }
-            MediaCommand::Abort(id) => self.inner.media_lane.abort(&id),
-            MediaCommand::Pause { id, paused } => self.inner.media_lane.set_paused(&id, paused),
+            MediaCommand::Abort(id) => {
+                let state = self.inner.state();
+                if is_current_leg(&state, live) {
+                    self.inner.media_lane.abort(&id);
+                }
+            }
+            MediaCommand::Pause { id, paused } => {
+                let state = self.inner.state();
+                if is_current_leg(&state, live) {
+                    self.inner.media_lane.set_paused(&id, paused);
+                }
+            }
             MediaCommand::Ignored => {}
         }
     }
 
     async fn on_client_open(&self, live: &Arc<Live>, client_id: &str, credential_id: &str) {
-        let roster = self.inner.roster().await.ok();
+        let roster = self.inner.roster_with(&live.cancel).await;
         if live.cancel.is_cancelled() {
             return;
         }
+        let roster = match roster {
+            Ok(roster) => roster,
+            Err(_) => {
+                // Fail closed when the revocation roster cannot be read: never admit or challenge
+                // a client whose revocation status cannot be verified.
+                let reason = if credential_id.is_empty() { UNPAIRED_CLOSE } else { "remote roster unavailable" };
+                let retired = {
+                    let mut state = self.inner.state();
+                    if !is_current_leg(&state, live) {
+                        return;
+                    }
+                    let retired = state.table.generation_of(client_id);
+                    if let Some(generation) = retired {
+                        state.table.close_in(client_id, generation);
+                        self.inner.bridge.close_peer(client_id, generation);
+                    }
+                    self.inner.cfg.link.send(&json!({ "type": "close-client", "clientId": client_id, "reason": reason }));
+                    retired
+                };
+                if let Some(generation) = retired {
+                    self.inner.cfg.registry.detach_peer_in(generation, client_id);
+                }
+                return;
+            }
+        };
         // A repeated open of one id retires the first: its bridged socket and registry peer would otherwise keep running beside the new
         // client (the table ends the first's transport session itself).
         let (text, challenge, retired, generation) = {
@@ -2185,7 +2253,7 @@ impl RemoteRuntime {
         // Every pairing shares the E2EE secret, so the device is the credential the relay names: none (no relay admits a phone
         // without one) or one whose unpair is recorded is refused here, whatever the relay did with the unpair. Read once the open
         // is in the table: an unpair recorded after this read finds the client there and closes it.
-        let unpaired = credential_id.is_empty() || roster.is_some_and(|roster| lock(&roster).pending().iter().any(|id| id == credential_id));
+        let unpaired = credential_id.is_empty() || lock(&roster).pending().iter().any(|id| id == credential_id);
         if unpaired {
             return self.close_client(client_id, generation, UNPAIRED_CLOSE);
         }
@@ -2240,7 +2308,14 @@ impl RemoteRuntime {
     async fn on_frame(&self, live: &Arc<Live>, client_id: &str, payload: Payload) {
         // Only a pending handshake frame embeds `hostName` in `e2ee-ready`; established frames
         // decrypt in memory without touching the durability lane.
-        let host = if self.inner.state().table.is_pending(client_id) {
+        let pending = {
+            let state = self.inner.state();
+            if !is_current_leg(&state, live) {
+                return;
+            }
+            state.table.is_pending(client_id)
+        };
+        let host = if pending {
             let snap = match self.inner.settings_snapshot_checked_with(&live.cancel).await {
                 Ok(snap) => snap,
                 Err(_) => {
@@ -2256,20 +2331,25 @@ impl RemoteRuntime {
         };
         let routing = Map::new();
         // The open this frame is for is fixed with the frame: everything done for it below belongs to that open.
-        let (received, generation) = {
+        let (received, generation, leg_tx, binary_frames) = {
             let mut state = self.inner.state();
             if !is_current_leg(&state, live) {
                 return;
             }
             let received = state.table.receive(&live.identity, client_id, &payload, &ReadyContext { host_name: &host, routing: &routing });
-            (received, state.table.generation_of(client_id))
+            (received, state.table.generation_of(client_id), self.inner.cfg.link.current_tx(), state.caps.binary_frames())
         };
         let Some(generation) = generation else { return };
         match received {
             Received::Dropped => {}
             Received::Ready(frames) => {
-                for sealed in frames {
-                    self.inner.write_sealed(client_id, sealed, false).await;
+                if let Some(tx) = leg_tx {
+                    for sealed in frames {
+                        let out = Inner::outgoing_with(binary_frames, client_id, sealed, false);
+                        if tx.send(out).await.is_err() {
+                            return;
+                        }
+                    }
                 }
                 self.attach_and_open(client_id, generation).await;
             }

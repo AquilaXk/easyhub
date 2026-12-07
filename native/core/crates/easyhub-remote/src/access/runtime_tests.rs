@@ -815,3 +815,207 @@ async fn stale_leg_on_lost_and_on_client_open_do_not_affect_rotated_leg() {
     assert!(rx2.try_recv().is_err(), "stale leg must not send challenge onto active leg's link");
     runtime.close().await;
 }
+
+/// If `roster()` fails to load (e.g. durability lane refuses jobs), `on_client_open` must fail
+/// closed instead of admitting a revoked credential or sending an E2EE challenge.
+#[tokio::test]
+async fn on_client_open_fails_closed_when_roster_load_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let durability = easyhub_rt::testing::tokens().durability_io;
+    let seed_dir = dir.path().to_path_buf();
+    durability
+        .submit(&CancellationToken::new(), move |lane| {
+            let mut seed = Roster::load(lane, &seed_dir).unwrap();
+            seed.queue_revoke(lane, CRED).unwrap();
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let link = LegLink::default();
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned()))),
+            link: link.clone(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+    let cancel = CancellationToken::new();
+    let live = Arc::new(Live {
+        identity: Arc::new(ServerIdentity::generate()),
+        pairing_token: "tok-live".into(),
+        device: DeviceIdentity { device_id: "dev-live".into(), device_secret: "sec-live".into() },
+        controls: Arc::new(ControlRequests::default()),
+        cancel: cancel.clone(),
+        connection: Mutex::new(cancel.child_token()),
+    });
+    let (tx, mut rx) = mpsc::channel(16);
+    {
+        let mut state = runtime.inner.state();
+        state.live = Some(live.clone());
+        state.connected = true;
+        link.set(Some(tx));
+    }
+
+    let recv_json = |rx: &mut mpsc::Receiver<Outgoing>| -> Value {
+        let Outgoing::Text(text) = rx.try_recv().expect("expected outgoing text frame") else {
+            panic!("expected text frame");
+        };
+        serde_json::from_str(&text).unwrap()
+    };
+
+    {
+        let _refuse = easyhub_rt::testing::refuse_jobs_on_this_thread();
+        runtime.on_client_open(&live, "revoked-phone", CRED).await;
+        assert!(runtime.inner.state().table.generation_of("revoked-phone").is_none(), "client must not open when roster cannot be read");
+        let closed = recv_json(&mut rx);
+        assert_eq!(closed["type"], "close-client");
+        assert_eq!(closed["clientId"], "revoked-phone");
+        assert_eq!(closed["reason"], "remote roster unavailable");
+        assert!(rx.try_recv().is_err(), "no E2EE challenge may be sent on fail-closed refusal");
+
+        runtime.on_client_open(&live, "anon-phone", "").await;
+        let closed_anon = recv_json(&mut rx);
+        assert_eq!(closed_anon["type"], "close-client");
+        assert_eq!(closed_anon["clientId"], "anon-phone");
+        assert_eq!(closed_anon["reason"], UNPAIRED_CLOSE);
+    }
+
+    // Once the durability lane recovers, the roster loads and rejects the revoked credential as unpaired.
+    runtime.on_client_open(&live, "revoked-phone-2", CRED).await;
+    assert!(runtime.inner.state().table.generation_of("revoked-phone-2").is_none());
+    let closed_revoked = recv_json(&mut rx);
+    assert_eq!(closed_revoked["type"], "close-client");
+    assert_eq!(closed_revoked["clientId"], "revoked-phone-2");
+    assert_eq!(closed_revoked["reason"], UNPAIRED_CLOSE);
+    runtime.close().await;
+}
+
+/// Stale leg `Inbound::NativePushResult` and `Inbound::Media` events arriving after rotation must
+/// not remove tokens from the active leg's native push store or emit media responses on its link.
+#[tokio::test]
+async fn stale_leg_inbound_media_and_native_push_cannot_affect_rotated_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let durability = easyhub_rt::testing::tokens().durability_io;
+    let token = "ab".repeat(32);
+    let phone_key = generate_claim_key_pair().public_key;
+    let seed_dir = dir.path().to_path_buf();
+    let seed_token = token.clone();
+    let store = durability
+        .submit(&CancellationToken::new(), move |lane| {
+            let mut store = NativePushStore::load(lane, &seed_dir).unwrap();
+            store
+                .register(
+                    lane,
+                    &NativePushInput {
+                        client_id: CRED,
+                        platform: &json!("apns"),
+                        token: &json!(seed_token),
+                        public_key: &json!(phone_key),
+                        sandbox: Some(&json!(false)),
+                    },
+                    1,
+                )
+                .unwrap();
+            store
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let store = Arc::new(Mutex::new(store));
+
+    let link = LegLink::default();
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned()))),
+            link: link.clone(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+
+    let make_live = |id: &str| {
+        let cancel = CancellationToken::new();
+        Arc::new(Live {
+            identity: Arc::new(ServerIdentity::generate()),
+            pairing_token: format!("tok-{id}"),
+            device: DeviceIdentity { device_id: id.into(), device_secret: format!("sec-{id}") },
+            controls: Arc::new(ControlRequests::default()),
+            cancel: cancel.clone(),
+            connection: Mutex::new(cancel.child_token()),
+        })
+    };
+    let stale = make_live("dev-old");
+    let current = make_live("dev-new");
+    let (tx2, mut rx2) = mpsc::channel(16);
+    {
+        let mut state = runtime.inner.state();
+        state.live = Some(current);
+        state.connected = true;
+        state.native = Some(store.clone());
+        link.set(Some(tx2));
+    }
+
+    runtime.on_inbound(&stale, Inbound::NativePushResult(json!({ "type": "native-push-result", "ok": false, "invalidToken": true, "token": token }))).await;
+    assert_eq!(lock(&store).list().len(), 1, "stale leg NativePushResult must not mutate active leg's NativePushStore");
+
+    runtime
+        .on_inbound(&stale, Inbound::Media(json!({ "type": "media-request", "id": "m1", "kind": "gallery", "assetId": "a1", "variant": "full", "sid": "s1" })))
+        .await;
+    tokio::task::yield_now().await;
+    assert!(rx2.try_recv().is_err(), "stale leg media-request must not emit responses onto active leg's link");
+    runtime.close().await;
+}
+
+/// Control boundaries (`prepare` and `revoke_client` while disabled) wait on transient
+/// `DurabilityIo` saturation via `submit_wait` rather than failing spuriously with `LaneFull`.
+#[tokio::test]
+async fn control_boundaries_wait_under_transient_durability_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    easyhub_testkit::write(dir.path().join("settings.json"), r#"{"enabled":false}"#);
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability: easyhub_rt::testing::tokens().durability_io,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned())).with_migrated_activation(true)),
+            link: LegLink::default(),
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+
+    let held = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::DurabilityIo);
+    let mut prep = Box::pin(runtime.prepare());
+    assert!(futures::poll!(prep.as_mut()).is_pending(), "prepare() must wait when durability lane is saturated");
+    drop(held);
+    prep.await.unwrap();
+
+    let held = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::DurabilityIo);
+    let mut revoke = Box::pin(runtime.revoke_client(CRED));
+    assert!(futures::poll!(revoke.as_mut()).is_pending(), "revoke_client() must wait when durability lane is saturated");
+    drop(held);
+    revoke.await.unwrap();
+    let roster = runtime.inner.roster().await.unwrap();
+    assert!(lock(&roster).pending().iter().any(|id| id == CRED), "revocation queued after contention clears");
+    runtime.close().await;
+}

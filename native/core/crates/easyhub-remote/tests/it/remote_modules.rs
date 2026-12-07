@@ -1030,4 +1030,22 @@ async fn ensure_takes_hold_synchronously_before_release_even_when_durability_lan
         ["pair-code-request", "pair-code-clear"],
         "completing startup after release must not create a stale hold or second pair-code-request"
     );
+
+    // `renew` must also execute synchronously ahead of `release` while `DurabilityIo` is held full.
+    let owner2 = owner_of(2);
+    rt.pair_code_after("ensure", Some(owner2.clone()), async { Ok(()) }).await.unwrap();
+    seen.lock().unwrap().sent.clear();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    let held2 = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::DurabilityIo);
+    let mut renew = Box::pin(rt.pair_code_after("renew", Some(owner2.clone()), startup_of(rx2)));
+    assert!(futures::poll!(renew.as_mut()).is_pending(), "renew startup is suspended");
+    assert_eq!(frames(&seen), ["pair-code-request"], "renew must run synchronously before any await");
+    rt.pair_code_after("release", Some(owner2.clone()), async { Err(easyhub_remote::access::runtime::RemoteError::Failed("startup ran".into())) })
+        .await
+        .unwrap();
+    assert_eq!(frames(&seen), ["pair-code-request", "pair-code-clear"]);
+    drop(held2);
+    tx2.send(Ok(())).unwrap();
+    renew.await.unwrap();
+    assert_eq!(frames(&seen), ["pair-code-request", "pair-code-clear"], "completing renew after release must not send another request");
 }
