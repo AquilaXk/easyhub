@@ -174,7 +174,8 @@ test('clippy and the plain compile run where the archive is built; doctests only
   const withDoc = { packages: [...metadata.packages, crate('easyhub-core-api', ['alpha'])] };
   const lint = (result) => JSON.parse(result.lint_matrix).include.map((entry) => entry.os);
   assert.deepEqual(lint(select(['native/core/crates/delta/src/lib.rs'], { metadata: withDoc })), ['linux']);
-  assert.deepEqual(lint(select([], { all: true, metadata: withDoc })), ['linux', 'macos', 'windows']);
+  // macOS lint runs in its own paced job (`core-lint-macos`), not inside Wave-1 `core-lint`
+  assert.deepEqual(lint(select([], { all: true, metadata: withDoc })), ['linux', 'windows']);
   assert.deepEqual(lint(select(['docs/notes.md'], { metadata: withDoc })), []);
   assert.deepEqual(
     JSON.parse(select(['native/core/crates/delta/src/lib.rs'], { metadata: withDoc }).core_doctests),
@@ -284,20 +285,18 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   assert.equal(result.core_tests, 3 + 2 + 1 + 1 + 1 + 0);
   assert.deepEqual(JSON.parse(result.core_systems), ['linux', 'macos', 'windows']);
   assert.deepEqual([result.core_macos, result.core_windows], [true, true]);
-  // Linux's and macOS's archives are one build on one runner each; Windows builds in the job that tests
-  for (const os of ['linux', 'macos'])
-    assert.deepEqual(
-      JSON.parse(result[`build_matrix_${os}`]).include.map((entry) => entry.os),
-      [os]
-    );
+  // Linux's archive is one build on one runner; macOS and Windows each build and test in one job
+  assert.deepEqual(
+    JSON.parse(result.build_matrix_linux).include.map((entry) => entry.os),
+    ['linux']
+  );
+  assert.equal(result.build_matrix_macos, undefined);
+  assert.equal(result.test_matrix_macos, undefined);
   assert.equal(result.windows_build, 'windows-2022');
-  // a system whose own build runner is online builds its archive there
+  // a system whose own build runner is online builds its archive/core there
   const buildRunners = (ownMachines) => {
     const run = select([], { all: true, ownMachines });
-    return [
-      ...['linux', 'macos'].map((os) => JSON.parse(run[`build_matrix_${os}`]).include[0].runner),
-      run.windows_build,
-    ];
+    return [JSON.parse(run.build_matrix_linux).include[0].runner, run.macos_gate, run.windows_build];
   };
   assert.deepEqual(buildRunners([]), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
   assert.deepEqual(buildRunners(['easyhub-m4-build']), ['ubuntu-22.04', 'easyhub-m4-build', 'windows-2022']);
@@ -308,34 +307,22 @@ test('the full gate (a call, a manual full run) selects every crate on the three
   ]);
   assert.deepEqual(buildRunners(['easyhub-pc2']), ['ubuntu-22.04', 'macos-15', 'windows-2022']);
   assert.deepEqual(buildRunners(['easyhub-pc-linux']), ['easyhub-pc-linux', 'macos-15', 'windows-2022']);
-  assert.deepEqual([...new Set(JSON.parse(result.test_matrix_macos).include.map((leg) => leg.runner))], ['macos-15']);
-  // macOS gate jobs split across easyhub-m4-build (archive build, tests, pg), easyhub-m4-build2 (lint, side),
+  // macOS gate jobs split across easyhub-m4-build (core-tests-macos), easyhub-m4-build2 (runtime-macos, core-lint-macos),
   // while core-real stays on a hosted runner (waiting for arm64 easyhubd must not deadlock easyhub-m4-build2)
   const macRunners = (ownMachines) => {
     const run = select([], { all: true, ownMachines });
     const of = (matrix) => JSON.parse(run[matrix]).include.find((entry) => entry.os === 'macos').runner;
-    return [run.macos_gate, run.macos_side, of('lint_matrix'), of('core_real_matrix')];
+    return [run.macos_gate, run.macos_side, of('core_real_matrix')];
   };
-  assert.deepEqual(macRunners([]), ['macos-15', 'macos-15', 'macos-15', 'macos-15']);
+  assert.deepEqual(macRunners([]), ['macos-15', 'macos-15', 'macos-15']);
   assert.deepEqual(macRunners(['easyhub-m4-build', 'easyhub-m4-build2', 'easyhub-pc']), [
     'easyhub-m4-build',
     'easyhub-m4-build2',
-    'easyhub-m4-build2',
     'macos-15',
   ]);
-  assert.deepEqual(macRunners(['easyhub-m4-build']), ['easyhub-m4-build', 'macos-15', 'macos-15', 'macos-15']);
-  assert.deepEqual(macRunners(['easyhub-m4-build2']), [
-    'macos-15',
-    'easyhub-m4-build2',
-    'easyhub-m4-build2',
-    'macos-15',
-  ]);
-  // an online test runner takes its system's tests in one leg, on the machine that built the archive
+  assert.deepEqual(macRunners(['easyhub-m4-build']), ['easyhub-m4-build', 'macos-15', 'macos-15']);
+  assert.deepEqual(macRunners(['easyhub-m4-build2']), ['macos-15', 'easyhub-m4-build2', 'macos-15']);
   const onOwn = select([], { all: true, ownMachines: ['easyhub-pc', 'easyhub-m4-build'] });
-  assert.deepEqual(
-    JSON.parse(onOwn.test_matrix_macos).include.map((leg) => [leg.runner, leg.part, leg.of]),
-    [['easyhub-m4-build', 1, 1]]
-  );
   // a release commit whose base passed the full gate: no crate, and the shipped easyhubd of every system
   const shipped = select([], { shipped: true });
   assert.deepEqual(
@@ -346,15 +333,16 @@ test('the full gate (a call, a manual full run) selects every crate on the three
     JSON.parse(shipped.core_real_matrix).include.map((entry) => entry.os),
     ['linux', 'macos', 'windows']
   );
-  // Windows builds and tests in one job, on the PC while it is on
+  // Windows and macOS each build and test in one job, on the own machine while it is on
   assert.equal(onOwn.windows_build, 'easyhub-pc');
+  assert.equal(onOwn.macos_gate, 'easyhub-m4-build');
   assert.equal(select([], { all: true, ownMachines: ['easyhub-m4-build'] }).windows_build, 'windows-2022');
   assert.deepEqual([...new Set(JSON.parse(onOwn.test_matrix_linux).include.map((leg) => leg.runner))], ['ubuntu-22.04']);
   assert.deepEqual(
     JSON.parse(result.core_real_matrix).include.map((entry) => `${entry.os}:${entry.target}`),
     ['linux:x86_64-unknown-linux-gnu', 'macos:aarch64-apple-darwin', 'windows:x86_64-pc-windows-msvc']
   );
-  assert.equal(result.core_pg_macos, false, 'the fixture holds no Postgres crate');
+  assert.deepEqual(JSON.parse(result.core_pg_macos_profiles), [], 'the fixture holds no Postgres crate');
 });
 
 test("the standalone native tools are the core's crates of the same name", () => {
@@ -388,7 +376,7 @@ test("the relay's test-support feature is named only when the relay is built", (
   );
 });
 
-// Windows has no legs: one job builds and tests there.
+// macOS and Windows each have no test legs: one job builds and tests there.
 const legsOf = (result) =>
   Object.fromEntries(
     SYSTEMS.filter((system) => system.maxLegs).map((system) => [
@@ -401,21 +389,18 @@ test('every system the product ships on gets its own test matrix with as many le
   const small = select(['native/core/crates/delta/src/lib.rs']);
   assert.equal(small.core_build, true);
   // a pull request tests on Linux
-  assert.deepEqual(legsOf(small), { linux: ['linux:1/1'], macos: [] });
+  assert.deepEqual(legsOf(small), { linux: ['linux:1/1'] });
   assert.deepEqual(legsOf(select([], { all: true })), {
     linux: ['linux:1/1'],
-    macos: ['macos:1/1'],
   });
 
-  // Enough tests for three legs on each system (Linux takes 3,000 a leg, macOS 4,000), and for more than the most a run has:
-  // macOS stops at three, Linux at six.
+  // Enough tests for three legs on Linux (3,000 a leg), and for more than the most a run has (Linux stops at six).
   file('native/core/crates/delta/src/many.rs', tests(TESTS_PER_LEG * 2 + 1));
   const three = legsOf(select([], { all: true }));
-  assert.deepEqual([three.linux.length, three.macos.length], [3, 3]);
+  assert.equal(three.linux.length, 3);
   file('native/core/crates/delta/src/more.rs', tests(TESTS_PER_LEG * 5));
   const big = legsOf(select([], { all: true }));
   assert.deepEqual(big.linux, ['linux:1/6', 'linux:2/6', 'linux:3/6', 'linux:4/6', 'linux:5/6', 'linux:6/6']);
-  assert.deepEqual(big.macos, ['macos:1/3', 'macos:2/3', 'macos:3/3']);
   rmSync(join(root, 'native/core/crates/delta/src/many.rs'));
   rmSync(join(root, 'native/core/crates/delta/src/more.rs'));
 });
@@ -455,7 +440,7 @@ test('an empty diff still builds the Linux daemon needed by desktop replay, and 
   assert.deepEqual(JSON.parse(fullOnOwn.easyhubd_matrix_linux).include, [
     { os: 'linux', runner: 'ubuntu-22.04', exe: '' },
   ]);
-  assert.deepEqual(legsOf(result), { linux: [], macos: [] });
+  assert.deepEqual(legsOf(result), { linux: [] });
   assert.deepEqual(daemons(select([])), []);
 });
 
@@ -561,16 +546,16 @@ test('the Postgres-backed tests get a Linux leg per profile whose crate the arch
     return { packages: [...metadata.packages, ...names.map((name) => crate(name))] };
   };
   const legs = (result) => JSON.parse(result.core_pg_matrix).include.map((leg) => `${leg.os}:${leg.profile}`);
-  const macos = (result) => [result.core_pg_macos, JSON.parse(result.core_pg_macos_profiles)];
+  const macos = (result) => JSON.parse(result.core_pg_macos_profiles);
   const both = withPg('easyhub-services', 'easyhub-app-server-daemon');
   const all = selectCore({ root, changed: [], all: true, metadata: both });
   assert.equal(all.core_pg, true);
   assert.deepEqual(legs(all), ['linux:services-pg', 'linux:pg']);
-  assert.deepEqual(macos(all), [true, ['services-pg', 'pg']]);
+  assert.deepEqual(macos(all), ['services-pg', 'pg']);
   // a pull request that changes the services crate: its profile on Linux; the daemon is not in the archive; no macOS job
   const services = selectCore({ root, changed: ['native/core/crates/easyhub-services/src/lib.rs'], metadata: both });
   assert.deepEqual(legs(services), ['linux:services-pg']);
-  assert.deepEqual(macos(services), [false, []]);
+  assert.deepEqual(macos(services), []);
   // a change elsewhere in the workspace selects neither crate: no Postgres job
   const other = select(['native/core/crates/delta/src/lib.rs']);
   assert.deepEqual([other.core_pg, other.core_pg_matrix], [false, '{"include":[]}']);
