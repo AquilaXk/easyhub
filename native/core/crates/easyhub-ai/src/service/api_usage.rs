@@ -72,16 +72,53 @@ impl ApiError {
 
 type Lookup = Result<Option<Value>, ApiError>;
 
+struct InflightEntry {
+    flight_id: u64,
+    digest: String,
+    rx: watch::Receiver<Option<Lookup>>,
+}
+
+enum FlightElection<'a> {
+    Leader(InflightGuard<'a>),
+    Join(watch::Receiver<Option<Lookup>>),
+}
+
 #[derive(Default)]
 struct RuntimeState {
-    /// Monotonic identifier fencing [`InflightGuard`] removals against newer forced flights.
+    /// Monotonic identifier fencing [`InflightGuard`] removals and state commits against newer flights.
     next_flight_id: u64,
-    /// Single-flight deduplication map: concurrent callers for the same provider await one request.
-    inflight: HashMap<String, (u64, watch::Receiver<Option<Lookup>>)>,
-    /// Per-provider `retryAt` backoff state after transient / 429 failures.
-    backoff: HashMap<String, RetryBackoffState>,
+    /// Latest flight id started per provider; stale completions must not mutate shared state or cache.
+    latest_flight_id: HashMap<String, u64>,
+    /// Single-flight deduplication map: concurrent callers for the same provider and credential digest await one request.
+    inflight: HashMap<String, InflightEntry>,
+    /// Per-provider `retryAt` backoff state after transient / 429 failures, paired with its credential digest.
+    backoff: HashMap<String, (String, RetryBackoffState)>,
     /// Last successful snapshot per provider, paired with its credential digest.
     last_successful: HashMap<String, (String, Value)>,
+}
+
+impl RuntimeState {
+    fn is_latest_flight(&self, id: &str, flight_id: u64) -> bool {
+        self.latest_flight_id.get(id).copied() == Some(flight_id)
+    }
+
+    fn record_backoff_failure(&mut self, id: &str, digest: &str, now: i64, retry_after_ms: Option<i64>) {
+        let entry = self.backoff.entry(id.to_owned()).or_insert_with(|| (digest.to_owned(), RetryBackoffState::default()));
+        if entry.0 != digest {
+            *entry = (digest.to_owned(), RetryBackoffState::default());
+        }
+        entry.1.record_failure(now, retry_after_ms);
+    }
+
+    fn record_backoff_success(&mut self, id: &str, digest: &str) {
+        match self.backoff.get_mut(id) {
+            Some((saved_digest, state)) if saved_digest == digest => state.record_success(),
+            Some(_) => {
+                self.backoff.remove(id);
+            }
+            None => {}
+        }
+    }
 }
 
 struct InflightGuard<'a> {
@@ -94,7 +131,7 @@ struct InflightGuard<'a> {
 impl InflightGuard<'_> {
     fn remove_if_current(&self) {
         let mut runtime = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if runtime.inflight.get(&self.key).is_some_and(|(id, _)| *id == self.flight_id) {
+        if runtime.inflight.get(&self.key).is_some_and(|entry| entry.flight_id == self.flight_id) {
             runtime.inflight.remove(&self.key);
         }
     }
@@ -125,7 +162,7 @@ pub struct ApiUsageService {
     data_dir: PathBuf,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     memo: Mutex<Option<(i64, Value)>>,
-    runtime: Mutex<RuntimeState>,
+    runtime: Arc<Mutex<RuntimeState>>,
 }
 
 fn cache_key(provider: &str) -> String {
@@ -260,7 +297,7 @@ impl ApiUsageService {
         data_dir: PathBuf,
         now: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Self { http, keys, vault, env, io, data_dir, now, memo: Mutex::new(None), runtime: Mutex::new(RuntimeState::default()) }
+        Self { http, keys, vault, env, io, data_dir, now, memo: Mutex::new(None), runtime: Arc::new(Mutex::new(RuntimeState::default())) }
     }
 
     fn runtime(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
@@ -282,7 +319,7 @@ impl ApiUsageService {
         let digest = self.credential_digest(&id).await;
         let mut runtime = self.runtime();
         if let Some(retry_after_ms) = observed.retry_after_ms {
-            runtime.backoff.entry(id.clone()).or_default().record_failure(now, Some(retry_after_ms));
+            runtime.record_backoff_failure(&id, &digest, now, Some(retry_after_ms));
         }
         if observed.quota_windows.is_empty() {
             return None;
@@ -297,7 +334,7 @@ impl ApiUsageService {
     pub fn retry_at(&self, provider: &str) -> Option<i64> {
         let id = cache_key(provider);
         let now = self.now();
-        self.runtime().backoff.get(&id).filter(|b| b.is_backing_off(now)).and_then(RetryBackoffState::retry_at)
+        self.runtime().backoff.get(&id).filter(|(_, b)| b.is_backing_off(now)).and_then(|(_, b)| b.retry_at())
     }
 
     fn now(&self) -> i64 {
@@ -399,15 +436,21 @@ impl ApiUsageService {
     }
 
     /// `writeCachedApiUsageSnapshot`: the read-modify-write under the file's lock; best effort. `digest` is of the keys the
-    /// lookup was made under.
-    async fn write_cache(&self, provider: &str, snapshot: &Value, digest: String) {
+    /// lookup was made under, and `flight_id` fences the write against newer flights.
+    async fn write_cache(&self, provider: &str, snapshot: &Value, digest: String, flight_id: u64) {
         let (key, snapshot, now) = (cache_key(provider), snapshot.clone(), self.now());
+        let memo_key = key.clone();
         let path = self.cache_path();
         let written: Arc<Mutex<Option<Value>>> = Arc::default();
         let sink = written.clone();
+        let runtime = self.runtime.clone();
         let result = self
             .io
             .write_job(move |lane| {
+                let still_current = runtime.lock().unwrap_or_else(PoisonError::into_inner).is_latest_flight(&key, flight_id);
+                if !still_current {
+                    return Ok(());
+                }
                 update_json_atomic(lane, &path, |current| {
                     let mut snapshots = current.as_ref().and_then(|c| c.get("snapshots")).and_then(Value::as_object).cloned().unwrap_or_default();
                     let mut keys = current.as_ref().and_then(|c| c.get("keys")).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -425,6 +468,7 @@ impl ApiUsageService {
             })
             .await;
         if result.is_ok()
+            && self.runtime().is_latest_flight(&memo_key, flight_id)
             && let Some(next) = written.lock().unwrap_or_else(PoisonError::into_inner).take()
         {
             *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, next));
@@ -880,19 +924,18 @@ impl ApiUsageService {
         // WHY: Bound leader-takeover retries if preceding single-flight leaders are repeatedly cancelled.
         const MAX_FLIGHT_RETRIES: usize = 4;
 
-        let mut digest = String::new();
-        let mut guard: Option<InflightGuard<'_>> = None;
-        for attempt in 0..=MAX_FLIGHT_RETRIES {
+        let mut attempt = 0usize;
+        let (digest, guard) = loop {
             if !force && let Some(fresh) = self.cached(&id, false).await {
                 return Ok(Some(fresh));
             }
-            digest = self.credential_digest(&id).await;
+            let digest = self.credential_digest(&id).await;
 
             // Honor `retryAt` backoff on non-forced requests by returning `lastSuccessful` if matching.
             if !force {
                 let now = self.now();
                 let runtime = self.runtime();
-                if runtime.backoff.get(&id).is_some_and(|b| b.is_backing_off(now)) {
+                if runtime.backoff.get(&id).is_some_and(|(saved_digest, b)| saved_digest == &digest && b.is_backing_off(now)) {
                     if let Some((saved_digest, snap)) = runtime.last_successful.get(&id)
                         && saved_digest == &digest
                     {
@@ -902,34 +945,38 @@ impl ApiUsageService {
                 }
             }
 
-            // Single-flight deduplication: join an already-running lookup for the same provider.
-            let join_rx = {
+            // Single-flight deduplication: join an already-running lookup only for the same provider and credential digest.
+            let election = {
                 let mut runtime = self.runtime();
                 if !force
                     && attempt < MAX_FLIGHT_RETRIES
-                    && let Some((_, rx)) = runtime.inflight.get(&id)
+                    && let Some(entry) = runtime.inflight.get(&id)
+                    && entry.digest == digest
                 {
-                    Some(rx.clone())
+                    FlightElection::Join(entry.rx.clone())
                 } else {
                     runtime.next_flight_id = runtime.next_flight_id.wrapping_add(1).max(1);
                     let flight_id = runtime.next_flight_id;
                     let (tx, rx) = watch::channel(None);
-                    runtime.inflight.insert(id.clone(), (flight_id, rx));
-                    guard = Some(InflightGuard { state: &self.runtime, key: id.clone(), flight_id, tx: Some(tx) });
-                    None
+                    runtime.latest_flight_id.insert(id.clone(), flight_id);
+                    runtime.inflight.insert(id.clone(), InflightEntry { flight_id, digest: digest.clone(), rx });
+                    FlightElection::Leader(InflightGuard { state: &self.runtime, key: id.clone(), flight_id, tx: Some(tx) })
                 }
             };
 
-            let Some(mut rx) = join_rx else {
-                break;
+            let mut rx = match election {
+                FlightElection::Leader(guard) => break (digest, guard),
+                FlightElection::Join(rx) => rx,
             };
             let _ = rx.wait_for(Option::is_some).await;
             if let Some(res) = rx.borrow().clone() {
                 return res;
             }
             // The leader dropped before publishing a result; re-enter to elect a single new leader.
-        }
+            attempt += 1;
+        };
 
+        let flight_id = guard.flight_id;
         let looked_up = match id.as_str() {
             "deepseek" => self.deepseek().await,
             "openai" => self.openai().await,
@@ -939,26 +986,36 @@ impl ApiUsageService {
             "openrouter" => self.openrouter().await,
             _ => Ok(None),
         };
+        let digest_matches = self.credential_digest(&id).await == digest;
         let outcome = match looked_up {
             Ok(snapshot) => {
                 if let Some(snap) = &snapshot {
                     let is_unavailable = snap.get("unavailable").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-                    if !is_unavailable {
+                    let should_commit = {
                         let mut runtime = self.runtime();
-                        if let Some(backoff) = runtime.backoff.get_mut(&id) {
-                            backoff.record_success();
+                        if digest_matches && runtime.is_latest_flight(&id, flight_id) {
+                            if !is_unavailable {
+                                runtime.record_backoff_success(&id, &digest);
+                                runtime.last_successful.insert(id.clone(), (digest.clone(), snap.clone()));
+                            }
+                            true
+                        } else {
+                            false
                         }
-                        runtime.last_successful.insert(id.clone(), (digest.clone(), snap.clone()));
+                    };
+                    if should_commit {
+                        self.write_cache(&id, snap, digest, flight_id).await;
                     }
-                    self.write_cache(&id, snap, digest).await;
                 }
                 Ok(snapshot)
             }
             Err(error) if error.refused() => {
                 {
                     let mut runtime = self.runtime();
-                    runtime.last_successful.remove(&id);
-                    runtime.backoff.remove(&id);
+                    if digest_matches && runtime.is_latest_flight(&id, flight_id) {
+                        runtime.last_successful.remove(&id);
+                        runtime.backoff.remove(&id);
+                    }
                 }
                 Ok(Some(self.unavailable(&id, &error)))
             }
@@ -966,7 +1023,9 @@ impl ApiUsageService {
                 let now = self.now();
                 let fallback = {
                     let mut runtime = self.runtime();
-                    runtime.backoff.entry(id.clone()).or_default().record_failure(now, error.retry_after_ms);
+                    if digest_matches && runtime.is_latest_flight(&id, flight_id) {
+                        runtime.record_backoff_failure(&id, &digest, now, error.retry_after_ms);
+                    }
                     runtime.last_successful.get(&id).filter(|(d, _)| d == &digest).map(|(_, snap)| snap.clone())
                 };
                 match fallback {
@@ -976,10 +1035,7 @@ impl ApiUsageService {
             }
         };
 
-        match guard {
-            Some(g) => g.finish(outcome),
-            None => outcome,
-        }
+        guard.finish(outcome)
     }
 }
 

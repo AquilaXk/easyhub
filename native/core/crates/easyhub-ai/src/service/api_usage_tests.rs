@@ -587,3 +587,279 @@ async fn forced_flight_is_not_evicted_by_earlier_flight_and_cancelled_leader_doe
     assert!(w2.await.unwrap().unwrap().is_some());
     assert_eq!(http.calls.load(Ordering::SeqCst), 4, "aborted leader must elect a single replacement flight for waiting followers");
 }
+
+fn balance_body(usd: &str) -> String {
+    format!(r#"{{"is_available":true,"balance_infos":[{{"currency":"USD","total_balance":"{usd}"}}]}}"#)
+}
+
+struct GatedResponse {
+    gate: watch::Receiver<bool>,
+    status: u16,
+    body: String,
+    headers: Vec<(String, String)>,
+}
+
+struct ScriptedGatedHttp {
+    calls: std::sync::atomic::AtomicUsize,
+    responses: Mutex<Vec<GatedResponse>>,
+    seen_auth: Mutex<Vec<Option<String>>>,
+    started: watch::Sender<usize>,
+}
+
+#[async_trait]
+impl UsageHttp for ScriptedGatedHttp {
+    async fn get(&self, _url: &str, headers: &[(String, String)], _timeout: Duration) -> Result<super::super::oauth_usage::UsageResponse, UsageError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let auth = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.clone());
+        self.seen_auth.lock().unwrap().push(auth);
+        let (mut gate, status, body, resp_headers) = {
+            let responses = self.responses.lock().unwrap();
+            let entry = &responses[idx];
+            (entry.gate.clone(), entry.status, entry.body.clone(), entry.headers.clone())
+        };
+        self.started.send_replace(idx + 1);
+        let _ = gate.wait_for(|open| *open).await;
+        Ok(super::super::oauth_usage::UsageResponse { status, body, headers: resp_headers })
+    }
+
+    async fn post_json(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration) -> Result<super::super::oauth_usage::UsageResponse, UsageError> {
+        Err(UsageError::new("unused"))
+    }
+}
+
+fn gated_service(
+    responses: Vec<GatedResponse>,
+    started: watch::Sender<usize>,
+) -> (Arc<ApiUsageService>, Arc<ScriptedGatedHttp>, Arc<MemoryVault>, Arc<AtomicI64>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemoryVault::default());
+    let env: Arc<dyn Environment> = Arc::new(Env(HashMap::new()));
+    let tokens = easyhub_rt::testing::tokens();
+    let http = Arc::new(ScriptedGatedHttp {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        responses: Mutex::new(responses),
+        seen_auth: Mutex::new(Vec::new()),
+        started,
+    });
+    let now = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let clock = now.clone();
+    let service = Arc::new(ApiUsageService::new(
+        http.clone(),
+        ApiKeyStore::new(vault.clone(), env.clone(), false),
+        vault.clone(),
+        env,
+        CredentialIo { read: tokens.interactive_io, write: tokens.durability_io },
+        dir.path().to_path_buf(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    ));
+    (service, http, vault, now, dir)
+}
+
+#[tokio::test]
+async fn in_flight_key_rotation_starts_new_flight_instead_of_joining_stale_credentials() {
+    let (g0_tx, g0_rx) = watch::channel(false);
+    let (g1_tx, g1_rx) = watch::channel(false);
+    let (started_tx, mut started_rx) = watch::channel(0usize);
+    let (service, http, vault, _now, _dir) = gated_service(
+        vec![
+            GatedResponse { gate: g0_rx, status: 200, body: balance_body("10.00"), headers: Vec::new() },
+            GatedResponse { gate: g1_rx, status: 200, body: balance_body("20.00"), headers: Vec::new() },
+        ],
+        started_tx,
+    );
+
+    vault.set("agent.deepseek.apiKey", "key-1").await.unwrap();
+    let f1 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    started_rx.wait_for(|n| *n >= 1).await.unwrap();
+
+    // Rotate key while Flight 1 is still in progress: a non-forced fetch must NOT join Flight 1.
+    vault.set("agent.deepseek.apiKey", "key-2").await.unwrap();
+    let f2 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    started_rx.wait_for(|n| *n >= 2).await.unwrap();
+
+    // A third caller with the same rotated key-2 still coalesces onto Flight 2.
+    let f3 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    tokio::task::yield_now().await;
+
+    g1_tx.send_replace(true);
+    let r2 = f2.await.unwrap().unwrap().expect("f2 snapshot");
+    let r3 = f3.await.unwrap().unwrap().expect("f3 snapshot");
+    assert_eq!(r2["balance"]["remainingUsd"], 20.0);
+    assert_eq!(r3["balance"]["remainingUsd"], 20.0);
+
+    // Late completion of Flight 1 must not clobber Flight 2's cached snapshot.
+    g0_tx.send_replace(true);
+    let r1 = f1.await.unwrap().unwrap().expect("f1 snapshot");
+    assert_eq!(r1["balance"]["remainingUsd"], 10.0);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*http.seen_auth.lock().unwrap(), vec![Some("Bearer key-1".into()), Some("Bearer key-2".into())]);
+
+    let cached = service.cached("deepseek", false).await.expect("key-2 cached snapshot");
+    assert_eq!(cached["balance"]["remainingUsd"], 20.0);
+}
+
+#[tokio::test]
+async fn stale_overtaken_flight_does_not_overwrite_success_or_clear_on_401_or_backoff_on_429() {
+    // (1) Overtaken stale 200 (forced refresh under same key) must not overwrite disk cache or lastSuccessful.
+    {
+        let (g0_tx, g0_rx) = watch::channel(false);
+        let (g1_tx, g1_rx) = watch::channel(false);
+        let (_g2_tx, g2_rx) = watch::channel(true);
+        let (started_tx, mut started_rx) = watch::channel(0usize);
+        let (service, _http, vault, now, _dir) = gated_service(
+            vec![
+                GatedResponse { gate: g0_rx, status: 200, body: balance_body("10.00"), headers: Vec::new() },
+                GatedResponse { gate: g1_rx, status: 200, body: balance_body("25.00"), headers: Vec::new() },
+                GatedResponse { gate: g2_rx, status: 503, body: "{}".into(), headers: Vec::new() },
+            ],
+            started_tx,
+        );
+        vault.set("agent.deepseek.apiKey", "key-same").await.unwrap();
+        let f1 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 1).await.unwrap();
+        let f2 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", true).await }
+        });
+        started_rx.wait_for(|n| *n >= 2).await.unwrap();
+
+        g1_tx.send_replace(true);
+        assert_eq!(f2.await.unwrap().unwrap().expect("f2")["balance"]["remainingUsd"], 25.0);
+        g0_tx.send_replace(true);
+        assert_eq!(f1.await.unwrap().unwrap().expect("f1")["balance"]["remainingUsd"], 10.0);
+
+        let cached = service.cached("deepseek", false).await.expect("cached snapshot");
+        assert_eq!(cached["balance"]["remainingUsd"], 25.0, "stale flight must not overwrite disk cache/memo");
+
+        // Expire cache and trigger a 503 to verify lastSuccessful stayed at 25.0.
+        now.fetch_add(5 * 60_000 + 1, Ordering::SeqCst);
+        let fallback = service.fetch("deepseek", false).await.unwrap().expect("fallback to f2 lastSuccessful");
+        assert_eq!(fallback["balance"]["remainingUsd"], 25.0, "stale flight must not overwrite lastSuccessful");
+    }
+
+    // (2) Overtaken stale 401 refusal must not clear the newer flight's lastSuccessful snapshot.
+    {
+        let (g0_tx, g0_rx) = watch::channel(false);
+        let (g1_tx, g1_rx) = watch::channel(false);
+        let (_g2_tx, g2_rx) = watch::channel(true);
+        let (started_tx, mut started_rx) = watch::channel(0usize);
+        let (service, _http, vault, now, _dir) = gated_service(
+            vec![
+                GatedResponse { gate: g0_rx, status: 401, body: r#"{"error":{"message":"revoked"}}"#.into(), headers: Vec::new() },
+                GatedResponse { gate: g1_rx, status: 200, body: balance_body("30.00"), headers: Vec::new() },
+                GatedResponse { gate: g2_rx, status: 503, body: "{}".into(), headers: Vec::new() },
+            ],
+            started_tx,
+        );
+        vault.set("agent.deepseek.apiKey", "old-bad-key").await.unwrap();
+        let f1 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 1).await.unwrap();
+
+        vault.set("agent.deepseek.apiKey", "new-good-key").await.unwrap();
+        let f2 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 2).await.unwrap();
+
+        g1_tx.send_replace(true);
+        assert_eq!(f2.await.unwrap().unwrap().expect("f2")["balance"]["remainingUsd"], 30.0);
+        g0_tx.send_replace(true);
+        let r1 = f1.await.unwrap().unwrap().expect("f1 unavailable");
+        assert_eq!(r1["unavailable"]["status"], 401);
+
+        assert_eq!(service.cached("deepseek", false).await.expect("cache intact")["balance"]["remainingUsd"], 30.0);
+        now.fetch_add(5 * 60_000 + 1, Ordering::SeqCst);
+        let fallback = service.fetch("deepseek", false).await.unwrap().expect("lastSuccessful intact after stale 401");
+        assert_eq!(fallback["balance"]["remainingUsd"], 30.0);
+    }
+
+    // (3) Overtaken stale 429 must not set backoff on the provider.
+    {
+        let (g0_tx, g0_rx) = watch::channel(false);
+        let (g1_tx, g1_rx) = watch::channel(false);
+        let (_g2_tx, g2_rx) = watch::channel(true);
+        let (started_tx, mut started_rx) = watch::channel(0usize);
+        let (service, http, vault, now, _dir) = gated_service(
+            vec![
+                GatedResponse { gate: g0_rx, status: 429, body: "{}".into(), headers: vec![("retry-after".into(), "120".into())] },
+                GatedResponse { gate: g1_rx, status: 200, body: balance_body("40.00"), headers: Vec::new() },
+                GatedResponse { gate: g2_rx, status: 200, body: balance_body("45.00"), headers: Vec::new() },
+            ],
+            started_tx,
+        );
+        vault.set("agent.deepseek.apiKey", "key-rate").await.unwrap();
+        let f1 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 1).await.unwrap();
+
+        let f2 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", true).await }
+        });
+        started_rx.wait_for(|n| *n >= 2).await.unwrap();
+
+        g1_tx.send_replace(true);
+        assert_eq!(f2.await.unwrap().unwrap().expect("f2")["balance"]["remainingUsd"], 40.0);
+        g0_tx.send_replace(true);
+        let _ = f1.await.unwrap();
+        assert_eq!(service.retry_at("deepseek"), None, "stale 429 must not poison backoff");
+
+        // After live TTL expires, a non-forced fetch must hit the network rather than backing off.
+        now.fetch_add(5 * 60_000 + 1, Ordering::SeqCst);
+        let fresh = service.fetch("deepseek", false).await.unwrap().expect("unblocked fetch");
+        assert_eq!(fresh["balance"]["remainingUsd"], 45.0);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 3);
+    }
+
+    // (4) Key rotated mid-flight with no replacement flight yet: stale 429/200 must still be fenced by digest mismatch.
+    {
+        let (g0_tx, g0_rx) = watch::channel(false);
+        let (g1_tx, g1_rx) = watch::channel(false);
+        let (started_tx, mut started_rx) = watch::channel(0usize);
+        let (service, _http, vault, _now, _dir) = gated_service(
+            vec![
+                GatedResponse { gate: g0_rx, status: 429, body: "{}".into(), headers: vec![("retry-after".into(), "120".into())] },
+                GatedResponse { gate: g1_rx, status: 200, body: balance_body("99.00"), headers: Vec::new() },
+            ],
+            started_tx,
+        );
+        vault.set("agent.deepseek.apiKey", "k-a").await.unwrap();
+        let f_err = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 1).await.unwrap();
+        vault.set("agent.deepseek.apiKey", "k-b").await.unwrap();
+        g0_tx.send_replace(true);
+        assert_eq!(f_err.await.unwrap().unwrap_err().status, Some(429));
+        assert_eq!(service.retry_at("deepseek"), None, "credential mismatch must fence backoff even without a newer flight");
+
+        let f_ok = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 2).await.unwrap();
+        vault.set("agent.deepseek.apiKey", "k-c").await.unwrap();
+        g1_tx.send_replace(true);
+        assert_eq!(f_ok.await.unwrap().unwrap().expect("f_ok")["balance"]["remainingUsd"], 99.0);
+        assert!(service.cached("deepseek", true).await.is_none(), "credential mismatch must fence cache writes");
+    }
+}
