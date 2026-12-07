@@ -441,19 +441,27 @@ pub(super) fn read_json_file<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::p
 /// `updateJsonAtomicSync` for the usage cache: one writer per file at a time (the file's
 /// lock, shared with every other process), the current content read under that lock (a file
 /// that does not parse is recovered as `easyhub-statefile` does), and the new content published
-/// atomically. Errors are returned; Node's callers drop them because usage display must never
-/// affect the request path.
+/// atomically when `mutate` returns `Some`. Errors are returned; Node's callers drop them because
+/// usage display must never affect the request path.
+pub(super) fn update_json_atomic_if(
+    lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>,
+    path: &std::path::Path,
+    mutate: impl FnOnce(Option<Value>) -> Option<Value>,
+) -> std::io::Result<()> {
+    let opts = easyhub_statefile::Opts { compact: true, fsync_dir: true, ..easyhub_statefile::Opts::default() };
+    easyhub_statefile::update_json::<_, std::convert::Infallible>(lane, path, |current| Ok(mutate(current)), &opts).map(drop).map_err(|error| match error {
+        easyhub_statefile::StateError::Io(error) => error,
+        other => std::io::Error::other(other.to_string()),
+    })
+}
+
+/// Unconditional [`update_json_atomic_if`] wrapper.
 pub(super) fn update_json_atomic(
     lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>,
     path: &std::path::Path,
     mutate: impl FnOnce(Option<Value>) -> Value,
 ) -> std::io::Result<()> {
-    let opts = easyhub_statefile::Opts { compact: true, fsync_dir: true, ..easyhub_statefile::Opts::default() };
-    easyhub_statefile::update_json::<_, std::convert::Infallible>(lane, path, |current| Ok(Some(mutate(current))), &opts).map(drop).map_err(|error| match error
-    {
-        easyhub_statefile::StateError::Io(error) => error,
-        other => std::io::Error::other(other.to_string()),
-    })
+    update_json_atomic_if(lane, path, |current| Some(mutate(current)))
 }
 
 fn status_error(prefix: &str, status: u16) -> UsageError {

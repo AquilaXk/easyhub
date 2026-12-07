@@ -688,7 +688,13 @@ async fn in_flight_key_rotation_starts_new_flight_instead_of_joining_stale_crede
         let s = service.clone();
         async move { s.fetch("deepseek", false).await }
     });
-    tokio::task::yield_now().await;
+    for _ in 0..200 {
+        if service.runtime().inflight.get("deepseek").is_some_and(|e| e.joined == 1) {
+            break;
+        }
+        easyhub_rt::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(service.runtime().inflight.get("deepseek").map(|e| e.joined), Some(1), "f3 must join Flight 2 before Flight 2 completes");
 
     g1_tx.send_replace(true);
     let r2 = f2.await.unwrap().unwrap().expect("f2 snapshot");
@@ -862,4 +868,85 @@ async fn stale_overtaken_flight_does_not_overwrite_success_or_clear_on_401_or_ba
         assert_eq!(f_ok.await.unwrap().unwrap().expect("f_ok")["balance"]["remainingUsd"], 99.0);
         assert!(service.cached("deepseek", true).await.is_none(), "credential mismatch must fence cache writes");
     }
+
+    // (5) Same-key forced refresh overtaken stale 401: only `is_latest_flight` protects `lastSuccessful`.
+    {
+        let (g0_tx, g0_rx) = watch::channel(false);
+        let (g1_tx, g1_rx) = watch::channel(false);
+        let (_g2_tx, g2_rx) = watch::channel(true);
+        let (started_tx, mut started_rx) = watch::channel(0usize);
+        let (service, _http, vault, now, _dir) = gated_service(
+            vec![
+                GatedResponse { gate: g0_rx, status: 401, body: r#"{"error":{"message":"stale transient auth"}}"#.into(), headers: Vec::new() },
+                GatedResponse { gate: g1_rx, status: 200, body: balance_body("55.00"), headers: Vec::new() },
+                GatedResponse { gate: g2_rx, status: 503, body: "{}".into(), headers: Vec::new() },
+            ],
+            started_tx,
+        );
+        vault.set("agent.deepseek.apiKey", "key-same-401").await.unwrap();
+        let f1 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", false).await }
+        });
+        started_rx.wait_for(|n| *n >= 1).await.unwrap();
+
+        let f2 = tokio::spawn({
+            let s = service.clone();
+            async move { s.fetch("deepseek", true).await }
+        });
+        started_rx.wait_for(|n| *n >= 2).await.unwrap();
+
+        g1_tx.send_replace(true);
+        assert_eq!(f2.await.unwrap().unwrap().expect("f2")["balance"]["remainingUsd"], 55.0);
+        g0_tx.send_replace(true);
+        assert_eq!(f1.await.unwrap().unwrap().expect("f1 unavailable")["unavailable"]["status"], 401);
+
+        now.fetch_add(5 * 60_000 + 1, Ordering::SeqCst);
+        let fallback = service.fetch("deepseek", false).await.unwrap().expect("same-key stale 401 must not clear lastSuccessful");
+        assert_eq!(fallback["balance"]["remainingUsd"], 55.0);
+    }
+}
+
+#[tokio::test]
+async fn key_rotation_clears_stale_backoff_and_fenced_write_cache_preserves_monotonic_memo() {
+    let (_g0_tx, g0_rx) = watch::channel(true);
+    let (_g1_tx, g1_rx) = watch::channel(true);
+    let (started_tx, _started_rx) = watch::channel(0usize);
+    let (service, http, vault, _now, _dir) = gated_service(
+        vec![
+            GatedResponse { gate: g0_rx, status: 429, body: "{}".into(), headers: vec![("retry-after".into(), "120".into())] },
+            // Rotated key returns empty balance_infos -> Ok(None), which must still clear key-1's stale retry_at.
+            GatedResponse { gate: g1_rx, status: 200, body: r#"{"is_available":true,"balance_infos":[]}"#.into(), headers: Vec::new() },
+        ],
+        started_tx,
+    );
+
+    vault.set("agent.deepseek.apiKey", "key-rate-1").await.unwrap();
+    assert_eq!(service.fetch("deepseek", false).await.unwrap_err().status, Some(429));
+    assert!(service.retry_at("deepseek").is_some(), "key-1 429 should arm backoff");
+
+    vault.set("agent.deepseek.apiKey", "key-rate-2").await.unwrap();
+    assert_eq!(service.fetch("deepseek", false).await.unwrap(), None);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2, "rotated key must not be blocked by previous key's backoff");
+    assert_eq!(service.retry_at("deepseek"), None, "rotated key fetch returning Ok(None) must clear stale backoff");
+
+    // Verify file-lock flight_id fencing rejects an overtaken write_cache and concurrent providers preserve memo entries.
+    vault.set("agent.openrouter.apiKey", "or-key-1").await.unwrap();
+    let ds_digest = service.credential_digest("deepseek").await;
+    let or_digest = service.credential_digest("openrouter").await;
+    {
+        let mut runtime = service.runtime();
+        runtime.latest_flight_id.insert("deepseek".into(), 20);
+        runtime.latest_flight_id.insert("openrouter".into(), 30);
+    }
+    let ds_new = json!({ "provider": "deepseek", "balance": { "remainingUsd": 77.0 }, "cachedAt": 1_700_000_000_000i64 });
+    let ds_stale = json!({ "provider": "deepseek", "balance": { "remainingUsd": 1.0 }, "cachedAt": 1_700_000_000_000i64 });
+    let or_snap = json!({ "provider": "openrouter", "balance": { "remainingUsd": 42.0 }, "cachedAt": 1_700_000_000_000i64 });
+
+    service.write_cache("deepseek", &ds_new, ds_digest.clone(), 20).await;
+    service.write_cache("deepseek", &ds_stale, ds_digest, 19).await;
+    service.write_cache("openrouter", &or_snap, or_digest, 30).await;
+
+    assert_eq!(service.cached("deepseek", false).await.expect("deepseek cached")["balance"]["remainingUsd"], 77.0);
+    assert_eq!(service.cached("openrouter", false).await.expect("openrouter cached")["balance"]["remainingUsd"], 42.0);
 }

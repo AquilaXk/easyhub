@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use super::oauth_usage::UsageError;
 use super::oauth_usage::UsageHttp;
 use super::oauth_usage::read_json_file;
-use super::oauth_usage::update_json_atomic;
+use super::oauth_usage::update_json_atomic_if;
 use super::usage_infra::MAX_USAGE_RESPONSE_BYTES;
 use super::usage_infra::RetryBackoffState;
 use super::usage_infra::merge_observed_windows;
@@ -76,11 +76,23 @@ struct InflightEntry {
     flight_id: u64,
     digest: String,
     rx: watch::Receiver<Option<Lookup>>,
+    #[cfg(test)]
+    joined: usize,
 }
 
 enum FlightElection<'a> {
     Leader(InflightGuard<'a>),
     Join(watch::Receiver<Option<Lookup>>),
+}
+
+#[derive(Default)]
+struct MemoState {
+    /// Monotonic counter incremented under the cache file lock on every committed write.
+    next_seq: u64,
+    /// Sequence number of the currently cached `entry`, preventing stale reads or out-of-order
+    /// write continuations from overwriting a newer disk document.
+    entry_seq: u64,
+    entry: Option<(i64, Value)>,
 }
 
 #[derive(Default)]
@@ -100,6 +112,12 @@ struct RuntimeState {
 impl RuntimeState {
     fn is_latest_flight(&self, id: &str, flight_id: u64) -> bool {
         self.latest_flight_id.get(id).copied() == Some(flight_id)
+    }
+
+    fn clear_stale_backoff(&mut self, id: &str, current_digest: &str) {
+        if self.backoff.get(id).is_some_and(|(saved_digest, _)| saved_digest != current_digest) {
+            self.backoff.remove(id);
+        }
     }
 
     fn record_backoff_failure(&mut self, id: &str, digest: &str, now: i64, retry_after_ms: Option<i64>) {
@@ -161,7 +179,7 @@ pub struct ApiUsageService {
     io: CredentialIo,
     data_dir: PathBuf,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    memo: Mutex<Option<(i64, Value)>>,
+    memo: Arc<Mutex<MemoState>>,
     runtime: Arc<Mutex<RuntimeState>>,
 }
 
@@ -297,7 +315,17 @@ impl ApiUsageService {
         data_dir: PathBuf,
         now: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Self { http, keys, vault, env, io, data_dir, now, memo: Mutex::new(None), runtime: Arc::new(Mutex::new(RuntimeState::default())) }
+        Self {
+            http,
+            keys,
+            vault,
+            env,
+            io,
+            data_dir,
+            now,
+            memo: Arc::new(Mutex::new(MemoState::default())),
+            runtime: Arc::new(Mutex::new(RuntimeState::default())),
+        }
     }
 
     fn runtime(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
@@ -380,14 +408,22 @@ impl ApiUsageService {
     /// `diskJsonCache.read`: the file, not read again inside a second.
     async fn read_cache_file(&self) -> Option<Value> {
         let now = self.now();
-        if let Some((at, value)) = self.memo.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-            && now - at < MEMO_MS
-        {
-            return Some(value.clone());
-        }
+        let seq_before = {
+            let memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((at, value)) = &memo.entry
+                && now - at < MEMO_MS
+            {
+                return Some(value.clone());
+            }
+            memo.next_seq
+        };
         let path = self.cache_path();
         let value = self.io.read_job(move |lane| Ok(read_json_file(lane, &path))).await.ok().flatten()?;
-        *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, value.clone()));
+        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
+        if memo.next_seq == seq_before {
+            memo.entry_seq = seq_before;
+            memo.entry = Some((now, value.clone()));
+        }
         Some(value)
     }
 
@@ -429,29 +465,36 @@ impl ApiUsageService {
         let id = cache_key(provider);
         let raw = self.read_cache_file().await?;
         let measured_under = raw.get("keys").and_then(|k| k.get(&id)).and_then(Value::as_str)?;
-        if measured_under != self.credential_digest(&id).await {
+        let current_digest = self.credential_digest(&id).await;
+        self.runtime().clear_stale_backoff(&id, &current_digest);
+        if measured_under != current_digest {
             return None;
         }
         self.fresh_snapshot(raw.get("snapshots").and_then(|s| s.get(&id)), if allow_stale { STALE_TTL_MS } else { LIVE_TTL_MS })
     }
 
     /// `writeCachedApiUsageSnapshot`: the read-modify-write under the file's lock; best effort. `digest` is of the keys the
-    /// lookup was made under, and `flight_id` fences the write against newer flights.
+    /// lookup was made under, and `flight_id` fences the write against newer flights inside the file lock.
     async fn write_cache(&self, provider: &str, snapshot: &Value, digest: String, flight_id: u64) {
         let (key, snapshot, now) = (cache_key(provider), snapshot.clone(), self.now());
-        let memo_key = key.clone();
         let path = self.cache_path();
-        let written: Arc<Mutex<Option<Value>>> = Arc::default();
+        let written: Arc<Mutex<Option<(u64, Value)>>> = Arc::default();
         let sink = written.clone();
         let runtime = self.runtime.clone();
+        let memo = self.memo.clone();
         let result = self
             .io
             .write_job(move |lane| {
-                let still_current = runtime.lock().unwrap_or_else(PoisonError::into_inner).is_latest_flight(&key, flight_id);
-                if !still_current {
-                    return Ok(());
-                }
-                update_json_atomic(lane, &path, |current| {
+                update_json_atomic_if(lane, &path, |current| {
+                    let still_current = runtime.lock().unwrap_or_else(PoisonError::into_inner).is_latest_flight(&key, flight_id);
+                    if !still_current {
+                        return None;
+                    }
+                    let seq = {
+                        let mut memo = memo.lock().unwrap_or_else(PoisonError::into_inner);
+                        memo.next_seq = memo.next_seq.saturating_add(1);
+                        memo.next_seq
+                    };
                     let mut snapshots = current.as_ref().and_then(|c| c.get("snapshots")).and_then(Value::as_object).cloned().unwrap_or_default();
                     let mut keys = current.as_ref().and_then(|c| c.get("keys")).and_then(Value::as_object).cloned().unwrap_or_default();
                     keys.insert(key.clone(), Value::String(digest));
@@ -462,16 +505,19 @@ impl ApiUsageService {
                     doc.insert("snapshots".into(), Value::Object(snapshots));
                     doc.insert("keys".into(), Value::Object(keys));
                     let doc = Value::Object(doc);
-                    *sink.lock().unwrap_or_else(PoisonError::into_inner) = Some(doc.clone());
-                    doc
+                    *sink.lock().unwrap_or_else(PoisonError::into_inner) = Some((seq, doc.clone()));
+                    Some(doc)
                 })
             })
             .await;
         if result.is_ok()
-            && self.runtime().is_latest_flight(&memo_key, flight_id)
-            && let Some(next) = written.lock().unwrap_or_else(PoisonError::into_inner).take()
+            && let Some((seq, next)) = written.lock().unwrap_or_else(PoisonError::into_inner).take()
         {
-            *self.memo.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, next));
+            let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
+            if seq > memo.entry_seq {
+                memo.entry_seq = seq;
+                memo.entry = Some((now, next));
+            }
         }
     }
 
@@ -931,11 +977,13 @@ impl ApiUsageService {
             }
             let digest = self.credential_digest(&id).await;
 
-            // Honor `retryAt` backoff on non-forced requests by returning `lastSuccessful` if matching.
-            if !force {
-                let now = self.now();
-                let runtime = self.runtime();
-                if runtime.backoff.get(&id).is_some_and(|(saved_digest, b)| saved_digest == &digest && b.is_backing_off(now)) {
+            // Prune stale-credential backoff, honor active `retryAt` backoff on non-forced requests,
+            // and join an already-running lookup only for the same provider and credential digest.
+            let now = self.now();
+            let election = {
+                let mut runtime = self.runtime();
+                runtime.clear_stale_backoff(&id, &digest);
+                if !force && runtime.backoff.get(&id).is_some_and(|(saved_digest, b)| saved_digest == &digest && b.is_backing_off(now)) {
                     if let Some((saved_digest, snap)) = runtime.last_successful.get(&id)
                         && saved_digest == &digest
                     {
@@ -943,23 +991,31 @@ impl ApiUsageService {
                     }
                     return Ok(None);
                 }
-            }
-
-            // Single-flight deduplication: join an already-running lookup only for the same provider and credential digest.
-            let election = {
-                let mut runtime = self.runtime();
                 if !force
                     && attempt < MAX_FLIGHT_RETRIES
-                    && let Some(entry) = runtime.inflight.get(&id)
+                    && let Some(entry) = runtime.inflight.get_mut(&id)
                     && entry.digest == digest
                 {
+                    #[cfg(test)]
+                    {
+                        entry.joined += 1;
+                    }
                     FlightElection::Join(entry.rx.clone())
                 } else {
                     runtime.next_flight_id = runtime.next_flight_id.wrapping_add(1).max(1);
                     let flight_id = runtime.next_flight_id;
                     let (tx, rx) = watch::channel(None);
                     runtime.latest_flight_id.insert(id.clone(), flight_id);
-                    runtime.inflight.insert(id.clone(), InflightEntry { flight_id, digest: digest.clone(), rx });
+                    runtime.inflight.insert(
+                        id.clone(),
+                        InflightEntry {
+                            flight_id,
+                            digest: digest.clone(),
+                            rx,
+                            #[cfg(test)]
+                            joined: 0,
+                        },
+                    );
                     FlightElection::Leader(InflightGuard { state: &self.runtime, key: id.clone(), flight_id, tx: Some(tx) })
                 }
             };
@@ -989,11 +1045,12 @@ impl ApiUsageService {
         let digest_matches = self.credential_digest(&id).await == digest;
         let outcome = match looked_up {
             Ok(snapshot) => {
-                if let Some(snap) = &snapshot {
-                    let is_unavailable = snap.get("unavailable").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-                    let should_commit = {
-                        let mut runtime = self.runtime();
-                        if digest_matches && runtime.is_latest_flight(&id, flight_id) {
+                let should_commit = {
+                    let mut runtime = self.runtime();
+                    if digest_matches && runtime.is_latest_flight(&id, flight_id) {
+                        runtime.clear_stale_backoff(&id, &digest);
+                        if let Some(snap) = &snapshot {
+                            let is_unavailable = snap.get("unavailable").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
                             if !is_unavailable {
                                 runtime.record_backoff_success(&id, &digest);
                                 runtime.last_successful.insert(id.clone(), (digest.clone(), snap.clone()));
@@ -1002,10 +1059,12 @@ impl ApiUsageService {
                         } else {
                             false
                         }
-                    };
-                    if should_commit {
-                        self.write_cache(&id, snap, digest, flight_id).await;
+                    } else {
+                        false
                     }
+                };
+                if should_commit && let Some(snap) = &snapshot {
+                    self.write_cache(&id, snap, digest, flight_id).await;
                 }
                 Ok(snapshot)
             }
