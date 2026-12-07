@@ -1348,6 +1348,7 @@ async fn acp_failover_allows_pre_prompt_compaction_and_blocks_visible_image_card
                     iterations: 1,
                     tool_calls_total: 0,
                     stop_reason: None,
+                    ..Default::default()
                 }));
             }
             let compacted = turn.history.compact().await.expect("pre-prompt compaction succeeds");
@@ -1870,6 +1871,7 @@ async fn stop_during_handoff_leave_agent_unsets_acp_session_and_interrupts() {
                         iterations: 1,
                         tool_calls_total: 0,
                         stop_reason: None,
+                        ..Default::default()
                     }))
                 }
                 other => panic!("unexpected outside provider {other:?}"),
@@ -2055,6 +2057,7 @@ async fn stop_during_handoff_leave_agent_unsets_acp_session_and_interrupts() {
                             iterations: 1,
                             tool_calls_total: 0,
                             stop_reason: None,
+                            ..Default::default()
                         }))
                     }
                     other => panic!("unexpected outside provider {other:?}"),
@@ -2179,6 +2182,7 @@ async fn chained_acp_http_acp_handoff_preserves_preloaded_skill_rows() {
                         iterations: 1,
                         tool_calls_total: 0,
                         stop_reason: None,
+                        ..Default::default()
                     }))
                 }
                 other => panic!("unexpected outside provider {other:?}"),
@@ -2345,6 +2349,7 @@ async fn outside_skill_selection_skips_retried_and_injected_turns() {
                 iterations: 1,
                 tool_calls_total: 0,
                 stop_reason: None,
+                ..Default::default()
             }))
         }
         async fn unrun(&self, _: &ThreadId, _: &str) {}

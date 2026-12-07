@@ -259,6 +259,7 @@ impl OutsideAgents for Agent {
             iterations: 1,
             tool_calls_total: 0,
             stop_reason: None,
+            ..Default::default()
         }))
     }
 
