@@ -883,6 +883,17 @@ impl Agents {
         stored: Option<crate::runs::Stored>,
         rules: Option<String>,
     ) -> Result<Arc<AgentSession>, Refusal> {
+        Box::pin(self.session_inner(thread, preset, cwd, stored, rules)).await
+    }
+
+    async fn session_inner(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        preset: &AgentPreset,
+        cwd: AbsPath,
+        stored: Option<crate::runs::Stored>,
+        rules: Option<String>,
+    ) -> Result<Arc<AgentSession>, Refusal> {
         // A session reopened on its preset's shared server keeps the server running until the new one is on it.
         let _held = self.hold_shared(thread, preset);
         match self.resolve_running(thread, preset, &cwd, stored, rules.as_deref()).await? {

@@ -287,7 +287,8 @@ mod tests {
     async fn inbound_channel_router_sink_routes_configured_target_and_drops_unconfigured() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("easyhub-config.json");
-        std::fs::write(
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
             &file,
             serde_json::to_vec(&serde_json::json!({
                 "channels": {

@@ -2194,7 +2194,11 @@ async fn handle_permission_request(
 }
 
 /// Runs one turn on `session` and reports it to `surface`.
-pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, mut context: TurnContext) -> TurnEnd {
+pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, context: TurnContext) -> TurnEnd {
+    Box::pin(run_inner(session, surface, ask, context)).await
+}
+
+async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, mut context: TurnContext) -> TurnEnd {
     let record = context.record.take();
     let started_at_ms = (context.now_ms)();
     let (waiting, mut stream, owed) = session.attach_reported(matches!(ask, Ask::Prompt(_)));

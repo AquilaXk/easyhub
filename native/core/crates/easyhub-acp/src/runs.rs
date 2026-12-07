@@ -466,7 +466,7 @@ pub(crate) async fn prompt_blocks_with_text_limit(
 /// session opened and recorded, its model chosen, and the input sent as a prompt, or, for the wake an agent's own
 /// reply asked for, that reply shown. Every wait in it ends with the turn's cancel or the agent's exit.
 pub async fn serve(agents: &Arc<Agents>, preset: &AgentPreset, request: TurnRequest, surface: Arc<dyn TurnSurface>, context: TurnContext) -> TurnEnd {
-    serve_with_refusal(agents, preset, request, surface, context).await.0
+    Box::pin(serve_with_refusal(agents, preset, request, surface, context)).await.0
 }
 
 /// Wraps a [`TurnSurface`] to record whether the turn emitted any visible output.
