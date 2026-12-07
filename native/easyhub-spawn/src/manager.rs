@@ -1298,8 +1298,18 @@ fn launch_process(
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
         _ => None,
     };
-    let (started, mut commit) =
-        start_under_scope(inner, &launch, &request, &env, &containment, &prepared_sandbox, scope.as_deref(), options.detached_worker.as_ref(), gone, abandoned)?;
+    let (started, mut commit) = start_under_scope(
+        inner,
+        &launch,
+        &request,
+        &env,
+        &containment,
+        &prepared_sandbox,
+        scope.as_deref(),
+        options.detached_worker.as_ref(),
+        gone,
+        abandoned,
+    )?;
 
     let Started { root, pty, readers, writer } = started;
     let pid = root.pid();
