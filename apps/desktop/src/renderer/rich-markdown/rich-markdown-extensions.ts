@@ -15,6 +15,7 @@ import { BlockMath, InlineMath } from '@tiptap/extension-mathematics';
 import { Details, DetailsContent, DetailsSummary } from '@tiptap/extension-details';
 import { Markdown } from '@tiptap/markdown';
 import { Marked } from 'marked';
+import { capMarkdownNesting } from '../../shared/markdown-nesting';
 import { t } from '../i18n';
 import { getSharedLowlight } from '../shared-lowlight';
 
@@ -56,6 +57,12 @@ export function richMarkdownMarked(): Marked {
         } as (typeof extensions)[number];
       })
     );
+  const rawLexer = marked.lexer.bind(marked);
+  marked.lexer = ((src: string, options?: Parameters<Marked['lexer']>[1]) =>
+    rawLexer(capMarkdownNesting(src), options)) as Marked['lexer'];
+  const rawParse = marked.parse.bind(marked);
+  marked.parse = ((src: string, options?: Parameters<Marked['parse']>[1]) =>
+    rawParse(capMarkdownNesting(src), options as never)) as Marked['parse'];
   return marked;
 }
 

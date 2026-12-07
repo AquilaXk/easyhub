@@ -1,4 +1,5 @@
 import { Marked, type Token, type Tokens } from 'marked';
+import { hasExcessiveMarkdownNesting } from '../../shared/markdown-nesting';
 import { t } from '../i18n';
 import { splitFrontMatter } from './rich-markdown-frontmatter';
 
@@ -97,9 +98,13 @@ export function richMarkdownSizeSupport(text: string): RichMarkdownSupport | nul
  *  blocks of one: everything it rejects is visible within the block that
  *  holds it, and definitions are rejected wherever they are). */
 export function richMarkdownBodySupport(body: string): RichMarkdownSupport {
+  const normalized = body.replace(/\r\n?/g, '\n');
+  if (hasExcessiveMarkdownNesting(normalized)) {
+    return { ok: false, reason: t('This file could not be parsed as Markdown.') };
+  }
   let tokens: ReturnType<Marked['lexer']>;
   try {
-    tokens = lexer.lexer(body.replace(/\r\n?/g, '\n'));
+    tokens = lexer.lexer(normalized);
   } catch {
     return { ok: false, reason: t('This file could not be parsed as Markdown.') };
   }

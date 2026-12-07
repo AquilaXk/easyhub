@@ -56,8 +56,16 @@ fn v6_refusal(ip: Ipv6Addr) -> Option<Refused> {
     {
         return refused;
     }
-    // Site-local, documentation, discard-only and local-use NAT64.
+    // IPv4-translated (::ffff:0:0:0/96, RFC 2765): non-global; name an embedded non-public IPv4 if present.
+    if h[..4] == [0; 4] && h[4] == 0xffff && h[5] == 0 {
+        return embedded(h[6], h[7]).or(Some(Refused::Itself));
+    }
+    // Site-local, documentation, discard-only, local-use NAT64, Teredo (2001::/32),
+    // Benchmarking (2001:2::/48), ORCHID (2001:10::/28), and ORCHIDv2 (2001:20::/28).
     if h[0] & 0xffc0 == 0xfec0
+        || (h[0] == 0x2001 && h[1] == 0x0000)
+        || (h[0] == 0x2001 && h[1] == 0x0002 && h[2] == 0x0000)
+        || (h[0] == 0x2001 && matches!(h[1] & 0xfff0, 0x0010 | 0x0020))
         || (h[0] == 0x2001 && h[1] == 0x0db8)
         || (h[0] == 0x3fff && h[1] < 0x1000)
         || (h[0] == 0x0100 && h[1] == 0 && h[2] == 0 && h[3] == 0)
@@ -95,4 +103,95 @@ pub fn public_refusal(ip: IpAddr) -> Option<Refused> {
 /// Whether `ip` is a globally reachable address.
 pub fn is_public(ip: IpAddr) -> bool {
     public_refusal(ip).is_none()
+}
+
+/// Extracts an embedded IPv4 address carried by IPv4-mapped (`::ffff:0:0/96`),
+/// IPv4-translated (`::ffff:0:0:0/96`), well-known NAT64 (`64:ff9b::/96`),
+/// 6to4 (`2002::/16`), or deprecated IPv4-compatible (`::/96` excluding `::`/`::1`) IPv6 forms.
+pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let h = ip.segments();
+    let quad = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if (h[..5] == [0; 5] && h[5] == 0xffff) || (h[..4] == [0; 4] && h[4] == 0xffff && h[5] == 0) {
+        return Some(quad(h[6], h[7]));
+    }
+    if h[0] == 0x64 && h[1] == 0xff9b && h[2..6] == [0; 4] {
+        return Some(quad(h[6], h[7]));
+    }
+    if h[0] == 0x2002 {
+        return Some(quad(h[1], h[2]));
+    }
+    if h[..6] == [0; 6] && ip != Ipv6Addr::UNSPECIFIED && ip != Ipv6Addr::LOCALHOST {
+        return Some(quad(h[6], h[7]));
+    }
+    None
+}
+
+/// Normalizes a hostname for SSRF/metadata comparison: converts Unicode IDNA dot separators
+/// (`U+3002`, `U+FF0E`, `U+FF61`) to ASCII `.`, lowercases ASCII, and strips trailing dots.
+pub fn normalize_domain_host(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => out.push('.'),
+            c => out.push(c.to_ascii_lowercase()),
+        }
+    }
+    out.trim_end_matches('.').to_owned()
+}
+
+/// Whether `host` names a loopback or cloud-metadata hostname that public fetches must refuse
+/// (`localhost`, `*.localhost`, `metadata.google.internal`, `metadata.goog`, with trailing dots or IDNA dot separators).
+pub fn is_blocked_special_hostname(host: &str) -> bool {
+    let norm = normalize_domain_host(host);
+    norm.is_empty() || norm == "localhost" || norm.ends_with(".localhost") || norm == "metadata.google.internal" || norm == "metadata.goog"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_ipv6_transition_and_reserved_ranges_are_refused() {
+        for addr in [
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:8.8.8.8",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1f:ffff::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_public(ip), "{addr} should be refused");
+        }
+        assert_eq!(public_refusal("::ffff:0:169.254.169.254".parse().unwrap()), Some(Refused::Embedded(Ipv4Addr::new(169, 254, 169, 254))));
+        for allowed in ["2001:4860:4860::8888", "2606:4700:4700::1111", "::ffff:8.8.8.8", "2001:30::1"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_public(ip), "{allowed} should be allowed");
+        }
+    }
+
+    #[test]
+    fn special_hostnames_with_trailing_dots_or_idna_dots_are_blocked() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "localhost..",
+            "sub.localhost",
+            "a.b.localhost.",
+            "sub\u{3002}localhost",
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "metadata\u{ff0e}google\u{ff61}internal",
+            "metadata.goog",
+        ] {
+            assert!(is_blocked_special_hostname(host), "{host}");
+        }
+        for host in ["example.com", "notlocalhost", "localhost.example.com", "metadata.example.com"] {
+            assert!(!is_blocked_special_hostname(host), "{host}");
+        }
+    }
 }

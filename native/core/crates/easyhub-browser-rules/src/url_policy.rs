@@ -4,12 +4,13 @@
 //! A refusal's `reason` is the message the TypeScript rules threw, word for word.
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
 use easyhub_js::JsRegex;
 use easyhub_js::js_to_lowercase;
 use easyhub_js::js_trim;
+use easyhub_js::ssrf_guard;
 use url::Url;
 
 use crate::redaction::{redact_browser_text, url_contains_secret};
@@ -85,10 +86,9 @@ impl std::error::Error for Refusal {}
 
 static SCHEME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^[a-z][a-z0-9+.-]*:", "i"));
 static LOOPBACK_V4: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^127(?:\.\d{1,3}){0,3}$", ""));
-static UNIQUE_LOCAL_V6: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^(?:fc|fd)[0-9a-f]{2}:", "i"));
-static LINK_LOCAL_V6: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^fe[89ab][0-9a-f]:", "i"));
-static MAPPED_V4: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$", "i"));
 static SENDER_DOMAIN: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^[\p{L}\p{N}.-]+$", "u"));
+
+const AWS_IPV6_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 /// Whether agent URL `raw` is exactly the https link `link` names, read within the window, on the registrable domain of the
 /// mail's sender: the one agent URL that may carry a token. Where the page redirects afterwards is its own.
@@ -119,13 +119,34 @@ fn normalized_hostname(value: &str) -> String {
     let lowered = js_to_lowercase(js_trim(value));
     let without_open = lowered.strip_prefix('[').unwrap_or(&lowered);
     let without_close = without_open.strip_suffix(']').unwrap_or(without_open);
-    without_close.strip_suffix('.').unwrap_or(without_close).to_owned()
+    ssrf_guard::normalize_domain_host(without_close)
+}
+
+fn parse_ipv6_address(value: &str) -> Option<Ipv6Addr> {
+    let host = normalized_hostname(value);
+    let (address, zone) = match host.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (host.as_str(), None),
+    };
+    let zone_ok = zone.is_none_or(|zone| !zone.is_empty() && zone.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':')));
+    if !zone_ok {
+        return None;
+    }
+    address.parse::<Ipv6Addr>().ok()
+}
+
+fn parse_ip_address(value: &str) -> Option<IpAddr> {
+    let host = normalized_hostname(value);
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return Some(IpAddr::V4(v4));
+    }
+    parse_ipv6_address(&host).map(IpAddr::V6)
 }
 
 /// Whether `hostname` is loopback (`localhost`, `*.localhost`, `::1`, `127.*`).
 pub fn is_loopback_hostname(hostname: &str) -> bool {
     let host = normalized_hostname(hostname);
-    host == "localhost" || host.ends_with(".localhost") || host == "::1" || LOOPBACK_V4.is_match(&host)
+    host == "localhost" || host.ends_with(".localhost") || parse_ipv6_address(&host).is_some_and(|ip| ip.is_loopback()) || LOOPBACK_V4.is_match(&host)
 }
 
 /// Node's `net.isIP`: 4, 6 or 0. An IPv6 address may carry a zone (`fe80::1%eth0`).
@@ -141,52 +162,24 @@ pub fn ip_version(host: &str) -> u8 {
     if zone_ok && address.parse::<Ipv6Addr>().is_ok() { 6 } else { 0 }
 }
 
-fn parse_ipv4(hostname: &str) -> Option<[u8; 4]> {
-    normalized_hostname(hostname).parse::<Ipv4Addr>().ok().map(|address| address.octets())
-}
-
-fn is_private_ipv4(hostname: &str) -> bool {
-    let Some([a, b, _, _]) = parse_ipv4(hostname) else { return false };
-    a == 0
-        || a == 10
-        || a == 127
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
-        || a >= 224
-}
-
-/// The IPv4 address an IPv4-mapped IPv6 one stands for, in dotted form.
-fn mapped_ipv4(hostname: &str) -> Option<String> {
-    let host = normalized_hostname(hostname);
-    if ip_version(&host) != 6 {
-        return None;
-    }
-    // URL canonicalization expands dotted IPv4 tails into two hexadecimal words.
-    let canonical = Url::parse(&format!("http://[{host}]/")).ok()?.host_str()?.trim_start_matches('[').trim_end_matches(']').to_owned();
-    let caps = MAPPED_V4.captures(&canonical)?;
-    let high = u32::from_str_radix(caps.get(1)?, 16).ok()?;
-    let low = u32::from_str_radix(caps.get(2)?, 16).ok()?;
-    Some(format!("{}.{}.{}.{}", high >> 8, high & 255, low >> 8, low & 255))
+fn is_metadata_ipv4(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200])
 }
 
 fn is_private_network_address(address: &str) -> bool {
-    let host = normalized_hostname(address);
-    if let Some(mapped) = mapped_ipv4(&host) {
-        return is_private_ipv4(&mapped);
-    }
-    match ip_version(&host) {
-        4 => is_private_ipv4(&host),
-        6 => host == "::" || host == "::1" || UNIQUE_LOCAL_V6.is_match(&host) || LINK_LOCAL_V6.is_match(&host),
-        _ => false,
-    }
+    parse_ip_address(address).is_some_and(|ip| !ssrf_guard::is_public(ip))
 }
 
 fn is_cloud_metadata_host(hostname: &str) -> bool {
-    let host = mapped_ipv4(hostname).unwrap_or_else(|| normalized_hostname(hostname));
-    matches!(host.as_str(), "169.254.169.254" | "169.254.170.2" | "100.100.100.200" | "metadata.google.internal" | "metadata.goog" | "fd00:ec2::254")
+    let host = normalized_hostname(hostname);
+    if matches!(host.as_str(), "metadata.google.internal" | "metadata.goog") {
+        return true;
+    }
+    match parse_ip_address(&host) {
+        Some(IpAddr::V4(v4)) => is_metadata_ipv4(v4),
+        Some(IpAddr::V6(v6)) => v6 == AWS_IPV6_METADATA || ssrf_guard::embedded_ipv4(v6).is_some_and(is_metadata_ipv4),
+        None => false,
+    }
 }
 
 fn allowed_by_domain_policy(hostname: &str, allowed_domains: &[&str]) -> bool {

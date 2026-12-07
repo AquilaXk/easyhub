@@ -6,6 +6,7 @@ mod array_sort;
 mod date_string;
 mod default_locale;
 pub mod device_paths;
+pub mod env_scrub;
 mod json;
 mod json_error;
 mod json_parse;

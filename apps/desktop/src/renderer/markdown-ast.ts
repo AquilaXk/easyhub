@@ -4,6 +4,7 @@ import remarkParse from 'remark-parse';
 import remarkRehype from 'remark-rehype';
 import { containsMarkdownMath } from './markdown-math-detect';
 import { safeMarkdownUrl } from './markdown-url';
+import { capMarkdownNesting } from '../shared/markdown-nesting';
 import { rehypeSharedHighlight } from './shared-lowlight';
 
 import {
@@ -231,13 +232,13 @@ function runProcessor(processor: MarkdownProcessor, source: string): MarkdownAst
 }
 
 export function parseMarkdownToHast(text: string): MarkdownAstRoot {
-  const source = String(text ?? '');
+  const source = capMarkdownNesting(String(text ?? ''));
   const processor = mathProcessor && containsMarkdownMath(source) ? mathProcessor : baseProcessor;
   return runProcessor(processor, source);
 }
 
 export async function parseMarkdownToHastAsync(text: string): Promise<MarkdownAstRoot> {
-  const source = String(text ?? '');
+  const source = capMarkdownNesting(String(text ?? ''));
   if (containsMarkdownMath(source) && !mathProcessor) {
     await loadMarkdownMathSupport();
   }

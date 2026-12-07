@@ -18,6 +18,10 @@ use url::Url;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The protocol version a discovery request names (the MCP spec revision this client speaks).
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+// WHY: bounds OAuth metadata, registration, and token responses against memory exhaustion DoS.
+const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
+// WHY: caps OAuth token lifetime to 365 days so unbounded expires_in values cannot create permanent grants.
+const MAX_EXPIRES_IN_SECS: u64 = 365 * 86_400;
 
 /// The `WWW-Authenticate` parameters a sign-in challenge carries.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -50,15 +54,112 @@ pub struct Discovery {
     pub authorization_server_metadata: Option<Value>,
 }
 
-impl Discovery {
-    fn endpoint(&self, key: &str, fallback_path: &str) -> Option<Url> {
-        let advertised = self.authorization_server_metadata.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str);
-        match advertised {
-            Some(url) => Url::parse(url).ok(),
-            // A server with no metadata uses the legacy default paths.
-            None if self.authorization_server_metadata.is_none() => Url::parse(&self.authorization_server_url).ok()?.join(fallback_path).ok(),
-            None => None,
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            let norm = easyhub_js::ssrf_guard::normalize_domain_host(name);
+            norm == "localhost" || norm.ends_with(".localhost")
         }
+        None => false,
+    }
+}
+
+fn is_loopback_http(url: &Url) -> bool {
+    url.scheme() == "http" && is_loopback_host(url)
+}
+
+/// Validates an OAuth endpoint URL: requires `https` (or loopback `http` only when the
+/// configured server/issuer itself is loopback `http`), forbids embedded userinfo or fragments,
+/// and rejects private/metadata literal IP or reserved hostnames for non-loopback `https` URLs.
+fn is_trusted_oauth_url(url: &Url, allow_loopback_http: bool) -> bool {
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => match url.host() {
+            Some(url::Host::Ipv4(ip)) => easyhub_js::ssrf_guard::is_public(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => easyhub_js::ssrf_guard::is_public(std::net::IpAddr::V6(ip)),
+            Some(url::Host::Domain(name)) => !easyhub_js::ssrf_guard::is_blocked_special_hostname(name),
+            None => false,
+        },
+        "http" => allow_loopback_http && is_loopback_host(url),
+        _ => false,
+    }
+}
+
+/// RFC 8414 §3.3 issuer identity comparison: exact origin and normalized path (tolerating a
+/// trailing slash difference), with no query or fragment.
+fn issuers_match(advertised: &str, expected: &Url) -> bool {
+    let Ok(adv) = Url::parse(advertised) else { return false };
+    if adv.query().is_some() || adv.fragment().is_some() || !adv.username().is_empty() || adv.password().is_some() {
+        return false;
+    }
+    adv.origin() == expected.origin() && adv.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
+}
+
+/// RFC 6750 bearer token syntax (`b64token`): rejects empty tokens, whitespace, CRLF, and any
+/// header-injection characters.
+fn is_valid_bearer_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+}
+
+/// Validates `access_token` syntax and normalizes `expires_in` to `0..=MAX_EXPIRES_IN_SECS`.
+fn validate_and_normalize_token_response(mut body: Value) -> Option<Value> {
+    let obj = body.as_object_mut()?;
+    let access_token = obj.get("access_token").and_then(Value::as_str)?;
+    if !is_valid_bearer_token(access_token) {
+        return None;
+    }
+    if let Some(raw_expires) = obj.get("expires_in")
+        && !raw_expires.is_null()
+    {
+        let clamped = if let Some(u) = raw_expires.as_u64() {
+            u.min(MAX_EXPIRES_IN_SECS)
+        } else if let Some(i) = raw_expires.as_i64() {
+            if i <= 0 { 0 } else { (i as u64).min(MAX_EXPIRES_IN_SECS) }
+        } else {
+            let f = raw_expires.as_f64()?;
+            if !f.is_finite() {
+                return None;
+            }
+            if f <= 0.0 { 0 } else { (f.floor() as u64).min(MAX_EXPIRES_IN_SECS) }
+        };
+        obj.insert("expires_in".to_owned(), Value::from(clamped));
+    }
+    Some(body)
+}
+
+async fn read_bounded_json(mut response: reqwest::Response) -> Option<Value> {
+    if response.content_length().is_some_and(|len| len > MAX_OAUTH_RESPONSE_BYTES as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_OAUTH_RESPONSE_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).ok()
+}
+
+impl Discovery {
+    fn allow_loopback_http(&self) -> bool {
+        Url::parse(&self.authorization_server_url).is_ok_and(|u| is_loopback_http(&u))
+    }
+
+    fn endpoint(&self, key: &str, fallback_path: &str) -> Option<Url> {
+        let allow_loopback = self.allow_loopback_http();
+        let advertised = self.authorization_server_metadata.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str);
+        let url = match advertised {
+            Some(url) => Url::parse(url).ok()?,
+            // A server with no metadata uses the legacy default paths.
+            None if self.authorization_server_metadata.is_none() => Url::parse(&self.authorization_server_url).ok()?.join(fallback_path).ok()?,
+            None => return None,
+        };
+        is_trusted_oauth_url(&url, allow_loopback).then_some(url)
     }
 
     pub fn authorization_endpoint(&self) -> Option<Url> {
@@ -74,7 +175,10 @@ impl Discovery {
     }
 
     pub fn revocation_endpoint(&self) -> Option<String> {
-        self.authorization_server_metadata.as_ref()?.get("revocation_endpoint")?.as_str().map(str::to_owned)
+        let allow_loopback = self.allow_loopback_http();
+        let raw = self.authorization_server_metadata.as_ref()?.get("revocation_endpoint")?.as_str()?;
+        let url = Url::parse(raw).ok()?;
+        is_trusted_oauth_url(&url, allow_loopback).then(|| url.to_string())
     }
 
     pub fn authorization_endpoint_text(&self) -> Option<String> {
@@ -197,17 +301,22 @@ impl Protocol {
         if !response.status().is_success() {
             return MetadataFetch::Miss;
         }
-        match response.json::<Value>().await.ok().filter(Value::is_object) {
+        match read_bounded_json(response).await.filter(Value::is_object) {
             Some(metadata) => MetadataFetch::Found(metadata),
             None => MetadataFetch::Miss,
         }
     }
 
-    /// The protected-resource metadata of `server`: the challenge's hint, else the path-aware
-    /// well-known URL, else the root one.
+    /// The protected-resource metadata of `server`: the challenge's hint (strictly same-origin and
+    /// trusted scheme), else the path-aware well-known URL, else the root one.
     async fn resource_metadata(&self, server: &Url, hint: Option<&str>) -> Option<(Value, String)> {
+        let allow_loopback = is_loopback_http(server);
         let mut candidates: Vec<String> = Vec::new();
         if let Some(hint) = hint {
+            let Ok(hint_url) = Url::parse(hint) else { return None };
+            if !is_trusted_oauth_url(&hint_url, allow_loopback) || hint_url.origin() != server.origin() {
+                return None;
+            }
             candidates.push(hint.to_owned());
         } else {
             let path = server.path().trim_end_matches('/');
@@ -219,6 +328,9 @@ impl Protocol {
         }
         for candidate in candidates {
             let Ok(url) = Url::parse(&candidate) else { continue };
+            if !is_trusted_oauth_url(&url, allow_loopback) {
+                continue;
+            }
             match self.get_json(&url).await {
                 MetadataFetch::Found(metadata) => return Some((metadata, candidate)),
                 MetadataFetch::Miss => continue,
@@ -229,6 +341,10 @@ impl Protocol {
     }
 
     async fn server_metadata(&self, issuer: &Url) -> Result<Option<Value>, TokenError> {
+        let allow_loopback = is_loopback_http(issuer);
+        if !is_trusted_oauth_url(issuer, allow_loopback) {
+            return Err(TokenError::Failed);
+        }
         let path = issuer.path().trim_end_matches('/');
         let origin = issuer.origin().ascii_serialization();
         let candidates = if path.is_empty() {
@@ -243,12 +359,27 @@ impl Protocol {
         for candidate in candidates {
             let Ok(url) = Url::parse(&candidate) else { continue };
             match self.get_json(&url).await {
-                MetadataFetch::Found(metadata)
-                    if metadata.get("authorization_endpoint").is_some_and(Value::is_string) && metadata.get("token_endpoint").is_some_and(Value::is_string) =>
-                {
-                    return Ok(Some(metadata));
+                MetadataFetch::Found(metadata) => {
+                    if let Some(advertised_issuer) = metadata.get("issuer") {
+                        let Some(adv_str) = advertised_issuer.as_str() else { continue };
+                        if !issuers_match(adv_str, issuer) {
+                            continue;
+                        }
+                    }
+                    let endpoint_ok = |key: &str, required: bool| match metadata.get(key) {
+                        Some(Value::String(raw)) => Url::parse(raw).is_ok_and(|u| is_trusted_oauth_url(&u, allow_loopback)),
+                        Some(_) => false,
+                        None => !required,
+                    };
+                    if endpoint_ok("authorization_endpoint", true)
+                        && endpoint_ok("token_endpoint", true)
+                        && endpoint_ok("registration_endpoint", false)
+                        && endpoint_ok("revocation_endpoint", false)
+                    {
+                        return Ok(Some(metadata));
+                    }
                 }
-                MetadataFetch::Found(_) | MetadataFetch::Miss => continue,
+                MetadataFetch::Miss => continue,
                 MetadataFetch::ServerError => return Err(TokenError::Failed),
             }
         }
@@ -256,13 +387,19 @@ impl Protocol {
     }
 
     pub async fn discover(&self, server: &Url, hint: Option<&str>) -> Result<Discovery, TokenError> {
+        let allow_loopback = is_loopback_http(server);
         let resource = self.resource_metadata(server, hint).await;
-        let authorization_server_url = resource
-            .as_ref()
-            .and_then(|(m, _)| m.get("authorization_servers")?.as_array()?.first()?.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| origin_root(server));
+        let authorization_server_url =
+            match resource.as_ref().and_then(|(m, _)| m.get("authorization_servers")?.as_array()?.first()?.as_str()).filter(|s| !s.is_empty()) {
+                Some(advertised) => {
+                    let parsed = Url::parse(advertised).map_err(|_| TokenError::Failed)?;
+                    if !is_trusted_oauth_url(&parsed, allow_loopback) {
+                        return Err(TokenError::Failed);
+                    }
+                    advertised.to_owned()
+                }
+                None => origin_root(server),
+            };
         let authorization_server_metadata = match Url::parse(&authorization_server_url) {
             Ok(issuer) => self.server_metadata(&issuer).await?,
             Err(_) => None,
@@ -292,7 +429,7 @@ impl Protocol {
         if !response.status().is_success() {
             return Err(TokenError::Failed);
         }
-        let info: Value = response.json().await.map_err(|_| TokenError::Failed)?;
+        let info: Value = read_bounded_json(response).await.ok_or(TokenError::Failed)?;
         ClientCredentials::from_info(&info).map(|_| info).ok_or(TokenError::Failed)
     }
 
@@ -328,9 +465,9 @@ impl Protocol {
         }
         let response = request.form(&form).send().await.map_err(|_| TokenError::Failed)?;
         let status = response.status();
-        let body: Value = response.json().await.unwrap_or(Value::Null);
+        let body: Value = read_bounded_json(response).await.unwrap_or(Value::Null);
         if status.is_success() {
-            return body.get("access_token").is_some_and(Value::is_string).then_some(body).ok_or(TokenError::Failed);
+            return validate_and_normalize_token_response(body).ok_or(TokenError::Failed);
         }
         match body.get("error").and_then(Value::as_str) {
             Some(code) => Err(TokenError::Oauth(code.to_owned())),
@@ -341,7 +478,7 @@ impl Protocol {
     /// RFC 7009: revokes the grant at `endpoint`; true when the server confirmed it.
     pub async fn revoke(&self, endpoint: &str, token: &str, is_refresh: bool, client: &ClientCredentials) -> bool {
         let Ok(url) = Url::parse(endpoint) else { return false };
-        if url.scheme() != "https" {
+        if !is_trusted_oauth_url(&url, false) {
             return false;
         }
         let mut form = vec![
@@ -394,5 +531,57 @@ mod tests {
         let pair = pkce();
         assert_eq!(pair.challenge, URL_SAFE_NO_PAD.encode(Sha256::digest(pair.verifier.as_bytes())));
         assert!(pair.verifier.len() >= 43);
+    }
+
+    #[test]
+    fn oauth_url_issuer_and_token_boundaries_fail_closed() {
+        assert!(is_trusted_oauth_url(&Url::parse("https://as.example/token").unwrap(), false));
+        assert!(is_trusted_oauth_url(&Url::parse("https://oauth2.googleapis.com/token").unwrap(), false));
+        assert!(is_trusted_oauth_url(&Url::parse("http://127.0.0.1:8080/token").unwrap(), true));
+        for bad in [
+            "http://as.example/token",
+            "http://127.0.0.1:8080/token",
+            "https://user:pass@as.example/token",
+            "https://as.example/token#frag",
+            "https://169.254.169.254/latest",
+            "https://127.0.0.1/token",
+            "https://localhost/token",
+            "https://sub.localhost/token",
+            "https://metadata.google.internal/token",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_trusted_oauth_url(&Url::parse(bad).unwrap(), false), "expected untrusted: {bad}");
+        }
+
+        let expected = Url::parse("https://as.example/tenant/").unwrap();
+        assert!(issuers_match("https://as.example/tenant", &expected));
+        assert!(issuers_match("https://as.example/tenant/", &expected));
+        assert!(!issuers_match("https://evil.example/tenant", &expected));
+        assert!(!issuers_match("https://as.example/other", &expected));
+        assert!(!issuers_match("https://as.example/tenant?x=1", &expected));
+
+        let bad_discovery = Discovery {
+            authorization_server_url: "https://as.example/".into(),
+            authorization_server_metadata: Some(json!({
+                "authorization_endpoint": "http://as.example/auth",
+                "token_endpoint": "https://user:pw@as.example/token",
+                "revocation_endpoint": "https://169.254.169.254/revoke",
+            })),
+            ..Discovery::default()
+        };
+        assert!(bad_discovery.authorization_endpoint().is_none());
+        assert!(bad_discovery.token_endpoint().is_none());
+        assert!(bad_discovery.revocation_endpoint().is_none());
+
+        assert!(validate_and_normalize_token_response(json!({"access_token": "abc.def_123~+/=-"})).is_some());
+        assert!(validate_and_normalize_token_response(json!({"access_token": "tok\r\nX-Injected: 1"})).is_none());
+        assert!(validate_and_normalize_token_response(json!({"access_token": "tok with space"})).is_none());
+        assert!(validate_and_normalize_token_response(json!({"access_token": ""})).is_none());
+
+        let capped = validate_and_normalize_token_response(json!({"access_token": "ok", "expires_in": 999_999_999u64})).unwrap();
+        assert_eq!(capped["expires_in"].as_u64(), Some(MAX_EXPIRES_IN_SECS));
+        let floored = validate_and_normalize_token_response(json!({"access_token": "ok", "expires_in": -50})).unwrap();
+        assert_eq!(floored["expires_in"].as_u64(), Some(0));
+        assert!(validate_and_normalize_token_response(json!({"access_token": "ok", "expires_in": "soon"})).is_none());
     }
 }

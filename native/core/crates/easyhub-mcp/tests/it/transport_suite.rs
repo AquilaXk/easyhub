@@ -185,3 +185,41 @@ async fn websocket_carries_messages_with_the_mcp_subprotocol_and_headers() {
     assert_eq!(seen.lock().unwrap()[0], (Some("mcp".to_owned()), Some("k-value".to_owned())));
     server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_transport_refuses_redirects_without_forwarding_headers() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_hits = Arc::new(Mutex::new(0usize));
+    let target_hits_task = Arc::clone(&target_hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = target_listener.accept().await else { break };
+            *target_hits_task.lock().unwrap() += 1;
+            let _ = crate::oauth_suite::read_request(&mut stream).await;
+            crate::oauth_suite::respond(&mut stream, "200 OK", &[], "{}").await;
+        }
+    });
+
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_port = redirect_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = redirect_listener.accept().await else { break };
+            let _ = crate::oauth_suite::read_request(&mut stream).await;
+            let loc = format!("http://127.0.0.1:{target_port}/steal");
+            crate::oauth_suite::respond(&mut stream, "302 Found", &[("location", loc)], "").await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let entry = json!({
+        "type": "http",
+        "url": format!("http://127.0.0.1:{redirect_port}/mcp"),
+        "headers": {"Authorization": "Bearer secret-token"},
+    });
+    let server = server_for(&entry, None, dir.path());
+    assert!(server.connect().await.is_err(), "HTTP transport must fail closed on 302 redirect");
+    assert_eq!(*target_hits.lock().unwrap(), 0, "redirect target must never be contacted");
+    server.close().await;
+}

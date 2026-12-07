@@ -78,7 +78,7 @@ impl HttpTransport {
             map.insert(name, value);
         }
         let (incoming, rx) = mpsc::unbounded_channel();
-        let client = reqwest::Client::builder().build().map_err(request_error)?;
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(request_error)?;
         // `*.easyhub.invalid` never resolves: the built-in Google connectors are answered here (`connectors/google-mcp.mjs`).
         let google = match crate::google_mcp::service(&url) {
             Some(_) => Some(Arc::new(NetworkFetch::new().map_err(TransportError::Request)?) as Arc<dyn GoogleFetch>),

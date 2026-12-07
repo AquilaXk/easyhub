@@ -2,6 +2,7 @@ import { getSchema, type AnyExtension, type JSONContent } from '@tiptap/core';
 import type { Mark, Node as ProseMirrorNode, Schema } from '@tiptap/pm/model';
 import { MarkdownManager } from '@tiptap/markdown';
 import { Marked, type Token, type Tokens } from 'marked';
+import { capMarkdownNesting, hasExcessiveMarkdownNesting } from '../../shared/markdown-nesting';
 import { t } from '../i18n';
 import { createRichMarkdownExtensions, INLINE_MATH_SOURCE, richMarkdownMarked } from './rich-markdown-extensions';
 
@@ -10,7 +11,7 @@ import { createRichMarkdownExtensions, INLINE_MATH_SOURCE, richMarkdownMarked } 
 const reference = new Marked({ gfm: true, async: false });
 
 function referenceHtml(markdown: string): string {
-  return reference.parse(markdown, { async: false }) as string;
+  return reference.parse(capMarkdownNesting(markdown), { async: false }) as string;
 }
 
 const EXACT_SPAN = new RegExp(
@@ -105,7 +106,7 @@ export function richMarkdownCodecFor(schema: Schema, manager: MarkdownManager): 
   return {
     schema,
     parse(markdown) {
-      const json = manager.parse(markdown.replace(/\r\n?/g, '\n'));
+      const json = manager.parse(capMarkdownNesting(markdown.replace(/\r\n?/g, '\n')));
       const node = schema.nodeFromJSON(json.content?.length ? json : { type: 'doc', content: [{ type: 'paragraph' }] });
       node.check();
       return node.toJSON();
@@ -270,6 +271,7 @@ interface SourceUnit {
 /** Top-level blocks with their source offsets, or null when the lexer did not
  *  account for every character (offsets would then be unreliable). */
 function sourceBlocks(text: string): SourceUnit[] | null {
+  if (hasExcessiveMarkdownNesting(text)) return null;
   let tokens: Token[];
   try {
     tokens = reference.lexer(text);
@@ -291,6 +293,7 @@ function sourceBlocks(text: string): SourceUnit[] | null {
  *  token type and source span (trailing newlines excluded), or null when the
  *  lexer did not account for every character. */
 export function markdownBlockSpans(text: string): { type: string; start: number; end: number }[] | null {
+  if (hasExcessiveMarkdownNesting(text)) return null;
   let tokens: Token[];
   try {
     tokens = reference.lexer(text);

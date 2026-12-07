@@ -63,7 +63,9 @@ impl CarriageReturnFolder {
     }
 }
 
-const HARNESS_WORDS: [&str; 20] = [
+// COUPLING: single-word tags listed here plus hyphenated/underscored/namespaced tags must cover every tag in
+// `easyhub_protocol::text_class::INJECTED_AUTHORITY_TAGS` (pinned by `authority_tags_are_all_escaped`).
+const HARNESS_WORDS: [&str; 22] = [
     "system",
     "result",
     "results",
@@ -84,6 +86,8 @@ const HARNESS_WORDS: [&str; 20] = [
     "invoke",
     "parameter",
     "thinking",
+    "skill",
+    "event",
 ];
 
 fn is_word(c: char) -> bool {
@@ -168,6 +172,23 @@ mod tests {
         assert_eq!(escape_harness_tags("<error>"), "&lt;error>");
         assert_eq!(escape_harness_tags("<errors>"), "<errors>");
         assert_eq!(escape_harness_tags("<ns:tag"), "&lt;ns:tag");
+        assert_eq!(escape_harness_tags("<skill>body</skill>"), "&lt;skill>body&lt;/skill>");
+        assert_eq!(escape_harness_tags("<event type=\"x\">e</event>"), "&lt;event type=\"x\">e&lt;/event>");
+    }
+
+    #[test]
+    fn authority_tags_are_all_escaped() {
+        let extra = ["task-notification", "easyhub-runtime", "command-name"];
+        for tag in easyhub_protocol::text_class::INJECTED_AUTHORITY_TAGS.iter().chain(extra.iter()) {
+            let open = format!("<{tag}>");
+            assert_eq!(escape_harness_tags(&open), format!("&lt;{tag}>"), "open {tag}");
+            let with_attr = format!("<{tag} id=\"1\">");
+            assert_eq!(escape_harness_tags(&with_attr), format!("&lt;{tag} id=\"1\">"), "attr {tag}");
+            let close = format!("</{tag}>");
+            assert_eq!(escape_harness_tags(&close), format!("&lt;/{tag}>"), "close {tag}");
+            let upper = format!("<{}>", tag.to_ascii_uppercase());
+            assert_eq!(escape_harness_tags(&upper), format!("&lt;{}>", tag.to_ascii_uppercase()), "upper {tag}");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import type { VisualizeInlineContent } from '../shared/visualize';
+import { capMarkdownNesting } from '../shared/markdown-nesting';
 
 export const INLINE_FRAME_SANDBOX = 'allow-same-origin';
 
@@ -129,7 +130,7 @@ async function renderHtml(source: string): Promise<InlineRender> {
 
 async function renderMarkdown(source: string): Promise<InlineRender> {
   const { marked } = await import('marked');
-  const html = marked.parse(source, { gfm: true, async: false });
+  const html = marked.parse(capMarkdownNesting(source), { gfm: true, async: false });
   return renderHtml(html);
 }
 

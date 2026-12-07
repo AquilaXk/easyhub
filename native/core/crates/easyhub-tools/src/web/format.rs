@@ -3,6 +3,7 @@
 
 use super::pipeline::Attempt;
 use super::pipeline::Failure;
+use crate::exec::escape_harness_tags;
 
 pub const DEFAULT_FETCH_MAX_LENGTH: u64 = 20_000;
 
@@ -122,7 +123,8 @@ pub fn format_fetch(items: &[&FetchItem], urls_truncated: usize) -> String {
         .map(|item| match item {
             FetchItem::Error { url, error, error_code } => {
                 let summary = easyhub_js::js_words(error).collect::<Vec<_>>().join(" ");
-                format!("[{url}] {error_code}: {summary}")
+                let raw = format!("[{url}] {error_code}: {summary}");
+                if raw.contains('<') { escape_harness_tags(&raw) } else { raw }
             }
             FetchItem::Success { requested_url, url, title, window, truncated, failures, attempts } => {
                 let meta = format!("range={}..{}/{}", window.start, window.end, window.total_length);
@@ -137,7 +139,8 @@ pub fn format_fetch(items: &[&FetchItem], urls_truncated: usize) -> String {
                     head.push("[response truncated at 10 MB]".to_string());
                 }
                 head.extend(diagnostics(None, false, failures, attempts));
-                format!("{}\n\n{}{}", head.join("\n"), window.content, continuation(window))
+                let raw = format!("{}\n\n{}{}", head.join("\n"), window.content, continuation(window));
+                if raw.contains('<') { escape_harness_tags(&raw) } else { raw }
             }
         })
         .collect();

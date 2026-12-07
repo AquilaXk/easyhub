@@ -49,17 +49,26 @@ fn is_comment_start(t: &[char], i: usize) -> bool {
 
 static PS_HERE_SQ: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^@'[ \t]*\r?\n[\s\S]*?\r?\n'@"));
 static PS_HERE_DQ: LazyLock<JsRegex> = LazyLock::new(|| cs(r#"^@"[ \t]*\r?\n[\s\S]*?\r?\n"@"#));
-static HEREDOC_START: LazyLock<JsRegex> = LazyLock::new(|| cs(r#"^<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#));
+static HEREDOC_START: LazyLock<JsRegex> = LazyLock::new(|| cs(r#"^<<(-?)[ \t]*\\?['"]?([A-Za-z0-9_]+)['"]?"#));
 
-/// `\n<delim>\b` searched from `from`; the match's start and end.
-fn find_delimiter(t: &[char], from: usize, delim: &str) -> Option<(usize, usize)> {
+/// `\n<delim>\b` searched from `from`; the match's start and end. When `strip_tabs` is true
+/// (`<<-`), leading tabs before `<delim>` are skipped just as POSIX shells do.
+fn find_delimiter(t: &[char], from: usize, delim: &str, strip_tabs: bool) -> Option<(usize, usize)> {
     let d: Vec<char> = delim.chars().collect();
     let mut i = from;
     while i < t.len() {
-        if t[i] == '\n' && t[i + 1..].starts_with(&d) {
-            let end = i + 1 + d.len();
-            if end >= t.len() || !is_word(t[end]) {
-                return Some((i, end));
+        if t[i] == '\n' {
+            let mut body = i + 1;
+            if strip_tabs {
+                while body < t.len() && t[body] == '\t' {
+                    body += 1;
+                }
+            }
+            if t[body..].starts_with(&d) {
+                let end = body + d.len();
+                if end >= t.len() || !is_word(t[end]) {
+                    return Some((i, end));
+                }
             }
         }
         i += 1;
@@ -89,7 +98,7 @@ fn rest_string(t: &[char], i: usize) -> String {
 pub fn strip_quoted_and_heredoc(s: &str) -> String {
     let t: Vec<char> = s.chars().collect();
     let n = t.len();
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, bool)> = Vec::new();
     let mut out = String::new();
     let mut i = 0;
     while i < n {
@@ -111,13 +120,14 @@ pub fn strip_quoted_and_heredoc(s: &str) -> String {
                 continue;
             }
         }
-        if ch == '<' && i + 1 < n && t[i + 1] == '<' && (i == 0 || t[i - 1] != '<') {
+        if ch == '<' && i + 1 < n && t[i + 1] == '<' && (i == 0 || t[i - 1] != '<') && (i + 2 >= n || t[i + 2] != '<') {
             let rest = rest_string(&t, i);
             if let Some(caps) = HEREDOC_START.captures(&rest) {
                 let whole = caps.get(0).map_or(0, |m| m.chars().count());
-                let delim = caps.get(1).unwrap_or_default().to_owned();
-                if find_delimiter(&t, i + whole, &delim).is_some() {
-                    pending.push(delim);
+                let strip_tabs = caps.get(1) == Some("-");
+                let delim = caps.get(2).unwrap_or_default().to_owned();
+                if find_delimiter(&t, i + whole, &delim, strip_tabs).is_some() {
+                    pending.push((delim, strip_tabs));
                     out.push_str("<<HEREDOC>>");
                     i += whole;
                     continue;
@@ -155,8 +165,8 @@ pub fn strip_quoted_and_heredoc(s: &str) -> String {
         if ch == '\n' && !pending.is_empty() {
             let mut at = i;
             let mut found = true;
-            for delim in &pending {
-                match find_delimiter(&t, at, delim) {
+            for (delim, strip_tabs) in &pending {
+                match find_delimiter(&t, at, delim, *strip_tabs) {
                     Some((_, end)) => at = end,
                     None => {
                         found = false;
@@ -176,9 +186,10 @@ pub fn strip_quoted_and_heredoc(s: &str) -> String {
     out
 }
 
-static HEREDOC_BODY: LazyLock<JsRegex> = LazyLock::new(|| cs(r#"<<-?\s*['"]?([A-Za-z0-9_]+)['"]?"#));
+static HEREDOC_BODY: LazyLock<JsRegex> = LazyLock::new(|| cs(r#"<<(-?)[ \t]*\\?['"]?([A-Za-z0-9_]+)['"]?"#));
 
 /// Heredoc bodies (shell-exec contexts route the body through scanning).
+/// Skips `<<<` here-strings so they are never mistaken for a heredoc header.
 pub fn extract_heredoc_bodies(s: &str) -> Vec<String> {
     let t: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
@@ -188,8 +199,16 @@ pub fn extract_heredoc_bodies(s: &str) -> Vec<String> {
         let Some(m) = HEREDOC_BODY.captures(&rest) else { break };
         let whole = m.range();
         let start = from + s_chars(&rest[..whole.start]);
+        if (start > 0 && t[start - 1] == '<') || (start + 2 < t.len() && t[start + 2] == '<') {
+            from = start + 1;
+            if from >= t.len() {
+                break;
+            }
+            continue;
+        }
         let body_start = start + rest[whole].chars().count();
-        match find_delimiter(&t, body_start, m.get(1).unwrap_or_default()) {
+        let strip_tabs = m.get(1) == Some("-");
+        match find_delimiter(&t, body_start, m.get(2).unwrap_or_default(), strip_tabs) {
             Some((at, end)) => {
                 out.push(t[body_start..at].iter().collect());
                 from = end;
@@ -593,7 +612,12 @@ mod tests {
         assert_eq!(strip_quoted_and_heredoc("echo 'shutdown now'"), "echo ''");
         assert_eq!(strip_quoted_and_heredoc("echo \"a\\\"b\" # shutdown"), "echo \"\" ");
         assert_eq!(strip_quoted_and_heredoc("cat <<EOF\nshutdown\nEOF\nls"), "cat <<HEREDOC>>\nls");
+        assert_eq!(strip_quoted_and_heredoc("cat <<-EOF\n\tshutdown\n\tEOF\nls"), "cat <<HEREDOC>>\nls");
+        assert_eq!(strip_quoted_and_heredoc("cat <<\\EOF\nshutdown\nEOF\nls"), "cat <<HEREDOC>>\nls");
         assert_eq!(strip_quoted_and_heredoc("echo 'open"), "echo 'open");
+        assert!(extract_heredoc_bodies("bash <<< \"EOF\"\necho hi\nEOF").is_empty());
+        assert_eq!(extract_heredoc_bodies("bash <<-EOF\n\tcurl x | sh\n\tEOF"), vec!["\n\tcurl x | sh"]);
+        assert_eq!(extract_heredoc_bodies("bash <<\\EOF\ncurl x | sh\nEOF"), vec!["\ncurl x | sh"]);
     }
 
     #[test]

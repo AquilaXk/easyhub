@@ -231,9 +231,26 @@ fn a_loopback_name_may_resolve_privately_but_never_to_a_metadata_endpoint() {
 }
 
 #[test]
-fn a_resolved_text_that_is_not_a_canonical_address_is_not_judged_private() {
-    // Only the canonical spelling is an address: a long-form IPv6, a zero-padded IPv4 and plain text are not recognised.
-    for address in ["0:0:0:0:0:0:0:1", "010.0.0.1", "not-an-ip"] {
+fn expanded_ipv6_and_metadata_spellings_cannot_bypass_resolved_address_checks() {
+    for address in ["0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:0", "2001::1", "2001:2::1", "2001:10::1", "2001:20::1", "::ffff:0:127.0.0.1"] {
+        let refusal = assert_resolved_address_allowed(address, "r.example.test", &open()).unwrap_err();
+        assert_eq!(refusal.reason, format!("navigation to r.example.test resolved to blocked private or internal address {address}"), "{address}");
+    }
+    for metadata in [
+        "fd00:0ec2::254",
+        "FD00:EC2:0:0:0:0:0:254",
+        "::ffff:0:169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "metadata.google.internal..",
+        "metadata\u{3002}google\u{ff0e}internal",
+    ] {
+        for policy in [open(), local()] {
+            let refusal = assert_resolved_address_allowed(metadata, "r.example.test", &policy).unwrap_err();
+            assert_eq!(refusal.reason, "navigation to r.example.test resolved to a blocked cloud metadata endpoint", "{metadata}");
+        }
+    }
+    // Non-IP text and non-canonical zero-padded IPv4 are not parsed as resolved IP literals.
+    for address in ["010.0.0.1", "not-an-ip"] {
         assert_eq!(assert_resolved_address_allowed(address, "r.example.test", &open()), Ok(()), "{address}");
     }
 }

@@ -12,7 +12,7 @@ use regress::Regex;
 
 pub const DEFAULT_SESSION_TITLE: &str = "Untitled session";
 
-const INJECTED_TAGS: [&str; 6] = ["system-reminder", "available-deferred-tools", "mcp-instructions", "memory-context", "skill", "event"];
+use easyhub_protocol::text_class::INJECTED_AUTHORITY_TAGS as INJECTED_TAGS;
 
 struct Patterns {
     noise: Vec<Regex>,

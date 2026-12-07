@@ -50,6 +50,11 @@ component listed here. Each component keeps its own copyright notice.
   https://github.com/lidge-jun/opencodex
   Copyright (c) 2026 opencodex contributors
 
+  DeerFlow (Markdown nesting DoS caps and environment/URL safety patterns)
+  https://github.com/bytedance/deer-flow
+  Copyright (c) 2025 Bytedance Ltd. and/or its affiliates
+  Copyright (c) 2025-2026 DeerFlow Authors
+
   The remaining MIT-licensed Rust crates, with their copyright holders, are
   listed in rust-crates-NOTICE.txt.
 

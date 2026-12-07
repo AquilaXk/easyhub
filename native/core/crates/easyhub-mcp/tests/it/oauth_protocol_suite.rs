@@ -222,3 +222,54 @@ fn a_connect_that_only_needs_a_sign_in_and_a_scope_not_granted_are_told_apart_fr
     assert!(!is_reauthentication_required("connection refused"));
     assert!(!is_scope_not_granted("connection refused"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_rejects_cross_origin_hint_mismatched_issuer_and_oversized_body() {
+    use easyhub_mcp::oauth::protocol::ClientCredentials;
+
+    let (attacker_base, attacker_seen) =
+        spawn_metadata_server(|_path, base| ("200 OK", json!({"resource": base, "authorization_servers": [base]}).to_string())).await;
+
+    let oversized = format!("{{\"issuer\":\"x\",\"pad\":\"{}\"}}", "a".repeat(300 * 1024));
+    let (base, _seen) = spawn_metadata_server(move |path, base| match path {
+        "/.well-known/oauth-authorization-server" => (
+            "200 OK",
+            json!({
+                "issuer": "https://attacker.example",
+                "authorization_endpoint": format!("{base}/auth"),
+                "token_endpoint": format!("{base}/token"),
+            })
+            .to_string(),
+        ),
+        "/.well-known/openid-configuration" => ("200 OK", oversized.clone()),
+        "/token-crlf" => ("200 OK", json!({"access_token": "bad\r\nX-Evil: 1"}).to_string()),
+        "/token-huge-expiry" => ("200 OK", json!({"access_token": "good_tok-1", "expires_in": 999_999_999u64}).to_string()),
+        "/token-oversized" => ("200 OK", format!("{{\"access_token\":\"{}\"}}", "x".repeat(300 * 1024))),
+        _ => ("404 Not Found", String::new()),
+    })
+    .await;
+
+    let protocol = Protocol::new().unwrap();
+    let server = Url::parse(&format!("{base}/mcp")).unwrap();
+    // Cross-origin hint must never be dialed; mismatched issuer and >256 KiB OIDC response must both be rejected.
+    let disc = protocol.discover(&server, Some(&format!("{attacker_base}/.well-known/oauth-protected-resource"))).await.unwrap();
+    assert!(attacker_seen.lock().unwrap().is_empty(), "cross-origin resource_metadata hint must not be contacted");
+    assert!(disc.resource_metadata.is_none());
+    assert!(disc.authorization_server_metadata.is_none(), "mismatched issuer and oversized metadata must be rejected");
+
+    let client = ClientCredentials { client_id: "cid".into(), client_secret: None };
+    let make_disc = |ep: &str| Discovery {
+        authorization_server_url: format!("{base}/"),
+        authorization_server_metadata: Some(json!({
+            "authorization_endpoint": format!("{base}/auth"),
+            "token_endpoint": format!("{base}{ep}"),
+        })),
+        ..Discovery::default()
+    };
+
+    assert_eq!(protocol.token(&make_disc("/token-crlf"), &client, vec![], None).await, Err(TokenError::Failed));
+    assert_eq!(protocol.token(&make_disc("/token-oversized"), &client, vec![], None).await, Err(TokenError::Failed));
+    let good = protocol.token(&make_disc("/token-huge-expiry"), &client, vec![], None).await.unwrap();
+    assert_eq!(good["access_token"].as_str(), Some("good_tok-1"));
+    assert_eq!(good["expires_in"].as_u64(), Some(365 * 86_400));
+}

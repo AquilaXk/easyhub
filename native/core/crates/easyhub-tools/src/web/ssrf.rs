@@ -75,8 +75,17 @@ impl AddressPolicy {
         match url.host() {
             Some(Host::Ipv4(ip)) => self.refuse_literal(IpAddr::V4(ip), &host_text),
             Some(Host::Ipv6(ip)) => self.refuse_literal(IpAddr::V6(ip), &host_text),
-            Some(Host::Domain(name)) if self.domain_blocked(name) => Err(self.blocked(&host_text)),
-            Some(_) => Ok(()),
+            Some(Host::Domain(name)) => {
+                if self.domain_blocked(name) {
+                    return Err(self.blocked(&host_text));
+                }
+                // Defense-in-depth: if an IDNA-dot-normalized domain parses as an IP literal, validate it as one.
+                let normalized = ssrf_guard::normalize_domain_host(name);
+                if let Ok(ip) = normalized.parse::<IpAddr>() {
+                    return self.refuse_literal(ip, &host_text);
+                }
+                Ok(())
+            }
             None => Err(FetchError::policy("Blocked URL without host")),
         }
     }
@@ -120,7 +129,7 @@ impl AddressPolicy {
 
     fn domain_blocked(self, name: &str) -> bool {
         match self {
-            Self::PublicOnly => name.eq_ignore_ascii_case("localhost"),
+            Self::PublicOnly => ssrf_guard::is_blocked_special_hostname(name),
             Self::LoopbackOnly => !name.eq_ignore_ascii_case("localhost"),
             #[cfg(test)]
             Self::AnyForTest => false,
@@ -133,6 +142,20 @@ impl AddressPolicy {
             _ => blocked_private(host),
         }
     }
+}
+
+/// Pure, no-DNS screening of an untrusted result URL (e.g. from web search) before showing it to
+/// the model. Rejects non-HTTP(S) schemes, userinfo credentials, private/loopback/metadata hosts,
+/// and non-global IPv4/IPv6 literals.
+pub fn is_safe_public_result_url(raw: &str) -> bool {
+    let trimmed = easyhub_js::js_trim(raw);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    AddressPolicy::PublicOnly.check_url(&parsed).is_ok()
 }
 
 /// Node treats `ENOTFOUND` and `ENODATA` as "no addresses" (a policy block) and retries

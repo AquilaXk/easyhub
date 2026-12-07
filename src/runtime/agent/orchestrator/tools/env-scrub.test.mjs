@@ -86,3 +86,54 @@ test('runtime-root scrub clears host identity and leaves user environment intact
   assert.equal(scrubRuntimeRootVars(env), env);
   assert.deepEqual(env, { HOME: '/home/u' });
 });
+
+test('all scrubbers match case-insensitively and strip DB/DSN/PASS/ASKPASS credentials', () => {
+  const loaderEnv = {
+    node_options: '--require evil',
+    Ld_Preload: '/tmp/evil.so',
+    dyld_insert_libraries: '/tmp/evil.dylib',
+    ssh_auth_sock: '/tmp/agent.sock',
+    PATH: '/usr/bin',
+  };
+  scrubLoaderVars(loaderEnv);
+  assert.deepEqual(loaderEnv, { PATH: '/usr/bin' });
+
+  const secretEnv = {
+    openai_api_key: 'sk-lower',
+    Database_Url: 'postgres://u:p@h/db',
+    REDIS_URL: 'redis://:pw@h',
+    MONGODB_URI: 'mongodb://u:p@h',
+    MYSQL_PWD: 'pw',
+    REDISCLI_AUTH: 'pw',
+    PGSERVICEFILE: '/home/u/.pg_service.conf',
+    DB_PASS: 'pw',
+    db_pass: 'pw',
+    PGPASSFILE: '/home/u/.pgpass',
+    GIT_ASKPASS: '/usr/bin/askpass',
+    ssh_askpass: '/usr/bin/askpass',
+    SUDO_ASKPASS: '/usr/bin/askpass',
+    SENTRY_DSN: 'https://key@sentry.example/1',
+    database_dsn: 'postgres://dsn',
+    CLOUD_CREDENTIAL_FILE: '/tmp/creds.json',
+    next_public_api_key: 'pub',
+    PWD: '/work',
+    OLDPWD: '/prev',
+    GPG_KEY: 'ABC123',
+  };
+  scrubProviderSecrets(secretEnv);
+  assert.deepEqual(secretEnv, {
+    next_public_api_key: 'pub',
+    PWD: '/work',
+    OLDPWD: '/prev',
+    GPG_KEY: 'ABC123',
+  });
+
+  const runtimeEnv = {
+    easyhub_root: '/app',
+    electron_run_as_node: '1',
+    Node_Env: 'production',
+    HOME: '/home/u',
+  };
+  scrubRuntimeRootVars(runtimeEnv);
+  assert.deepEqual(runtimeEnv, { HOME: '/home/u' });
+});

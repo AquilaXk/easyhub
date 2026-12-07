@@ -39,6 +39,10 @@ impl UserScriptRuntime {
     }
 }
 
+fn scrubbed_env_keys(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<std::ffi::OsString> {
+    vars.into_iter().filter_map(|(key, _)| key.to_str().is_some_and(easyhub_js::env_scrub::is_scrubbed).then_some(key)).collect()
+}
+
 #[allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -46,6 +50,9 @@ impl UserScriptRuntime {
 )]
 fn run_interpreter(program: &Path, entry: &Path, electron: bool, script: &Path, args: &[String], carried: bool) -> i32 {
     let mut command = std::process::Command::new(program);
+    for key in scrubbed_env_keys(std::env::vars_os()) {
+        command.env_remove(key);
+    }
     command.arg(entry);
     let script = script.to_string_lossy().into_owned();
     if carried {
@@ -131,6 +138,25 @@ mod tests {
     fn an_unavailable_runtime_fails_with_exit_code_one() {
         let runtime = UserScriptRuntime::Unavailable { reason: "no runtime".into() };
         assert_eq!(runtime.run(Path::new("a.mjs"), &[], false), 1);
+    }
+
+    #[test]
+    fn inherited_secrets_and_loader_vars_are_marked_for_removal() {
+        let pairs = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/u"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("openai_api_key", "sk-lower"),
+            ("DB_PASS", "pw"),
+            ("SENTRY_DSN", "https://dsn"),
+            ("GIT_ASKPASS", "/bin/ask"),
+            ("node_options", "--require evil"),
+            ("EASYHUB_ROOT", "/root"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+        let removed: Vec<String> = scrubbed_env_keys(pairs).into_iter().map(|k| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(removed, vec!["OPENAI_API_KEY", "openai_api_key", "DB_PASS", "SENTRY_DSN", "GIT_ASKPASS", "node_options", "EASYHUB_ROOT"]);
     }
 
     #[cfg(unix)]

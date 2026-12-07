@@ -1,4 +1,5 @@
 import type { VisualizeInlineContent } from '../../shared/visualize';
+import { capMarkdownNesting } from '../../shared/markdown-nesting';
 import { INLINE_CHART_RENDERED } from '../../shared/visualize-inline-page';
 import { inlinePageFiles, type VirtualPageFile } from './inline-page';
 import { readVisualizeVendorAsset } from './vendor-asset';
@@ -103,7 +104,7 @@ export async function inlineExportDocument(
       return staticPage(content.source);
     case 'markdown': {
       const { marked } = await import('marked');
-      return staticPage(marked.parse(content.source, { gfm: true, async: false }));
+      return staticPage(marked.parse(capMarkdownNesting(content.source), { gfm: true, async: false }));
     }
     case 'mermaid':
       return mermaidDocument(content.source, await mermaidSource());

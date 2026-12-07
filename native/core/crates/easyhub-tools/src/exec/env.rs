@@ -4,83 +4,15 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
 use easyhub_core_api::domain::process::EnvSpec;
-use regex::Regex;
 use sha2::Digest;
 use sha2::Sha256;
 
-const LOADER_VARS: [&str; 20] = [
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "PYTHONPATH",
-    "RUBYLIB",
-    "PERL5LIB",
-    "BASH_ENV",
-    "ENV",
-    "SHELLOPTS",
-    "GLOBIGNORE",
-    "CDPATH",
-    "PROMPT_COMMAND",
-    "BASHOPTS",
-    "IFS",
-    "SSH_AUTH_SOCK",
-    "GPG_AGENT_INFO",
-    "GNUPGHOME",
-];
-
-const SECRET_EXACT: [&str; 17] = [
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "DATABASE_URL",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GITHUB_PAT",
-    "STRIPE_SECRET_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
-    "NPM_CONFIG__AUTH",
-    "npm_config__auth",
-];
-
-/// Host-runtime variables a model shell must not inherit (`scrubRuntimeRootVars`).
-const RUNTIME_VARS: [&str; 8] = [
-    "EASYHUB_ROOT",
-    "NODE_ENV",
-    "EASYHUB_DAEMON_HOST",
-    "EASYHUB_WORKER_MODE",
-    "EASYHUB_DAEMON_SPAWNED_FOR",
-    "EASYHUB_SUPERVISOR_PID",
-    "EASYHUB_SERVER_PID",
-    "ELECTRON_RUN_AS_NODE",
-];
-
-static SECRET_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(_SECRET_ACCESS_KEY|_ACCESS_KEY|_SESSION_TOKEN|_AUTH_TOKEN|_API_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS|_PRIVATE_KEY|_PAT)$")
-        .expect("static pattern")
-});
-static PUBLIC_PREFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:NEXT_PUBLIC_|NUXT_PUBLIC_|VITE_|REACT_APP_|VUE_APP_|EXPO_PUBLIC_|GATSBY_|STORYBOOK_|PUBLIC_)").expect("static pattern"));
-
 /// Whether `scrubLoaderVars`, `scrubProviderSecrets` or `scrubRuntimeRootVars` removes `name`.
-/// Matching is case-sensitive, as it is for the Node object keys.
+/// Matching is ASCII case-insensitive so mixed-case or Windows spellings cannot slip past.
 pub fn is_scrubbed(name: &str) -> bool {
-    LOADER_VARS.contains(&name)
-        || name.starts_with("DYLD_")
-        || name.starts_with("LD_")
-        || (!PUBLIC_PREFIX.is_match(name) && (SECRET_EXACT.contains(&name) || SECRET_SUFFIX.is_match(name)))
-        || RUNTIME_VARS.contains(&name)
+    easyhub_js::env_scrub::is_scrubbed(name)
 }
 
 /// `<data>/scratch/s.<sha256(id)[..16]>`, or `None` for an id that is not `[A-Za-z0-9_-]+`.
@@ -145,20 +77,32 @@ mod tests {
     fn scrubbing_equals_nodes_lists() {
         for name in [
             "NODE_OPTIONS",
+            "node_options",
             "LD_PRELOAD",
+            "ld_preload",
             "LD_AUDIT",
             "DYLD_FRAMEWORK_PATH",
             "SSH_AUTH_SOCK",
             "IFS",
             "OPENAI_API_KEY",
+            "openai_api_key",
             "FOO_API_KEY",
             "DB_PASSWORD",
+            "DB_PASS",
+            "PGPASSFILE",
+            "GIT_ASKPASS",
+            "SENTRY_DSN",
+            "REDIS_URL",
+            "MYSQL_PWD",
+            "REDISCLI_AUTH",
+            "PGSERVICEFILE",
             "STRIPE_SECRET_KEY",
             "MY_SECRET",
             "AWS_SESSION_TOKEN",
             "GH_TOKEN",
             "X_PRIVATE_KEY",
             "EASYHUB_ROOT",
+            "easyhub_root",
             "NODE_ENV",
             "ELECTRON_RUN_AS_NODE",
             "EASYHUB_SERVER_PID",
@@ -170,6 +114,8 @@ mod tests {
         for name in [
             "PATH",
             "HOME",
+            "PWD",
+            "OLDPWD",
             "AWS_REGION",
             "GITHUB_WORKSPACE",
             "NPM_CONFIG_CACHE",
@@ -177,7 +123,6 @@ mod tests {
             "NEXT_PUBLIC_API_KEY",
             "VITE_FIREBASE_API_KEY",
             "PUBLIC_TOKEN",
-            "node_options",
             "MY_KEY",
             "TOKEN_COUNT",
         ] {

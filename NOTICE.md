@@ -48,6 +48,19 @@ glass header, WebGL2 backdrop scaffold, landing page motion/layout grammar,
 GitHub star helper, and build-time internal link checker from `opencodex`. Full
 license text: `LICENSES/MIT.txt`.
 
+### DeerFlow — Copyright (c) 2025 Bytedance Ltd. and/or its affiliates; Copyright (c) 2025-2026 DeerFlow Authors
+
+<https://github.com/bytedance/deer-flow>
+
+The Markdown nesting-depth DoS cap (`capMarkdownNesting`, `capBlockquoteNesting`,
+`capListNesting`, and fence detection) in `apps/desktop/src/shared/markdown-nesting.ts`
+is adapted from DeerFlow's `frontend/src/core/streamdown/preprocess.ts` and `fences.ts`.
+The subprocess secret environment-variable pattern set (`*PASS*`, `*DSN*`, `*CREDENTIAL*`,
+and database/credential-helper exact names) in `native/core/crates/easyhub-js/src/env_scrub.rs`
+and `src/runtime/agent/orchestrator/tools/env-scrub.mjs`, and the URL safety screening rules
+in `native/core/crates/easyhub-js/src/ssrf_guard.rs` and `native/core/crates/easyhub-tools/src/web/ssrf.rs`,
+draw from DeerFlow's `env_policy.py` and `url_safety.py`. Full license text: `LICENSES/MIT.txt`.
+
 ### Visual Studio Code — Copyright (c) Microsoft Corporation
 
 <https://github.com/microsoft/vscode>

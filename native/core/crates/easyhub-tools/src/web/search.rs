@@ -283,7 +283,7 @@ pub(super) fn normalize_for_site(result: NativeSearchResult, site: Option<&str>,
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut add = |source: &NativeSource, fallback_title: &str, from_call: bool| {
         let url = easyhub_js::js_trim(&source.url).to_string();
-        if url.is_empty() {
+        if url.is_empty() || !super::ssrf::is_safe_public_result_url(&url) {
             return;
         }
         let title = [easyhub_js::js_trim(&source.title), easyhub_js::js_trim(fallback_title), url.as_str()]
@@ -468,27 +468,34 @@ fn result_entries(results: &[&SearchHit], shown_answer: &str) -> Vec<String> {
     entries
 }
 
+fn has_safe_result_url(hit: &SearchHit) -> bool {
+    hit.url.is_empty() || super::ssrf::is_safe_public_result_url(&hit.url)
+}
+
 pub fn format_results(payload: &SearchPayload) -> String {
     const ANSWER_CAP: usize = 4000;
-    let results: Vec<&SearchHit> = payload.results.iter().filter(|hit| !is_invalid_result(hit)).collect();
+    let results: Vec<&SearchHit> = payload.results.iter().filter(|hit| !is_invalid_result(hit) && has_safe_result_url(hit)).collect();
     let mut blocks: Vec<String> = Vec::new();
     if !payload.warnings.is_empty() {
         blocks.push(format!("Warnings: {}", payload.warnings.join("; ")));
     }
     if results.is_empty() && payload.answer.is_empty() {
         blocks.push("(no search results)".to_string());
-        return blocks.join("\n\n");
+        let out = blocks.join("\n\n");
+        return if out.contains('<') { crate::exec::escape_harness_tags(&out) } else { out };
     }
     let shown_answer = if payload.answer.is_empty() { String::new() } else { clip(&payload.answer, ANSWER_CAP) };
     if !shown_answer.is_empty() {
         blocks.push(shown_answer.clone());
     }
     if results.is_empty() {
-        return blocks.join("\n\n");
+        let out = blocks.join("\n\n");
+        return if out.contains('<') { crate::exec::escape_harness_tags(&out) } else { out };
     }
     let entries = result_entries(&results, &shown_answer);
     if !entries.is_empty() {
         blocks.push(entries.join("\n\n"));
     }
-    blocks.join("\n\n")
+    let out = blocks.join("\n\n");
+    if out.contains('<') { crate::exec::escape_harness_tags(&out) } else { out }
 }

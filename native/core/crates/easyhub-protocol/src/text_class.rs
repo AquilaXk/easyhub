@@ -24,6 +24,10 @@ static STATUS_LINE: LazyLock<JsRegex> = LazyLock::new(|| re(r"^status:\s*(?:runn
 static DESCRIPTOR_LINE: LazyLock<JsRegex> =
     LazyLock::new(|| re(r"^(?:surface|operation|type|target|role|agent|preset|model|effort|fast|notification):\s*", "im"));
 static ASYNC_HEADER: LazyLock<JsRegex> = LazyLock::new(|| re(r"^Async .+ finished\.", "i"));
+// COUPLING: mirrored in `easyhub-store/src/title.rs`, `easyhub-tools/src/exec/text.rs` (`HARNESS_WORDS` / SSOT test),
+// `src/runtime/shared/tool-execution-contract.mjs`, and `apps/desktop/src/shared/desktop-runtime/runtime/shared/injected-display-text.mjs`.
+pub const INJECTED_AUTHORITY_TAGS: [&str; 6] = ["system-reminder", "available-deferred-tools", "mcp-instructions", "memory-context", "skill", "event"];
+
 static CONTEXT: LazyLock<JsRegex> = LazyLock::new(|| re(r"^<(?:system-reminder|skill|memory-context|mcp-instructions|available-deferred-tools|event)\b", "i"));
 static SYNTHETIC: LazyLock<JsRegex> = LazyLock::new(|| {
     re(
