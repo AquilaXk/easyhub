@@ -188,3 +188,51 @@ test('pass-ordering, empty/non-interrupting list items, HTML blocks, and link-re
     assert.ok(exported.files['index.html'].body.toString('utf8').includes('boom'));
   }
 });
+
+test('list-inline fences, bogus link-ref defs, blockquote lazy continuations, and blockquote nested lists cannot crash or hang', async () => {
+  const deepQuote = `${'> '.repeat(3000)}boom`;
+  const bqDeepList800 = Array.from({ length: 800 }, (_, i) => `> ${'  '.repeat(i)}- a`).join('\n');
+  const bqDeepList1500 = Array.from({ length: 1500 }, (_, i) => `> ${'  '.repeat(i)}- a`).join('\n');
+  const bqNestedDeepList = Array.from({ length: 800 }, (_, i) => `> > ${'\t'.repeat(i)}- a`).join('\n');
+
+  const vectors = [
+    [`- \`\`\`\n  \`\`\`\n  ${deepQuote}`, 'boom'],
+    [`- \`\`\`\n  \`\`\`\n  ${deepQuote}\n  \`\`\``, 'boom'],
+    [`-\t\`\`\`\n\t\`\`\`\n\t${deepQuote}`, 'boom'],
+    [`-\t\`\`\`\n\t\`\`\`\n\t${deepQuote}\n\t\`\`\``, 'boom'],
+    [`[a\n\`\`\`]\n\`\`\`\n${deepQuote}`, 'boom'],
+    [`[a\n\`\`\`]\n\`\`\`\n${deepQuote}\n\`\`\``, 'boom'],
+    [`[a\n\`\`\`\n\n\`\`\`\n${deepQuote}`, 'boom'],
+    [`[a\n\`\`\`\n\n\`\`\`\n${deepQuote}\n\`\`\``, 'boom'],
+    [`[a]:\n\`\`\`\n\`\`\`\n${deepQuote}`, 'boom'],
+    [`[a]:\n\`\`\`\n\`\`\`\n${deepQuote}\n\`\`\``, 'boom'],
+    [`[a]: /u "x\n\`\`\`\n"\n\`\`\`\n${deepQuote}`, 'boom'],
+    [`[a]: /u "x\n\`\`\`\n"\n\`\`\`\n${deepQuote}\n\`\`\``, 'boom'],
+    [`[a]: /u "x\n\`\`\`\n"\n\n\`\`\`\n${deepQuote}\n\`\`\``, 'boom'],
+    [`[a]: /u\n    "title\n\`\`\`\n"\n${deepQuote}\n\`\`\``, 'boom'],
+    [`> foo\n2. a\n    \`\`\`\n   ${deepQuote}`, 'boom'],
+    [`> foo\n2. a\n    ${deepQuote}`, 'boom'],
+    [`> foo\n    ${deepQuote}`, 'boom'],
+    [`- item\nparagraph\n\n    ${deepQuote}`, 'boom'],
+    [bqDeepList800, 'a'],
+    [bqNestedDeepList, 'a'],
+  ];
+
+  for (const [payload, needle] of vectors) {
+    assert.equal(hasExcessiveMarkdownNesting(payload), true);
+    assert.equal(parseMarkdownToHast(payload).type, 'root');
+    assert.equal(richMarkdownBodySupport(payload).ok, false);
+    assert.equal(markdownBlockSpans(payload), null);
+    assert.ok(semanticMarkdown(payload).includes(needle));
+    const exported = await inlineExportDocument({ kind: 'markdown', source: payload });
+    assert.ok(exported.files['index.html'].body.toString('utf8').includes(needle));
+  }
+
+  // 1500-line blockquote nested list must stay bounded without multi-second quadratic hang.
+  const t0 = performance.now();
+  assert.equal(hasExcessiveMarkdownNesting(bqDeepList1500), true);
+  assert.equal(parseMarkdownToHast(bqDeepList1500).type, 'root');
+  const exported1500 = await inlineExportDocument({ kind: 'markdown', source: bqDeepList1500 });
+  assert.ok(exported1500.files['index.html'].body.toString('utf8').includes('a'));
+  assert.ok(performance.now() - t0 < 5000, '1500-line blockquote nested list parsed without DoS hang');
+});
