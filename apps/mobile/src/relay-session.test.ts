@@ -611,9 +611,79 @@ for (const binaryFrames of [false, true]) {
         lastSeqBeforeRefusal + 1,
         `expected consecutive sendSequence ${lastSeqBeforeRefusal + 1}, got ${sequences.at(-1)}`
       );
+
+      // 4. Oversize client notification (no id) emits resyncHint without injecting a bogus sink.frame
+      // (which would violate ProtocolClient with 1002 response to unknown request) and preserves sendSequence.
+      const countBeforeNotify = ws.sent.length;
+      const seqBeforeNotify = sequences.at(-1)!;
+      client.notify('ui/test', { blob: 'z'.repeat(1_200) });
+      // Follow immediately with a normal call; its sequence must stay consecutive and the link must remain open.
+      assert.equal(await client.confirmFeeds([]), true);
+      assert.equal(ws.sent.length, countBeforeNotify + 1, 'only the subsequent valid call touched the socket');
+      assert.equal(sequences.at(-1), seqBeforeNotify + 1, 'refused oversize notification preserved sendSequence');
+      assert.equal(hints.length, 2, 'oversize notification surfaced via resyncHint');
     } finally {
       await client.close();
       await serverChain;
     }
   });
 }
+
+test('legacy RelaySession delivers local JSON-RPC error before resyncHint even if resyncHint closes the session', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const pairing = relayE2EEPairingMaterial(identity);
+  const ws = new RelayHoldingSocket();
+  const state: ConnectorState = { active: null, current: null, parked: null };
+  const events: string[] = [];
+  let writerRef: TransportWriter | null = null;
+
+  const readyPromise = new Promise<TransportWriter>((resolve, reject) => {
+    new RelaySession({
+      state,
+      deps: {
+        pairing: () => pairing,
+        socketUrl: () => 'wss://relay.example/ws',
+        createSocket: () => ws,
+        resyncHint: () => {
+          events.push('resyncHint');
+          writerRef?.close(1000, 'closed by resyncHint');
+        },
+      },
+      ws,
+      pairing,
+      reuse: null,
+      sink: {
+        frame: () => events.push('sink.frame'),
+        closed: () => events.push('sink.closed'),
+      },
+      resolve,
+      reject,
+    });
+  });
+
+  ws.onopen?.();
+  const challenge = createRelayE2EEChallenge();
+  const helloSent = ws.waitForSend((frame) => typeof frame === 'string' && frame.includes('e2ee-hello'));
+  ws.onmessage?.({ data: JSON.stringify(challenge) });
+  const helloRaw = await helloSent;
+  const server = await acceptRelayE2EEClientHello(identity, challenge, JSON.parse(helloRaw as string));
+  ws.onmessage?.({
+    data: await server.encryptJson({
+      type: 'e2ee-ready',
+      version: 1,
+      hostName: 'PC',
+      uplinkCapacityBytes: 2048,
+      uplinkBinaryCeilingBytes: 1024,
+      uplinkTextCeilingBytes: 256,
+    }),
+  });
+  writerRef = await readyPromise;
+
+  let claimPromise: Promise<void> | undefined;
+  writerRef.send(JSON.stringify({ id: 7, method: 'echo', params: { pad: 'x'.repeat(500) } }), (p) => {
+    claimPromise = p;
+  });
+  await assert.rejects(() => claimPromise!, /payload too large/);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(events, ['sink.frame', 'resyncHint', 'sink.closed']);
+});

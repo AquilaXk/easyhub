@@ -610,7 +610,10 @@ export class RelaySession {
     // "Left" is local departure: the frame handed to the carrier and the carrier's own buffer empty again (the socket's
     // `bufferedAmount`, or the peer's carrier), never the admission of the frame to a queue and never the core's answer.
     const request = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
-    const isRequest = request !== null && request.id !== undefined && request.method !== undefined;
+    const isRequest =
+      request !== null &&
+      (typeof request.id === 'number' || typeof request.id === 'string') &&
+      typeof request.method === 'string';
     let left: (() => void) | undefined;
     let notLeft: ((error: Error) => void) | undefined;
     if (isRequest && claim) {
@@ -649,12 +652,6 @@ export class RelaySession {
                 scope: 'unknown',
               });
               notLeft?.(new Error(message));
-              this.deps.resyncHint?.({
-                resync: 1,
-                error: RELAY_FRAME_TOO_LARGE,
-                bytes: error.wireBytes,
-                limit: error.limit,
-              });
               if (isRequest) {
                 this.sink.frame(
                   JSON.stringify({
@@ -672,6 +669,14 @@ export class RelaySession {
                     },
                   })
                 );
+              }
+              if (!this.finished) {
+                this.deps.resyncHint?.({
+                  resync: 1,
+                  error: RELAY_FRAME_TOO_LARGE,
+                  bytes: error.wireBytes,
+                  limit: error.limit,
+                });
               }
               return;
             }

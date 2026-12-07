@@ -642,7 +642,7 @@ fn is_safe_program(program: &str) -> bool {
 
 fn is_valid_commands_available_method(method: &str) -> bool {
     let trimmed = method.trim();
-    !trimmed.is_empty() && trimmed.len() <= 128 && !method.bytes().any(|b| b.is_ascii_control()) && trimmed != "session/update"
+    !trimmed.is_empty() && method.len() <= 128 && !method.bytes().any(|b| b.is_ascii_control()) && trimmed != "session/update"
 }
 
 fn is_package_runner_wrapper(program: &str) -> bool {
@@ -1110,10 +1110,12 @@ mod tests {
         let ids: Vec<&str> = loaded.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["npx-agent", "uvx-agent", "direct-bin"]);
 
-        // Direct unit checks for whitespace-only program and reserved commandsAvailableMethod.
+        // Direct unit checks for whitespace-only program and reserved/overlong commandsAvailableMethod.
         assert!(!is_safe_program(""));
         assert!(!is_safe_program("   "));
+        assert!(!is_safe_program("\u{00A0}"));
         assert!(is_safe_program("/opt/my agents/acp-cli"));
+        assert!(!is_valid_commands_available_method(&format!("{}_vendor/commands", " ".repeat(200))));
         assert!(
             CustomAcpAgentConfig {
                 id: "direct-reserved".into(),

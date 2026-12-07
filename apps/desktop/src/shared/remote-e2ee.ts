@@ -443,6 +443,14 @@ function textBoxWireBytes(sequence: number, ciphertextBytes: number): number {
   return E2EE_TEXT_BOX_FIXED_BYTES + String(sequence).length + maxBase64UrlLength(ciphertextBytes);
 }
 
+function assertWireLimit(binary: boolean, nextSequence: number, plaintextBytes: number, maxWireBytes: number): void {
+  const ciphertextBytes = plaintextBytes + E2EE_GCM_TAG_BYTES;
+  const wireBytes = binary ? E2EE_BINARY_HEADER_BYTES + ciphertextBytes : textBoxWireBytes(nextSequence, ciphertextBytes);
+  if (Number.isNaN(maxWireBytes) || wireBytes > maxWireBytes) {
+    throw new RelayE2EEFrameTooLargeError(wireBytes, maxWireBytes);
+  }
+}
+
 export class RelayE2EEFrameTooLargeError extends RangeError {
   readonly wireBytes: number;
   readonly limit: number;
@@ -594,15 +602,12 @@ export class RelayE2EEChannel {
       if (this.transport && body.byteLength > RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES) {
         throw new RangeError(`Relay transport record exceeds ${RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES} bytes.`);
       }
+      if (!this.transport && maxWireBytes !== undefined && body.byteLength > MAX_E2EE_PLAINTEXT_BYTES) {
+        assertWireLimit(binary, this.sendSequence + 1, body.byteLength, maxWireBytes);
+      }
       const packed = await packPlaintext(body, this.compression);
       if (maxWireBytes !== undefined) {
-        const ciphertextBytes = packed.byteLength + E2EE_GCM_TAG_BYTES;
-        const wireBytes = binary
-          ? E2EE_BINARY_HEADER_BYTES + ciphertextBytes
-          : textBoxWireBytes(this.sendSequence + 1, ciphertextBytes);
-        if (wireBytes > maxWireBytes) {
-          throw new RelayE2EEFrameTooLargeError(wireBytes, maxWireBytes);
-        }
+        assertWireLimit(binary, this.sendSequence + 1, packed.byteLength, maxWireBytes);
       }
       const sequence = ++this.sendSequence;
       let ciphertext: ArrayBuffer;

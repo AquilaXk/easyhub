@@ -350,3 +350,105 @@ fn host_agent_presets_loads_custom_generic_acp_presets_for_exec() {
     assert_eq!(boundary.audit["authMode"], json!("agent-cli-sign-in"));
     std::fs::remove_dir_all(&boundary.root_dir).unwrap();
 }
+
+const CHILD_CUSTOM: &str = "EXEC_CUSTOM_ACP_TEST_DIR";
+
+fn custom_exec_in(dir: &Path) {
+    let core = dir.join("core");
+    std::fs::create_dir_all(&core).unwrap();
+    std::fs::write(core.join("node"), "").unwrap();
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..").canonicalize().expect("the package root");
+    let manifest = json!({ "program": "./node", "packageRoot": package }).to_string();
+    std::fs::write(core.join(easyhub_app_server_daemon::js_runtime::MANIFEST_FILE), manifest).unwrap();
+    let js = easyhub_app_server_daemon::js_runtime::resolve(&core.join("easyhubd"), None).expect("the install");
+
+    let exe = std::env::current_exe().expect("the test binary").to_string_lossy().into_owned();
+    let test = test_name("the_fake_agents_process");
+    let mut command = vec![exe];
+    command.extend(["--exact", &test, "--nocapture", "--", AGENT, "acp"].map(str::to_owned));
+    let version_args: Vec<String> = ["--exact", &test, "--nocapture", "--", AGENT, "--version"].map(str::to_owned).to_vec();
+    let host_data = host_settings(
+        dir,
+        json!({
+            "builtins": { "acpAgents": { "installed": true } },
+            "modules": { "acpAgents": { "enabled": true } },
+            "acp": {
+                "customAgents": [{
+                    "id": "custom-fake",
+                    "label": "Custom Fake ACP",
+                    "command": command,
+                    "versionArgs": version_args
+                }]
+            }
+        }),
+    );
+    let (ws, tmp) = (dir.join("ws"), dir.join("tmp"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let presets = crate::exec::boundary::host_agent_presets(&host_data);
+    let (executors, tokens) = easyhub_app_server_daemon::boot_executors().expect("the executors");
+    let launcher = InProcessLauncher::new(executors, tokens, js, OrtRuntime::NoBinding, presets, &host_data);
+    let sink = Arc::new(Out::default());
+    let host = Host {
+        launcher: &launcher,
+        credentials: &Creds,
+        host_env: std::env::vars().collect(),
+        host_data_dir: host_data,
+        agents_dir: dir.join("agents"),
+        temp_dir: tmp,
+        sink: sink.clone(),
+        now: system_clock(),
+    };
+    let opts = ExecOptions {
+        message: "tools".into(),
+        provider: Some("acp-custom-custom-fake".into()),
+        model: Some(FAKE_MODEL.into()),
+        effort: None,
+        fast: false,
+        provider_config: None,
+        route_profile: None,
+        web_search: false,
+        json: true,
+        cwd: ws,
+        usage_log: None,
+        tool_mode: ToolMode::Full,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let code = runtime.block_on(async { tokio::time::timeout(LIMIT, run_exec(opts, host, never())).await }).expect("the exec ended in time");
+    std::fs::write(dir.join("exec.jsonl"), sink.stdout().concat()).unwrap();
+    assert_eq!(code, 0, "{:?}", sink.stderr());
+}
+
+/// End-to-end `easyhub exec` run against a custom generic ACP preset loaded via `host_agent_presets`.
+#[test]
+fn a_lead_route_on_a_custom_generic_acp_agent_runs_end_to_end_via_host_agent_presets() {
+    if let Some(dir) = std::env::var_os(CHILD_CUSTOM) {
+        custom_exec_in(Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let agent_log = dir.path().join("agent.log");
+    let ran = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", &test_name("a_lead_route_on_a_custom_generic_acp_agent_runs_end_to_end_via_host_agent_presets"), "--nocapture"])
+        .env(CHILD_CUSTOM, dir.path())
+        .env("FAKE_AGENT_LOG", &agent_log)
+        .env("EASYHUB_DISABLE_MODEL_CATALOG_WARMUP", "1")
+        .env("EASYHUB_DISABLE_MODEL_PREFETCH", "1")
+        .env("EASYHUB_DISABLE_PROVIDER_WARMUP", "1")
+        .output()
+        .expect("the child runs");
+    let shown = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert!(ran.status.success(), "{shown}");
+    let lines = std::fs::read_to_string(dir.path().join("exec.jsonl")).unwrap_or_else(|_| panic!("the child ran no exec: {shown}"));
+    let result = lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["type"] == "result")
+        .unwrap_or_else(|| panic!("no result line: {lines}"));
+    assert_eq!(result["subtype"], "success", "{lines}");
+    let tools = result["result"].as_str().and_then(|answer| answer.strip_prefix("tools=")).unwrap_or_else(|| panic!("not the agent's answer: {lines}"));
+    assert!(!tools.is_empty(), "the custom ACP agent was handed no tool of the session: {lines}");
+    let asked = std::fs::read_to_string(&agent_log).unwrap_or_default();
+    assert!(asked.lines().any(|line| line == "session/prompt"), "{asked}");
+}

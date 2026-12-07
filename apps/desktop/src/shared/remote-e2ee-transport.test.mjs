@@ -15,11 +15,13 @@ import {
   RELAY_E2EE_CONTROL_MAX_PLAINTEXT_BYTES,
   RELAY_E2EE_LEGACY_MAX_BOX_BYTES,
   RELAY_E2EE_MAX_SEALED_BOX_CIPHERTEXT_B64_LEN,
+  RelayE2EEFrameTooLargeError,
   relayE2EEPairingMaterial,
   RELAY_E2EE_RELAY_LANE as RELAY,
   sealRelayE2EEPairingMaterial,
   sealRelayWebPushKeys,
 } from './remote-e2ee';
+import { MAX_E2EE_PLAINTEXT_BYTES } from './remote-e2ee-compression';
 
 const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
@@ -550,4 +552,112 @@ test('control, legacy receive, and sealed box length bounds fail closed before d
     }),
     null
   );
+});
+
+test('legacy encrypt wire ceiling: exact boundary, sequence digit rollover, deflate compression, and >64 MiB plaintext', async () => {
+  const openLegacy = async ({ binary = false, deflate = false } = {}) => {
+    const identity = await generateRelayE2EEServerIdentity();
+    const challenge = {
+      ...createRelayE2EEChallenge(),
+      ...(binary ? { binaryFrames: 1 } : {}),
+      ...(deflate ? { deflate: 1 } : {}),
+    };
+    const { hello, channel: client } = await createRelayE2EEClientHandshake(
+      relayE2EEPairingMaterial(identity),
+      challenge,
+      { verifyTranscript: true }
+    );
+    const server = await acceptRelayE2EEClientHello(identity, challenge, hello);
+    client.confirmHandshake(await client.decryptJson(await (binary ? server.encryptBinary(ready(server)) : server.encryptJson(ready(server)))));
+    return { client, server };
+  };
+
+  // 1. Text mode exact boundary (wireBytes === limit vs limit - 1), including 9 -> 10 sequence digit rollover.
+  {
+    const { client, server } = await openLegacy({ binary: false });
+    const payload = { id: 1, msg: 'exact-boundary' };
+    // Advance sendSequence to 9 so the next frame has 2-digit sequence 10.
+    for (let i = 1; i <= 9; i++) {
+      const box = await client.encryptJson({ n: i });
+      assert.equal(JSON.parse(box).sequence, i);
+      assert.deepEqual(await server.decryptJson(JSON.parse(box)), { n: i });
+    }
+    // Probe exact wire length for sequence 10 by rejecting with limit 1 first.
+    let exactWireBytes = 0;
+    await assert.rejects(
+      () => client.encryptJson(payload, 1),
+      (err) => {
+        assert.ok(err instanceof RelayE2EEFrameTooLargeError);
+        exactWireBytes = err.wireBytes;
+        return true;
+      }
+    );
+    // Reject at limit = exactWireBytes - 1 without advancing sequence.
+    await assert.rejects(
+      () => client.encryptJson(payload, exactWireBytes - 1),
+      (err) => err instanceof RelayE2EEFrameTooLargeError && err.wireBytes === exactWireBytes
+    );
+    // Succeed at limit = exactWireBytes; actual frame length must match to the byte and sequence must be 10.
+    const sealed = await client.encryptJson(payload, exactWireBytes);
+    assert.equal(enc.encode(sealed).byteLength, exactWireBytes);
+    assert.equal(JSON.parse(sealed).sequence, 10);
+    assert.deepEqual(await server.decryptJson(JSON.parse(sealed)), payload);
+  }
+
+  // 2. Binary mode exact boundary (wireBytes === limit vs limit - 1).
+  {
+    const { client, server } = await openLegacy({ binary: true });
+    const payload = { id: 2, msg: 'binary-exact' };
+    let exactWireBytes = 0;
+    await assert.rejects(
+      () => client.encryptBinary(payload, 1),
+      (err) => {
+        assert.ok(err instanceof RelayE2EEFrameTooLargeError);
+        exactWireBytes = err.wireBytes;
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => client.encryptBinary(payload, exactWireBytes - 1),
+      (err) => err instanceof RelayE2EEFrameTooLargeError && err.wireBytes === exactWireBytes
+    );
+    const sealed = await client.encryptBinary(payload, exactWireBytes);
+    assert.equal(sealed.byteLength, exactWireBytes);
+    assert.equal(Number(new DataView(sealed.buffer, sealed.byteOffset, sealed.byteLength).getBigUint64(4, false)), 1);
+    assert.deepEqual(await server.decryptJson(sealed), payload);
+  }
+
+  // 3. Deflate compression: compressible payload larger than limit uncompressed fits after deflate;
+  // incompressible oversize payload throws RelayE2EEFrameTooLargeError and preserves sendSequence.
+  {
+    const { client, server } = await openLegacy({ binary: false, deflate: true });
+    const compressible = { id: 1, text: 'a'.repeat(4_000) };
+    const sealed = await client.encryptJson(compressible, 512);
+    assert.ok(enc.encode(sealed).byteLength <= 512);
+    assert.equal(JSON.parse(sealed).sequence, 1);
+    assert.deepEqual(await server.decryptJson(JSON.parse(sealed)), compressible);
+
+    const randomHex = Buffer.from(webcrypto.getRandomValues(new Uint8Array(600))).toString('hex');
+    await assert.rejects(
+      () => client.encryptJson({ id: 2, data: randomHex }, 512),
+      (err) => err instanceof RelayE2EEFrameTooLargeError && err.limit === 512 && err.wireBytes > 512
+    );
+    const next = await client.encryptJson({ id: 3, ok: true }, 512);
+    assert.equal(JSON.parse(next).sequence, 2, 'sequence stays consecutive after deflated oversize refusal');
+    assert.deepEqual(await server.decryptJson(JSON.parse(next)), { id: 3, ok: true });
+  }
+
+  // 4. Plaintext exceeding MAX_E2EE_PLAINTEXT_BYTES (64 MiB) with maxWireBytes throws RelayE2EEFrameTooLargeError
+  // (not a bare RangeError that would tear down a legacy RelaySession) and preserves sendSequence.
+  {
+    const { client, server } = await openLegacy({ binary: true });
+    const huge = 'x'.repeat(MAX_E2EE_PLAINTEXT_BYTES + 16);
+    await assert.rejects(
+      () => client.encryptBinary(huge, MAX_E2EE_PLAINTEXT_BYTES),
+      (err) => err instanceof RelayE2EEFrameTooLargeError && err.limit === MAX_E2EE_PLAINTEXT_BYTES && err.wireBytes > MAX_E2EE_PLAINTEXT_BYTES
+    );
+    const next = await client.encryptBinary({ ok: true }, MAX_E2EE_PLAINTEXT_BYTES);
+    assert.equal(Number(new DataView(next.buffer, next.byteOffset, next.byteLength).getBigUint64(4, false)), 1);
+    assert.deepEqual(await server.decryptJson(next), { ok: true });
+  }
 });
