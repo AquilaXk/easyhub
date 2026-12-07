@@ -23,6 +23,7 @@ fn tab() -> Arc<Tab> {
         state: Mutex::new(TabState {
             buffer: ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0),
             input_mode: TerminalInputModeTracker::new(),
+            attention: AttentionScanner::default(),
             scanner: Some(MarkerScanner::default()),
             decoder: Utf8Decoder::default(),
             activity: ActivityTracker::new(false),
@@ -194,4 +195,25 @@ async fn a_stale_callback_that_still_fires_never_dispatches_a_thread() {
         tokio::task::yield_now().await;
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0, "the callback must check before OS-thread dispatch");
+}
+
+#[test]
+fn osc_9_attention_split_across_held_tail_flush_still_triggers_needs_input() {
+    let tab = tab();
+    let feed = Feed::new(64 * 1024);
+    let mut filter = TabFilter::new(tab.clone());
+
+    // Chunk 1 ends with `\x1b]`, which MarkerScanner holds back as a possible OSC 697 prefix.
+    filter.filter(b"\x1b]697;C\x07working\x1b]");
+    filter.admitted_with(None, |_, _| {});
+    assert_eq!(tab.lock().activity.state(), Some(ActivityState::Running));
+
+    // Held-tail flush fires after 50ms, flushing `\x1b]` directly into the feed & TabState::attention.
+    let gen_id = tab.lock().held_gen;
+    tab.flush_held(&feed, gen_id);
+
+    // Chunk 2 delivers the rest of the OSC 9 notification after the flush.
+    filter.filter(b"9;Approval needed\x07");
+    filter.admitted_with(None, |_, _| {});
+    assert_eq!(tab.lock().activity.state(), Some(ActivityState::NeedsInput));
 }

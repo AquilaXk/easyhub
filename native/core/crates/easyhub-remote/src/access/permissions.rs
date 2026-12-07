@@ -6,6 +6,7 @@
 //! `easyhub_fsio` and `easyhub_store::fsio::publish_file_with`.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -280,7 +281,10 @@ impl AccessPolicyStore {
         if !easyhub_fsio::exists(lane, &path).map_err(|e| AccessError::Io(e.to_string()))? {
             return Ok(StoredPolicy::default());
         }
-        let bytes = easyhub_fsio::read(lane, &path).map_err(|e| AccessError::Io(e.to_string()))?;
+        let file = easyhub_fsio::File::open(lane, &path).map_err(|e| AccessError::Io(e.to_string()))?;
+        let mut bytes = Vec::new();
+        let mut limited = file.take((MAX_POLICY_FILE_BYTES + 1) as u64);
+        limited.read_to_end(&mut bytes).map_err(|e| AccessError::Io(e.to_string()))?;
         if bytes.len() > MAX_POLICY_FILE_BYTES {
             return Err(AccessError::CorruptStore("policy file exceeds maximum byte limit".to_owned()));
         }
@@ -291,6 +295,7 @@ impl AccessPolicyStore {
         if policy.principals.len() > MAX_PRINCIPALS || policy.credentials.len() > MAX_CREDENTIALS || policy.invites.len() > MAX_INVITES {
             return Err(AccessError::CorruptStore("policy store entry count exceeds limits".to_owned()));
         }
+        validate_loaded_policy(&policy)?;
         Ok(policy)
     }
 
@@ -539,6 +544,13 @@ impl AccessPolicyStore {
         if request.ttl_ms == 0 || request.ttl_ms > MAX_INVITE_TTL_MS {
             return Err(AccessError::InvalidTtl);
         }
+        if !issuer_permissions.contains(DaemonPermission::AccessManage) {
+            return Err(AccessError::EscalationDenied(PermissionEscalationError {
+                ceiling: issuer_permissions,
+                requested: PermissionSet::singleton(DaemonPermission::AccessManage),
+                denied: PermissionSet::singleton(DaemonPermission::AccessManage),
+            }));
+        }
         // Issuer can never mint an invite granting permissions beyond its own effective ceiling.
         issuer_permissions.attenuate(request.permissions)?;
         if let Some(pid) = &request.principal_id {
@@ -606,6 +618,9 @@ impl AccessPolicyStore {
         if let Some(cid) = &credential_id {
             validate_id(cid)?;
         }
+        if credential_expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+            return Err(AccessError::InvalidTtl);
+        }
         let presented_hash = sha256_hex(plaintext_token.as_bytes());
         let generated_service_token = (credential_kind == CredentialKind::ServiceToken).then(|| generate_secret_token(SERVICE_TOKEN_PREFIX));
         let generated_service_hash = generated_service_token.as_ref().map(|tok| sha256_hex(tok.as_bytes()));
@@ -666,7 +681,13 @@ impl AccessPolicyStore {
                 }
             };
 
-            let cred_permissions = (invite_snapshot.permissions != principal.permissions).then_some(invite_snapshot.permissions);
+            // Bound-principal invites always pin the credential ceiling to the invite's permissions so
+            // later widening of the principal cannot escalate an invite-issued credential.
+            let cred_permissions = if invite_snapshot.principal_id.is_some() {
+                Some(invite_snapshot.permissions)
+            } else {
+                (invite_snapshot.permissions != principal.permissions).then_some(invite_snapshot.permissions)
+            };
             let credential = Credential {
                 id: cred_id.clone(),
                 principal_id: principal.id.clone(),
@@ -720,6 +741,9 @@ impl AccessPolicyStore {
         validate_id(credential_id)?;
         let policy = self.read_policy(lane)?;
         if let Some(cred) = policy.credentials.get(credential_id) {
+            if cred.kind != CredentialKind::PairedDevice {
+                return Err(AccessError::CredentialNotFound);
+            }
             return resolve_registered_credential(&policy, cred, now_ms);
         }
         Ok(ResolvedGrant {
@@ -774,7 +798,8 @@ impl AccessPolicyStore {
                 // Fail closed until the persisted policy has been loaded from disk at least once.
                 let policy = cache.as_ref()?;
                 match policy.credentials.get(cid) {
-                    Some(cred) => resolve_registered_credential(policy, cred, now_ms).ok().map(|g| g.ceiling),
+                    Some(cred) if cred.kind == CredentialKind::PairedDevice => resolve_registered_credential(policy, cred, now_ms).ok().map(|g| g.ceiling),
+                    Some(_) => None,
                     None => Some(PermissionSet::ALL),
                 }
             }
@@ -798,6 +823,43 @@ fn resolve_registered_credential(policy: &StoredPolicy, cred: &Credential, now_m
         None => principal.permissions,
     };
     Ok(ResolvedGrant { principal_id: principal.id.clone(), credential_id: cred.id.clone(), kind: cred.kind, ceiling, legacy_fallback: false })
+}
+
+fn validate_loaded_policy(policy: &StoredPolicy) -> Result<(), AccessError> {
+    for (key, principal) in &policy.principals {
+        if key != &principal.id || validate_id(key).is_err() {
+            return Err(AccessError::CorruptStore("principal key/id mismatch or invalid id".to_owned()));
+        }
+        validate_label(&principal.label).map_err(|_| AccessError::CorruptStore("invalid principal label".to_owned()))?;
+    }
+    for (key, cred) in &policy.credentials {
+        if key != &cred.id || validate_id(key).is_err() || validate_id(&cred.principal_id).is_err() {
+            return Err(AccessError::CorruptStore("credential key/id mismatch or invalid id".to_owned()));
+        }
+        validate_label(&cred.label).map_err(|_| AccessError::CorruptStore("invalid credential label".to_owned()))?;
+        if cred.kind == CredentialKind::ServiceToken {
+            let valid_hash = cred.token_hash.as_deref().is_some_and(is_sha256_hex);
+            if !valid_hash {
+                return Err(AccessError::CorruptStore("service token missing valid sha256 hash".to_owned()));
+            }
+        }
+    }
+    for (key, invite) in &policy.invites {
+        if key != &invite.id || validate_id(key).is_err() || !is_sha256_hex(&invite.token_hash) {
+            return Err(AccessError::CorruptStore("invite key/id mismatch or invalid hash".to_owned()));
+        }
+        if let Some(pid) = &invite.principal_id
+            && validate_id(pid).is_err()
+        {
+            return Err(AccessError::CorruptStore("invalid invite principal_id".to_owned()));
+        }
+        validate_label(&invite.label).map_err(|_| AccessError::CorruptStore("invalid invite label".to_owned()))?;
+    }
+    Ok(())
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == SHA256_HEX_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn validate_id(id: &str) -> Result<(), AccessError> {
@@ -1120,5 +1182,94 @@ mod tests {
         store.reload(lane).unwrap();
         assert_eq!(store.resolve_cached_connection_permissions(Origin::Relay, Some("legacy-1"), 1_000), Some(PermissionSet::ALL));
         assert_eq!(store.resolve_cached_connection_permissions(Origin::Local, Some("cred_1"), 1_000), None);
+    }
+
+    #[test]
+    fn mint_invite_requires_access_manage_and_redeem_rejects_expired_cred_and_pins_bound_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccessPolicyStore::new(dir.path());
+        let lane = &easyhub_fsio::Unlaned;
+
+        // Issuer without AccessManage cannot mint even a DaemonRead invite.
+        let err = store
+            .mint_invite(
+                lane,
+                set(&[DaemonPermission::DaemonRead]),
+                MintInviteRequest {
+                    principal_id: None,
+                    principal_kind: PrincipalKind::Device,
+                    label: "No AccessManage".into(),
+                    permissions: set(&[DaemonPermission::DaemonRead]),
+                    ttl_ms: 5_000,
+                },
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(err, AccessError::EscalationDenied(e) if e.denied == PermissionSet::singleton(DaemonPermission::AccessManage)));
+
+        // Bound principal invite pins credential permissions even if principal is later widened.
+        let p = store.create_principal(lane, Some("prn_pin".into()), PrincipalKind::Service, "Pinned", set(&[DaemonPermission::DaemonRead]), 100).unwrap();
+        let (_, tok) = store
+            .mint_invite(
+                lane,
+                PermissionSet::ALL,
+                MintInviteRequest {
+                    principal_id: Some(p.id.clone()),
+                    principal_kind: PrincipalKind::Service,
+                    label: "ReadOnly Invite".into(),
+                    permissions: set(&[DaemonPermission::DaemonRead]),
+                    ttl_ms: 5_000,
+                },
+                100,
+            )
+            .unwrap();
+
+        // Already-expired credential_expires_at_ms fails closed WITHOUT consuming the invite.
+        assert_eq!(store.redeem_invite(lane, &tok, 200, CredentialKind::ServiceToken, None, Some(200)).unwrap_err(), AccessError::InvalidTtl);
+
+        let redeemed = store.redeem_invite(lane, &tok, 200, CredentialKind::ServiceToken, None, Some(10_000)).unwrap();
+        assert_eq!(redeemed.credential.permissions, Some(set(&[DaemonPermission::DaemonRead])));
+
+        // ServiceToken credential id MUST NOT resolve as a PairedDevice on Relay.
+        assert_eq!(store.resolve_paired_device(lane, &redeemed.credential.id, 300).unwrap_err(), AccessError::CredentialNotFound);
+        assert_eq!(store.resolve_cached_connection_permissions(Origin::Relay, Some(&redeemed.credential.id), 300), None);
+
+        // Widening the principal later must NOT escalate the invite-pinned credential.
+        store.set_principal_permissions(lane, &p.id, set(&[DaemonPermission::DaemonRead, DaemonPermission::HubExecute]), 300).unwrap();
+        let resolved = store.resolve_registered_credential(lane, &redeemed.credential.id, 350).unwrap();
+        assert_eq!(resolved.ceiling, set(&[DaemonPermission::DaemonRead]));
+    }
+
+    #[test]
+    fn oversize_and_corrupt_policy_files_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = &easyhub_fsio::Unlaned;
+        let path = dir.path().join(POLICY_FILE);
+
+        // Oversize file (> MAX_POLICY_FILE_BYTES) is rejected by bounded read.
+        let huge = vec![b' '; MAX_POLICY_FILE_BYTES + 64];
+        easyhub_fsio::write(lane, &path, &huge).unwrap();
+        let store = AccessPolicyStore::new(dir.path());
+        assert!(matches!(store.reload(lane), Err(AccessError::CorruptStore(_))));
+
+        // Map key != principal.id fails structural validation.
+        let bad_keys = serde_json::json!({
+            "version": 1,
+            "principals": {
+                "prn_key": {
+                    "id": "prn_other",
+                    "kind": "device",
+                    "label": "Mismatch",
+                    "permissions": ["daemon.read"],
+                    "revoked": false,
+                    "createdAtMs": 1,
+                    "updatedAtMs": 1
+                }
+            },
+            "credentials": {},
+            "invites": {}
+        });
+        easyhub_fsio::write(lane, &path, bad_keys.to_string().as_bytes()).unwrap();
+        assert!(matches!(store.reload(lane), Err(AccessError::CorruptStore(_))));
     }
 }

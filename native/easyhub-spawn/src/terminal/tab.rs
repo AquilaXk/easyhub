@@ -4,6 +4,9 @@ use crate::manager::OutputFilter;
 pub(super) struct TabState {
     pub(super) buffer: ReplayBuffer,
     pub(super) input_mode: TerminalInputModeTracker,
+    /// Passive OSC 9/99/777 scanner kept in `TabState` so held-tail flushes and admitted chunks
+    /// observe the exact same continuous byte stream.
+    pub(super) attention: AttentionScanner,
     /// Present only when the shell runs EasyHub's integration.
     pub(super) scanner: Option<MarkerScanner>,
     pub(super) decoder: Utf8Decoder,
@@ -177,9 +180,15 @@ impl Tab {
         feed.admit(OutputStream::Stdout, text.as_bytes(), || {
             let mut state = self.lock();
             state.input_mode.feed(&text);
+            let attention = state.attention.scan(&text);
             state.buffer.append(&text);
             Tab::emitted(&mut state, text.len());
             self.notify_output(&state);
+            if attention {
+                let change = state.activity.terminal_notification();
+                self.publish_after_output(&mut state, change);
+                return change.is_some();
+            }
             false
         });
         self.lock().flushing = false;
@@ -324,13 +333,11 @@ pub(super) struct TabFilter {
     /// The chunk the last `filter` or `finish` returned, and its markers: applied to the tab when the feed admits it.
     pub(super) text: String,
     pub(super) markers: Vec<Marker>,
-    pub(super) attention: AttentionScanner,
-    pub(super) attention_triggered: bool,
 }
 
 impl TabFilter {
     pub(super) fn new(tab: Arc<Tab>) -> Self {
-        Self { tab, text: String::new(), markers: Vec::new(), attention: AttentionScanner::default(), attention_triggered: false }
+        Self { tab, text: String::new(), markers: Vec::new() }
     }
 
     /// `admitted` with the ticker and the flush dispatch of the held-tail release given (the tests give theirs).
@@ -338,8 +345,10 @@ impl TabFilter {
         let mut state = self.tab.lock();
         let text = std::mem::take(&mut self.text);
         let grew = !text.is_empty();
+        let mut attention_triggered = false;
         if grew {
             state.input_mode.feed(&text);
+            attention_triggered = state.attention.scan(&text);
         }
         state.buffer.append(&text);
         Tab::emitted(&mut state, text.len());
@@ -352,7 +361,7 @@ impl TabFilter {
             changed |= change.is_some();
             self.tab.publish_after_output(&mut state, change);
         }
-        if std::mem::take(&mut self.attention_triggered) {
+        if attention_triggered {
             let change = state.activity.terminal_notification();
             changed |= change.is_some();
             self.tab.publish_after_output(&mut state, change);
@@ -379,7 +388,6 @@ impl OutputFilter for TabFilter {
             Some(scanner) => scanner.scan(&decoded),
             None => (decoded, Vec::new()),
         };
-        self.attention_triggered = self.attention.scan(&text);
         self.text = text;
         self.markers = markers;
         self.text.as_bytes().to_vec()
@@ -393,8 +401,7 @@ impl OutputFilter for TabFilter {
         state.held_gen += 1;
         let mut text = state.scanner.as_mut().map(MarkerScanner::flush).unwrap_or_default();
         text.push_str(&state.decoder.finish());
-        self.attention.reset();
-        self.attention_triggered = false;
+        state.attention.reset();
         self.text = text;
         self.markers.clear();
         self.text.as_bytes().to_vec()
@@ -413,6 +420,7 @@ mod input_mode_preamble_tests {
         TabState {
             buffer: ReplayBuffer::new(limit, 0),
             input_mode: TerminalInputModeTracker::new(),
+            attention: AttentionScanner::default(),
             scanner: None,
             decoder: Utf8Decoder::default(),
             activity: ActivityTracker::new(false),

@@ -15,6 +15,7 @@ use easyhub_js::js_trim;
 use easyhub_protocol::ConnectionKind;
 use easyhub_protocol::Origin;
 use easyhub_protocol::SectionName;
+use easyhub_remote::access::AccessPolicyStore;
 use easyhub_remote::access::AccessSettings;
 use easyhub_remote::access::LegLink;
 use easyhub_remote::access::PairWiring;
@@ -32,6 +33,7 @@ use easyhub_remote::registry::LocalKind;
 use easyhub_remote::section::RemoteSection;
 use easyhub_remote::section::RemoteSectionValue;
 use easyhub_rt::DurabilityIo;
+use easyhub_rt::LaneToken;
 use easyhub_rt::TaskClass;
 use serde_json::Value;
 
@@ -275,6 +277,9 @@ pub struct BuiltRemote {
     pub registry: Arc<DeviceRegistry>,
     /// Where the services that hold a device's state bind their cleanup for an unpair.
     pub events: Arc<SectionEvents>,
+    /// Semantic daemon access policy store persisted as owner-only `access-policy.json`.
+    pub access_policy: Arc<AccessPolicyStore>,
+    durability: DurabilityIo,
 }
 
 /// Records a local client under what it stated. Returns the device name `connection`'s actions are stamped with: a paired relay
@@ -311,8 +316,28 @@ pub fn peer_attached(registry: Arc<DeviceRegistry>) -> Arc<dyn Fn(ConnectionId) 
     Arc::new(move |connection| registry.peer_attached(connection.0))
 }
 
+/// Builds the synchronous `AppServer` permission resolver backed by `DeviceRegistry` and `AccessPolicyStore`.
+pub fn connection_permissions(hub: ConnectionHub, registry: Arc<DeviceRegistry>, access_policy: Arc<AccessPolicyStore>) -> easyhub_app_server::PermissionsOf {
+    Arc::new(move |id| {
+        let origin = hub.origin_of(id)?;
+        let credential = registry.describe(id.0).map(|described| described.credential).filter(|credential| !credential.is_empty());
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
+        access_policy.resolve_cached_connection_permissions(origin, credential.as_deref(), now_ms)
+    })
+}
+
 pub async fn start_remote(remote: &BuiltRemote, publisher: Arc<dyn StatePublisher>) {
     easyhub_rt::spawn("remote-viewing", TaskClass::Work, publish_remote_viewing(Arc::downgrade(&remote.registry), publisher));
+    let policy = Arc::clone(&remote.access_policy);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    match remote.durability.submit_wait(&cancel, move |lane| policy.reload(lane)).await {
+        Ok(handle) => match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "access policy store did not load; relay connections will fail closed"),
+            Err(_) => tracing::warn!("access policy reload job dropped; relay connections will fail closed"),
+        },
+        Err(error) => tracing::warn!(%error, "access policy reload did not run; relay connections will fail closed"),
+    }
     if let Err(error) = remote.runtime.prepare().await {
         tracing::warn!(%error, "remote access roster did not load");
     }
@@ -331,14 +356,16 @@ pub fn build_remote(inputs: RemoteInputs) -> Result<BuiltRemote, String> {
     let relay_url = resolve_relay_url(inputs.relay_env.as_deref())?;
     let registry = Arc::new(DeviceRegistry::default());
     let events = Arc::new(SectionEvents::new());
+    let access_policy = Arc::new(AccessPolicyStore::new(inputs.dir.clone()));
     let section = Arc::new(RemoteSection::new(inputs.publisher, RemoteSectionValue::default()));
     let settings = Arc::new(AccessSettings::new(inputs.dir.clone(), Arc::new(host_name)).with_migrated_activation(inputs.migrated_activation));
+    let durability = inputs.durability;
     let runtime = RemoteRuntime::new(
         RuntimeConfig {
             dir: inputs.dir,
             relay_url,
             app_version: Some(inputs.app_version),
-            durability: inputs.durability,
+            durability,
             dialer: inputs.dialer,
             registry: registry.clone(),
             section,
@@ -348,7 +375,7 @@ pub fn build_remote(inputs: RemoteInputs) -> Result<BuiltRemote, String> {
         },
         Box::new(|wiring: PairWiring| Box::new(ComposedPairCodeEffects::new(wiring.publish, easyhub_rt::ticker().clone(), wiring.on_tick, wiring.leg))),
     );
-    Ok(BuiltRemote { runtime: Arc::new(runtime), registry, events })
+    Ok(BuiltRemote { runtime: Arc::new(runtime), registry, events, access_policy, durability })
 }
 /// The services that hold a paired device's state, as `remote-relay.ts` `revokeClient` reaches them: the one-file grants, the
 /// transfers of the device's connections and its notification preferences.
@@ -700,6 +727,78 @@ mod tests {
                 assert_eq!(shown, step["result"], "ensure at {at}");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_remote_loads_access_policy_and_enforces_scoped_and_corrupt_policies() {
+        use easyhub_protocol::DaemonPermission;
+        use easyhub_protocol::PermissionSet;
+        use easyhub_remote::access::CredentialKind;
+        use easyhub_remote::access::MintInviteRequest;
+        use easyhub_remote::access::PrincipalKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = easyhub_rt::testing::tokens();
+        let ro: PermissionSet = [DaemonPermission::WorkspaceRead].into_iter().collect();
+
+        // Pre-populate access-policy.json with a read-only paired device credential.
+        {
+            let store = AccessPolicyStore::new(dir.path());
+            let lane = &easyhub_fsio::Unlaned;
+            let (_, tok) = store
+                .mint_invite(
+                    lane,
+                    PermissionSet::ALL,
+                    MintInviteRequest {
+                        principal_id: None,
+                        principal_kind: PrincipalKind::Device,
+                        label: "Scoped Phone".into(),
+                        permissions: ro,
+                        ttl_ms: 60_000,
+                    },
+                    1_000,
+                )
+                .unwrap();
+            store.redeem_invite(lane, &tok, 1_100, CredentialKind::PairedDevice, Some("cred-scoped".into()), None).unwrap();
+        }
+
+        let built = build_remote(RemoteInputs {
+            dir: dir.path().to_path_buf(),
+            migrated_activation: false,
+            relay_env: None,
+            app_version: ("0.1.0".into(), None),
+            durability: tokens.durability_io,
+            dialer: Arc::new(LateDialer::default()),
+            publisher: Arc::new(LatePublisher::default()),
+        })
+        .unwrap();
+
+        // Before start_remote loads the policy, relay connections fail closed while unscoped local keeps ALL.
+        assert_eq!(built.access_policy.resolve_cached_connection_permissions(Origin::Local, None, 2_000), Some(PermissionSet::ALL));
+        assert_eq!(built.access_policy.resolve_cached_connection_permissions(Origin::Relay, Some("cred-scoped"), 2_000), None);
+
+        start_remote(&built, Arc::new(Seen::default())).await;
+
+        // After start_remote, scoped device resolves to WorkspaceRead and legacy device falls back to ALL.
+        assert_eq!(built.access_policy.resolve_cached_connection_permissions(Origin::Relay, Some("cred-scoped"), 2_000), Some(ro));
+        assert_eq!(built.access_policy.resolve_cached_connection_permissions(Origin::Relay, Some("cred-legacy"), 2_000), Some(PermissionSet::ALL));
+
+        // Corrupt policy on disk causes start_remote reload to fail closed for all relay connections.
+        let bad_dir = tempfile::tempdir().unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, bad_dir.path().join("access-policy.json"), b"{not valid json").unwrap();
+        let bad_built = build_remote(RemoteInputs {
+            dir: bad_dir.path().to_path_buf(),
+            migrated_activation: false,
+            relay_env: None,
+            app_version: ("0.1.0".into(), None),
+            durability: tokens.durability_io,
+            dialer: Arc::new(LateDialer::default()),
+            publisher: Arc::new(LatePublisher::default()),
+        })
+        .unwrap();
+        start_remote(&bad_built, Arc::new(Seen::default())).await;
+        assert_eq!(bad_built.access_policy.resolve_cached_connection_permissions(Origin::Relay, Some("cred-legacy"), 2_000), None);
+        assert_eq!(bad_built.access_policy.resolve_cached_connection_permissions(Origin::Local, None, 2_000), Some(PermissionSet::ALL));
     }
 }
 

@@ -35,6 +35,7 @@ fn a_respawn_and_a_dispose_of_one_tab_id_do_not_deadlock() {
         state: Mutex::new(TabState {
             buffer: ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0),
             input_mode: TerminalInputModeTracker::new(),
+            attention: AttentionScanner::default(),
             scanner: None,
             decoder: Utf8Decoder::default(),
             activity: ActivityTracker::new(false),
@@ -158,6 +159,7 @@ fn relay_tab(events: Arc<dyn TerminalEvents>, manager: LocalProcessManager, hand
         state: Mutex::new(TabState {
             buffer: ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0),
             input_mode: TerminalInputModeTracker::new(),
+            attention: AttentionScanner::default(),
             scanner: Some(MarkerScanner::default()),
             decoder: Utf8Decoder::default(),
             activity: ActivityTracker::new(false),

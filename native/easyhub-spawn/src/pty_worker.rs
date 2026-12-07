@@ -16,6 +16,7 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -223,8 +224,44 @@ fn ensure_owner_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_auth_token(token: &str) -> io::Result<()> {
+    if token.len() != AUTH_TOKEN_HEX_LEN || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid terminal worker auth token"));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(dir: &Path, tab_id: &str, endpoint: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let expected = socket_path_for(dir, tab_id);
+        if Path::new(endpoint) != expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "worker endpoint escapes configured socket path"));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, tab_id);
+        let addr: std::net::SocketAddr = endpoint.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid worker tcp endpoint"))?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "worker tcp endpoint must be a non-zero loopback address"));
+        }
+        Ok(())
+    }
+}
+
+fn validate_meta(dir: &Path, meta: &WorkerMeta) -> io::Result<()> {
+    validate_tab_id(&meta.tab_id)?;
+    validate_auth_token(&meta.auth_token)?;
+    validate_endpoint(dir, &meta.tab_id, &meta.endpoint)?;
+    Ok(())
+}
+
 fn write_owner_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -273,6 +310,10 @@ fn write_frame(stream: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<
 fn read_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
+    read_frame_after_header(stream, header)
+}
+
+fn read_frame_after_header(stream: &mut impl Read, header: [u8; 5]) -> io::Result<(u8, Vec<u8>)> {
     let kind = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len > MAX_WORKER_FRAME_BYTES {
@@ -283,6 +324,28 @@ fn read_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
         stream.read_exact(&mut payload)?;
     }
     Ok((kind, payload))
+}
+
+/// Polls for the start of a frame using `poll_timeout`. Once the first byte of a frame arrives,
+/// switches to `WORKER_CONNECT_TIMEOUT` to read the remainder fail-closed so a timeout can never
+/// occur mid-frame and desynchronize the stream.
+fn read_frame_poll(stream: &mut IpcStream, poll_timeout: Duration) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let _ = stream.set_read_timeout(Some(poll_timeout));
+    let mut first = [0u8; 1];
+    loop {
+        match stream.read(&mut first) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "worker ipc client closed")),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    let _ = stream.set_read_timeout(Some(WORKER_CONNECT_TIMEOUT));
+    let mut header = [0u8; 5];
+    header[0] = first[0];
+    stream.read_exact(&mut header[1..])?;
+    read_frame_after_header(stream, header).map(Some)
 }
 
 fn encode_welcome(pid: u32, cols: u16, rows: u16, exited: Option<(i32, i32)>) -> [u8; 17] {
@@ -570,6 +633,7 @@ fn load_meta(dir: &Path, tab_id: &str) -> io::Result<WorkerMeta> {
     if meta.tab_id != tab_id {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "worker metadata tab_id mismatch"));
     }
+    validate_meta(dir, &meta)?;
     Ok(meta)
 }
 
@@ -588,10 +652,9 @@ pub(crate) fn attach_detached(config: &DetachedWorkerConfig, tab_id: &str) -> io
     let mut rx_stream = stream.try_clone()?;
     let tx = Arc::new(Mutex::new(stream));
     let read_pipe = ClientReadPipe::new();
-    let lifecycle = DetachedLifecycle::new(initial_exit);
-    if initial_exit.is_some() {
-        read_pipe.close();
-    } else {
+    // Keep lifecycle running until the demux thread finishes draining any buffered snapshot frames.
+    let lifecycle = DetachedLifecycle::new(None);
+    {
         let pipe = Arc::clone(&read_pipe);
         let life = Arc::clone(&lifecycle);
         thread::Builder::new().name("detached-pty-demux".to_owned()).spawn(move || {
@@ -599,7 +662,7 @@ pub(crate) fn attach_detached(config: &DetachedWorkerConfig, tab_id: &str) -> io
                 match read_frame(&mut rx_stream) {
                     Ok((FRAME_OUTPUT, bytes)) => pipe.push(&bytes),
                     Ok((FRAME_EXITED, bytes)) => {
-                        let status = decode_exit(&bytes).unwrap_or(ExitStatus::Code(1));
+                        let status = decode_exit(&bytes).or(initial_exit.ok_or(())).unwrap_or(ExitStatus::Code(1));
                         pipe.close();
                         life.finish(DetachedWaitState::Exited(status));
                         break;
@@ -607,7 +670,11 @@ pub(crate) fn attach_detached(config: &DetachedWorkerConfig, tab_id: &str) -> io
                     Ok((FRAME_PONG, _)) => {}
                     Ok(_) | Err(_) => {
                         pipe.close();
-                        life.finish(DetachedWaitState::Detached);
+                        let next = match initial_exit {
+                            Some(status) => DetachedWaitState::Exited(status),
+                            None => DetachedWaitState::Detached,
+                        };
+                        life.finish(next);
                         break;
                     }
                 }
@@ -695,6 +762,7 @@ pub(crate) fn spawn_or_attach_detached(
             }
         }
     }
+    let _ = fs::remove_file(&spec_path);
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "detached terminal worker did not start in time")))
 }
 
@@ -719,6 +787,10 @@ pub fn list_live_workers(config: &DetachedWorkerConfig) -> Vec<DetachedWorkerInf
             let _ = fs::remove_file(&path);
             continue;
         };
+        if validate_meta(&config.dir, &meta).is_err() {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         if probe_worker(&meta) {
             live.push(meta.info());
         } else {
@@ -805,8 +877,16 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     let _ = fs::remove_file(spec_path);
     let spec: WorkerSpec = serde_json::from_slice(&spec_bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     validate_tab_id(&spec.tab_id)?;
-    if spec.args.len() > MAX_SPEC_ARGS || spec.env.len() > MAX_SPEC_ENV || spec.auth_token.len() != AUTH_TOKEN_HEX_LEN {
+    validate_auth_token(&spec.auth_token)?;
+    if spec.args.len() > MAX_SPEC_ARGS || spec.env.len() > MAX_SPEC_ENV {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worker spec bounds"));
+    }
+    if let Some(spec_dir) = spec_path.parent() {
+        if Path::new(&spec.meta_path) != meta_path_for(spec_dir, &spec.tab_id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "worker spec meta_path escapes worker dir"));
+        }
+        #[cfg(unix)]
+        validate_endpoint(spec_dir, &spec.tab_id, &spec.endpoint)?;
     }
 
     let cols = spec.cols.clamp(2, 500);
@@ -857,10 +937,21 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     write_owner_file_atomic(&meta_path, &meta_bytes)?;
 
     let shared = Arc::new(Mutex::new(WorkerShared { ring: VecDeque::new(), client: None, cols, rows, exited: None, stopping: false }));
+    let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
 
     // PTY output reader thread: always drains PTY into bounded ring and forwards to active client.
     let reader_shared = Arc::clone(&shared);
+    let reader_signal = Arc::clone(&reader_done);
     let reader_thread = thread::Builder::new().name("worker-pty-read".to_owned()).spawn(move || {
+        struct SignalOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                self.0.1.notify_all();
+            }
+        }
+        let _done_guard = SignalOnDrop(reader_signal);
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
@@ -885,14 +976,29 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         }
     })?;
 
-    // PTY child waiter thread: detects shell exit, notifies active client, triggers worker shutdown.
+    // PTY child waiter thread: waits for final PTY output drain, notifies active client, triggers worker shutdown.
     let waiter_shared = Arc::clone(&shared);
     let waiter_pty = Arc::clone(&pty);
     let waiter_containment = Arc::clone(&containment);
+    let waiter_reader_done = Arc::clone(&reader_done);
     let waiter_thread = thread::Builder::new().name("worker-pty-wait".to_owned()).spawn(move || {
         let status = root.wait().unwrap_or(ExitStatus::Code(1));
         waiter_containment.root_reaped();
         waiter_pty.close();
+        // Give `reader_thread` a short bounded window to drain the shell's final output before `FRAME_EXITED`.
+        let drain_deadline = Instant::now() + Duration::from_millis(250);
+        let mut done = waiter_reader_done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timed_out) = waiter_reader_done.1.wait_timeout(done, remaining).unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+        drop(done);
         let client = {
             let mut state = lock_shared(&waiter_shared);
             state.exited = Some(status);
@@ -985,54 +1091,70 @@ fn handle_worker_client(
         shutdown_ipc(&stream);
         return;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let Ok(tx_stream) = stream.try_clone() else {
         shutdown_ipc(&stream);
         return;
     };
     let client_tx = Arc::new(Mutex::new(tx_stream));
 
-    let (welcome_payload, snapshot) = {
-        let mut state = lock_shared(shared);
-        let exited = state.exited.map(|status| match status {
-            ExitStatus::Code(c) => (c, 0),
-            ExitStatus::Signal(s) => (0, s),
-        });
-        let welcome = encode_welcome(child_pid, state.cols, state.rows, exited);
-        let ring = state.snapshot_ring();
-        if let Some(previous) = state.client.replace(Arc::clone(&client_tx)) {
+    // Lock `client_tx` BEFORE publishing it into `shared.client` so `reader_thread` / `waiter_thread`
+    // can never race `FRAME_OUTPUT` or `FRAME_EXITED` ahead of `FRAME_WELCOME` + ring snapshot.
+    let initial_exited = {
+        let mut tx = client_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let (welcome_payload, snapshot, exited, previous) = {
+            let mut state = lock_shared(shared);
+            let exited = state.exited;
+            let exited_wire = exited.map(|status| match status {
+                ExitStatus::Code(c) => (c, 0),
+                ExitStatus::Signal(s) => (0, s),
+            });
+            let welcome = encode_welcome(child_pid, state.cols, state.rows, exited_wire);
+            let ring = state.snapshot_ring();
+            let previous = state.client.replace(Arc::clone(&client_tx));
+            (welcome, ring, exited, previous)
+        };
+        if let Some(previous) = previous {
             let prev = previous.lock().unwrap_or_else(|e| e.into_inner());
             shutdown_ipc(&prev);
         }
-        (welcome, ring)
-    };
-
-    {
-        let mut tx = client_tx.lock().unwrap_or_else(|e| e.into_inner());
         if write_frame(&mut *tx, FRAME_WELCOME, &welcome_payload).is_err() {
             shutdown_ipc(&tx);
+            drop(tx);
             clear_client_if_same(shared, &client_tx);
             return;
         }
         for chunk in snapshot.chunks(MAX_WORKER_FRAME_BYTES) {
             if write_frame(&mut *tx, FRAME_OUTPUT, chunk).is_err() {
                 shutdown_ipc(&tx);
+                drop(tx);
                 clear_client_if_same(shared, &client_tx);
                 return;
             }
         }
+        if let Some(status) = exited {
+            let payload = encode_exit(status);
+            let _ = write_frame(&mut *tx, FRAME_EXITED, &payload);
+            shutdown_ipc(&tx);
+        }
+        exited
+    };
+    if initial_exited.is_some() {
+        clear_client_if_same(shared, &client_tx);
+        shutdown_ipc(&stream);
+        return;
     }
 
     loop {
         if lock_shared(shared).stopping {
             break;
         }
-        match read_frame(&mut stream) {
-            Ok((FRAME_INPUT, bytes)) => {
+        match read_frame_poll(&mut stream, Duration::from_millis(200)) {
+            Ok(None) => continue,
+            Ok(Some((FRAME_INPUT, bytes))) => {
                 let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = w.write_all(&bytes).and_then(|()| w.flush());
             }
-            Ok((FRAME_RESIZE, bytes)) if bytes.len() == 4 => {
+            Ok(Some((FRAME_RESIZE, bytes))) if bytes.len() == 4 => {
                 let cols = u16::from_be_bytes([bytes[0], bytes[1]]).clamp(2, 500);
                 let rows = u16::from_be_bytes([bytes[2], bytes[3]]).clamp(2, 200);
                 let _ = pty.resize(PtySize { cols, rows });
@@ -1040,22 +1162,20 @@ fn handle_worker_client(
                 state.cols = cols;
                 state.rows = rows;
             }
-            Ok((FRAME_PING, _)) => {
+            Ok(Some((FRAME_PING, _))) => {
                 let mut tx = client_tx.lock().unwrap_or_else(|e| e.into_inner());
                 if write_frame(&mut *tx, FRAME_PONG, &[]).is_err() {
                     break;
                 }
             }
-            Ok((FRAME_DETACH, _)) => break,
-            Ok((FRAME_KILL, _)) => {
+            Ok(Some((FRAME_DETACH, _))) => break,
+            Ok(Some((FRAME_KILL, _))) => {
                 lock_shared(shared).stopping = true;
                 containment.kill();
                 pty.close();
                 break;
             }
-            Ok(_) => break,
-            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
-            Err(_) => break,
+            Ok(Some(_)) | Err(_) => break,
         }
     }
 
@@ -1113,5 +1233,50 @@ mod unit_tests {
         assert!(ct_eq(b"abcdef", b"abcdef"));
         assert!(!ct_eq(b"abcdef", b"abcdeg"));
         assert!(!ct_eq(b"abcdef", b"abcde"));
+    }
+
+    #[test]
+    fn load_meta_and_list_live_workers_reject_escaped_endpoint_bad_token_and_oversize_files() {
+        let dir = std::env::temp_dir().join(format!("eh-pw-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tab_id = "term_meta_check";
+        let valid_token = "a".repeat(AUTH_TOKEN_HEX_LEN);
+
+        // Escaped endpoint fails closed.
+        let escaped = WorkerMeta {
+            tab_id: tab_id.to_owned(),
+            pid: 1,
+            worker_pid: 2,
+            cwd: "/tmp".to_owned(),
+            shell: "sh".to_owned(),
+            cols: 80,
+            rows: 24,
+            auth_token: valid_token.clone(),
+            endpoint: "/tmp/evil.sock".to_owned(),
+            created_at_ms: 1,
+        };
+        assert!(validate_meta(&dir, &escaped).is_err());
+        fs::write(meta_path_for(&dir, tab_id), serde_json::to_vec(&escaped).unwrap()).unwrap();
+        assert!(load_meta(&dir, tab_id).is_err());
+
+        // Non-hex / short auth token fails closed.
+        let bad_token = WorkerMeta {
+            auth_token: "Z".repeat(AUTH_TOKEN_HEX_LEN),
+            #[cfg(unix)]
+            endpoint: socket_path_for(&dir, tab_id).to_string_lossy().into_owned(),
+            #[cfg(not(unix))]
+            endpoint: "127.0.0.1:4242".to_owned(),
+            ..escaped.clone()
+        };
+        assert!(validate_meta(&dir, &bad_token).is_err());
+
+        // Oversize meta file fails closed in load_meta and list_live_workers.
+        fs::write(meta_path_for(&dir, tab_id), vec![b' '; MAX_WORKER_SPEC_BYTES + 16]).unwrap();
+        assert!(load_meta(&dir, tab_id).is_err());
+        let cfg = DetachedWorkerConfig { dir: dir.clone(), program: PathBuf::from("/bin/sh"), args: Vec::new() };
+        assert!(list_live_workers(&cfg).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

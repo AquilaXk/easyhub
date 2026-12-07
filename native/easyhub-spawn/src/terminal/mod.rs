@@ -740,6 +740,7 @@ impl TerminalTabs {
             state: Mutex::new(TabState {
                 buffer: ReplayBuffer::new(self.config.replay_limit, start),
                 input_mode: TerminalInputModeTracker::new(),
+                attention: AttentionScanner::default(),
                 scanner: plan.integration.map(|_| MarkerScanner::default()),
                 decoder: Utf8Decoder::default(),
                 activity: ActivityTracker::new(plan.integration == Some(Integration::Cmd)),
@@ -1162,9 +1163,9 @@ impl TerminalTabs {
             };
             let Some(Slot::Live(tab)) = removed else { continue };
             let terminal = self.terminal_of(&tab);
-            {
+            let was_paused = {
                 let mut state = tab.lock();
-                state.paused_by.clear();
+                let was_paused = !std::mem::take(&mut state.paused_by).is_empty();
                 state.exited = true;
                 if let Some(timer) = state.held_timer.take() {
                     timer.cancel();
@@ -1172,8 +1173,12 @@ impl TerminalTabs {
                 let change = state.activity.exit();
                 tab.publish(&mut state, change);
                 tab.notify_output(&state);
-            }
+                was_paused
+            };
             self.claims.forget_held(&tab.id);
+            if was_paused {
+                tab.sync_pause();
+            }
             self.manager.refuse_input(&tab.handle);
             let _ = self.manager.kill_with(&tab.handle, KillReason::OwnerClosed);
             if let Some(disposed) = &self.config.on_dispose {
@@ -1246,6 +1251,7 @@ impl TerminalTabs {
             state: Mutex::new(TabState {
                 buffer: ReplayBuffer::new(self.config.replay_limit, start),
                 input_mode: TerminalInputModeTracker::new(),
+                attention: AttentionScanner::default(),
                 scanner: Some(MarkerScanner::default()),
                 decoder: Utf8Decoder::default(),
                 activity: ActivityTracker::new(false),

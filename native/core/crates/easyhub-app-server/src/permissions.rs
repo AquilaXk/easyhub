@@ -31,6 +31,78 @@ pub const fn is_authorized(granted: PermissionSet, requirement: MethodPermission
     }
 }
 
+fn is_daemon_feed_id(feed_id: &str) -> bool {
+    feed_id == "app" || feed_id.starts_with("login:")
+}
+
+/// Returns the fail-closed permission required to answer a server-to-client request `method`.
+pub fn required_server_request_response_permission(method: &str) -> MethodPermission {
+    match method {
+        "item/tool/requestApproval" | "item/tool/requestUserInput" | "item/permissions/requestApproval" => {
+            MethodPermission::Require(DaemonPermission::WorkspaceWrite)
+        }
+        "item/browser/requestApproval" | "item/computer/requestApproval" => MethodPermission::Require(DaemonPermission::HubExecute),
+        "host/browser/command"
+        | "host/browser/liveControl"
+        | "host/browser/pages/resolve"
+        | "host/browser/pages/list"
+        | "host/browser/pages/close"
+        | "host/browser/pages/surface"
+        | "host/browser/page/navigate"
+        | "host/browser/page/stop"
+        | "host/browser/page/eval"
+        | "host/browser/page/read"
+        | "host/browser/page/renderCheckpoint"
+        | "host/browser/page/domQuiet"
+        | "host/browser/page/dialog/answer"
+        | "host/browser/page/sync"
+        | "host/browser/snapshot"
+        | "host/browser/revision"
+        | "host/browser/ref/call"
+        | "host/browser/ref/mint"
+        | "host/browser/input/batch"
+        | "host/browser/screenshot"
+        | "host/browser/cdp/send"
+        | "host/browser/cookies"
+        | "host/browser/storage"
+        | "host/browser/initScripts"
+        | "host/browser/intercept"
+        | "host/browser/performance"
+        | "host/browser/emulation"
+        | "host/browser/downloads"
+        | "host/browser/upload"
+        | "host/browser/upload/receiver"
+        | "host/browser/signIn"
+        | "host/browser/credentials/fill"
+        | "host/browser/turn"
+        | "host/screen/indicator"
+        | "host/computer/capture"
+        | "host/computer/displays"
+        | "host/computer/foregroundLease"
+        | "host/computer/internalWindows"
+        | "host/computer/pointerFeedback"
+        | "host/computer/pixels"
+        | "host/computer/appWindows"
+        | "host/computer/appInput"
+        | "host/computer/cursorPrepare"
+        | "host/computer/permissions"
+        | "host/computer/processFate"
+        | "host/computer/revokeScopes"
+        | "host/computer/command"
+        | "host/visualize/command"
+        | "host/systemProxy/resolve"
+        | "host/notification/status"
+        | "host/update/command"
+        | "host/capture/fileSnapshot"
+        | "host/files/trashItem"
+        | "host/window/open"
+        | "host/window/close"
+        | "host/window/focus"
+        | "model/proxy/execute" => MethodPermission::Require(DaemonPermission::DaemonManage),
+        _ => MethodPermission::Deny,
+    }
+}
+
 /// Returns the fail-closed permission required to invoke client JSON-RPC request `method`.
 pub fn required_method_permission(method: &str, params: Option<&Value>) -> MethodPermission {
     if method == "initialize" {
@@ -46,13 +118,21 @@ pub fn required_method_permission(method: &str, params: Option<&Value>) -> Metho
         },
         "feed" => match action {
             "unsubscribe" => MethodPermission::AlwaysAllowed,
-            "heads" => MethodPermission::Require(DaemonPermission::DaemonRead),
+            "heads" => {
+                let all_workspace = params
+                    .and_then(|p| p.get("feedIds"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|v| v.as_str().is_some_and(|id| !id.is_empty() && !is_daemon_feed_id(id))));
+                if all_workspace { MethodPermission::Require(DaemonPermission::WorkspaceRead) } else { MethodPermission::Require(DaemonPermission::DaemonRead) }
+            }
             "subscribe" => {
+                // Fail-closed: only explicit daemon feeds (`app`, `login:*`) use `daemon.read`;
+                // bare thread feeds (`sess_*`) and scoped workspace/terminal/process/lsp/fs/search/git/media feeds require `workspace.read`.
                 let feed_id = params.and_then(|p| p.get("feedId")).and_then(Value::as_str).unwrap_or("");
-                if feed_id.starts_with("process:") || feed_id.starts_with("lsp:") || feed_id.starts_with("thread:") {
-                    MethodPermission::Require(DaemonPermission::WorkspaceRead)
-                } else {
+                if is_daemon_feed_id(feed_id) {
                     MethodPermission::Require(DaemonPermission::DaemonRead)
+                } else {
+                    MethodPermission::Require(DaemonPermission::WorkspaceRead)
                 }
             }
             _ => MethodPermission::Deny,
@@ -60,7 +140,7 @@ pub fn required_method_permission(method: &str, params: Option<&Value>) -> Metho
         "op" => match action {
             "status" => {
                 let scope = params.and_then(|p| p.get("scope")).and_then(Value::as_str).unwrap_or("");
-                if scope.starts_with("thread:") {
+                if scope.starts_with("thread:") || matches!(scope, "project" | "media" | "terminal" | "git" | "room" | "thread") {
                     MethodPermission::Require(DaemonPermission::WorkspaceRead)
                 } else {
                     MethodPermission::Require(DaemonPermission::DaemonRead)
@@ -204,7 +284,7 @@ pub fn required_method_permission(method: &str, params: Option<&Value>) -> Metho
             _ => MethodPermission::Deny,
         },
         "project" => project_permission(action),
-        "projectFs" => project_fs_permission(action),
+        "projectFs" => project_fs_permission(action, params),
         "remoteAccess" => remote_access_permission(action),
         "remoteHosts" => match action {
             "list" | "presence" => MethodPermission::Require(DaemonPermission::DaemonRead),
@@ -535,11 +615,10 @@ fn git_permission(action: &str) -> MethodPermission {
         "branches" | "cliStatus" | "diff" | "globalConfig/read" | "log" | "requestContext" | "show" | "showDiff" | "showFile" | "stashList" | "status"
         | "unwatch" | "watch" => MethodPermission::Require(DaemonPermission::WorkspaceRead),
         "abortOperation" | "amend" | "applyPatch" | "cherryPickCommit" | "commit" | "commitPaths" | "continue" | "createTag" | "deleteBranch" | "deleteTag"
-        | "fetch" | "globalConfig/write" | "ignore" | "pull" | "push" | "renameBranch" | "resetToCommit" | "revertCommit" | "revertFile" | "stage"
-        | "stash" | "stashApply" | "stashDrop" | "stashPop" | "sync" | "undoLastCommit" | "unstage" => {
-            MethodPermission::Require(DaemonPermission::WorkspaceWrite)
-        }
+        | "fetch" | "ignore" | "pull" | "push" | "renameBranch" | "resetToCommit" | "revertCommit" | "revertFile" | "stage" | "stash" | "stashApply"
+        | "stashDrop" | "stashPop" | "sync" | "undoLastCommit" | "unstage" => MethodPermission::Require(DaemonPermission::WorkspaceWrite),
         "cli/install" => MethodPermission::Require(DaemonPermission::WorkspaceManage),
+        "globalConfig/write" => MethodPermission::Require(DaemonPermission::DaemonManage),
         _ => MethodPermission::Deny,
     }
 }
@@ -549,9 +628,8 @@ fn github_permission(action: &str) -> MethodPermission {
         "account" | "login/status" | "pr/defaultBranch" | "pr/diff" | "pr/list" | "pr/view" | "starStatus" | "status" => {
             MethodPermission::Require(DaemonPermission::WorkspaceRead)
         }
-        "install" | "login/cancel" | "login/openBrowser" | "login/start" | "logout" | "pr/checkout" | "pr/create" | "pr/merge" | "request" | "star" => {
-            MethodPermission::Require(DaemonPermission::WorkspaceWrite)
-        }
+        "pr/checkout" | "pr/create" | "pr/merge" | "request" | "star" => MethodPermission::Require(DaemonPermission::WorkspaceWrite),
+        "install" | "login/cancel" | "login/openBrowser" | "login/start" | "logout" => MethodPermission::Require(DaemonPermission::DaemonManage),
         _ => MethodPermission::Deny,
     }
 }
@@ -650,13 +728,17 @@ fn project_permission(action: &str) -> MethodPermission {
     }
 }
 
-fn project_fs_permission(action: &str) -> MethodPermission {
+fn project_fs_permission(action: &str, params: Option<&Value>) -> MethodPermission {
     match action {
+        "grant/describe" => {
+            // `projectFs/grant/describe` defaults to `mint: true`, which persists new file access grants.
+            let mint = params.and_then(|p| p.get("mint")).and_then(Value::as_bool).unwrap_or(true);
+            if mint { MethodPermission::Require(DaemonPermission::WorkspaceWrite) } else { MethodPermission::Require(DaemonPermission::WorkspaceRead) }
+        }
         "backup/read"
         | "browseDirs"
         | "captureSnapshot"
         | "entryPath"
-        | "grant/describe"
         | "grant/redeem"
         | "listDir"
         | "localPage/assetType"
@@ -732,14 +814,14 @@ fn thread_permission(action: &str) -> MethodPermission {
         | "search"
         | "turns/list"
         | "window/set" => MethodPermission::Require(DaemonPermission::WorkspaceRead),
+        "backgroundTerminals/clean" | "backgroundTerminals/release" | "backgroundTerminals/terminate" => {
+            MethodPermission::Require(DaemonPermission::HubExecute)
+        }
         "agentControl"
         | "approval/answer"
         | "approval/answerNotification"
         | "archive"
         | "askSide"
-        | "backgroundTerminals/clean"
-        | "backgroundTerminals/release"
-        | "backgroundTerminals/terminate"
         | "cancelSide"
         | "clear"
         | "clearSessionChangeHistory"
@@ -787,20 +869,20 @@ fn thread_permission(action: &str) -> MethodPermission {
 
 fn transfer_permission(action: &str) -> MethodPermission {
     match action {
+        "authorizeRead" | "beginRead" | "endRead" | "finishRead" | "readRange" | "redeemGrant" | "serverDownload/check" | "trash/info" => {
+            MethodPermission::Require(DaemonPermission::WorkspaceRead)
+        }
         "abort"
-        | "authorizeRead"
-        | "beginRead"
-        | "endRead"
-        | "finishRead"
-        | "readRange"
-        | "redeemGrant"
+        | "beginWrite"
+        | "beginZip"
+        | "commit"
+        | "grant/mint"
         | "serverDownload/abort"
         | "serverDownload/begin"
-        | "serverDownload/check"
         | "serverDownload/finish"
         | "serverDownload/step"
-        | "trash/info" => MethodPermission::Require(DaemonPermission::WorkspaceRead),
-        "beginWrite" | "beginZip" | "commit" | "grant/mint" | "trash/entry" | "writeChunk" => MethodPermission::Require(DaemonPermission::WorkspaceWrite),
+        | "trash/entry"
+        | "writeChunk" => MethodPermission::Require(DaemonPermission::WorkspaceWrite),
         _ => MethodPermission::Deny,
     }
 }
@@ -809,6 +891,7 @@ fn transfer_permission(action: &str) -> MethodPermission {
 mod tests {
     use easyhub_app_protocol::CLIENT_METHODS;
     use easyhub_app_protocol::CLIENT_NOTIFICATIONS;
+    use easyhub_app_protocol::SERVER_REQUESTS;
     use serde_json::json;
 
     use super::*;
@@ -822,6 +905,10 @@ mod tests {
         for spec in CLIENT_NOTIFICATIONS {
             let req = required_notification_permission(spec.method);
             assert_ne!(req, MethodPermission::Deny, "CLIENT_NOTIFICATIONS entry `{}` is unmapped (fail-closed)", spec.method);
+        }
+        for spec in SERVER_REQUESTS {
+            let req = required_server_request_response_permission(spec.method);
+            assert_ne!(req, MethodPermission::Deny, "SERVER_REQUESTS entry `{}` is unmapped (fail-closed)", spec.method);
         }
     }
 
@@ -839,20 +926,51 @@ mod tests {
     #[test]
     fn semantic_domain_isolation_matches_least_privilege() {
         let ws_read = PermissionSet::singleton(DaemonPermission::WorkspaceRead);
+        let daemon_read = PermissionSet::singleton(DaemonPermission::DaemonRead);
         assert!(is_authorized(ws_read, required_method_permission("thread/read", None)));
         assert!(is_authorized(ws_read, required_method_permission("projectFs/readText", None)));
+        assert!(is_authorized(ws_read, required_method_permission("projectFs/grant/describe", Some(&json!({ "mint": false })))));
         assert!(is_authorized(ws_read, required_method_permission("git/status", None)));
         assert!(is_authorized(ws_read, required_method_permission("feed/subscribe", Some(&json!({ "feedId": "process:term_1" })))));
+        assert!(is_authorized(ws_read, required_method_permission("feed/subscribe", Some(&json!({ "feedId": "terminal:t1" })))));
+        assert!(is_authorized(ws_read, required_method_permission("feed/subscribe", Some(&json!({ "feedId": "sess_12345" })))));
+        assert!(is_authorized(ws_read, required_method_permission("feed/heads", Some(&json!({ "feedIds": ["sess_12345", "terminal:t1"] })))));
         assert!(is_authorized(ws_read, required_method_permission("op/status", Some(&json!({ "scope": "thread:t1" })))));
+        assert!(is_authorized(ws_read, required_method_permission("op/status", Some(&json!({ "scope": "project" })))));
 
-        // Read-only workspace scope MUST NOT access writes, execution, daemon management, tunnels, access, or automation.
+        // daemon.read MUST NOT subscribe to workspace/thread/terminal/fs/search/media feeds or read workspace op scopes.
+        assert!(is_authorized(daemon_read, required_method_permission("feed/subscribe", Some(&json!({ "feedId": "app" })))));
+        assert!(is_authorized(daemon_read, required_method_permission("feed/subscribe", Some(&json!({ "feedId": "login:flow1" })))));
+        for workspace_feed in ["sess_12345", "terminal:t1", "process:p1", "fs:w1", "search:s1", "git:repo", "media:jobs", "lsp:p1", ""] {
+            assert!(
+                !is_authorized(daemon_read, required_method_permission("feed/subscribe", Some(&json!({ "feedId": workspace_feed })))),
+                "daemon.read must deny feed/subscribe `{workspace_feed}`"
+            );
+        }
+        for workspace_scope in ["thread:t1", "thread", "project", "media", "terminal", "git", "room"] {
+            assert!(
+                !is_authorized(daemon_read, required_method_permission("op/status", Some(&json!({ "scope": workspace_scope })))),
+                "daemon.read must deny op/status `{workspace_scope}`"
+            );
+        }
+
+        // Read-only workspace scope MUST NOT access writes, grant minting, server downloads, execution, daemon management, tunnels, access, or automation.
         for denied in [
             "thread/start",
             "turn/start",
             "projectFs/writeText",
+            "projectFs/grant/describe",
+            "transfer/serverDownload/begin",
+            "transfer/serverDownload/step",
+            "transfer/serverDownload/finish",
+            "transfer/serverDownload/abort",
+            "transfer/abort",
             "project/delete",
             "terminal/ensure",
             "process/spawn",
+            "thread/backgroundTerminals/terminate",
+            "git/globalConfig/write",
+            "github/login/start",
             "config/batchWrite",
             "remoteAccess/pairCode",
             "connections/ssh/connect",
@@ -864,5 +982,15 @@ mod tests {
         assert!(!is_authorized(ws_read, required_notification_permission("terminal/input")));
         assert!(!is_authorized(ws_read, required_notification_permission("process/input")));
         assert!(is_authorized(PermissionSet::singleton(DaemonPermission::HubExecute), required_notification_permission("terminal/input")));
+
+        // Server-request approval responses distinguish workspace.write vs hub.execute and fail closed on unknown methods.
+        let ws_write = PermissionSet::singleton(DaemonPermission::WorkspaceWrite);
+        let hub_exec = PermissionSet::singleton(DaemonPermission::HubExecute);
+        assert!(is_authorized(ws_write, required_server_request_response_permission("item/tool/requestApproval")));
+        assert!(!is_authorized(ws_write, required_server_request_response_permission("item/browser/requestApproval")));
+        assert!(!is_authorized(ws_write, required_server_request_response_permission("item/computer/requestApproval")));
+        assert!(is_authorized(hub_exec, required_server_request_response_permission("item/browser/requestApproval")));
+        assert!(is_authorized(hub_exec, required_server_request_response_permission("item/computer/requestApproval")));
+        assert_eq!(required_server_request_response_permission("item/unknown/requestApproval"), MethodPermission::Deny);
     }
 }

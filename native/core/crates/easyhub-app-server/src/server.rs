@@ -1245,7 +1245,8 @@ impl Shared {
         let Some(origin) = (self.origin_of)(conn.id) else {
             return;
         };
-        if !self.effective_permissions(conn).is_some_and(|perms| perms.contains(easyhub_protocol::DaemonPermission::WorkspaceWrite)) {
+        let required = crate::permissions::required_server_request_response_permission(method.as_str());
+        if !self.effective_permissions(conn).is_some_and(|perms| crate::permissions::is_authorized(perms, required)) {
             let denied = CoreError::PermissionDenied { method: method.as_str().into(), origin };
             let error = match crate::relay_answer::RelayAnswer::stored(Some(origin)) {
                 Some(answer) => answer.error(denied),

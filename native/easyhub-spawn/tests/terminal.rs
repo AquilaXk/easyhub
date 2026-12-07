@@ -1182,8 +1182,31 @@ fn detached_worker_entrypoint() {
 }
 
 #[cfg(unix)]
+struct WorkerCleanupGuard {
+    cfg: easyhub_spawn::pty_worker::DetachedWorkerConfig,
+    base: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for WorkerCleanupGuard {
+    fn drop(&mut self) {
+        for info in easyhub_spawn::pty_worker::list_live_workers(&self.cfg) {
+            // SAFETY: Best-effort cleanup of test-spawned detached worker and its PTY shell on panic.
+            unsafe {
+                let _ = libc::kill(info.pid as libc::pid_t, libc::SIGKILL);
+                let _ = libc::kill(info.worker_pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detached_terminal_worker_survives_daemon_shutdown_reattaches_and_disposes_under_worktree() {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
 
     use easyhub_spawn::ProcessConfig;
@@ -1201,6 +1224,7 @@ async fn detached_terminal_worker_survives_daemon_shutdown_reattaches_and_dispos
     let exe = std::env::current_exe().unwrap();
     let script = format!("EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture", exe.display());
     let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+    let _cleanup = WorkerCleanupGuard { cfg: worker_cfg.clone(), base: base.clone() };
 
     let tokens1 = easyhub_rt::testing::tokens();
     let manager1 = LocalProcessManager::new(tokens1.spawn_io, ProcessConfig::default());
@@ -1244,6 +1268,28 @@ async fn detached_terminal_worker_survives_daemon_shutdown_reattaches_and_dispos
     let during_workers = list_live_workers(&worker_cfg);
     assert_eq!(during_workers.len(), 1, "detached worker must outlive daemon shutdown");
     assert_eq!(during_workers[0].pid, surviving_pid, "same PTY shell PID must survive daemon shutdown");
+
+    // Verify wrong auth token is rejected fail-closed on the live worker socket without killing the worker.
+    let sock_path = std::fs::read_dir(&worker_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("sock"))
+        .expect("worker socket exists");
+    {
+        let mut rogue = UnixStream::connect(&sock_path).unwrap();
+        let _ = rogue.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let bad_tok = "0".repeat(64);
+        let mut frame = Vec::with_capacity(5 + bad_tok.len());
+        frame.push(0x01); // FRAME_AUTH
+        frame.extend_from_slice(&(bad_tok.len() as u32).to_be_bytes());
+        frame.extend_from_slice(bad_tok.as_bytes());
+        rogue.write_all(&frame).unwrap();
+        let mut resp = [0u8; 8];
+        let read_res = rogue.read(&mut resp);
+        assert!(matches!(read_res, Ok(0) | Err(_)), "wrong auth token must be rejected with EOF/error, got {read_res:?}");
+    }
+    assert_eq!(list_live_workers(&worker_cfg).len(), 1, "failed auth probe must leave live worker healthy");
 
     // Start brand-new Daemon #2 and recover surviving detached workers.
     let tokens2 = easyhub_rt::testing::tokens();
@@ -1297,6 +1343,63 @@ async fn detached_terminal_worker_survives_daemon_shutdown_reattaches_and_dispos
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_terminal_worker_drains_final_output_before_exit() {
+    use std::path::PathBuf;
+
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+    use easyhub_spawn::pty_worker::list_live_workers;
+
+    let base = std::env::temp_dir().join(format!("eh-dw-exit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let worker_dir = base.join("w");
+    let worktree = base.join("wt");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let script = format!("EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture", exe.display());
+    let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+    let _cleanup = WorkerCleanupGuard { cfg: worker_cfg.clone(), base: base.clone() };
+
+    let tokens = easyhub_rt::testing::tokens();
+    let manager = LocalProcessManager::new(tokens.spawn_io, ProcessConfig::default());
+    let events = Arc::new(Events::default());
+    let mut cfg = TerminalConfig::new(Arc::clone(&events) as Arc<dyn TerminalEvents>);
+    cfg.detached_worker = Some(worker_cfg.clone());
+    let tabs = Arc::new(TerminalTabs::new(manager.clone(), cfg));
+
+    let profile = SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() };
+    let req = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile), cols: Some(80), rows: Some(24) };
+    tabs.ensure(Some("term_exit_drain"), req).await.unwrap();
+    let _ = tabs.write("term_exit_drain", "printf 'FINAL_OUTPUT_BEFORE_EXIT\\n'; exit 0\r");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(snap) = tabs.snapshot("term_exit_drain", None)
+            && snap.text.contains("[process exited with code 0]")
+        {
+            assert!(snap.text.contains("FINAL_OUTPUT_BEFORE_EXIT"), "final output before exit was truncated: {:?}", snap.text);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "detached shell never reported exit");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if list_live_workers(&worker_cfg).is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "worker did not clean up after shell exit");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tabs.dispose_all();
+    let _ = manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_agent_needs_input_hook_and_osc_notification_through_terminal_tabs() {
     let rig = rig("needs-input").await;
     let req = EnsureRequest {
@@ -1313,8 +1416,9 @@ async fn cli_agent_needs_input_hook_and_osc_notification_through_terminal_tabs()
     rig.events.wait_for("osc9 needs_input", |log| log.iter().any(|e| matches!(e, Ev::Activity(t, Some(ActivityState::NeedsInput)) if t == &id)));
     assert_eq!(rig.tabs.activity_snapshot(), vec![(id.clone(), ActivityState::NeedsInput)]);
 
-    // Focusing alone must NOT clear needs_input.
+    // Focusing alone (including ?1004h focus-in/focus-out reports) must NOT clear needs_input.
     rig.tabs.focus(&id, "desktop", true);
+    let _ = rig.tabs.write(&id, "\x1b[I");
     assert_eq!(rig.tabs.activity_snapshot(), vec![(id.clone(), ActivityState::NeedsInput)]);
 
     // Sending user input clears needs_input (returning to None on non-integrated /bin/sh).

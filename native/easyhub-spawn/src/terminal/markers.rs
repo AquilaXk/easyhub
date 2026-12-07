@@ -350,6 +350,22 @@ pub struct ActivityTracker {
     ended: bool,
 }
 
+/// Returns `true` when `data` consists solely of terminal focus-in (`CSI I`) / focus-out (`CSI O`)
+/// report sequences emitted automatically by terminal emulators under mode `?1004h`.
+fn is_only_focus_report(mut data: &str) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    while !data.is_empty() {
+        if let Some(rest) = data.strip_prefix("\x1b[I").or_else(|| data.strip_prefix("\x1b[O")) {
+            data = rest;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 impl ActivityTracker {
     /// `infer_start_from_submit`: the integration reports prompts only (cmd), so a line
     /// submitted at a prompt is what starts a command.
@@ -433,11 +449,15 @@ impl ActivityTracker {
     }
 
     /// Input written to the PTY (keystrokes, pastes, agent commands).
+    /// Automatic terminal focus reports (`CSI I` / `CSI O`) do not clear `needs_input`.
     pub fn input(&mut self, data: &str) -> Option<Option<ActivityState>> {
         if self.ended || data.is_empty() {
             return None;
         }
         if self.current == Some(ActivityState::NeedsInput) {
+            if is_only_focus_report(data) {
+                return None;
+            }
             let next = self.pre_attention.take();
             return self.set(next);
         }
@@ -651,6 +671,11 @@ mod focus_lease {
         assert_eq!(tracker.state(), Some(ActivityState::Idle));
         // Explicit hook still works if called directly.
         assert_eq!(tracker.set_needs_input(true), Some(Some(ActivityState::NeedsInput)));
+        // Terminal focus-in/focus-out reports (`?1004h`) must NOT clear needs_input.
+        assert_eq!(tracker.input("\x1b[I"), None);
+        assert_eq!(tracker.input("\x1b[O"), None);
+        assert_eq!(tracker.input("\x1b[I\x1b[O"), None);
+        assert_eq!(tracker.state(), Some(ActivityState::NeedsInput));
         assert_eq!(tracker.set_needs_input(false), Some(Some(ActivityState::Idle)));
     }
 }

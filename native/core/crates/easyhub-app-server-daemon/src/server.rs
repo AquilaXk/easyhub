@@ -557,6 +557,13 @@ impl Running {
         server
             .set_window_of(Arc::new(move |id| windows.connection_origin(id).as_ref().and_then(window_scope_of)))
             .unwrap_or_else(|_| unreachable!("a server built a line above has no window source yet"));
+        server
+            .set_permissions_of(crate::domain_seams::remote::connection_permissions(
+                hub.clone(),
+                core.remote().registry.clone(),
+                core.remote().access_policy.clone(),
+            ))
+            .unwrap_or_else(|_| unreachable!("a server built a line above has no permissions source yet"));
         Ok(Self { server, hub, outgoing })
     }
 

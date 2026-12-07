@@ -264,8 +264,31 @@ impl Serialize for PermissionSet {
 
 impl<'de> Deserialize<'de> for PermissionSet {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let names = Vec::<String>::deserialize(deserializer)?;
-        Self::parse_names(&names).map_err(serde::de::Error::custom)
+        struct PermissionSetVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PermissionSetVisitor {
+            type Value = PermissionSet;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "an array of at most {MAX_PERMISSIONS_INPUT_LEN} daemon permission names")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut set = PermissionSet::EMPTY;
+                let mut count = 0usize;
+                while let Some(name) = seq.next_element::<String>()? {
+                    count += 1;
+                    if count > MAX_PERMISSIONS_INPUT_LEN {
+                        return Err(serde::de::Error::custom(format!("too many permissions (max {MAX_PERMISSIONS_INPUT_LEN})")));
+                    }
+                    let perm = DaemonPermission::parse(&name).ok_or_else(|| serde::de::Error::custom(format!("unknown daemon permission: {name}")))?;
+                    set.insert(perm);
+                }
+                Ok(set)
+            }
+        }
+
+        deserializer.deserialize_seq(PermissionSetVisitor)
     }
 }
 
@@ -359,5 +382,7 @@ mod tests {
     fn oversize_permission_array_fails_closed() {
         let too_many = vec!["daemon.read".to_owned(); MAX_PERMISSIONS_INPUT_LEN + 1];
         assert!(PermissionSet::parse_names(&too_many).is_err());
+        let json = serde_json::to_string(&too_many).unwrap();
+        assert!(serde_json::from_str::<PermissionSet>(&json).is_err());
     }
 }

@@ -109,6 +109,9 @@ async fn notifications_and_approval_responses_enforce_semantic_permissions() {
     // Read-only connection: lacks hub.execute and workspace.write.
     map.lock().unwrap().insert(ConnectionId(1), Some(set(&[DaemonPermission::DaemonRead, DaemonPermission::WorkspaceRead])));
     let ro_client = rig.ready(1, json!({ "approvalsInbox": true }));
+    // WorkspaceWrite without HubExecute connection (ready before approvals are published).
+    map.lock().unwrap().insert(ConnectionId(3), Some(set(&[DaemonPermission::WorkspaceWrite])));
+    let write_only = rig.ready(3, json!({ "approvalsInbox": true }));
 
     // terminal/input notification requires hub.execute -> dropped, never reaches terminal domain.
     ro_client.send(json!({ "method": "terminal/input", "params": { "tabId": "term_1", "data": "rm -rf /\r" } }));
@@ -144,4 +147,27 @@ async fn notifications_and_approval_responses_enforce_semantic_permissions() {
     exec_client.send(json!({ "method": "terminal/input", "params": { "tabId": "term_1", "data": "echo hi\r" } }));
     let recorded: Vec<String> = rig.core.mock.mock_domain().notifications().into_iter().map(|(method, _, _)| method.as_str().to_owned()).collect();
     assert_eq!(recorded, vec!["terminal/input".to_owned()]);
+
+    // WorkspaceWrite without HubExecute MUST NOT resolve a browser/computer execution approval.
+    let _ = write_only.drain();
+    let browser_frame = json!({
+        "id": "req-browser-1",
+        "method": "item/browser/requestApproval",
+        "params": { "threadId": "t-approve" },
+    });
+    rig.outgoing.publish(PendingServerRequest {
+        id: ServerRequestId("req-browser-1".to_owned()),
+        method: Method("item/browser/requestApproval"),
+        thread: ThreadId::from("t-approve"),
+        surface: ThreadId::from("t-approve"),
+        order: 2,
+        frame: Bytes::from(browser_frame.to_string()),
+    });
+    let delivered = write_only.drain();
+    assert!(!delivered.is_empty(), "browser approval delivered");
+    write_only.send(json!({ "id": "req-browser-1", "result": { "decision": "accept" } }));
+    let denied = write_only.drain();
+    assert_eq!(denied.len(), 1, "expected permissionDenied for browser approval without hub.execute: {denied:?}");
+    assert_eq!(denied[0].body["params"]["error"]["data"]["reason"], "permissionDenied", "{:?}", denied[0].body);
+    assert!(thread.control_calls().is_empty(), "workspace.write without hub.execute must not resolve browser approval");
 }
