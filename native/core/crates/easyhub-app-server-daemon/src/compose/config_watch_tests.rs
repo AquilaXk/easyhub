@@ -34,6 +34,16 @@ async fn the_hand_edit_reaches_the_core() {
     let config = core.real.config.clone();
     let mut changes = config.changes();
     let passes = config.watch_passes();
+    // Wait for boot's background agent-greeting baseline write (`agents.greeted`) to land before
+    // simulating an unlocked hand edit, so its read-modify-write cannot race with and overwrite
+    // the edit on disk.
+    easyhub_rt::time::timeout(Duration::from_secs(30), async {
+        while config.get("agents.greeted").is_none() {
+            changes.changed().await.expect("the config outlives the startup wait");
+        }
+    })
+    .await
+    .expect("boot agent-greeting baseline did not settle within 30 seconds");
     let passes_before = *passes.borrow();
     // The hand edit, made after the composition returned: what the file holds (nothing yet on a fresh profile) plus one key,
     // saved in place as an editor saves it.
