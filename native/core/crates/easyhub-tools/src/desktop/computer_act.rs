@@ -1162,7 +1162,7 @@ impl ProcessComputerBackend {
             row.insert("code".into(), json!(prepared.code()));
             row.insert("ok".into(), json!(prepared.code() == "ready"));
             let (files, session) = (files.clone(), self.config.session_id.clone());
-            let _ = super::computer_io::run(self.io, move || files.diagnose(&session, &row)).await;
+            let _ = super::computer_io::run_in(self.io, move |lane| files.diagnose(lane, &session, &row)).await;
         }
         if cancel.is_cancelled() { Err(ComputerError::Cancelled) } else { Ok(()) }
     }

@@ -111,6 +111,7 @@ async fn late_profile_adoption_gives_the_editor_the_same_markdown_default_as_con
         assert_eq!(answer["moved"], json!(["User/settings.json"]));
         assert_eq!(rig.config.get(DESKTOP_MARKDOWN_DEFAULT_VIEW), existing.or_else(|| Some(json!("rich"))));
         let settings = easyhub_workspace::editorcfg::read_editor_settings(
+            &easyhub_fsio::Unlaned,
             &rig.dir("data").join("userdata"),
             &rig.dir("data"),
             "example.md",

@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods, reason = "lane job bodies are the sanctioned home of blocking file I/O (clippy.toml)")]
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -19,6 +17,8 @@ use easyhub_core_api::domain::process::ProcessEvent;
 use easyhub_core_api::domain::process::ProcessManager;
 use easyhub_core_api::domain::process::ProcessOwner;
 use easyhub_core_api::domain::process::SpawnRequest;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_protocol::ProcessHandle;
 use easyhub_protocol::ThreadId;
 use easyhub_protocol::ToolCallId;
@@ -51,8 +51,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// What the rc file looks like now; part of the cache key, so editing it mid-session forces a
 /// fresh snapshot.
-fn rc_state(path: &Path) -> (bool, u128, u64) {
-    match std::fs::metadata(path) {
+fn rc_state<P: ReadProof>(lane: &P, path: &Path) -> (bool, u128, u64) {
+    match easyhub_fsio::metadata(lane, path) {
         Ok(meta) => {
             let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
             (true, mtime, meta.len())
@@ -61,18 +61,22 @@ fn rc_state(path: &Path) -> (bool, u128, u64) {
     }
 }
 
-fn sweep_stale(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn sweep_stale<P: WriteProof>(lane: &P, dir: &Path) {
+    let Ok(entries) = easyhub_fsio::read_dir(lane, dir) else { return };
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("snapshot-") || !name.ends_with(".sh") {
             continue;
         }
-        let old =
-            entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age.as_millis() > SNAPSHOT_STALE_MS);
+        let old = entry
+            .metadata(lane)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age.as_millis() > SNAPSHOT_STALE_MS);
         if old {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = easyhub_fsio::remove_file(lane, entry.path());
         }
     }
 }
@@ -121,8 +125,10 @@ fn fresh_snapshot_path(dir: &Path, shell_path: &str) -> PathBuf {
 /// Where a snapshot is requested from.
 pub struct SnapshotRequest<'a> {
     pub processes: &'a Arc<dyn ProcessManager>,
-    /// A call's start: the rc-file probe and the snapshot's files.
+    /// A call's start: the rc-file probe and cache existence check.
     pub lane: SpawnIo,
+    /// Snapshot directory setup, stale sweep, and failed-snapshot removal.
+    pub maintenance: MaintenanceIo,
     pub cancel: &'a CancellationToken,
     pub shell_path: &'a str,
     pub data_dir: &'a Path,
@@ -141,17 +147,19 @@ impl Snapshots {
         let dir = request.data_dir.join("shell-snapshots");
         let sweep = !self.swept.swap(true, Ordering::AcqRel);
         let (sweep_dir, config_probe) = (dir.clone(), config.clone());
-        let probe = request
-            .lane
-            .submit(request.cancel, move |_| {
-                if sweep {
-                    sweep_stale(&sweep_dir);
-                }
-                rc_state(&config_probe)
-            })
-            .ok()?
-            .await
-            .ok()?;
+        let probe = if sweep {
+            request
+                .maintenance
+                .submit(request.cancel, move |lane| {
+                    sweep_stale(lane, &sweep_dir);
+                    rc_state(lane, &config_probe)
+                })
+                .ok()?
+                .await
+                .ok()?
+        } else {
+            request.lane.submit(request.cancel, move |lane| rc_state(lane, &config_probe)).ok()?.await.ok()?
+        };
         let (config_exists, mtime, size) = probe;
         let key = format!("{}|{mtime}|{size}", request.shell_path);
         if lock(&self.failed).contains(&key) {
@@ -160,7 +168,7 @@ impl Snapshots {
         let cached = lock(&self.cache).get(&key).cloned();
         if let Some(path) = cached {
             let probe = path.clone();
-            let present = request.lane.submit(request.cancel, move |_| probe.exists()).ok()?.await.ok()?;
+            let present = request.lane.submit(request.cancel, move |lane| easyhub_fsio::exists(lane, &probe).unwrap_or(false)).ok()?.await.ok()?;
             if present {
                 return Some(path);
             }
@@ -169,9 +177,9 @@ impl Snapshots {
         let made = path.clone();
         let make_dir = dir.clone();
         let _ = request
-            .lane
-            .submit(request.cancel, move |_| {
-                let _ = std::fs::create_dir_all(&make_dir);
+            .maintenance
+            .submit(request.cancel, move |lane| {
+                let _ = easyhub_fsio::create_dir_all(lane, &make_dir);
                 made
             })
             .ok()?
@@ -240,14 +248,14 @@ impl Snapshots {
         let target = path.to_owned();
         // The file's check runs whether or not the call was stopped: a stopped call's partial file goes too.
         request
-            .lane
-            .submit(&CancellationToken::new(), move |_| {
-                let keep = finished_ok && std::fs::read_to_string(&target).is_ok_and(|content| snapshot_has_payload(&content));
+            .maintenance
+            .submit(&CancellationToken::new(), move |lane| {
+                let keep = finished_ok && easyhub_fsio::read_to_string(lane, &target).is_ok_and(|content| snapshot_has_payload(&content));
                 if keep {
                     Some(target)
                 } else {
                     // A failure may leave a partly written file behind; an empty snapshot is rejected.
-                    let _ = std::fs::remove_file(&target);
+                    let _ = easyhub_fsio::remove_file(lane, &target);
                     None
                 }
             })
@@ -260,9 +268,9 @@ impl Snapshots {
     /// (`drainShellSnapshots`, Node's process-exit hook).
     pub async fn drain(&self, lane: MaintenanceIo, cancel: &CancellationToken) {
         let files: Vec<PathBuf> = std::mem::take(&mut *lock(&self.cache)).into_values().collect();
-        if let Ok(job) = lane.submit(cancel, move |_| {
+        if let Ok(job) = lane.submit(cancel, move |lane| {
             for file in files {
-                let _ = std::fs::remove_file(file);
+                let _ = easyhub_fsio::remove_file(lane, file);
             }
         }) {
             let _ = job.await;
@@ -291,8 +299,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("slowbash");
-        std::fs::write(&shell, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &shell, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        easyhub_fsio::set_permissions(&easyhub_fsio::Unlaned, &shell, std::fs::Permissions::from_mode(0o755)).unwrap();
         let tokens = easyhub_rt::testing::tokens();
         let processes: Arc<dyn ProcessManager> = Arc::new(easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default()));
         let cancel = CancellationToken::new();
@@ -301,6 +309,7 @@ mod tests {
         let request = SnapshotRequest {
             processes: &processes,
             lane: tokens.spawn_io,
+            maintenance: tokens.maintenance_io,
             cancel: &cancel,
             shell_path: &shell_path,
             data_dir: dir.path(),
@@ -310,10 +319,10 @@ mod tests {
             call: ToolCallId::from("c"),
         };
         let target = dir.path().join("snapshot-sh-1-abc.sh");
-        std::fs::write(&target, "partial").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &target, "partial").unwrap();
         let started = std::time::Instant::now();
         let made = Snapshots::default().run(&request, &target, None).await;
-        assert!(made.is_none() && !target.exists());
+        assert!(made.is_none() && !easyhub_fsio::exists(&easyhub_fsio::Unlaned, &target).unwrap());
         assert!(started.elapsed() < SNAPSHOT_TIMEOUT / 2, "the wait ended with the call, not at the snapshot's limit: {:?}", started.elapsed());
     }
 
@@ -329,10 +338,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snapshots = Snapshots::default();
         let file = dir.path().join("snapshot-bash-1-abc.sh");
-        std::fs::write(&file, "alias ll='ls -l'").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &file, "alias ll='ls -l'").unwrap();
         lock(&snapshots.cache).insert("bash|1|1".into(), file.clone());
         snapshots.drain(easyhub_rt::testing::tokens().maintenance_io, &CancellationToken::new()).await;
-        assert!(!file.exists());
+        assert!(!easyhub_fsio::exists(&easyhub_fsio::Unlaned, &file).unwrap());
         assert!(lock(&snapshots.cache).is_empty());
     }
 }

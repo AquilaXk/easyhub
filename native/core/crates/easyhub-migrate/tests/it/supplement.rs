@@ -241,7 +241,9 @@ fn gen3_completed_gen2_settings_apply_and_resume_at_each_step() {
         assert_eq!(dirs.marker()["generation"], supplement::GENERATION);
         assert_eq!(std::fs::read(dirs.data().join("userdata/User/settings.json")).unwrap(), EDITOR_SETTINGS);
         assert_eq!(std::fs::read(dirs.data().join("userdata/User/settings.json.bak")).unwrap(), b"{\"editor.tabSize\": 8}");
-        let settings = easyhub_workspace::editorcfg::read_editor_settings(&dirs.data().join("userdata"), dirs.root.path(), "a.ts", None, None).unwrap();
+        let settings =
+            easyhub_workspace::editorcfg::read_editor_settings(&easyhub_fsio::Unlaned, &dirs.data().join("userdata"), dirs.root.path(), "a.ts", None, None)
+                .unwrap();
         assert_eq!(settings["tabSize"], 2);
         assert_eq!(settings["insertSpaces"], false);
         assert!(exists(&dirs.profile().join("ssh-hosts.json")));

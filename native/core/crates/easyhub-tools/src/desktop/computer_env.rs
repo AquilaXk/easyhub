@@ -111,19 +111,15 @@ pub(super) fn ledger_path(data_dir: &Path, session: &str, marker: u32) -> PathBu
 }
 
 /// The ledgers in `folder`, with the input marker their name carries (`<session>-<marker>.ledger`), in name order.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-)]
-pub(super) fn leftover_ledgers(folder: &Path) -> Vec<(PathBuf, Option<u32>)> {
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+pub(super) fn leftover_ledgers<P: easyhub_fsio::ReadProof>(lane: &P, folder: &Path) -> Vec<(PathBuf, Option<u32>)> {
+    let Ok(entries) = easyhub_fsio::read_dir(lane, folder) else { return Vec::new() };
     let mut found: Vec<(PathBuf, Option<u32>)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path();
             let stem = path.file_name()?.to_str()?.strip_suffix(".ledger")?.to_owned();
             let marker = stem.rsplit_once('-').and_then(|(_, tail)| tail.parse::<u32>().ok()).filter(|marker| (1..=i32::MAX as u32).contains(marker));
-            path.is_file().then_some((path, marker))
+            easyhub_fsio::is_file(lane, &path).then_some((path, marker))
         })
         .collect();
     found.sort();
@@ -180,10 +176,12 @@ mod tests {
             std::fs::write(dir.path().join(name), b"").unwrap();
         }
         std::fs::create_dir(dir.path().join("d-3.ledger")).unwrap();
-        let found: Vec<(String, Option<u32>)> =
-            leftover_ledgers(dir.path()).into_iter().map(|(path, marker)| (path.file_name().unwrap().to_string_lossy().into_owned(), marker)).collect();
+        let found: Vec<(String, Option<u32>)> = leftover_ledgers(&easyhub_fsio::Unlaned, dir.path())
+            .into_iter()
+            .map(|(path, marker)| (path.file_name().unwrap().to_string_lossy().into_owned(), marker))
+            .collect();
         assert_eq!(found, [("a-5.ledger".to_owned(), Some(5)), ("b_c-x.ledger".to_owned(), None), ("z-0.ledger".to_owned(), None)]);
-        assert!(leftover_ledgers(&dir.path().join("missing")).is_empty());
+        assert!(leftover_ledgers(&easyhub_fsio::Unlaned, &dir.path().join("missing")).is_empty());
     }
 
     fn display(index: u32, x: i32, y: i32, width: u32, height: u32, scale_factor: f64) -> HostComputerDisplay {

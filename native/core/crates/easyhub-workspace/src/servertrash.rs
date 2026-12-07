@@ -1,4 +1,3 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blocking file bodies run only as lane jobs (lanes::run_fallible)")]
 //! The freedesktop.org trash of the server user (port of `trashInfo` / `trashEntry` in
 //! `server-file-operations.ts`): a trash that never reaches outside a registered project
 //! and works only on the project's own filesystem.
@@ -6,6 +5,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use serde_json::Value;
 use serde_json::json;
 
@@ -31,35 +32,35 @@ fn trash_home() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn same_device(a: &Path, b: &Path) -> bool {
+fn same_device<P: ReadProof>(lane: &P, a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+    matches!((easyhub_fsio::metadata(lane, a), easyhub_fsio::metadata(lane, b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
 }
 
 #[cfg(not(unix))]
-fn same_device(a: &Path, b: &Path) -> bool {
+fn same_device<P: ReadProof>(_lane: &P, a: &Path, b: &Path) -> bool {
     // One volume: the same drive prefix.
     a.components().next() == b.components().next()
 }
 
 /// Makes a trash folder as Node's `mkdir(..., { recursive: true, mode: 0o700 })` does.
-fn make_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
+fn make_dir<P: WriteProof>(lane: &P, path: &Path) -> std::io::Result<()> {
+    let mut builder = easyhub_fsio::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
+    builder.mode(0o700);
+    builder.create(lane, path)
 }
 
 /// Whether an entry of `root` can move to the user's trash.
-pub fn info(root: &Path) -> Value {
-    info_in(&trash_home(), root)
+pub fn info<P: WriteProof>(lane: &P, root: &Path) -> Value {
+    info_in(lane, &trash_home(), root)
 }
 
 /// [`info`] with the trash at `home`.
-pub fn info_in(home: &Path, root: &Path) -> Value {
-    let ready = make_dir(&home.join("files")).and_then(|_| make_dir(&home.join("info"))).is_ok();
-    let available = ready && std::fs::metadata(root).is_ok() && same_device(root, home);
+pub fn info_in<P: WriteProof>(lane: &P, home: &Path, root: &Path) -> Value {
+    let ready = make_dir(lane, &home.join("files")).and_then(|_| make_dir(lane, &home.join("info"))).is_ok();
+    let available = ready && easyhub_fsio::metadata(lane, root).is_ok() && same_device(lane, root, home);
     json!({ "available": available, "path": home.to_string_lossy() })
 }
 
@@ -98,41 +99,41 @@ fn encode_uri(text: &str) -> String {
 /// Node's `rm(target, { recursive: true })` (`node:internal/fs/rimraf`, Node 22.20, no retries): the same calls in the same order, so a
 /// failure names the call and the path that failed (`unlink '<child>'`, `rmdir '<dir>'`, `scandir '<dir>'`). A link is removed, never
 /// what it points at; a path that is already gone is no failure.
-fn rimraf(path: &Path) -> WsResult<()> {
+fn rimraf<P: WriteProof>(lane: &P, path: &Path) -> WsResult<()> {
     use crate::nodeerr::code_of;
-    let meta = match std::fs::symlink_metadata(path) {
+    let meta = match easyhub_fsio::symlink_metadata(lane, path) {
         Err(error) if code_of(&error) == "ENOENT" => return Ok(()),
-        Err(error) if cfg!(windows) && code_of(&error) == "EPERM" => return fix_win_eperm(path, io_error(&error, "lstat", path)),
+        Err(error) if cfg!(windows) && code_of(&error) == "EPERM" => return fix_win_eperm(lane, path, io_error(&error, "lstat", path)),
         other => other.ok(),
     };
     if meta.is_some_and(|meta| meta.is_dir()) {
-        return rimraf_dir(path, None);
+        return rimraf_dir(lane, path, None);
     }
-    match std::fs::remove_file(path) {
+    match easyhub_fsio::remove_file(lane, path) {
         Ok(()) => Ok(()),
         Err(error) if code_of(&error) == "ENOENT" => Ok(()),
-        Err(error) if code_of(&error) == "EISDIR" => rimraf_dir(path, Some(io_error(&error, "unlink", path))),
+        Err(error) if code_of(&error) == "EISDIR" => rimraf_dir(lane, path, Some(io_error(&error, "unlink", path))),
         Err(error) if code_of(&error) == "EPERM" => {
             let original = io_error(&error, "unlink", path);
-            if cfg!(windows) { fix_win_eperm(path, original) } else { rimraf_dir(path, Some(original)) }
+            if cfg!(windows) { fix_win_eperm(lane, path, original) } else { rimraf_dir(lane, path, Some(original)) }
         }
         Err(error) => Err(io_error(&error, "unlink", path)),
     }
 }
 
 /// `fixWinEPERM`: clear the read-only attribute (`chmod 0o666`) and try once more; what fails then is the original error, or the unlink.
-fn fix_win_eperm(path: &Path, original: WsError) -> WsResult<()> {
+fn fix_win_eperm<P: WriteProof>(lane: &P, path: &Path, original: WsError) -> WsResult<()> {
     use crate::nodeerr::code_of;
-    let writable = std::fs::metadata(path).and_then(|meta| {
+    let writable = easyhub_fsio::metadata(lane, path).and_then(|meta| {
         let mut permissions = meta.permissions();
         #[allow(clippy::permissions_set_readonly_false, reason = "Node's chmod 0o666")]
         permissions.set_readonly(false);
-        std::fs::set_permissions(path, permissions)
+        easyhub_fsio::set_permissions(lane, path, permissions)
     });
     if let Err(error) = writable {
         return if code_of(&error) == "ENOENT" { Ok(()) } else { Err(original) };
     }
-    match std::fs::metadata(path) {
+    match easyhub_fsio::metadata(lane, path) {
         Err(error) => {
             if code_of(&error) == "ENOENT" {
                 Ok(())
@@ -140,46 +141,46 @@ fn fix_win_eperm(path: &Path, original: WsError) -> WsResult<()> {
                 Err(original)
             }
         }
-        Ok(meta) if meta.is_dir() => rimraf_dir(path, Some(original)),
-        Ok(_) => std::fs::remove_file(path).map_err(|error| io_error(&error, "unlink", path)),
+        Ok(meta) if meta.is_dir() => rimraf_dir(lane, path, Some(original)),
+        Ok(_) => easyhub_fsio::remove_file(lane, path).map_err(|error| io_error(&error, "unlink", path)),
     }
 }
 
 /// `_rmdir`, then `_rmchildren` when the folder is not empty.
-fn rimraf_dir(path: &Path, original: Option<WsError>) -> WsResult<()> {
+fn rimraf_dir<P: WriteProof>(lane: &P, path: &Path, original: Option<WsError>) -> WsResult<()> {
     use crate::nodeerr::code_of;
-    match std::fs::remove_dir(path) {
+    match easyhub_fsio::remove_dir(lane, path) {
         Ok(()) => Ok(()),
         Err(error) if matches!(code_of(&error), "ENOTEMPTY" | "EEXIST" | "EPERM") => {
-            let children = std::fs::read_dir(path).map_err(|error| io_error(&error, "scandir", path))?;
+            let children = easyhub_fsio::read_dir(lane, path).map_err(|error| io_error(&error, "scandir", path))?;
             for child in children {
                 let child = child.map_err(|error| io_error(&error, "scandir", path))?;
-                rimraf(&child.path())?;
+                rimraf(lane, &child.path())?;
             }
-            std::fs::remove_dir(path).map_err(|error| io_error(&error, "rmdir", path))
+            easyhub_fsio::remove_dir(lane, path).map_err(|error| io_error(&error, "rmdir", path))
         }
         Err(error) if code_of(&error) == "ENOTDIR" => Err(original.unwrap_or_else(|| io_error(&error, "rmdir", path))),
         Err(error) => Err(io_error(&error, "rmdir", path)),
     }
 }
 
-pub fn entry(root: &Path, rel: &str, permanent: bool) -> WsResult<Value> {
+pub fn entry<P: WriteProof>(lane: &P, root: &Path, rel: &str, permanent: bool) -> WsResult<Value> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    entry_in(&trash_home(), root, rel, permanent, now_ms)
+    entry_in(lane, &trash_home(), root, rel, permanent, now_ms)
 }
 
 /// [`entry`] with the trash at `home` and `now_ms` as the time of the deletion.
-pub fn entry_in(home: &Path, root: &Path, rel: &str, permanent: bool, now_ms: i64) -> WsResult<Value> {
+pub fn entry_in<P: WriteProof>(lane: &P, home: &Path, root: &Path, rel: &str, permanent: bool, now_ms: i64) -> WsResult<Value> {
     let target = project_entry_path(root, rel)?;
     if target == lexical(root) {
         return Err(WsError::new(Reason::Plain, "The project folder itself cannot be deleted here."));
     }
-    std::fs::metadata(&target).map_err(|error| io_error(&error, "stat", &target))?;
+    easyhub_fsio::metadata(lane, &target).map_err(|error| io_error(&error, "stat", &target))?;
     if permanent {
-        rimraf(&target)?;
+        rimraf(lane, &target)?;
         return Ok(json!({ "mode": "deleted" }));
     }
-    if info_in(home, root)["available"] != Value::Bool(true) {
+    if info_in(lane, home, root)["available"] != Value::Bool(true) {
         return Err(WsError::coded("TRASH_UNAVAILABLE", "The server has no trash on this disk; delete permanently instead."));
     }
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -187,18 +188,18 @@ pub fn entry_in(home: &Path, root: &Path, rel: &str, permanent: bool, now_ms: i6
         let trashed_name = if attempt == 1 { name.clone() } else { format!("{name}.{attempt}") };
         let info_file = home.join("info").join(format!("{trashed_name}.trashinfo"));
         let body = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", encode_uri(&target.to_string_lossy()), timestamp(now_ms));
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = easyhub_fsio::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        match options.open(&info_file) {
+        options.mode(0o600);
+        match options.open(lane, &info_file) {
             Ok(mut file) => std::io::Write::write_all(&mut file, body.as_bytes()).map_err(|error| io_error(&error, "write", &info_file))?,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_error(&error, "open", &info_file)),
         }
         let trashed = home.join("files").join(&trashed_name);
-        if let Err(error) = std::fs::rename(&target, &trashed) {
-            let _ = std::fs::remove_file(&info_file);
+        if let Err(error) = easyhub_fsio::rename(lane, &target, &trashed) {
+            let _ = easyhub_fsio::remove_file(lane, &info_file);
             return Err(io_error2(&error, "rename", &target, &trashed));
         }
         return Ok(json!({ "mode": "trash", "trashPath": trashed.to_string_lossy() }));
@@ -399,12 +400,12 @@ mod tests {
                 // The child Node's run held open from another process, held here without delete sharing for the step.
                 let mut _held = None;
                 let got: Result<Value, WsError> = match step["op"].as_str().unwrap() {
-                    "info" => Ok(info_in(trash_home, &root)),
+                    "info" => Ok(info_in(&easyhub_fsio::Unlaned, trash_home, &root)),
                     "trash" => {
                         if rel != "missing.txt" {
                             std::fs::write(root.join(rel), rel).unwrap();
                         }
-                        entry_in(trash_home, &root, rel, false, step["at"].as_i64().unwrap())
+                        entry_in(&easyhub_fsio::Unlaned, trash_home, &root, rel, false, step["at"].as_i64().unwrap())
                     }
                     "delete" => {
                         if rel == "sub" {
@@ -417,7 +418,7 @@ mod tests {
                             std::fs::write(&child, "held").unwrap();
                             _held = Some(std::fs::OpenOptions::new().read(true).share_mode(0).open(&child).unwrap());
                         }
-                        entry_in(trash_home, &root, rel, true, 0)
+                        entry_in(&easyhub_fsio::Unlaned, trash_home, &root, rel, true, 0)
                     }
                     other => panic!("unknown step {other}"),
                 };

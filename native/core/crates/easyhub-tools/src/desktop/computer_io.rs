@@ -1,21 +1,21 @@
 //! Filesystem jobs of the Computer Use backend. Production receives the lane token
 //! from composition; jobs are awaited and do not inherit action cancellation so an
 //! already-started cleanup or diagnostic write finishes before its caller proceeds.
-use easyhub_rt::{InteractiveIo, LaneToken};
+use easyhub_rt::{InLane, LaneToken};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-pub(super) async fn run<R: Send + 'static>(io: Option<InteractiveIo>, work: impl FnOnce() -> R + Send + 'static) -> Result<R, String> {
-    // Unit fixtures call the same synchronous file helpers without installing a
-    // process-global executor. No production constructor can omit its token.
-    #[cfg(test)]
-    if io.is_none() {
-        return Ok(work());
-    }
-    let io = io.expect("production computer filesystem work requires its injected IO lane");
+pub(super) fn run_in<L, R, F>(io: L, work: F) -> impl std::future::Future<Output = Result<R, String>> + Send
+where
+    L: LaneToken,
+    R: Send + 'static,
+    F: FnOnce(&InLane<L>) -> R + Send + 'static,
+{
     let cancel = CancellationToken::new();
-    let job = io.submit_wait(&cancel, move |_| work()).await.map_err(|error| error.to_string())?;
-    job.await.map_err(|error| error.to_string())
+    async move {
+        let job = io.submit_wait(&cancel, work).await.map_err(|error| error.to_string())?;
+        job.await.map_err(|error| error.to_string())
+    }
 }
 
 /// Shares a frame with a file job without copying its pixels on the normal path.

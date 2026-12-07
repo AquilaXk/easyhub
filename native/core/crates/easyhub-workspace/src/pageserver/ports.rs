@@ -1,14 +1,11 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the port file is read and written once, as a lane job or at start-up, never on an async thread"
-)]
 //! The page server's loopback port: bound on 127.0.0.1, never on a port a fetch client or a browser refuses, and remembered in a port
 //! file so the next start asks for the same one.
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
+
+use easyhub_fsio::{ReadProof, WriteProof};
 
 /// Ports the WHATWG Fetch spec blocks ("bad port"): fetch and Chromium refuse to connect to them, so a loopback server a fetch client or a
 /// browser context must reach cannot live on one. <https://fetch.spec.whatwg.org/#port-blocking>
@@ -45,16 +42,16 @@ pub fn bind_loopback(preferred: Option<u16>) -> std::io::Result<TcpListener> {
 }
 
 /// The port a port file names: an integer in 1..=65535, else none.
-pub fn read_port_file(path: &Path) -> Option<u16> {
-    let text = std::fs::read_to_string(path).ok()?;
+pub fn read_port_file<P: ReadProof>(lane: &P, path: &Path) -> Option<u16> {
+    let text = easyhub_fsio::read_to_string(lane, path).ok()?;
     text.trim().parse::<u16>().ok().filter(|port| *port != 0)
 }
 
-pub fn write_port_file(path: &Path, port: u16) -> std::io::Result<()> {
+pub fn write_port_file<P: WriteProof>(lane: &P, path: &Path, port: u16) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        easyhub_fsio::create_dir_all(lane, parent)?;
     }
-    std::fs::write(path, port.to_string())
+    easyhub_fsio::write(lane, path, port.to_string())
 }
 
 #[cfg(test)]
@@ -108,14 +105,14 @@ mod tests {
     fn port_file_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("page-server.port");
-        assert_eq!(read_port_file(&path), None);
-        write_port_file(&path, 43117).unwrap();
-        assert_eq!(read_port_file(&path), Some(43117));
+        assert_eq!(read_port_file(&easyhub_fsio::Unlaned, &path), None);
+        write_port_file(&easyhub_fsio::Unlaned, &path, 43117).unwrap();
+        assert_eq!(read_port_file(&easyhub_fsio::Unlaned, &path), Some(43117));
         std::fs::write(&path, " 8080\n").unwrap();
-        assert_eq!(read_port_file(&path), Some(8080));
+        assert_eq!(read_port_file(&easyhub_fsio::Unlaned, &path), Some(8080));
         for bad in ["", "0", "70000", "abc", "-1"] {
             std::fs::write(&path, bad).unwrap();
-            assert_eq!(read_port_file(&path), None, "{bad:?}");
+            assert_eq!(read_port_file(&easyhub_fsio::Unlaned, &path), None, "{bad:?}");
         }
     }
 }

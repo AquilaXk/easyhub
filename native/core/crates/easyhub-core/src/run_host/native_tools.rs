@@ -60,6 +60,7 @@ use easyhub_protocol::ComputerSection;
 use easyhub_protocol::ComputerSessionMode;
 use easyhub_protocol::ComputerSessionSection;
 use easyhub_protocol::SectionName;
+use easyhub_rt::DurabilityIo;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::TimerHandle;
 use easyhub_tools::desktop::computer_authority::Authority;
@@ -746,7 +747,7 @@ mod tests {
 
     /// Observation only off.
     fn settings() -> ComputerSettings {
-        ComputerSettings::new(data_dir(), Arc::new(|| false), easyhub_rt::testing::tokens().interactive_io)
+        ComputerSettings::new(data_dir(), Arc::new(|| false), easyhub_rt::testing::tokens().durability_io)
     }
 
     /// The `computer` section (SPEC R40) follows the sessions' open executions: the pill shows while an agent
@@ -881,7 +882,7 @@ mod tests {
         let on = Arc::new(AtomicBool::new(false));
         let setting = on.clone();
         let settings =
-            on_linux_desktop(ComputerSettings::new(data_dir(), Arc::new(move || setting.load(Ordering::SeqCst)), easyhub_rt::testing::tokens().interactive_io));
+            on_linux_desktop(ComputerSettings::new(data_dir(), Arc::new(move || setting.load(Ordering::SeqCst)), easyhub_rt::testing::tokens().durability_io));
         let pool = paths(&[("EASYHUB_COMPUTER_BIN", "/x/c")], &[], None).computer_sessions(manager(), plain(), published.clone(), settings).await;
         let read = || ComputerRequest { action: ComputerAction::Clipboard, input: json!({"operation":"read"}) };
 
@@ -904,7 +905,7 @@ mod tests {
     /// read still goes to the helper (which cannot start here).
     #[tokio::test]
     async fn the_sessions_refuse_input_while_observation_only_is_on() {
-        let settings = on_linux_desktop(ComputerSettings::new(data_dir(), Arc::new(|| true), easyhub_rt::testing::tokens().interactive_io));
+        let settings = on_linux_desktop(ComputerSettings::new(data_dir(), Arc::new(|| true), easyhub_rt::testing::tokens().durability_io));
         let pool = paths(&[("EASYHUB_COMPUTER_BIN", "/x/c")], &[], None).computer_sessions(manager(), plain(), quiet(), settings).await;
         let write = ComputerRequest { action: ComputerAction::Clipboard, input: json!({"operation":"write","text":"x"}) };
         let refused = pool.backend("a").run(write, CancellationToken::new()).await;
@@ -1720,7 +1721,7 @@ impl NativeToolPaths {
 /// observation-only setting and the backend that serves a new session.
 pub struct ComputerSettings {
     pub data_dir: PathBuf,
-    pub io: InteractiveIo,
+    pub io: DurabilityIo,
     pub observe_only: ObserveOnly,
     /// `desktop.computerBackend`, read when a session's first request makes its state: a change reaches the sessions made after it.
     pub backend: Arc<dyn Fn() -> ComputerBackendChoice + Send + Sync>,
@@ -1737,7 +1738,7 @@ pub struct ComputerSettings {
 
 impl ComputerSettings {
     /// The resident helper serves every session; Computer Use is on.
-    pub fn new(data_dir: PathBuf, observe_only: ObserveOnly, io: InteractiveIo) -> Self {
+    pub fn new(data_dir: PathBuf, observe_only: ObserveOnly, io: DurabilityIo) -> Self {
         Self {
             data_dir,
             io,
@@ -1752,7 +1753,7 @@ impl ComputerSettings {
 
     /// `desktop.computerObserveOnly` and `desktop.computerBackend` of `config`, read again on every call, so a change in Settings
     /// reaches the next call of every session (the backend, the next session made).
-    pub fn from_config(data_dir: PathBuf, config: Config, host_blobs: Option<Arc<dyn HostBlobs>>, io: InteractiveIo) -> Self {
+    pub fn from_config(data_dir: PathBuf, config: Config, host_blobs: Option<Arc<dyn HostBlobs>>, io: DurabilityIo) -> Self {
         let observing = config.clone();
         let control = config.clone();
         Self {
@@ -1918,7 +1919,7 @@ pub struct ComputerSessionPool {
     manager: Arc<dyn ProcessManager>,
     wrap: WrapBackend,
     data_dir: PathBuf,
-    io: InteractiveIo,
+    io: DurabilityIo,
     /// The desktop's one keyboard and pointer, the person's control of it and the observation-only setting, which every
     /// session's backend shares.
     shared: ComputerShared,

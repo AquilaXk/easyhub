@@ -24,6 +24,7 @@ use easyhub_core_config::config::Config;
 use easyhub_core_domains::domains::DomainsBuilder;
 use easyhub_core_domains::domains::DomainsError;
 use easyhub_protocol::BlobDigest;
+use easyhub_rt::DurabilityIo;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneTokens;
 use easyhub_store::blobs::BlobError;
@@ -188,13 +189,13 @@ fn follow_computer_control(config: Config, pool: Arc<ComputerSessionPool>, cance
 pub async fn compose_computer(inputs: ComputerInputs<'_>) -> Composed {
     let ComputerInputs { env, paths, manager, wrap, publisher, data_dir, config, presence, blobs, tokens, claimants, cancel } = inputs;
     let host_blobs: Arc<dyn ComputerBlobs> = Arc::new(CoreComputerBlobs::new(blobs.clone(), tokens.interactive_io));
-    let settings = ComputerSettings::from_config(data_dir, config.clone(), Some(host_blobs), tokens.interactive_io);
+    let settings = ComputerSettings::from_config(data_dir, config.clone(), Some(host_blobs), tokens.durability_io);
     let pool = paths.computer_sessions(manager.clone(), wrap, publisher, settings).await;
     // The desktop's computer host takes the screen captures and reports the displays (`host/computer/*`).
     pool.attach_desktop(presence.host.clone());
     let _ = presence.pool.set(pool.clone());
     follow_computer_control(config.clone(), pool.clone(), cancel.clone());
-    follow_gnome_extension(config, manager, tokens.interactive_io, cancel);
+    follow_gnome_extension(config, manager, tokens.interactive_io, tokens.durability_io, cancel);
     #[cfg(feature = "test-hooks")]
     let dev = crate::dev_computer::DevComputerRun::if_enabled(&*env, pool.clone(), pool.clone(), blobs, tokens);
     #[cfg(not(feature = "test-hooks"))]
@@ -209,7 +210,7 @@ pub async fn compose_computer(inputs: ComputerInputs<'_>) -> Composed {
 
 /// GNOME window control comes from EasyHub's own shell extension: it is kept installed and enabled exactly while Computer Use is on
 /// (port of the desktop's applyGnomeExtensionSetting; a no-op off GNOME).
-fn follow_gnome_extension(config: Config, manager: Arc<dyn ProcessManager>, io: InteractiveIo, cancel: CancellationToken) {
+fn follow_gnome_extension(config: Config, manager: Arc<dyn ProcessManager>, interactive: InteractiveIo, durability: DurabilityIo, cancel: CancellationToken) {
     tokio::spawn(async move {
         use easyhub_tools::desktop::computer_gnome_extension::apply_gnome_extension;
         use easyhub_tools::desktop::computer_gnome_extension::bundled_dir;
@@ -219,8 +220,8 @@ fn follow_gnome_extension(config: Config, manager: Arc<dyn ProcessManager>, io: 
         loop {
             let enabled = config.desktop_settings().computer_control;
             let env: easyhub_tools::desktop::computer_linux::Env = std::env::vars().collect();
-            let bundled = bundled_dir(io, &env, &exe_dir).await;
-            apply_gnome_extension(manager.clone(), io, enabled, &env, bundled.as_deref(), &cancel).await;
+            let bundled = bundled_dir(interactive, &env, &exe_dir).await;
+            apply_gnome_extension(manager.clone(), durability, enabled, &env, bundled.as_deref(), &cancel).await;
             if !matches!(cancel.run_until_cancelled(changes.changed()).await, Some(Ok(()))) {
                 break;
             }
@@ -364,7 +365,7 @@ mod tests {
         let paths = Arc::new(
             NativeToolPaths::new(Arc::new(|_: &str| None::<String>), PathBuf::from("/pkg"), Arc::new(Files(helper_file.clone())), None).with_exe_dir(None),
         );
-        let mut settings = ComputerSettings::new(std::env::temp_dir().join("easyhub-compose-computer-test"), Arc::new(|| false), tokens.interactive_io);
+        let mut settings = ComputerSettings::new(std::env::temp_dir().join("easyhub-compose-computer-test"), Arc::new(|| false), tokens.durability_io);
         if host_backend {
             settings.backend = Arc::new(|| easyhub_core_config::config::ComputerBackendChoice::DesktopHost);
             settings.host_blobs = Some(Arc::new(NoBlobs));

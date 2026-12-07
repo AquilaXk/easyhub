@@ -35,23 +35,22 @@ pub struct GnomeExtensionState {
     pub error: Option<String>,
 }
 
+/// Synchronous filesystem view of the extension folders, backed by a lane proof in production
+/// ([`SystemFs`]) and an in-memory map in tests.
+trait ExtensionFs {
+    fn exists(&self, path: &Path) -> bool;
+    fn read_text(&self, path: &Path) -> Option<String>;
+    fn replace_dir(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+}
+
 /// The machine the extension is kept on; the real one is [`SystemHost`].
 #[async_trait]
 trait Host: Send + Sync {
     fn is_linux(&self) -> bool;
-    fn exists(&self, path: &Path) -> bool;
-    fn read_text(&self, path: &Path) -> Option<String>;
-    fn replace_dir(&self, from: &Path, to: &Path) -> std::io::Result<()>;
     /// stdout of a command that ended with code 0; `None` when it failed or could not run.
     async fn run(&self, program: &str, args: &[&str]) -> Option<String>;
-    // Fake hosts keep their synchronous in-memory contract; SystemHost overrides
-    // these two operations with awaited InteractiveIo jobs.
-    async fn installed(&self, env: &Env) -> bool {
-        files_installed(self, env)
-    }
-    async fn install(&self, env: &Env, bundled: Option<&Path>) -> Result<(), String> {
-        install_files(self, env, bundled)
-    }
+    async fn installed(&self, env: &Env) -> bool;
+    async fn install(&self, env: &Env, bundled: Option<&Path>) -> Result<(), String>;
 }
 
 #[derive(Clone)]
@@ -59,24 +58,45 @@ struct SystemHost {
     // Each file job clones the host and retains the apply permit until its
     // remove/copy finishes, even when the async caller is dropped meanwhile.
     _turn: Arc<tokio::sync::OwnedSemaphorePermit>,
-    io: easyhub_rt::InteractiveIo,
+    io: easyhub_rt::DurabilityIo,
     manager: Arc<dyn ProcessManager>,
     env: Env,
 }
 
-#[allow(clippy::disallowed_methods, reason = "SystemHost calls this only inside its awaited InteractiveIo install/installed filesystem jobs")]
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
+struct SystemFs<'a, P> {
+    lane: &'a P,
+}
+
+fn copy_dir<P: easyhub_fsio::WriteProof>(lane: &P, from: &Path, to: &Path) -> std::io::Result<()> {
+    easyhub_fsio::create_dir_all(lane, to)?;
+    for entry in easyhub_fsio::read_dir(lane, from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+        if entry.file_type(lane)?.is_dir() {
+            copy_dir(lane, &entry.path(), &target)?;
         } else {
-            std::fs::copy(entry.path(), target)?;
+            easyhub_fsio::copy(lane, entry.path(), target)?;
         }
     }
     Ok(())
+}
+
+impl<P: easyhub_fsio::WriteProof> ExtensionFs for SystemFs<'_, P> {
+    fn exists(&self, path: &Path) -> bool {
+        easyhub_fsio::exists(self.lane, path).unwrap_or(false)
+    }
+
+    fn read_text(&self, path: &Path) -> Option<String> {
+        easyhub_fsio::read_to_string(self.lane, path).ok()
+    }
+
+    fn replace_dir(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        match easyhub_fsio::remove_dir_all(self.lane, to) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        copy_dir(self.lane, from, to)
+    }
 }
 
 #[async_trait]
@@ -85,33 +105,23 @@ impl Host for SystemHost {
         cfg!(target_os = "linux")
     }
 
-    #[allow(clippy::disallowed_methods, reason = "SystemHost calls this only inside its awaited InteractiveIo install/installed filesystem jobs")]
-    fn exists(&self, path: &Path) -> bool {
-        path.exists()
-    }
-
-    #[allow(clippy::disallowed_methods, reason = "SystemHost calls this only inside its awaited InteractiveIo install/installed filesystem jobs")]
-    fn read_text(&self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(path).ok()
-    }
-
-    #[allow(clippy::disallowed_methods, reason = "SystemHost calls this only inside its awaited InteractiveIo install/installed filesystem jobs")]
-    fn replace_dir(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        match std::fs::remove_dir_all(to) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        copy_dir(from, to)
-    }
-
     async fn installed(&self, env: &Env) -> bool {
-        let (host, env) = (self.clone(), env.clone());
-        super::computer_io::run(Some(self.io), move || files_installed(&host, &env)).await.unwrap_or(false)
+        let (turn, env) = (self._turn.clone(), env.clone());
+        super::computer_io::run_in(self.io, move |lane| {
+            let _turn = turn;
+            files_installed(&SystemFs { lane }, &env)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn install(&self, env: &Env, bundled: Option<&Path>) -> Result<(), String> {
-        let (host, env, bundled) = (self.clone(), env.clone(), bundled.map(Path::to_path_buf));
-        super::computer_io::run(Some(self.io), move || install_files(&host, &env, bundled.as_deref())).await?
+        let (turn, env, bundled) = (self._turn.clone(), env.clone(), bundled.map(Path::to_path_buf));
+        super::computer_io::run_in(self.io, move |lane| {
+            let _turn = turn;
+            install_files(&SystemFs { lane }, &env, bundled.as_deref())
+        })
+        .await?
     }
 
     async fn run(&self, program: &str, args: &[&str]) -> Option<String> {
@@ -119,7 +129,7 @@ impl Host for SystemHost {
     }
 }
 
-fn metadata_version<H: Host + ?Sized>(host: &H, dir: &Path) -> Option<u64> {
+fn metadata_version<H: ExtensionFs + ?Sized>(host: &H, dir: &Path) -> Option<u64> {
     let text = host.read_text(&dir.join("metadata.json"))?;
     serde_json::from_str::<serde_json::Value>(&text).ok()?.get("version")?.as_u64()
 }
@@ -164,11 +174,10 @@ fn system_extension_dir() -> PathBuf {
 /// development tree).
 pub async fn bundled_dir(io: easyhub_rt::InteractiveIo, env: &Env, exe_dir: &Path) -> Option<PathBuf> {
     let (env, exe_dir) = (env.clone(), exe_dir.to_path_buf());
-    super::computer_io::run(Some(io), move || bundled_dir_in_job(&env, &exe_dir)).await.ok().flatten()
+    super::computer_io::run_in(io, move |lane| bundled_dir_in_job(lane, &env, &exe_dir)).await.ok().flatten()
 }
 
-#[allow(clippy::disallowed_methods, reason = "Only called by bundled_dir inside its awaited InteractiveIo job")]
-fn bundled_dir_in_job(env: &Env, exe_dir: &Path) -> Option<PathBuf> {
+fn bundled_dir_in_job<P: easyhub_fsio::ReadProof>(lane: &P, env: &Env, exe_dir: &Path) -> Option<PathBuf> {
     let explicit = var(env, "EASYHUB_GNOME_EXTENSION_DIR");
     if !explicit.is_empty() {
         return Some(PathBuf::from(explicit));
@@ -176,11 +185,11 @@ fn bundled_dir_in_job(env: &Env, exe_dir: &Path) -> Option<PathBuf> {
     let mut candidates = vec![exe_dir.join("gnome-extension"), exe_dir.join("resources").join("gnome-extension")];
     candidates.extend(exe_dir.parent().map(|dir| dir.join("gnome-extension")));
     candidates.extend(exe_dir.ancestors().map(|dir| dir.join("native").join("gnome-extension")));
-    candidates.into_iter().map(|dir| dir.join(GNOME_EXTENSION_UUID)).find(|dir| dir.join("metadata.json").exists())
+    candidates.into_iter().map(|dir| dir.join(GNOME_EXTENSION_UUID)).find(|dir| easyhub_fsio::exists(lane, dir.join("metadata.json")).unwrap_or(false))
 }
 
 /// Puts the bundled copy in the user's extensions dir unless one is already installed system-wide.
-fn install_files<H: Host + ?Sized>(host: &H, env: &Env, bundled: Option<&Path>) -> Result<(), String> {
+fn install_files<H: ExtensionFs + ?Sized>(host: &H, env: &Env, bundled: Option<&Path>) -> Result<(), String> {
     if host.exists(&system_extension_dir().join("metadata.json")) {
         return Ok(());
     }
@@ -199,7 +208,7 @@ fn install_files<H: Host + ?Sized>(host: &H, env: &Env, bundled: Option<&Path>) 
     Ok(())
 }
 
-fn files_installed<H: Host + ?Sized>(host: &H, env: &Env) -> bool {
+fn files_installed<H: ExtensionFs + ?Sized>(host: &H, env: &Env) -> bool {
     host.exists(&system_extension_dir().join("metadata.json")) || user_extension_dir(env).is_some_and(|dir| host.exists(&dir.join("metadata.json")))
 }
 
@@ -283,7 +292,7 @@ pub fn last_state() -> Option<GnomeExtensionState> {
 /// takes our uuid out of the enabled list.
 pub async fn apply_gnome_extension(
     manager: Arc<dyn ProcessManager>,
-    io: easyhub_rt::InteractiveIo,
+    io: easyhub_rt::DurabilityIo,
     enabled: bool,
     env: &Env,
     bundled: Option<&Path>,
@@ -341,11 +350,7 @@ mod tests {
         path.to_string_lossy().replace('\\', "/")
     }
 
-    #[async_trait]
-    impl Host for Fake {
-        fn is_linux(&self) -> bool {
-            self.platform_linux
-        }
+    impl ExtensionFs for Fake {
         fn exists(&self, path: &Path) -> bool {
             self.files.lock().unwrap().contains_key(&norm(path))
         }
@@ -361,6 +366,19 @@ mod tests {
             files.insert(format!("{to}/metadata.json"), meta);
             files.insert(format!("{to}/extension.js"), "//".into());
             Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Host for Fake {
+        fn is_linux(&self) -> bool {
+            self.platform_linux
+        }
+        async fn installed(&self, env: &Env) -> bool {
+            files_installed(self, env)
+        }
+        async fn install(&self, env: &Env, bundled: Option<&Path>) -> Result<(), String> {
+            install_files(self, env, bundled)
         }
         async fn run(&self, program: &str, args: &[&str]) -> Option<String> {
             self.commands.lock().unwrap().push(format!("{program} {}", args.join(" ")));

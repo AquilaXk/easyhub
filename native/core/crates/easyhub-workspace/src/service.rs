@@ -1107,7 +1107,7 @@ impl WorkspaceService {
     /// The task folder, created if missing, as its real path.
     pub async fn task_workspace(&self, cancel: &CancellationToken) -> WsResult<PathBuf> {
         let folder = self.task_folder.get().cloned().unwrap_or_else(|| crate::editorcfg::default_task_workspace(&self.user_data));
-        run_fallible(self.lanes.durability, cancel, move || crate::editorcfg::task_workspace(&folder)).await
+        run_fallible_in(self.lanes.durability, cancel, move |lane| crate::editorcfg::task_workspace(lane, &folder)).await
     }
 
     /// Connects where the user's Markdown default view is stored (the config key `desktop.editor.markdownDefaultView`;

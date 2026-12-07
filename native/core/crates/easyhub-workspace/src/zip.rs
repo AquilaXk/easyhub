@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! A folder as a ZIP32 archive of its work files (port of `zip-folder.ts`).
 //! Inside a git work tree the file list is git's own verdict (`ls-files -co
 //! --exclude-standard`, asked of the SCM engine; untracked files stay, ignored ones
@@ -15,7 +10,6 @@
 //! are UTF-8 and the timestamp is fixed so the same folder zips identically.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Seek;
@@ -24,6 +18,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use easyhub_fsio::File;
+use easyhub_fsio::ReadProof;
 use flate2::Compression;
 use flate2::Crc;
 use flate2::write::DeflateEncoder;
@@ -36,6 +32,7 @@ use crate::ident::FileId;
 use crate::ident::file_id;
 use crate::lanes::Lanes;
 use crate::lanes::run;
+use crate::lanes::run_in;
 use crate::nodeerr::AtPath;
 use crate::pathguard::canonical;
 use crate::pathguard::comparable;
@@ -104,12 +101,15 @@ fn u32_field(value: u64) -> WsResult<u32> {
 
 /// Node's `open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)`: off Windows a final component swapped to a link is `ELOOP` and a swapped-in
 /// FIFO does not block; on Windows neither flag exists, and the identity check after opening covers both.
-fn open_listed(path: &Path) -> std::io::Result<File> {
-    let mut options = File::options();
-    options.read(true);
+fn open_listed<P: ReadProof>(lane: &P, path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    options.open(path)
+    {
+        File::open_with_flags(lane, path, libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(lane, path)
+    }
 }
 
 fn is_loop(error: &std::io::Error) -> bool {
@@ -220,14 +220,14 @@ struct Location {
 }
 
 /// Node's `entryLocation`: the entry's own `lstat` failing fails the walk; a link whose target cannot be resolved or read is left out.
-fn entry_location(root: &Path, child: &Path) -> WsResult<Option<Location>> {
-    let meta = std::fs::symlink_metadata(child).at("lstat", child)?;
+fn entry_location<P: ReadProof>(lane: &P, root: &Path, child: &Path) -> WsResult<Option<Location>> {
+    let meta = easyhub_fsio::symlink_metadata(lane, child).at("lstat", child)?;
     let (at, meta) = if meta.file_type().is_symlink() {
         let Ok(target) = canonical(child) else { return Ok(None) };
         if !is_within(root, &target) {
             return Ok(None);
         }
-        let Ok(target_meta) = std::fs::symlink_metadata(&target) else { return Ok(None) };
+        let Ok(target_meta) = easyhub_fsio::symlink_metadata(lane, &target) else { return Ok(None) };
         if target_meta.file_type().is_symlink() {
             return Ok(None);
         }
@@ -249,22 +249,22 @@ fn is_canonical(path: &Path) -> bool {
     canonical(path).is_ok_and(|real| comparable(&real) == comparable(path))
 }
 
-fn count_files(dir: &Path) -> u64 {
-    let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+fn count_files<P: ReadProof>(lane: &P, dir: &Path) -> u64 {
+    let Ok(read) = easyhub_fsio::read_dir(lane, dir) else { return 0 };
     read.filter_map(Result::ok)
-        .map(|e| match e.file_type() {
-            Ok(k) if k.is_dir() => count_files(&e.path()),
+        .map(|e| match e.file_type(lane) {
+            Ok(k) if k.is_dir() => count_files(lane, &e.path()),
             _ => 1,
         })
         .sum()
 }
 
 /// Node's `readdir(absolute, { withFileTypes: true })`: a listing that fails fails the walk.
-fn sorted_entries(dir: &Path) -> WsResult<Vec<(String, bool)>> {
+fn sorted_entries<P: ReadProof>(lane: &P, dir: &Path) -> WsResult<Vec<(String, bool)>> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir).at("scandir", dir)? {
+    for entry in easyhub_fsio::read_dir(lane, dir).at("scandir", dir)? {
         let entry = entry.at("scandir", dir)?;
-        let is_dir = entry.file_type().at("scandir", dir)?.is_dir();
+        let is_dir = entry.file_type(lane).at("scandir", dir)?.is_dir();
         entries.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
     }
     entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
@@ -298,7 +298,7 @@ fn walk<'b, 'a: 'b>(
 ) -> BoxFuture<'b> {
     Box::pin(async move {
         let dir = absolute.clone();
-        let entries = run(w.lanes.maintenance, w.cancel, move || sorted_entries(&dir)).await??;
+        let entries = run_in(w.lanes.maintenance, w.cancel, move |lane| sorted_entries(lane, &dir)).await??;
         // Checked after the listing: entries read through a redirected directory are never kept.
         let check = absolute.clone();
         if !run(w.lanes.maintenance, w.cancel, move || is_canonical(&check)).await? {
@@ -317,7 +317,7 @@ fn walk<'b, 'a: 'b>(
                 }
             }
             let (root, probe) = (w.root.clone(), child.clone());
-            let Some(location) = run(w.lanes.maintenance, w.cancel, move || entry_location(&root, &probe)).await?? else {
+            let Some(location) = run_in(w.lanes.maintenance, w.cancel, move |lane| entry_location(lane, &root, &probe)).await?? else {
                 continue;
             };
             if location.is_dir {
@@ -355,7 +355,7 @@ async fn judge_entry(w: &mut Walk<'_>, rule: &Exclusion, child: &Path, child_exc
         Verdict::Out => {
             if matches!(rule, Exclusion::Generated) {
                 let counted = child.to_path_buf();
-                w.ignored += run(w.lanes.maintenance, w.cancel, move || count_files(&counted)).await?;
+                w.ignored += run_in(w.lanes.maintenance, w.cancel, move |lane| count_files(lane, &counted)).await?;
             }
             Ok(None)
         }
@@ -369,7 +369,7 @@ async fn record_file(w: &mut Walk<'_>, location: Location, rel: String) -> WsRes
         Some(id) => id,
         None => {
             let at = location.at.clone();
-            run(w.lanes.maintenance, w.cancel, move || open_listed(&at).and_then(|f| file_id(&f)).at("open", &at)).await??
+            run_in(w.lanes.maintenance, w.cancel, move |lane| open_listed(lane, &at).and_then(|f| file_id(f.as_std())).at("open", &at)).await??
         }
     };
     w.count += 1;
@@ -433,13 +433,13 @@ pub async fn scan_folder(
 /// regular file the walk saw (a replaced file is left out). The caps hold for what is
 /// actually read, not only for the sizes the walk saw.
 /// `between` is called before each file is opened (`zip.open`: where something else may happen to the folder after the walk listed it).
-pub fn write_archive<W: Write + Seek>(out: &mut W, files: &[FolderFile], max_bytes: u64, between: &dyn Fn(&str)) -> WsResult<()> {
+pub fn write_archive<P: ReadProof, W: Write + Seek>(lane: &P, out: &mut W, files: &[FolderFile], max_bytes: u64, between: &dyn Fn(&str)) -> WsResult<()> {
     let mut offset: u64 = 0;
     let mut central = Vec::with_capacity(files.len());
     let mut read_total = 0u64;
     for file in files {
         between("zip.open");
-        let Some(raw) = read_listed_file(file, max_bytes, &mut read_total, files.len())? else { continue };
+        let Some(raw) = read_listed_file(lane, file, max_bytes, &mut read_total, files.len())? else { continue };
         let (entry, written) = write_local_entry(out, file.rel.as_bytes().to_vec(), &raw, offset)?;
         offset += written;
         central.push(entry);
@@ -449,14 +449,14 @@ pub fn write_archive<W: Write + Seek>(out: &mut W, files: &[FolderFile], max_byt
 
 /// Node's `readListedFile`: a failed open fails the archive, but for a final component swapped to a link (`ELOOP`), which is left
 /// out; a handle that is not the regular file the walk saw, or not at its path, is left out too. The file is read whole (the caps bound what is held).
-fn read_listed_file(file: &FolderFile, max_bytes: u64, read_total: &mut u64, listed: usize) -> WsResult<Option<Vec<u8>>> {
-    let handle = match open_listed(&file.absolute) {
+fn read_listed_file<P: ReadProof>(lane: &P, file: &FolderFile, max_bytes: u64, read_total: &mut u64, listed: usize) -> WsResult<Option<Vec<u8>>> {
+    let handle = match open_listed(lane, &file.absolute) {
         Ok(handle) => handle,
         Err(error) if is_loop(&error) => return Ok(None),
         Err(error) => return Err(crate::nodeerr::io_error(&error, "open", &file.absolute)),
     };
-    let meta = handle.metadata().at("fstat", &file.absolute)?;
-    if !meta.is_file() || file_id(&handle).at("fstat", &file.absolute)? != file.id || !is_canonical(&file.absolute) {
+    let meta = handle.metadata(lane).at("fstat", &file.absolute)?;
+    if !meta.is_file() || file_id(handle.as_std()).at("fstat", &file.absolute)? != file.id || !is_canonical(&file.absolute) {
         return Ok(None);
     }
     let mut raw = Vec::new();
@@ -556,18 +556,18 @@ mod tests {
         std::fs::write(&b, "bravo").unwrap();
         std::fs::write(&other, "other").unwrap();
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let location = entry_location(&root, &a).unwrap().expect("a listed file");
+        let location = entry_location(&easyhub_fsio::Unlaned, &root, &a).unwrap().expect("a listed file");
         let meta = std::fs::symlink_metadata(&a).unwrap();
         assert_eq!(location.id, Some(FileId { volume: meta.dev(), index: u128::from(meta.ino()) }));
         let listed = |rel: &str, at: &Path| {
-            let location = entry_location(&root, at).unwrap().unwrap();
+            let location = entry_location(&easyhub_fsio::Unlaned, &root, at).unwrap().unwrap();
             FolderFile { rel: rel.into(), absolute: location.at, size: location.size, id: location.id.unwrap() }
         };
         let files = vec![listed("a.txt", &a), listed("b.txt", &b)];
         std::fs::remove_file(&a).unwrap();
         std::os::unix::fs::symlink(&other, &a).unwrap();
         let mut out = std::io::Cursor::new(Vec::new());
-        write_archive(&mut out, &files, u64::MAX, &|_: &str| {}).unwrap();
+        write_archive(&easyhub_fsio::Unlaned, &mut out, &files, u64::MAX, &|_: &str| {}).unwrap();
         let archive = out.into_inner();
         let named = |name: &str| archive.windows(name.len()).any(|w| w == name.as_bytes());
         assert!(!named("a.txt") && named("b.txt"), "only b.txt is archived");

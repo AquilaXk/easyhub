@@ -1,4 +1,3 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blocking file bodies run only as lane jobs (lanes::run_fallible)")]
 //! Editor-side files the workspace owns (ports of `editor-backups.ts` and
 //! `workspace-config.ts`): unsaved-edit backups, `.code-workspace` files, the scoped
 //! editor settings read for a file, and the task workspace folder.
@@ -10,6 +9,8 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use regex::RegexBuilder;
 use serde_json::Map;
 use serde_json::Value;
@@ -156,8 +157,8 @@ fn holds_no_data(text: &str) -> bool {
 }
 
 /// The object a JSONC file holds; `None` when missing, empty or NUL-filled.
-fn read_jsonc_file(path: &Path) -> WsResult<Option<Map<String, Value>>> {
-    let text = match std::fs::read_to_string(path) {
+fn read_jsonc_file<P: ReadProof>(lane: &P, path: &Path) -> WsResult<Option<Map<String, Value>>> {
+    let text = match easyhub_fsio::read_to_string(lane, path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -211,12 +212,12 @@ fn workspace_json(file: &Path, folders: &[(PathBuf, Option<String>)]) -> Value {
     json!({ "kind": "workspace", "name": workspace_name(file), "workspaceFile": file.to_string_lossy(), "folders": folders })
 }
 
-pub fn read_workspace_file(workspace_file: &Path) -> WsResult<Value> {
+pub fn read_workspace_file<P: ReadProof>(lane: &P, workspace_file: &Path) -> WsResult<Value> {
     let file = lexical(workspace_file);
     if file.extension().map(|e| e.to_string_lossy().to_lowercase()) != Some("code-workspace".into()) {
         return Err(WsError::invalid("Workspace file must use the .code-workspace extension."));
     }
-    let config = parse_jsonc(&std::fs::read_to_string(&file)?)?;
+    let config = parse_jsonc(&easyhub_fsio::read_to_string(lane, &file)?)?;
     let config = config.as_object().ok_or_else(|| WsError::invalid("Workspace configuration must be an object."))?;
     let base = file.parent().unwrap_or(Path::new("")).to_path_buf();
     let folders = config
@@ -251,12 +252,12 @@ fn relative(from: &Path, to: &Path) -> String {
     parts.join("/")
 }
 
-pub fn write_workspace_file(workspace_file: &Path, folders: &Value) -> WsResult<Value> {
+pub fn write_workspace_file<P: WriteProof>(lane: &P, workspace_file: &Path, folders: &Value) -> WsResult<Value> {
     let mut file = lexical(workspace_file);
     if !file.to_string_lossy().to_lowercase().ends_with(".code-workspace") {
         file = PathBuf::from(format!("{}.code-workspace", file.display()));
     }
-    let existing = read_jsonc_file(&file)?.unwrap_or_default();
+    let existing = read_jsonc_file(lane, &file)?.unwrap_or_default();
     let listed: Vec<(PathBuf, Option<String>)> = folders
         .as_array()
         .ok_or_else(|| WsError::invalid("folders is invalid."))?
@@ -275,7 +276,7 @@ pub fn write_workspace_file(workspace_file: &Path, folders: &Value) -> WsResult<
     config.insert("folders".into(), Value::Array(serialize_folders(&base, &normalized)));
     let mut text = serde_json::to_string_pretty(&Value::Object(config)).expect("workspace json");
     text.push('\n');
-    replace_file_atomically(&file, text)?;
+    replace_file_atomically(lane, &file, text)?;
     Ok(workspace_json(&file, &normalized))
 }
 
@@ -296,14 +297,14 @@ fn serialize_folders(base: &Path, folders: &[(PathBuf, Option<String>)]) -> Vec<
         .collect()
 }
 
-fn replace_file_atomically(file: &Path, text: String) -> WsResult<()> {
+fn replace_file_atomically<P: WriteProof>(lane: &P, file: &Path, text: String) -> WsResult<()> {
     if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
+        easyhub_fsio::create_dir_all(lane, parent)?;
     }
     let temp = file.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, file).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
+    easyhub_fsio::write(lane, &temp, text)?;
+    easyhub_fsio::rename(lane, &temp, file).inspect_err(|_| {
+        let _ = easyhub_fsio::remove_file(lane, &temp);
     })?;
     Ok(())
 }
@@ -312,13 +313,13 @@ fn replace_file_atomically(file: &Path, text: String) -> WsResult<()> {
 
 const LEGACY_MARKDOWN_VIEW: &str = "easyhub.markdown.defaultView";
 
-fn read_user_settings(user_data: &Path) -> WsResult<Option<Map<String, Value>>> {
-    read_jsonc_file(&user_data.join("User").join("settings.json"))
+fn read_user_settings<P: ReadProof>(lane: &P, user_data: &Path) -> WsResult<Option<Map<String, Value>>> {
+    read_jsonc_file(lane, &user_data.join("User").join("settings.json"))
 }
 
 /// Only the unscoped user preference can become the desktop-wide default.
-pub fn legacy_markdown_view(user_data: &Path) -> Option<&'static str> {
-    let settings = read_user_settings(user_data).ok().flatten()?;
+pub fn legacy_markdown_view<P: ReadProof>(lane: &P, user_data: &Path) -> Option<&'static str> {
+    let settings = read_user_settings(lane, user_data).ok().flatten()?;
     match setting_in_scope(&settings, LEGACY_MARKDOWN_VIEW)?.as_str() {
         Some("rich") => Some("rich"),
         Some("source") => Some("source"),
@@ -407,9 +408,16 @@ fn editor_settings(scopes: Vec<Value>, language: &str) -> Value {
 /// `user_markdown_view` is the user's Markdown default view as this core stores it (the config key
 /// `desktop.editor.markdownDefaultView`, where Node keeps `easyhub.markdown.defaultView` in the user settings file):
 /// the user scope carries it, so a workspace or folder setting still wins over it, as in Node.
-pub fn read_editor_settings(user_data: &Path, folder: &Path, rel: &str, workspace_file: Option<&Path>, user_markdown_view: Option<String>) -> WsResult<Value> {
-    let scope = |path: PathBuf| -> WsResult<Value> { Ok(Value::Object(read_jsonc_file(&path)?.unwrap_or_default())) };
-    let mut user = read_user_settings(user_data)?.unwrap_or_default();
+pub fn read_editor_settings<P: ReadProof>(
+    lane: &P,
+    user_data: &Path,
+    folder: &Path,
+    rel: &str,
+    workspace_file: Option<&Path>,
+    user_markdown_view: Option<String>,
+) -> WsResult<Value> {
+    let scope = |path: PathBuf| -> WsResult<Value> { Ok(Value::Object(read_jsonc_file(lane, &path)?.unwrap_or_default())) };
+    let mut user = read_user_settings(lane, user_data)?.unwrap_or_default();
     if let Some(view) = user_markdown_view {
         user.insert(LEGACY_MARKDOWN_VIEW.to_owned(), Value::String(view));
     }
@@ -436,8 +444,8 @@ pub struct Backups {
 }
 
 /// The app's internal "no project" working folder, created on demand.
-pub fn task_workspace(folder: &Path) -> WsResult<PathBuf> {
-    std::fs::create_dir_all(folder)?;
+pub fn task_workspace<P: WriteProof>(lane: &P, folder: &Path) -> WsResult<PathBuf> {
+    easyhub_fsio::create_dir_all(lane, folder)?;
     canonical(folder).map_err(Into::into)
 }
 
@@ -481,11 +489,11 @@ mod tests {
         let file = base.join("w");
         std::fs::write(base.join("w.code-workspace"), r#"{ "settings": { "a": 1 } }"#).unwrap();
         let folders = json!([{ "path": base.join("one").to_string_lossy() }, { "path": base.join("two").to_string_lossy(), "name": "Two" }]);
-        let written = write_workspace_file(&file, &folders).unwrap();
+        let written = write_workspace_file(&easyhub_fsio::Unlaned, &file, &folders).unwrap();
         assert_eq!(written["name"], "w");
         let text = std::fs::read_to_string(base.join("w.code-workspace")).unwrap();
         assert!(text.contains("\"path\": \"one\"") && text.contains("\"settings\""));
-        let read = read_workspace_file(&base.join("w.code-workspace")).unwrap();
+        let read = read_workspace_file(&easyhub_fsio::Unlaned, &base.join("w.code-workspace")).unwrap();
         assert_eq!(read["folders"][1]["name"], "Two");
     }
 
@@ -494,11 +502,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backups = Backups::new(dir.path());
         let source = dir.path().join("file.txt").to_string_lossy().into_owned();
-        assert_eq!(backups.read(&source).unwrap(), Value::Null);
-        backups.write(&source, "mine", "disk").unwrap();
-        assert_eq!(backups.read(&source).unwrap()["content"], "mine");
-        backups.delete(&source).unwrap();
-        assert_eq!(backups.read(&source).unwrap(), Value::Null);
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source).unwrap(), Value::Null);
+        backups.write(&easyhub_fsio::Unlaned, &source, "mine", "disk").unwrap();
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source).unwrap()["content"], "mine");
+        backups.delete(&easyhub_fsio::Unlaned, &source).unwrap();
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source).unwrap(), Value::Null);
     }
 
     /// The user-level settings file is read where the migration puts it (`<data>/userdata/User/settings.json`).
@@ -518,7 +526,7 @@ mod tests {
         .unwrap();
         let folder = data.path().join("project");
         std::fs::create_dir_all(&folder).unwrap();
-        let settings = read_editor_settings(&user_data, &folder, "a.ts", None, None).unwrap();
+        let settings = read_editor_settings(&easyhub_fsio::Unlaned, &user_data, &folder, "a.ts", None, None).unwrap();
         assert_eq!(settings["tabSize"], 2);
     }
 
@@ -540,10 +548,10 @@ mod tests {
         std::fs::write(user_data.join("editor-backups").join(name_of(&theirs)), draft("newer draft")).unwrap();
 
         let backups = Backups::new(&user_data);
-        assert_eq!(backups.read(&mine).unwrap()["content"], "old draft");
-        assert_eq!(backups.read(&theirs).unwrap()["content"], "newer draft", "a draft written since stays");
-        backups.delete(&theirs).unwrap();
-        assert!(Backups::new(&user_data).read(&theirs).unwrap().is_null(), "deleted draft stays deleted");
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &mine).unwrap()["content"], "old draft");
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &theirs).unwrap()["content"], "newer draft", "a draft written since stays");
+        backups.delete(&easyhub_fsio::Unlaned, &theirs).unwrap();
+        assert!(Backups::new(&user_data).read(&easyhub_fsio::Unlaned, &theirs).unwrap().is_null(), "deleted draft stays deleted");
         let archives = data.path().join("desktop/editor-backups-superseded");
         let slot = std::fs::read_dir(archives).unwrap().next().unwrap().unwrap().path();
         let preserved: Value = serde_json::from_slice(&std::fs::read(slot.join(name_of(&theirs))).unwrap()).unwrap();
@@ -555,7 +563,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let source = data.path().join("a.txt").to_string_lossy().into_owned();
         let backups = Backups::new(&data.path().join("userdata"));
-        backups.write(&source, "current", "disk").unwrap();
+        backups.write(&easyhub_fsio::Unlaned, &source, "current", "disk").unwrap();
         let name = backups.path_of(&source).unwrap().file_name().unwrap().to_owned();
         let legacy = data.path().join("desktop/editor-backups");
         std::fs::create_dir_all(&legacy).unwrap();
@@ -563,13 +571,13 @@ mod tests {
         std::fs::write(legacy.join(&name), &stale).unwrap();
         let archive = data.path().join("desktop/editor-backups-superseded");
         std::fs::write(&archive, "obstruction").unwrap();
-        assert!(backups.delete(&source).is_err());
-        assert!(backups.read(&source).is_err());
+        assert!(backups.delete(&easyhub_fsio::Unlaned, &source).is_err());
+        assert!(backups.read(&easyhub_fsio::Unlaned, &source).is_err());
         assert!(legacy.join(&name).exists());
         std::fs::remove_file(&archive).unwrap();
-        assert_eq!(backups.read(&source).unwrap()["content"], "current");
-        backups.delete(&source).unwrap();
-        assert!(Backups::new(&data.path().join("userdata")).read(&source).unwrap().is_null());
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source).unwrap()["content"], "current");
+        backups.delete(&easyhub_fsio::Unlaned, &source).unwrap();
+        assert!(Backups::new(&data.path().join("userdata")).read(&easyhub_fsio::Unlaned, &source).unwrap().is_null());
         let slot = std::fs::read_dir(archive).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(slot.join(name)).unwrap(), stale);
     }
@@ -583,7 +591,7 @@ mod tests {
         let path = backups.path_of(&source).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"content":"Draft reply \ud83d","expectedContent":"Draft reply\n","updatedAt":1794355203000}"#).unwrap();
-        let read = backups.read(&source).unwrap();
+        let read = backups.read(&easyhub_fsio::Unlaned, &source).unwrap();
         assert_eq!((read["content"].as_str(), read["expectedContent"].as_str()), (Some("Draft reply \u{fffd}"), Some("Draft reply\n")));
         assert!(path.exists());
     }
@@ -606,7 +614,7 @@ mod tests {
             { "name": "", "path": folder("proj/d") },
             { "path": folder("proj") },
         ]);
-        let written = write_workspace_file(&base.join("proj").join("team"), &folders).unwrap();
+        let written = write_workspace_file(&easyhub_fsio::Unlaned, &base.join("proj").join("team"), &folders).unwrap();
         assert_eq!((written["kind"].as_str(), written["name"].as_str()), (Some("workspace"), Some("team")));
         let names: Vec<(String, Option<String>)> =
             written["folders"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().to_owned(), f["name"].as_str().map(str::to_owned))).collect();
@@ -614,9 +622,9 @@ mod tests {
         let text = std::fs::read_to_string(base.join("proj").join("team.code-workspace")).unwrap();
         let saved: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(saved["folders"], json!([{ "path": "a" }, { "name": "B", "path": "b" }, { "path": "d" }, { "path": folder("proj") }]));
-        let read = read_workspace_file(&base.join("proj").join("team.code-workspace")).unwrap();
+        let read = read_workspace_file(&easyhub_fsio::Unlaned, &base.join("proj").join("team.code-workspace")).unwrap();
         assert_eq!(read["folders"].as_array().unwrap().len(), 4);
-        assert!(read_workspace_file(&base.join("proj").join("team.json")).is_err(), "the extension is required");
+        assert!(read_workspace_file(&easyhub_fsio::Unlaned, &base.join("proj").join("team.json")).is_err(), "the extension is required");
     }
 
     /// A workspace file may carry comments and trailing commas (`parse_jsonc` strips both, and nothing else); its folders are
@@ -631,13 +639,13 @@ mod tests {
             "{\n // c\n \"folders\": [ {\"path\": \"sub\"}, {\"path\": \"../up\", \"name\": \"Up\"}, ],\n}",
         )
         .unwrap();
-        let read = read_workspace_file(&base.join("proj/commented.code-workspace")).unwrap();
+        let read = read_workspace_file(&easyhub_fsio::Unlaned, &base.join("proj/commented.code-workspace")).unwrap();
         let paths: Vec<String> = read["folders"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_owned()).collect();
         assert_eq!(paths, [base.join("proj").join("sub").to_string_lossy().into_owned(), base.join("up").to_string_lossy().into_owned()]);
         std::fs::write(base.join("proj/bad.code-workspace"), "{ nope").unwrap();
-        assert!(read_workspace_file(&base.join("proj/bad.code-workspace")).is_err());
+        assert!(read_workspace_file(&easyhub_fsio::Unlaned, &base.join("proj/bad.code-workspace")).is_err());
         std::fs::write(base.join("proj/arr.code-workspace"), "[1]").unwrap();
-        assert!(read_workspace_file(&base.join("proj/arr.code-workspace")).is_err());
+        assert!(read_workspace_file(&easyhub_fsio::Unlaned, &base.join("proj/arr.code-workspace")).is_err());
     }
 
     /// Editor settings with nothing configured are the defaults; the user's file, then the workspace's `settings`, then the
@@ -650,7 +658,7 @@ mod tests {
         let (user_data, folder) = (base.join("userData"), base.join("folder"));
         std::fs::create_dir_all(user_data.join("User")).unwrap();
         std::fs::create_dir_all(folder.join(".vscode")).unwrap();
-        let defaults = read_editor_settings(&user_data, &folder, "a.ts", None, None).unwrap();
+        let defaults = read_editor_settings(&easyhub_fsio::Unlaned, &user_data, &folder, "a.ts", None, None).unwrap();
         assert_eq!(
             (
                 defaults["fontSize"].clone(),
@@ -670,7 +678,7 @@ mod tests {
         let workspace = base.join("w.code-workspace");
         std::fs::write(&workspace, r#"{ "settings": { "editor.fontSize": 16, "editor.wordWrap": "bounded", "editor.lineHeight": 2 } }"#).unwrap();
         std::fs::write(folder.join(".vscode/settings.json"), r#"{ "editor.fontSize": 12 }"#).unwrap();
-        let merged = read_editor_settings(&user_data, &folder, "a.ts", Some(&workspace), Some("rich".into())).unwrap();
+        let merged = read_editor_settings(&easyhub_fsio::Unlaned, &user_data, &folder, "a.ts", Some(&workspace), Some("rich".into())).unwrap();
         // The folder wins the font size, the workspace the wrap, the user the tab size; a line height below 8 is out of range.
         assert_eq!(
             (
@@ -683,9 +691,13 @@ mod tests {
             (json!(12), json!("bounded"), json!(2), json!(21), json!("rich"))
         );
         std::fs::write(folder.join(".vscode/settings.json"), "\0\0").unwrap();
-        assert_eq!(read_editor_settings(&user_data, &folder, "a.ts", None, None).unwrap()["fontSize"], 18, "a NUL-filled file is absent");
+        assert_eq!(
+            read_editor_settings(&easyhub_fsio::Unlaned, &user_data, &folder, "a.ts", None, None).unwrap()["fontSize"],
+            18,
+            "a NUL-filled file is absent"
+        );
         std::fs::write(folder.join(".vscode/settings.json"), r#"{ "editor.fontSize": "#).unwrap();
-        assert!(read_editor_settings(&user_data, &folder, "a.ts", None, None).is_err(), "a file that does not parse is an error");
+        assert!(read_editor_settings(&easyhub_fsio::Unlaned, &user_data, &folder, "a.ts", None, None).is_err(), "a file that does not parse is an error");
     }
 
     /// A backup needs an absolute source path and content within 4 MiB (counted in UTF-16 units); a file that does not parse, is
@@ -695,12 +707,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backups = Backups::new(dir.path());
         let source = |name: &str| dir.path().join("p").join(name).to_string_lossy().into_owned();
-        assert_eq!(backups.write("relative/file.txt", "a", "b").unwrap_err().message, "Editor backup path is invalid.");
-        assert_eq!(backups.read("relative/file.txt").unwrap_err().message, "Editor backup path is invalid.");
-        assert_eq!(backups.write(&source("big.txt"), &"x".repeat(4_194_305), "").unwrap_err().message, "Editor backup content is invalid.");
-        assert!(backups.write(&source("max.txt"), &"x".repeat(4_194_304), "").is_ok());
+        assert_eq!(backups.write(&easyhub_fsio::Unlaned, "relative/file.txt", "a", "b").unwrap_err().message, "Editor backup path is invalid.");
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, "relative/file.txt").unwrap_err().message, "Editor backup path is invalid.");
         assert_eq!(
-            backups.write(&source("emoji.txt"), &"😀".repeat(2_097_152), "").map(|v| v["content"].as_str().map(|s| s.encode_utf16().count())).unwrap(),
+            backups.write(&easyhub_fsio::Unlaned, &source("big.txt"), &"x".repeat(4_194_305), "").unwrap_err().message,
+            "Editor backup content is invalid."
+        );
+        assert!(backups.write(&easyhub_fsio::Unlaned, &source("max.txt"), &"x".repeat(4_194_304), "").is_ok());
+        assert_eq!(
+            backups
+                .write(&easyhub_fsio::Unlaned, &source("emoji.txt"), &"😀".repeat(2_097_152), "")
+                .map(|v| v["content"].as_str().map(|s| s.encode_utf16().count()))
+                .unwrap(),
             Some(4_194_304)
         );
         let planted = |name: &str, text: &str| {
@@ -709,17 +727,17 @@ mod tests {
             path
         };
         let bad = planted("bad.txt", "{ not json");
-        assert_eq!(backups.read(&source("bad.txt")).unwrap(), Value::Null);
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("bad.txt")).unwrap(), Value::Null);
         assert!(!bad.exists());
         let old = planted("old.txt", &json!({ "content": "c", "expectedContent": "e", "updatedAt": now_ms() - 31 * 24 * 60 * 60 * 1000 }).to_string());
-        assert_eq!(backups.read(&source("old.txt")).unwrap(), Value::Null);
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("old.txt")).unwrap(), Value::Null);
         assert!(!old.exists());
         planted("shape.txt", &json!({ "content": 5, "expectedContent": "e", "updatedAt": now_ms() }).to_string());
-        assert_eq!(backups.read(&source("shape.txt")).unwrap(), Value::Null);
-        backups.write(&source("file.txt"), "mine", "disk").unwrap();
-        backups.delete(&source("file.txt")).unwrap();
-        backups.delete(&source("file.txt")).unwrap();
-        assert_eq!(backups.read(&source("file.txt")).unwrap(), Value::Null);
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("shape.txt")).unwrap(), Value::Null);
+        backups.write(&easyhub_fsio::Unlaned, &source("file.txt"), "mine", "disk").unwrap();
+        backups.delete(&easyhub_fsio::Unlaned, &source("file.txt")).unwrap();
+        backups.delete(&easyhub_fsio::Unlaned, &source("file.txt")).unwrap();
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("file.txt")).unwrap(), Value::Null);
 
         let _ = std::fs::remove_dir_all(dir.path().join("editor-backups"));
         let now = SystemTime::now();
@@ -729,11 +747,11 @@ mod tests {
             std::fs::write(&path, json!({ "content": "c", "expectedContent": "e", "updatedAt": now_ms() }).to_string()).unwrap();
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(now - std::time::Duration::from_secs(1000 - number)).unwrap();
         }
-        backups.write(&source("newest.txt"), "n", "").unwrap();
+        backups.write(&easyhub_fsio::Unlaned, &source("newest.txt"), "n", "").unwrap();
         let kept = std::fs::read_dir(dir.path().join("editor-backups")).unwrap().count();
         assert_eq!(kept, 101, "the hundred newest of the old ones are pruned to 100 before the new one is added");
-        assert_eq!(backups.read(&source("n0.txt")).unwrap(), Value::Null, "the oldest is gone");
-        assert_eq!(backups.read(&source("n104.txt")).unwrap()["content"], "c");
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("n0.txt")).unwrap(), Value::Null, "the oldest is gone");
+        assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("n104.txt")).unwrap()["content"], "c");
     }
 }
 
@@ -781,10 +799,10 @@ impl Backups {
         text("content") && text("expectedContent") && value.get("updatedAt").and_then(Value::as_f64).is_some_and(|n| n > 0.0)
     }
 
-    pub fn read(&self, source: &str) -> WsResult<Value> {
+    pub fn read<P: WriteProof>(&self, lane: &P, source: &str) -> WsResult<Value> {
         let path = self.path_of(source)?;
         self.adopt()?;
-        let bytes = match std::fs::read(&path) {
+        let bytes = match easyhub_fsio::read(lane, &path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
             Err(e) => return Err(e.into()),
@@ -793,14 +811,14 @@ impl Backups {
         match serde_json::from_slice::<Value>(&easyhub_js::json_well_formed(&bytes)) {
             Ok(v) if Self::valid(&v) && (self.clock)() - v["updatedAt"].as_f64().unwrap_or(0.0) as i64 <= MAX_BACKUP_AGE_MS => Ok(v),
             _ => {
-                let _ = std::fs::remove_file(&path);
+                let _ = easyhub_fsio::remove_file(lane, &path);
                 Ok(Value::Null)
             }
         }
     }
 
-    fn prune(&self) {
-        let Ok(read) = std::fs::read_dir(&self.dir) else { return };
+    fn prune<P: WriteProof>(&self, lane: &P) {
+        let Ok(read) = easyhub_fsio::read_dir(lane, &self.dir) else { return };
         let now = SystemTime::now();
         let mut rows: Vec<(PathBuf, SystemTime)> = read
             .filter_map(Result::ok)
@@ -808,44 +826,44 @@ impl Backups {
                 let n = e.file_name().to_string_lossy().into_owned();
                 n.len() == 69 && n.ends_with(".json") && n[..64].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
-            .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
+            .filter_map(|e| Some((e.path(), e.metadata(lane).ok()?.modified().ok()?)))
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.1));
         for (index, (path, modified)) in rows.iter().enumerate() {
             let old = now.duration_since(*modified).is_ok_and(|d| d.as_millis() as i64 > MAX_BACKUP_AGE_MS);
             if index >= MAX_BACKUP_FILES || old {
-                let _ = std::fs::remove_file(path);
+                let _ = easyhub_fsio::remove_file(lane, path);
             }
         }
     }
 
-    pub fn write(&self, source: &str, content: &str, expected: &str) -> WsResult<Value> {
+    pub fn write<P: WriteProof>(&self, lane: &P, source: &str, content: &str, expected: &str) -> WsResult<Value> {
         if content.encode_utf16().count() > MAX_BACKUP_CONTENT || expected.encode_utf16().count() > MAX_BACKUP_CONTENT {
             return Err(WsError::invalid("Editor backup content is invalid."));
         }
         let path = self.path_of(source)?;
         self.adopt()?;
         let backup = json!({ "content": content, "expectedContent": expected, "updatedAt": (self.clock)() });
-        std::fs::create_dir_all(&self.dir)?;
-        self.prune();
+        easyhub_fsio::create_dir_all(lane, &self.dir)?;
+        self.prune(lane);
         let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
         let outcome = (|| -> WsResult<()> {
-            let mut out = std::fs::File::create(&temp)?;
+            let mut out = easyhub_fsio::File::create(lane, &temp)?;
             std::io::Write::write_all(&mut out, backup.to_string().as_bytes())?;
-            out.sync_all()?;
-            std::fs::rename(&temp, &path)?;
+            out.sync_all(lane)?;
+            easyhub_fsio::rename(lane, &temp, &path)?;
             Ok(())
         })();
         if outcome.is_err() {
-            let _ = std::fs::remove_file(&temp);
+            let _ = easyhub_fsio::remove_file(lane, &temp);
         }
         outcome.map(|()| backup)
     }
 
-    pub fn delete(&self, source: &str) -> WsResult<()> {
+    pub fn delete<P: WriteProof>(&self, lane: &P, source: &str) -> WsResult<()> {
         let path = self.path_of(source)?;
         self.adopt()?;
-        match std::fs::remove_file(path) {
+        match easyhub_fsio::remove_file(lane, path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),

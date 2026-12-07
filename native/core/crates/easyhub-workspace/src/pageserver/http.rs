@@ -17,12 +17,12 @@ use super::serve::PageServer;
 use crate::error::WsResult;
 
 /// Binds the loopback listener (a blocking job: the caller runs it on a lane) and remembers the port in `port_file`.
-pub(super) fn bind(port_file: &Path) -> WsResult<(StdListener, u16)> {
-    let listener = bind_loopback(read_port_file(port_file))?;
+pub(super) fn bind<P: easyhub_fsio::WriteProof>(lane: &P, port_file: &Path) -> WsResult<(StdListener, u16)> {
+    let listener = bind_loopback(read_port_file(lane, port_file))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     // The file only records a preference for the next start: a store that cannot be written costs that and nothing else.
-    let _ = write_port_file(port_file, port);
+    let _ = write_port_file(lane, port_file, port);
     Ok((listener, port))
 }
 

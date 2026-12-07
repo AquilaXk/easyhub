@@ -143,7 +143,7 @@ fn an_editor_backup_of_the_old_app_is_offered_by_the_core_after_the_move() {
     let run = Run::new(None, &[(&format!("editor-backups/{old_name}"), draft.as_bytes())], &BTreeSet::new());
     let report = run.migrate_all();
     assert!(report.quarantined.is_empty(), "{:?}", report.quarantined);
-    let offered = easyhub_workspace::editorcfg::Backups::new(&run.data.path().join("userdata")).read(&source).unwrap();
+    let offered = easyhub_workspace::editorcfg::Backups::new(&run.data.path().join("userdata")).read(&easyhub_fsio::Unlaned, &source).unwrap();
     assert_eq!(offered["content"], "unsaved words");
     assert!(!run.data.path().join("desktop").exists(), "nothing is put where the core does not look");
 }
@@ -202,7 +202,9 @@ fn the_user_editor_settings_of_the_old_app_apply_after_the_move() {
     let moved = run.data.path().join("userdata/User/settings.json");
     assert_eq!(std::fs::read(&moved).unwrap(), text.as_bytes());
     let folder = TempDir::new().unwrap();
-    let settings = easyhub_workspace::editorcfg::read_editor_settings(&run.data.path().join("userdata"), folder.path(), "a.ts", None, None).unwrap();
+    let settings =
+        easyhub_workspace::editorcfg::read_editor_settings(&easyhub_fsio::Unlaned, &run.data.path().join("userdata"), folder.path(), "a.ts", None, None)
+            .unwrap();
     assert_eq!(settings["tabSize"], 2);
     assert_eq!(settings["insertSpaces"], false);
 }

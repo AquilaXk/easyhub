@@ -412,43 +412,38 @@ fn receipt_path(ledger: &Path) -> PathBuf {
     ledger.with_extension("receipt")
 }
 
-#[allow(clippy::disallowed_methods, reason = "Only called from the awaited resident InteractiveIo filesystem job")]
-fn create_ledger_folder(folder: &Path) {
-    let _ = std::fs::create_dir_all(folder);
+fn create_ledger_folder<P: easyhub_fsio::WriteProof>(lane: &P, folder: &Path) {
+    let _ = easyhub_fsio::create_dir_all(lane, folder);
 }
-#[allow(clippy::disallowed_methods, reason = "Only called from an awaited recovery InteractiveIo job after cleanup confirmed")]
-fn remove_recovered_file(path: &Path) {
-    let _ = std::fs::remove_file(path);
+fn remove_recovered_file<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path) {
+    let _ = easyhub_fsio::remove_file(lane, path);
 }
 
 /// Whether no process has `path` open: a receipt a live helper keeps open is not a leftover.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "Production caller is the awaited sweep_leftover_ledgers InteractiveIo filesystem job")]
-fn unclaimed(path: &Path) -> bool {
+fn unclaimed<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_ok()
+        easyhub_fsio::OpenOptions::new().read(true).share_mode(0).open(lane, path).is_ok()
     }
     #[cfg(not(windows))]
     {
-        path.is_file()
+        easyhub_fsio::is_file(lane, path)
     }
 }
 
 /// The receipts in `folder` that a dead core left holding something, with the input marker their name carries. A receipt that
 /// holds nothing (its header words, state and count, are zero) is removed here; one still open somewhere is left alone.
-#[allow(clippy::disallowed_methods, reason = "Production caller is the awaited sweep_leftover_ledgers InteractiveIo filesystem job")]
-fn leftover_receipts(folder: &Path) -> Vec<(PathBuf, Option<u32>)> {
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+fn leftover_receipts<P: easyhub_fsio::WriteProof>(lane: &P, folder: &Path) -> Vec<(PathBuf, Option<u32>)> {
+    let Ok(entries) = easyhub_fsio::read_dir(lane, folder) else { return Vec::new() };
     let mut found = Vec::new();
     for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
         let Some(stem) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".receipt")).map(str::to_owned) else { continue };
-        if !path.is_file() || !unclaimed(&path) {
+        if !easyhub_fsio::is_file(lane, &path) || !unclaimed(lane, &path) {
             continue;
         }
-        let clean = std::fs::read(&path).is_ok_and(|bytes| bytes.len() < 8 || bytes[..8].iter().all(|byte| *byte == 0));
+        let clean = easyhub_fsio::read(lane, &path).is_ok_and(|bytes| bytes.len() < 8 || bytes[..8].iter().all(|byte| *byte == 0));
         if clean {
-            let _ = std::fs::remove_file(&path);
+            let _ = easyhub_fsio::remove_file(lane, &path);
             continue;
         }
         let marker = stem.rsplit_once('-').and_then(|(_, tail)| tail.parse::<u32>().ok()).filter(|marker| (1..=i32::MAX as u32).contains(marker));
@@ -485,16 +480,15 @@ fn retired_script_pid(name: &str) -> Option<u32> {
 /// Removes what the retired PowerShell host left in the data folder (`host-script.ts` `removeOrphanedScripts` and its cache
 /// pruning, which no longer run): scripts whose process is gone, and the compiled-assembly cache `host-cache`. A script of a
 /// process that still lives, and a file something still holds, stay.
-#[allow(clippy::disallowed_methods, reason = "Production caller is the awaited sweep_leftover_ledgers InteractiveIo filesystem job")]
-fn sweep_retired_host_files(data: &Path) {
-    for entry in std::fs::read_dir(data).into_iter().flatten().filter_map(Result::ok) {
+fn sweep_retired_host_files<P: easyhub_fsio::WriteProof>(lane: &P, data: &Path) {
+    for entry in easyhub_fsio::read_dir(lane, data).into_iter().flatten().filter_map(Result::ok) {
         let name = entry.file_name();
         let dead = name.to_str().and_then(retired_script_pid).is_some_and(|pid| !pid_alive_or_unknown(Some(pid)));
         if dead {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = easyhub_fsio::remove_file(lane, entry.path());
         }
     }
-    let _ = std::fs::remove_dir_all(data.join("host-cache"));
+    let _ = easyhub_fsio::remove_dir_all(lane, data.join("host-cache"));
 }
 
 /// Replies in a row reporting `monitor_unresponsive` after which the helper is replaced.
@@ -538,8 +532,8 @@ impl DataFiles {
     }
 
     /// One diagnostic row of the session's failure bundle (`recordDiagnostic`).
-    pub(super) fn diagnose(&self, session: &str, row: &Map<String, Value>) {
-        self.failures.record(session, row);
+    pub(super) fn diagnose<P: easyhub_fsio::WriteProof>(&self, lane: &P, session: &str, row: &Map<String, Value>) {
+        self.failures.record(lane, session, row);
     }
 }
 
@@ -938,7 +932,7 @@ mod tests {
         }
         std::fs::create_dir_all(data.path().join("host-cache")).unwrap();
         std::fs::write(data.path().join("host-cache").join("easyhub-computer-host-0123456789abcdef.dll"), b"x").unwrap();
-        sweep_retired_host_files(data.path());
+        sweep_retired_host_files(&easyhub_fsio::Unlaned, data.path());
         assert!(!data.path().join(&dead).exists() && !data.path().join("host-cache").exists());
         assert!(data.path().join(&live).exists() && data.path().join("computer-host-x-ab.ps1").exists() && data.path().join("notes.ps1").exists());
         assert_eq!(retired_script_pid("computer-host-12-ab.ps1"), Some(12));
@@ -1726,7 +1720,7 @@ done
         backend.note_failed_capture(&HelperFailure { text: "capture_denied: x".into(), result: Some(result) });
         let failure = ComputerError::Failed { code: "capture_denied".into(), message: "capture_denied: x".into() };
         backend.keep_record(&input(json!({"action": "capture", "window_id": "hwnd:0x2"})), Instant::now(), &Err(failure));
-        let kept = backend.files.as_ref().unwrap().runs.history("attempts-1", 5);
+        let kept = backend.files.as_ref().unwrap().runs.history(&easyhub_fsio::Unlaned, "attempts-1", 5);
         let attempts = &kept["history"][0]["capture_attempts"];
         assert_eq!((attempts.as_array().map(Vec::len), attempts[1]["scope"].clone()), (Some(2), json!("owner")));
     }
@@ -2053,7 +2047,7 @@ pub struct ProcessComputerBackend {
     pub(super) arrivals: computer_settle::Arrivals,
     /// The run history, failure bundles and frame files under the data directory; `None` without one.
     pub(super) files: Option<Arc<DataFiles>>,
-    pub(super) io: Option<easyhub_rt::InteractiveIo>,
+    pub(super) io: easyhub_rt::DurabilityIo,
     /// The `capture_attempts` a failed capture's helper reply carried, kept for the run record of the command that failed
     /// (`attachCaptureAttempts`, `captureAttemptsFromError`); taken by `keep_record`.
     failed_capture_attempts: Mutex<Option<Value>>,
@@ -2135,16 +2129,16 @@ impl ProcessComputerBackend {
     /// The helper runs under `manager`; it starts on the first action and restarts after a
     /// timeout or cancellation.
     #[cfg(not(test))]
-    pub fn new(config: ComputerConfig, manager: Arc<dyn ProcessManager>, io: easyhub_rt::InteractiveIo) -> Self {
-        Self::create(config, manager, Some(io))
+    pub fn new(config: ComputerConfig, manager: Arc<dyn ProcessManager>, io: easyhub_rt::DurabilityIo) -> Self {
+        Self::create(config, manager, io)
     }
 
     #[cfg(test)]
     pub fn new(config: ComputerConfig, manager: Arc<dyn ProcessManager>) -> Self {
-        Self::create(config, manager, None)
+        Self::create(config, manager, easyhub_rt::testing::tokens().durability_io)
     }
 
-    fn create(config: ComputerConfig, manager: Arc<dyn ProcessManager>, io: Option<easyhub_rt::InteractiveIo>) -> Self {
+    fn create(config: ComputerConfig, manager: Arc<dyn ProcessManager>, io: easyhub_rt::DurabilityIo) -> Self {
         Self {
             observer: None,
             files: config.data_dir.as_deref().map(|dir| Arc::new(DataFiles::under(dir))),
@@ -2413,7 +2407,7 @@ impl ProcessComputerBackend {
     /// `worker-ledgers.ts`): the helper opens the ledger without creating folders, and holds nothing it cannot record.
     async fn resident(&self, bounds: Option<(String, String)>) -> Result<SpawnRequest, ComputerError> {
         if let Some(folder) = self.config.data_dir.as_deref().map(computer_env::ledger_folder) {
-            let _ = super::computer_io::run(self.io, move || create_ledger_folder(&folder)).await;
+            let _ = super::computer_io::run_in(self.io, move |lane| create_ledger_folder(lane, &folder)).await;
         }
         self.request(Vec::new(), true, bounds.into_iter().collect())
     }
@@ -2657,13 +2651,13 @@ impl ProcessComputerBackend {
         let Some((mut receipts, ledgers)) = scan_before_claim(
             &swept.paths,
             &path,
-            super::computer_io::run(self.io, move || {
+            super::computer_io::run_in(self.io, move |lane| {
                 // A dropped scan future cannot release serialization while its file
                 // job is still running; the next sweep waits for these operations.
                 let _turn = scan_turn;
-                sweep_retired_host_files(&data);
+                sweep_retired_host_files(lane, &data);
                 let folder = computer_env::ledger_folder(&data);
-                (leftover_receipts(&folder), computer_env::leftover_ledgers(&folder))
+                (leftover_receipts(lane, &folder), computer_env::leftover_ledgers(lane, &folder))
             }),
         )
         .await
@@ -2678,10 +2672,10 @@ impl ProcessComputerBackend {
                 abort.push((RECEIPT_FILE_ENV.to_owned(), receipt.to_string_lossy().into_owned()));
             }
             if self.replay(abort, marker).await {
-                let _ = super::computer_io::run(self.io, move || {
-                    remove_recovered_file(&path);
+                let _ = super::computer_io::run_in(self.io, move |lane| {
+                    remove_recovered_file(lane, &path);
                     if let Some(receipt) = kept {
-                        remove_recovered_file(&receipt);
+                        remove_recovered_file(lane, &receipt);
                     }
                 })
                 .await;
@@ -2690,7 +2684,7 @@ impl ProcessComputerBackend {
         // What a core that died with a key held left, whose window ledger is gone or never was.
         for (path, marker) in receipts {
             if self.replay(vec![(RECEIPT_FILE_ENV.to_owned(), path.to_string_lossy().into_owned())], marker).await {
-                let _ = super::computer_io::run(self.io, move || remove_recovered_file(&path)).await;
+                let _ = super::computer_io::run_in(self.io, move |lane| remove_recovered_file(lane, &path)).await;
             }
         }
     }
@@ -3192,7 +3186,9 @@ impl ProcessComputerBackend {
     async fn history(&self, command: &Map<String, Value>) -> Value {
         let Some(files) = self.files.clone() else { return json!({ "history": [], "returned": 0 }) };
         let (session, limit) = (self.config.session_id.clone(), history_limit(command.get("limit")));
-        super::computer_io::run(self.io, move || files.runs.history(&session, limit)).await.unwrap_or_else(|_| json!({ "history": [], "returned": 0 }))
+        super::computer_io::run_in(self.io, move |lane| files.runs.history(lane, &session, limit))
+            .await
+            .unwrap_or_else(|_| json!({ "history": [], "returned": 0 }))
     }
 
     /// The line a finished command leaves in the run history and the row it adds to the session's failure bundle
@@ -3228,21 +3224,21 @@ impl ProcessComputerBackend {
     fn keep_record(&self, command: &Map<String, Value>, started: Instant, outcome: &Result<Vec<ToolPart>, ComputerError>) {
         let Some(files) = &self.files else { return };
         let (record, stage) = self.record_parts(command, started, outcome);
-        files.runs.append(&self.config.session_id, record.clone());
+        files.runs.append(&easyhub_fsio::Unlaned, &self.config.session_id, record.clone());
         let mut row = record;
         row.insert("stage".into(), json!(stage));
-        files.diagnose(&self.config.session_id, &row);
+        files.diagnose(&easyhub_fsio::Unlaned, &self.config.session_id, &row);
     }
 
     async fn keep_record_io(&self, command: &Map<String, Value>, started: Instant, outcome: &Result<Vec<ToolPart>, ComputerError>) {
         let Some(files) = self.files.clone() else { return };
         let (record, stage) = self.record_parts(command, started, outcome);
         let session = self.config.session_id.clone();
-        let _ = super::computer_io::run(self.io, move || {
-            files.runs.append(&session, record.clone());
+        let _ = super::computer_io::run_in(self.io, move |lane| {
+            files.runs.append(lane, &session, record.clone());
             let mut row = record;
             row.insert("stage".into(), json!(stage));
-            files.diagnose(&session, &row);
+            files.diagnose(lane, &session, &row);
         })
         .await;
     }
@@ -3284,7 +3280,7 @@ impl ProcessComputerBackend {
             let frame = super::computer_io::FrameBytes::new(bytes);
             let pixels = frame.share();
             let (files, session, name, mime) = (files.clone(), self.config.session_id.clone(), frame_id.clone(), mime.clone());
-            super::computer_io::run(self.io, move || files.images.write(&session, &name, pixels.as_slice(), &mime)).await
+            super::computer_io::run_in(self.io, move |lane| files.images.write(lane, &session, &name, pixels.as_slice(), &mime)).await
         };
         let Ok(Ok(path)) = result else { return };
         parts.remove(at);

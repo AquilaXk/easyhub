@@ -4,7 +4,6 @@
 //! an error the caller answers by keeping the inline frame, because losing the pixels silently would be worse than spending
 //! the tokens.
 
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -12,6 +11,8 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use easyhub_core_api::domain::computer::ComputerError;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 
 /// Newest frames kept on disk for the computer surface.
 const FRAME_MAX_FILES: usize = 40;
@@ -74,19 +75,18 @@ fn is_frame_file(path: &Path) -> bool {
 }
 
 /// The frame files of every session folder under the root.
-#[allow(clippy::disallowed_methods, reason = "Called by prune during the awaited keep_image InteractiveIo write/prune job")]
-fn scan(root: &Path) -> Vec<Entry> {
+fn scan<P: ReadProof>(lane: &P, root: &Path) -> Vec<Entry> {
     let mut entries = Vec::new();
-    let Ok(sessions) = fs::read_dir(root) else { return entries };
+    let Ok(sessions) = easyhub_fsio::read_dir(lane, root) else { return entries };
     for session in sessions.flatten() {
-        let Ok(files) = fs::read_dir(session.path()) else { continue };
+        let Ok(files) = easyhub_fsio::read_dir(lane, session.path()) else { continue };
         for file in files.flatten() {
             let path = file.path();
             if !is_frame_file(&path) {
                 continue;
             }
             // A file removed between listing and stat counts for nothing, as in `scanFrames`.
-            let (modified_at, bytes) = match file.metadata() {
+            let (modified_at, bytes) = match file.metadata(lane) {
                 Ok(info) => (info.modified().map_or(0, modified_nanos), info.len()),
                 Err(_) => (0, 0),
             };
@@ -98,12 +98,8 @@ fn scan(root: &Path) -> Vec<Entry> {
 
 /// Keeps the newest `FRAME_MAX_FILES` frames within `FRAME_MAX_TOTAL_BYTES`, the one just written first of all
 /// (`pruneFrames`), and removes the rest and any session folder left empty.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-)]
-fn prune(root: &Path, protected: &Path) {
-    let mut files = scan(root);
+fn prune<P: WriteProof>(lane: &P, root: &Path, protected: &Path) {
+    let mut files = scan(lane, root);
     files.sort_by(|left, right| {
         (right.path == protected).cmp(&(left.path == protected)).then(right.modified_at.cmp(&left.modified_at)).then(left.path.cmp(&right.path))
     });
@@ -114,9 +110,9 @@ fn prune(root: &Path, protected: &Path) {
             retained += entry.bytes;
             kept += 1;
         } else {
-            let _ = fs::remove_file(&entry.path);
+            let _ = easyhub_fsio::remove_file(lane, &entry.path);
             if let Some(folder) = entry.path.parent() {
-                let _ = fs::remove_dir(folder);
+                let _ = easyhub_fsio::remove_dir(lane, folder);
             }
         }
     }
@@ -134,11 +130,7 @@ impl ImageOutput {
     }
 
     /// Writes the pixels for `frame_id` of `session` and prunes older frames; returns the file's path.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-    )]
-    pub fn write(&self, session: &str, frame_id: &str, bytes: &[u8], mime: &str) -> Result<PathBuf, ComputerError> {
+    pub fn write<P: WriteProof>(&self, lane: &P, session: &str, frame_id: &str, bytes: &[u8], mime: &str) -> Result<PathBuf, ComputerError> {
         if bytes.is_empty() || bytes.len() > FRAME_MAX_BYTES {
             return Err(failed("the image is empty or larger than a frame file may be"));
         }
@@ -153,9 +145,9 @@ impl ImageOutput {
         let directory = self.root.join(&session);
         let path = directory.join(format!("{session}-{stamp}.{}", extension(mime)));
         let _guard = WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        fs::create_dir_all(&directory).map_err(|error| failed(format!("frame folder: {error}")))?;
-        fs::write(&path, bytes).map_err(|error| failed(format!("frame file: {error}")))?;
-        prune(&self.root, &path);
+        easyhub_fsio::create_dir_all(lane, &directory).map_err(|error| failed(format!("frame folder: {error}")))?;
+        easyhub_fsio::write(lane, &path, bytes).map_err(|error| failed(format!("frame file: {error}")))?;
+        prune(lane, &self.root, &path);
         Ok(path)
     }
 }
@@ -175,6 +167,7 @@ fn base36(mut value: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::fs::File;
     use std::time::Duration;
 
@@ -188,9 +181,9 @@ mod tests {
     fn the_file_lands_under_the_session_folder_with_the_mime_extension() {
         let data = temp_root("layout");
         let output = ImageOutput::new(&data);
-        let jpg = output.write("sess/one", "f1", b"jpeg", "image/jpeg").unwrap();
-        let png = output.write("sess/one", "f2", b"png", "image/png").unwrap();
-        let pdf = output.write("sess/one", "f3", b"pdf", "application/pdf").unwrap();
+        let jpg = output.write(&easyhub_fsio::Unlaned, "sess/one", "f1", b"jpeg", "image/jpeg").unwrap();
+        let png = output.write(&easyhub_fsio::Unlaned, "sess/one", "f2", b"png", "image/png").unwrap();
+        let pdf = output.write(&easyhub_fsio::Unlaned, "sess/one", "f3", b"pdf", "application/pdf").unwrap();
         let folder = data.join("frames").join("computer").join("sess_one");
         assert_eq!(jpg, folder.join("sess_one-f1.jpg"));
         assert_eq!(png, folder.join("sess_one-f2.png"));
@@ -206,7 +199,7 @@ mod tests {
         assert_eq!(base36(35), "z");
         let data = temp_root("names");
         let output = ImageOutput::new(&data);
-        let path = output.write("", "", b"x", "image/jpeg").unwrap();
+        let path = output.write(&easyhub_fsio::Unlaned, "", "", b"x", "image/jpeg").unwrap();
         assert!(path.starts_with(data.join("frames").join("computer").join("session")));
         assert!(path.file_name().unwrap().to_str().unwrap().starts_with("session-"));
         let _ = fs::remove_dir_all(&data);
@@ -215,7 +208,7 @@ mod tests {
     #[test]
     fn an_empty_image_is_refused() {
         let data = temp_root("empty");
-        assert!(ImageOutput::new(&data).write("s", "f", b"", "image/jpeg").is_err());
+        assert!(ImageOutput::new(&data).write(&easyhub_fsio::Unlaned, "s", "f", b"", "image/jpeg").is_err());
         assert!(!data.exists());
     }
 
@@ -235,8 +228,8 @@ mod tests {
         let other = data.join("frames").join("computer").join("t");
         fs::create_dir_all(&other).unwrap();
         File::create(other.join("t-old.jpg")).unwrap().set_modified(base - Duration::from_secs(5)).unwrap();
-        let written = output.write("s", "new", b"fresh", "image/jpeg").unwrap();
-        let left: Vec<_> = scan(&data.join("frames").join("computer"));
+        let written = output.write(&easyhub_fsio::Unlaned, "s", "new", b"fresh", "image/jpeg").unwrap();
+        let left: Vec<_> = scan(&easyhub_fsio::Unlaned, &data.join("frames").join("computer"));
         assert_eq!(left.len(), FRAME_MAX_FILES);
         assert!(written.exists());
         assert!(!folder.join("s-old0.jpg").exists());
@@ -251,7 +244,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         // `frames` is a file, so the folder cannot be created.
         fs::write(data.join("frames"), b"not a folder").unwrap();
-        let result = ImageOutput::new(&data).write("s", "f", b"x", "image/jpeg");
+        let result = ImageOutput::new(&data).write(&easyhub_fsio::Unlaned, "s", "f", b"x", "image/jpeg");
         assert!(matches!(result, Err(ComputerError::Failed { .. })));
         let _ = fs::remove_dir_all(&data);
     }

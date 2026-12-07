@@ -1186,8 +1186,8 @@ impl Transfers {
         self.register(owner, file.file, file.name, &file.mime_type, file.cleanup)
     }
 
-    /// A folder as a zip staged in a temp file, then read like any file. The walk runs on
-    /// the maintenance lane, the compression on the bulk CPU lane.
+    /// A folder as a zip staged in a temp file, then read like any file. Both the walk and
+    /// the archive write run on the maintenance lane.
     pub async fn begin_zip(
         &self,
         owner: &str,
@@ -1206,10 +1206,10 @@ impl Transfers {
         let scan = crate::zip::scan_folder(git, lanes, cancel, &folder, ZIP_MAX_BYTES, ZIP_MAX_FILES, None).await?;
         let temp = std::env::temp_dir().join(format!("easyhub-zip-{}.zip", new_id()));
         let (out_path, files) = (temp.clone(), scan.files);
-        let file = crate::lanes::run_fallible(lanes.cpu_bulk, cancel, move || {
+        let file = crate::lanes::run_fallible_in(lanes.maintenance, cancel, move |lane| {
             let build = (|| -> WsResult<File> {
                 let mut out = File::options().read(true).write(true).create_new(true).open(&out_path)?;
-                crate::zip::write_archive(&mut out, &files, ZIP_MAX_BYTES, &|_| {})?;
+                crate::zip::write_archive(lane, &mut out, &files, ZIP_MAX_BYTES, &|_| {})?;
                 out.flush()?;
                 Ok(out)
             })();
@@ -2021,9 +2021,14 @@ fn staged_file(folder: &Path) -> std::io::Result<File> {
 
 /// The zip of a phone's folder, whole in memory as Node's `zipFolder` builds it before it is staged, and the name it is offered by:
 /// `<folder>.zip` by its real name.
-pub fn folder_zip(folder: &Path, files: &[crate::zip::FolderFile], between: &dyn Fn(&str)) -> WsResult<(Vec<u8>, String)> {
+pub fn folder_zip<P: easyhub_fsio::ReadProof>(
+    lane: &P,
+    folder: &Path,
+    files: &[crate::zip::FolderFile],
+    between: &dyn Fn(&str),
+) -> WsResult<(Vec<u8>, String)> {
     let mut out = std::io::Cursor::new(Vec::new());
-    crate::zip::write_archive(&mut out, files, ZIP_MAX_BYTES, between).map_err(phone_folder_refusal)?;
+    crate::zip::write_archive(lane, &mut out, files, ZIP_MAX_BYTES, between).map_err(phone_folder_refusal)?;
     let base = folder.file_name().map(|name| name.to_string_lossy().into_owned()).filter(|name| !name.is_empty()).unwrap_or_else(|| "folder".into());
     Ok((out.into_inner(), format!("{base}.zip")))
 }

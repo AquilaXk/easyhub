@@ -5,7 +5,6 @@
 //! history write never decides whether a command succeeds.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -14,6 +13,8 @@ use std::sync::PoisonError;
 use std::time::SystemTime;
 
 use easyhub_core_api::domain::computer::ComputerError;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -394,20 +395,16 @@ fn run_log_file_name(session: &str) -> String {
     format!("{name}.jsonl")
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-)]
-fn prune_run_logs(directory: &Path) {
-    let Ok(read) = fs::read_dir(directory) else { return };
+fn prune_run_logs<P: WriteProof>(lane: &P, directory: &Path) {
+    let Ok(read) = easyhub_fsio::read_dir(lane, directory) else { return };
     let mut files: Vec<(PathBuf, SystemTime)> = read
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".jsonl"))
-        .map(|entry| (entry.path(), entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)))
+        .map(|entry| (entry.path(), entry.metadata(lane).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)))
         .collect();
     files.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
     for (stale, _) in files.into_iter().skip(RUN_LOG_MAX_FILES) {
-        let _ = fs::remove_file(stale);
+        let _ = easyhub_fsio::remove_file(lane, stale);
     }
 }
 
@@ -433,30 +430,25 @@ impl RunLog {
 
     /// One line `{at, session, ...record}`; a line that would take the session's file past 256 KiB is dropped, and a failure
     /// to write is not reported (a command never fails because of its history).
-    pub fn append(&self, session: &str, record: Map<String, Value>) {
+    pub fn append<P: WriteProof>(&self, lane: &P, session: &str, record: Map<String, Value>) {
         let id = easyhub_js::js_trim(session);
         if id.is_empty() {
             return;
         }
-        let _ = self.write_line(id, record);
+        let _ = self.write_line(lane, id, record);
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-    )]
-    fn write_line(&self, id: &str, record: Map<String, Value>) -> std::io::Result<()> {
+    fn write_line<P: WriteProof>(&self, lane: &P, id: &str, record: Map<String, Value>) -> std::io::Result<()> {
         let path = self.directory.join(run_log_file_name(id));
-        fs::create_dir_all(&self.directory)?;
+        easyhub_fsio::create_dir_all(lane, &self.directory)?;
         {
             let mut pruned = self.pruned.lock().unwrap_or_else(PoisonError::into_inner);
             if !*pruned {
-                prune_run_logs(&self.directory);
+                prune_run_logs(lane, &self.directory);
                 *pruned = true;
             }
         }
-        let written = fs::metadata(&path).map(|m| m.len());
+        let written = easyhub_fsio::metadata(lane, &path).map(|m| m.len());
         let mut line = Map::new();
         line.insert("at".into(), json!(now_iso()));
         line.insert("session".into(), json!(id));
@@ -467,30 +459,26 @@ impl RunLog {
         if written.as_ref().map_or(0, |w| *w) + text.len() as u64 > RUN_LOG_MAX_BYTES {
             return Ok(());
         }
-        fs::OpenOptions::new().create(true).append(true).open(&path)?.write_all(text.as_bytes())?;
+        easyhub_fsio::OpenOptions::new().create(true).append(true).open(lane, &path)?.write_all(text.as_bytes())?;
         if written.is_err() {
-            prune_run_logs(&self.directory);
+            prune_run_logs(lane, &self.directory);
         }
         Ok(())
     }
 
     /// The reply of `list kind="history"`: the most recent `limit` records of `session`, newest last; a truncated or foreign
     /// line is skipped, and a session that never ran has none.
-    pub fn history(&self, session: &str, limit: usize) -> Value {
-        let records = self.records(session, limit);
+    pub fn history<P: ReadProof>(&self, lane: &P, session: &str, limit: usize) -> Value {
+        let records = self.records(lane, session, limit);
         json!({ "history": records, "returned": records.len() })
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-    )]
-    fn records(&self, session: &str, limit: usize) -> Vec<Value> {
+    fn records<P: ReadProof>(&self, lane: &P, session: &str, limit: usize) -> Vec<Value> {
         let id = easyhub_js::js_trim(session);
         if id.is_empty() {
             return Vec::new();
         }
-        let Ok(bytes) = fs::read(self.directory.join(run_log_file_name(id))) else { return Vec::new() };
+        let Ok(bytes) = easyhub_fsio::read(lane, self.directory.join(run_log_file_name(id))) else { return Vec::new() };
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
         let skip = lines.len().saturating_sub(limit.max(1));
@@ -596,32 +584,32 @@ mod tests {
     fn a_session_reads_back_its_history_newest_last_without_the_truncated_tail() {
         let dir = tempfile::tempdir().unwrap();
         let log = RunLog::new(dir.path());
-        log.append("history-1", map(json!({"action": "click", "effect": "confirmed"})));
-        log.append("history-1", map(json!({"action": "type", "effect": "confirmed"})));
-        let all = log.history("history-1", 10);
+        log.append(&easyhub_fsio::Unlaned, "history-1", map(json!({"action": "click", "effect": "confirmed"})));
+        log.append(&easyhub_fsio::Unlaned, "history-1", map(json!({"action": "type", "effect": "confirmed"})));
+        let all = log.history(&easyhub_fsio::Unlaned, "history-1", 10);
         assert_eq!(actions(&all), ["click", "type"]);
         assert_eq!(all["returned"], 2);
         assert_eq!(all["history"][0]["session"], "history-1");
-        assert_eq!(actions(&log.history("history-1", 1)), ["type"]);
-        assert_eq!(log.history("", 10)["returned"], 0);
-        assert_eq!(log.history("never-ran", 10)["history"], json!([]));
-        fs::write(dir.path().join("computer-runs").join("history-1.jsonl"), "{\"action\":\"click\"}\n{\"action\":").unwrap();
-        assert_eq!(actions(&log.history("history-1", 10)), ["click"]);
+        assert_eq!(actions(&log.history(&easyhub_fsio::Unlaned, "history-1", 1)), ["type"]);
+        assert_eq!(log.history(&easyhub_fsio::Unlaned, "", 10)["returned"], 0);
+        assert_eq!(log.history(&easyhub_fsio::Unlaned, "never-ran", 10)["history"], json!([]));
+        std::fs::write(dir.path().join("computer-runs").join("history-1.jsonl"), "{\"action\":\"click\"}\n{\"action\":").unwrap();
+        assert_eq!(actions(&log.history(&easyhub_fsio::Unlaned, "history-1", 10)), ["click"]);
     }
 
     #[test]
     fn lines_written_by_the_node_host_are_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("computer-runs");
-        fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
         let written = concat!(
             "{\"at\":\"2026-01-02T03:04:05.678Z\",\"session\":\"s a/b\",\"action\":\"click\",\"app\":\"editor.exe\",\"ms\":12,\"ok\":true,\"bytes\":40,",
             "\"input_recovery\":{},\"timings_ms\":{\"total_ms\":9},\"native_result\":{},\"observation\":{},\"verdict\":{\"decision\":\"proceed\"}}\n",
             "{\"at\":\"2026-01-02T03:04:06.000Z\",\"session\":\"s a/b\",\"action\":\"capture\",\"ms\":3}\n"
         );
         // The Node host named the file after the session, every run of foreign characters replaced by one underscore.
-        fs::write(folder.join("s_a_b.jsonl"), written).unwrap();
-        let reply = RunLog::new(dir.path()).history("s a/b", 60);
+        std::fs::write(folder.join("s_a_b.jsonl"), written).unwrap();
+        let reply = RunLog::new(dir.path()).history(&easyhub_fsio::Unlaned, "s a/b", 60);
         assert_eq!(reply["returned"], 2);
         assert_eq!(reply["history"][0]["timings_ms"]["total_ms"], 9);
         assert_eq!(reply["history"][1]["action"], "capture");
@@ -644,13 +632,13 @@ mod tests {
         let log = RunLog::new(dir.path());
         let big = "x".repeat(100 * 1024);
         for _ in 0..4 {
-            log.append("big", map(json!({"action": "click", "note": big})));
+            log.append(&easyhub_fsio::Unlaned, "big", map(json!({"action": "click", "note": big})));
         }
-        assert_eq!(log.history("big", 60)["returned"], 2);
+        assert_eq!(log.history(&easyhub_fsio::Unlaned, "big", 60)["returned"], 2);
         for n in 0..25 {
-            log.append(&format!("many-{n}"), map(json!({"action": "click"})));
+            log.append(&easyhub_fsio::Unlaned, &format!("many-{n}"), map(json!({"action": "click"})));
         }
-        let files = fs::read_dir(dir.path().join("computer-runs")).unwrap().count();
+        let files = std::fs::read_dir(dir.path().join("computer-runs")).unwrap().count();
         assert!(files <= RUN_LOG_MAX_FILES, "{files}");
     }
 
@@ -773,12 +761,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bundles = FailureBundles::new(dir.path());
         for index in 0..85 {
-            bundles.record("private-session", &noisy(index));
+            bundles.record(&easyhub_fsio::Unlaned, "private-session", &noisy(index));
         }
         let folder = dir.path().join("computer-failures");
-        let names: Vec<_> = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let names: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         assert_eq!(names.len(), 1, "one noisy session must not evict every other session: {names:?}");
-        let source = fs::read_to_string(folder.join(&names[0])).unwrap();
+        let source = std::fs::read_to_string(folder.join(&names[0])).unwrap();
         assert!(!source.contains("private-"));
         let bundle: Value = serde_json::from_str(&source).unwrap();
         assert_eq!(bundle["records"].as_array().unwrap().len(), 40);
@@ -806,12 +794,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bundles = FailureBundles::new(dir.path());
         for session in 0..25 {
-            bundles.record(&format!("session-{session}"), &map(json!({"action": "click", "ok": false})));
+            bundles.record(&easyhub_fsio::Unlaned, &format!("session-{session}"), &map(json!({"action": "click", "ok": false})));
         }
         for _ in 0..30 {
-            bundles.record("session-24", &map(json!({"action": "capture", "ok": false})));
+            bundles.record(&easyhub_fsio::Unlaned, "session-24", &map(json!({"action": "capture", "ok": false})));
         }
-        assert_eq!(fs::read_dir(dir.path().join("computer-failures")).unwrap().count(), 20);
+        assert_eq!(std::fs::read_dir(dir.path().join("computer-failures")).unwrap().count(), 20);
         assert_eq!(bundles.read().len(), 20);
     }
 
@@ -820,6 +808,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bundles = FailureBundles::new(dir.path());
         bundles.record(
+            &easyhub_fsio::Unlaned,
             "fixture",
             &map(json!({"action": "capture", "ok": false, "capture_attempts": [
                 {"backend": "print_window", "scope": "target", "status": "unavailable", "elapsed_ms": 1, "code": "blank_black_frame"},
@@ -838,12 +827,12 @@ mod tests {
     fn a_cleanup_after_a_failure_writes_the_bundle_and_a_success_alone_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let bundles = FailureBundles::new(dir.path());
-        bundles.record("one", &map(json!({"action": "click", "ok": true})));
+        bundles.record(&easyhub_fsio::Unlaned, "one", &map(json!({"action": "click", "ok": true})));
         assert!(!dir.path().join("computer-failures").exists());
-        bundles.record("one", &map(json!({"action": "click", "ok": false})));
-        bundles.record("one", &map(json!({"action": "release", "ok": true, "stage": "cleanup"})));
+        bundles.record(&easyhub_fsio::Unlaned, "one", &map(json!({"action": "click", "ok": false})));
+        bundles.record(&easyhub_fsio::Unlaned, "one", &map(json!({"action": "release", "ok": true, "stage": "cleanup"})));
         assert_eq!(bundles.read()[0]["records"].as_array().unwrap().len(), 3);
-        assert_eq!(fs::read_dir(dir.path().join("computer-failures")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path().join("computer-failures")).unwrap().count(), 1);
     }
 }
 
@@ -865,17 +854,13 @@ impl FailureBundles {
     }
 
     /// The bundle files, newest first.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "Production callers run this synchronous filesystem operation in an awaited ProcessComputerBackend InteractiveIo job"
-    )]
-    fn files(&self) -> std::io::Result<Vec<String>> {
-        let mut files: Vec<(String, SystemTime)> = fs::read_dir(&self.directory)?
+    fn files<P: ReadProof>(&self, lane: &P) -> std::io::Result<Vec<String>> {
+        let mut files: Vec<(String, SystemTime)> = easyhub_fsio::read_dir(lane, &self.directory)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
                 bundle_file(&name).then_some(())?;
-                Some((name, entry.metadata().ok()?.modified().ok()?))
+                Some((name, entry.metadata(lane).ok()?.modified().ok()?))
             })
             .collect();
         files.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
@@ -884,7 +869,7 @@ impl FailureBundles {
 
     /// Records one command outcome of `session`; a failed one (or the cleanup that follows a failed one) writes the session's
     /// bundle. A diagnostic failure never alters an action's outcome, so none is reported.
-    pub fn record(&self, session: &str, input: &Map<String, Value>) {
+    pub fn record<P: WriteProof>(&self, lane: &P, session: &str, input: &Map<String, Value>) {
         let key = session_key(session);
         let history = {
             let mut state = self.state();
@@ -910,20 +895,15 @@ impl FailureBundles {
         let cleanup_after_failure =
             input.get("stage").and_then(Value::as_str) == Some("cleanup") && history.iter().any(|row| row.get("ok") == Some(&Value::Bool(false)));
         if failed || cleanup_after_failure {
-            let _ = self.write(session, json!({ "records": history }));
+            let _ = self.write(lane, session, json!({ "records": history }));
         }
     }
 
     /// Writes `session`'s bundle (`bundle.records`): a pending file first, renamed into place, then the oldest bundles beyond 20
     /// are removed. One session keeps one bundle id, so its later failures replace its file.
-    #[allow(
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "Called by record in the awaited backend InteractiveIo diagnostic job; file creation and retention stay one synchronous operation"
-    )]
-    pub fn write(&self, session: &str, bundle: Value) -> Result<(), ComputerError> {
+    pub fn write<P: WriteProof>(&self, lane: &P, session: &str, bundle: Value) -> Result<(), ComputerError> {
         let key = session_key(session);
-        fs::create_dir_all(&self.directory).map_err(|e| failure("computer_failure_bundle_failed", e))?;
+        easyhub_fsio::create_dir_all(lane, &self.directory).map_err(|e| failure("computer_failure_bundle_failed", e))?;
         let id = self.state().bundle_ids.entry(key.clone()).or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
         let body = json!({
             "version": 1,
@@ -940,17 +920,17 @@ impl FailureBundles {
         }
         let pending = self.directory.join(format!("pending-{id}.json"));
         let save = || -> std::io::Result<()> {
-            let mut options = fs::OpenOptions::new();
+            let mut options = easyhub_fsio::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
-            let _ = std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(&pending)?.write_all(text.as_bytes())?;
-            fs::rename(&pending, self.directory.join(format!("failure-{id}.json")))
+            options.mode(0o600);
+            options.open(lane, &pending)?.write_all(text.as_bytes())?;
+            easyhub_fsio::rename(lane, &pending, self.directory.join(format!("failure-{id}.json")))
         };
         save().map_err(|e| failure("computer_failure_bundle_failed", e))?;
-        if let Ok(files) = self.files() {
+        if let Ok(files) = self.files(lane) {
             for name in files.into_iter().skip(MAX_BUNDLES) {
-                let _ = fs::remove_file(self.directory.join(name));
+                let _ = easyhub_fsio::remove_file(lane, self.directory.join(name));
             }
         }
         Ok(())
@@ -959,16 +939,16 @@ impl FailureBundles {
     /// The newest bundles, the boundary reapplied to what the files hold.
     #[cfg(test)]
     pub fn read(&self) -> Vec<Value> {
-        let Ok(files) = self.files() else { return Vec::new() };
+        let Ok(files) = self.files(&easyhub_fsio::Unlaned) else { return Vec::new() };
         files
             .into_iter()
             .take(MAX_BUNDLES)
             .filter_map(|name| {
                 let path = self.directory.join(name);
-                if usize::try_from(fs::metadata(&path).ok()?.len()).ok()? > MAX_BYTES {
+                if usize::try_from(std::fs::metadata(&path).ok()?.len()).ok()? > MAX_BYTES {
                     return None;
                 }
-                let value: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+                let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
                 let mut out = Map::new();
                 out.insert("version".into(), json!(1));
                 out.insert("screenshots".into(), json!("excluded"));

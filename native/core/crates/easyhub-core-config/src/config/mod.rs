@@ -785,7 +785,7 @@ impl Config {
     /// Runs after profile files have been moved, both at boot and on late adoption.
     pub async fn adopt_legacy_markdown_view(&self, user_data: PathBuf) -> Result<(), ConfigError> {
         if self.markdown_default_view().is_none()
-            && let Some(view) = on_lane(self.lanes.read, move |_| easyhub_workspace::editorcfg::legacy_markdown_view(&user_data)).await?
+            && let Some(view) = on_lane(self.lanes.read, move |lane| easyhub_workspace::editorcfg::legacy_markdown_view(lane, &user_data)).await?
         {
             // Recheck under the writer lock in case Settings wrote a choice during the file read.
             let applied =

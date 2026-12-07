@@ -733,7 +733,7 @@ mod tests {
         assert!(url.ends_with("/my%20dir/%ED%95%9C%20page%231.html"), "{url}");
         assert_eq!(fx.get(&url, None).await.status, 200);
         let port_file = fx._dir.path().join("state").join("page.port");
-        assert_eq!(crate::pageserver::ports::read_port_file(&port_file), Some(fx.port));
+        assert_eq!(crate::pageserver::ports::read_port_file(&easyhub_fsio::Unlaned, &port_file), Some(fx.port));
         assert_eq!(fx.server.origin().await.unwrap(), format!("http://127.0.0.1:{}", fx.port));
     }
 
@@ -992,7 +992,8 @@ impl PageServer {
             .listening
             .get_or_try_init(|| async {
                 let port_file = self.port_file.clone();
-                let (listener, port) = lanes::run_fallible(self.lanes.interactive, &CancellationToken::new(), move || super::http::bind(&port_file)).await?;
+                let (listener, port) =
+                    lanes::run_fallible_in(self.lanes.durability, &CancellationToken::new(), move |lane| super::http::bind(lane, &port_file)).await?;
                 let task = super::http::spawn_accept_loop(listener, self.me.clone(), port)?;
                 let changed = self.leases.changed();
                 let server = self.me.clone();

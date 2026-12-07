@@ -206,12 +206,12 @@ impl WorkspaceService {
                 .map_err(crate::transfer::phone_folder_refusal)?;
                 let ignored = scan.ignored;
                 let (t, owner, session) = (self.transfers.clone(), owner.clone(), session.clone());
-                let (opened, secret) = run_fallible(self.lanes.cpu_bulk, &cancel, move || {
+                let (opened, secret) = run_fallible_in(self.lanes.maintenance, &cancel, move |lane| {
                     // A paired device's archive leaves the secret files out and says how many.
                     let scopes = folders.as_deref().map(crate::sensitive::scopes);
                     let (secret, files): (Vec<_>, Vec<_>) =
                         scan.files.into_iter().partition(|file| scopes.as_ref().is_some_and(|scopes| crate::sensitive::is_sensitive(&file.absolute, scopes)));
-                    let (archive, name) = crate::transfer::folder_zip(&folder, &files, &|point| t.point(point))?;
+                    let (archive, name) = crate::transfer::folder_zip(lane, &folder, &files, &|point| t.point(point))?;
                     Ok((t.stage(&owner, &session, &archive, name, "application/zip".into())?, secret.len() as u64))
                 })
                 .await?;
@@ -361,7 +361,7 @@ impl WorkspaceService {
         // `serverTrashInfo` is handed `projectDirectory` of a registered project (ipc-server-files.ts:132), whatever the
         // connection: a path that names none is the registry's refusal, and a relative one is read by the registry's rule.
         let root = self.project_directory(s(params, "path")?, false, &cancel).await?;
-        value(run_fallible(self.lanes.interactive, &cancel, move || Ok(crate::servertrash::info(&root))).await?)
+        value(run_fallible_in(self.lanes.durability, &cancel, move |lane| Ok(crate::servertrash::info(lane, &root))).await?)
     }
 
     pub(super) async fn handle_transfer_grant_mint(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -423,7 +423,7 @@ impl WorkspaceService {
         let permanent = opt_bool(params, "permanent");
         let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel])?).await;
         let (note_root, note_rel) = (root.clone(), rel.clone());
-        let outcome = run_fallible(self.lanes.durability, &cancel, move || crate::servertrash::entry(&root, &rel, permanent)).await?;
+        let outcome = run_fallible_in(self.lanes.durability, &cancel, move |lane| crate::servertrash::entry(lane, &root, &rel, permanent)).await?;
         self.note_written(&note_root, &[&note_rel]);
         value(outcome)
     }

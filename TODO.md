@@ -17,4 +17,4 @@
 - Confirm on Windows that boot cleanup of the retired `antigravity-oauth` files skips junctions (add a Windows junction test in `native/core/crates/easyhub-core-config/src/config/retired_files.rs` and verify reparse point handling in `native/core/crates/easyhub-statefile/src/publish.rs:331-343`).
 - Try the guided password import on Windows and macOS with a real Chrome export (DPAPI, Keychain prompt, Downloads watcher); only fakes cover it so far.
 - If `connector_accounts_suite::the_connector_instructions_list_its_accounts_before_the_servers_own` times out again on macOS, read its new panic message and bound the connector group `initialize()` wait (`server.rs:981` `startup_timeout = None`, `connector_transport.rs:345-350`).
-- Migrate remaining `#[allow(clippy::disallowed_*)]` attributes in `native/core/crates` (401 production attributes across 206 files; 530 in tests) to `easyhub-fsio` lane proof tokens.
+- Migrate remaining `#[allow(clippy::disallowed_*)]` attributes in `native/core/crates` (373 production attributes across 194 files; 530 in tests) to `easyhub-fsio` lane proof tokens.

@@ -42,6 +42,7 @@ use easyhub_core_session::session::secret_input::SecretFill;
 use easyhub_core_session::session::shell_jobs::OwnedShells;
 use easyhub_core_session::session::turn_snapshots::TurnSnapshots;
 use easyhub_protocol::ThreadId;
+use easyhub_rt::DurabilityIo;
 use easyhub_rt::InteractiveIo;
 use easyhub_store::blobs::BlobStore;
 use easyhub_tools::desktop::browser_approval::ApprovalContext;
@@ -121,22 +122,19 @@ impl BlobPort for StoreBlobPort {
 /// The files the engine reads facts of (an upload's path) and writes (a frame kept beside the run, pruned as the computer's are).
 pub struct EngineFiles {
     pub lane: InteractiveIo,
+    pub durability: DurabilityIo,
 }
 
 #[async_trait]
 impl FilePort for EngineFiles {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "All blocking filesystem operations in this method run inside its awaited on_lane_wait InteractiveIo closure."
-    )]
     async fn stat(&self, path: &Path) -> FileFacts {
         let path = path.to_path_buf();
-        on_lane_wait(self.lane, &CancellationToken::new(), move |_| match std::fs::metadata(&path) {
+        on_lane_wait(self.lane, &CancellationToken::new(), move |lane| match easyhub_fsio::metadata(lane, &path) {
             Ok(info) => FileFacts {
                 exists: true,
                 is_file: info.is_file(),
                 size: info.len(),
-                canonical: std::fs::canonicalize(&path).ok(),
+                canonical: easyhub_fsio::canonicalize(lane, &path).ok(),
                 modified: info.modified().ok(),
             },
             Err(_) => FileFacts::default(),
@@ -147,7 +145,7 @@ impl FilePort for EngineFiles {
 
     async fn write_frame(&self, run_dir: &Path, bytes: Bytes, mime_type: &str) -> std::io::Result<PathBuf> {
         let (output, mime) = (ImageOutput::at(run_dir.to_path_buf()), mime_type.to_owned());
-        on_lane_wait(self.lane, &CancellationToken::new(), move |_| output.write("browser", "", &bytes, &mime))
+        on_lane_wait(self.durability, &CancellationToken::new(), move |lane| output.write(lane, "browser", "", &bytes, &mime))
             .await
             .map_err(|error| std::io::Error::other(error.to_string()))?
             .map_err(|error| std::io::Error::other(format!("{error:?}")))
@@ -156,17 +154,12 @@ impl FilePort for EngineFiles {
 
 #[async_trait]
 impl easyhub_browser_engine::reply::downloads_text::DownloadFiles for EngineFiles {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "All blocking filesystem operations in this method run inside its awaited on_lane_wait InteractiveIo closure."
-    )]
-    #[allow(clippy::disallowed_types, reason = "All blocking filesystem operations in this method run inside its awaited on_lane_wait InteractiveIo closure.")]
     async fn read_file(&self, path: &Path, limit: u64) -> std::io::Result<Bytes> {
         let path = path.to_path_buf();
-        on_lane_wait(self.lane, &CancellationToken::new(), move |_| {
+        on_lane_wait(self.lane, &CancellationToken::new(), move |lane| {
             use std::io::Read;
             let mut bytes = Vec::new();
-            std::fs::File::open(&path)?.take(limit).read_to_end(&mut bytes)?;
+            easyhub_fsio::File::open(lane, &path)?.take(limit).read_to_end(&mut bytes)?;
             Ok::<_, std::io::Error>(Bytes::from(bytes))
         })
         .await

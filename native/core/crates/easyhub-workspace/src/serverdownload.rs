@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! "Download to this PC": a stepwise, cancellable copy of one server file into this PC's download folder, one ranged read per
 //! step. The server is untrusted: every size, offset and byte count it returns is checked before use. Only a file fetched here
 //! may later be opened ([`ServerDownloads::was_downloaded`]).
@@ -10,7 +5,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +18,9 @@ use base64::alphabet;
 use base64::engine::GeneralPurpose;
 use base64::engine::GeneralPurposeConfig;
 use bytes::Bytes;
+use easyhub_fsio::File;
+use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::WsError;
@@ -231,7 +228,7 @@ struct Download {
 #[cfg(unix)]
 fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        let n = std::os::unix::fs::FileExt::write_at(file, bytes, offset)?;
+        let n = std::os::unix::fs::FileExt::write_at(file.as_std(), bytes, offset)?;
         if n == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
@@ -244,7 +241,7 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Resu
 #[cfg(windows)]
 fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        let n = std::os::windows::fs::FileExt::seek_write(file, bytes, offset)?;
+        let n = std::os::windows::fs::FileExt::seek_write(file.as_std(), bytes, offset)?;
         if n == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
@@ -615,8 +612,8 @@ impl ServerDownloads {
         &self.discarded
     }
 
-    async fn on_lane<R: Send + 'static>(&self, job: impl FnOnce() -> WsResult<R> + Send + 'static) -> WsResult<R> {
-        lanes::run_fallible(self.lanes.durability, &CancellationToken::new(), job).await
+    async fn on_lane<R: Send + 'static>(&self, job: impl FnOnce(&InLane<DurabilityIo>) -> WsResult<R> + Send + 'static) -> WsResult<R> {
+        lanes::run_fallible_in(self.lanes.durability, &CancellationToken::new(), job).await
     }
 
     /// Starts (or restarts) the idle clock of `id`; the download is discarded when nothing steps it before it runs out.
@@ -647,8 +644,8 @@ impl ServerDownloads {
         let temp = download.temp.clone();
         drop(download);
         let _ = self
-            .on_lane(move || {
-                let _ = std::fs::remove_file(temp);
+            .on_lane(move |lane| {
+                let _ = easyhub_fsio::remove_file(lane, temp);
                 Ok(())
             })
             .await;
@@ -669,9 +666,9 @@ impl ServerDownloads {
         let temp = dir.join(format!(".easyhub-{id}.part"));
         let file = {
             let (dir, temp) = (dir.clone(), temp.clone());
-            self.on_lane(move || {
-                std::fs::create_dir_all(&dir)?;
-                Ok(File::options().write(true).create_new(true).open(&temp)?)
+            self.on_lane(move |lane| {
+                easyhub_fsio::create_dir_all(lane, &dir)?;
+                Ok(File::options().write(true).create_new(true).open(lane, &temp)?)
             })
             .await?
         };
@@ -719,7 +716,7 @@ impl ServerDownloads {
                 return Err(WsError::plain("The server file changed while it was downloading."));
             }
             let len = bytes.len() as u64;
-            self.on_lane(move || Ok(write_all_at(&file, &bytes, offset)?)).await?;
+            self.on_lane(move |_| Ok(write_all_at(&file, &bytes, offset)?)).await?;
             Ok::<u64, WsError>(len)
         }
         .await;
@@ -757,14 +754,14 @@ impl ServerDownloads {
         let Download { name, dir, temp, file, .. } = download;
         drop(file);
         let linked = self
-            .on_lane(move || {
+            .on_lane(move |lane| {
                 let path = Path::new(&name);
                 let stem = path.file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
                 let extension = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
                 let result: WsResult<PathBuf> = (|| {
                     for attempt in 1..1000 {
                         let candidate = dir.join(if attempt == 1 { name.clone() } else { format!("{stem} ({attempt}){extension}") });
-                        match std::fs::hard_link(&temp, &candidate) {
+                        match easyhub_fsio::hard_link(lane, &temp, &candidate) {
                             Ok(()) => return Ok(candidate),
                             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                             Err(e) => return Err(e.into()),
@@ -772,7 +769,7 @@ impl ServerDownloads {
                     }
                     Err(WsError::plain("Too many downloads with this name."))
                 })();
-                let _ = std::fs::remove_file(&temp);
+                let _ = easyhub_fsio::remove_file(lane, &temp);
                 result
             })
             .await?;

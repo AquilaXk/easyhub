@@ -3086,7 +3086,8 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     let engine_catalog: Arc<std::sync::OnceLock<Arc<easyhub_store::sqlite::SqliteStore>>> = Arc::default(); // bound once the session catalog is opened (below)
     let engine_blobs: Arc<dyn easyhub_browser_engine::BlobPort> =
         Arc::new(crate::compose_browser_engine::StoreBlobPort { blobs: blobs.clone(), lane: b.tokens.interactive_io });
-    let engine_files: Arc<dyn easyhub_browser_engine::FilePort> = Arc::new(crate::compose_browser_engine::EngineFiles { lane: b.tokens.interactive_io });
+    let engine_files: Arc<dyn easyhub_browser_engine::FilePort> =
+        Arc::new(crate::compose_browser_engine::EngineFiles { lane: b.tokens.interactive_io, durability: b.tokens.durability_io });
     let engine_lane = Arc::new(easyhub_browser_engine::lane::host_lane::HostLane::new(b.host.clone(), engine_blobs.clone()));
     let engine = Arc::new(easyhub_browser_engine::runner::runner::BrowserEngine::new(
         engine_lane.clone(),
@@ -3121,7 +3122,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         },
     ));
     // `downloads` with `attach: true` reads the completed download through the core.
-    engine.set_download_files(Arc::new(crate::compose_browser_engine::EngineFiles { lane: b.tokens.interactive_io }));
+    engine.set_download_files(Arc::new(crate::compose_browser_engine::EngineFiles { lane: b.tokens.interactive_io, durability: b.tokens.durability_io }));
     // What the desktop pushes reaches the engine's facts memory first, then the lane's sink (`host/browser/events`, `page/facts`, `userInput`, host gone).
     let engine_sink = engine.sink(Arc::new(easyhub_browser_engine::lane::sink::EngineSinkImpl::new(engine_lane.mirror().clone(), engine_lane.hold().clone())));
     let pool_host: Arc<dyn easyhub_tools::desktop::host::HostCommands> = Arc::new(easyhub_core_session::session::secret_input::SecretHostCommands::new(

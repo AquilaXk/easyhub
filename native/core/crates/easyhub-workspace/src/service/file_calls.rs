@@ -419,7 +419,7 @@ impl WorkspaceService {
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
         let (backups, source) = (self.backups.clone(), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
-        value(run_fallible(self.lanes.interactive, &cancel, move || backups.read(&source)).await?)
+        value(run_fallible_in(self.lanes.durability, &cancel, move |lane| backups.read(lane, &source)).await?)
     }
 
     pub(super) async fn handle_project_fs_backup_write(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -429,7 +429,7 @@ impl WorkspaceService {
         let (backups, source) = (self.backups.clone(), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
         let (content, expected) = (s(params, "content")?.to_owned(), s(params, "expectedContent")?.to_owned());
         let _claim = self.paths.acquire(vec![self.backups.path_of(&source)?]).await;
-        value(run_fallible(self.lanes.durability, &cancel, move || backups.write(&source, &content, &expected)).await?)
+        value(run_fallible_in(self.lanes.durability, &cancel, move |lane| backups.write(lane, &source, &content, &expected)).await?)
     }
 
     pub(super) async fn handle_project_fs_backup_delete(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -438,7 +438,7 @@ impl WorkspaceService {
         let value = |v: Value| Ok(Reply::Value(v));
         let (backups, source) = (self.backups.clone(), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
         let _claim = self.paths.acquire(vec![self.backups.path_of(&source)?]).await;
-        run_fallible(self.lanes.durability, &cancel, move || backups.delete(&source)).await?;
+        run_fallible_in(self.lanes.durability, &cancel, move |lane| backups.delete(lane, &source)).await?;
         value(json!({}))
     }
 
@@ -447,7 +447,7 @@ impl WorkspaceService {
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
         let file = PathBuf::from(s(params, "workspaceFile")?);
-        value(run_fallible(self.lanes.interactive, &cancel, move || crate::editorcfg::read_workspace_file(&file)).await?)
+        value(run_fallible_in(self.lanes.interactive, &cancel, move |lane| crate::editorcfg::read_workspace_file(lane, &file)).await?)
     }
 
     pub(super) async fn handle_project_fs_workspace_file_write(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -457,7 +457,7 @@ impl WorkspaceService {
         let file = PathBuf::from(s(params, "workspaceFile")?);
         let folders = params.get("folders").cloned().unwrap_or(Value::Null);
         let _claim = self.paths.acquire(vec![file.clone()]).await;
-        value(run_fallible(self.lanes.durability, &cancel, move || crate::editorcfg::write_workspace_file(&file, &folders)).await?)
+        value(run_fallible_in(self.lanes.durability, &cancel, move |lane| crate::editorcfg::write_workspace_file(lane, &file, &folders)).await?)
     }
 
     pub(super) async fn handle_project_fs_read_editor_settings(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -470,8 +470,8 @@ impl WorkspaceService {
         let user_data = self.user_data.clone();
         let markdown_view = self.user_markdown_view.get().and_then(|read| read());
         value(
-            run_fallible(self.lanes.interactive, &cancel, move || {
-                crate::editorcfg::read_editor_settings(&user_data, &root, &rel, workspace.as_deref(), markdown_view)
+            run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                crate::editorcfg::read_editor_settings(lane, &user_data, &root, &rel, workspace.as_deref(), markdown_view)
             })
             .await?,
         )

@@ -105,7 +105,7 @@ fn inflate(entry: &Entry) -> Vec<u8> {
 async fn archive_of(root: &Path, git: &dyn TrackedFiles) -> (Vec<Entry>, u64) {
     let scan = scan_folder(git, lanes(), &CancellationToken::new(), root, 1 << 30, 100_000, None).await.unwrap();
     let mut out = Cursor::new(Vec::new());
-    write_archive(&mut out, &scan.files, 1 << 30, &|_: &str| {}).unwrap();
+    write_archive(&easyhub_fsio::Unlaned, &mut out, &scan.files, 1 << 30, &|_: &str| {}).unwrap();
     (read_archive(&out.into_inner()), scan.ignored)
 }
 

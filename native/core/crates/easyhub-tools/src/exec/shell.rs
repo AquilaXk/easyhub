@@ -1087,6 +1087,7 @@ async fn shell_command_spec(
                 .get(SnapshotRequest {
                     processes,
                     lane: runtime.config.lanes.spawn,
+                    maintenance: runtime.config.lanes.maintenance,
                     cancel,
                     shell_path: &shell_program,
                     data_dir: data,
