@@ -35,10 +35,6 @@ pub fn is_wrapper_name(token: &str) -> bool {
     WRAPPER_NAMES.contains(&token)
 }
 
-fn is_word(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
 /// A `#` (or PowerShell `<#`) starts a comment only at the start of a word.
 fn is_comment_start(t: &[char], i: usize) -> bool {
     i == 0 || {
@@ -57,6 +53,10 @@ pub(crate) struct HeredocHeader {
     pub delim: String,
     pub strip_tabs: bool,
     pub quoted: bool,
+}
+
+fn is_unquoted_heredoc_delim_char(c: char) -> bool {
+    !c.is_ascii_whitespace() && !c.is_control() && !matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\'' | '"' | '\\' | '#' | '`')
 }
 
 /// Parses a POSIX heredoc header at `t[i..]` (skipping `<<<` here-strings).
@@ -81,7 +81,7 @@ pub(crate) fn parse_heredoc_header(t: &[char], i: usize) -> Option<HeredocHeader
     let mut delim = String::new();
     while j < t.len() {
         let c = t[j];
-        if c == '\\' && j + 1 < t.len() && is_word(t[j + 1]) {
+        if c == '\\' && j + 1 < t.len() && t[j + 1] != '\n' && !t[j + 1].is_control() {
             quoted = true;
             delim.push(t[j + 1]);
             j += 2;
@@ -89,7 +89,7 @@ pub(crate) fn parse_heredoc_header(t: &[char], i: usize) -> Option<HeredocHeader
             let mut k = j + 1;
             let mut part = String::new();
             while k < t.len() && t[k] != c && t[k] != '\n' {
-                if !is_word(t[k]) {
+                if t[k].is_control() {
                     return None;
                 }
                 part.push(t[k]);
@@ -101,7 +101,7 @@ pub(crate) fn parse_heredoc_header(t: &[char], i: usize) -> Option<HeredocHeader
             quoted = true;
             delim.push_str(&part);
             j = k + 1;
-        } else if is_word(c) {
+        } else if is_unquoted_heredoc_delim_char(c) {
             delim.push(c);
             j += 1;
         } else {
@@ -114,8 +114,8 @@ pub(crate) fn parse_heredoc_header(t: &[char], i: usize) -> Option<HeredocHeader
     Some(HeredocHeader { len: j - i, delim, strip_tabs, quoted })
 }
 
-/// `\n<delim>\b` searched from `from`; the match's start and end. When `strip_tabs` is true
-/// (`<<-`), leading tabs before `<delim>` are skipped just as POSIX shells do.
+/// `\n<delim>(?:\r?\n|$)` searched from `from`; the match's start and end. When `strip_tabs` is
+/// true (`<<-`), leading tabs before `<delim>` are skipped just as POSIX shells do.
 pub(crate) fn find_heredoc_delimiter(t: &[char], from: usize, delim: &str, strip_tabs: bool) -> Option<(usize, usize)> {
     let d: Vec<char> = delim.chars().collect();
     let mut i = from;
@@ -129,7 +129,7 @@ pub(crate) fn find_heredoc_delimiter(t: &[char], from: usize, delim: &str, strip
             }
             if t[body..].starts_with(&d) {
                 let end = body + d.len();
-                if end >= t.len() || !is_word(t[end]) {
+                if end >= t.len() || t[end] == '\n' || (t[end] == '\r' && (end + 1 >= t.len() || t[end + 1] == '\n')) {
                     return Some((i, end));
                 }
             }
@@ -253,9 +253,43 @@ pub struct HeredocEntry {
     pub executable_context: bool,
 }
 
+/// Unquotes a single shell token (handling paired `'` / `"` segments and backslash escapes).
+pub(crate) fn unquote_shell_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(token.len());
+    let mut i = 0;
+    let mut q: Option<char> = None;
+    while i < n {
+        let c = chars[i];
+        if let Some(quote) = q {
+            if c == quote {
+                q = None;
+                i += 1;
+            } else if quote == '"' && c == '\\' && i + 1 < n {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        } else if c == '\'' || c == '"' {
+            q = Some(c);
+            i += 1;
+        } else if c == '\\' && i + 1 < n {
+            out.push(chars[i + 1]);
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn bare_command_name(token: &str) -> String {
-    let unquoted = strip_quotes(token);
-    let base = unquoted.rsplit(['\\', '/']).next().unwrap_or(unquoted).to_ascii_lowercase();
+    let unquoted = unquote_shell_token(token);
+    let base = unquoted.rsplit(['\\', '/']).next().unwrap_or(&unquoted).to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".com"] {
         if let Some(stem) = base.strip_suffix(ext) {
             return stem.to_owned();
@@ -301,16 +335,37 @@ fn is_heredoc_exec_command(name: &str) -> bool {
     ) || name.strip_prefix("python").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
+/// Returns how many tokens to skip if `tokens[i]` is a shell redirection prefix (`<<'EOF'`,
+/// `0<<EOF`, `> /tmp/out`, `>/tmp/out`, `2>&1`, `< /dev/null`, etc.).
+fn redirection_token_skip(tokens: &[String], i: usize) -> Option<usize> {
+    let raw = tokens[i].as_str();
+    let after_fd = raw.trim_start_matches(|c: char| c.is_ascii_digit());
+    if !after_fd.starts_with(['<', '>']) {
+        return None;
+    }
+    let standalone_op = matches!(after_fd, "<" | ">" | ">>" | "<>" | "<<" | "<<-" | "<<<" | "<&" | ">&" | ">|");
+    Some(if standalone_op && i + 1 < tokens.len() { 2 } else { 1 })
+}
+
 fn peel_command_for_heredoc(tokens: &[String]) -> Option<String> {
     let mut i = 0;
     while i < tokens.len() {
         let raw = tokens[i].as_str();
-        if is_assignment(raw) {
+        if let Some(skip) = redirection_token_skip(tokens, i) {
+            i += skip;
+            continue;
+        }
+        let trimmed = raw.trim_start_matches(['(', '{']);
+        if trimmed.is_empty() || matches!(trimmed, "!" | "if" | "then" | "do" | "else" | "elif" | "while" | "until") {
             i += 1;
             continue;
         }
-        let name = bare_command_name(raw);
-        if is_wrapper_name(&name) || matches!(name.as_str(), "command" | "builtin" | "exec" | "xargs" | "parallel") {
+        if is_assignment(trimmed) {
+            i += 1;
+            continue;
+        }
+        let name = bare_command_name(trimmed);
+        if is_wrapper_name(&name) || matches!(name.as_str(), "command" | "builtin" | "exec" | "xargs" | "parallel" | "busybox") {
             i += 1;
             while i < tokens.len() && (is_flag(&tokens[i]) || DURATION.is_match(&tokens[i])) {
                 let flag = tokens[i].as_str();
@@ -324,6 +379,9 @@ fn peel_command_for_heredoc(tokens: &[String]) -> Option<String> {
                         ("sudo" | "doas" | "env", "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-S")
                             | ("timeout", "-k" | "-s")
                             | ("nice", "-n")
+                            | ("stdbuf", "-i" | "-o" | "-e")
+                            | ("taskset", "-c")
+                            | ("ionice", "-c" | "-n" | "-p" | "-P" | "-u")
                             | ("xargs" | "parallel", "-n" | "-I" | "-L" | "-P" | "-d" | "-s" | "-E" | "-a")
                     ))
                     && i + 1 < tokens.len()
@@ -338,9 +396,49 @@ fn peel_command_for_heredoc(tokens: &[String]) -> Option<String> {
     None
 }
 
+fn split_pipeline_stages(chars: &[char], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut stages: Vec<(usize, usize)> = Vec::new();
+    let mut p_start = from;
+    let mut j = from;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while j < to {
+        let c = chars[j];
+        if !in_sq && c == '\\' && j + 1 < to {
+            j += 2;
+            continue;
+        }
+        if !in_dq && c == '\'' {
+            in_sq = !in_sq;
+            j += 1;
+            continue;
+        }
+        if !in_sq && c == '"' {
+            in_dq = !in_dq;
+            j += 1;
+            continue;
+        }
+        if !in_sq && !in_dq && c == '|' {
+            stages.push((p_start, j));
+            j += 1;
+            p_start = j;
+            continue;
+        }
+        j += 1;
+    }
+    stages.push((p_start, to));
+    stages
+}
+
+fn stage_runs_exec_command(stage_text: &str) -> bool {
+    let tokens = tokenize(stage_text);
+    peel_command_for_heredoc(&tokens).is_some_and(|cmd| is_heredoc_exec_command(&cmd))
+}
+
 /// Splits `line` on unquoted `;`, `&&`, `||`, `&` to isolate the statement containing `offset`,
-/// then checks the pipeline stage owning `offset` and any downstream piped stages.
-fn is_exec_heredoc_context(line: &str, offset: usize) -> bool {
+/// then checks the pipeline stage owning `offset`, any downstream piped stages, and (when the
+/// statement ends with a trailing `|`) the continuation line immediately after the heredoc body.
+fn is_exec_heredoc_context(line: &str, offset: usize, continuation: Option<&str>) -> bool {
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
     let mut stmts: Vec<(usize, usize)> = Vec::new();
@@ -383,52 +481,39 @@ fn is_exec_heredoc_context(line: &str, offset: usize) -> bool {
     stmts.push((start, n));
     let (stmt_start, stmt_end) = stmts.into_iter().find(|&(a, b)| offset >= a && offset <= b).unwrap_or((0, n));
 
-    // Split the isolated statement on single `|` into pipeline stages.
-    let mut stages: Vec<(usize, usize)> = Vec::new();
-    let mut p_start = stmt_start;
-    let mut j = stmt_start;
-    in_sq = false;
-    in_dq = false;
-    while j < stmt_end {
-        let c = chars[j];
-        if !in_sq && c == '\\' && j + 1 < stmt_end {
-            j += 2;
-            continue;
-        }
-        if !in_dq && c == '\'' {
-            in_sq = !in_sq;
-            j += 1;
-            continue;
-        }
-        if !in_sq && c == '"' {
-            in_dq = !in_dq;
-            j += 1;
-            continue;
-        }
-        if !in_sq && !in_dq && c == '|' {
-            stages.push((p_start, j));
-            j += 1;
-            p_start = j;
-            continue;
-        }
-        j += 1;
-    }
-    stages.push((p_start, stmt_end));
-
+    let stages = split_pipeline_stages(&chars, stmt_start, stmt_end);
     let owner = stages.iter().position(|&(a, b)| offset >= a && offset <= b).unwrap_or(0);
     for &(a, b) in &stages[owner..] {
         let stage_text: String = chars[a..b].iter().collect();
-        let tokens = tokenize(&stage_text);
-        if let Some(cmd) = peel_command_for_heredoc(&tokens)
-            && is_heredoc_exec_command(&cmd)
-        {
+        if stage_runs_exec_command(&stage_text) {
             return true;
+        }
+    }
+    if stages.len() > 1
+        && let Some(&(last_a, last_b)) = stages.last()
+        && chars[last_a..last_b].iter().all(|c| c.is_ascii_whitespace())
+        && let Some(cont) = continuation
+    {
+        let cont_chars: Vec<char> = cont.chars().collect();
+        for (a, b) in split_pipeline_stages(&cont_chars, 0, cont_chars.len()) {
+            let stage_text: String = cont_chars[a..b].iter().collect();
+            if stage_runs_exec_command(&stage_text) {
+                return true;
+            }
         }
     }
     false
 }
 
-fn scan_heredocs(s: &str, collect_stripped: bool) -> (Vec<HeredocEntry>, String) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeredocStripMode {
+    None,
+    NonExecQuoted,
+    AllNonExec,
+}
+
+fn scan_heredocs(s: &str, mode: HeredocStripMode) -> (Vec<HeredocEntry>, String) {
+    let collect_stripped = mode != HeredocStripMode::None;
     let t: Vec<char> = s.chars().collect();
     let n = t.len();
     let mut entries = Vec::new();
@@ -517,12 +602,11 @@ fn scan_heredocs(s: &str, collect_stripped: bool) -> (Vec<HeredocEntry>, String)
             let header_line: String = t[line_start..i].iter().collect();
             let mut at = i;
             let mut all_found = true;
-            let mut batch: Vec<(HeredocEntry, usize, usize)> = Vec::new();
+            let mut raw_spans: Vec<(usize, usize, usize, bool, usize)> = Vec::new();
             for (delim, strip_tabs, quoted, offset) in pending.drain(..) {
                 match find_heredoc_delimiter(&t, at, &delim, strip_tabs) {
                     Some((body_end, delim_end)) => {
-                        let executable_context = is_exec_heredoc_context(&header_line, offset);
-                        batch.push((HeredocEntry { body: t[at..body_end].iter().collect(), quoted, executable_context }, at, delim_end));
+                        raw_spans.push((at, body_end, delim_end, quoted, offset));
                         at = delim_end;
                     }
                     None => {
@@ -532,11 +616,23 @@ fn scan_heredocs(s: &str, collect_stripped: bool) -> (Vec<HeredocEntry>, String)
                 }
             }
             if all_found {
-                for (entry, span_start, span_end) in batch {
-                    if collect_stripped && (entry.executable_context || !entry.quoted) {
+                let mut next_start = at;
+                while next_start < n && matches!(t[next_start], '\r' | '\n') {
+                    next_start += 1;
+                }
+                let next_end = (next_start..n).find(|&k| t[k] == '\n').unwrap_or(n);
+                let continuation = (next_start < next_end).then(|| t[next_start..next_end].iter().collect::<String>());
+                for (span_start, body_end, span_end, quoted, offset) in raw_spans {
+                    let executable_context = is_exec_heredoc_context(&header_line, offset, continuation.as_deref());
+                    let keep_body = match mode {
+                        HeredocStripMode::None => false,
+                        HeredocStripMode::NonExecQuoted => executable_context || !quoted,
+                        HeredocStripMode::AllNonExec => executable_context,
+                    };
+                    if keep_body {
                         stripped.extend(&t[span_start..span_end]);
                     }
-                    entries.push(entry);
+                    entries.push(HeredocEntry { body: t[span_start..body_end].iter().collect(), quoted, executable_context });
                 }
                 i = at;
                 line_start = i;
@@ -556,14 +652,20 @@ fn scan_heredocs(s: &str, collect_stripped: bool) -> (Vec<HeredocEntry>, String)
 
 /// Extracts POSIX heredocs with quoting and execution-context metadata.
 pub fn extract_heredoc_entries(s: &str) -> Vec<HeredocEntry> {
-    scan_heredocs(s, false).0
+    scan_heredocs(s, HeredocStripMode::None).0
 }
 
 /// Returns `s` with non-executing quoted heredoc bodies (`git commit -F - <<'EOF'`, `cat <<'EOF'`)
 /// removed while keeping unquoted heredocs (which expand `$(...)`/backticks) and shell/interpreter
 /// heredocs intact for injection scanning.
 pub fn strip_non_exec_quoted_heredocs(s: &str) -> String {
-    scan_heredocs(s, true).1
+    scan_heredocs(s, HeredocStripMode::NonExecQuoted).1
+}
+
+/// Returns `s` with all non-executing heredoc bodies removed (both quoted and unquoted) while
+/// preserving shell/interpreter heredocs for nested command extractors (`sh -c`, PowerShell).
+pub fn strip_non_exec_heredocs(s: &str) -> String {
+    scan_heredocs(s, HeredocStripMode::AllNonExec).1
 }
 
 /// Heredoc bodies (shell-exec contexts route the body through scanning).
@@ -700,7 +802,7 @@ pub fn strip_quotes(t: &str) -> &str {
 }
 
 static ASSIGNMENT: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^[A-Za-z_][A-Za-z0-9_]*="));
-static DURATION: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^(?:\d+[smhd]?|\d+m\d+s?)$"));
+static DURATION: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^(?:\d+(?:\.\d+)?[smhd]?|\d+m\d+s?)$"));
 static LONG_OPT: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^--[A-Za-z0-9][A-Za-z0-9_-]*$"));
 
 pub fn is_assignment(t: &str) -> bool {

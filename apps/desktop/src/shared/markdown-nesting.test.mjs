@@ -62,6 +62,10 @@ test('fenced and indented code blocks are never altered', () => {
   // Top-level indented code after a terminated list stays verbatim.
   const codeAfterList = `- item\n\nparagraph\n\n    ${deepQuotes}`;
   assert.equal(capBlockquoteNesting(codeAfterList), codeAfterList);
+
+  // Legitimate fenced code block immediately after a single-line link reference definition stays verbatim.
+  const fenceAfterLinkRef = `[a]: https://example.com\n\`\`\`md\n${deepQuotes}\n\`\`\``;
+  assert.equal(capMarkdownNesting(fenceAfterLinkRef), fenceAfterLinkRef);
 });
 
 test('pathological blockquote and list payloads do not overflow remark-parse or marked', () => {
@@ -139,6 +143,47 @@ test('CR line endings, list-indented containers, and list-scoped fences cannot b
   }
 
   for (const markedPayload of [crQuote, `- a\n    ${deepQuote}`, `- a\n  \`\`\`\n${deepQuote}`]) {
+    const exported = await inlineExportDocument({ kind: 'markdown', source: markedPayload });
+    assert.ok(exported.files['index.html'].body.toString('utf8').includes('boom'));
+  }
+});
+
+test('pass-ordering, empty/non-interrupting list items, HTML blocks, and link-ref definitions cannot desync fences', async () => {
+  const deepQuote = `${'> '.repeat(3000)}boom`;
+  const nestedList100 = Array.from({ length: 100 }, (_, i) => `${'  '.repeat(i)}- x`).join('\n');
+
+  const vectors = [
+    `${nestedList100}\n${' '.repeat(204)}${deepQuote}`,
+    `${nestedList100}\n${'\t'.repeat(51)}${deepQuote}`,
+    `-\n\n    \`\`\`\n  ${deepQuote}`,
+    `paragraph\n2. a\n    \`\`\`\n   ${deepQuote}`,
+    `paragraph\n-\n    \`\`\`\n  ${deepQuote}`,
+    `<pre>\n\`\`\`\n</pre>\n${deepQuote}`,
+    `<!--\n\`\`\`\n-->\n${deepQuote}`,
+    `<div>\n\`\`\`\n\n${deepQuote}`,
+    `<custom-el>\n\`\`\`\n\n${deepQuote}`,
+    `[a]: /url "line1\n\`\`\`\nline2"\n${deepQuote}`,
+    `[a\n\`\`\`\nb]: /url\n${deepQuote}`,
+    `[a]: /url\n"line1\n\`\`\`\nline2"\n${deepQuote}`,
+    `- <pre>\n  \`\`\`\n  </pre>\n  ${deepQuote}`,
+    `- [a]: /url "line1\n  \`\`\`\n  line2"\n  ${deepQuote}`,
+  ];
+
+  for (const payload of vectors) {
+    assert.equal(hasExcessiveMarkdownNesting(payload), true);
+    assert.equal(parseMarkdownToHast(payload).type, 'root');
+    assert.equal(richMarkdownBodySupport(payload).ok, false);
+    assert.equal(markdownBlockSpans(payload), null);
+    assert.ok(semanticMarkdown(payload).includes('boom'));
+  }
+
+  for (const markedPayload of [
+    `${nestedList100}\n${' '.repeat(204)}${deepQuote}`,
+    `-\n\n    \`\`\`\n  ${deepQuote}`,
+    `<pre>\n\`\`\`\n</pre>\n${deepQuote}`,
+    `[a]: /url "line1\n\`\`\`\nline2"\n${deepQuote}`,
+    `- <pre>\n  \`\`\`\n  </pre>\n  ${deepQuote}`,
+  ]) {
     const exported = await inlineExportDocument({ kind: 'markdown', source: markedPayload });
     assert.ok(exported.files['index.html'].body.toString('utf8').includes('boom'));
   }

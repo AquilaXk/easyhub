@@ -630,7 +630,7 @@ impl WebService {
             let parsed = self.public.parse_url(&url)?;
             let (mime, bytes) = self.public.fetch_image(&parsed).await?;
             Ok(vec![
-                ToolPart::Text(format!("Downloaded image: {url} ({mime}, {} bytes)", bytes.len())),
+                ToolPart::Text(escape_if_needed(format!("Downloaded image: {url} ({mime}, {} bytes)", bytes.len()))),
                 ToolPart::Image { mime, data: ImageData::Bytes(bytes), width: None, height: None },
             ])
         })
