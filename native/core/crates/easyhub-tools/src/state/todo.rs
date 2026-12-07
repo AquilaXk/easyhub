@@ -466,7 +466,14 @@ fn append_steps(list: &mut TodoList, args: &Value) -> Result<String, String> {
         return Err(format!("todo: at most {MAX_TODO_ITEMS} steps"));
     }
     if has_deps {
-        crate::orch::dag::topological_sort(&dag_nodes).map_err(|err| format!("todo: {err}"))?;
+        let ordered = crate::orch::dag::topological_sort(&dag_nodes).map_err(|err| format!("todo: {err}"))?;
+        let mut by_name: std::collections::HashMap<String, TodoTask> = tasks.drain(..).map(|task| (task.content.clone(), task)).collect();
+        for key in ordered {
+            if let Some(task) = by_name.remove(&key) {
+                tasks.push(task);
+            }
+        }
+        added = tasks.iter().map(|task| task.content.clone()).collect();
     }
     let named = arg_line(args, "phase");
     let name = if !named.is_empty() { named } else { list.phases.last().map_or_else(|| DEFAULT_TODO_PHASE.to_owned(), |phase| phase.name.clone()) };
@@ -887,6 +894,20 @@ mod tests {
         });
         let err = run(&TodoList::default(), &unknown, 7).unwrap_err();
         assert!(err.contains("unknown"), "expected unknown dep error, got: {err}");
+
+        // `append` must also reorder newly appended steps topologically.
+        let (appended, _) = commit(
+            &list,
+            json!({
+                "op": "append",
+                "items": [
+                    {"content": "Announce", "depends_on": ["Publish"]},
+                    {"content": "Publish", "depends_on": ["Deploy"]}
+                ]
+            }),
+        );
+        let tail: Vec<&str> = appended.phases[0].tasks.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(tail, vec!["Build", "Test", "Deploy", "Publish", "Announce"]);
     }
 
     #[test]

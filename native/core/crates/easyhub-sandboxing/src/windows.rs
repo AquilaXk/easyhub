@@ -53,6 +53,9 @@ fn validate_windows_path(path: &Path) -> Result<PathBuf, SandboxError> {
     if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox path contains NUL or control characters" });
     }
+    if text.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox paths must not contain parent traversal (..)" });
+    }
     // Reject NTFS alternate data stream colons beyond an optional leading drive letter (`C:\...`).
     let after_drive = text.get(2..).filter(|_| text.as_bytes().get(1) == Some(&b':') && text.as_bytes()[0].is_ascii_alphabetic()).unwrap_or(text);
     if after_drive.contains(':') {
@@ -66,13 +69,25 @@ fn validate_windows_path(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(path.to_path_buf())
 }
 
+fn is_windows_root(path: &Path) -> bool {
+    let Some(text) = path.to_str() else { return false };
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':')
+}
+
 /// Builds a Windows AppContainer + Job Object policy for `WorkspaceOnly` confinement.
 pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: &[PathBuf], allow_network: bool) -> Result<WindowsSandboxPolicy, SandboxError> {
     let ws = validate_windows_path(workspace_root)?;
+    if is_windows_root(&ws) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable Windows workspace root must not be a drive or filesystem root".to_owned() });
+    }
     let mut writable = Vec::with_capacity(1 + extra_writable_roots.len());
     writable.push(ws);
     for root in extra_writable_roots {
         let valid = validate_windows_path(root)?;
+        if is_windows_root(&valid) {
+            return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable Windows root must not be a drive or filesystem root".to_owned() });
+        }
         if !writable.contains(&valid) {
             writable.push(valid);
         }

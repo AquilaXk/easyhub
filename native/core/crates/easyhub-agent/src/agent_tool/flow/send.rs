@@ -594,6 +594,7 @@ impl SendFlowImpl {
             cwd: text(&session, "cwd").unwrap_or_else(|| self.default_cwd.clone()),
             skill_selection: None,
             canonical: self.world.canonical_surface(),
+            acceptance_criteria: super::result::parse_acceptance_criteria(&prepared.args),
         }
     }
 

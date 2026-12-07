@@ -194,12 +194,13 @@ fn probe_scoped_file<P: ReadProof>(proof: &P, workspace_root: &Path, raw_path: &
     let Ok(canonical_root) = easyhub_fsio::canonicalize(proof, workspace_root) else {
         return ScopedPath::Unverified("UNVERIFIED: workspace root unavailable");
     };
+    let lex_root = normalize_lexical(workspace_root);
     let candidate = {
         let p = Path::new(raw_path);
         if p.is_absolute() { p.to_path_buf() } else { canonical_root.join(p) }
     };
     let lex_normalized = normalize_lexical(&candidate);
-    if !lex_normalized.starts_with(&canonical_root) {
+    if !lex_normalized.starts_with(&canonical_root) && !lex_normalized.starts_with(&lex_root) {
         return ScopedPath::Unverified("UNVERIFIED: path outside workspace scope");
     }
 
@@ -530,6 +531,10 @@ fn command_matches_criterion(recorded_cmd: &str, expected_cmd: &str) -> bool {
         return false;
     }
     for segment in recorded_cmd.split([';', '\n']) {
+        // Reject fallback chains (`cmd || true` / `cmd || echo "1 passed"`) that can mask test failures.
+        if segment.contains("||") {
+            continue;
+        }
         for sub in segment.split("&&") {
             let tokens = normalize_command_tokens(sub);
             if tokens == expected || (tokens.len() >= expected.len() && tokens[..expected.len()] == expected[..]) {
@@ -676,5 +681,21 @@ mod tests {
         );
         assert!(verdict.leaves[0].checked && verdict.leaves[0].holds);
         assert!(!verdict.leaves[1].checked && !verdict.leaves[1].holds);
+
+        // Fallback chain (`|| true` / `|| echo ...`) must not satisfy `tests_passed:`.
+        let masked =
+            vec![RecordedCommand { command: "cargo test -p foo || echo '1 passed'".to_owned(), status: ReceiptStatus::Success, output: "1 passed".to_owned() }];
+        let masked_verdict = check_acceptance_criteria(&Unlaned, dir.path(), &["tests_passed:cargo test -p foo".to_owned()], &masked);
+        assert!(!masked_verdict.leaves[0].checked && !masked_verdict.leaves[0].holds);
+    }
+
+    #[test]
+    fn absolute_path_under_uncanonicalized_workspace_root_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("report.json");
+        easyhub_testkit::write(&file, r#"{"ok": true}"#);
+        let criterion = format!("file:{} json-valid", file.display());
+        let verdict = check_acceptance_criteria(&Unlaned, dir.path(), &[criterion], &[]);
+        assert!(verdict.all_hold, "expected absolute path under tempdir to pass, got {:?}", verdict);
     }
 }

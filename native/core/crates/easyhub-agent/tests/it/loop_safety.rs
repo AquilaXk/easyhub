@@ -537,4 +537,177 @@ async fn run_records_deterministic_tool_receipts_and_verifies_citations() {
     assert_eq!(verification.failed.len(), 1);
     assert_eq!(verification.failed[0].id, "r2");
     assert!(verification.unknown.is_empty());
+    assert_eq!(output.recorded_commands.len(), 1);
+    assert_eq!(output.recorded_commands[0].command, "false");
+}
+
+#[tokio::test]
+async fn agent_batch_with_cyclic_depends_on_is_rejected_fail_closed() {
+    let spawn_runs = Arc::new(AtomicUsize::new(0));
+    let agent_tool = CountingTool::arc("agent", false, spawn_runs.clone(), |_, _| tool_ok("spawned"));
+
+    let h = Harness::new(vec![
+        turn(vec![
+            call("a1", "agent", json!({ "op": "spawn", "tag": "alpha", "depends_on": ["beta"] })),
+            call("a2", "agent", json!({ "op": "spawn", "tag": "beta", "depends_on": ["alpha"] })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("Handled cycle."), done(StopReason::EndTurn)]),
+    ]);
+
+    let output = finish(h.run(config(), vec![agent_tool], vec![AgentMessage::user("delegate")])).await;
+    assert_eq!(spawn_runs.load(Ordering::SeqCst), 0, "cyclic agent spawn batch must not launch any worker");
+    for id in ["a1", "a2"] {
+        let msg = output.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert!(msg.text().contains("[agent-batch-dag]") && msg.text().contains("cycle"), "{id}: {}", msg.text());
+        assert_eq!(msg.tool_kind, Some(ToolKind::Error), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
+    use easyhub_agent::agent_tool::flow::early::EarlyNotice;
+    use easyhub_agent::agent_tool::flow::seams::AssistantText;
+    use easyhub_agent::agent_tool::flow::seams::OwnerNotify;
+    use easyhub_agent::agent_tool::flow::seams::ReviewHandle;
+    use easyhub_agent::agent_tool::flow::seams::SubagentEvents;
+    use easyhub_agent::agent_tool::flow::seams::TurnError;
+    use easyhub_agent::agent_tool::flow::seams::TurnKind;
+    use easyhub_agent::agent_tool::flow::seams::TurnRequest;
+    use easyhub_agent::agent_tool::flow::seams::TurnResult;
+    use easyhub_agent::agent_tool::flow::seams::TurnReviews;
+    use easyhub_agent::agent_tool::flow::seams::TurnSessions;
+    use easyhub_agent::agent_tool::flow::seams::WorkerInbox;
+    use easyhub_agent::agent_tool::flow::turn::TurnPlan;
+    use easyhub_agent::agent_tool::flow::turn::TurnRunner;
+    use easyhub_agent::agent_tool::flow::worker_turns::Claim;
+    use easyhub_agent::agent_tool::flow::worker_turns::TurnOwner;
+    use easyhub_agent::env::Clock;
+    use easyhub_tools::orch::acceptance::AcceptanceVerdict;
+    use easyhub_tools::orch::acceptance::RecordedCommand;
+    use easyhub_tools::orch::acceptance::check_acceptance_criteria;
+    use easyhub_tools::orch::receipts::ReceiptLedger;
+    use easyhub_tools::orch::receipts::ReceiptStatus;
+
+    struct VerifyingSessions {
+        result: TurnResult,
+    }
+
+    #[async_trait]
+    impl TurnSessions for VerifyingSessions {
+        async fn message_count(&self, _session_id: &str) -> usize {
+            0
+        }
+        async fn assistant_texts(&self, _session_id: &str, _start: usize) -> Vec<AssistantText> {
+            Vec::new()
+        }
+        fn not_done_report(&self, _session_id: &str) -> String {
+            String::new()
+        }
+        async fn run_turn(&self, _request: TurnRequest) -> Result<TurnResult, TurnError> {
+            Ok(self.result.clone())
+        }
+        fn unload_runtime(&self, _session_id: &str, _reason: &str) {}
+        async fn check_acceptance(&self, cwd: &str, criteria: &[String], recorded_commands: &[RecordedCommand]) -> Option<AcceptanceVerdict> {
+            Some(check_acceptance_criteria(&easyhub_fsio::Unlaned, std::path::Path::new(cwd), criteria, recorded_commands))
+        }
+    }
+
+    struct NoOwner;
+    impl TurnOwner for NoOwner {
+        fn claim(&self, _session_id: &str, _job: Option<Arc<easyhub_agent::agent_tool::flow::reconcile::JobHandle>>) -> Claim {
+            Claim::custom("sub-1".into(), Box::new(|_| {}))
+        }
+        fn observe(&self, _session_id: &str) -> bool {
+            true
+        }
+    }
+    struct NoReview;
+    impl ReviewHandle for NoReview {
+        fn complete(&self, _patches: Vec<String>) {}
+    }
+    struct NoReviews;
+    impl TurnReviews for NoReviews {
+        fn begin(&self, _: &str, _: &str, _: &str, _: &str) -> Box<dyn ReviewHandle> {
+            Box::new(NoReview)
+        }
+    }
+    struct NoEvents;
+    impl SubagentEvents for NoEvents {
+        fn start(&self, _: &str, _: &str, _: &str) {}
+        fn stop(&self, _: &str, _: &str, _: &str, _: &str) {}
+    }
+    struct NoInbox;
+    impl WorkerInbox for NoInbox {
+        fn enqueue_completion(&self, _: &str, _: &str, _: &Value) -> bool {
+            false
+        }
+    }
+    struct NoNotify;
+    impl OwnerNotify for NoNotify {
+        fn notify(&self, _: &str, _: &str, _: &Value) -> bool {
+            false
+        }
+    }
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            1_700_000_000_000
+        }
+    }
+
+    struct ScratchDir(std::path::PathBuf);
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            easyhub_testkit::remove_dir_all(&self.0);
+        }
+    }
+    let dir = ScratchDir(easyhub_testkit::target_tmpdir().join(format!("turn-runner-verify-{}", std::process::id())));
+    easyhub_testkit::create_dir_all(&dir.0);
+    easyhub_testkit::write(dir.0.join("deliverable.json"), r#"{"status": "ready"}"#);
+
+    let mut ledger = ReceiptLedger::new();
+    ledger.record("c1", "write", ReceiptStatus::Success, &json!({"path": "deliverable.json"}), "ok", 10);
+    let result = TurnResult {
+        content: "Created deliverable [r1 write].".into(),
+        iterations: 1,
+        tool_calls_total: 1,
+        receipts: ledger.into_vec(),
+        recorded_commands: vec![RecordedCommand {
+            command: "cargo test -p demo".into(),
+            status: ReceiptStatus::Success,
+            output: "test result: ok. 3 passed; 0 failed".into(),
+        }],
+        ..TurnResult::default()
+    };
+
+    let runner = TurnRunner::new(
+        Arc::new(VerifyingSessions { result }),
+        Arc::new(NoOwner),
+        Arc::new(NoReviews),
+        Arc::new(NoEvents),
+        Arc::new(NoInbox),
+        Arc::new(EarlyNotice::new(Arc::new(NoNotify), Arc::new(FixedClock))),
+    );
+    let plan = TurnPlan {
+        kind: TurnKind::Spawn,
+        session_id: "sess_v1".into(),
+        parent_session_id: Some("lead".into()),
+        session_owner_id: Some("lead".into()),
+        tag: "v1".into(),
+        agent: "worker".into(),
+        identity: serde_json::Map::new(),
+        prompt: "build deliverable".into(),
+        attachments: Vec::new(),
+        context: None,
+        cwd: dir.0.display().to_string(),
+        skill_selection: None,
+        canonical: false,
+        acceptance_criteria: vec![r#"file:deliverable.json json-keys:["status"]"#.into(), "tests_passed:cargo test -p demo".into()],
+    };
+
+    let worker = runner.run(plan, None, None).await.expect("worker turn completes");
+    assert_eq!(worker.value["receiptVerdict"]["citation_resolved"], json!(true));
+    assert_eq!(worker.value["acceptanceVerdict"]["all_hold"], json!(true));
+    assert!(worker.value["acceptanceSummary"].as_str().unwrap().contains("2/2 hold"));
 }

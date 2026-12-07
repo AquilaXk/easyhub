@@ -207,5 +207,22 @@ mod tests {
         }
         assert_ne!(exit_ro, Some(ExitStatus::Code(0)), "write inside workspace must be blocked under ReadOnly");
         assert!(!easyhub_testkit::exists(&ro_file), "read-only file must not exist");
+
+        // 4. Un-canonicalized `/var/folders/...` workspace path must remain readable & writable under WorkspaceOnly.
+        let uncanon_ws = temp.path().join("workspace");
+        let seed = uncanon_ws.join("seed.txt");
+        easyhub_testkit::write(&seed, "hello-seatbelt");
+        let uncanon_policy = SandboxPolicy::workspace_only(&uncanon_ws);
+        let req_read = run_script("sb-uncanon-read", format!("cat '{}' > '{}'", seed.display(), uncanon_ws.join("copy.txt").display()), &uncanon_policy);
+        let (_, mut ev_read) = manager.spawn_subscribed(req_read).await.expect("spawn uncanon");
+        let mut exit_read = None;
+        while let Some(ev) = ev_read.next().await {
+            if let ProcessEvent::Exited { exit, .. } = ev {
+                exit_read = Some(exit.status);
+                break;
+            }
+        }
+        assert_eq!(exit_read, Some(ExitStatus::Code(0)), "read+write under un-canonicalized /var workspace must succeed");
+        assert_eq!(easyhub_testkit::read_string(uncanon_ws.join("copy.txt")), "hello-seatbelt");
     }
 }

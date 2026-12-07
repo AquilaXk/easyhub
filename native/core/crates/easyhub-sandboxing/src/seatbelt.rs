@@ -46,10 +46,13 @@ pub struct SeatbeltProfile {
 }
 
 /// Validates and escapes a filesystem path for inclusion inside an SBPL double-quoted string.
-/// Rejects NUL bytes, ASCII control characters, and non-absolute paths (fail-closed).
+/// Rejects NUL bytes, ASCII control characters, parent-directory traversal (`..`), and non-absolute paths (fail-closed).
 pub fn escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
     if !path.is_absolute() {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile paths must be absolute" });
+    }
+    if path.components().any(|comp| matches!(comp, std::path::Component::ParentDir)) {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile paths must not contain parent traversal (..)" });
     }
     let text = path.to_str().ok_or_else(|| SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile path is not valid UTF-8" })?;
     if text.is_empty() {
@@ -69,6 +72,10 @@ pub fn escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
     Ok(escaped)
 }
 
+fn is_filesystem_root(path: &Path) -> bool {
+    path.components().all(|comp| matches!(comp, std::path::Component::RootDir | std::path::Component::CurDir))
+}
+
 /// Builds a macOS SBPL profile for `WorkspaceOnly` confinement.
 pub fn build_workspace_only_profile(workspace_root: &Path, extra_writable_roots: &[PathBuf], allow_network: bool) -> Result<SeatbeltProfile, SandboxError> {
     if extra_writable_roots.len() > MAX_WRITABLE_ROOTS {
@@ -76,9 +83,15 @@ pub fn build_workspace_only_profile(workspace_root: &Path, extra_writable_roots:
             reason: format!("writable_roots count {} exceeds limit {MAX_WRITABLE_ROOTS}", extra_writable_roots.len()),
         });
     }
+    if is_filesystem_root(workspace_root) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable workspace root must not be filesystem root '/'".to_owned() });
+    }
     let mut writable = Vec::with_capacity(1 + extra_writable_roots.len());
     writable.push(workspace_root.to_path_buf());
     for root in extra_writable_roots {
+        if is_filesystem_root(root) {
+            return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable_roots entry must not be filesystem root '/'".to_owned() });
+        }
         if !writable.contains(root) {
             writable.push(root.clone());
         }
@@ -91,6 +104,21 @@ pub fn build_workspace_only_profile(workspace_root: &Path, extra_writable_roots:
 pub fn build_read_only_profile(workspace_root: &Path, allow_network: bool) -> Result<SeatbeltProfile, SandboxError> {
     let sbpl = render_sbpl(workspace_root, &[], allow_network)?;
     Ok(SeatbeltProfile { sbpl, allow_network, writable_roots: Vec::new() })
+}
+
+fn push_subpath_with_macos_aliases(lines: &mut Vec<String>, operation: &str, escaped: &str) {
+    lines.push(format!("(allow {operation} (subpath \"{escaped}\"))"));
+    // Cover macOS `/var` <-> `/private/var` and `/tmp` <-> `/private/tmp` symlinks so Seatbelt
+    // matches canonical kernel paths even when callers pass un-canonicalized `/var/folders/...` or `/tmp/...`.
+    if let Some(rest) = escaped.strip_prefix("/var/") {
+        lines.push(format!("(allow {operation} (subpath \"/private/var/{rest}\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/private/var/") {
+        lines.push(format!("(allow {operation} (subpath \"/var/{rest}\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/tmp/") {
+        lines.push(format!("(allow {operation} (subpath \"/private/tmp/{rest}\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/private/tmp/") {
+        lines.push(format!("(allow {operation} (subpath \"/tmp/{rest}\"))"));
+    }
 }
 
 fn render_sbpl(workspace_root: &Path, writable_roots: &[PathBuf], allow_network: bool) -> Result<String, SandboxError> {
@@ -108,8 +136,8 @@ fn render_sbpl(workspace_root: &Path, writable_roots: &[PathBuf], allow_network:
         "(allow file-map-executable)".to_owned(),
         "(allow file-read-metadata)".to_owned(),
         "(allow file-read* (literal \"/\"))".to_owned(),
-        format!("(allow file-read* (subpath \"{ws_escaped}\"))"),
     ];
+    push_subpath_with_macos_aliases(&mut lines, "file-read*", &ws_escaped);
     for sys in SYSTEM_READ_SUBPATHS {
         lines.push(format!("(allow file-read* (subpath \"{sys}\"))"));
     }
@@ -117,17 +145,10 @@ fn render_sbpl(workspace_root: &Path, writable_roots: &[PathBuf], allow_network:
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))".to_owned());
     for root in writable_roots {
         let escaped = escape_sbpl_path(root)?;
-        lines.push(format!("(allow file-write* (subpath \"{escaped}\"))"));
-        // Also ensure macOS `/var` -> `/private/var` and `/tmp` -> `/private/tmp` aliases are covered when canonicalized or symlinked.
-        if let Some(rest) = escaped.strip_prefix("/var/") {
-            lines.push(format!("(allow file-write* (subpath \"/private/var/{rest}\"))"));
-        } else if let Some(rest) = escaped.strip_prefix("/private/var/") {
-            lines.push(format!("(allow file-write* (subpath \"/var/{rest}\"))"));
-        } else if let Some(rest) = escaped.strip_prefix("/tmp/") {
-            lines.push(format!("(allow file-write* (subpath \"/private/tmp/{rest}\"))"));
-        } else if let Some(rest) = escaped.strip_prefix("/private/tmp/") {
-            lines.push(format!("(allow file-write* (subpath \"/tmp/{rest}\"))"));
+        if escaped != ws_escaped {
+            push_subpath_with_macos_aliases(&mut lines, "file-read*", &escaped);
         }
+        push_subpath_with_macos_aliases(&mut lines, "file-write*", &escaped);
     }
     if allow_network {
         lines.push("(allow network*)".to_owned());

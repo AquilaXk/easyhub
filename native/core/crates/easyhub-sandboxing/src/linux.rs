@@ -65,6 +65,9 @@ fn validate_linux_path(path: &Path) -> Result<PathBuf, SandboxError> {
     if !path.is_absolute() {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule paths must be absolute" });
     }
+    if path.components().any(|comp| matches!(comp, std::path::Component::ParentDir)) {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule paths must not contain parent traversal (..)" });
+    }
     let text = path.to_str().ok_or_else(|| SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule path is not valid UTF-8" })?;
     if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule path contains NUL or control characters" });
@@ -72,9 +75,16 @@ fn validate_linux_path(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(path.to_path_buf())
 }
 
+fn is_linux_root(path: &Path) -> bool {
+    path.components().all(|comp| matches!(comp, std::path::Component::RootDir | std::path::Component::CurDir))
+}
+
 /// Builds a Linux Landlock + seccomp policy for `WorkspaceOnly` confinement.
 pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: &[PathBuf], allow_network: bool) -> Result<LinuxSandboxPolicy, SandboxError> {
     let ws = validate_linux_path(workspace_root)?;
+    if is_linux_root(&ws) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable Landlock workspace root must not be '/'".to_owned() });
+    }
     let mut rules = Vec::with_capacity(LINUX_SYSTEM_READ_PATHS.len() + 1 + extra_writable_roots.len());
     for sys in LINUX_SYSTEM_READ_PATHS {
         rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnly });
@@ -82,6 +92,9 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
     rules.push(LandlockRule { path: ws, access: LandlockAccess::ReadWrite });
     for root in extra_writable_roots {
         let valid = validate_linux_path(root)?;
+        if is_linux_root(&valid) {
+            return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable Landlock root must not be '/'".to_owned() });
+        }
         if !rules.iter().any(|r| r.path == valid && r.access == LandlockAccess::ReadWrite) {
             rules.push(LandlockRule { path: valid, access: LandlockAccess::ReadWrite });
         }

@@ -26,6 +26,7 @@ use serde_json::Value;
 use super::early::EarlyNotice;
 use super::result::WorkerResult;
 use super::result::completion_value;
+use super::result::completion_value_with_verification;
 use super::result::naming_still_running;
 use super::review::TurnReview;
 use super::seams::TurnError;
@@ -280,7 +281,11 @@ impl TerminalHook {
         if let Some(review) = &self.review {
             review.complete();
         }
-        let value = completion_value(&self.identity, terminal, self.canonical, &self.agent);
+        let value = if terminal.receipts.is_empty() {
+            completion_value(&self.identity, terminal, self.canonical, &self.agent)
+        } else {
+            completion_value_with_verification(&self.identity, terminal, self.canonical, &self.agent, &terminal.receipts, None)
+        };
         let value = naming_still_running(value, &self.sessions.running_tasks(&self.session_id));
         self.job.set_terminal_value(value.clone());
         // A cancelled job reports once, as `cancelled`, when its turn settles.

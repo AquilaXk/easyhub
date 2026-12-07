@@ -3,6 +3,7 @@
 
 use easyhub_js::js_trim;
 use easyhub_tools::orch::acceptance::AcceptanceVerdict;
+use easyhub_tools::orch::acceptance::MAX_ACCEPTANCE_CRITERIA;
 use easyhub_tools::orch::acceptance::render_acceptance_segment;
 use easyhub_tools::orch::agent::TaskResult;
 use easyhub_tools::orch::receipts::ReceiptVerdict;
@@ -62,6 +63,14 @@ pub fn completion_value(identity: &Map<String, Value>, result: &TurnResult, cano
         value.insert("error".into(), Value::String(error.clone()));
     }
     WorkerResult { value: Value::Object(value), error }
+}
+
+/// Extracts up to [`MAX_ACCEPTANCE_CRITERIA`] non-empty deterministic criterion strings from `agent` tool args.
+pub fn parse_acceptance_criteria(args: &Value) -> Vec<String> {
+    let Some(items) = args.get("acceptance_criteria").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).take(MAX_ACCEPTANCE_CRITERIA).map(str::to_owned).collect()
 }
 
 /// Extends [`completion_value`] with Layer-1 tool receipt citation verification (`[rN]`) and

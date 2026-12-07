@@ -1648,6 +1648,7 @@ fn outcome(provider: &str, end: TurnEnd, transcript: Option<&TurnTranscript>) ->
                 iterations: 1,
                 tool_calls_total: tool_calls,
                 stop_reason,
+                ..TurnResult::default()
             }))
         }
         TurnEnd::Interrupted | TurnEnd::CompactNeeded { .. } => RunOutcome::Interrupted,

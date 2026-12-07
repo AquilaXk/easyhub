@@ -29,6 +29,10 @@ pub struct TurnResult {
     pub tool_calls_total: u64,
     /// `stopReason ?? stop_reason`.
     pub stop_reason: Option<String>,
+    /// Deterministic tool execution receipts recorded during this turn (`r1..rN`).
+    pub receipts: Vec<easyhub_tools::orch::receipts::ToolReceipt>,
+    /// Recorded shell commands captured during this turn for `tests_passed:` acceptance verification.
+    pub recorded_commands: Vec<easyhub_tools::orch::acceptance::RecordedCommand>,
 }
 
 impl TurnResult {
@@ -176,6 +180,15 @@ pub trait TurnSessions: Send + Sync {
     /// `text` with the values `session_id` marked sensitive as the marker (`redactSensitiveText`). Unchanged by default.
     fn redact_text(&self, _session_id: &str, text: &str) -> String {
         text.to_owned()
+    }
+    /// Evaluates deterministic `acceptance_criteria` off async worker threads when the host provides a filesystem lane.
+    async fn check_acceptance(
+        &self,
+        _cwd: &str,
+        _criteria: &[String],
+        _recorded_commands: &[easyhub_tools::orch::acceptance::RecordedCommand],
+    ) -> Option<easyhub_tools::orch::acceptance::AcceptanceVerdict> {
+        None
     }
 }
 

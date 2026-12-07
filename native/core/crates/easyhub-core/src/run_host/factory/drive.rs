@@ -1300,6 +1300,8 @@ async fn drive(
                     iterations: output.iterations,
                     tool_calls_total: output.tool_calls_total,
                     stop_reason: output.response.stop.as_ref().map(super::super::message_row::stop_name),
+                    receipts: output.receipts,
+                    recorded_commands: output.recorded_commands,
                 }));
             }
             Err(failure) => {

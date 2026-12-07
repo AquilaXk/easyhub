@@ -28,6 +28,7 @@ use super::reconcile::reconcile_finally;
 use super::reconcile::reconcile_watchdog_partial;
 use super::result::WorkerResult;
 use super::result::completion_value;
+use super::result::completion_value_with_verification;
 use super::result::turn_partial_handoff;
 use super::review::TurnReview;
 use super::seams::SubagentEvents;
@@ -80,6 +81,8 @@ pub struct TurnPlan {
     pub skill_selection: Option<String>,
     /// The surface hands off only (`sessionSurface.canonical`).
     pub canonical: bool,
+    /// Optional deterministic acceptance criteria (`agent.json` `acceptance_criteria`) verified on completion.
+    pub acceptance_criteria: Vec<String>,
 }
 
 pub struct TurnRunner {
@@ -241,11 +244,26 @@ impl TurnRunner {
             Ok(result) => {
                 // The early preview does not promise body suppression, so the board's
                 // notification fires exactly once with output via the reconcile/finally path.
-                let value = completion_value(&plan.identity, &result, plan.canonical, &plan.agent);
+                let acceptance = if plan.acceptance_criteria.is_empty() {
+                    None
+                } else {
+                    self.sessions.check_acceptance(&plan.cwd, &plan.acceptance_criteria, &result.recorded_commands).await
+                };
+                let value = if !result.receipts.is_empty() || acceptance.is_some() {
+                    completion_value_with_verification(&plan.identity, &result, plan.canonical, &plan.agent, &result.receipts, acceptance.as_ref())
+                } else {
+                    completion_value(&plan.identity, &result, plan.canonical, &plan.agent)
+                };
                 if job.is_some_and(|j| j.is_cancelled()) {
                     self.settle_cancelled(plan, job.map(|j| &**j), start, None, Some(&result.content)).await;
                     *status = FinalStatus::Cancelled;
                     return Ok(value);
+                }
+                if let Some(job) = job
+                    && (!result.receipts.is_empty() || acceptance.is_some())
+                    && value.error.is_none()
+                {
+                    job.set_terminal_value(value.clone());
                 }
                 // An abnormal-empty finish is thrown, so the failure path below (and the finally
                 // reconcile, as `failed`) render the accurate reason.

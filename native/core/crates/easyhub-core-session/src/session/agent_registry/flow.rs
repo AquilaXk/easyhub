@@ -1808,6 +1808,27 @@ impl TurnSessions for SessionTurns {
     fn running_tasks(&self, session_id: &str) -> Vec<easyhub_agent::agent_tool::flow::seams::RunningTask> {
         easyhub_core_run::run_host::guards::background_tasks(self.directory.deps().work.as_ref(), session_id)
     }
+
+    async fn check_acceptance(
+        &self,
+        cwd: &str,
+        criteria: &[String],
+        recorded_commands: &[easyhub_tools::orch::acceptance::RecordedCommand],
+    ) -> Option<easyhub_tools::orch::acceptance::AcceptanceVerdict> {
+        if criteria.is_empty() || cwd.is_empty() {
+            return None;
+        }
+        let (lane, _) = self.files.as_ref()?;
+        let cwd = std::path::PathBuf::from(cwd);
+        let criteria = criteria.to_vec();
+        let recorded_commands = recorded_commands.to_vec();
+        let Ok(job) = easyhub_rt::LaneToken::submit(*lane, &easyhub_rt::CancellationToken::new(), move |lane| {
+            easyhub_tools::orch::acceptance::check_acceptance_criteria(lane, &cwd, &criteria, &recorded_commands)
+        }) else {
+            return None;
+        };
+        job.await.ok()
+    }
 }
 
 /// The result a worker's turn hands its owner, with the worker's sensitive values as the marker (its own context keeps

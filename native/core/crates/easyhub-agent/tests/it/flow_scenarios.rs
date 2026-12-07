@@ -92,6 +92,7 @@ pub(crate) fn turn_result(v: &Value) -> TurnResult {
         iterations: v.get("iterations").and_then(Value::as_u64).unwrap_or(1) as u32,
         tool_calls_total: v.get("toolCallsTotal").and_then(Value::as_u64).unwrap_or(0),
         stop_reason: v.get("stopReason").and_then(Value::as_str).map(str::to_owned),
+        ..TurnResult::default()
     }
 }
 

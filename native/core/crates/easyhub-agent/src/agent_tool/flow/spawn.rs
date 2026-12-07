@@ -462,6 +462,7 @@ impl SpawnFlowImpl {
             cwd: prepared.worker_cwd.clone(),
             skill_selection: prepared.args.get("skillSelection").and_then(Value::as_str).map(str::to_owned),
             canonical: self.world.canonical_surface(),
+            acceptance_criteria: super::result::parse_acceptance_criteria(&prepared.args),
         }
     }
 

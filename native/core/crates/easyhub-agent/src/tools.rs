@@ -3010,6 +3010,19 @@ impl Run {
             };
             let output_text = crate::message::content_text(&entry.message.content);
             self.receipts.record(call.id.clone(), call.name.clone(), status, &call.arguments, &output_text, now_ms);
+            if call.name == "shell"
+                && let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+            {
+                // WHY: Bounds stored shell output per recorded command to avoid retaining large transcripts in memory.
+                const MAX_RECORDED_CMD_OUTPUT_BYTES: usize = 64 * 1024;
+                let bounded_output = if output_text.len() > MAX_RECORDED_CMD_OUTPUT_BYTES {
+                    let end = output_text.floor_char_boundary(MAX_RECORDED_CMD_OUTPUT_BYTES);
+                    output_text[..end].to_owned()
+                } else {
+                    output_text
+                };
+                self.recorded_commands.push(easyhub_tools::orch::acceptance::RecordedCommand { command: cmd.to_owned(), status, output: bounded_output });
+            }
         }
     }
 }

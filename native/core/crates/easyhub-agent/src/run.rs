@@ -483,6 +483,8 @@ pub struct RunOutput {
     pub last_reminder: Option<String>,
     /// Deterministic execution receipts stamped for each tool call executed during the run (`r1..rN`).
     pub receipts: Vec<easyhub_tools::orch::receipts::ToolReceipt>,
+    /// Recorded shell/test command executions captured for `tests_passed:` acceptance verification.
+    pub recorded_commands: Vec<easyhub_tools::orch::acceptance::RecordedCommand>,
 }
 
 pub struct Run {
@@ -625,6 +627,8 @@ pub struct Run {
     pub(crate) open_run: std::sync::Mutex<Option<Box<dyn easyhub_core_api::domain::provider::ModelStream>>>,
     /// Append-only tool execution receipt ledger for this run.
     pub(crate) receipts: easyhub_tools::orch::receipts::ReceiptLedger,
+    /// Recorded shell command outputs captured for deterministic `tests_passed:` acceptance checks.
+    pub(crate) recorded_commands: Vec<easyhub_tools::orch::acceptance::RecordedCommand>,
 }
 
 /// ``reasoningUsage(usage)``: the generation tokens the provider reported, ``None`` when it reported
@@ -774,6 +778,7 @@ impl Run {
             served_model: None,
             skipped_fallbacks: Vec::new(),
             receipts: easyhub_tools::orch::receipts::ReceiptLedger::new(),
+            recorded_commands: Vec::new(),
         }
     }
 
@@ -1166,6 +1171,7 @@ impl Run {
             usage_segments,
             last_reminder: self.last_reminder,
             receipts: self.receipts.into_vec(),
+            recorded_commands: self.recorded_commands,
             response,
         }
     }

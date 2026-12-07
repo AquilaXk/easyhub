@@ -101,19 +101,34 @@ impl SandboxPolicy {
         match self {
             Self::Unrestricted => Ok(resolved),
             Self::WorkspaceOnly { workspace_root, writable_roots, .. } => {
-                let norm_root = normalize(workspace_root);
-                if resolved.starts_with(&norm_root) || writable_roots.iter().any(|root| resolved.starts_with(normalize(root))) {
-                    Ok(resolved)
-                } else {
-                    Err(SandboxError::PathEscapesWorkspace { path: resolved, root: norm_root })
+                let norm_root = validated_scope_root(workspace_root)?;
+                if resolved.starts_with(&norm_root) {
+                    return Ok(resolved);
                 }
+                for root in writable_roots {
+                    let norm_extra = validated_scope_root(root)?;
+                    if resolved.starts_with(&norm_extra) {
+                        return Ok(resolved);
+                    }
+                }
+                Err(SandboxError::PathEscapesWorkspace { path: resolved, root: norm_root })
             }
             Self::ReadOnly { workspace_root, .. } => {
-                let norm_root = normalize(workspace_root);
+                let norm_root = validated_scope_root(workspace_root)?;
                 if resolved.starts_with(&norm_root) { Ok(resolved) } else { Err(SandboxError::PathEscapesWorkspace { path: resolved, root: norm_root }) }
             }
         }
     }
+}
+
+fn validated_scope_root(root: &Path) -> Result<PathBuf, SandboxError> {
+    if root.as_os_str().is_empty() {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "workspace root must not be empty".to_owned() });
+    }
+    if !root.is_absolute() {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: format!("workspace root must be absolute: {}", root.display()) });
+    }
+    Ok(normalize(root))
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -400,8 +415,38 @@ mod tests {
         assert!(seatbelt::escape_sbpl_path(Path::new("relative/path")).is_err());
         assert!(seatbelt::escape_sbpl_path(Path::new("/tmp/bad\npath")).is_err());
         assert!(seatbelt::escape_sbpl_path(Path::new("/tmp/bad\0path")).is_err());
+        assert!(seatbelt::escape_sbpl_path(Path::new("/tmp/ws/../escape")).is_err());
         let quoted = seatbelt::escape_sbpl_path(Path::new("/tmp/dir\"quote\\slash")).expect("escaped");
         assert_eq!(quoted, r#"/tmp/dir\"quote\\slash"#);
+
+        // Empty or relative workspace roots must never pass try_resolve_in_workspace.
+        assert!(matches!(
+            SandboxPolicy::workspace_only("").try_resolve_in_workspace(Path::new("/"), Path::new("/etc/passwd")),
+            Err(SandboxError::InvalidWorkspaceRoot { .. })
+        ));
+        assert!(matches!(
+            SandboxPolicy::read_only("relative/ws").try_resolve_in_workspace(Path::new("/"), Path::new("/etc/passwd")),
+            Err(SandboxError::InvalidWorkspaceRoot { .. })
+        ));
+
+        // Root filesystem paths must be rejected for WorkspaceOnly on every OS.
+        let manager = SandboxManager;
+        assert!(matches!(manager.build_os_policy(&SandboxPolicy::workspace_only("/"), HostPlatform::MacOs), Err(SandboxError::InvalidWorkspaceRoot { .. })));
+        assert!(matches!(manager.build_os_policy(&SandboxPolicy::workspace_only("/"), HostPlatform::Linux), Err(SandboxError::InvalidWorkspaceRoot { .. })));
+        assert!(matches!(
+            manager.build_os_policy(&SandboxPolicy::workspace_only(r"C:\"), HostPlatform::Windows),
+            Err(SandboxError::InvalidWorkspaceRoot { .. })
+        ));
+        assert!(manager.build_os_policy(&SandboxPolicy::workspace_only("/tmp/ws/.."), HostPlatform::Linux).is_err());
+        assert!(manager.build_os_policy(&SandboxPolicy::workspace_only(r"C:\ws\.."), HostPlatform::Windows).is_err());
+
+        // macOS SBPL must emit /private/var read alias for un-canonicalized /var/folders/... workspaces.
+        let var_policy = SandboxPolicy::workspace_only("/var/folders/demo/ws");
+        let Some(OsSandboxPolicy::MacOsSeatbelt(profile)) = manager.build_os_policy(&var_policy, HostPlatform::MacOs).expect("var profile") else {
+            panic!("expected seatbelt profile");
+        };
+        assert!(profile.sbpl.contains("(allow file-read* (subpath \"/private/var/folders/demo/ws\"))"));
+        assert!(profile.sbpl.contains("(allow file-write* (subpath \"/private/var/folders/demo/ws\"))"));
     }
 
     #[test]

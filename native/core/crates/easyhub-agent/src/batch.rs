@@ -363,6 +363,68 @@ fn single_call_firsts(calls: &[ToolCall]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Validates `depends_on` edges across all `agent` spawn calls in one assistant turn.
+/// Any cycle, self-dependency, unknown key, duplicate key, or malformed `depends_on` field fails closed
+/// for the `agent` spawn calls in that batch so invalid dependency graphs never launch.
+fn validate_agent_batch_dag(calls: &[ToolCall]) -> HashMap<usize, String> {
+    let mut spawn_indices = Vec::new();
+    let mut nodes = Vec::new();
+    let mut has_any_deps = false;
+    let mut type_errors = HashMap::new();
+
+    for (idx, call) in calls.iter().enumerate() {
+        if call.name != "agent" {
+            continue;
+        }
+        let op = call.arguments.get("op").and_then(|v| v.as_str()).unwrap_or("spawn");
+        if op != "spawn" {
+            continue;
+        }
+        let key = call.arguments.get("tag").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(call.id.as_str()).to_owned();
+        let deps = match call.arguments.get("depends_on") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut parsed = Vec::with_capacity(items.len());
+                let mut bad = false;
+                for item in items {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        parsed.push(s.to_owned());
+                    } else {
+                        bad = true;
+                        break;
+                    }
+                }
+                if bad {
+                    type_errors.insert(idx, "[agent-batch-dag] depends_on entries must be non-empty task/tag key strings.".to_owned());
+                    continue;
+                }
+                if !parsed.is_empty() {
+                    has_any_deps = true;
+                }
+                parsed
+            }
+            Some(_) => {
+                type_errors.insert(idx, "[agent-batch-dag] depends_on must be an array of task/tag keys.".to_owned());
+                continue;
+            }
+        };
+        spawn_indices.push(idx);
+        nodes.push(easyhub_tools::orch::dag::DagNode { key, depends_on: deps });
+    }
+
+    if !type_errors.is_empty() {
+        return type_errors;
+    }
+    if !has_any_deps {
+        return HashMap::new();
+    }
+    if let Err(err) = easyhub_tools::orch::dag::resolve_dependency_waves(&nodes) {
+        let message = format!("[agent-batch-dag] {err}");
+        return spawn_indices.into_iter().map(|idx| (idx, message.clone())).collect();
+    }
+    HashMap::new()
+}
+
 /// A step's calls as the batch judges them, from its first call: the execution view ([`Run::execution_view`]) with each
 /// call's bridging and `call_tool` refusal, each call's identical twin before it, the first call of its one-per-turn tool, and
 /// whether it can fail validation, judged once when first asked.
@@ -373,6 +435,7 @@ pub(crate) struct StepCalls {
     dups: HashMap<usize, String>,
     single_of: Vec<Option<String>>,
     user_interaction: Option<(String, String)>,
+    agent_dag_errors: HashMap<usize, String>,
     malformed: Vec<std::sync::OnceLock<bool>>,
 }
 
@@ -408,8 +471,9 @@ impl Run {
         let dups = intra_turn_duplicates(&calls, &self.tools);
         let single_of = single_call_firsts(&calls);
         let user_interaction = user_interaction_in_batch(&calls);
+        let agent_dag_errors = validate_agent_batch_dag(&calls);
         let malformed = std::iter::repeat_with(std::sync::OnceLock::new).take(calls.len()).collect();
-        StepCalls { calls, bridged, unprojected, dups, single_of, user_interaction, malformed }
+        StepCalls { calls, bridged, unprojected, dups, single_of, user_interaction, agent_dag_errors, malformed }
     }
 
     /// Whether the call `i` of `step` can record a failed validation ([`crate::tools::ToolSet::may_fail_validation`]).
@@ -546,6 +610,7 @@ impl Run {
             || call.id.is_empty()
             || is_user_interaction(&call.name)
             || step.user_interaction.is_some()
+            || step.agent_dag_errors.contains_key(&k)
             || self.eager_started.iter().any(|e| e.id == call.id)
             || decided.of(k) == Some(false)
             || step.dups.contains_key(&k)
@@ -799,6 +864,9 @@ impl Run {
                 ),
                 ToolKind::Skipped,
             )));
+        }
+        if let Some(reason) = step.agent_dag_errors.get(&i) {
+            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, reason.clone(), ToolKind::Error)));
         }
         if crate::tools::is_invalid_args_marker(&call.arguments) {
             return Some(Decision::Run);

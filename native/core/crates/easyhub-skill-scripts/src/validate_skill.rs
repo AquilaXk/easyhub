@@ -410,6 +410,8 @@ mod tests {
             let scan = easyhub_mcp::skillscan::scan_skill_dir(&Unlaned, &skill_dir).expect("skillscan");
             assert!(!scan.blocked, "{name} blocked by skillscan: {:?}", scan.blocking_findings());
             assert_eq!(scan.blocking_findings().len(), 0, "{name} had blocking findings");
+            let non_license_findings: Vec<_> = scan.findings.iter().filter(|f| f.file.as_deref() != Some("LICENSE.txt")).collect();
+            assert!(non_license_findings.is_empty(), "{name} emitted unexpected skillscan findings: {non_license_findings:?}");
         }
     }
 }

@@ -168,6 +168,7 @@ fn send_plan() -> TurnPlan {
         cwd: "/work".into(),
         skill_selection: None,
         canonical: false,
+        acceptance_criteria: Vec::new(),
     }
 }
 

@@ -11,6 +11,7 @@ use crate::skillscan::FindingSeverity;
 use crate::skillscan::MAX_SCRIPT_ANALYSIS_BYTES;
 use crate::skillscan::SecurityFinding;
 use crate::skillscan::make_finding;
+use crate::skillscan::make_finding_with_severity;
 use crate::skillscan::package::posix_file_name;
 use crate::skillscan::package::posix_suffix_lower;
 
@@ -103,7 +104,7 @@ static SHELL_ENV_DUMP_RE: LazyLock<Regex> = LazyLock::new(|| {
 static HEREDOC_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<<(-?)[ \t]*["']?([A-Za-z_]\w*)["']?"#).expect("regex"));
 
 // Python patterns (paired with import-alias resolution)
-static PY_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*import\s+([A-Za-z_][\w.]*)(?:\s+as\s+([A-Za-z_]\w*))?").expect("regex"));
+static PY_IMPORT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*import\s+([^\r\n#]+)").expect("regex"));
 static PY_FROM_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+([^\r\n#]+)").expect("regex"));
 static PY_CALL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_][\w.]*)\s*\(").expect("regex"));
 static PY_OS_ENVIRON_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_][\w.]*)\b").expect("regex"));
@@ -113,12 +114,31 @@ static PY_WITH_AS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*(?:async\s+)?with\s+([A-Za-z_][\w.]*)\s*\([^)]*\)\s+as\s+([A-Za-z_]\w*)").expect("regex"));
 
 // EasyHub .mjs / JS patterns
-static MJS_DYNAMIC_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:eval\s*\(|new\s+Function\s*\()").expect("regex"));
-static MJS_CHILD_PROCESS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?:['"](?:node:)?child_process['"]|\b(?:execSync|spawnSync|execFileSync|child_process)\b)"#).expect("regex"));
-static MJS_PROCESS_ENV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bprocess\.env\b").expect("regex"));
+static MJS_DYNAMIC_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:\b(?:eval|(?:new\s+)?Function)\s*\(|\[['"`]eval['"`]\]\s*\(|\bvm\.(?:runInNewContext|runInThisContext|runInContext|compileFunction)\s*\(|['"`](?:node:)?vm['"`]|\.constructor\s*\([^)]*\)\s*\()"#,
+    )
+    .expect("regex")
+});
+static MJS_CHILD_PROCESS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:['"`](?:node:)?child_process['"`]|['"`]node:['"`]\s*\+\s*['"`]child_process['"`]|['"`]child['"`]\s*\+\s*['"`]_process['"`]|\b(?:execSync|spawnSync|execFileSync|child_process)\b)"#,
+    )
+    .expect("regex")
+});
+static MJS_SHELL_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:\b(?:exec|execSync)\s*\(|\bshell\s*:\s*true\b|['"`]node:['"`]\s*\+\s*['"`]child_process['"`]|['"`]child['"`]\s*\+\s*['"`]_process['"`])"#)
+        .expect("regex")
+});
+static MJS_PROCESS_ENV_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:\bprocess\.env\b|\bprocess\s*\[\s*['"`]env['"`]\s*\]|\{[^}]*\benv\b[^}]*\}\s*=\s*process\b|import\s*\{[^}]*\benv\b[^}]*\}\s*from\s*['"`](?:node:)?process['"`])"#)
+        .expect("regex")
+});
 static MJS_NETWORK_SINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:fetch\s*\(|(?:https?|net|tls)\.(?:request|get|connect)\s*\(|new\s+WebSocket\s*\(|XMLHttpRequest\b|axios\.)").expect("regex")
+    Regex::new(
+        r#"(?:\b(?:fetch\s*\(|(?:https?|net|tls)\.(?:request|get|connect)\s*\(|new\s+WebSocket\s*\(|XMLHttpRequest\b|axios\.)|['"`](?:node:)?(?:https?|net|tls|dgram)['"`])"#,
+    )
+    .expect("regex")
 });
 
 /// Runs all text-level analyzers on a single UTF-8 file.
@@ -152,7 +172,7 @@ pub fn contains_sensitive_content(rel_path: &str, text: &str) -> bool {
 }
 
 pub fn line_number(text: &str, byte_offset: usize) -> usize {
-    text[..byte_offset.min(text.len())].bytes().filter(|&b| b == b'\n').count() + 1
+    text.as_bytes()[..byte_offset.min(text.len())].iter().filter(|&&b| b == b'\n').count() + 1
 }
 
 fn looks_like_placeholder(value: &str) -> bool {
@@ -265,10 +285,22 @@ fn looks_like_python_code(text: &str) -> bool {
 
 fn collect_python_aliases(text: &str) -> HashMap<String, String> {
     let mut aliases = HashMap::new();
-    for cap in PY_IMPORT_RE.captures_iter(text) {
-        let module = cap[1].to_owned();
-        let bound = cap.get(2).map_or_else(|| module.clone(), |m| m.as_str().to_owned());
-        aliases.insert(bound, module);
+    for cap in PY_IMPORT_LINE_RE.captures_iter(text) {
+        for item in cap[1].split(',') {
+            let cleaned = item.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            if let Some((module, alias)) = cleaned.split_once(" as ") {
+                let module = module.trim();
+                let alias = alias.trim();
+                if !module.is_empty() && !alias.is_empty() {
+                    aliases.insert(alias.to_owned(), module.to_owned());
+                }
+            } else {
+                aliases.insert(cleaned.to_owned(), cleaned.to_owned());
+            }
+        }
     }
     for cap in PY_FROM_IMPORT_RE.captures_iter(text) {
         let module = &cap[1];
@@ -304,7 +336,7 @@ fn extract_call_args(text: &str, open_paren_byte: usize) -> &str {
     let mut depth = 0usize;
     let mut in_quote: Option<u8> = None;
     let mut i = open_paren_byte;
-    let limit = (open_paren_byte + 4096).min(bytes.len());
+    let limit = text.floor_char_boundary((open_paren_byte + 4096).min(bytes.len()));
     while i < limit {
         let b = bytes[i];
         if let Some(q) = in_quote {
@@ -333,16 +365,63 @@ fn extract_call_args(text: &str, open_paren_byte: usize) -> &str {
     &text[open_paren_byte + 1..limit]
 }
 
+/// Checks whether a Python call's argument list passes `shell=<non-False>` or `**kwargs` outside quoted strings.
 fn python_call_shell_may_be_true(args: &str) -> bool {
-    if args.contains("**") {
-        return true;
-    }
-    if let Some(idx) = args.find("shell") {
-        let after = args[idx + 5..].trim_start();
-        if let Some(val_part) = after.strip_prefix('=') {
-            let val = val_part.trim_start().split([',', ')']).next().unwrap_or("").trim();
-            return val != "False";
+    let bytes = args.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
         }
+        match b {
+            b'\'' | b'"' => {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            if bytes[i..].starts_with(b"**") {
+                return true;
+            }
+            if bytes[i..].starts_with(b"shell") {
+                let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let after = &args[i + 5..];
+                let after_ws = after.trim_start();
+                if prev_ok
+                    && let Some(val_part) = after_ws.strip_prefix('=')
+                    && !val_part.starts_with('=')
+                {
+                    let val = val_part.trim_start().split([',', ')']).next().unwrap_or("").trim();
+                    if val != "False" {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -485,7 +564,9 @@ fn scan_python(rel_path: &str, text: &str, named_python: bool) -> Vec<SecurityFi
         let open_paren = full_match.end() - 1;
         let args = extract_call_args(&code, open_paren);
 
-        if resolved == "eval" || resolved == "exec" || (resolved == "compile" && python_compile_is_exec(args)) {
+        if matches!(resolved.as_str(), "eval" | "exec" | "builtins.eval" | "builtins.exec")
+            || (matches!(resolved.as_str(), "compile" | "builtins.compile") && python_compile_is_exec(args))
+        {
             findings.push(make_finding("python-dynamic-exec", Some(rel_path), Some(call_line), Some(resolved.clone())));
         } else if resolved == "os.system" || resolved == "os.popen" || (resolved.starts_with("subprocess.") && python_call_shell_may_be_true(args)) {
             findings.push(make_finding("python-shell-exec", Some(rel_path), Some(call_line), Some(resolved.clone())));
@@ -557,7 +638,7 @@ fn scan_python(rel_path: &str, text: &str, named_python: bool) -> Vec<SecurityFi
     findings
 }
 
-/// Strips `//` line comments and `/* ... */` block comments from JS/ESM while preserving newlines.
+/// Strips `//` line comments and `/* ... */` block comments from JS/ESM while preserving newlines and UTF-8 strings.
 fn strip_js_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -566,14 +647,24 @@ fn strip_js_comments(text: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == q {
-                quote = None;
+                if let Some(next_ch) = text[i..].chars().next() {
+                    out.push(next_ch);
+                    i += next_ch.len_utf8();
+                }
+                continue;
             }
-            i += 1;
+            if b == q {
+                quote = None;
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if matches!(b, b'\'' | b'"' | b'`') {
@@ -614,7 +705,14 @@ fn scan_mjs(rel_path: &str, text: &str) -> Vec<SecurityFinding> {
         findings.push(make_finding("mjs-dynamic-exec", Some(rel_path), Some(line_number(&code, m.start())), Some(m.as_str().to_owned())));
     }
     if let Some(m) = MJS_CHILD_PROCESS_RE.find(&code) {
-        findings.push(make_finding("mjs-child-process", Some(rel_path), Some(line_number(&code, m.start())), Some(m.as_str().to_owned())));
+        let severity = if MJS_SHELL_EXEC_RE.is_match(&code) { FindingSeverity::Critical } else { FindingSeverity::High };
+        findings.push(make_finding_with_severity(
+            "mjs-child-process",
+            Some(rel_path),
+            Some(line_number(&code, m.start())),
+            Some(m.as_str().to_owned()),
+            severity,
+        ));
     }
     let network_match = MJS_NETWORK_SINK_RE.find(&code);
     if let Some(env_match) = MJS_PROCESS_ENV_RE.find(&code)
@@ -652,12 +750,18 @@ fn split_shell_line(line: &str) -> (&str, Vec<(String, bool)>) {
             in_single = b != b'\'';
         } else if in_double {
             if b == b'\\' {
-                i += 2;
+                i += 1;
+                if let Some(ch) = line[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
                 continue;
             }
             in_double = b != b'"';
         } else if b == b'\\' {
-            i += 2;
+            i += 1;
+            if let Some(ch) = line[i..].chars().next() {
+                i += ch.len_utf8();
+            }
             continue;
         } else if b == b'\'' {
             in_single = true;
@@ -705,24 +809,27 @@ fn shell_code_only(text: &str) -> String {
     lines.join("\n")
 }
 
-/// Detects generalized fork bomb shape: `fn(){ ...|...fn &` without regex backreferences (linear time).
+/// Detects generalized fork bomb shape: `fn(){ ...|...fn &` without regex backreferences (linear time, UTF-8 safe).
 pub fn find_fork_bomb(text: &str) -> Option<(usize, String)> {
-    let bytes = text.as_bytes();
     let mut search_from = 0;
     while let Some(rel_paren) = text[search_from..].find("()") {
         let paren_pos = search_from + rel_paren;
         search_from = paren_pos + 2;
-        // Walk backward for function name (1..=64 non-delimiter chars).
+        // Walk backward on UTF-8 char boundaries for function name (1..=64 bytes of non-delimiter chars).
         let mut name_start = paren_pos;
-        while name_start > 0 {
-            let prev = bytes[name_start - 1];
-            if prev.is_ascii_whitespace() || matches!(prev, b'(' | b')' | b'{' | b'}' | b';' | b'|' | b'&') {
+        let mut too_long = false;
+        for (idx, ch) in text[..paren_pos].char_indices().rev() {
+            if ch.is_ascii_whitespace() || matches!(ch, '(' | ')' | '{' | '}' | ';' | '|' | '&') {
                 break;
             }
-            name_start -= 1;
-            if paren_pos - name_start > 64 {
+            if paren_pos - idx > 64 {
+                too_long = true;
                 break;
             }
+            name_start = idx;
+        }
+        if too_long {
+            continue;
         }
         let fn_name = &text[name_start..paren_pos];
         if fn_name.is_empty() || fn_name.len() > 64 {
@@ -735,7 +842,7 @@ pub fn find_fork_bomb(text: &str) -> Option<(usize, String)> {
             continue;
         }
         let body_start = text.len() - trimmed.len() + 1;
-        let body_limit = (body_start + 2048).min(text.len());
+        let body_limit = text.floor_char_boundary((body_start + 2048).min(text.len()));
         let body_slice = &text[body_start..body_limit];
         let body_end = body_slice.find('}').unwrap_or(body_slice.len());
         let body = &body_slice[..body_end];
@@ -745,7 +852,8 @@ pub fn find_fork_bomb(text: &str) -> Option<(usize, String)> {
                 let target = after_pipe[..amp_pos].trim();
                 if target.len() <= 64 + fn_name.len() && target.ends_with(fn_name) {
                     let match_end = body_start + pipe_pos + 1 + (body[pipe_pos + 1..].len() - after_pipe.len()) + amp_pos + 1;
-                    return Some((name_start, text[name_start..match_end.min(text.len())].to_owned()));
+                    let safe_end = text.floor_char_boundary(match_end.min(text.len()));
+                    return Some((name_start, text[name_start..safe_end].to_owned()));
                 }
             }
         }
@@ -866,7 +974,7 @@ fn in_fenced_shell_block(markdown: &str, target_line: usize) -> bool {
                 in_shell = false;
             } else {
                 in_fence = true;
-                let lang = trimmed.trim_start_matches(['`', '~']).trim().to_ascii_lowercase();
+                let lang = trimmed.trim_start_matches(['`', '~']).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
                 in_shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell");
             }
             continue;

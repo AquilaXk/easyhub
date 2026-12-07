@@ -241,7 +241,7 @@ pub fn render_tool_receipts_with_snapshot(receipts: &[ToolReceipt], max_chars: u
     let mut lines = header.clone();
     lines.extend(receipt_lines.iter().cloned());
     let full = lines.join("\n");
-    if full.len() <= max_chars {
+    if full.chars().count() <= max_chars {
         return (full, receipts.to_vec());
     }
 
@@ -253,7 +253,7 @@ pub fn render_tool_receipts_with_snapshot(receipts: &[ToolReceipt], max_chars: u
         candidate.push(omission.clone());
         candidate.push(line.clone());
         candidate.extend(retained_lines.iter().cloned());
-        if candidate.join("\n").len() > max_chars {
+        if candidate.join("\n").chars().count() > max_chars {
             break;
         }
         retained_lines.insert(0, line.clone());
@@ -263,11 +263,13 @@ pub fn render_tool_receipts_with_snapshot(receipts: &[ToolReceipt], max_chars: u
     out_lines.push(omission);
     out_lines.extend(retained_lines);
     let rendered = out_lines.join("\n");
-    if rendered.len() <= max_chars {
+    if rendered.chars().count() <= max_chars {
         let start = receipts.len().saturating_sub(retained_count);
         (rendered, receipts[start..].to_vec())
+    } else if max_chars <= 4 {
+        (rendered.chars().take(max_chars).collect(), Vec::new())
     } else {
-        let keep = max_chars.saturating_sub(4);
+        let keep = max_chars - 4;
         let truncated: String = rendered.chars().take(keep).collect();
         (format!("{truncated}\n..."), Vec::new())
     }
@@ -361,10 +363,14 @@ mod tests {
             ledger.record(format!("tc-{i}"), "read", ReceiptStatus::Success, &json!({"i": i}), "content", i as u64);
         }
         let (rendered, snapshot) = render_tool_receipts_with_snapshot(ledger.receipts(), 600);
-        assert!(rendered.len() <= 600);
+        assert!(rendered.chars().count() <= 600);
         assert!(rendered.contains(ANTI_AUTOMATION_BIAS_LEDGER_NOTE));
         assert!(rendered.contains("older receipts omitted"));
         assert!(!snapshot.is_empty());
         assert_eq!(snapshot.last().unwrap().id, "r30");
+
+        let (tiny, tiny_snapshot) = render_tool_receipts_with_snapshot(ledger.receipts(), 3);
+        assert!(tiny.chars().count() <= 3);
+        assert!(tiny_snapshot.is_empty());
     }
 }

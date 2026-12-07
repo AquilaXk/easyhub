@@ -160,6 +160,13 @@ pub fn member_has_colon(raw: &str) -> bool {
     raw.contains(':')
 }
 
+/// Detects colons that address NTFS alternate data streams while ignoring a leading Windows drive letter (`C:\...`).
+pub fn member_has_ads_colon(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let tail = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' { &raw[2..] } else { raw };
+    tail.contains(':')
+}
+
 pub fn is_eval_fixture_skill_md(rel_path: &str) -> bool {
     let parts = posix_parts(rel_path);
     parts.contains(&"evals") || parts.contains(&"fixtures")
@@ -240,9 +247,11 @@ pub fn scan_archive_member_metadata(raw_name: &str, normalized: &str, is_symlink
     let mut findings = Vec::new();
     if member_is_absolute(raw_name) {
         findings.push(make_finding("package-absolute-path", Some(normalized), None, Some(raw_name.to_owned())));
-    } else if member_traverses(raw_name) {
+    }
+    if member_traverses(raw_name) {
         findings.push(make_finding("package-path-traversal", Some(normalized), None, Some(raw_name.to_owned())));
-    } else if member_has_colon(raw_name) {
+    }
+    if member_has_ads_colon(raw_name) {
         findings.push(make_finding("package-ads-stream-name", Some(normalized), None, Some(raw_name.to_owned())));
     }
     if is_symlink {

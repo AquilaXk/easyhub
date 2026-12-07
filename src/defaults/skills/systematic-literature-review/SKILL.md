@@ -42,7 +42,7 @@ Query construction rules:
 - For date windows, append `+AND+submittedDate:[YYYYMMDD0000+TO+YYYYMMDD2359]` (URL-encode spaces/brackets cleanly).
 - Keep `max_results` bounded (for example 10-30 per call) and paginate with `start=` only when broader coverage is requested.
 - Extract from each `<entry>` in the returned Atom XML:
-  - bare arXiv `id` (strip `http://arxiv.org/abs/` or `https://arxiv.org/abs/` and version suffix `vN`, e.g. `1706.03762`)
+  - bare arXiv `id` (strip the `arxiv.org/abs/` URL prefix regardless of `http`/`https` scheme and version suffix `vN`, e.g. `1706.03762`)
   - `title` (normalized whitespace)
   - `authors` (all `<author><name>` entries)
   - `abstract` (`<summary>`)
