@@ -22,6 +22,7 @@ pub mod owned;
 pub mod ports;
 pub mod priority;
 mod pty;
+pub mod pty_worker;
 pub mod service;
 pub mod survivors;
 pub mod tasks;

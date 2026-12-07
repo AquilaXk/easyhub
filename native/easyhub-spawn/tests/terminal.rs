@@ -1169,3 +1169,163 @@ async fn a_held_announcement_does_not_hold_back_another_tabs_claims() {
     claiming.join().unwrap();
     rig.tabs.dispose_all();
 }
+
+/// Entrypoint invoked by the detached terminal worker integration test via `spawn_detached`.
+/// No-op in normal test runs when `EASYHUB_TEST_WORKER_SPEC` is absent.
+#[test]
+fn detached_worker_entrypoint() {
+    let Ok(spec) = std::env::var("EASYHUB_TEST_WORKER_SPEC") else {
+        return;
+    };
+    let code = easyhub_spawn::pty_worker::serve_terminal_worker(std::path::Path::new(&spec));
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_terminal_worker_survives_daemon_shutdown_reattaches_and_disposes_under_worktree() {
+    use std::path::PathBuf;
+
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::ShutdownOutcome;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+    use easyhub_spawn::pty_worker::list_live_workers;
+
+    let base = std::env::temp_dir().join(format!("eh-dw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let worker_dir = base.join("w");
+    let worktree = base.join("wt");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let script = format!("EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture", exe.display());
+    let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+
+    let tokens1 = easyhub_rt::testing::tokens();
+    let manager1 = LocalProcessManager::new(tokens1.spawn_io, ProcessConfig::default());
+    let events1 = Arc::new(Events::default());
+    let mut cfg1 = TerminalConfig::new(Arc::clone(&events1) as Arc<dyn TerminalEvents>);
+    cfg1.detached_worker = Some(worker_cfg.clone());
+    let tabs1 = Arc::new(TerminalTabs::new(manager1.clone(), cfg1));
+
+    let profile = SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() };
+    let req = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile), cols: Some(80), rows: Some(24) };
+    let attached1 = tabs1.ensure(Some("term_survive"), req).await.unwrap();
+    assert_eq!(attached1.id, "term_survive");
+
+    let _ = tabs1.write("term_survive", "echo BEFORE_DAEMON_RESTART\r");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if tabs1.snapshot("term_survive", None).is_some_and(|s| s.text.contains("BEFORE_DAEMON_RESTART")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "BEFORE_DAEMON_RESTART never arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let before_workers = list_live_workers(&worker_cfg);
+    assert_eq!(before_workers.len(), 1);
+    let surviving_pid = before_workers[0].pid;
+
+    // Schedule output while Daemon #1 is shut down and before Daemon #2 starts.
+    let _ = tabs1.write("term_survive", "(sleep 0.3; echo PRINTED_WHILE_DAEMON_DOWN) &\r");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Simulate easyhubd clean shutdown / upgrade: detach without killing detached workers.
+    tabs1.detach_all();
+    let shutdown_outcome = manager1.shutdown().await;
+    assert_ne!(shutdown_outcome, ShutdownOutcome::ConfirmedFailure, "daemon shutdown must not report confirmed failure");
+    drop(tabs1);
+    drop(manager1);
+
+    // Wait while no daemon is running so the surviving shell prints into the worker's ring buffer.
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let during_workers = list_live_workers(&worker_cfg);
+    assert_eq!(during_workers.len(), 1, "detached worker must outlive daemon shutdown");
+    assert_eq!(during_workers[0].pid, surviving_pid, "same PTY shell PID must survive daemon shutdown");
+
+    // Start brand-new Daemon #2 and recover surviving detached workers.
+    let tokens2 = easyhub_rt::testing::tokens();
+    let manager2 = LocalProcessManager::new(tokens2.spawn_io, ProcessConfig::default());
+    let events2 = Arc::new(Events::default());
+    let mut cfg2 = TerminalConfig::new(Arc::clone(&events2) as Arc<dyn TerminalEvents>);
+    cfg2.detached_worker = Some(worker_cfg.clone());
+    let tabs2 = Arc::new(TerminalTabs::new(manager2.clone(), cfg2));
+
+    let recovered = tabs2.recover_detached().await;
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, "term_survive");
+
+    // Verify buffered output printed while daemon was down is replayed on reattach.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if tabs2.snapshot("term_survive", None).is_some_and(|s| s.text.contains("PRINTED_WHILE_DAEMON_DOWN")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "buffered output from downtime was not replayed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Verify bidirectional I/O and resize still work after reattach.
+    tabs2.resize("term_survive", 100, 30, "");
+    let _ = tabs2.write("term_survive", "echo AFTER_REATTACH_OK\r");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if tabs2.snapshot("term_survive", None).is_some_and(|s| s.text.contains("AFTER_REATTACH_OK")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "live input after reattach never echoed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Verify TerminalFolderRelease contract (`dispose_under`) kills the surviving detached worker cleanly.
+    let disposed = tabs2.dispose_under(&worktree.to_string_lossy());
+    assert_eq!(disposed, vec!["term_survive".to_owned()]);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if list_live_workers(&worker_cfg).is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "detached worker was not terminated by dispose_under");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tabs2.dispose_all();
+    let _ = manager2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_agent_needs_input_hook_and_osc_notification_through_terminal_tabs() {
+    let rig = rig("needs-input").await;
+    let req = EnsureRequest {
+        cwd: Some(rig.dir.to_string_lossy().into_owned()),
+        profile: Some(SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() }),
+        cols: Some(80),
+        rows: Some(24),
+    };
+    let attached = rig.tabs.ensure(Some("term_agent_hook"), req).await.unwrap();
+    let id = attached.id.clone();
+
+    // Emit an OSC 9 attention notification from inside the running terminal.
+    let _ = rig.tabs.write(&id, "printf '\\033]9;Agent needs approval\\007'\r");
+    rig.events.wait_for("osc9 needs_input", |log| log.iter().any(|e| matches!(e, Ev::Activity(t, Some(ActivityState::NeedsInput)) if t == &id)));
+    assert_eq!(rig.tabs.activity_snapshot(), vec![(id.clone(), ActivityState::NeedsInput)]);
+
+    // Focusing alone must NOT clear needs_input.
+    rig.tabs.focus(&id, "desktop", true);
+    assert_eq!(rig.tabs.activity_snapshot(), vec![(id.clone(), ActivityState::NeedsInput)]);
+
+    // Sending user input clears needs_input (returning to None on non-integrated /bin/sh).
+    let _ = rig.tabs.write(&id, "echo answered\r");
+    rig.events.wait_for("input clears needs_input", |log| log.iter().filter(|e| matches!(e, Ev::Activity(t, None) if t == &id)).count() >= 1);
+
+    // Explicit hook API sets and clears needs_input directly.
+    rig.tabs.set_needs_input(&id, true);
+    assert_eq!(rig.tabs.activity_snapshot(), vec![(id.clone(), ActivityState::NeedsInput)]);
+    rig.tabs.set_needs_input(&id, false);
+    assert!(rig.tabs.activity_snapshot().is_empty());
+
+    rig.tabs.dispose(&id);
+}

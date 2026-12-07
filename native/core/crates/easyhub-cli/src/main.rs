@@ -67,6 +67,12 @@ enum Command {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(hide = true)]
     Warden,
+    /// Detached interactive terminal worker (`easyhub_spawn::pty_worker`); survives core restarts and upgrades.
+    #[command(hide = true)]
+    TerminalWorker {
+        /// Path to the owner-only JSON launch spec written by the spawning daemon.
+        spec: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -175,6 +181,7 @@ fn main() -> ExitCode {
         Command::Helper(helper) => easyhub_cli::helpers::run(helper),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Warden => easyhub_spawn::warden::serve(),
+        Command::TerminalWorker { spec } => easyhub_spawn::pty_worker::serve_terminal_worker(&spec),
     }
 }
 

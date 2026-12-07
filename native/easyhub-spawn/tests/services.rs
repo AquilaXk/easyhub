@@ -334,7 +334,7 @@ async fn a_claim_on_an_id_without_a_tab_is_published_and_a_dispose_of_it_forgets
 /// A terminal service whose shells get the marker integration: bash and zsh need a directory for their startup files (the core
 /// gives it one, `compose_flip.rs`); without it only PowerShell would report activity.
 fn integrated_service(manager: LocalProcessManager, feeds: Arc<ProcessFeeds>, publisher: Arc<SectionLog>, name: &str) -> Arc<TerminalService> {
-    let config = TerminalServiceConfig { shell_integration_dir: Some(scratch_dir(&format!("{name}-integration"))) };
+    let config = TerminalServiceConfig { shell_integration_dir: Some(scratch_dir(&format!("{name}-integration"))), detached_worker: None };
     TerminalService::new(manager, feeds, publisher, config)
 }
 

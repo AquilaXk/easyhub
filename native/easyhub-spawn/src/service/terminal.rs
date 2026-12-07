@@ -61,6 +61,8 @@ use crate::terminal::TerminalTabs;
 pub struct TerminalServiceConfig {
     /// EasyHub's own directory for shell startup files (see [`TerminalConfig`]).
     pub shell_integration_dir: Option<PathBuf>,
+    /// Optional detached worker backend so interactive PTYs survive daemon restarts/upgrades.
+    pub detached_worker: Option<crate::pty_worker::DetachedWorkerConfig>,
 }
 
 /// A change of tab state, queued by the tabs (under their lock) for the section worker.
@@ -229,6 +231,7 @@ impl TerminalService {
         let (changes, queue) = mpsc::unbounded_channel();
         let mut tab_config = TerminalConfig::new(Arc::new(Events { changes: changes.clone() }));
         tab_config.shell_integration_dir = config.shell_integration_dir;
+        tab_config.detached_worker = config.detached_worker;
         // A terminal's feed is made by its spawn, bound to its own output: nothing later makes one for it or for a terminal it replaced.
         let opened = Arc::clone(&feeds);
         tab_config.on_spawn =
@@ -255,6 +258,20 @@ impl TerminalService {
     /// A connection closed: its focus on every tab ends (its size claims lapse with their lease).
     pub fn connection_closed(&self, connection: ConnectionId) {
         self.tabs.connection_closed(&connection_key(connection));
+    }
+
+    /// Reattaches surviving detached terminal workers into this service and publishes updated tab rows.
+    pub async fn recover_detached(&self) -> Vec<crate::terminal::TabEntry> {
+        let recovered = self.tabs.recover_detached().await;
+        if !recovered.is_empty() {
+            let _ = self.changes.send(Change::Tabs);
+        }
+        recovered
+    }
+
+    /// Detaches from every live tab without terminating detached worker subprocesses.
+    pub fn detach_all(&self) {
+        self.tabs.detach_all();
     }
 }
 

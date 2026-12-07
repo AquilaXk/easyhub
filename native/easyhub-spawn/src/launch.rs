@@ -42,6 +42,14 @@ impl Launch {
         }
     }
 
+    pub fn from_argv(program: String, args: Vec<String>) -> Self {
+        Self { program, args, raw_tail: None }
+    }
+
+    pub fn program_and_args(&self) -> (String, Vec<String>) {
+        (self.program.clone(), self.args.clone())
+    }
+
     /// The program to report when it cannot be started.
     pub fn program(&self) -> &str {
         &self.program

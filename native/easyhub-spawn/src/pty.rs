@@ -16,12 +16,21 @@ use crate::contain::Containment;
 use crate::contain::exit_status;
 use crate::launch::Launch;
 
-/// The process a handle stands for: the root of its tree.
+/// Whether a spawned PTY child is tied to the current process's warden/job or detached from it
+/// (for use inside an independent detached terminal worker).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PtyOwnership {
+    Tied,
+    Detached,
+}
+
+/// The process a handle stands for: the root of its tree, or a remote detached terminal worker's PTY root.
 pub(crate) enum Root {
     #[cfg(unix)]
     Child(Child),
     #[cfg(windows)]
     Win(std::sync::Arc<crate::winspawn::WinProcess>),
+    Detached(crate::pty_worker::DetachedRoot),
 }
 
 impl Root {
@@ -31,7 +40,12 @@ impl Root {
             Root::Child(child) => child.id(),
             #[cfg(windows)]
             Root::Win(process) => process.id(),
+            Root::Detached(detached) => detached.pid(),
         }
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        matches!(self, Root::Detached(_))
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -40,13 +54,15 @@ impl Root {
             Root::Child(child) => child.wait().map(exit_status),
             #[cfg(windows)]
             Root::Win(process) => process.wait().map(exit_status),
+            Root::Detached(detached) => detached.wait(),
         }
     }
 
     #[cfg(windows)]
-    pub(crate) fn win_process(&self) -> std::sync::Arc<crate::winspawn::WinProcess> {
+    pub(crate) fn win_process(&self) -> Option<std::sync::Arc<crate::winspawn::WinProcess>> {
         match self {
-            Root::Win(process) => process.clone(),
+            Root::Win(process) => Some(process.clone()),
+            Root::Detached(_) => None,
         }
     }
 
@@ -73,6 +89,9 @@ impl Root {
 
     #[cfg(unix)]
     pub(crate) fn wait_without_reaping(&self) -> bool {
+        if matches!(self, Root::Detached(_)) {
+            return false;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         loop {
             // SAFETY: `siginfo_t` is a C POD struct where all-zero bits are valid.
@@ -90,6 +109,50 @@ impl Root {
     }
 }
 
+pub(crate) enum Pty {
+    #[cfg(windows)]
+    Direct(windows::DirectPty),
+    #[cfg(unix)]
+    Direct(unix::DirectPty),
+    Detached(crate::pty_worker::DetachedPty),
+}
+
+impl Pty {
+    pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
+        match self {
+            Self::Direct(pty) => pty.resize(size),
+            Self::Detached(detached) => detached.resize(size),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        match self {
+            Self::Direct(pty) => pty.close(),
+            Self::Detached(detached) => detached.detach(),
+        }
+    }
+
+    pub(crate) fn kill_detached(&self) -> bool {
+        match self {
+            Self::Direct(_) => false,
+            Self::Detached(detached) => {
+                detached.kill();
+                true
+            }
+        }
+    }
+
+    pub(crate) fn detach_detached(&self) -> bool {
+        match self {
+            Self::Direct(_) => false,
+            Self::Detached(detached) => {
+                detached.detach();
+                true
+            }
+        }
+    }
+}
+
 pub(crate) struct PtyParts {
     pub root: Root,
     pub pty: Pty,
@@ -97,15 +160,21 @@ pub(crate) struct PtyParts {
     pub writer: Box<dyn Write + Send>,
 }
 
-#[cfg(windows)]
-pub(crate) use windows::Pty;
-#[cfg(windows)]
-pub(crate) use windows::spawn;
+pub(crate) fn spawn(
+    launch: &Launch,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    size: PtySize,
+    containment: &Containment,
+    abandoned: &(dyn Fn() -> bool + Sync),
+) -> io::Result<PtyParts> {
+    spawn_with_ownership(launch, cwd, env, size, containment, abandoned, PtyOwnership::Tied)
+}
 
 #[cfg(unix)]
-pub(crate) use unix::Pty;
-#[cfg(unix)]
-pub(crate) use unix::spawn;
+pub(crate) use unix::spawn_with_ownership;
+#[cfg(windows)]
+pub(crate) use windows::spawn_with_ownership;
 
 #[cfg(windows)]
 mod windows {
@@ -127,16 +196,16 @@ mod windows {
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
     /// The pseudo-console. Closing it ends the output stream once the host has flushed.
-    pub(crate) struct Pty {
+    pub(crate) struct DirectPty {
         console: Mutex<Option<HPCON>>,
     }
 
     // SAFETY: `HPCON` is an opaque Win32 pseudo-console handle guarded by `Mutex`.
-    unsafe impl Send for Pty {}
+    unsafe impl Send for DirectPty {}
     // SAFETY: Every operation on `HPCON` acquires `self.console` mutex.
-    unsafe impl Sync for Pty {}
+    unsafe impl Sync for DirectPty {}
 
-    impl Pty {
+    impl DirectPty {
         fn console(&self) -> MutexGuard<'_, Option<HPCON>> {
             self.console.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -167,7 +236,7 @@ mod windows {
         }
     }
 
-    impl Drop for Pty {
+    impl Drop for DirectPty {
         fn drop(&mut self) {
             self.close();
         }
@@ -187,15 +256,16 @@ mod windows {
         Ok((read, write))
     }
 
-    pub(crate) fn spawn(
+    pub(crate) fn spawn_with_ownership(
         launch: &Launch,
         cwd: &Path,
         env: &[(OsString, OsString)],
         size: PtySize,
         containment: &Containment,
         abandoned: &(dyn Fn() -> bool + Sync),
+        _ownership: PtyOwnership,
     ) -> io::Result<PtyParts> {
-        // SAFETY: Each Win32 pipe and ConPTY handle created here is either closed on error or transferred into an RAII owner (`Pty`, `File`).
+        // SAFETY: Each Win32 pipe and ConPTY handle created here is either closed on error or transferred into an RAII owner (`DirectPty`, `File`).
         unsafe {
             let (in_read, in_write) = pipe()?;
             let (out_read, out_write) = match pipe() {
@@ -216,7 +286,7 @@ mod windows {
                 CloseHandle(out_read);
                 return Err(io::Error::from_raw_os_error(hr & 0xffff));
             }
-            let pty = Pty { console: Mutex::new(Some(console)) };
+            let pty = Pty::Direct(DirectPty { console: Mutex::new(Some(console)) });
             let reader = File::from_raw_handle(out_read as RawHandle);
             let writer = File::from_raw_handle(in_write as RawHandle);
 
@@ -254,11 +324,11 @@ mod unix {
     use super::*;
 
     /// The master side of a pseudo-terminal.
-    pub(crate) struct Pty {
+    pub(crate) struct DirectPty {
         master: OwnedFd,
     }
 
-    impl Pty {
+    impl DirectPty {
         pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
             let ws = winsize(size);
             // SAFETY: `self.master` is a live PTY master FD and `&ws` points to an initialized `libc::winsize` for `TIOCSWINSZ`.
@@ -276,13 +346,14 @@ mod unix {
         libc::winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: 0, ws_ypixel: 0 }
     }
 
-    pub(crate) fn spawn(
+    pub(crate) fn spawn_with_ownership(
         launch: &Launch,
         cwd: &Path,
         env: &[(OsString, OsString)],
         size: PtySize,
         containment: &Containment,
         _abandoned: &(dyn Fn() -> bool + Sync),
+        ownership: PtyOwnership,
     ) -> io::Result<PtyParts> {
         let (mut master, mut slave) = (-1, -1);
         // Apple's openpty takes `*mut` for termios and winsize, Linux's `*const`; `*mut` coerces to both.
@@ -303,9 +374,19 @@ mod unix {
         cmd.stderr(Stdio::from(slave));
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
-            cmd.pre_exec(|| {
-                // A session of its own, which the warden ends with the core.
-                crate::warden::enter_session()?;
+            cmd.pre_exec(move || {
+                match ownership {
+                    PtyOwnership::Tied => {
+                        // A session of its own, which the warden ends with the core.
+                        crate::warden::enter_session()?;
+                    }
+                    PtyOwnership::Detached => {
+                        // A standalone session outside the parent daemon's warden.
+                        if libc::setsid() < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                }
                 if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -318,6 +399,6 @@ mod unix {
         containment.adopt(child.id());
         let reader = File::from(master.try_clone()?);
         let writer = File::from(master.try_clone()?);
-        Ok(PtyParts { root: Root::Child(child), pty: Pty { master }, reader: Box::new(reader), writer: Box::new(writer) })
+        Ok(PtyParts { root: Root::Child(child), pty: Pty::Direct(DirectPty { master }), reader: Box::new(reader), writer: Box::new(writer) })
     }
 }

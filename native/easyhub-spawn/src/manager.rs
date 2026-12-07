@@ -107,6 +107,15 @@ pub trait OutputFilter: Send {
 /// tab's "[process exited …]" line).
 pub type ExitHook = Box<dyn FnOnce(&ProcessExit) -> Vec<u8> + Send>;
 
+/// How a PTY process connects to an external detached terminal worker (`crate::pty_worker`).
+#[derive(Clone, Debug)]
+pub enum DetachedWorkerMode {
+    /// Reattach to an existing live worker for this handle, or spawn a new detached worker.
+    Ensure(crate::pty_worker::DetachedWorkerConfig),
+    /// Reattach only to an already-running detached worker (fails if not running).
+    AttachOnly(crate::pty_worker::DetachedWorkerConfig),
+}
+
 /// What a spawn needs beyond the domain request.
 #[derive(Default)]
 pub struct SpawnOptions {
@@ -120,6 +129,8 @@ pub struct SpawnOptions {
     /// A terminal tab's exit, raised when node-pty raised it (see [`NodePtyExit`]) instead of after [`ProcessConfig::output_drain`].
     /// Only a Windows pseudo-console process uses it.
     pub node_pty_exit: Option<NodePtyExit>,
+    /// When set on a PTY spawn, routes the PTY through an external detached worker that survives daemon shutdown/upgrade.
+    pub detached_worker: Option<DetachedWorkerMode>,
     /// The process is the framed scripted shell (`crate::scripted::in_place_of`): its output reaches the feed one whole scripted frame per output ([`frame_loop`]).
     #[cfg(feature = "scripted-shell")]
     pub scripted_frames: bool,
@@ -446,7 +457,10 @@ impl Proc {
         {
             life.group_killed = true;
         }
-        self.containment.kill();
+        let handled_detached = self.pty.as_ref().is_some_and(|pty| if reason == KillReason::OwnerClosed { pty.detach_detached() } else { pty.kill_detached() });
+        if !handled_detached {
+            self.containment.kill();
+        }
         drop(life);
         drop(gate);
         #[cfg(feature = "core-test")]
@@ -465,7 +479,10 @@ impl Proc {
             return Err(ProcessError::AlreadyExited);
         }
         life.killed.get_or_insert(reason);
-        self.containment.terminate();
+        let handled_detached = self.pty.as_ref().is_some_and(|pty| if reason == KillReason::OwnerClosed { pty.detach_detached() } else { pty.kill_detached() });
+        if !handled_detached {
+            self.containment.terminate();
+        }
         Ok(())
     }
 
@@ -494,6 +511,10 @@ impl Proc {
     }
 
     fn request_shutdown(&self) {
+        if self.pty.as_ref().is_some_and(Pty::detach_detached) {
+            self.feed.release_reader();
+            return;
+        }
         let life = self.life();
         if life.running {
             #[cfg(windows)]
@@ -1256,10 +1277,12 @@ fn launch_process(
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
         _ => None,
     };
-    let (started, mut commit) = start_under_scope(inner, &launch, &request, &env, &containment, scope.as_deref(), gone, abandoned)?;
+    let (started, mut commit) =
+        start_under_scope(inner, &launch, &request, &env, &containment, scope.as_deref(), options.detached_worker.as_ref(), gone, abandoned)?;
 
     let Started { root, pty, readers, writer } = started;
     let pid = root.pid();
+    let detached_root = root.is_detached();
     let feed = Feed::new(options.ring_bytes.unwrap_or(inner.config.ring_bytes));
     if options.replays_after_exit {
         feed.replay_after_exit();
@@ -1284,9 +1307,9 @@ fn launch_process(
             #[cfg(unix)]
             group_killed: false,
             #[cfg(unix)]
-            group_pinned: cfg!(any(target_os = "linux", target_os = "macos")),
+            group_pinned: !detached_root && cfg!(any(target_os = "linux", target_os = "macos")),
             #[cfg(windows)]
-            win_root: Some(root.win_process()),
+            win_root: root.win_process(),
             finalized: false,
         }),
         exit: OnceLock::new(),
@@ -1369,6 +1392,7 @@ fn start_under_scope<'a>(
     env: &[(std::ffi::OsString, std::ffi::OsString)],
     containment: &Containment,
     scope: Option<&'a dyn LaunchAuthority>,
+    detached_worker: Option<&DetachedWorkerMode>,
     gone: &CancellationToken,
     abandoned: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Started, Option<Box<dyn LaunchCommit + 'a>>), ProcessError> {
@@ -1385,12 +1409,21 @@ fn start_under_scope<'a>(
             return Err(ProcessError::Revoked);
         }
         let result = match request.pty {
-            Some(size) => pty::spawn(launch, request.cwd.as_path(), env, size, containment, abandoned).map(|parts| Started {
-                root: parts.root,
-                pty: Some(parts.pty),
-                readers: vec![(OutputStream::Pty, parts.reader)],
-                writer: Some(parts.writer),
-            }),
+            Some(size) => {
+                let parts = match detached_worker {
+                    Some(DetachedWorkerMode::Ensure(config)) => {
+                        crate::pty_worker::spawn_or_attach_detached(config, request.handle.as_str(), launch, request.cwd.as_path(), env, size)
+                    }
+                    Some(DetachedWorkerMode::AttachOnly(config)) => crate::pty_worker::attach_detached(config, request.handle.as_str()).map(|(_, parts)| parts),
+                    None => pty::spawn(launch, request.cwd.as_path(), env, size, containment, abandoned),
+                };
+                parts.map(|parts| Started {
+                    root: parts.root,
+                    pty: Some(parts.pty),
+                    readers: vec![(OutputStream::Pty, parts.reader)],
+                    writer: Some(parts.writer),
+                })
+            }
             None => start_piped(launch, request, env, containment, abandoned),
         };
         match result.map_err(|error| spawn_error(launch.program(), &error)) {
@@ -1855,7 +1888,7 @@ impl LocalProcessManager {
     /// Returns the hung-up process itself: its later kill ends that process's tree, never another process the handle names by then.
     pub fn hang_up(&self, handle: &ProcessHandle) -> Result<HungUp, ProcessError> {
         let proc = self.inner.lookup(handle)?;
-        if proc.pty.is_none() {
+        if !matches!(proc.pty, Some(Pty::Direct(_))) {
             return Err(ProcessError::NotPty);
         }
         // node-pty's kill bounds when it raises the exit (see `NodePtyExit`).

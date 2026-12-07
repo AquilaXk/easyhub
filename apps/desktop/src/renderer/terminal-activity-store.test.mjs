@@ -28,6 +28,8 @@ test('the store mirrors the host snapshot and events; unknown terminals have no 
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(store.getTerminalActivityStates().get('a'), 'running');
   const before = store.getTerminalActivityStates();
+  pushActivity({ id: 'a', state: 'needs_input' });
+  assert.equal(store.getTerminalActivityStates().get('a'), 'needs_input');
   pushActivity({ id: 'a', state: 'finished', completed: { exitCode: 0, durationMs: 1 } });
   assert.notEqual(store.getTerminalActivityStates(), before, 'a new snapshot per change');
   assert.equal(store.getTerminalActivityStates().get('a'), 'finished');

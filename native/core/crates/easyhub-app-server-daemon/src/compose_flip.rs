@@ -3069,7 +3069,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         b.local_processes.clone(),
         process_feeds.clone(),
         pre.state.publisher.clone(),
-        easyhub_spawn::service::TerminalServiceConfig { shell_integration_dir: Some(b.user_data_dir.join("shell-integration")) }, // `join(userDataPath, 'shell-integration')`, desktop-operations.ts:625
+        easyhub_spawn::service::TerminalServiceConfig { shell_integration_dir: Some(b.user_data_dir.join("shell-integration")), detached_worker: None }, // `join(userDataPath, 'shell-integration')`, desktop-operations.ts:625
     );
     // The one "a folder is going away" hook set: `project/delete` (workspace) and worktree removal run it; the terminals register here (`termDisposeUnder`), the language servers where they are built.
     let folder_releases = easyhub_workspace::release::FolderReleases::new();

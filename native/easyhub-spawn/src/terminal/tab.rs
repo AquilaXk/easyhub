@@ -324,11 +324,13 @@ pub(super) struct TabFilter {
     /// The chunk the last `filter` or `finish` returned, and its markers: applied to the tab when the feed admits it.
     pub(super) text: String,
     pub(super) markers: Vec<Marker>,
+    pub(super) attention: AttentionScanner,
+    pub(super) attention_triggered: bool,
 }
 
 impl TabFilter {
     pub(super) fn new(tab: Arc<Tab>) -> Self {
-        Self { tab, text: String::new(), markers: Vec::new() }
+        Self { tab, text: String::new(), markers: Vec::new(), attention: AttentionScanner::default(), attention_triggered: false }
     }
 
     /// `admitted` with the ticker and the flush dispatch of the held-tail release given (the tests give theirs).
@@ -347,6 +349,11 @@ impl TabFilter {
         let mut changed = false;
         for marker in self.markers.drain(..) {
             let change = state.activity.marker(marker);
+            changed |= change.is_some();
+            self.tab.publish_after_output(&mut state, change);
+        }
+        if std::mem::take(&mut self.attention_triggered) {
+            let change = state.activity.terminal_notification();
             changed |= change.is_some();
             self.tab.publish_after_output(&mut state, change);
         }
@@ -372,6 +379,7 @@ impl OutputFilter for TabFilter {
             Some(scanner) => scanner.scan(&decoded),
             None => (decoded, Vec::new()),
         };
+        self.attention_triggered = self.attention.scan(&text);
         self.text = text;
         self.markers = markers;
         self.text.as_bytes().to_vec()
@@ -385,6 +393,8 @@ impl OutputFilter for TabFilter {
         state.held_gen += 1;
         let mut text = state.scanner.as_mut().map(MarkerScanner::flush).unwrap_or_default();
         text.push_str(&state.decoder.finish());
+        self.attention.reset();
+        self.attention_triggered = false;
         self.text = text;
         self.markers.clear();
         self.text.as_bytes().to_vec()

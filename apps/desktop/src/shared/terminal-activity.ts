@@ -1,6 +1,7 @@
 /** `finished`: a command completed while no view had the tab focused; the
- *  next focus clears it back to `idle`. */
-export type TerminalActivityState = 'idle' | 'running' | 'finished';
+ *  next focus clears it back to `idle`.
+ *  `needs_input`: a CLI/TUI agent inside the terminal is waiting for user input or approval. */
+export type TerminalActivityState = 'idle' | 'running' | 'finished' | 'needs_input';
 
 export interface TerminalActivityEvent {
   id: string;
@@ -15,7 +16,7 @@ export const TERMINAL_ACTIVITY_EVENT = 'terminal-activity';
 export const TERMINAL_FOCUS_LEASE_MS = 30_000;
 export const TERMINAL_FOCUS_RENEW_MS = 10_000;
 
-const STATES = new Set<string>(['idle', 'running', 'finished']);
+const STATES = new Set<string>(['idle', 'running', 'finished', 'needs_input']);
 
 /** Validate one activity event off any transport; null when malformed. */
 export function readTerminalActivityEvent(value: unknown): TerminalActivityEvent | null {

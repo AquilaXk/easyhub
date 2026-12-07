@@ -66,7 +66,9 @@ pub use integration::SpawnProfile;
 pub use integration::plan_shell_integration;
 pub use markers::ActivityState;
 pub use markers::ActivityTracker;
+pub use markers::AttentionScanner;
 pub use markers::FOCUS_LEASE;
+pub use markers::MAX_ATTENTION_PENDING_BYTES;
 pub use markers::Marker;
 pub use markers::MarkerScanner;
 pub use markers::Utf8Decoder;
@@ -79,10 +81,13 @@ pub use replay::cursor_epoch;
 pub use tab::PumpPoint;
 
 use crate::feed::Feed;
+use crate::manager::DetachedWorkerMode;
 use crate::manager::ExitHook;
 use crate::manager::LocalProcessManager;
 use crate::manager::NodePtyExit;
 use crate::manager::SpawnOptions;
+pub use crate::pty_worker::DetachedWorkerConfig;
+pub use crate::pty_worker::DetachedWorkerInfo;
 use claims::Claims;
 #[cfg(feature = "lease-clock")]
 use claims::ManualLeaseClock;
@@ -160,6 +165,9 @@ pub struct TerminalConfig {
     pub on_spawn: Option<OnSpawnHook>,
     /// Told of each terminal a disposal ended (by whoever disposed it), once its tab is out of the list and its process is ended.
     pub on_dispose: Option<OnDisposeHook>,
+    /// Optional detached worker backend: when set, interactive PTYs run inside session/job-isolated
+    /// worker subprocesses that survive daemon exit/upgrade and can be reattached.
+    pub detached_worker: Option<DetachedWorkerConfig>,
     /// Tests only: tabs run over pipes, not a PTY (which adds sequences of its own), so the bytes a scripted child writes are
     /// exactly the bytes the replay window holds. See `crate::scripted`.
     #[cfg(feature = "core-test")]
@@ -203,6 +211,7 @@ impl TerminalConfig {
             events,
             on_spawn: None,
             on_dispose: None,
+            detached_worker: None,
             #[cfg(feature = "core-test")]
             piped: false,
             #[cfg(feature = "core-test")]
@@ -778,6 +787,7 @@ impl TerminalTabs {
             on_exit: Some(on_exit),
             // The tab's exit comes when Node's node-pty raised it, on this runtime's clock.
             node_pty_exit: Some(NodePtyExit { runtime: tokio::runtime::Handle::current() }),
+            detached_worker: self.config.detached_worker.clone().map(DetachedWorkerMode::Ensure),
             #[cfg(feature = "scripted-shell")]
             scripted_frames: crate::scripted::in_place_of(&mut spawn),
         };
@@ -928,10 +938,20 @@ impl TerminalTabs {
 
     fn note_input(tab: &Tab, data: &str) {
         let mut state = tab.lock();
-        if state.scanner.is_some() {
+        if state.scanner.is_some() || state.activity.needs_input() {
             let change = state.activity.input(data);
             tab.publish_after_output(&mut state, change);
         }
+    }
+
+    /// Reports or clears CLI/TUI agent attention (`needs_input`) on a running terminal tab.
+    pub fn set_needs_input(&self, id: &str, needs_input: bool) {
+        let Some(tab) = self.running(id) else {
+            return;
+        };
+        let mut state = tab.lock();
+        let change = state.activity.set_needs_input(needs_input);
+        tab.publish(&mut state, change);
     }
 
     /// A view reports its size (`terminal-manager.ts` `resize`). `client` is the connection of a
@@ -1125,6 +1145,160 @@ impl TerminalTabs {
             self.dispose(&tab.id);
         }
         self.table().clear();
+    }
+
+    /// Detaches from every live tab without killing detached terminal workers (used on daemon shutdown/upgrade).
+    /// Non-detached (direct) PTYs still end via `KillReason::OwnerClosed`.
+    pub fn detach_all(&self) {
+        self.disposed.store(true, Ordering::Release);
+        for tab in self.all_tabs() {
+            let _gate = self.claims.gate(&tab.id);
+            let removed = {
+                let mut table = self.table();
+                match table.get(&tab.id) {
+                    Some(Slot::Live(_)) => table.remove(&tab.id),
+                    _ => None,
+                }
+            };
+            let Some(Slot::Live(tab)) = removed else { continue };
+            let terminal = self.terminal_of(&tab);
+            {
+                let mut state = tab.lock();
+                state.paused_by.clear();
+                state.exited = true;
+                if let Some(timer) = state.held_timer.take() {
+                    timer.cancel();
+                }
+                let change = state.activity.exit();
+                tab.publish(&mut state, change);
+                tab.notify_output(&state);
+            }
+            self.claims.forget_held(&tab.id);
+            self.manager.refuse_input(&tab.handle);
+            let _ = self.manager.kill_with(&tab.handle, KillReason::OwnerClosed);
+            if let Some(disposed) = &self.config.on_dispose {
+                disposed(&tab.id, &terminal);
+            }
+        }
+        self.table().clear();
+    }
+
+    /// Discovers surviving detached terminal workers in `config.detached_worker` and reattaches them as live tabs.
+    /// Tabs already tracked in this `TerminalTabs` instance are left untouched.
+    pub async fn recover_detached(&self) -> Vec<TabEntry> {
+        let Some(worker_cfg) = self.config.detached_worker.clone() else {
+            return Vec::new();
+        };
+        if self.is_disposed() {
+            return Vec::new();
+        }
+        let workers = crate::pty_worker::list_live_workers(&worker_cfg);
+        let mut recovered = Vec::new();
+        for info in workers {
+            if !requestable_id(&info.tab_id) {
+                continue;
+            }
+            let guard = match self.claim(&info.tab_id) {
+                Claim::Reattach(_) | Claim::Wait(_) => continue,
+                Claim::Spawn { guard, .. } => guard,
+            };
+            let attached = self.reattach_detached_worker(&info, &worker_cfg).await;
+            match attached {
+                Ok(tab) => {
+                    let entry = TabEntry {
+                        id: tab.id.clone(),
+                        shell: tab.shell.clone(),
+                        running: !tab.lock().exited,
+                        cwd: tab.cwd.clone(),
+                        terminal: self.terminal_of(&tab),
+                        size_owner: self.claims.owner_of(&tab.id),
+                    };
+                    guard.finish(Some(tab));
+                    recovered.push(entry);
+                }
+                Err(_) => {
+                    guard.finish(None);
+                }
+            }
+        }
+        recovered
+    }
+
+    async fn reattach_detached_worker(&self, info: &DetachedWorkerInfo, worker_cfg: &DetachedWorkerConfig) -> Result<Arc<Tab>, TerminalError> {
+        let handle = ProcessHandle::from(info.tab_id.as_str());
+        self.wait_gone(&handle).await;
+        if self.is_disposed() {
+            return Err(TerminalError::Disposed);
+        }
+        let cwd = AbsPath::new(PathBuf::from(&info.cwd)).ok_or(TerminalError::InvalidCwd)?;
+        let cols = clamp_size(u32::from(info.cols), DEFAULT_COLS, 500);
+        let rows = clamp_size(u32::from(info.rows), DEFAULT_ROWS, 200);
+        let start = self.start_cursor(&info.tab_id, None);
+        let seq = self.created.fetch_add(1, Ordering::AcqRel) + 1;
+        let tab = Arc::new(Tab {
+            id: info.tab_id.clone(),
+            seq,
+            incarnation: self.spawned.fetch_add(1, Ordering::AcqRel) + 1,
+            handle: handle.clone(),
+            output: std::sync::OnceLock::new(),
+            shell: info.shell.clone(),
+            cwd: (!info.cwd.is_empty()).then(|| info.cwd.clone()),
+            state: Mutex::new(TabState {
+                buffer: ReplayBuffer::new(self.config.replay_limit, start),
+                input_mode: TerminalInputModeTracker::new(),
+                scanner: Some(MarkerScanner::default()),
+                decoder: Utf8Decoder::default(),
+                activity: ActivityTracker::new(false),
+                exited: false,
+                paused_by: BTreeSet::new(),
+                size: (cols, rows),
+                emitted: 0,
+                order: None,
+                held_gen: 0,
+                held_timer: None,
+                flushing: false,
+            }),
+            pty_gate: Mutex::new(()),
+            flushed: Condvar::new(),
+            output_tx: watch::channel((start, false)).0,
+            events: Arc::clone(&self.config.events),
+            manager: self.manager.clone(),
+        });
+        let spawn = SpawnRequest {
+            handle: handle.clone(),
+            command: CommandSpec::Argv { program: info.shell.clone(), args: Vec::new() },
+            cwd,
+            env: EnvSpec { inherit: false, set: Vec::new(), remove: Vec::new() },
+            pty: Some(PtySize { cols, rows }),
+            stdin_piped: true,
+            output: OutputMode::Merged,
+            owner: ProcessOwner::TerminalTab { tab_id: TerminalTabId::from(info.tab_id.as_str()) },
+            time_limit: None,
+            no_child_processes: false,
+        };
+        let on_exit: ExitHook = {
+            let tab = Arc::clone(&tab);
+            Box::new(move |exit| tab.exited(exit))
+        };
+        let options = SpawnOptions {
+            ring_bytes: Some(self.config.replay_limit),
+            replays_after_exit: true,
+            filter: Some(Box::new(TabFilter::new(Arc::clone(&tab)))),
+            on_exit: Some(on_exit),
+            node_pty_exit: Some(NodePtyExit { runtime: tokio::runtime::Handle::current() }),
+            detached_worker: Some(DetachedWorkerMode::AttachOnly(worker_cfg.clone())),
+            #[cfg(feature = "scripted-shell")]
+            scripted_frames: false,
+        };
+        let (_, output) = self.manager.spawn_with_output(spawn, options).await.map_err(TerminalError::Process)?;
+        if tab.output.set(Arc::clone(&output)).is_err() {
+            unreachable!("a recovered tab's output is set by its own attach only");
+        }
+        if let Some(spawned) = &self.config.on_spawn {
+            let weak = Arc::downgrade(&tab);
+            spawned(SpawnedTerminal { id: &info.tab_id, terminal: self.terminal_of(&tab), output, order: Box::new(move || Tab::relay_order(&weak)) });
+        }
+        Ok(tab)
     }
 }
 
