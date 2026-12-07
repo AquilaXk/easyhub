@@ -300,7 +300,7 @@ pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result
     Ok(())
 }
 
-/// Validates that an untrimmed WebSocket URL parses as `ws://` or `wss://` with a host and no whitespace/control chars.
+/// Validates that an untrimmed WebSocket URL uses the `ws` or `wss` scheme with a host and no whitespace/control chars.
 pub(crate) fn validate_ws_url(url: &str) -> bool {
     if url.is_empty() || url.chars().any(char::is_whitespace) || has_control_chars(url) {
         return false;
