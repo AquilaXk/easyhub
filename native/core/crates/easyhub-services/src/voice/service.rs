@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::pipeline::VoicePipeline;
 use super::prompt::{PromptContext, build_prompt_hint};
 use super::setup::{ProgressHint, VoiceSetup};
-use crate::lane::{io_on_lane, on_lane};
+use crate::lane::{in_lane, io_in_lane};
 
 const MAX_PAYLOAD_CHARS: usize = 40_000_000;
 
@@ -74,16 +74,14 @@ pub(crate) fn node_base64(data: &str) -> Vec<u8> {
     engine.decode(symbols).unwrap_or_default()
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_recording(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+fn write_recording<P: easyhub_fsio::WriteProof>(lane: &P, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    easyhub_fsio::write(lane, path, bytes)
 }
 
 /// Removes the recording and the wav converted from it.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn remove_recording(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("wav"));
+fn remove_recording<P: easyhub_fsio::WriteProof>(lane: &P, path: &std::path::Path) {
+    let _ = easyhub_fsio::remove_file(lane, path);
+    let _ = easyhub_fsio::remove_file(lane, path.with_extension("wav"));
 }
 
 pub(crate) fn audio_extension(mime: &str) -> &'static str {
@@ -292,7 +290,7 @@ impl VoiceService {
         let path = std::env::temp_dir().join(format!("easyhub-dictation-{}-{}.{}", std::process::id(), uuid::Uuid::new_v4().simple(), audio_extension(mime)));
         let lane = self.pipeline.lane();
         let target = path.clone();
-        io_on_lane(lane, move || write_recording(&target, &bytes)).await.map_err(|e| voice_error(e.to_string()))?;
+        io_in_lane(lane, move |lane| write_recording(lane, &target, &bytes)).await.map_err(|e| voice_error(e.to_string()))?;
         let mut prompt_context = match thread_id.filter(|id| !id.trim().is_empty()) {
             Some(id) => self.prompt_source.prompt_context(&ThreadId(id.to_owned())).await,
             None => PromptContext::default(),
@@ -313,7 +311,7 @@ impl VoiceService {
             Ok(()) => self.pipeline.transcribe_with_prompt(&path, Some(&attachment), prompt.as_deref(), cancel).await.map_err(|e| voice_error(e.0)),
             Err(error) => Err(error),
         };
-        let _ = on_lane(lane, move || remove_recording(&path)).await;
+        let _ = in_lane(lane, move |lane| remove_recording(lane, &path)).await;
         drop(_forget);
         let text = result?;
         self.require_dictation_enabled(generation)?;

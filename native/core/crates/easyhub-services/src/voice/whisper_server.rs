@@ -32,7 +32,7 @@ use super::pipeline::{AudioTools, ServerContract, VoiceError, WhisperEngine};
 use super::whisper_owner::{
     PidMeta, clear_pid_file, listener_owned, pid_file, port_from_env, raise_priority, read_pid_file, reclaim_stale, select_port, write_pid_file,
 };
-use crate::lane::io_on_lane;
+use crate::lane::io_in_lane;
 use crate::local_provider::server_process::{Launcher, LogSink, RunningProcess, SystemLauncher};
 use crate::tidy::process::{Processes, RunOptions};
 
@@ -147,7 +147,7 @@ impl WhisperEngine for WhisperServer {
 impl WhisperServer {
     async fn post_inference(&self, host: &str, port: u16, wav: &Path, language: Option<&str>, prompt: Option<&str>) -> Result<String, VoiceError> {
         let path = wav.to_owned();
-        let data = io_on_lane(self.processes.durability(), move || read_wav(&path)).await.map_err(|e| VoiceError(e.to_string()))?;
+        let data = io_in_lane(self.processes.durability(), move |lane| read_wav(lane, &path)).await.map_err(|e| VoiceError(e.to_string()))?;
         let name = wav.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         post_wav(host, port, &name, &data, language, prompt).await
     }
@@ -239,9 +239,8 @@ async fn warm_up(
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_wav(path: &Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
+fn read_wav<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> std::io::Result<Vec<u8>> {
+    easyhub_fsio::read(lane, path)
 }
 
 /// `file`, `response_format=verbose_json`, optional `language`, and optional `prompt`.

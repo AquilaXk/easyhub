@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::runtime::has_data;
 use super::setup::{Missing, VoiceInstaller};
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::model_install::{DownloadError, Progress, ProgressSink, Spec, download_once, run_on_lane, sha256_file};
 use crate::tidy::extract::extract_zip;
 
@@ -65,9 +65,8 @@ fn env_var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 /// The `N` of every `<prefix>N<suffix>` file name in `dir` (a missing or unreadable directory has none).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn cublas_majors(dir: &Path, pattern: &regex::Regex, found: &mut BTreeSet<u64>) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+fn cublas_majors<P: easyhub_fsio::ReadProof>(proof: &P, dir: &Path, pattern: &regex::Regex, found: &mut BTreeSet<u64>) {
+    let Ok(read) = easyhub_fsio::read_dir(proof, dir) else { return };
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(major) = pattern.captures(&name).and_then(|c| c[1].parse::<u64>().ok()) {
@@ -79,8 +78,7 @@ fn cublas_majors(dir: &Path, pattern: &regex::Regex, found: &mut BTreeSet<u64>) 
 /// The CUDA majors with a cuBLAS library in a standard toolkit location or `CUDA_PATH*`, and a
 /// driver that ships `nvidia-smi.exe` or `nvml.dll` into `System32` (Windows only). macOS uses
 /// Metal: neither. Blocking: the body of a durability-lane job.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn detect_variant_env(vars: &[(String, String)]) -> VariantEnv {
+pub fn detect_variant_env<P: easyhub_fsio::ReadProof>(proof: &P, vars: &[(String, String)]) -> VariantEnv {
     static WINDOWS_DLL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^cublas64_([0-9]+)\.dll$").expect("static pattern"));
     static LINUX_SO: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^libcublas\.so\.([0-9]+)$").expect("static pattern"));
     static TOOLKIT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^v[0-9]+\.[0-9]+").expect("static pattern"));
@@ -101,7 +99,7 @@ pub fn detect_variant_env(vars: &[(String, String)]) -> VariantEnv {
         }
         for root in roots {
             let standard = Path::new(root).join("NVIDIA GPU Computing Toolkit").join("CUDA");
-            let Ok(read) = std::fs::read_dir(&standard) else { continue };
+            let Ok(read) = easyhub_fsio::read_dir(proof, &standard) else { continue };
             for entry in read.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if TOOLKIT.is_match(&name) {
@@ -110,10 +108,11 @@ pub fn detect_variant_env(vars: &[(String, String)]) -> VariantEnv {
             }
         }
         for dir in dirs {
-            cublas_majors(&dir, &WINDOWS_DLL, &mut found);
+            cublas_majors(proof, &dir, &WINDOWS_DLL, &mut found);
         }
-        let driver = env_var(vars, "SystemRoot")
-            .is_some_and(|sys| ["nvidia-smi.exe", "nvml.dll"].iter().any(|file| Path::new(sys).join("System32").join(file).exists()));
+        let driver = env_var(vars, "SystemRoot").is_some_and(|sys| {
+            ["nvidia-smi.exe", "nvml.dll"].iter().any(|file| easyhub_fsio::exists(proof, Path::new(sys).join("System32").join(file)).unwrap_or(false))
+        });
         return VariantEnv { cuda_majors: found, nvidia_driver: driver };
     }
     if cfg!(target_os = "macos") {
@@ -125,7 +124,7 @@ pub fn detect_variant_env(vars: &[(String, String)]) -> VariantEnv {
         dirs.push(Path::new(cuda).join("lib64"));
     }
     for dir in dirs {
-        cublas_majors(&dir, &LINUX_SO, &mut found);
+        cublas_majors(proof, &dir, &LINUX_SO, &mut found);
     }
     VariantEnv { cuda_majors: found, nvidia_driver: false }
 }
@@ -242,42 +241,38 @@ fn download_text(error: DownloadError, url: &str) -> String {
 // ── lane job bodies ───────────────────────────────────────────────────────
 
 /// `rmSync(path, { recursive: true, force: true })`.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn remove_any(path: &Path) {
-    let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+fn remove_any<P: easyhub_fsio::WriteProof>(proof: &P, path: &Path) {
+    let _ = if easyhub_fsio::is_dir(proof, path) { easyhub_fsio::remove_dir_all(proof, path) } else { easyhub_fsio::remove_file(proof, path) };
 }
 
 /// `gcStaleVersions`: everything under `root` that is not the active version, `active-version`
 /// or `manifest.json`, and starts with `prefix` or `staging-`.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn gc_stale_versions(root: &Path, active: &str, prefix: &str) {
-    let Ok(read) = std::fs::read_dir(root) else { return };
+fn gc_stale_versions<P: easyhub_fsio::WriteProof>(proof: &P, root: &Path, active: &str, prefix: &str) {
+    let Ok(read) = easyhub_fsio::read_dir(proof, root) else { return };
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == active || name == "active-version" || name == "manifest.json" {
             continue;
         }
         if name.starts_with(prefix) || name.starts_with("staging-") {
-            remove_any(&root.join(name));
+            remove_any(proof, &root.join(name));
         }
     }
 }
 
 /// `gcStagingPartials`: `.staging-*` files left by a killed install (a plain file removal, so a
 /// directory of that name stays).
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn gc_staging_partials(dir: &Path) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+fn gc_staging_partials<P: easyhub_fsio::WriteProof>(proof: &P, dir: &Path) {
+    let Ok(read) = easyhub_fsio::read_dir(proof, dir) else { return };
     for entry in read.flatten() {
         if entry.file_name().to_string_lossy().starts_with(".staging-") {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = easyhub_fsio::remove_file(proof, entry.path());
         }
     }
 }
 
 /// `gcUnknownModelFiles`: the models directory holds only the filenames the manifest declares.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn gc_unknown_model_files(manifest: &Value, dir: &Path) {
+fn gc_unknown_model_files<P: easyhub_fsio::WriteProof>(proof: &P, manifest: &Value, dir: &Path) {
     let mut keep: BTreeSet<&str> = BTreeSet::new();
     let declared =
         std::iter::once(manifest.get("model")).chain(manifest.get("models").and_then(Value::as_object).map(|m| m.values()).into_iter().flatten().map(Some));
@@ -289,65 +284,60 @@ fn gc_unknown_model_files(manifest: &Value, dir: &Path) {
     if keep.is_empty() {
         return;
     }
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let Ok(read) = easyhub_fsio::read_dir(proof, dir) else { return };
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".bin") && !keep.contains(name.as_str()) && std::fs::remove_file(entry.path()).is_ok() {
+        if name.ends_with(".bin") && !keep.contains(name.as_str()) && easyhub_fsio::remove_file(proof, entry.path()).is_ok() {
             easyhub_rt::node_stderr!("[voice-runtime] removed stale model file {name}");
         }
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn exists(path: &Path) -> bool {
-    path.exists()
+fn exists<P: easyhub_fsio::ReadProof>(proof: &P, path: &Path) -> bool {
+    easyhub_fsio::exists(proof, path).unwrap_or(false)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn make_dir(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)
+fn make_dir<P: easyhub_fsio::WriteProof>(proof: &P, path: &Path) -> io::Result<()> {
+    easyhub_fsio::create_dir_all(proof, path)
 }
 
 /// `chmodSync(path, 0o755)`; no-op on Windows.
 #[cfg(unix)]
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn make_executable(path: &Path) {
+fn make_executable<P: easyhub_fsio::WriteProof>(proof: &P, path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    let _ = easyhub_fsio::set_permissions(proof, path, std::fs::Permissions::from_mode(0o755));
 }
 
 #[cfg(not(unix))]
-fn make_executable(_path: &Path) {}
+fn make_executable<P: easyhub_fsio::WriteProof>(_proof: &P, _path: &Path) {}
 
 /// `chmodExtractedBinariesPosix`: a zip does not reliably carry the executable bit.
-fn chmod_extracted(root: &Path, executable: &str) {
+fn chmod_extracted<P: easyhub_fsio::WriteProof>(proof: &P, root: &Path, executable: &str) {
     let dir = root.join(Path::new(executable).parent().unwrap_or(Path::new("")));
     for path in [root.join(executable), dir.join("whisper-cli"), dir.join("whisper-server"), dir.join("ffmpeg")] {
-        if exists(&path) {
-            make_executable(&path);
+        if exists(proof, &path) {
+            make_executable(proof, &path);
         }
     }
 }
 
 /// `extractGz`: the single compressed file to `dest`, flushed to disk.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a bulk-lane job")]
-fn extract_gz(archive: &Path, dest: &Path) -> io::Result<()> {
-    extract_gz_bounded(archive, dest, MAX_GZ_UNPACKED_BYTES)
+fn extract_gz(proof: &InLane<DurabilityIo>, archive: &Path, dest: &Path) -> io::Result<()> {
+    extract_gz_bounded(proof, archive, dest, MAX_GZ_UNPACKED_BYTES)
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a bulk-lane job")]
-fn extract_gz_bounded(archive: &Path, dest: &Path, max_bytes: u64) -> io::Result<()> {
-    let decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
+fn extract_gz_bounded(proof: &InLane<DurabilityIo>, archive: &Path, dest: &Path, max_bytes: u64) -> io::Result<()> {
+    let decoder = flate2::read::GzDecoder::new(easyhub_fsio::File::open(proof, archive)?);
     let mut limited = decoder.take(max_bytes.saturating_add(1));
-    let mut out = std::fs::File::create(dest)?;
+    let mut out = easyhub_fsio::File::create(proof, dest)?;
     let copied = io::copy(&mut limited, &mut out)?;
     if copied > max_bytes {
         drop(out);
-        let _ = std::fs::remove_file(dest);
+        let _ = easyhub_fsio::remove_file(proof, dest);
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("gzip archive exceeds unpacked size limit ({max_bytes} bytes)")));
     }
     out.flush()?;
-    out.sync_all()
+    out.sync_all(proof)
 }
 
 // ── the install lock ──────────────────────────────────────────────────────
@@ -359,9 +349,8 @@ struct Holder {
 }
 
 /// `_readInstallLockToken`: `<pid>\n<ms>`; none when empty or the pid is not a positive number.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_holder(lock: &Path) -> Option<Holder> {
-    let raw = std::fs::read_to_string(lock).ok()?;
+fn read_holder<P: easyhub_fsio::ReadProof>(proof: &P, lock: &Path) -> Option<Holder> {
+    let raw = easyhub_fsio::read_to_string(proof, lock).ok()?;
     let raw = js_trim(&raw);
     if raw.is_empty() {
         return None;
@@ -374,8 +363,8 @@ fn read_holder(lock: &Path) -> Option<Holder> {
 }
 
 /// `_installLockTokenMatches`.
-fn holder_unchanged(lock: &Path, held: &Holder) -> bool {
-    read_holder(lock).is_some_and(|now| now.pid == held.pid && now.ts.to_bits() == held.ts.to_bits() && now.token == held.token)
+fn holder_unchanged<P: easyhub_fsio::ReadProof>(proof: &P, lock: &Path, held: &Holder) -> bool {
+    read_holder(proof, lock).is_some_and(|now| now.pid == held.pid && now.ts.to_bits() == held.ts.to_bits() && now.token == held.token)
 }
 
 /// `lockAgeMs`: the on-disk timestamp when present, else this waiter's first sighting.
@@ -405,10 +394,9 @@ fn lock_busy(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied) || error.raw_os_error() == Some(if cfg!(windows) { 32 } else { 16 })
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 fn try_lock(proof: &InLane<DurabilityIo>, lock: &Path, pid: u32, now: i64, mut waits: Waits) -> Attempt {
     let reclaim = |waits: &mut Waits| {
-        let _ = std::fs::remove_file(lock);
+        let _ = easyhub_fsio::remove_file(proof, lock);
         *waits = Waits::default();
     };
     match create_new(proof, lock, Access::Inherit, 0o666) {
@@ -419,7 +407,7 @@ fn try_lock(proof: &InLane<DurabilityIo>, lock: &Path, pid: u32, now: i64, mut w
         Err(error) if !lock_busy(&error) => return Attempt::Failed(error.to_string()),
         Err(_) => {}
     }
-    let Some(holder) = read_holder(lock) else {
+    let Some(holder) = read_holder(proof, lock) else {
         reclaim(&mut waits);
         return Attempt::Retry(waits);
     };
@@ -429,7 +417,7 @@ fn try_lock(proof: &InLane<DurabilityIo>, lock: &Path, pid: u32, now: i64, mut w
         if !(holder.ts.is_finite() && holder.ts > 0.0) && waits.same_pid_since == 0 {
             waits.same_pid_since = now;
         }
-        if age > LOCK_MAX_AGE_MS && holder_unchanged(lock, &holder) {
+        if age > LOCK_MAX_AGE_MS && holder_unchanged(proof, lock, &holder) {
             reclaim(&mut waits);
             return Attempt::Retry(waits);
         }
@@ -445,7 +433,7 @@ fn try_lock(proof: &InLane<DurabilityIo>, lock: &Path, pid: u32, now: i64, mut w
     if waits.foreign_since == 0 {
         waits.foreign_since = now;
     }
-    if age > LOCK_MAX_AGE_MS && holder_unchanged(lock, &holder) {
+    if age > LOCK_MAX_AGE_MS && holder_unchanged(proof, lock, &holder) {
         reclaim(&mut waits);
         return Attempt::Retry(waits);
     }
@@ -462,10 +450,9 @@ fn held() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
 
 /// Node's exit handler: unlinks the install locks still held. The daemon calls this on its way
 /// out, where a dropped future or `std::process::exit` would leave them behind.
-#[allow(clippy::disallowed_methods, reason = "process-exit cleanup: no lane is left to run it")]
 pub fn release_held_locks() {
     for path in held().drain(..) {
-        let _ = std::fs::remove_file(path);
+        let _ = easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, path);
     }
 }
 
@@ -498,27 +485,26 @@ impl Drop for Lock {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "a cancelled install cleans up after itself without a lane")]
 fn release_held_locks_of(path: &Path) {
     held().retain(|held| held != path);
-    let _ = std::fs::remove_file(path);
+    let _ = easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, path);
 }
 
 // ── the installer ─────────────────────────────────────────────────────────
 
 /// A blocking body on the durability lane. Takes the lane token, not the installer: a step's
 /// future then holds no borrow of the installer for it.
-async fn fs<R: Send + 'static>(lane: DurabilityIo, work: impl FnOnce() -> R + Send + 'static) -> Result<R, String> {
-    on_lane(lane, work).await.map_err(|e| e.to_string())
+async fn fs<R: Send + 'static>(lane: DurabilityIo, work: impl FnOnce(&InLane<DurabilityIo>) -> R + Send + 'static) -> Result<R, String> {
+    in_lane(lane, work).await.map_err(|e| e.to_string())
 }
 
 /// The published file is there: drop what it superseded. A free fn over owned values, so its future
 /// holds no reference at all.
 async fn ready(lane: DurabilityIo, path: PathBuf, root: PathBuf, active: String, prefix: String) -> Result<bool, String> {
-    fs(lane, move || {
-        let present = has_data(&path);
+    fs(lane, move |proof| {
+        let present = has_data(proof, &path);
         if present {
-            gc_stale_versions(&root, &active, &prefix);
+            gc_stale_versions(proof, &root, &active, &prefix);
         }
         present
     })
@@ -599,7 +585,7 @@ trait Steps {
 impl Steps for ManagedVoiceInstaller {
     async fn mkdir(&self, dir: &Path) -> Result<(), String> {
         let dir = dir.to_owned();
-        fs(self.parts.durability, move || make_dir(&dir)).await?.map_err(|e| e.to_string())
+        fs(self.parts.durability, move |proof| make_dir(proof, &dir)).await?.map_err(|e| e.to_string())
     }
 
     async fn acquire(&self, root: &Path, name: &str) -> Result<Lock, String> {
@@ -625,7 +611,7 @@ impl Steps for ManagedVoiceInstaller {
 
     async fn release(&self, lock: Lock) {
         let path = lock.disarm();
-        let _ = fs(self.parts.durability, move || remove_any(&path)).await;
+        let _ = fs(self.parts.durability, move |proof| remove_any(proof, &path)).await;
     }
 
     /// `downloadFile`: one attempt; the destination is removed on any failure.
@@ -650,7 +636,7 @@ impl Steps for ManagedVoiceInstaller {
             Ok(Err(error)) => Err(download_text(error, url)),
             Err(_) => {
                 let dest = dest.to_owned();
-                let _ = fs(self.parts.durability, move || remove_any(&dest)).await;
+                let _ = fs(self.parts.durability, move |proof| remove_any(proof, &dest)).await;
                 Err("The operation was aborted due to timeout".to_owned())
             }
         }
@@ -694,7 +680,7 @@ impl Steps for ManagedVoiceInstaller {
         let variants = platform.get("variants").and_then(Value::as_array).filter(|v| !v.is_empty());
         let Some(variants) = variants else { return Err(format!("[voice-runtime] manifest for {key} has no variants array")) };
         let vars = self.parts.env_vars.clone();
-        let detected = fs(self.parts.durability, move || detect_variant_env(&vars)).await?;
+        let detected = fs(self.parts.durability, move |proof| detect_variant_env(proof, &vars)).await?;
         let env = &detected;
         let Some(variant) = pick_variant(variants, env) else {
             return Err(no_variant(&key, env));
@@ -737,7 +723,7 @@ impl Steps for ManagedVoiceInstaller {
         let outcome = self.fill_whisper(progress.clone(), variant, key, root, active_name, &staging).await;
         if outcome.is_err() {
             let staging = staging.clone();
-            let _ = fs(self.parts.durability, move || remove_any(&staging)).await;
+            let _ = fs(self.parts.durability, move |proof| remove_any(proof, &staging)).await;
         }
         outcome
     }
@@ -747,9 +733,9 @@ impl Steps for ManagedVoiceInstaller {
         let (root, now) = (root.to_owned(), self.now());
         let staging = root.join(format!("staging-{}-{now}", self.parts.pid));
         let made = staging.clone();
-        fs(self.parts.durability, move || {
-            gc_staging_partials(&root);
-            make_dir(&made)
+        fs(self.parts.durability, move |proof| {
+            gc_staging_partials(proof, &root);
+            make_dir(proof, &made)
         })
         .await?
         .map_err(|e| e.to_string())?;
@@ -776,10 +762,10 @@ impl Steps for ManagedVoiceInstaller {
         self.verify(&archive, sha).await?;
         self.unzip(&archive, staging).await?;
         let (staged, archived, exec) = (staging.to_owned(), archive.clone(), executable.to_owned());
-        let present = fs(self.parts.durability, move || {
-            remove_any(&archived);
-            chmod_extracted(&staged, &exec);
-            exists(&staged.join(&exec))
+        let present = fs(self.parts.durability, move |proof| {
+            remove_any(proof, &archived);
+            chmod_extracted(proof, &staged, &exec);
+            exists(proof, &staged.join(&exec))
         })
         .await?;
         if !present {
@@ -794,7 +780,7 @@ impl Steps for ManagedVoiceInstaller {
             root.join(active_name).display()
         );
         let (root, active) = (root.to_owned(), active_name.to_owned());
-        fs(self.parts.durability, move || gc_stale_versions(&root, &active, "whisper-")).await
+        fs(self.parts.durability, move |proof| gc_stale_versions(proof, &root, &active, "whisper-")).await
     }
 
     /// `processExtras`: supplementary archives whose selected files are lifted into the runtime.
@@ -819,17 +805,17 @@ impl Steps for ManagedVoiceInstaller {
             with_proof!(self, move |proof| -> Result<(), String> {
                 for (from, to) in &files {
                     let (src, dst) = (extract_dir.join(from), staging.join(to));
-                    if !exists(&src) {
+                    if !exists(proof, &src) {
                         return Err(format!("[voice-runtime] extra {tag_owned}: expected file {from} not present after extract"));
                     }
                     if let Some(parent) = dst.parent() {
-                        make_dir(parent).map_err(|e| e.to_string())?;
+                        make_dir(proof, parent).map_err(|e| e.to_string())?;
                     }
                     rename_with_retry(proof, &src, &dst).map_err(|e| e.to_string())?;
                 }
                 // Only the lifted files are kept.
-                remove_any(&extract_dir);
-                remove_any(&archive);
+                remove_any(proof, &extract_dir);
+                remove_any(proof, &archive);
                 Ok(())
             })??;
         }
@@ -858,7 +844,7 @@ impl Steps for ManagedVoiceInstaller {
     async fn matches_or_removed(&self, path: &Path, expected: &str) -> Result<bool, String> {
         let exists = {
             let path = path.to_owned();
-            fs(self.parts.durability, move || exists(&path)).await?
+            fs(self.parts.durability, move |proof| exists(proof, &path)).await?
         };
         if !exists {
             return Ok(false);
@@ -872,22 +858,22 @@ impl Steps for ManagedVoiceInstaller {
             path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
         );
         let path = path.to_owned();
-        fs(self.parts.durability, move || remove_any(&path)).await?;
+        fs(self.parts.durability, move |proof| remove_any(proof, &path)).await?;
         Ok(false)
     }
 
     async fn stage_model(&self, progress: Option<ProgressSink>, model: &Value, dir: &Path, path: &Path) -> Result<(), String> {
         if self.matches_or_removed(path, text(model, "sha256")).await? {
             let (manifest, dir) = (self.parts.manifest.clone(), dir.to_owned());
-            return fs(self.parts.durability, move || gc_unknown_model_files(&manifest, &dir)).await;
+            return fs(self.parts.durability, move |proof| gc_unknown_model_files(proof, &manifest, &dir)).await;
         }
         let (partials, now) = (dir.to_owned(), self.now());
-        fs(self.parts.durability, move || gc_staging_partials(&partials)).await?;
+        fs(self.parts.durability, move |proof| gc_staging_partials(proof, &partials)).await?;
         let staging = dir.join(format!(".staging-{}-{now}-{}", self.parts.pid, text(model, "filename")));
         let outcome = self.fill_model(progress.clone(), model, dir, path, &staging).await;
         if outcome.is_err() {
             let staging = staging.clone();
-            let _ = fs(self.parts.durability, move || remove_any(&staging)).await;
+            let _ = fs(self.parts.durability, move |proof| remove_any(proof, &staging)).await;
         }
         outcome
     }
@@ -899,7 +885,7 @@ impl Steps for ManagedVoiceInstaller {
         let (from, to) = (staging.to_owned(), path.to_owned());
         with_proof!(self, move |proof| rename_with_retry(proof, &from, &to))?.map_err(|e| e.to_string())?;
         let (manifest, dir) = (self.parts.manifest.clone(), dir.to_owned());
-        fs(self.parts.durability, move || gc_unknown_model_files(&manifest, &dir)).await
+        fs(self.parts.durability, move |proof| gc_unknown_model_files(proof, &manifest, &dir)).await
     }
 
     /// `ensureFfmpegRuntime`.
@@ -937,7 +923,7 @@ impl Steps for ManagedVoiceInstaller {
         let outcome = self.fill_ffmpeg(progress.clone(), entry, key, root, active_name, &staging).await;
         if outcome.is_err() {
             let staging = staging.clone();
-            let _ = fs(self.parts.durability, move || remove_any(&staging)).await;
+            let _ = fs(self.parts.durability, move |proof| remove_any(proof, &staging)).await;
         }
         outcome
     }
@@ -964,17 +950,17 @@ impl Steps for ManagedVoiceInstaller {
         match format {
             "gz" => {
                 let (from, to) = (archive.clone(), staged.clone());
-                run_on_lane(self.parts.bulk, move || extract_gz(&from, &to).map_err(|e| e.to_string())).await??;
+                with_proof!(self, move |proof| extract_gz(proof, &from, &to).map_err(|e| e.to_string()))??;
             }
             "zip" => self.unzip(&archive, staging).await?,
             other => return Err(format!("[voice-runtime] ffmpeg manifest format must be \"gz\" or \"zip\", got \"{other}\"")),
         }
         let (archived, check) = (archive, staged.clone());
-        let present = fs(self.parts.durability, move || {
-            remove_any(&archived);
-            let present = exists(&check);
+        let present = fs(self.parts.durability, move |proof| {
+            remove_any(proof, &archived);
+            let present = exists(proof, &check);
             if present {
-                make_executable(&check);
+                make_executable(proof, &check);
             }
             present
         })
@@ -985,7 +971,7 @@ impl Steps for ManagedVoiceInstaller {
         self.publish(staging.to_owned(), root.join(active_name), root.to_owned(), active_name.to_owned()).await?;
         easyhub_rt::node_stderr!("[voice-runtime] {active_name} ready at {}", root.join(active_name).display());
         let (root, active) = (root.to_owned(), active_name.to_owned());
-        fs(self.parts.durability, move || gc_stale_versions(&root, &active, "ffmpeg-")).await
+        fs(self.parts.durability, move |proof| gc_stale_versions(proof, &root, &active, "ffmpeg-")).await
     }
 }
 

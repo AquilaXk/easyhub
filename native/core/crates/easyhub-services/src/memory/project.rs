@@ -7,7 +7,7 @@ use easyhub_js::js_trim;
 use easyhub_rt::DurabilityIo;
 use std::path::{Path, PathBuf};
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 /// A file a crash left NUL-filled holds no data and counts as absent.
 fn holds_no_data(text: &str) -> bool {
@@ -33,11 +33,10 @@ fn lexically_normalized(path: &Path) -> PathBuf {
     out
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs inside the lane job of `resolve_project_id`")]
-fn find_marker_root(start: &Path) -> Option<PathBuf> {
+fn find_marker_root<P: easyhub_fsio::ReadProof>(lane: &P, start: &Path) -> Option<PathBuf> {
     let mut dir = start.to_path_buf();
     loop {
-        if dir.join(".easyhub").join("project.id").try_exists().unwrap_or(false) {
+        if easyhub_fsio::exists(lane, dir.join(".easyhub").join("project.id")).unwrap_or(false) {
             return Some(dir);
         }
         if !dir.pop() {
@@ -48,14 +47,13 @@ fn find_marker_root(start: &Path) -> Option<PathBuf> {
 
 /// The project id declared for `cwd`, or None for COMMON. The ancestor walk and the read are
 /// one job on `lane`. A walk that never ran is an error: it must not file the call under COMMON.
-#[allow(clippy::disallowed_methods, reason = "the whole walk is a lane job")]
 pub async fn resolve_project_id(lane: DurabilityIo, cwd: &Path) -> std::io::Result<Option<String>> {
     // `path.resolve`: a relative path is taken from the current directory before its `..` are folded.
     let absolute = if cwd.is_absolute() { cwd.to_path_buf() } else { std::env::current_dir()?.join(cwd) };
     let cwd = lexically_normalized(&absolute);
-    on_lane(lane, move || {
-        let root = find_marker_root(&cwd)?;
-        let raw = std::fs::read_to_string(root.join(".easyhub").join("project.id")).ok()?;
+    in_lane(lane, move |lane| {
+        let root = find_marker_root(lane, &cwd)?;
+        let raw = easyhub_fsio::read_to_string(lane, root.join(".easyhub").join("project.id")).ok()?;
         let content = if holds_no_data(&raw) { "" } else { js_trim(&raw) };
         (!content.is_empty() && content.to_lowercase() != "common").then(|| content.to_owned())
     })

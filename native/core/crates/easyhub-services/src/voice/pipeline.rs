@@ -16,7 +16,7 @@ use super::language::{detect_device_language, normalize_whisper_language};
 use super::runtime::{RuntimeManifest, VoiceRuntime, VoiceRuntimeInfo, resolve_voice_runtime, voice_runtime_info};
 use super::single_flight::SingleFlight;
 use super::wav::{ONSET_SILENCE_SECONDS, prepend_wav_silence};
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 /// A user-facing failure message (for example "voice runtime not installed …").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,22 +191,19 @@ pub struct VoicePipeline {
 }
 
 /// Size of `path`, `None` when it cannot be read.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn file_size(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.len())
+fn file_size<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Option<u64> {
+    easyhub_fsio::metadata(lane, path).ok().map(|m| m.len())
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn file_exists(path: &Path) -> bool {
-    path.exists()
+fn file_exists<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> bool {
+    easyhub_fsio::exists(lane, path).unwrap_or(false)
 }
 
 /// Prepends the onset silence to the converted WAV in place.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn pad_wav(wav: &Path) -> Result<(), VoiceError> {
-    let bytes = std::fs::read(wav).map_err(|e| VoiceError(e.to_string()))?;
+fn pad_wav<P: easyhub_fsio::WriteProof>(lane: &P, wav: &Path) -> Result<(), VoiceError> {
+    let bytes = easyhub_fsio::read(lane, wav).map_err(|e| VoiceError(e.to_string()))?;
     let padded = prepend_wav_silence(&bytes, ONSET_SILENCE_SECONDS).map_err(|e| VoiceError(format!("{e}: {}", wav.display())))?;
-    std::fs::write(wav, padded).map_err(|e| VoiceError(e.to_string()))
+    easyhub_fsio::write(lane, wav, padded).map_err(|e| VoiceError(e.to_string()))
 }
 
 impl VoicePipeline {
@@ -326,7 +323,7 @@ impl VoicePipeline {
     /// installed.
     pub async fn runtime(&self) -> Result<VoiceRuntime, VoiceError> {
         let (dir, manifest) = (self.data_dir.clone(), self.manifest.clone());
-        on_lane(self.lane, move || resolve_voice_runtime(&dir, &manifest))
+        in_lane(self.lane, move |lane| resolve_voice_runtime(lane, &dir, &manifest))
             .await
             .map_err(|e| VoiceError(format!("the voice runtime state could not be read: {e}")))
     }
@@ -340,7 +337,7 @@ impl VoicePipeline {
     /// [`voice_runtime_info`] for `runtime`, read on the lane.
     pub async fn runtime_info(&self, runtime: &VoiceRuntime) -> VoiceRuntimeInfo {
         let (runtime, manifest) = (runtime.clone(), self.manifest.clone());
-        on_lane(self.lane, move || voice_runtime_info(&runtime, &manifest)).await.unwrap_or_default()
+        in_lane(self.lane, move |lane| voice_runtime_info(lane, &runtime, &manifest)).await.unwrap_or_default()
     }
 
     async fn contract(&self, settings: &VoiceSettings) -> Result<(VoiceRuntime, ServerContract), VoiceError> {
@@ -424,7 +421,9 @@ impl VoicePipeline {
         if max_bytes > 0.0 {
             let path = audio.to_owned();
             // A size check that never ran must not wave an over-limit file through.
-            let size = on_lane(self.lane, move || file_size(&path)).await.map_err(|e| VoiceError(format!("the audio file size could not be checked: {e}")))?;
+            let size = in_lane(self.lane, move |lane| file_size(lane, &path))
+                .await
+                .map_err(|e| VoiceError(format!("the audio file size could not be checked: {e}")))?;
             if size.is_some_and(|size| size as f64 > max_bytes) {
                 return Ok(None);
             }
@@ -486,7 +485,7 @@ impl VoicePipeline {
             let cached = self.wav_by_attachment.lock().unwrap().get(id).cloned();
             if let Some(path) = cached {
                 let probed = path.clone();
-                if on_lane(self.lane, move || file_exists(&probed)).await.unwrap_or(false) {
+                if in_lane(self.lane, move |lane| file_exists(lane, &probed)).await.unwrap_or(false) {
                     return Ok(path);
                 }
                 self.wav_by_attachment.lock().unwrap().remove(id);
@@ -502,7 +501,7 @@ impl VoicePipeline {
             .run(&key, move || async move {
                 tools.convert_to_wav(&ffmpeg, &audio, &converted, sample_rate, channels, threads).await?;
                 let padded = converted.clone();
-                on_lane(lane, move || pad_wav(&padded)).await.map_err(|e| VoiceError(e.to_string()))?
+                in_lane(lane, move |lane| pad_wav(lane, &padded)).await.map_err(|e| VoiceError(e.to_string()))?
             })
             .await?;
         if let Some(run) = run {

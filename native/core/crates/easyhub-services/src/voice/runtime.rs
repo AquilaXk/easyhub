@@ -84,28 +84,26 @@ impl VoiceRuntime {
     }
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a durability-lane job")]
-pub(super) fn has_data(path: &Path) -> bool {
+pub(super) fn has_data<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> bool {
     use std::io::Read;
     // `fileHasData`: false when the file is absent or its first 4096 bytes hold nothing but NUL
     // and whitespace; a file that exists but cannot be read right now still counts as present.
     let mut head = [0u8; 4096];
-    match std::fs::File::open(path).and_then(|mut file| file.read(&mut head)) {
+    match easyhub_fsio::File::open(lane, path).and_then(|mut file| file.read(&mut head)) {
         Ok(read) => !head[..read].iter().all(|byte| matches!(byte, 0 | b' ' | b'\t' | b'\n' | b'\r')),
         Err(error) => !matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn active_name(root: &Path) -> Option<String> {
-    let name = std::fs::read_to_string(root.join("active-version")).ok()?;
+fn active_name<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path) -> Option<String> {
+    let name = easyhub_fsio::read_to_string(lane, root.join("active-version")).ok()?;
     let name = easyhub_js::js_trim(&name);
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-pub fn resolve_voice_runtime(data_dir: &Path, manifest: &RuntimeManifest) -> VoiceRuntime {
+pub fn resolve_voice_runtime<P: easyhub_fsio::ReadProof>(lane: &P, data_dir: &Path, manifest: &RuntimeManifest) -> VoiceRuntime {
     let whisper_root = data_dir.join("voice-runtime");
-    let active = active_name(&whisper_root);
+    let active = active_name(lane, &whisper_root);
     let prefix = format!("whisper-{}-", manifest.version);
     let stale = active.as_deref().is_some_and(|name| !manifest.variants.iter().any(|(id, _)| name.strip_prefix(&prefix) == Some(id.as_str())));
     // The variant is read whatever version the name carries: a runtime an app update left behind
@@ -117,15 +115,15 @@ pub fn resolve_voice_runtime(data_dir: &Path, manifest: &RuntimeManifest) -> Voi
         let version_of = |id: &str| installed.strip_suffix(id)?.strip_suffix('-');
         let executable = &manifest.variants.iter().find(|(id, _)| version_of(id).is_some_and(one_name))?.1;
         let path = whisper_root.join(name).join(executable);
-        has_data(&path).then_some(path)
+        has_data(lane, &path).then_some(path)
     });
-    let model_path = Some(data_dir.join("voice").join("models").join(&manifest.model_filename)).filter(|path| has_data(path));
+    let model_path = Some(data_dir.join("voice").join("models").join(&manifest.model_filename)).filter(|path| has_data(lane, path));
     let ffmpeg_root = data_dir.join("ffmpeg-runtime");
-    let ffmpeg_path = active_name(&ffmpeg_root).and_then(|name| {
+    let ffmpeg_path = active_name(lane, &ffmpeg_root).and_then(|name| {
         let path = ffmpeg_root.join(name).join(manifest.ffmpeg_executable.as_deref()?);
-        has_data(&path).then_some(path)
+        has_data(lane, &path).then_some(path)
     });
-    let server_cmd = whisper_cmd.as_ref().and_then(|cmd| cmd.parent().map(|dir| dir.join(SERVER_NAME))).filter(|path| has_data(path));
+    let server_cmd = whisper_cmd.as_ref().and_then(|cmd| cmd.parent().map(|dir| dir.join(SERVER_NAME))).filter(|path| has_data(lane, path));
     VoiceRuntime {
         installed: whisper_cmd.is_some() && server_cmd.is_some() && model_path.is_some() && ffmpeg_path.is_some(),
         stale,
@@ -154,8 +152,7 @@ pub struct VoiceRuntimeInfo {
 
 /// Describes the resolved files, not the latest manifest: an older installed runtime may still
 /// be in use after an app update.
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-pub fn voice_runtime_info(runtime: &VoiceRuntime, manifest: &RuntimeManifest) -> VoiceRuntimeInfo {
+pub fn voice_runtime_info<P: easyhub_fsio::ReadProof>(lane: &P, runtime: &VoiceRuntime, manifest: &RuntimeManifest) -> VoiceRuntimeInfo {
     static WHISPER: OnceLock<JsRegex> = OnceLock::new();
     static FFMPEG: OnceLock<JsRegex> = OnceLock::new();
     let whisper = WHISPER.get_or_init(|| JsRegex::new_static(r"[\\/]whisper-([^-\\/]+)-([^\\/]+)[\\/]", ""));
@@ -163,7 +160,7 @@ pub fn voice_runtime_info(runtime: &VoiceRuntime, manifest: &RuntimeManifest) ->
     let cmd = runtime.whisper_cmd.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let ffmpeg_path = runtime.ffmpeg_path.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let model_bytes = match &runtime.model_path {
-        Some(path) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        Some(path) => easyhub_fsio::metadata(lane, path).map(|m| m.len()).unwrap_or(0),
         None => manifest.model_size,
     };
     VoiceRuntimeInfo {
@@ -208,16 +205,16 @@ mod tests {
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let runtime = resolve_voice_runtime(dir.path(), &manifest);
+        let runtime = resolve_voice_runtime(&easyhub_fsio::Unlaned, dir.path(), &manifest);
         assert_eq!(runtime.model_id, "standard");
         assert_eq!(VoiceRuntime::absent(&manifest).model_id, "standard");
-        assert_eq!(voice_runtime_info(&runtime, &manifest).model, "large-v3-turbo-q8_0");
+        assert_eq!(voice_runtime_info(&easyhub_fsio::Unlaned, &runtime, &manifest).model, "large-v3-turbo-q8_0");
     }
 
     #[test]
     fn empty_data_dir_reports_nothing_installed() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = resolve_voice_runtime(dir.path(), &manifest());
+        let rt = resolve_voice_runtime(&easyhub_fsio::Unlaned, dir.path(), &manifest());
         assert!(!rt.installed && !rt.binary && !rt.model && !rt.ffmpeg && !rt.stale);
     }
 
@@ -231,9 +228,9 @@ mod tests {
         put(&d.join("voice/models/ggml.bin"), b"123456");
         put(&d.join("ffmpeg-runtime/active-version"), b"ffmpeg-6.1.1-easyhub.1");
         put(&d.join("ffmpeg-runtime/ffmpeg-6.1.1-easyhub.1/ffmpeg"), b"x");
-        let rt = resolve_voice_runtime(d, &manifest());
+        let rt = resolve_voice_runtime(&easyhub_fsio::Unlaned, d, &manifest());
         assert!(rt.installed && !rt.stale);
-        let info = voice_runtime_info(&rt, &manifest());
+        let info = voice_runtime_info(&easyhub_fsio::Unlaned, &rt, &manifest());
         assert_eq!(info.runtime_version, "1.10.1");
         assert_eq!(info.acceleration, "vulkan");
         assert_eq!(info.model, "ggml.bin");
@@ -251,9 +248,9 @@ mod tests {
         put(&d.join("voice/models/ggml.bin"), b"123456");
         put(&d.join("ffmpeg-runtime/active-version"), b"ffmpeg-6.1.1-easyhub.1");
         put(&d.join("ffmpeg-runtime/ffmpeg-6.1.1-easyhub.1/ffmpeg"), b"x");
-        let rt = resolve_voice_runtime(d, &manifest());
+        let rt = resolve_voice_runtime(&easyhub_fsio::Unlaned, d, &manifest());
         assert!(rt.installed && rt.stale, "{rt:?}");
-        assert_eq!(voice_runtime_info(&rt, &manifest()).runtime_version, "1.9.0");
+        assert_eq!(voice_runtime_info(&easyhub_fsio::Unlaned, &rt, &manifest()).runtime_version, "1.9.0");
     }
 
     #[test]
@@ -262,7 +259,7 @@ mod tests {
         let d = dir.path();
         put(&d.join("voice-runtime/active-version"), b"whisper-1.9.0-vulkan");
         put(&d.join("voice/models/ggml.bin"), b"");
-        let rt = resolve_voice_runtime(d, &manifest());
+        let rt = resolve_voice_runtime(&easyhub_fsio::Unlaned, d, &manifest());
         assert!(rt.stale && !rt.binary && !rt.model);
     }
 }

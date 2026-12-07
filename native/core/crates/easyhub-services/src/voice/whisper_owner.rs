@@ -11,7 +11,7 @@ use easyhub_rt::DurabilityIo;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::{io_on_lane, on_lane};
+use crate::lane::{in_lane, io_in_lane};
 use crate::tidy::process::{Processes, RunOptions};
 
 /// Ports a fetch client refuses to connect to (WHATWG "bad port"); the server is reached with one.
@@ -87,37 +87,34 @@ impl PidMeta<'_> {
 /// Advisory cleanup state: a failed write is ignored.
 pub async fn write_pid_file(lane: DurabilityIo, path: PathBuf, meta: &PidMeta<'_>) {
     let body = meta.to_json().to_string();
-    let _ = io_on_lane(lane, move || write_file(&path, &body)).await;
+    let _ = io_in_lane(lane, move |lane| write_file(lane, &path, &body)).await;
 }
 
 pub async fn clear_pid_file(lane: DurabilityIo, path: PathBuf) {
-    let _ = io_on_lane(lane, move || remove_file(&path)).await;
+    let _ = io_in_lane(lane, move |lane| remove_file(lane, &path)).await;
 }
 
 /// The recorded meta, `Ok(None)` when the file is absent or not JSON; `Err` when the read never ran.
 pub async fn read_pid_file(lane: DurabilityIo, path: PathBuf) -> std::io::Result<Option<Value>> {
-    Ok(on_lane(lane, move || read_file(&path)).await?.and_then(|text| serde_json::from_str(&text).ok()))
+    Ok(in_lane(lane, move |lane| read_file(lane, &path)).await?.and_then(|text| serde_json::from_str(&text).ok()))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_file(path: &Path, body: &str) -> std::io::Result<()> {
+fn write_file<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path, body: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        easyhub_fsio::create_dir_all(lane, dir)?;
     }
-    std::fs::write(path, body)
+    easyhub_fsio::write(lane, path, body)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn remove_file(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
+fn remove_file<P: easyhub_fsio::WriteProof>(lane: &P, path: &Path) -> std::io::Result<()> {
+    match easyhub_fsio::remove_file(lane, path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn read_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+fn read_file<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Option<String> {
+    easyhub_fsio::read_to_string(lane, path).ok()
 }
 
 /// Runs a system query; `None` when it could not run or failed.

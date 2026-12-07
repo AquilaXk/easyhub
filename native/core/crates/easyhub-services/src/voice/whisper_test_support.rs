@@ -226,8 +226,7 @@ impl ProcessManager for Scripted {
             ));
             self.servers.lock().unwrap().insert(request.handle.0.clone(), (tx, task));
         } else if name == "ffmpeg" {
-            #[allow(clippy::disallowed_methods)]
-            std::fs::write(&data, wav_bytes()).map_err(|_| ProcessError::Io { os_code: None })?;
+            easyhub_fsio::write(&easyhub_fsio::Unlaned, &data, wav_bytes()).map_err(|_| ProcessError::Io { os_code: None })?;
             tx.send(exited(0, 0)).unwrap();
         } else if name.starts_with("ffprobe") {
             tx.send(ProcessEvent::Output { seq: 0, stream: OutputStream::Stdout, bytes: b"12.5\n".to_vec() }).unwrap();

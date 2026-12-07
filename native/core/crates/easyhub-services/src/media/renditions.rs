@@ -296,7 +296,7 @@ pub fn managed_ffmpeg<P: ReadProof>(lane: &P, explicit: Option<&str>, data_dir: 
     {
         return Some(path);
     }
-    crate::voice::resolve_voice_runtime(data_dir, manifest).ffmpeg_path.filter(|path| easyhub_fsio::exists(lane, path).unwrap_or(false))
+    crate::voice::resolve_voice_runtime(lane, data_dir, manifest).ffmpeg_path.filter(|path| easyhub_fsio::exists(lane, path).unwrap_or(false))
 }
 
 /// `POSTER_TIMEOUT_MS`.

@@ -60,36 +60,33 @@ pub fn import_origin_key(source: Source, foreign_session_id: Option<&str>, canon
 }
 
 /// Canonical path of a directory entry, or `None` when it escapes the root.
-pub(crate) fn contained_real_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let real = real_path(path).ok()?;
+pub(crate) fn contained_real_path<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path, path: &Path) -> Option<PathBuf> {
+    let real = real_path(lane, path).ok()?;
     is_inside(root, &real).then_some(real)
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a maintenance-lane job")]
-fn entries_of(dir: &Path) -> Vec<std::fs::DirEntry> {
+fn entries_of<P: easyhub_fsio::ReadProof>(lane: &P, dir: &Path) -> Vec<easyhub_fsio::DirEntry> {
     // One call per folder of the history walk: the lane lease restarts with each.
     easyhub_rt::job_progress();
-    std::fs::read_dir(dir).map(|rd| rd.flatten().collect()).unwrap_or_default()
+    easyhub_fsio::read_dir(lane, dir).map(|rd| rd.flatten().collect()).unwrap_or_default()
 }
 
-#[allow(clippy::disallowed_types, reason = "runs as a maintenance-lane job")]
-fn name_of(entry: &std::fs::DirEntry) -> String {
+fn name_of(entry: &easyhub_fsio::DirEntry) -> String {
     entry.file_name().to_string_lossy().into_owned()
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-pub(crate) fn walk_codex(root: &Path, dir: &Path, files: &mut Vec<PathBuf>, seen_dirs: &mut HashSet<String>) {
-    for entry in entries_of(dir) {
+pub(crate) fn walk_codex<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path, dir: &Path, files: &mut Vec<PathBuf>, seen_dirs: &mut HashSet<String>) {
+    for entry in entries_of(lane, dir) {
         let name = name_of(&entry);
         let path = dir.join(&name);
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type(lane) else { continue };
         if kind.is_dir() || kind.is_symlink() {
-            let Some(real) = contained_real_path(root, &path) else { continue };
-            if kind.is_dir() || std::fs::metadata(&real).is_ok_and(|m| m.is_dir()) {
+            let Some(real) = contained_real_path(lane, root, &path) else { continue };
+            if kind.is_dir() || easyhub_fsio::metadata(lane, &real).is_ok_and(|m| m.is_dir()) {
                 if !seen_dirs.insert(case_fold(&real.to_string_lossy())) {
                     continue;
                 }
-                walk_codex(root, &path, files, seen_dirs);
+                walk_codex(lane, root, &path, files, seen_dirs);
                 continue;
             }
         }
@@ -99,7 +96,7 @@ pub(crate) fn walk_codex(root: &Path, dir: &Path, files: &mut Vec<PathBuf>, seen
         // A compressed rollout is skipped while its plain sibling exists.
         if name.ends_with(COMPRESSED_ROLLOUT_SUFFIX) {
             let plain = path.with_file_name(&name[..name.len() - ".zst".len()]);
-            if std::fs::metadata(plain).is_ok() {
+            if easyhub_fsio::metadata(lane, plain).is_ok() {
                 continue;
             }
         }
@@ -107,20 +104,19 @@ pub(crate) fn walk_codex(root: &Path, dir: &Path, files: &mut Vec<PathBuf>, seen
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-fn walk_claude(root: &Path, files: &mut Vec<PathBuf>) {
-    for entry in entries_of(root) {
-        let Ok(kind) = entry.file_type() else { continue };
+fn walk_claude<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path, files: &mut Vec<PathBuf>) {
+    for entry in entries_of(lane, root) {
+        let Ok(kind) = entry.file_type(lane) else { continue };
         if !kind.is_dir() && !kind.is_symlink() {
             continue;
         }
         let dir = root.join(name_of(&entry));
-        if contained_real_path(root, &dir).is_none() {
+        if contained_real_path(lane, root, &dir).is_none() {
             continue;
         }
-        for file in entries_of(&dir) {
+        for file in entries_of(lane, &dir) {
             let name = name_of(&file);
-            let Ok(kind) = file.file_type() else { continue };
+            let Ok(kind) = file.file_type(lane) else { continue };
             if (kind.is_file() || kind.is_symlink()) && name.to_lowercase().ends_with(".jsonl") {
                 files.push(dir.join(name));
             }
@@ -133,23 +129,25 @@ fn walk_claude(root: &Path, files: &mut Vec<PathBuf>) {
 /// `.claude/projects/<project>/<cliSessionId>.jsonl` is the Claude Code transcript. The manifest
 /// also holds the system prompt and account details, so only title / isStarred / cliSessionId
 /// are read.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-fn cowork_manifest_paths(root: &Path) -> Vec<PathBuf> {
+fn cowork_manifest_paths<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path) -> Vec<PathBuf> {
     let mut manifests = Vec::new();
-    for account in entries_of(root) {
-        if !account.file_type().is_ok_and(|t| t.is_dir()) {
+    for account in entries_of(lane, root) {
+        if !account.file_type(lane).is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let account_dir = root.join(name_of(&account));
-        for org in entries_of(&account_dir) {
-            if !org.file_type().is_ok_and(|t| t.is_dir()) {
+        for org in entries_of(lane, &account_dir) {
+            if !org.file_type(lane).is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             let org_dir = account_dir.join(name_of(&org));
             for dir in [org_dir.clone(), org_dir.join("agent")] {
-                for file in entries_of(&dir) {
+                for file in entries_of(lane, &dir) {
                     let name = name_of(&file);
-                    if file.file_type().is_ok_and(|t| t.is_file()) && name.starts_with("local_") && name.ends_with(".json") && name.len() > "local_.json".len()
+                    if file.file_type(lane).is_ok_and(|t| t.is_file())
+                        && name.starts_with("local_")
+                        && name.ends_with(".json")
+                        && name.len() > "local_.json".len()
                     {
                         manifests.push(dir.join(name));
                     }
@@ -167,26 +165,25 @@ struct CoworkEntry {
 }
 
 /// The transcript a manifest names, with the manifest's title and star; `None` when it has none.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-fn cowork_transcript(root: &Path, manifest_path: &Path) -> Option<CoworkEntry> {
-    let real = contained_real_path(root, manifest_path)?;
-    let meta = std::fs::metadata(&real).ok()?;
+fn cowork_transcript<P: easyhub_fsio::ReadProof>(lane: &P, root: &Path, manifest_path: &Path) -> Option<CoworkEntry> {
+    let real = contained_real_path(lane, root, manifest_path)?;
+    let meta = easyhub_fsio::metadata(lane, &real).ok()?;
     if !meta.is_file() || meta.len() > COWORK_MANIFEST_MAX_BYTES {
         return None;
     }
-    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&real).ok()?).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&easyhub_fsio::read_to_string(lane, &real).ok()?).ok()?;
     let cli = manifest.get("cliSessionId")?.as_str()?;
     if cli.is_empty() || !cli.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
         return None;
     }
     let stem = real.to_string_lossy();
     let projects = Path::new(&stem[..stem.len() - ".json".len()]).join(".claude").join("projects");
-    for project in entries_of(&projects) {
-        if !project.file_type().is_ok_and(|t| t.is_dir()) {
+    for project in entries_of(lane, &projects) {
+        if !project.file_type(lane).is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let path = projects.join(name_of(&project)).join(format!("{cli}.jsonl"));
-        if contained_real_path(root, &path).is_some() {
+        if contained_real_path(lane, root, &path).is_some() {
             let title = manifest
                 .get("title")
                 .and_then(|t| t.as_str())
@@ -247,7 +244,7 @@ mod tests {
         put(&s.join("rollout-a-1.jsonl.zst"), "x");
         put(&s.join("rollout-b-2.jsonl.zst"), "x");
         put(&s.join("notes.jsonl"), "{}");
-        let found = enumerate_candidates(Source::Codex, &env);
+        let found = enumerate_candidates(&easyhub_fsio::Unlaned, Source::Codex, &env);
         let mut names: Vec<_> = found.candidates.iter().map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["rollout-a-1.jsonl", "rollout-b-2.jsonl.zst"]);
@@ -264,8 +261,11 @@ mod tests {
         put(&p.join("proj-b/new.JSONL"), "{}");
         put(&p.join("proj-b/deeper/skip.jsonl"), "{}");
         put(&p.join("loose.jsonl"), "{}");
-        let names: Vec<_> =
-            enumerate_candidates(Source::Claude, &env).candidates.iter().map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<_> = enumerate_candidates(&easyhub_fsio::Unlaned, Source::Claude, &env)
+            .candidates
+            .iter()
+            .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(names, ["new.JSONL", "old.jsonl"]);
     }
     #[test]
@@ -276,14 +276,14 @@ mod tests {
         put(&org.join("local_abc.json"), r#"{"cliSessionId":"cli-1","title":"  My chat ","isStarred":true}"#);
         put(&org.join("local_abc/.claude/projects/p1/cli-1.jsonl"), "{}");
         put(&org.join("local_nope.json"), r#"{"cliSessionId":"../x"}"#);
-        let found = enumerate_candidates(Source::Cowork, &env).candidates;
+        let found = enumerate_candidates(&easyhub_fsio::Unlaned, Source::Cowork, &env).candidates;
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].title.as_deref(), found[0].starred), (Some("My chat"), true));
     }
     #[test]
     fn a_missing_root_is_an_empty_listing() {
         let dir = tempfile::tempdir().unwrap();
-        let found = enumerate_candidates(Source::Codex, &env_for(dir.path()));
+        let found = enumerate_candidates(&easyhub_fsio::Unlaned, Source::Codex, &env_for(dir.path()));
         assert!(found.candidates.is_empty() && found.root.ends_with("sessions"));
     }
 }
@@ -338,32 +338,31 @@ pub struct Enumeration {
     pub candidates: Vec<Candidate>,
 }
 /// Regular files under the source root, canonical and contained, as candidates.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-pub fn enumerate_candidates(source: Source, env: &Env) -> Enumeration {
+pub fn enumerate_candidates<P: easyhub_fsio::ReadProof>(lane: &P, source: Source, env: &Env) -> Enumeration {
     let Some(root) = source_root(source, env) else {
         return Enumeration { root: String::new(), candidates: Vec::new() };
     };
     let root_text = root.to_string_lossy().into_owned();
-    let Ok(root_real) = real_path(&root) else {
+    let Ok(root_real) = real_path(lane, &root) else {
         return Enumeration { root: root_text, candidates: Vec::new() };
     };
     let mut paths = Vec::new();
     let mut extras: HashMap<PathBuf, (Option<String>, bool)> = HashMap::new();
     match source {
-        Source::Codex => walk_codex(&root_real, &root_real, &mut paths, &mut HashSet::from([case_fold(&root_real.to_string_lossy())])),
+        Source::Codex => walk_codex(lane, &root_real, &root_real, &mut paths, &mut HashSet::from([case_fold(&root_real.to_string_lossy())])),
         Source::Cowork => {
-            for entry in cowork_manifest_paths(&root_real).iter().filter_map(|m| cowork_transcript(&root_real, m)) {
+            for entry in cowork_manifest_paths(lane, &root_real).iter().filter_map(|m| cowork_transcript(lane, &root_real, m)) {
                 extras.insert(entry.path.clone(), (entry.title, entry.starred));
                 paths.push(entry.path);
             }
         }
-        Source::Claude => walk_claude(&root_real, &mut paths),
+        Source::Claude => walk_claude(lane, &root_real, &mut paths),
     }
     let mut unique: HashMap<String, Candidate> = HashMap::new();
     for path in paths {
         easyhub_rt::job_progress();
-        let Some(real) = contained_real_path(&root_real, &path) else { continue };
-        let Ok(meta) = std::fs::metadata(&real) else { continue };
+        let Some(real) = contained_real_path(lane, &root_real, &path) else { continue };
+        let Ok(meta) = easyhub_fsio::metadata(lane, &real) else { continue };
         if !meta.is_file() {
             continue;
         }

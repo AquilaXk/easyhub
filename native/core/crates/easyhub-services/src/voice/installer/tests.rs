@@ -161,7 +161,7 @@ async fn a_toggle_on_installs_every_missing_piece_and_cleans_up_after_itself() {
     installer(data, &world.manifest, "test-x64").install(ALL, None).await.unwrap();
 
     let manifest = RuntimeManifest::from_json(&world.manifest, "test-x64", "standard").unwrap();
-    let runtime = resolve_voice_runtime(data, &manifest);
+    let runtime = resolve_voice_runtime(&easyhub_fsio::Unlaned, data, &manifest);
     assert!(runtime.installed && !runtime.stale, "{runtime:?}");
     assert_eq!(std::fs::read_to_string(data.join("voice-runtime/active-version")).unwrap(), "whisper-1.0.0-cpu");
     assert_eq!(std::fs::read_to_string(data.join("ffmpeg-runtime/active-version")).unwrap(), "ffmpeg-2.0");
@@ -226,7 +226,10 @@ async fn zero_expected_size_and_gzip_bomb_fail_closed() {
     let gz_path = dir.path().join("bomb.gz");
     let out_path = dir.path().join("out.bin");
     std::fs::write(&gz_path, gz_of(&vec![b'0'; 8192])).unwrap();
-    let err = extract_gz_bounded(&gz_path, &out_path, 1024).unwrap_err();
+    let out_check = out_path.clone();
+    let err = crate::lane::io_in_lane(easyhub_rt::testing::tokens().durability_io, move |proof| extract_gz_bounded(proof, &gz_path, &out_path, 1024))
+        .await
+        .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert!(!out_path.exists(), "oversized output file is removed on failure");
+    assert!(!out_check.exists(), "oversized output file is removed on failure");
 }

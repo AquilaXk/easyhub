@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use easyhub_js::device_paths::{is_unc_path, is_windows_device_path};
 
 use super::candidate::{Candidate, Env, enumerate_candidates, import_origin_key, mtime_ms, source_root};
@@ -96,8 +96,7 @@ pub struct CwdInfo {
 /// The canonical directory when it exists, else the raw value. A relative or network/device cwd
 /// is display text only: it is never handed to the filesystem (probing a UNC share can
 /// negotiate credentials).
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-pub fn resolve_source_cwd(raw: Option<&str>, cache: &mut HashMap<String, CwdInfo>) -> CwdInfo {
+pub fn resolve_source_cwd<P: easyhub_fsio::ReadProof>(lane: &P, raw: Option<&str>, cache: &mut HashMap<String, CwdInfo>) -> CwdInfo {
     let Some(raw) = raw.filter(|r| !r.is_empty()) else {
         return CwdInfo { exists: false, path: None };
     };
@@ -107,9 +106,9 @@ pub fn resolve_source_cwd(raw: Option<&str>, cache: &mut HashMap<String, CwdInfo
     let mut result = CwdInfo { exists: false, path: Some(raw.to_owned()) };
     if Path::new(raw).is_absolute()
         && !(is_unc_path(raw) || is_windows_device_path(raw))
-        && let Ok(real) = real_path(Path::new(raw))
+        && let Ok(real) = real_path(lane, Path::new(raw))
         && !(is_unc_path(&real.to_string_lossy()) || is_windows_device_path(&real.to_string_lossy()))
-        && real.is_dir()
+        && easyhub_fsio::is_dir(lane, &real)
     {
         result = CwdInfo { exists: true, path: Some(real.to_string_lossy().into_owned()) };
     }
@@ -305,7 +304,13 @@ struct Filtered {
     complete: bool,
 }
 
-fn filter_candidates(entries: &[(Candidate, Option<Meta>)], filters: &Filters, imported: &Imported, titles: Option<&HashMap<String, String>>) -> Filtered {
+fn filter_candidates<P: easyhub_fsio::ReadProof>(
+    lane: &P,
+    entries: &[(Candidate, Option<Meta>)],
+    filters: &Filters,
+    imported: &Imported,
+    titles: Option<&HashMap<String, String>>,
+) -> Filtered {
     let mut cwd_cache = HashMap::new();
     let (mut member_ids, mut project_counts, mut complete) = (Vec::new(), Vec::<(String, usize)>::new(), true);
     let superseded = superseded_base_ids(entries);
@@ -329,7 +334,7 @@ fn filter_candidates(entries: &[(Candidate, Option<Meta>)], filters: &Filters, i
         if meta.internal_kind.is_some() || meta.error_code.as_deref() == Some("empty") {
             continue;
         }
-        let cwd_info = meta.cwd.as_deref().map(|c| resolve_source_cwd(Some(c), &mut cwd_cache));
+        let cwd_info = meta.cwd.as_deref().map(|c| resolve_source_cwd(lane, Some(c), &mut cwd_cache));
         let cwd_path = cwd_info.as_ref().and_then(|i| i.path.as_deref());
         if !filters.needle.is_empty() {
             let title = display_title(Some(meta), titles, candidate.title.as_deref()).unwrap_or_default();
@@ -415,9 +420,9 @@ pub fn page_limit(limit: Option<usize>) -> usize {
 
 /// A prefix read: the metadata of the first lines of a candidate, whole-file when the file
 /// fitted the read.
-fn read_prefix_meta(candidate: &Candidate, scan_max_bytes: u64, codex_home: &Path) -> Result<Meta, ImportError> {
+fn read_prefix_meta<P: easyhub_fsio::ReadProof>(lane: &P, candidate: &Candidate, scan_max_bytes: u64, codex_home: &Path) -> Result<Meta, ImportError> {
     let converter = RefCell::new(Converter::new(candidate.source, Limits::default()));
-    let mut opened = open_verified(&candidate.path, candidate.root.as_deref())?;
+    let mut opened = open_verified(lane, &candidate.path, candidate.root.as_deref())?;
     let claude = candidate.source.is_claude_format();
     let read = {
         let mut on_chunk = |position: u64| {
@@ -458,9 +463,9 @@ fn read_prefix_meta(candidate: &Candidate, scan_max_bytes: u64, codex_home: &Pat
     }
     let conversion = converter.borrow_mut().result();
     if read.eof {
-        return Ok(listing_meta(&conversion, meta_from_conversion(&conversion, true), codex_home));
+        return Ok(listing_meta(lane, &conversion, meta_from_conversion(&conversion, true), codex_home));
     }
-    let mut meta = listing_meta(&conversion, meta_from_conversion(&conversion, false), codex_home);
+    let mut meta = listing_meta(lane, &conversion, meta_from_conversion(&conversion, false), codex_home);
     if candidate.source == Source::Codex
         && (meta.foreign_session_id.is_none() || meta.cwd.is_none())
         && let Some(partial) = &read.first_partial
@@ -473,11 +478,11 @@ fn read_prefix_meta(candidate: &Candidate, scan_max_bytes: u64, codex_home: &Pat
     Ok(meta)
 }
 
-fn listing_meta(conversion: &Conversion, meta: Meta, codex_home: &Path) -> Meta {
+fn listing_meta<P: easyhub_fsio::ReadProof>(lane: &P, conversion: &Conversion, meta: Meta, codex_home: &Path) -> Meta {
     if conversion.history_base.is_none() {
         return meta;
     }
-    let base_missing = meta.history_base_id.as_deref().is_some_and(|id| find_rollout_by_id(codex_home, id).is_none());
+    let base_missing = meta.history_base_id.as_deref().is_some_and(|id| find_rollout_by_id(lane, codex_home, id).is_none());
     if base_missing {
         let mut meta = meta;
         meta.warnings.push(WARNING_HISTORY_UNAVAILABLE.to_owned());
@@ -489,16 +494,14 @@ fn listing_meta(conversion: &Conversion, meta: Meta, codex_home: &Path) -> Meta 
 }
 
 /// The canonical path and stat of a file chosen in a native picker.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-fn stat_picked_file(requested: &str) -> Result<(PathBuf, std::fs::Metadata), ImportError> {
-    let real = real_path(Path::new(requested)).map_err(|_| ImportError::new("unreadable"))?;
-    let meta = std::fs::metadata(&real).map_err(|_| ImportError::new("unreadable"))?;
+fn stat_picked_file<P: easyhub_fsio::ReadProof>(lane: &P, requested: &str) -> Result<(PathBuf, std::fs::Metadata), ImportError> {
+    let real = real_path(lane, Path::new(requested)).map_err(|_| ImportError::new("unreadable"))?;
+    let meta = easyhub_fsio::metadata(lane, &real).map_err(|_| ImportError::new("unreadable"))?;
     Ok((real, meta))
 }
 
 /// Complete lines of the last prefix-chunk of a file (the cut-off first line dropped).
-#[allow(clippy::disallowed_types, reason = "runs as a maintenance-lane job")]
-fn read_tail_lines(file: &mut std::fs::File, size: u64) -> Vec<String> {
+fn read_tail_lines(file: &mut easyhub_fsio::File, size: u64) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let length = size.min(PREFIX_CHUNK_BYTES as u64);
     let mut buffer = vec![0u8; length as usize];
@@ -585,17 +588,16 @@ impl Discovery {
     /// Refreshes a candidate's stamp from the file as it is now, on the lane.
     pub async fn restamp(self: &Arc<Self>, candidate: Candidate) -> Result<Candidate, ImportError> {
         let this = self.clone();
-        on_lane(self.lane, move || {
+        in_lane(self.lane, move |lane| {
             let mut candidate = candidate;
-            this.restamp_blocking(&mut candidate).map(|()| candidate)
+            this.restamp_blocking(lane, &mut candidate).map(|()| candidate)
         })
         .await
         .unwrap_or_else(|_| Err(ImportError::new("unreadable")))
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-    fn restamp_blocking(&self, candidate: &mut Candidate) -> Result<(), ImportError> {
-        let meta = std::fs::metadata(&candidate.path).map_err(|_| ImportError::new("unreadable"))?;
+    fn restamp_blocking<P: easyhub_fsio::ReadProof>(&self, lane: &P, candidate: &mut Candidate) -> Result<(), ImportError> {
+        let meta = easyhub_fsio::metadata(lane, &candidate.path).map_err(|_| ImportError::new("unreadable"))?;
         if !meta.is_file() {
             return Err(ImportError::new("unreadable"));
         }
@@ -616,7 +618,7 @@ impl Discovery {
             return None;
         }
         let home = source_root(source, &self.env)?.parent()?.to_path_buf();
-        on_lane(self.lane, move || Arc::new(load_codex_thread_titles(&home))).await.ok()
+        in_lane(self.lane, move |lane| Arc::new(load_codex_thread_titles(lane, &home))).await.ok()
     }
 
     /// Metadata of a candidate, read through the bounded queue when not cached.
@@ -632,7 +634,7 @@ impl Discovery {
                 let _permit = this.permits.acquire().await.expect("semaphore is never closed");
                 let home = this.codex_home(&cand);
                 let (c, scan) = (cand.clone(), this.scan_max_bytes);
-                let read = on_lane(this.lane, move || read_prefix_meta(&c, scan, &home)).await;
+                let read = in_lane(this.lane, move |lane| read_prefix_meta(lane, &c, scan, &home)).await;
                 let ran = read.is_ok();
                 let meta = read.unwrap_or_else(|_| Err(ImportError::new("unreadable"))).unwrap_or_else(|e| Meta { error_code: Some(e.0), ..Meta::default() });
                 // A read that never ran is not cached: "unreadable" would stick to the file's stamp.
@@ -663,7 +665,7 @@ impl Discovery {
     /// empty listing the view would keep.
     async fn enumerate(&self, source: Source) -> Result<(String, Vec<Candidate>), ImportError> {
         let env = self.env.clone();
-        let found = on_lane(self.lane, move || enumerate_candidates(source, &env)).await.map_err(|_| ImportError::new("unreadable"))?;
+        let found = in_lane(self.lane, move |lane| enumerate_candidates(lane, source, &env)).await.map_err(|_| ImportError::new("unreadable"))?;
         for candidate in &found.candidates {
             self.register(candidate.clone());
         }
@@ -827,12 +829,12 @@ impl Discovery {
         let ids: Vec<String> = view.member_ids.iter().skip(offset).take(limit).cloned().collect();
         let entries = self.snapshot(&ids);
         let (titles, imported) = (view.titles.clone(), imported.clone());
-        let rows = on_lane(self.lane, move || {
+        let rows = in_lane(self.lane, move |lane| {
             let mut cwd_cache = HashMap::new();
             entries
                 .iter()
                 .map(|(c, meta)| {
-                    let cwd = meta.as_ref().and_then(|m| m.cwd.as_deref()).map(|raw| resolve_source_cwd(Some(raw), &mut cwd_cache));
+                    let cwd = meta.as_ref().and_then(|m| m.cwd.as_deref()).map(|raw| resolve_source_cwd(lane, Some(raw), &mut cwd_cache));
                     row_for(c, meta.as_ref(), cwd.as_ref(), &imported, titles.as_deref())
                 })
                 .collect::<Vec<_>>()
@@ -914,7 +916,7 @@ impl Discovery {
     async fn filter(&self, ids: &[String], filters: &Filters, imported: &Imported, titles: Option<Arc<HashMap<String, String>>>) -> Filtered {
         let entries = self.snapshot(ids);
         let (filters, imported) = (filters.clone(), imported.clone());
-        on_lane(self.lane, move || filter_candidates(&entries, &filters, &imported, titles.as_deref())).await.unwrap_or(Filtered {
+        in_lane(self.lane, move |lane| filter_candidates(lane, &entries, &filters, &imported, titles.as_deref())).await.unwrap_or(Filtered {
             member_ids: Vec::new(),
             selectable_ids: Vec::new(),
             projects: Vec::new(),
@@ -933,7 +935,7 @@ impl Discovery {
         }
         let (view, entries) = self.require_view_entries(view_id)?;
         let (filters, imported, titles) = (view.filters, imported.clone(), view.titles);
-        let filtered = on_lane(self.lane, move || filter_candidates(&entries, &filters, &imported, titles.as_deref())).await.unwrap_or(Filtered {
+        let filtered = in_lane(self.lane, move |lane| filter_candidates(lane, &entries, &filters, &imported, titles.as_deref())).await.unwrap_or(Filtered {
             member_ids: Vec::new(),
             selectable_ids: Vec::new(),
             projects: Vec::new(),
@@ -965,7 +967,7 @@ impl Discovery {
         if !pickable(Path::new(&requested)) {
             return Err(ImportError::new("unsupported"));
         }
-        let (real, meta) = on_lane(self.lane, move || stat_picked_file(&requested)).await.unwrap_or_else(|_| Err(ImportError::new("unreadable")))?;
+        let (real, meta) = in_lane(self.lane, move |lane| stat_picked_file(lane, &requested)).await.unwrap_or_else(|_| Err(ImportError::new("unreadable")))?;
         if is_unc_path(&real.to_string_lossy()) || is_windows_device_path(&real.to_string_lossy()) || !meta.is_file() || !pickable(&real) {
             return Err(ImportError::new("unsupported"));
         }
@@ -987,9 +989,9 @@ impl Discovery {
         self.arm_expiry();
         let titles = self.load_stored_titles(source).await;
         let meta = self.cached_meta(&candidate);
-        let cwd = on_lane(self.lane, {
+        let cwd = in_lane(self.lane, {
             let raw = meta.as_ref().and_then(|m| m.cwd.clone());
-            move || raw.as_deref().map(|r| resolve_source_cwd(Some(r), &mut HashMap::new()))
+            move |lane| raw.as_deref().map(|r| resolve_source_cwd(lane, Some(r), &mut HashMap::new()))
         })
         .await
         .unwrap_or(None);
@@ -1000,7 +1002,7 @@ impl Discovery {
     pub async fn convert(&self, candidate: &Candidate, limits: Limits) -> Result<Conversion, ImportError> {
         let home = self.codex_home(candidate);
         let candidate = candidate.clone();
-        on_lane(self.lane, move || convert_candidate_file(&candidate, &home, limits, super::history::IMPORT_CHUNK_BYTES).map(|f| f.conversion))
+        in_lane(self.lane, move |lane| convert_candidate_file(lane, &candidate, &home, limits, super::history::IMPORT_CHUNK_BYTES).map(|f| f.conversion))
             .await
             .unwrap_or_else(|_| Err(ImportError::new("unreadable")))
     }

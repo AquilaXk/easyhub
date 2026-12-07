@@ -99,7 +99,11 @@ pub async fn ensure_runtime(options: &InstallOptions, cancel: &CancellationToken
     fsio::create_dir_all(lane, &base).await.map_err(io_error)?;
     // Entry GC: partial extracts of earlier crashes go; the active runtime stays.
     let (gc_base, now) = (base.clone(), (options.now)());
-    job(lane, move |_| stage::gc(&gc_base, stage::read_active_version(&gc_base).as_deref(), now)).await?;
+    job(lane, move |proof| {
+        let active = stage::read_active_version(proof, &gc_base);
+        stage::gc(proof, &gc_base, active.as_deref(), now);
+    })
+    .await?;
 
     let (asset, selected) = options.manifest.select(&options.platform)?;
     let pkey = options.platform.key();
@@ -108,7 +112,7 @@ pub async fn ensure_runtime(options: &InstallOptions, cancel: &CancellationToken
     }
     let version = options.manifest.version();
     let (cache_base, cache_version, cache_sha) = (base.clone(), version.clone(), asset.sha256.clone());
-    let cached = job(lane, move |_| stage::cached_runtime_dir(&cache_base, &cache_version, &cache_sha)).await?;
+    let cached = job(lane, move |proof| stage::cached_runtime_dir(proof, &cache_base, &cache_version, &cache_sha)).await?;
     let dir = match cached {
         Some(dir) => dir,
         None => install(options, &base, &asset, &version, &pkey, cancel).await?,
@@ -141,7 +145,7 @@ async fn install(
     let lock = job(lane, move |proof| stage::acquire_lock(proof, &lock_staging, now)).await?.map_err(io_error)?;
     let published = fetch_and_publish(options, base, &staging, &tar_path, asset, version, &key, cancel).await;
     // The lock is held for the whole download, extract and publish.
-    job(lane, move |_| stage::release_lock(lock)).await?;
+    job(lane, move |proof| stage::release_lock(proof, lock)).await?;
     match published {
         Ok(()) => {
             let dir = stage::ver_dir(base, &key);
@@ -179,18 +183,18 @@ async fn fetch_and_publish(
     // Cancelled after the extract: the unpublished tree is dropped, nothing is published.
     if cancel.is_cancelled() {
         let dropped = staging.to_owned();
-        job(lane, move |_| stage::remove_any(&dropped)).await?;
+        job(lane, move |proof| stage::remove_any(proof, &dropped)).await?;
         return Err(RuntimeInstallError::Cancelled);
     }
     let (staging, base, key, sha256, now) = (staging.to_owned(), base.to_owned(), key.to_owned(), asset.sha256.clone(), (options.now)());
     job(lane, move |proof| -> std::io::Result<()> {
         stage::write_atomic(proof, &staging.join(".version-sha256"), sha256.as_bytes(), false)?;
-        stage::normalize_bin_exec_bit(&staging);
+        stage::normalize_bin_exec_bit(proof, &staging);
         stage::publish(proof, &base, &staging, &key, &sha256, now).inspect_err(|error| {
             easyhub_rt::memory_stderr!("[runtime-fetcher] atomic swap failed: {error}");
         })?;
         // Stale runtimes go, still under the lock.
-        stage::gc(&base, Some(&key), now);
+        stage::gc(proof, &base, Some(&key), now);
         Ok(())
     })
     .await?

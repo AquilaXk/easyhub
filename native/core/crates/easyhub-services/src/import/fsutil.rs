@@ -1,10 +1,10 @@
 //! Path rules and bounded line reading shared by discovery and conversion.
 
 use std::fmt;
-#[allow(clippy::disallowed_types, reason = "opened and read only inside maintenance-lane jobs")]
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+use easyhub_fsio::File;
 
 use easyhub_js::device_paths::{is_unc_path, is_windows_device_path};
 
@@ -52,9 +52,8 @@ pub fn simplify(path: PathBuf) -> PathBuf {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job")]
-pub fn real_path(path: &Path) -> io::Result<PathBuf> {
-    std::fs::canonicalize(path).map(simplify)
+pub fn real_path<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> io::Result<PathBuf> {
+    easyhub_fsio::canonicalize(lane, path).map(simplify)
 }
 
 pub fn is_inside(root: &Path, path: &Path) -> bool {
@@ -67,7 +66,6 @@ pub fn is_compressed(path: &Path) -> bool {
 }
 
 /// A candidate's file: plain, or the decompressed bytes of a compressed rollout.
-#[allow(clippy::disallowed_types, reason = "opened and read only inside maintenance-lane jobs")]
 pub enum Opened {
     Plain(File),
     Zstd(Box<zstd::Decoder<'static, io::BufReader<File>>>),
@@ -86,14 +84,13 @@ impl Read for Opened {
 /// `path` (inside `root` for an enumerated candidate, never a network or device path) and names
 /// the same file as the open handle. A link or junction swapped in after enumeration fails
 /// `unreadable`.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs as a maintenance-lane job")]
-pub fn open_verified(path: &Path, root: Option<&Path>) -> Result<Opened, ImportError> {
+pub fn open_verified<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path, root: Option<&Path>) -> Result<Opened, ImportError> {
     let unreadable = |_| ImportError::new("unreadable");
-    let file = File::open(path).map_err(unreadable)?;
-    let real = real_path(path).map_err(unreadable)?;
-    let opened = same_file::Handle::from_file(file.try_clone().map_err(unreadable)?).map_err(unreadable)?;
+    let file = File::open(lane, path).map_err(unreadable)?;
+    let real = real_path(lane, path).map_err(unreadable)?;
+    let opened = same_file::Handle::from_file(file.try_clone(lane).map_err(unreadable)?.into_std()).map_err(unreadable)?;
     let current = same_file::Handle::from_path(&real).map_err(unreadable)?;
-    let is_file = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+    let is_file = file.metadata(lane).map(|m| m.is_file()).unwrap_or(false);
     if !is_file
         || is_unc_path(&real.to_string_lossy())
         || is_windows_device_path(&real.to_string_lossy())

@@ -11,7 +11,7 @@ use super::convert::{Conversion, Limits, Source};
 use super::discovery::{Discovery, Imported, display_title, resolve_source_cwd};
 use super::fsutil::ImportError;
 use super::turns::WARNING_CWD_MISSING;
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 
 const MAX_FINISHED_JOBS: usize = 20;
 const EXISTS_CONCURRENCY: usize = 16;
@@ -442,7 +442,7 @@ impl ImportJobs {
         self.discovery.record_conversion(&candidate, &conversion);
         let raw_cwd = conversion.cwd.clone();
         // A probe that never ran must not import the chat as one with no folder.
-        let Ok(cwd_info) = on_lane(self.discovery.lane(), move || resolve_source_cwd(raw_cwd.as_deref(), &mut HashMap::new())).await else {
+        let Ok(cwd_info) = in_lane(self.discovery.lane(), move |lane| resolve_source_cwd(lane, raw_cwd.as_deref(), &mut HashMap::new())).await else {
             return Ok(Outcome::failed(candidate_id, "unreadable", None, Vec::new()));
         };
         let project_path = if cwd_info.exists { cwd_info.path.clone() } else { None };
