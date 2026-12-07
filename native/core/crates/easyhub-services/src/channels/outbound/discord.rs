@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    classify_channel_send_error, has_control_chars, read_bounded_response, validate_http_base_url, validate_ws_url,
+    classify_channel_send_error, read_bounded_response, validate_http_base_url, validate_ws_url,
 };
 
 // WHY: Discord enforces a strict 2000-character limit per channel message.
@@ -52,8 +52,11 @@ impl DiscordConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.is_empty() || self.bot_token != self.bot_token.trim() || has_control_chars(&self.bot_token) {
-            return Err(ChannelError::InvalidConfig("discord bot_token must be non-empty, trimmed, and free of control characters"));
+        if self.bot_token.is_empty() || !self.bot_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ChannelError::InvalidConfig("discord bot_token must be non-empty, trimmed, and valid HTTP header ASCII"));
+        }
+        if self.http_timeout.is_zero() || self.heartbeat_interval.is_zero() {
+            return Err(ChannelError::InvalidConfig("discord timeouts and heartbeat_interval must be non-zero"));
         }
         validate_http_base_url(&self.api_base_url, "discord api_base_url must use http:// or https://")?;
         Ok(())
@@ -422,9 +425,59 @@ mod tests {
         assert_eq!(channel.resolved_gateway_url(), None, "stop() must clear cached gateway_url");
         server_handle.abort();
 
-        // Manual Debug masks bot_token.
+        // Manual Debug masks bot_token; non-ASCII tokens and zero intervals are rejected.
         let dbg_cfg = format!("{:?}", DiscordConfig::new("discord-super-secret"));
         assert!(!dbg_cfg.contains("discord-super-secret"));
         assert!(dbg_cfg.contains("[REDACTED]"));
+        assert!(matches!(DiscordConfig::new("discord-한글").validate(), Err(ChannelError::InvalidConfig(_))));
+        let mut zero_cfg = DiscordConfig::new("discord-bot-token");
+        zero_cfg.heartbeat_interval = Duration::ZERO;
+        assert!(matches!(zero_cfg.validate(), Err(ChannelError::InvalidConfig(_))));
+
+        // A concurrent stop() while GET /gateway/bot is in flight MUST leave gateway_url = None.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_addr = slow_listener.local_addr().expect("addr");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let slow_server = tokio::spawn(async move {
+            if let Ok((stream, _)) = slow_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let entered = Mutex::new(Some(entered_tx));
+                let release = Mutex::new(Some(release_rx));
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let tx = entered.lock().unwrap().take();
+                    let rx = release.lock().unwrap().take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"url":"wss://stale.gateway.discord.gg","shards":1}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            }
+        });
+        let mut slow_cfg = DiscordConfig::new("discord-bot-token");
+        slow_cfg.api_base_url = format!("http://{slow_addr}");
+        let race_channel = std::sync::Arc::new(DiscordOutboundChannel::new(slow_cfg).unwrap());
+        let start_chan = std::sync::Arc::clone(&race_channel);
+        let start_task = tokio::spawn(async move { start_chan.start().await });
+        entered_rx.await.expect("server received gateway/bot request");
+        race_channel.stop(Duration::from_secs(1)).await.expect("concurrent stop");
+        let _ = release_tx.send(());
+        let start_res = start_task.await.expect("join start");
+        assert!(start_res.is_err(), "start() raced with stop() must fail closed");
+        assert!(!race_channel.is_running());
+        assert_eq!(race_channel.resolved_gateway_url(), None, "stale start() must NOT populate gateway_url after stop()");
+        slow_server.abort();
     }
 }

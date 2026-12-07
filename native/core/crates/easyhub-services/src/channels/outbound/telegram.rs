@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    classify_channel_send_error, has_control_chars, read_bounded_response, validate_http_base_url,
+    classify_channel_send_error, read_bounded_response, validate_http_base_url,
 };
 
 // WHY: Telegram Bot API caps plain sendMessage text at 4096 UTF-16 code units.
@@ -52,8 +52,11 @@ impl TelegramConfig {
 
     pub fn validate(&self) -> Result<(), ChannelError> {
         let token = self.bot_token.as_str();
-        if token.is_empty() || token != token.trim() || has_control_chars(token) || token.contains(['/', '?', '#', ' ', '\t']) {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')) {
             return Err(ChannelError::InvalidConfig("telegram bot_token must be non-empty, trimmed, and URL-path safe"));
+        }
+        if self.http_timeout.is_zero() || self.poll_interval.is_zero() {
+            return Err(ChannelError::InvalidConfig("telegram timeouts and poll_interval must be non-zero"));
         }
         validate_http_base_url(&self.api_base_url, "telegram api_base_url must use http:// or https://")?;
         Ok(())
@@ -296,9 +299,13 @@ mod tests {
         assert!(!channel.is_running());
         server_handle.abort();
 
-        // Untrimmed token/URL rejected and Debug masks bot_token.
-        let bad_tok = TelegramConfig::new("123456:TEST_TOKEN\r\n");
-        assert!(matches!(bad_tok.validate(), Err(ChannelError::InvalidConfig(_))));
+        // Untrimmed, backslash-injected, or zero-timeout configs rejected; Debug masks bot_token.
+        for bad in ["123456:TEST_TOKEN\r\n", r"123456:abc\evil", "123456:tok%2f"] {
+            assert!(matches!(TelegramConfig::new(bad).validate(), Err(ChannelError::InvalidConfig(_))), "expected rejection for {bad:?}");
+        }
+        let mut zero_cfg = TelegramConfig::new("123456:TEST_TOKEN");
+        zero_cfg.poll_interval = Duration::ZERO;
+        assert!(matches!(zero_cfg.validate(), Err(ChannelError::InvalidConfig(_))));
         let dbg_cfg = format!("{:?}", TelegramConfig::new("123456:SUPER_SECRET_BOT"));
         assert!(!dbg_cfg.contains("SUPER_SECRET_BOT"));
         assert!(dbg_cfg.contains("[REDACTED]"));

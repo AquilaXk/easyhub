@@ -268,15 +268,15 @@ impl std::fmt::Debug for TypeSafeConnection {
 impl TypeSafeConnection {
     pub fn validate(&self) -> Result<(), TypeSafeError> {
         let raw_url = self.endpoint_url.as_str();
-        if raw_url.is_empty() || raw_url != raw_url.trim() || raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if raw_url.is_empty() || raw_url.chars().any(char::is_whitespace) || raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(TypeSafeError::InvalidConfig("endpoint_url must be a valid trimmed http:// or https:// URL".to_owned()));
         }
         let parsed = url::Url::parse(raw_url).map_err(|_| TypeSafeError::InvalidConfig("endpoint_url must be a valid http:// or https:// URL".to_owned()))?;
         if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
             return Err(TypeSafeError::InvalidConfig("endpoint_url must use http:// or https:// with a host".to_owned()));
         }
-        if self.api_key.trim().is_empty() || self.api_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(TypeSafeError::InvalidConfig("api_key must be non-empty and free of control characters".to_owned()));
+        if self.api_key.is_empty() || !self.api_key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(TypeSafeError::InvalidConfig("api_key must be non-empty, trimmed, and valid HTTP header ASCII".to_owned()));
         }
         if self.model.trim().is_empty() || self.model.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(TypeSafeError::InvalidConfig("model must be non-empty and free of control characters".to_owned()));
@@ -418,14 +418,16 @@ impl TypeSafeClient {
 
 fn is_retryable(err: &TypeSafeError) -> bool {
     match err {
-        TypeSafeError::Transport(kind) => !matches!(kind.as_str(), "request" | "client-build"),
+        TypeSafeError::Transport(kind) => !matches!(kind.as_str(), "builder" | "request" | "client-build"),
         TypeSafeError::HttpStatus { retryable, .. } => *retryable,
         TypeSafeError::DeadlineExceeded { .. } | TypeSafeError::InvalidResponse(_) | TypeSafeError::InvalidConfig(_) => false,
     }
 }
 
 fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
-    if err.is_timeout() {
+    if err.is_builder() {
+        "builder"
+    } else if err.is_timeout() {
         "timeout"
     } else if err.is_connect() {
         "connect"
@@ -1056,12 +1058,23 @@ mod tests {
 
     #[tokio::test]
     async fn validates_untrimmed_url_masks_debug_guards_instant_overflow_and_checks_max_state_chars_before_state_obj() {
-        // 1. Untrimmed URL, missing host, and malformed URL are rejected fail-closed.
-        for bad in [" https://example.com/v1", "https://example.com/v1\n", "https://", "https://[::1/v1"] {
+        // 1. Untrimmed URL, embedded whitespace, missing host, malformed URL, and non-ASCII/untrimmed api_key are rejected fail-closed.
+        for bad in [" https://example.com/v1", "https://example.com/v1\n", "https://example.com/v1 /eval", "https://", "https://[::1/v1"] {
             let mut conn = test_conn("http://127.0.0.1:9".into());
             conn.endpoint_url = bad.into();
             assert!(matches!(TypeSafeClient::new(conn), Err(TypeSafeError::InvalidConfig(_))), "expected rejection for {bad:?}");
         }
+        for bad_key in [" secret", "secret ", "secret-한글"] {
+            let mut conn = test_conn("http://127.0.0.1:9".into());
+            conn.api_key = bad_key.into();
+            assert!(matches!(TypeSafeClient::new(conn), Err(TypeSafeError::InvalidConfig(_))), "expected api_key rejection for {bad_key:?}");
+        }
+        // Builder errors classify as non-retryable "builder".
+        let raw_client = reqwest::Client::new();
+        let builder_err = raw_client.post("http://[::1").send().await.unwrap_err();
+        let kind = classify_reqwest_error(&builder_err);
+        assert_eq!(kind, "builder");
+        assert!(!is_retryable(&TypeSafeError::Transport(kind.to_owned())));
 
         // 2. Manual Debug masks api_key on both TypeSafeConnection and TypeSafeClient.
         let conn = test_conn("http://127.0.0.1:9".into());
@@ -1085,11 +1098,14 @@ mod tests {
         assert!(matches!(err, TypeSafeError::InvalidConfig(ref m) if m.contains("overflows")));
 
         // 4. Quote-heavy payload under MAX_CANONICAL_JSON_BYTES whose double-escaped state_obj would exceed
-        //    MAX_CANONICAL_JSON_BYTES MUST still return `typesafe.state_unusable`, not InvalidConfig.
+        //    MAX_CANONICAL_JSON_BYTES MUST trip the pre-state_obj max_state_chars guard and return `typesafe.state_unusable`.
         let unused_server = MockServer::start().await;
         let guardrail = TypeSafeGuardrail::new(TypeSafeGuardrailConfig::with_defaults(test_conn(unused_server.uri()))).unwrap();
         let quote_heavy = json!({ "data": "\"".repeat(300_000) });
         let verdict = guardrail.evaluate("shell", &quote_heavy).await.expect("must return Deny verdict, not Err");
-        assert!(matches!(verdict, TypeSafeVerdict::Deny { code: "typesafe.state_unusable", .. }));
+        assert!(
+            matches!(verdict, TypeSafeVerdict::Deny { code: "typesafe.state_unusable", ref reason, state_digest: Some(_), .. } if reason.contains("max_state_chars")),
+            "expected pre-state_obj max_state_chars denial with digest, got {verdict:?}"
+        );
     }
 }

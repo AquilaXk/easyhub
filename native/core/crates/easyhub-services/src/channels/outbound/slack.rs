@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    classify_channel_send_error, has_control_chars, read_bounded_response, validate_http_base_url, validate_ws_url,
+    classify_channel_send_error, read_bounded_response, validate_http_base_url, validate_ws_url,
 };
 
 // WHY: Bounds 429 Retry-After waits inline on outbound workers to 15 seconds.
@@ -54,11 +54,14 @@ impl SlackConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.is_empty() || self.bot_token != self.bot_token.trim() || has_control_chars(&self.bot_token) {
-            return Err(ChannelError::InvalidConfig("slack bot_token must be non-empty, trimmed, and free of control characters"));
+        if self.bot_token.is_empty() || !self.bot_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ChannelError::InvalidConfig("slack bot_token must be non-empty, trimmed, and valid HTTP header ASCII"));
         }
-        if self.app_token.is_empty() || self.app_token != self.app_token.trim() || has_control_chars(&self.app_token) {
-            return Err(ChannelError::InvalidConfig("slack app_token must be non-empty, trimmed, and free of control characters"));
+        if self.app_token.is_empty() || !self.app_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ChannelError::InvalidConfig("slack app_token must be non-empty, trimmed, and valid HTTP header ASCII"));
+        }
+        if self.http_timeout.is_zero() || self.heartbeat_interval.is_zero() {
+            return Err(ChannelError::InvalidConfig("slack timeouts and heartbeat_interval must be non-zero"));
         }
         validate_http_base_url(&self.api_base_url, "slack api_base_url must use http:// or https://")?;
         Ok(())
@@ -308,11 +311,16 @@ mod tests {
         assert_eq!(channel.resolved_socket_url(), None, "stop() must clear cached socket_url");
         server_handle.abort();
 
-        // Manual Debug masks bot_token and app_token.
+        // Manual Debug masks bot_token and app_token; non-ASCII tokens and zero intervals are rejected.
         let dbg_cfg = format!("{:?}", SlackConfig::new("xoxb-secret-bot", "xapp-secret-app"));
         assert!(!dbg_cfg.contains("xoxb-secret-bot"));
         assert!(!dbg_cfg.contains("xapp-secret-app"));
         assert!(dbg_cfg.contains("[REDACTED]"));
+        assert!(matches!(SlackConfig::new("xoxb-한글", "xapp-test").validate(), Err(ChannelError::InvalidConfig(_))));
+        assert!(matches!(SlackConfig::new("xoxb-test", "xapp-한글").validate(), Err(ChannelError::InvalidConfig(_))));
+        let mut zero_cfg = SlackConfig::new("xoxb-test", "xapp-test");
+        zero_cfg.http_timeout = Duration::ZERO;
+        assert!(matches!(zero_cfg.validate(), Err(ChannelError::InvalidConfig(_))));
     }
 
     #[tokio::test]

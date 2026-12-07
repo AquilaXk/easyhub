@@ -1392,7 +1392,7 @@ mod tests {
             }
         }
 
-        let tools = Tools::default().with("shell", None).with("github", Some(ActionKind::Comment));
+        let tools = Tools::default().with("shell", None).with("github", Some(ActionKind::Comment)).with("delete_repo", Some(ActionKind::Delete));
         let h = Harness::new(tools);
         let ask_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict::fallback_ask("needs human verification"))));
         let allow_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict {
@@ -1413,6 +1413,10 @@ mod tests {
             // GateVerdict::Ask (outbound comment) + ReviewOutcome::Ask MUST also fail closed.
             let err = h.run(&ask_policy, &run_facts, "github", comment_args()).await.expect_err("non-interactive Ask on Outbound must deny");
             assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+
+            // ReviewOutcome::Allow MUST NOT override run-forbidden outbound actions (e.g. Delete).
+            let err = h.run(&allow_policy, &run_facts, "delete_repo", comment_args()).await.expect_err("run-forbidden must still deny even on reviewer Allow");
+            assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "run-forbidden".into() });
 
             // Explicit ReviewOutcome::Allow still proceeds without asking in granted runs.
             h.run(&allow_policy, &run_facts, "shell", json!({"cmd": "ls"})).await.expect("explicit allow passes");

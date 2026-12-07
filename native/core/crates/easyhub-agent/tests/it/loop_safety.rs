@@ -1009,17 +1009,18 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
     use easyhub_agent::boundary::CompactSettings;
     use easyhub_agent::compact::compactor::{FreshCompactor, FreshParts, SessionCompactor, TriggerSeams};
     use easyhub_agent::compact::estimate::{MediaMeter, PartMeter};
-    use easyhub_agent::compact::pii::{MAX_PII_SCAN_BYTES, PiiRedactionConfig};
+    use easyhub_agent::compact::pii::{MAX_PII_JSON_DEPTH, MAX_PII_SCAN_BYTES, PiiRedactionConfig};
     use easyhub_agent::compact::summary_run::{
         ForkRequest, ForkSource, RouteResolver, RouteStep, SummaryCall, SummaryFailure, SummaryMode, SummaryResponse, SummaryRoute, SummarySender,
     };
     use easyhub_agent::compact::triggers::ToolMediaMeter;
-    use easyhub_core_api::domain::provider::{Content, ContentPart};
+    use easyhub_agent::message::Source;
+    use easyhub_core_api::domain::provider::{BinarySource, Content, ContentPart, DocumentSource};
 
     struct TextOnly;
     impl MediaMeter for TextOnly {
-        fn part(&self, part: &ContentPart) -> PartMeter {
-            panic!("unexpected media part: {part:?}")
+        fn part(&self, _part: &ContentPart) -> PartMeter {
+            PartMeter { text: String::new(), tokens: 10 }
         }
     }
 
@@ -1087,6 +1088,13 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
         }
     }
 
+    struct MediaAwareRows;
+    impl easyhub_agent::compact::execution_tail::MessageRows for MediaAwareRows {
+        fn row(&self, m: &AgentMessage) -> serde_json::Value {
+            json!({ "role": format!("{:?}", m.role()), "text": m.text() })
+        }
+    }
+
     let make_compactor = |sender: Arc<CapturingSummarySender>| {
         let compact_settings = CompactSettings {
             auto: true,
@@ -1102,7 +1110,7 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
             parts: Arc::new(FreshParts {
                 media: Arc::new(TextOnly),
                 replay_owner: crate::compact_support::replay_owner(),
-                rows: Arc::new(crate::compact_support::Rows),
+                rows: Arc::new(MediaAwareRows),
                 archive: Arc::new(crate::compact_support::PreviewArchive { session: "sess_pii_compact".into() }),
                 attachments: Arc::new(crate::compact_support::NoAttachments),
                 redactor: Arc::new(crate::compact_support::NoRedaction),
@@ -1132,8 +1140,23 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
 
     // Exceed SUMMARY_OUTPUT_TOKENS (4,096) + explicit_boundary (6,000) so `reduces()` arms compaction.
     let filler = "details ".repeat(1_600);
+    let mut attached_user = AgentMessage::user("");
+    attached_user.message.content = Content::Parts(vec![
+        ContentPart::Text(format!("Contact alice@example.com or 010-1234-5678 about {filler}"), None),
+        ContentPart::Document {
+            source: DocumentSource::Base64 { media_type: "application/pdf".into(), data: "JVBERi0xLjQ=".into() },
+            title: Some("doc-erin@vendor.io.pdf".into()),
+        },
+        ContentPart::File {
+            source: BinarySource::Base64("JVBERi0xLjQ=".into()),
+            mime_type: "application/pdf".into(),
+            filename: Some("file-010-4444-5555.pdf".into()),
+            text: None,
+        },
+    ]);
     let initial_messages = vec![
-        AgentMessage::user(format!("Contact alice@example.com or 010-1234-5678 about {filler}")),
+        AgentMessage::sourced(Source::CompactSummary, "Prior summary referencing dave@oldcorp.io and 010-8888-7777".to_owned()),
+        attached_user,
         AgentMessage::assistant(
             format!("Looking up contact records. {filler}"),
             vec![ToolCall { id: "c1".into(), name: "lookup".into(), arguments: json!({ "email": "bob@corp.io" }), native_type: None }],
@@ -1147,7 +1170,17 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
     let prompts = summary_sender.prompts.lock().unwrap().clone();
     assert!(!prompts.is_empty(), "summary model must have been invoked during compaction");
     let joined_prompts = prompts.join("\n");
-    for raw_pii in ["alice@example.com", "bob@corp.io", "carol@acme.org", "010-1234-5678", "010-2222-3333"] {
+    for raw_pii in [
+        "alice@example.com",
+        "bob@corp.io",
+        "carol@acme.org",
+        "dave@oldcorp.io",
+        "erin@vendor.io",
+        "010-1234-5678",
+        "010-2222-3333",
+        "010-4444-5555",
+        "010-8888-7777",
+    ] {
         assert!(!joined_prompts.contains(raw_pii), "raw PII `{raw_pii}` leaked into compaction summary prompt: {joined_prompts}");
     }
     assert!(joined_prompts.contains("[EMAIL_"), "expected masked email token in summary prompt");
@@ -1214,4 +1247,38 @@ async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_clos
     assert!(over_sender.prompts.lock().unwrap().is_empty(), "summary model must not be called when PII scan bound exceeded");
     assert!(over_h.provider.requests().is_empty(), "main provider must not be called after fail-closed compaction");
     assert!(over_err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", over_err.error);
+
+    // 4. Fail-closed under agent_mode=true on deeply nested JSON tool arguments (> MAX_PII_JSON_DEPTH).
+    let deep_sender = Arc::new(CapturingSummarySender::default());
+    let (deep_compact, deep_compactor) = make_compactor(deep_sender.clone());
+    let mut deep_h = Harness::new(vec![turn(vec![text("must never run"), done(StopReason::EndTurn)])]);
+    deep_h.real_compactor = Some(deep_compactor);
+    let mut deep_cfg = config();
+    deep_cfg.agent_mode = true;
+    deep_cfg.compact = Some(deep_compact);
+    deep_cfg.pii_redaction = Some(PiiRedactionConfig::enabled("depth-secret").expect("valid secret"));
+    let mut nested = json!("alice@example.com");
+    for _ in 0..=MAX_PII_JSON_DEPTH {
+        nested = json!([nested]);
+    }
+    let deep_err = deep_h
+        .run(
+            deep_cfg,
+            vec![],
+            vec![
+                AgentMessage::user(format!("Start {filler}")),
+                AgentMessage::assistant(
+                    format!("Calling {filler}"),
+                    vec![ToolCall { id: "d1".into(), name: "deep".into(), arguments: nested, native_type: None }],
+                ),
+                AgentMessage::tool_text("d1", format!("Done {filler}"), ToolKind::Normal),
+                AgentMessage::user("Continue".to_owned()),
+            ],
+        )
+        .run()
+        .await
+        .expect_err("deeply nested tool arguments in agent_mode compaction must fail closed");
+    assert!(deep_sender.prompts.lock().unwrap().is_empty(), "summary model must not be called when PII JSON depth exceeded");
+    assert!(deep_h.provider.requests().is_empty(), "main provider must not be called after fail-closed compaction");
+    assert!(deep_err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", deep_err.error);
 }

@@ -288,9 +288,9 @@ pub async fn deliver_outbox_row(channel: &dyn OutboundChannel, row: &mut OutboxR
 }
 
 /// Validates that an untrimmed channel API base URL parses as `http://` or `https://` with a host,
-/// without leading/trailing whitespace, control characters, query strings, or fragments.
+/// without whitespace, control characters, query strings, or fragments.
 pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result<(), ChannelError> {
-    if url.is_empty() || url != url.trim() || has_control_chars(url) {
+    if url.is_empty() || url.chars().any(char::is_whitespace) || has_control_chars(url) {
         return Err(ChannelError::InvalidConfig(err_msg));
     }
     let parsed = reqwest::Url::parse(url).map_err(|_| ChannelError::InvalidConfig(err_msg))?;
@@ -300,9 +300,9 @@ pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result
     Ok(())
 }
 
-/// Validates that an untrimmed WebSocket URL parses as `ws://` or `wss://` with a host and no control chars.
+/// Validates that an untrimmed WebSocket URL parses as `ws://` or `wss://` with a host and no whitespace/control chars.
 pub(crate) fn validate_ws_url(url: &str) -> bool {
-    if url.is_empty() || url != url.trim() || has_control_chars(url) {
+    if url.is_empty() || url.chars().any(char::is_whitespace) || has_control_chars(url) {
         return false;
     }
     reqwest::Url::parse(url).ok().is_some_and(|parsed| matches!(parsed.scheme(), "ws" | "wss") && parsed.has_host())
@@ -396,17 +396,18 @@ impl WorkerSlot {
         let worker_cancel = cancel.clone();
         let running_flag = Arc::new(AtomicBool::new(true));
         let worker_running = Arc::clone(&running_flag);
+        let safe_interval = interval.max(Duration::from_millis(1));
 
+        on_installed();
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = worker_cancel.cancelled() => break,
-                    () = easyhub_rt::time::sleep(interval) => {}
+                    () = easyhub_rt::time::sleep(safe_interval) => {}
                 }
             }
             worker_running.store(false, Ordering::SeqCst);
         });
-        on_installed();
         *guard = Some(WorkerState { running: running_flag, cancel, handle: Some(handle) });
         Ok(())
     }
@@ -617,10 +618,18 @@ mod tests {
 
     #[tokio::test]
     async fn validates_untrimmed_base_urls_classifies_builder_vs_connect_errors_and_isolates_worker_generations() {
-        for bad in [" https://api.example.com", "https://api.example.com\n", "https://", "https://api.example.com?q=1", "https://api.example.com#frag"] {
+        for bad in [
+            " https://api.example.com",
+            "https://api.example.com\n",
+            "https://api.example.com/a b",
+            "https://",
+            "https://api.example.com?q=1",
+            "https://api.example.com#frag",
+        ] {
             assert!(matches!(validate_http_base_url(bad, "bad url"), Err(ChannelError::InvalidConfig(_))), "expected rejection for {bad:?}");
         }
         assert!(validate_http_base_url("https://api.example.com/v1", "bad url").is_ok());
+        assert!(!validate_ws_url("wss://example.com/path with space"));
 
         // Builder errors map to InvalidConfig (consumes retry budget); closed-port connect errors map to Unavailable.
         let client = build_channel_http_client(Duration::from_secs(2)).unwrap();

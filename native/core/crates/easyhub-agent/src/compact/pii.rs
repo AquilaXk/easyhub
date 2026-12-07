@@ -351,7 +351,20 @@ impl PiiRedactor {
                                 DocumentSource::Base64 { .. } => {}
                             }
                         }
-                        ContentPart::Image(_) | ContentPart::File { .. } => {}
+                        ContentPart::File { filename, .. } => {
+                            if let Some(name) = filename.as_mut() {
+                                scanned_bytes = scanned_bytes.saturating_add(name.len());
+                                if scanned_bytes > MAX_PII_SCAN_BYTES {
+                                    return Err(PiiError::InputTooLarge { bytes: scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                                }
+                                let redacted = self.redact_text(name)?;
+                                if redacted != *name {
+                                    *name = redacted;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        ContentPart::Image(_) => {}
                     }
                 }
             }
@@ -805,8 +818,8 @@ mod tests {
         assert!(masked.contains("[PHONE_"));
         assert!(masked.contains("[EMAIL_"));
 
-        // DocumentSource::Text, DocumentSource::Content, and Document.title (including Base64 docs)
-        // MUST be redacted on wire messages.
+        // DocumentSource::Text, DocumentSource::Content, Document.title (including Base64 docs),
+        // and ContentPart::File.filename MUST be redacted on wire and compaction messages.
         let mut msgs = vec![Message::new(
             Role::User,
             Content::Parts(vec![
@@ -818,6 +831,12 @@ mod tests {
                 ContentPart::Document {
                     source: DocumentSource::Base64 { media_type: "application/pdf".into(), data: "JVBERi0xLjQ=".into() },
                     title: Some("invoice-010-9999-8888.pdf".into()),
+                },
+                ContentPart::File {
+                    source: easyhub_core_api::domain::provider::BinarySource::Base64("JVBERi0xLjQ=".into()),
+                    mime_type: "application/pdf".into(),
+                    filename: Some("statement-bob@corp.io 010-7777-6666.pdf".into()),
+                    text: None,
                 },
             ]),
         )];
@@ -849,6 +868,17 @@ mod tests {
                 let title = title.as_deref().expect("base64 doc title");
                 assert!(!title.contains("010-9999-8888"));
                 assert!(title.contains("[PHONE_"));
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+        match &parts[3] {
+            ContentPart::File { source: easyhub_core_api::domain::provider::BinarySource::Base64(data), filename, .. } => {
+                assert_eq!(data, "JVBERi0xLjQ=", "binary file base64 payload must remain untouched");
+                let filename = filename.as_deref().expect("file filename");
+                assert!(!filename.contains("bob@corp.io"));
+                assert!(!filename.contains("010-7777-6666"));
+                assert!(filename.contains("[EMAIL_"));
+                assert!(filename.contains("[PHONE_"));
             }
             other => panic!("unexpected part: {other:?}"),
         }
