@@ -107,6 +107,56 @@ pub enum OutputMode {
     Merged,
 }
 
+/// Landlock filesystem access mode enforced for a Linux path rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinuxLandlockAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// One Landlock path-beneath rule attached to a Linux sandboxed process.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LinuxLandlockRule {
+    pub path: std::path::PathBuf,
+    pub access: LinuxLandlockAccess,
+}
+
+/// Linux kernel Landlock + seccomp-bpf + `PR_SET_NO_NEW_PRIVS` confinement specification.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LinuxProcessSandbox {
+    pub min_landlock_abi: u32,
+    pub no_new_privs: bool,
+    pub allow_network: bool,
+    pub rules: Vec<LinuxLandlockRule>,
+    pub denied_syscalls: Vec<String>,
+}
+
+/// Windows Job Object resource and process-tree containment limits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowsJobLimitsSpec {
+    pub kill_on_job_close: bool,
+    pub disallow_breakaway: bool,
+    pub active_process_limit: u32,
+    pub memory_limit_bytes: u64,
+}
+
+/// Windows AppContainer + Job Object confinement specification.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WindowsProcessSandbox {
+    pub profile_name: String,
+    pub allow_network_capability: bool,
+    pub read_only_roots: Vec<std::path::PathBuf>,
+    pub writable_roots: Vec<std::path::PathBuf>,
+    pub job_limits: WindowsJobLimitsSpec,
+}
+
+/// OS-native sandbox policy enforced directly by the process launcher (`easyhub-spawn`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ProcessSandbox {
+    LinuxLandlockSeccomp(LinuxProcessSandbox),
+    WindowsAppContainerJob(WindowsProcessSandbox),
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SpawnRequest {
     pub handle: ProcessHandle,
@@ -126,6 +176,10 @@ pub struct SpawnRequest {
     /// browser launches via `env.remove`; macOS stays as it is because `agy`'s keychain read runs
     /// `/usr/bin/security` as a child process).
     pub no_child_processes: bool,
+    /// Optional OS-native confinement enforced by the launcher (Linux Landlock/seccomp-bpf or
+    /// Windows AppContainer/Job Object). `None` leaves the child unconfined (or relies on an
+    /// already-wrapped command such as macOS Seatbelt).
+    pub sandbox: Option<ProcessSandbox>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -485,6 +539,7 @@ mod tests {
             owner: ProcessOwner::Internal,
             time_limit: None,
             no_child_processes: false,
+            sandbox: None,
         }
     }
 

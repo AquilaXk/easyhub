@@ -90,6 +90,7 @@ pub fn request(handle: &ProcessHandle, command: CommandSpec) -> SpawnRequest {
         owner: ProcessOwner::Internal,
         time_limit: None,
         no_child_processes: false,
+        sandbox: None,
     }
 }
 

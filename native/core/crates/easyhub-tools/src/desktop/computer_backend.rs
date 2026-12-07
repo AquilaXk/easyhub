@@ -2400,6 +2400,7 @@ impl ProcessComputerBackend {
             // reads as unconfirmed, and never holds the turn or a sweep.
             time_limit: (!stdin_piped).then_some(ABORT_CLEANUP_TIME_LIMIT),
             no_child_processes: false,
+            sandbox: None,
         })
     }
 

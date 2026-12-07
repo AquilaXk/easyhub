@@ -149,6 +149,7 @@ mod tests {
                 cwd: None,
                 env: Some(&env),
                 stdio: winspawn::Stdio::Handles { stdin: None, stdout: None, stderr: None },
+                security_capabilities: None,
             },
         )
         .expect("the starter starts in the job");

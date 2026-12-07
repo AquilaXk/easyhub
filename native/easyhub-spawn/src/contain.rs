@@ -219,16 +219,27 @@ mod imp {
 
     impl Containment {
         pub(crate) fn create(breakaway_ok: bool, no_child_processes: bool) -> io::Result<Self> {
-            let breakaway_ok = breakaway_ok && !no_child_processes;
+            Self::create_with_limits(breakaway_ok, no_child_processes, None)
+        }
+
+        pub(crate) fn create_with_limits(
+            breakaway_ok: bool,
+            no_child_processes: bool,
+            sandbox_limits: Option<&easyhub_core_api::domain::process::WindowsJobLimitsSpec>,
+        ) -> io::Result<Self> {
+            let resolved = crate::sandbox::windows::resolve_job_limits(breakaway_ok, no_child_processes, sandbox_limits);
             // SAFETY: Null security attributes and null name create a new anonymous job object owned by `Containment`.
             let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if job.is_null() {
                 return Err(io::Error::last_os_error());
             }
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = job_limit_flags(breakaway_ok, no_child_processes);
-            if no_child_processes {
-                limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            limits.BasicLimitInformation.LimitFlags = resolved.limit_flags;
+            if let Some(active_limit) = resolved.active_process_limit {
+                limits.BasicLimitInformation.ActiveProcessLimit = active_limit;
+            }
+            if let Some(memory_limit) = resolved.job_memory_limit {
+                limits.JobMemoryLimit = memory_limit;
             }
             // SAFETY: `job` is a live job handle and `&limits` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
             let set = unsafe {
@@ -246,7 +257,13 @@ mod imp {
                 return Err(error);
             }
             let watch = associate_port(job);
-            Ok(Self { job: RwLock::new(job), breakaway_ok, watch, terminating: Mutex::new(Vec::new()), unverified_kill: AtomicBool::new(false) })
+            Ok(Self {
+                job: RwLock::new(job),
+                breakaway_ok: resolved.breakaway_ok,
+                watch,
+                terminating: Mutex::new(Vec::new()),
+                unverified_kill: AtomicBool::new(false),
+            })
         }
 
         fn handle(&self) -> RwLockReadGuard<'_, HANDLE> {

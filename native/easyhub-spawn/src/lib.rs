@@ -23,6 +23,7 @@ pub mod ports;
 pub mod priority;
 mod pty;
 pub mod pty_worker;
+mod sandbox;
 pub mod service;
 pub mod survivors;
 pub mod tasks;

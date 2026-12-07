@@ -156,6 +156,7 @@ mod contained {
                 cwd: None,
                 env: None,
                 stdio: winspawn::Stdio::Handles { stdin: None, stdout: None, stderr: None },
+                security_capabilities: None,
             },
         )
         .unwrap();

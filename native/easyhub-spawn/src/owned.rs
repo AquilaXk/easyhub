@@ -363,6 +363,7 @@ mod sys {
                     stdout: Some(child_output.as_handle()),
                     stderr: Some(child_errors.as_handle()),
                 },
+                security_capabilities: None,
             },
             observe,
         )?;

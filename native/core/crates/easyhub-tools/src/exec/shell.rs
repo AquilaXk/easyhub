@@ -1267,6 +1267,7 @@ async fn run_queued_shell(q: QueuedShell) {
         owner: ProcessOwner::Tool { thread_id: q.thread_id, tool_call_id: q.call_id },
         time_limit: (q.time_limit > 0).then(|| Duration::from_millis(q.time_limit)),
         no_child_processes: false,
+        sandbox: None,
     };
     let queued_spawn_limit = Some(spawn_limit(q.time_limit, q.background_limit, None));
     if let Err(error) = q.runtime.attach_queued(&q.job, &q.processes, request, q.logs, &q.queued_cancel, queued_spawn_limit).await {
@@ -1620,6 +1621,7 @@ impl ShellTool {
             owner: ProcessOwner::Tool { thread_id: ctx.thread_id.clone(), tool_call_id: ctx.call_id.clone() },
             time_limit: (time_limit > 0).then(|| Duration::from_millis(time_limit)),
             no_child_processes: false,
+            sandbox: None,
         };
         // A PowerShell script runs in the parked warm standby when it matches (`takeStandby`, `shell-run-spawn.mjs`),
         // fed what the hand-off sets first; any miss spawns.

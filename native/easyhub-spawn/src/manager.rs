@@ -939,6 +939,7 @@ fn start_piped(
     request: &SpawnRequest,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
     containment: &Containment,
+    sandbox: &crate::sandbox::PreparedSandbox,
     abandoned: &(dyn Fn() -> bool + Sync),
 ) -> std::io::Result<Started> {
     use std::os::windows::io::AsHandle;
@@ -975,6 +976,7 @@ fn start_piped(
                 stdout: Some(out_write.as_handle()),
                 stderr: Some(err_write.as_ref().unwrap_or(&out_write).as_handle()),
             },
+            security_capabilities: sandbox.windows_security_capabilities(),
         },
         observe,
         abandoned,
@@ -993,11 +995,17 @@ fn start_piped(
     request: &SpawnRequest,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
     containment: &Containment,
+    sandbox: &crate::sandbox::PreparedSandbox,
     // Unix `cmd.spawn()` cannot be abandoned mid-call; a child whose exec unblocks late runs
     // until the worker sees `LaunchTarget::Cancelled` in `launch_with_cancel` and kills it.
     _abandoned: &(dyn Fn() -> bool + Sync),
 ) -> std::io::Result<Started> {
     use std::process::Stdio;
+    #[cfg(target_os = "linux")]
+    let linux_sandbox = sandbox.clone_linux_exec()?;
+    #[cfg(not(target_os = "linux"))]
+    sandbox.ensure_unconfined_on_non_linux()?;
+
     let mut cmd = launch.command(request.cwd.as_path(), env);
     cmd.stdin(if request.stdin_piped { Stdio::piped() } else { Stdio::null() });
     let (out_read, out_write) = std::io::pipe()?;
@@ -1020,9 +1028,16 @@ fn start_piped(
         use std::os::unix::process::CommandExt;
         // A fresh session prevents unrelated processes from joining before
         // shutdown, and the warden ends it with the core however the core ends.
-        // SAFETY: enter_session is async-signal-safe.
+        // SAFETY: `enter_session` and Linux Landlock/seccomp syscalls are strictly async-signal-safe.
         unsafe {
-            cmd.pre_exec(crate::warden::enter_session);
+            cmd.pre_exec(move || {
+                crate::warden::enter_session()?;
+                #[cfg(target_os = "linux")]
+                if let Some(sb) = &linux_sandbox {
+                    sb.apply_in_child()?;
+                }
+                Ok(())
+            });
         }
     }
     let mut child = cmd.spawn()?;
@@ -1272,13 +1287,19 @@ fn launch_process(
     if !request.cwd.as_path().is_dir() {
         return Err(ProcessError::Io { os_code: Some(if cfg!(windows) { 3 } else { 2 }) });
     }
+    let prepared_sandbox = crate::sandbox::PreparedSandbox::prepare(request.sandbox.as_ref()).map_err(|e| spawn_error(launch.program(), &e))?;
+    #[cfg(windows)]
+    let containment =
+        Containment::create_with_limits(crate::contain::breakaway_ok(&request.owner), request.no_child_processes, prepared_sandbox.windows_job_limits())
+            .map_err(|e| io_error(&e))?;
+    #[cfg(unix)]
     let containment = Containment::create(crate::contain::breakaway_ok(&request.owner), request.no_child_processes).map_err(|e| io_error(&e))?;
     let scope = match &request.owner {
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
         _ => None,
     };
     let (started, mut commit) =
-        start_under_scope(inner, &launch, &request, &env, &containment, scope.as_deref(), options.detached_worker.as_ref(), gone, abandoned)?;
+        start_under_scope(inner, &launch, &request, &env, &containment, &prepared_sandbox, scope.as_deref(), options.detached_worker.as_ref(), gone, abandoned)?;
 
     let Started { root, pty, readers, writer } = started;
     let pid = root.pid();
@@ -1391,6 +1412,7 @@ fn start_under_scope<'a>(
     request: &SpawnRequest,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
     containment: &Containment,
+    sandbox: &crate::sandbox::PreparedSandbox,
     scope: Option<&'a dyn LaunchAuthority>,
     detached_worker: Option<&DetachedWorkerMode>,
     gone: &CancellationToken,
@@ -1411,11 +1433,14 @@ fn start_under_scope<'a>(
         let result = match request.pty {
             Some(size) => {
                 let parts = match detached_worker {
+                    Some(_) if request.sandbox.is_some() => {
+                        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "sandboxed execution is not supported with detached PTY workers"))
+                    }
                     Some(DetachedWorkerMode::Ensure(config)) => {
                         crate::pty_worker::spawn_or_attach_detached(config, request.handle.as_str(), launch, request.cwd.as_path(), env, size)
                     }
                     Some(DetachedWorkerMode::AttachOnly(config)) => crate::pty_worker::attach_detached(config, request.handle.as_str()).map(|(_, parts)| parts),
-                    None => pty::spawn(launch, request.cwd.as_path(), env, size, containment, abandoned),
+                    None => pty::spawn(launch, request.cwd.as_path(), env, size, containment, sandbox, abandoned),
                 };
                 parts.map(|parts| Started {
                     root: parts.root,
@@ -1424,7 +1449,7 @@ fn start_under_scope<'a>(
                     writer: Some(parts.writer),
                 })
             }
-            None => start_piped(launch, request, env, containment, abandoned),
+            None => start_piped(launch, request, env, containment, sandbox, abandoned),
         };
         match result.map_err(|error| spawn_error(launch.program(), &error)) {
             Err(error) => {
@@ -2256,6 +2281,7 @@ mod node_pty_exit {
                     owner: ProcessOwner::Internal,
                     time_limit: None,
                     no_child_processes: false,
+                    sandbox: None,
                 },
                 SpawnOptions {
                     on_exit: Some(Box::new(move |_| {
@@ -2402,6 +2428,7 @@ mod leftovers {
                 owner: ProcessOwner::Internal,
                 time_limit: None,
                 no_child_processes: false,
+                sandbox: None,
             })
             .await
             .unwrap();
@@ -2467,6 +2494,7 @@ mod spawn_cancellable_tests {
             owner: ProcessOwner::Internal,
             time_limit: None,
             no_child_processes: false,
+            sandbox: None,
         }
     }
 

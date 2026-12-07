@@ -1,0 +1,517 @@
+//! Windows AppContainer + Job Object child-process confinement.
+//!
+//! Enforces three defense layers before the child's first instruction executes:
+//! 1. AppContainer profile SID + `SECURITY_CAPABILITIES` attached via
+//!    `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (zero capabilities deny network by default;
+//!    `WinCapabilityInternetClientSid` is added only when `allow_network_capability` is true);
+//! 2. Explicit NTFS DACL grants on declared `read_only_roots` and `writable_roots` without
+//!    `WRITE_DAC` or `WRITE_OWNER`;
+//! 3. Windows Job Object resource and process-tree limits (`KILL_ON_JOB_CLOSE`, no breakaway,
+//!    `ACTIVE_PROCESS`, and `JOB_MEMORY`).
+
+use std::io;
+use std::path::Path;
+
+use easyhub_core_api::domain::process::WindowsJobLimitsSpec;
+use easyhub_core_api::domain::process::WindowsProcessSandbox;
+
+// WHY: Matches `easyhub-sandboxing::windows::MAX_WINDOWS_ACL_ROOTS` to bound NTFS ACL updates per launch.
+const MAX_WINDOWS_ACL_ROOTS: usize = 64;
+
+// WHY: Windows `CreateAppContainerProfile` limits profile names to 64 characters.
+const MAX_APPCONTAINER_PROFILE_NAME_LEN: usize = 64;
+
+// COUPLING: Win32 `JOB_OBJECT_LIMIT_*` flags from `winnt.h` / `windows-sys::Win32::System::JobObjects`.
+const JOB_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+const JOB_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+const JOB_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+const JOB_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+/// Resolved Win32 Job Object limit flags and numeric ceilings for `Containment::create`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ResolvedJobLimits {
+    pub limit_flags: u32,
+    pub active_process_limit: Option<u32>,
+    pub job_memory_limit: Option<usize>,
+    pub breakaway_ok: bool,
+}
+
+/// Combines EasyHub's base containment flags with optional sandbox Job Object limits.
+/// Sandbox limits always enforce the stricter ceiling (disallowing breakaway, taking the minimum
+/// non-zero active-process cap, and enabling `JOB_OBJECT_LIMIT_JOB_MEMORY` when requested).
+pub(crate) fn resolve_job_limits(breakaway_ok: bool, no_child_processes: bool, sandbox_limits: Option<&WindowsJobLimitsSpec>) -> ResolvedJobLimits {
+    let disallow_breakaway = sandbox_limits.is_some_and(|l| l.disallow_breakaway);
+    let effective_breakaway = breakaway_ok && !no_child_processes && !disallow_breakaway;
+
+    let sandbox_proc_cap = sandbox_limits.and_then(|l| (l.active_process_limit > 0).then_some(l.active_process_limit));
+    let active_process_limit = match (no_child_processes, sandbox_proc_cap) {
+        (true, Some(cap)) => Some(cap.min(1)),
+        (true, None) => Some(1),
+        (false, Some(cap)) => Some(cap),
+        (false, None) => None,
+    };
+
+    let job_memory_limit =
+        sandbox_limits.and_then(|l| if l.memory_limit_bytes > 0 { Some(usize::try_from(l.memory_limit_bytes).unwrap_or(usize::MAX)) } else { None });
+
+    let mut limit_flags = JOB_LIMIT_KILL_ON_JOB_CLOSE;
+    if active_process_limit.is_some() {
+        limit_flags |= JOB_LIMIT_ACTIVE_PROCESS;
+    }
+    if effective_breakaway {
+        limit_flags |= JOB_LIMIT_BREAKAWAY_OK;
+    }
+    if job_memory_limit.is_some() {
+        limit_flags |= JOB_LIMIT_JOB_MEMORY;
+    }
+
+    ResolvedJobLimits { limit_flags, active_process_limit, job_memory_limit, breakaway_ok: effective_breakaway }
+}
+
+fn has_windows_drive_root(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn is_windows_root(text: &str) -> bool {
+    let rest = if has_windows_drive_root(text) { &text[3..] } else { text };
+    rest.split(['\\', '/']).all(|seg| seg.is_empty() || seg == ".")
+}
+
+fn validate_windows_path(path: &Path, reject_drive_root: bool) -> io::Result<()> {
+    let text = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path is not valid UTF-8"))?;
+    if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path contains NUL or control characters"));
+    }
+    if !has_windows_drive_root(text) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path must start with a drive root"));
+    }
+    if text.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path must not contain parent traversal"));
+    }
+    if text[2..].contains(':') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows sandbox path must not contain NTFS ADS colons"));
+    }
+    if reject_drive_root && is_windows_root(text) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "writable Windows sandbox root must not be a drive root"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_windows_policy(policy: &WindowsProcessSandbox) -> io::Result<()> {
+    if policy.profile_name.is_empty()
+        || policy.profile_name.len() > MAX_APPCONTAINER_PROFILE_NAME_LEN
+        || !policy.profile_name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows AppContainer profile name"));
+    }
+    if !policy.job_limits.kill_on_job_close || !policy.job_limits.disallow_breakaway {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows sandbox policy must enforce kill_on_job_close and disallow_breakaway"));
+    }
+    let total_roots = policy.read_only_roots.len().saturating_add(policy.writable_roots.len());
+    if total_roots == 0 || total_roots > MAX_WINDOWS_ACL_ROOTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Windows sandbox ACL root count {total_roots} is out of bounds (1..={MAX_WINDOWS_ACL_ROOTS})"),
+        ));
+    }
+    for root in &policy.read_only_roots {
+        validate_windows_path(root, false)?;
+    }
+    for root in &policy.writable_roots {
+        validate_windows_path(root, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use easyhub_core_api::domain::process::WindowsJobLimitsSpec;
+    use easyhub_core_api::domain::process::WindowsProcessSandbox;
+    use windows_sys::Win32::Foundation::HLOCAL;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::ACL;
+    use windows_sys::Win32::Security::CreateWellKnownSid;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    use windows_sys::Win32::Security::FreeSid;
+    use windows_sys::Win32::Security::IsValidSid;
+    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+    use windows_sys::Win32::Security::PSID;
+    use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+    use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
+    use windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    use windows_sys::Win32::Security::WinCapabilityInternetClientSid;
+
+    use super::validate_windows_policy;
+
+    // COUPLING: Win32 `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` (`0x800700B7`) returned by `CreateAppContainerProfile`.
+    const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+
+    // COUPLING: Win32 `SE_GROUP_ENABLED` from `winnt.h`.
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+
+    // COUPLING: Win32 `accctrl.h` constants for `GetNamedSecurityInfoW` / `SetEntriesInAclW` / `SetNamedSecurityInfoW`.
+    const SE_FILE_OBJECT: i32 = 1;
+    const GRANT_ACCESS: i32 = 1;
+    const NO_MULTIPLE_TRUSTEE: i32 = 0;
+    const TRUSTEE_IS_SID: i32 = 0;
+    const TRUSTEE_IS_UNKNOWN: i32 = 0;
+
+    // WHY: Standard NTFS access masks granting read/execute or read/write/delete without `WRITE_DAC` or `WRITE_OWNER`.
+    const NTFS_READ_EXECUTE_MASK: u32 = 0x0012_00A9;
+    const NTFS_READ_WRITE_EXECUTE_DELETE_MASK: u32 = 0x0013_01FF;
+
+    // COUPLING: `SECURITY_MAX_SID_SIZE` (68 bytes = 17 `u32` words) from `winnt.h`.
+    const MAX_SID_WORDS: usize = 17;
+
+    #[repr(C)]
+    struct TrusteeW {
+        p_multiple_trustee: *mut TrusteeW,
+        multiple_trustee_operation: i32,
+        trustee_form: i32,
+        trustee_type: i32,
+        ptstr_name: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ExplicitAccessW {
+        grf_access_permissions: u32,
+        grf_access_mode: i32,
+        grf_inheritance: u32,
+        trustee: TrusteeW,
+    }
+
+    // SAFETY: Standard Windows UserEnv.dll AppContainer profile APIs (`userenv.h`) matching `windows-sys` signatures.
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn CreateAppContainerProfile(
+            psz_app_container_name: *const u16,
+            psz_display_name: *const u16,
+            psz_description: *const u16,
+            p_capabilities: *const SID_AND_ATTRIBUTES,
+            dw_capability_count: u32,
+            pp_sid_app_container_sid: *mut PSID,
+        ) -> i32;
+
+        fn DeriveAppContainerSidFromAppContainerName(psz_app_container_name: *const u16, pp_sid_app_container_sid: *mut PSID) -> i32;
+    }
+
+    // SAFETY: Standard Windows Advapi32.dll NTFS security descriptor / ACL APIs (`aclapi.h`) matching `windows-sys` signatures.
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetNamedSecurityInfoW(
+            p_object_name: *const u16,
+            object_type: i32,
+            security_info: u32,
+            pp_sid_owner: *mut PSID,
+            pp_sid_group: *mut PSID,
+            pp_dacl: *mut *mut ACL,
+            pp_sacl: *mut *mut ACL,
+            pp_security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> u32;
+
+        fn SetEntriesInAclW(
+            c_count_of_explicit_entries: u32,
+            p_list_of_explicit_entries: *const ExplicitAccessW,
+            old_acl: *const ACL,
+            new_acl: *mut *mut ACL,
+        ) -> u32;
+
+        fn SetNamedSecurityInfoW(
+            p_object_name: *const u16,
+            object_type: i32,
+            security_info: u32,
+            p_sid_owner: PSID,
+            p_sid_group: PSID,
+            p_dacl: *const ACL,
+            p_sacl: *const ACL,
+        ) -> u32;
+    }
+
+    struct OwnedSid(PSID);
+
+    impl Drop for OwnedSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `CreateAppContainerProfile` or `DeriveAppContainerSidFromAppContainerName` and is freed once here.
+                unsafe { FreeSid(self.0) };
+            }
+        }
+    }
+
+    struct OwnedLocalAlloc(HLOCAL);
+
+    impl Drop for OwnedLocalAlloc {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by Win32 (`GetNamedSecurityInfoW` or `SetEntriesInAclW`) and is freed once via `LocalFree`.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// Prepared Windows AppContainer security descriptor and Job Object limits.
+    /// Heap-boxed backing buffers ensure pointers inside `SECURITY_CAPABILITIES` remain valid across moves.
+    pub(crate) struct PreparedWindowsSandbox {
+        // Declaration order ensures `capabilities` drops before the buffers it references.
+        capabilities: Box<SECURITY_CAPABILITIES>,
+        _capability_attr: Option<Box<SID_AND_ATTRIBUTES>>,
+        _capability_sid_storage: Option<Box<[u32; MAX_SID_WORDS]>>,
+        _appcontainer_sid: OwnedSid,
+        job_limits: WindowsJobLimitsSpec,
+    }
+
+    // SAFETY: All owned SIDs and boxed Win32 security structs are immutable after construction and exclusively owned by `PreparedWindowsSandbox`.
+    unsafe impl Send for PreparedWindowsSandbox {}
+    // SAFETY: Shared references only read immutable Win32 `SECURITY_CAPABILITIES` descriptors passed to `UpdateProcThreadAttribute`.
+    unsafe impl Sync for PreparedWindowsSandbox {}
+
+    fn encode_wide_nul(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+        text.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn hresult_to_io_error(hr: i32, context: &str) -> io::Error {
+        // Win32 HRESULTs carry facility 7 (`0x8007_xxxx`); map others fail-closed to `PermissionDenied`.
+        if ((hr as u32) & 0xFFFF_0000) == 0x8007_0000 {
+            let win32_code = (hr as u32 & 0xFFFF) as i32;
+            io::Error::new(io::ErrorKind::PermissionDenied, format!("{context}: {}", io::Error::from_raw_os_error(win32_code)))
+        } else {
+            io::Error::new(io::ErrorKind::PermissionDenied, format!("{context} (HRESULT {hr:#010x})"))
+        }
+    }
+
+    fn ensure_appcontainer_sid(profile_name: &str) -> io::Result<OwnedSid> {
+        let name_w = encode_wide_nul(profile_name);
+        let display_w = encode_wide_nul(format!("EasyHub Sandbox ({profile_name})"));
+        let desc_w = encode_wide_nul("EasyHub isolated AppContainer sandbox profile");
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: All wide string pointers are NUL-terminated and live across `CreateAppContainerProfile`; `&mut sid` is a valid out-pointer.
+        let hr = unsafe { CreateAppContainerProfile(name_w.as_ptr(), display_w.as_ptr(), desc_w.as_ptr(), std::ptr::null(), 0, &mut sid) };
+        if hr == HRESULT_ERROR_ALREADY_EXISTS {
+            // SAFETY: `name_w` is NUL-terminated and `&mut sid` receives the derived AppContainer SID.
+            let derive_hr = unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut sid) };
+            if derive_hr < 0 {
+                return Err(hresult_to_io_error(derive_hr, "DeriveAppContainerSidFromAppContainerName failed"));
+            }
+        } else if hr < 0 {
+            return Err(hresult_to_io_error(hr, "CreateAppContainerProfile failed"));
+        }
+        if sid.is_null() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "AppContainer SID derivation returned null"));
+        }
+        let owned = OwnedSid(sid);
+        // SAFETY: `owned.0` is non-null and was just returned by `userenv.dll`.
+        if unsafe { IsValidSid(owned.0) } == 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "derived AppContainer SID is invalid"));
+        }
+        Ok(owned)
+    }
+
+    fn grant_ntfs_dacl_access(path: &Path, sid: PSID, writable: bool) -> io::Result<()> {
+        let path_w = encode_wide_nul(path);
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `path_w` is NUL-terminated; `&mut old_dacl` and `&mut sd` are valid out-pointers; `sd` is wrapped in `OwnedLocalAlloc`.
+        let get_err = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = OwnedLocalAlloc(sd);
+        if get_err != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("GetNamedSecurityInfoW failed for {}: {}", path.display(), io::Error::from_raw_os_error(get_err as i32)),
+            ));
+        }
+
+        let access = ExplicitAccessW {
+            grf_access_permissions: if writable { NTFS_READ_WRITE_EXECUTE_DELETE_MASK } else { NTFS_READ_EXECUTE_MASK },
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            trustee: TrusteeW {
+                p_multiple_trustee: std::ptr::null_mut(),
+                multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid.cast::<u16>(),
+            },
+        };
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: `&access` points to a valid `ExplicitAccessW` whose `ptstr_name` holds a validated `PSID`; `old_dacl` lives while `_sd_guard` lives.
+        let merge_err = unsafe { SetEntriesInAclW(1, std::ptr::addr_of!(access), old_dacl, &mut new_dacl) };
+        let _dacl_guard = OwnedLocalAlloc(new_dacl.cast());
+        if merge_err != 0 || new_dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("SetEntriesInAclW failed for {}: {}", path.display(), io::Error::from_raw_os_error(merge_err as i32)),
+            ));
+        }
+
+        // SAFETY: `path_w` is NUL-terminated and `new_dacl` is a valid ACL owned by `_dacl_guard`.
+        let set_err = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null(),
+            )
+        };
+        if set_err != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("SetNamedSecurityInfoW failed for {}: {}", path.display(), io::Error::from_raw_os_error(set_err as i32)),
+            ));
+        }
+        Ok(())
+    }
+
+    impl PreparedWindowsSandbox {
+        pub(crate) fn prepare(policy: &WindowsProcessSandbox) -> io::Result<Self> {
+            validate_windows_policy(policy)?;
+            let appcontainer_sid = ensure_appcontainer_sid(&policy.profile_name)?;
+
+            for root in &policy.read_only_roots {
+                grant_ntfs_dacl_access(root, appcontainer_sid.0, false)?;
+            }
+            for root in &policy.writable_roots {
+                grant_ntfs_dacl_access(root, appcontainer_sid.0, true)?;
+            }
+
+            let (cap_sid_storage, cap_attr, cap_ptr, cap_count) = if policy.allow_network_capability {
+                let mut storage = Box::new([0u32; MAX_SID_WORDS]);
+                let mut sid_bytes = std::mem::size_of::<[u32; MAX_SID_WORDS]>() as u32;
+                // SAFETY: `storage` is 68 bytes (`SECURITY_MAX_SID_SIZE`) aligned to `u32` and `&mut sid_bytes` holds its byte capacity.
+                let ok =
+                    unsafe { CreateWellKnownSid(WinCapabilityInternetClientSid, std::ptr::null_mut(), storage.as_mut_ptr().cast::<c_void>(), &mut sid_bytes) };
+                if ok == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("CreateWellKnownSid(WinCapabilityInternetClientSid) failed: {}", io::Error::last_os_error()),
+                    ));
+                }
+                let mut attr = Box::new(SID_AND_ATTRIBUTES { Sid: storage.as_mut_ptr().cast::<c_void>(), Attributes: SE_GROUP_ENABLED });
+                let ptr = std::ptr::from_mut(attr.as_mut());
+                (Some(storage), Some(attr), ptr, 1u32)
+            } else {
+                (None, None, std::ptr::null_mut(), 0u32)
+            };
+
+            let capabilities =
+                Box::new(SECURITY_CAPABILITIES { AppContainerSid: appcontainer_sid.0, Capabilities: cap_ptr, CapabilityCount: cap_count, Reserved: 0 });
+
+            Ok(Self {
+                capabilities,
+                _capability_attr: cap_attr,
+                _capability_sid_storage: cap_sid_storage,
+                _appcontainer_sid: appcontainer_sid,
+                job_limits: policy.job_limits,
+            })
+        }
+
+        pub(crate) fn job_limits(&self) -> &WindowsJobLimitsSpec {
+            &self.job_limits
+        }
+
+        pub(crate) fn security_capabilities(&self) -> &SECURITY_CAPABILITIES {
+            &self.capabilities
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use imp::PreparedWindowsSandbox;
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn job_limits_combine_breakaway_active_process_and_memory_ceilings() {
+        let base = resolve_job_limits(false, false, None);
+        assert_eq!(base.limit_flags, JOB_LIMIT_KILL_ON_JOB_CLOSE);
+        assert_eq!(base.active_process_limit, None);
+        assert_eq!(base.job_memory_limit, None);
+        assert!(!base.breakaway_ok);
+
+        let helper = resolve_job_limits(true, false, None);
+        assert_eq!(helper.limit_flags, JOB_LIMIT_KILL_ON_JOB_CLOSE | JOB_LIMIT_BREAKAWAY_OK);
+        assert!(helper.breakaway_ok);
+
+        let sb = WindowsJobLimitsSpec { kill_on_job_close: true, disallow_breakaway: true, active_process_limit: 64, memory_limit_bytes: 512 * 1024 * 1024 };
+        // Sandbox overrides breakaway even when caller requested it, and attaches process + memory limits.
+        let confined = resolve_job_limits(true, false, Some(&sb));
+        assert_eq!(confined.limit_flags, JOB_LIMIT_KILL_ON_JOB_CLOSE | JOB_LIMIT_ACTIVE_PROCESS | JOB_LIMIT_JOB_MEMORY);
+        assert_eq!(confined.active_process_limit, Some(64));
+        assert_eq!(confined.job_memory_limit, Some(512 * 1024 * 1024));
+        assert!(!confined.breakaway_ok);
+
+        // Combining `no_child_processes` with sandbox picks the stricter ceiling (1).
+        let strict = resolve_job_limits(true, true, Some(&sb));
+        assert_eq!(strict.active_process_limit, Some(1));
+        assert_eq!(strict.limit_flags & JOB_LIMIT_BREAKAWAY_OK, 0);
+    }
+
+    #[test]
+    fn windows_policy_validation_fails_closed_on_invalid_inputs() {
+        let base = WindowsProcessSandbox {
+            profile_name: "easyhub.sandbox.workspace".to_owned(),
+            allow_network_capability: false,
+            read_only_roots: Vec::new(),
+            writable_roots: vec![PathBuf::from(r"C:\workspace\project")],
+            job_limits: WindowsJobLimitsSpec {
+                kill_on_job_close: true,
+                disallow_breakaway: true,
+                active_process_limit: 64,
+                memory_limit_bytes: 2 * 1024 * 1024 * 1024,
+            },
+        };
+        assert!(validate_windows_policy(&base).is_ok());
+
+        // Allowing breakaway or disabling kill-on-close fails closed.
+        let mut bad_job = base.clone();
+        bad_job.job_limits.disallow_breakaway = false;
+        assert_eq!(validate_windows_policy(&bad_job).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let mut bad_kill = base.clone();
+        bad_kill.job_limits.kill_on_job_close = false;
+        assert_eq!(validate_windows_policy(&bad_kill).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // Overlong or malicious profile names fail closed.
+        let mut bad_name = base.clone();
+        bad_name.profile_name = "a".repeat(MAX_APPCONTAINER_PROFILE_NAME_LEN + 1);
+        assert_eq!(validate_windows_policy(&bad_name).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let mut bad_chars = base.clone();
+        bad_chars.profile_name = "easyhub/escape".to_owned();
+        assert_eq!(validate_windows_policy(&bad_chars).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        // Drive root, ADS colon, POSIX path, parent traversal, and unbounded roots fail closed.
+        for bad_root in [r"C:\", r"C:\.", r"C:\ws\evil:stream", "/tmp/ws", r"C:\ws\..\escape"] {
+            let mut bad = base.clone();
+            bad.writable_roots = vec![PathBuf::from(bad_root)];
+            assert_eq!(validate_windows_policy(&bad).unwrap_err().kind(), io::ErrorKind::InvalidInput, "root {bad_root} must fail");
+        }
+
+        let mut too_many = base;
+        too_many.writable_roots = (0..=MAX_WINDOWS_ACL_ROOTS).map(|i| PathBuf::from(format!(r"C:\ws\dir{i}"))).collect();
+        assert_eq!(validate_windows_policy(&too_many).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+}

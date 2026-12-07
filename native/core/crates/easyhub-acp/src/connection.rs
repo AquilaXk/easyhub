@@ -209,6 +209,7 @@ fn spawn_request(launch: Launch, stdin_piped: bool) -> SpawnRequest {
         owner: ProcessOwner::Internal,
         time_limit: None,
         no_child_processes: launch.no_child_processes,
+        sandbox: None,
     }
 }
 

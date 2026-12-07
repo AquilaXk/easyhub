@@ -774,6 +774,7 @@ impl TerminalTabs {
             owner: ProcessOwner::TerminalTab { tab_id: TerminalTabId::from(tab_id) },
             time_limit: None,
             no_child_processes: false,
+            sandbox: None,
         };
         let on_exit: ExitHook = {
             let tab = Arc::clone(&tab);

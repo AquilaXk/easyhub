@@ -166,6 +166,7 @@ fn start_child(req: &SpawnRequest, capture_files: Option<(File, File)>, control:
                 stdout: capture_files.as_ref().map(|(out_file, _)| out_file.as_handle()).or_else(|| stdout.as_ref().map(|(_, write)| write.as_handle())),
                 stderr: capture_files.as_ref().map(|(_, err_file)| err_file.as_handle()).or_else(|| stderr.as_ref().map(|(_, write)| write.as_handle())),
             },
+            security_capabilities: None,
         },
     )?;
     // The ends the child owns close here (the pipe tuples drop their write halves), so each

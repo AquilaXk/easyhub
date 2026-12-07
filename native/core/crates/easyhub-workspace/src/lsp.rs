@@ -860,6 +860,7 @@ fn spawn_request(handle: &ProcessHandle, executable: &Path, spec: &Spec, root: &
         owner: ProcessOwner::Lsp { root: AbsPath::new(root.to_path_buf())?, language: language_id.to_owned() },
         time_limit: None,
         no_child_processes: false,
+        sandbox: None,
     })
 }
 

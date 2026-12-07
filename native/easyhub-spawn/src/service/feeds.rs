@@ -805,6 +805,7 @@ mod tests {
                     owner: ProcessOwner::Internal,
                     time_limit: None,
                     no_child_processes: false,
+                    sandbox: None,
                 },
                 crate::manager::SpawnOptions { replays_after_exit: true, ..Default::default() },
             )
@@ -862,6 +863,7 @@ mod tests {
                     owner: ProcessOwner::Internal,
                     time_limit: None,
                     no_child_processes: false,
+                    sandbox: None,
                 },
                 crate::manager::SpawnOptions { replays_after_exit: true, ..Default::default() },
             )
@@ -1028,6 +1030,7 @@ mod tests {
                     owner: ProcessOwner::Internal,
                     time_limit: None,
                     no_child_processes: false,
+                    sandbox: None,
                 },
                 crate::manager::SpawnOptions { replays_after_exit: true, ..Default::default() },
             )
@@ -1103,6 +1106,7 @@ mod tests {
                     owner: ProcessOwner::Internal,
                     time_limit: None,
                     no_child_processes: false,
+                    sandbox: None,
                 },
                 crate::manager::SpawnOptions { replays_after_exit: true, ..Default::default() },
             )

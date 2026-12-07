@@ -35,6 +35,7 @@ use windows_sys::Win32::Foundation::DuplicateHandle;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
@@ -49,6 +50,7 @@ use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_JOB_LIST;
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE;
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES;
 use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
 use windows_sys::Win32::System::Threading::ResumeThread;
 use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
@@ -74,6 +76,8 @@ pub(crate) struct Spawn<'a> {
     /// The child's whole environment; `None` is this process's own.
     pub env: Option<&'a [(OsString, OsString)]>,
     pub stdio: Stdio<'a>,
+    /// Optional AppContainer security capabilities attached via `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`.
+    pub security_capabilities: Option<&'a SECURITY_CAPABILITIES>,
 }
 
 /// A process started by [`spawn`].
@@ -419,10 +423,14 @@ pub(crate) fn spawn_observed_until(
     };
 
     let at_creation = join == Join::AtCreation;
-    let mut list = AttributeList::new(1 + u32::from(at_creation))?;
+    let has_security_caps = spec.security_capabilities.is_some();
+    let mut list = AttributeList::new(1 + u32::from(at_creation) + u32::from(has_security_caps))?;
     let job_list = [job];
     if at_creation {
         list.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, job_list.as_ptr().cast(), std::mem::size_of::<HANDLE>())?;
+    }
+    if let Some(caps) = spec.security_capabilities {
+        list.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, std::ptr::from_ref(caps).cast(), std::mem::size_of::<SECURITY_CAPABILITIES>())?;
     }
     let handle_list = duplicates.as_ref().map(|d| [d[0].0, d[1].0, d[2].0]);
     match (&spec.stdio, &handle_list) {
@@ -524,8 +532,11 @@ mod tests {
     fn refusal(program: &str, command_line: &str, env: Option<&[(OsString, OsString)]>) -> io::ErrorKind {
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         assert!(!job.is_null());
-        let started =
-            spawn(job, Join::BeforeRun, &Spawn { program, command_line, cwd: None, env, stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None } });
+        let started = spawn(
+            job,
+            Join::BeforeRun,
+            &Spawn { program, command_line, cwd: None, env, stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None }, security_capabilities: None },
+        );
         let kind = match started {
             Ok(process) => {
                 let _ = process.terminate(1);
@@ -571,7 +582,14 @@ mod tests {
         let started = spawn(
             job,
             Join::AtCreation,
-            &Spawn { program: &exe, command_line: &line, cwd: Some(&dir), env: Some(&env), stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None } },
+            &Spawn {
+                program: &exe,
+                command_line: &line,
+                cwd: Some(&dir),
+                env: Some(&env),
+                stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None },
+                security_capabilities: None,
+            },
         );
         let outcome = match &started {
             Ok(child) => child.wait_for(60_000).map_err(|error| error.to_string()),

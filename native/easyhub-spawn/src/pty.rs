@@ -166,9 +166,10 @@ pub(crate) fn spawn(
     env: &[(OsString, OsString)],
     size: PtySize,
     containment: &Containment,
+    sandbox: &crate::sandbox::PreparedSandbox,
     abandoned: &(dyn Fn() -> bool + Sync),
 ) -> io::Result<PtyParts> {
-    spawn_with_ownership(launch, cwd, env, size, containment, abandoned, PtyOwnership::Tied)
+    spawn_with_ownership(launch, cwd, env, size, containment, sandbox, abandoned, PtyOwnership::Tied)
 }
 
 #[cfg(unix)]
@@ -262,6 +263,7 @@ mod windows {
         env: &[(OsString, OsString)],
         size: PtySize,
         containment: &Containment,
+        sandbox: &crate::sandbox::PreparedSandbox,
         abandoned: &(dyn Fn() -> bool + Sync),
         _ownership: PtyOwnership,
     ) -> io::Result<PtyParts> {
@@ -303,6 +305,7 @@ mod windows {
                     cwd: Some(cwd),
                     env: Some(env),
                     stdio: winspawn::Stdio::Console(console),
+                    security_capabilities: sandbox.windows_security_capabilities(),
                 },
                 observe,
                 abandoned,
@@ -352,9 +355,15 @@ mod unix {
         env: &[(OsString, OsString)],
         size: PtySize,
         containment: &Containment,
+        sandbox: &crate::sandbox::PreparedSandbox,
         _abandoned: &(dyn Fn() -> bool + Sync),
         ownership: PtyOwnership,
     ) -> io::Result<PtyParts> {
+        #[cfg(target_os = "linux")]
+        let linux_sandbox = sandbox.clone_linux_exec()?;
+        #[cfg(not(target_os = "linux"))]
+        sandbox.ensure_unconfined_on_non_linux()?;
+
         let (mut master, mut slave) = (-1, -1);
         // Apple's openpty takes `*mut` for termios and winsize, Linux's `*const`; `*mut` coerces to both.
         let mut ws = winsize(size);
@@ -372,7 +381,7 @@ mod unix {
         cmd.stdin(Stdio::from(slave.try_clone()?));
         cmd.stdout(Stdio::from(slave.try_clone()?));
         cmd.stderr(Stdio::from(slave));
-        // SAFETY: only async-signal-safe calls between fork and exec.
+        // SAFETY: only async-signal-safe calls between fork and exec (session setup, TIOCSCTTY, and Linux Landlock/seccomp syscalls).
         unsafe {
             cmd.pre_exec(move || {
                 match ownership {
@@ -389,6 +398,10 @@ mod unix {
                 }
                 if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(sb) = &linux_sandbox {
+                    sb.apply_in_child()?;
                 }
                 Ok(())
             });

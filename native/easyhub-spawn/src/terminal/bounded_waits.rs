@@ -47,6 +47,7 @@ async fn wait_gone_ends_when_a_descendant_holds_the_pipe() {
             owner: ProcessOwner::Internal,
             time_limit: None,
             no_child_processes: false,
+            sandbox: None,
         })
         .await
         .unwrap();

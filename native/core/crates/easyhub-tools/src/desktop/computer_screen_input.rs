@@ -767,6 +767,7 @@ impl Inner {
             owner: ProcessOwner::ComputerHelper { scope: None },
             time_limit,
             no_child_processes: false,
+            sandbox: None,
         }
     }
 

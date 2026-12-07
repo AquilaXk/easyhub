@@ -655,6 +655,7 @@ pub(super) async fn run_short(manager: &dyn ProcessManager, env: &Env, program: 
         owner: ProcessOwner::Internal,
         time_limit: None,
         no_child_processes: false,
+        sandbox: None,
     };
     manager.spawn(request).await.ok()?;
     let mut events = manager.subscribe_holding(&handle, Some(0)).ok()?;

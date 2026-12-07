@@ -5,8 +5,8 @@
 //! enforce lexical workspace containment in [`SandboxPolicy::try_resolve_in_workspace`] and
 //! fail-closed OS-native confinement in [`SandboxManager::try_transform`]:
 //! - macOS: Seatbelt (`/usr/bin/sandbox-exec`) SBPL profile generation and command wrapping;
-//! - Linux: Landlock + seccomp-bpf policy builder (fails closed until native launcher enforces it);
-//! - Windows: AppContainer + Job Object policy builder (fails closed until native launcher enforces it).
+//! - Linux: Landlock + seccomp-bpf + `PR_SET_NO_NEW_PRIVS` policy enforced by `easyhub-spawn`;
+//! - Windows: AppContainer + Job Object policy enforced by `easyhub-spawn`.
 
 pub mod linux;
 pub mod seatbelt;
@@ -263,13 +263,12 @@ impl SandboxManager {
                     Ok(ExecRequest { sandbox: SandboxType::MacOsSeatbelt, command: wrapped, os_policy: Some(OsSandboxPolicy::MacOsSeatbelt(profile)) })
                 }
                 HostPlatform::Linux => {
-                    // Build and validate the Landlock/seccomp policy, then fail closed if no native launcher enforces it.
-                    let _built = linux::build_workspace_only_policy(workspace_root, writable_roots, *allow_network)?;
-                    Err(SandboxError::UnsupportedPlatform { requested: "linux-landlock-seccomp-launcher", host: platform.as_str() })
+                    let built = linux::build_workspace_only_policy(workspace_root, writable_roots, *allow_network)?;
+                    Ok(ExecRequest { sandbox: SandboxType::LinuxLandlockSeccomp, command, os_policy: Some(OsSandboxPolicy::LinuxLandlockSeccomp(built)) })
                 }
                 HostPlatform::Windows => {
-                    let _built = windows::build_workspace_only_policy(workspace_root, writable_roots, *allow_network)?;
-                    Err(SandboxError::UnsupportedPlatform { requested: "windows-appcontainer-launcher", host: platform.as_str() })
+                    let built = windows::build_workspace_only_policy(workspace_root, writable_roots, *allow_network)?;
+                    Ok(ExecRequest { sandbox: SandboxType::WindowsAppContainerJob, command, os_policy: Some(OsSandboxPolicy::WindowsAppContainerJob(built)) })
                 }
                 HostPlatform::Other => Err(SandboxError::UnsupportedPlatform { requested: "os-native-sandbox", host: platform.as_str() }),
             },
@@ -280,12 +279,12 @@ impl SandboxManager {
                     Ok(ExecRequest { sandbox: SandboxType::MacOsSeatbelt, command: wrapped, os_policy: Some(OsSandboxPolicy::MacOsSeatbelt(profile)) })
                 }
                 HostPlatform::Linux => {
-                    let _built = linux::build_read_only_policy(workspace_root, *allow_network)?;
-                    Err(SandboxError::UnsupportedPlatform { requested: "linux-landlock-seccomp-launcher", host: platform.as_str() })
+                    let built = linux::build_read_only_policy(workspace_root, *allow_network)?;
+                    Ok(ExecRequest { sandbox: SandboxType::LinuxLandlockSeccomp, command, os_policy: Some(OsSandboxPolicy::LinuxLandlockSeccomp(built)) })
                 }
                 HostPlatform::Windows => {
-                    let _built = windows::build_read_only_policy(workspace_root, *allow_network)?;
-                    Err(SandboxError::UnsupportedPlatform { requested: "windows-appcontainer-launcher", host: platform.as_str() })
+                    let built = windows::build_read_only_policy(workspace_root, *allow_network)?;
+                    Ok(ExecRequest { sandbox: SandboxType::WindowsAppContainerJob, command, os_policy: Some(OsSandboxPolicy::WindowsAppContainerJob(built)) })
                 }
                 HostPlatform::Other => Err(SandboxError::UnsupportedPlatform { requested: "os-native-sandbox", host: platform.as_str() }),
             },
@@ -503,9 +502,37 @@ mod tests {
         let ads_policy = SandboxPolicy::workspace_only(r"C:\workspace\evil:stream");
         assert!(manager.build_os_policy(&ads_policy, HostPlatform::Windows).is_err());
 
-        // Transform fails closed on platforms without an active launcher enforcer.
+        // Linux and Windows transforms attach native launcher policies; unsupported platforms still fail closed.
         let spec = CommandSpec { program: "sh".into(), args: vec![], cwd: PathBuf::from("/workspace/project"), env: BTreeMap::new() };
-        assert!(matches!(manager.try_transform_for_platform(spec.clone(), &ws_policy, HostPlatform::Linux), Err(SandboxError::UnsupportedPlatform { .. })));
+        let linux_req = manager.try_transform_for_platform(spec.clone(), &ws_policy, HostPlatform::Linux).expect("linux transform");
+        assert_eq!(linux_req.sandbox, SandboxType::LinuxLandlockSeccomp);
+        assert_eq!(linux_req.command, spec);
+        assert!(
+            matches!(linux_req.os_policy, Some(OsSandboxPolicy::LinuxLandlockSeccomp(ref p)) if p.rules.iter().any(|r| r.path == Path::new("/dev/null") && r.access == linux::LandlockAccess::ReadWrite))
+        );
+
+        let linux_ro =
+            manager.try_transform_for_platform(spec.clone(), &SandboxPolicy::read_only("/workspace/project"), HostPlatform::Linux).expect("linux ro");
+        assert_eq!(linux_ro.sandbox, SandboxType::LinuxLandlockSeccomp);
+        assert!(matches!(
+            linux_ro.os_policy,
+            Some(OsSandboxPolicy::LinuxLandlockSeccomp(ref p)) if p.rules.iter().any(|r| r.path == Path::new("/workspace/project") && r.access == linux::LandlockAccess::ReadOnly)
+        ));
+
+        let win_spec = CommandSpec { program: "cmd.exe".into(), args: vec![], cwd: PathBuf::from(r"C:\workspace\project"), env: BTreeMap::new() };
+        let win_req = manager.try_transform_for_platform(win_spec.clone(), &win_policy, HostPlatform::Windows).expect("windows transform");
+        assert_eq!(win_req.sandbox, SandboxType::WindowsAppContainerJob);
+        assert_eq!(win_req.command, win_spec);
+        assert!(matches!(win_req.os_policy, Some(OsSandboxPolicy::WindowsAppContainerJob(_))));
+
+        let win_ro =
+            manager.try_transform_for_platform(win_spec, &SandboxPolicy::read_only(r"C:\workspace\project"), HostPlatform::Windows).expect("windows ro");
+        assert_eq!(win_ro.sandbox, SandboxType::WindowsAppContainerJob);
+        assert!(matches!(
+            win_ro.os_policy,
+            Some(OsSandboxPolicy::WindowsAppContainerJob(ref p)) if p.writable_roots.is_empty() && p.read_only_roots == vec![PathBuf::from(r"C:\workspace\project")]
+        ));
+
         assert!(matches!(manager.try_transform_for_platform(spec, &ws_policy, HostPlatform::Other), Err(SandboxError::UnsupportedPlatform { .. })));
     }
 }

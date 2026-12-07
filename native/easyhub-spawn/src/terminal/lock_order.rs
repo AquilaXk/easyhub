@@ -446,6 +446,7 @@ fn piped(handle: &ProcessHandle, script: &str, posix: &str) -> SpawnRequest {
         owner: ProcessOwner::Internal,
         time_limit: None,
         no_child_processes: false,
+        sandbox: None,
     }
 }
 

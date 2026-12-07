@@ -896,7 +896,7 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     let env: Vec<(OsString, OsString)> = spec.env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect();
     let launch = Launch::from_argv(spec.program.clone(), spec.args.clone());
     let containment = Arc::new(Containment::create(false, false)?);
-    let parts = pty::spawn_with_ownership(&launch, &cwd, &env, size, &containment, &|| false, PtyOwnership::Detached)?;
+    let parts = pty::spawn_with_ownership(&launch, &cwd, &env, size, &containment, &crate::sandbox::PreparedSandbox::None, &|| false, PtyOwnership::Detached)?;
     let PtyParts { mut root, pty, mut reader, writer } = parts;
     let pty = Arc::new(pty);
     let writer = Arc::new(Mutex::new(writer));

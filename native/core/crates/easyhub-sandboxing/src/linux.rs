@@ -36,7 +36,9 @@ pub const SECCOMP_DENIED_SYSCALLS: &[&str] = &[
     "userfaultfd",
 ];
 
-const LINUX_SYSTEM_READ_PATHS: &[&str] = &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev/null", "/dev/zero", "/dev/urandom", "/proc/self"];
+const LINUX_SYSTEM_READ_PATHS: &[&str] = &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev/urandom", "/proc/self"];
+// WHY: Allow writes to null sinks in both WorkspaceOnly and ReadOnly modes so standard shell redirections (`>/dev/null`) keep working.
+const LINUX_NULL_SINK_PATHS: &[&str] = &["/dev/null", "/dev/zero"];
 
 /// Landlock access right bitmask flags matching Linux UAPI (`linux/landlock.h`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,9 +87,12 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
     if is_linux_root(&ws) {
         return Err(SandboxError::InvalidWorkspaceRoot { reason: "writable Landlock workspace root must not be '/'".to_owned() });
     }
-    let mut rules = Vec::with_capacity(LINUX_SYSTEM_READ_PATHS.len() + 1 + extra_writable_roots.len());
+    let mut rules = Vec::with_capacity(LINUX_SYSTEM_READ_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1 + extra_writable_roots.len());
     for sys in LINUX_SYSTEM_READ_PATHS {
         rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnly });
+    }
+    for sink in LINUX_NULL_SINK_PATHS {
+        rules.push(LandlockRule { path: PathBuf::from(sink), access: LandlockAccess::ReadWrite });
     }
     rules.push(LandlockRule { path: ws, access: LandlockAccess::ReadWrite });
     for root in extra_writable_roots {
@@ -114,11 +119,17 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
 /// Builds a Linux Landlock + seccomp policy for `ReadOnly` confinement.
 pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Result<LinuxSandboxPolicy, SandboxError> {
     let ws = validate_linux_path(workspace_root)?;
-    let mut rules = Vec::with_capacity(LINUX_SYSTEM_READ_PATHS.len() + 1);
+    let mut rules = Vec::with_capacity(LINUX_SYSTEM_READ_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1);
     for sys in LINUX_SYSTEM_READ_PATHS {
         rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnly });
     }
+    for sink in LINUX_NULL_SINK_PATHS {
+        rules.push(LandlockRule { path: PathBuf::from(sink), access: LandlockAccess::ReadWrite });
+    }
     rules.push(LandlockRule { path: ws, access: LandlockAccess::ReadOnly });
+    if rules.len() > MAX_LANDLOCK_RULES {
+        return Err(SandboxError::PolicyBuildFailed { reason: format!("Landlock rules count {} exceeds limit {MAX_LANDLOCK_RULES}", rules.len()) });
+    }
     Ok(LinuxSandboxPolicy {
         min_landlock_abi: if allow_network { 1 } else { 4 },
         no_new_privs: true,

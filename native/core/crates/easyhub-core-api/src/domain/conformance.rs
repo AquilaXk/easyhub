@@ -287,6 +287,7 @@ fn spawn_request(handle: &str, command: CommandSpec, cwd: &AbsPath) -> SpawnRequ
         owner: ProcessOwner::Internal,
         time_limit: None,
         no_child_processes: false,
+        sandbox: None,
     }
 }
 

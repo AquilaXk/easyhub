@@ -455,6 +455,7 @@ impl CommandRunner {
             owner: ProcessOwner::Internal,
             time_limit: Some(timeout),
             no_child_processes: false,
+            sandbox: None,
         };
         if detached {
             // The hook outlives the initiating turn (Node's `runDetached`): the write is started and the call returns.

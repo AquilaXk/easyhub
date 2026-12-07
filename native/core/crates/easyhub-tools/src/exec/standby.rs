@@ -172,6 +172,7 @@ impl Standby {
             owner: ProcessOwner::Internal,
             time_limit: None,
             no_child_processes: false,
+            sandbox: None,
         };
         let (standby, processes, shell, env, cancel) = (Arc::clone(self), Arc::clone(processes), shell.to_owned(), signature(env), self.cancel.clone());
         easyhub_rt::spawn("shell-standby", TaskClass::Work, async move {
