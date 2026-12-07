@@ -2,18 +2,14 @@
 //!
 //! Design reference: DeerFlow `backend/app/channels/telegram.py` (MIT; see `NOTICE.md`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, build_channel_http_client,
-    read_bounded_response, stop_worker_bounded,
+    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
+    has_control_chars, read_bounded_response, validate_http_base_url,
 };
 
 // WHY: Telegram Bot API caps plain sendMessage text at 4096 UTF-16 code units.
@@ -44,12 +40,11 @@ impl TelegramConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("telegram bot_token must be non-empty"));
+        let token = self.bot_token.trim();
+        if token.is_empty() || has_control_chars(token) || token.contains(['/', '?', '#', ' ', '\t']) {
+            return Err(ChannelError::InvalidConfig("telegram bot_token must be non-empty and URL-path safe"));
         }
-        if self.api_base_url.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("telegram api_base_url must be non-empty"));
-        }
+        validate_http_base_url(&self.api_base_url, "telegram api_base_url must use http:// or https://")?;
         Ok(())
     }
 }
@@ -77,24 +72,18 @@ pub fn split_utf16_chunks(text: &str, max_utf16_units: usize) -> Vec<String> {
     chunks
 }
 
-struct WorkerState {
-    cancel: CancellationToken,
-    handle: Option<JoinHandle<()>>,
-}
-
 /// Telegram long-polling outbound adapter requiring no inbound webhook or public IP.
 pub struct TelegramOutboundChannel {
     config: TelegramConfig,
     client: reqwest::Client,
-    running: Arc<AtomicBool>,
-    worker: Mutex<Option<WorkerState>>,
+    slot: WorkerSlot,
 }
 
 impl TelegramOutboundChannel {
     pub fn new(config: TelegramConfig) -> Result<Self, ChannelError> {
         config.validate()?;
         let client = build_channel_http_client(config.http_timeout)?;
-        Ok(Self { config, client, running: Arc::new(AtomicBool::new(false)), worker: Mutex::new(None) })
+        Ok(Self { config, client, slot: WorkerSlot::new() })
     }
 
     fn endpoint(&self, method: &str) -> String {
@@ -150,46 +139,28 @@ impl OutboundChannel for TelegramOutboundChannel {
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.slot.is_running()
     }
 
     async fn start(&self) -> Result<(), ChannelError> {
-        if self.is_running() {
+        let Some(expected_gen) = self.slot.begin_start() else {
             return Ok(());
-        }
+        };
         // Verify outbound long-polling path before marking the channel live.
         let _ = self.poll_once(None).await?;
-        let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
-        let interval = self.config.poll_interval;
-        let running_flag = Arc::clone(&self.running);
-        running_flag.store(true, Ordering::SeqCst);
-
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = worker_cancel.cancelled() => break,
-                    () = easyhub_rt::time::sleep(interval) => {}
-                }
-            }
-            running_flag.store(false, Ordering::SeqCst);
-        });
-        *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WorkerState { cancel, handle: Some(handle) });
-        Ok(())
+        self.slot.finish_start("telegram", expected_gen, self.config.poll_interval)
     }
 
     async fn stop(&self, timeout: Duration) -> Result<(), ChannelError> {
-        let state = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(state) = state {
-            stop_worker_bounded("telegram", &state.cancel, state.handle, timeout).await?;
-        }
-        Ok(())
+        self.slot.stop("telegram", timeout).await
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<DeliveryReceipt, ChannelError> {
         if !self.is_running() {
             return Err(ChannelError::Unavailable(ChannelUnavailable::new("telegram", "channel is not running")));
+        }
+        if msg.chat_id.trim().is_empty() {
+            return Err(ChannelError::PlatformRejected { channel: "telegram", status: 400, detail: "chat_id must be non-empty".to_owned() });
         }
         let chunks = split_utf16_chunks(&msg.text, TELEGRAM_MAX_MESSAGE_LENGTH);
         if chunks.is_empty() {
@@ -247,6 +218,7 @@ mod tests {
     use hyper::{Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     async fn start_mock_telegram() -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -2,22 +2,22 @@
 //!
 //! Design reference: DeerFlow `backend/app/channels/discord.py` (MIT; see `NOTICE.md`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, build_channel_http_client,
-    read_bounded_response, stop_worker_bounded,
+    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
+    has_control_chars, read_bounded_response, validate_http_base_url,
 };
 
 // WHY: Discord enforces a strict 2000-character limit per channel message.
 pub const DISCORD_MAX_MESSAGE_LEN: usize = 2000;
+
+// WHY: Bounds parsed Discord 429 retry_after floats to a sane 1-hour maximum against hostile servers.
+const DISCORD_MAX_RETRY_AFTER_SECS: u64 = 3600;
 
 // WHY: Default Discord REST API base; overridable in tests for offline mock verification.
 pub const DISCORD_DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
@@ -41,53 +41,103 @@ impl DiscordConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("discord bot_token must be non-empty"));
+        if self.bot_token.trim().is_empty() || has_control_chars(&self.bot_token) {
+            return Err(ChannelError::InvalidConfig("discord bot_token must be non-empty and free of control characters"));
         }
-        if self.api_base_url.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("discord api_base_url must be non-empty"));
-        }
+        validate_http_base_url(&self.api_base_url, "discord api_base_url must use http:// or https://")?;
         Ok(())
+    }
+}
+
+fn make_fence_opener(lang: &str, max_chars: usize) -> String {
+    let lang_chars = lang.chars().count();
+    // Reserve: "```" (3) + lang + "\n" (1) + at least 1 body char + "\n```" (4) <= max_chars.
+    if lang_chars <= 24 && lang_chars + 9 <= max_chars { format!("```{lang}") } else { "```".to_owned() }
+}
+
+fn flush_discord_chunk(chunks: &mut Vec<String>, current: &mut String, current_chars: &mut usize, open_fence: Option<&str>) {
+    if let Some(opener) = open_fence {
+        if !current.ends_with('\n') {
+            current.push('\n');
+        }
+        current.push_str("```");
+        chunks.push(std::mem::take(current));
+        *current = format!("{opener}\n");
+        *current_chars = current.chars().count();
+    } else {
+        chunks.push(std::mem::take(current));
+        *current_chars = 0;
     }
 }
 
 /// Splits `text` into Discord-safe chunks of at most `max_chars` characters, preserving
 /// triple-backtick code fences by closing an open fence at chunk end and reopening it on the next chunk.
 pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() || max_chars < 16 {
-        return if text.is_empty() { Vec::new() } else { vec![text.chars().take(max_chars).collect()] };
+    if text.is_empty() || max_chars == 0 {
+        return Vec::new();
+    }
+    if max_chars < 16 {
+        let mut plain = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let split_byte = rest.char_indices().nth(max_chars).map_or(rest.len(), |(b, _)| b);
+            plain.push(rest[..split_byte].to_owned());
+            rest = &rest[split_byte..];
+        }
+        return plain;
     }
     let mut chunks = Vec::new();
     let mut current = String::new();
     let mut current_chars = 0usize;
     let mut open_fence: Option<String> = None;
 
-    for raw_line in text.split_inclusive('\n') {
-        let line = raw_line;
+    for line in text.split_inclusive('\n') {
         let line_chars = line.chars().count();
+        let trimmed = line.trim();
+        let fence_rest = trimmed.strip_prefix("```");
+        let is_closing_fence = fence_rest.is_some() && open_fence.is_some();
+        let is_opening_fence = fence_rest.is_some() && open_fence.is_none();
 
-        // Reserve room for closing "\n```" whenever a fence is open.
-        let close_reserve = if open_fence.is_some() { 4 } else { 0 };
+        // Closing fence closes the open block itself, so it needs no extra closing reserve;
+        // opening fence or content inside an open fence must leave 4 chars for "\n```".
+        let close_reserve = if is_closing_fence {
+            0
+        } else if open_fence.is_some() || is_opening_fence {
+            4
+        } else {
+            0
+        };
+
         if current_chars > 0 && current_chars + line_chars + close_reserve > max_chars {
-            if let Some(opener) = &open_fence {
+            if is_closing_fence {
+                // Close the chunk cleanly with its closing fence and clear `open_fence` without reopening empty.
                 if !current.ends_with('\n') {
                     current.push('\n');
                 }
                 current.push_str("```");
                 chunks.push(std::mem::take(&mut current));
-                current = format!("{opener}\n");
-                current_chars = current.chars().count();
-            } else {
-                chunks.push(std::mem::take(&mut current));
                 current_chars = 0;
+                open_fence = None;
+                continue;
             }
+            flush_discord_chunk(&mut chunks, &mut current, &mut current_chars, open_fence.as_deref());
         }
 
         // If a single line itself exceeds the remaining budget, slice by chars cleanly.
         let mut remaining = line;
         while !remaining.is_empty() {
-            let reserve = if open_fence.is_some() { 4 } else { 0 };
-            let budget = max_chars.saturating_sub(current_chars + reserve).max(1);
+            let reserve = if is_closing_fence {
+                0
+            } else if open_fence.is_some() || is_opening_fence {
+                4
+            } else {
+                0
+            };
+            let mut budget = max_chars.saturating_sub(current_chars + reserve);
+            if budget == 0 {
+                flush_discord_chunk(&mut chunks, &mut current, &mut current_chars, open_fence.as_deref());
+                budget = max_chars.saturating_sub(current_chars + reserve).max(1);
+            }
             let rem_chars = remaining.chars().count();
             if rem_chars <= budget {
                 current.push_str(remaining);
@@ -96,30 +146,17 @@ pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
             } else {
                 let split_byte = remaining.char_indices().nth(budget).map_or(remaining.len(), |(b, _)| b);
                 current.push_str(&remaining[..split_byte]);
+                current_chars += budget;
                 remaining = &remaining[split_byte..];
-                if let Some(opener) = &open_fence {
-                    if !current.ends_with('\n') {
-                        current.push('\n');
-                    }
-                    current.push_str("```");
-                    chunks.push(std::mem::take(&mut current));
-                    current = format!("{opener}\n");
-                    current_chars = current.chars().count();
-                } else {
-                    chunks.push(std::mem::take(&mut current));
-                    current_chars = 0;
-                }
+                flush_discord_chunk(&mut chunks, &mut current, &mut current_chars, open_fence.as_deref());
             }
         }
 
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(rest) = fence_rest {
             if open_fence.is_some() {
                 open_fence = None;
             } else {
-                let lang = rest.trim();
-                let opener = if lang.len() <= 24 { format!("```{lang}") } else { "```".to_owned() };
-                open_fence = Some(opener);
+                open_fence = Some(make_fence_opener(rest.trim(), max_chars));
             }
         }
     }
@@ -130,25 +167,19 @@ pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-struct WorkerState {
-    cancel: CancellationToken,
-    handle: Option<JoinHandle<()>>,
-}
-
 /// Discord Gateway + REST outbound adapter requiring no public IP or inbound webhook.
 pub struct DiscordOutboundChannel {
     config: DiscordConfig,
     client: reqwest::Client,
-    running: Arc<AtomicBool>,
     gateway_url: Mutex<Option<String>>,
-    worker: Mutex<Option<WorkerState>>,
+    slot: WorkerSlot,
 }
 
 impl DiscordOutboundChannel {
     pub fn new(config: DiscordConfig) -> Result<Self, ChannelError> {
         config.validate()?;
         let client = build_channel_http_client(config.http_timeout)?;
-        Ok(Self { config, client, running: Arc::new(AtomicBool::new(false)), gateway_url: Mutex::new(None), worker: Mutex::new(None) })
+        Ok(Self { config, client, gateway_url: Mutex::new(None), slot: WorkerSlot::new() })
     }
 
     pub fn resolved_gateway_url(&self) -> Option<String> {
@@ -167,9 +198,11 @@ impl DiscordOutboundChannel {
             .await
             .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("discord", "gateway/bot transport failed")))?;
         let status = response.status().as_u16();
+        let header_retry = parse_discord_retry_after_header(response.headers());
         let body = read_bounded_response("discord", response).await?;
         if status == 429 {
-            return Err(ChannelError::RateLimited { channel: "discord", retry_after_secs: 5 });
+            let retry_after = parse_discord_retry_after_body(&body).or(header_retry).unwrap_or(5);
+            return Err(ChannelError::RateLimited { channel: "discord", retry_after_secs: retry_after });
         }
         if status != 200 {
             return Err(ChannelError::PlatformRejected { channel: "discord", status, detail: "gateway/bot failed".to_owned() });
@@ -188,6 +221,23 @@ impl DiscordOutboundChannel {
     }
 }
 
+fn parse_discord_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let f = headers.get("retry-after")?.to_str().ok()?.trim().parse::<f64>().ok()?;
+    clamp_retry_after(f)
+}
+
+fn parse_discord_retry_after_body(body: &[u8]) -> Option<u64> {
+    let f = serde_json::from_slice::<Value>(body).ok()?.get("retry_after")?.as_f64()?;
+    clamp_retry_after(f)
+}
+
+fn clamp_retry_after(secs: f64) -> Option<u64> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some((secs.ceil() as u64).clamp(1, DISCORD_MAX_RETRY_AFTER_SECS))
+}
+
 #[async_trait]
 impl OutboundChannel for DiscordOutboundChannel {
     fn name(&self) -> &'static str {
@@ -195,41 +245,20 @@ impl OutboundChannel for DiscordOutboundChannel {
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.slot.is_running()
     }
 
     async fn start(&self) -> Result<(), ChannelError> {
-        if self.is_running() {
+        let Some(expected_gen) = self.slot.begin_start() else {
             return Ok(());
-        }
+        };
         let gw_url = self.fetch_gateway_url().await?;
         *self.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gw_url);
-        let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
-        let interval = self.config.heartbeat_interval;
-        let running_flag = Arc::clone(&self.running);
-        running_flag.store(true, Ordering::SeqCst);
-
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = worker_cancel.cancelled() => break,
-                    () = easyhub_rt::time::sleep(interval) => {}
-                }
-            }
-            running_flag.store(false, Ordering::SeqCst);
-        });
-        *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WorkerState { cancel, handle: Some(handle) });
-        Ok(())
+        self.slot.finish_start("discord", expected_gen, self.config.heartbeat_interval)
     }
 
     async fn stop(&self, timeout: Duration) -> Result<(), ChannelError> {
-        let state = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(state) = state {
-            stop_worker_bounded("discord", &state.cancel, state.handle, timeout).await?;
-        }
-        Ok(())
+        self.slot.stop("discord", timeout).await
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<DeliveryReceipt, ChannelError> {
@@ -258,13 +287,10 @@ impl OutboundChannel for DiscordOutboundChannel {
                 .await
                 .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("discord", "create message transport failed")))?;
             let status = response.status().as_u16();
+            let header_retry = parse_discord_retry_after_header(response.headers());
             let body = read_bounded_response("discord", response).await?;
             if status == 429 {
-                let retry_after = serde_json::from_slice::<Value>(&body)
-                    .ok()
-                    .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
-                    .map(|s| s.ceil().max(1.0) as u64)
-                    .unwrap_or(5);
+                let retry_after = parse_discord_retry_after_body(&body).or(header_retry).unwrap_or(5);
                 return Err(ChannelError::RateLimited { channel: "discord", retry_after_secs: retry_after });
             }
             if !(200..300).contains(&status) {
@@ -292,6 +318,7 @@ mod tests {
     use hyper::{Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     async fn start_mock_discord() -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -332,6 +359,20 @@ mod tests {
         assert!(chunks[1].starts_with("```rust\n"));
         for chunk in &chunks {
             assert!(chunk.chars().count() <= 60, "chunk exceeded limit: {}", chunk.chars().count());
+        }
+
+        // Regression: opening fence right at the chunk edge must NEVER overflow max_chars when closed.
+        let edge = format!("{}\n```rust\nlet x = 1;\n```", "a".repeat(51));
+        let edge_chunks = split_discord_chunks(&edge, 60);
+        for chunk in &edge_chunks {
+            assert!(chunk.chars().count() <= 60, "edge chunk exceeded 60: {} ({chunk:?})", chunk.chars().count());
+        }
+
+        // Regression: wide language tag with small max_chars must fall back to bare ``` and stay <= max_chars.
+        let wide_lang = "```abcdefghijklmnopqrstuvwx\nhello world this is a long line\n```";
+        let wide_chunks = split_discord_chunks(wide_lang, 20);
+        for chunk in &wide_chunks {
+            assert!(chunk.chars().count() <= 20, "wide-lang chunk exceeded 20: {} ({chunk:?})", chunk.chars().count());
         }
     }
 

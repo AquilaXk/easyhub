@@ -954,3 +954,52 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
         err_snap.error
     );
 }
+
+#[tokio::test]
+async fn pii_redaction_preserves_live_transcript_and_prefix_guard_and_fails_closed_on_empty_secret() {
+    use easyhub_agent::compact::pii::PiiRedactionConfig;
+
+    let read_runs = Arc::new(AtomicUsize::new(0));
+    let read_tool = CountingTool::arc("read", true, read_runs.clone(), |_, _| tool_ok("contact: bob@corp.io / 010-2222-3333"));
+
+    let h = Harness::new(vec![
+        turn(vec![call("t1", "read", json!({ "path": "contacts.txt" })), done(StopReason::ToolUse)]),
+        turn(vec![text("Handled cleanly."), done(StopReason::EndTurn)]),
+    ]);
+
+    let mut cfg = config();
+    cfg.pii_redaction = Some(PiiRedactionConfig::enabled("e2e-pii-secret").expect("valid secret"));
+
+    let output = finish(h.run(cfg, vec![read_tool], vec![AgentMessage::user("Email alice@example.com about 010-1234-5678")])).await;
+
+    // Live stored transcript keeps original raw user & tool text untouched.
+    assert!(output.transcript[0].text().contains("alice@example.com"));
+    assert!(output.transcript[0].text().contains("010-1234-5678"));
+    let tool_msg = output.transcript.iter().find(|m| m.tool_call_id() == Some("t1")).expect("tool msg");
+    assert!(tool_msg.text().contains("bob@corp.io"));
+
+    // Wire requests sent to the provider MUST have PII redacted AND share byte-identical turn-1 prefix.
+    let reqs = h.provider.requests();
+    assert_eq!(reqs.len(), 2);
+    let r1_user = wire_text(&reqs[0].messages[0]);
+    let r2_user = wire_text(&reqs[1].messages[0]);
+    assert!(!r1_user.contains("alice@example.com"));
+    assert!(!r1_user.contains("010-1234-5678"));
+    assert!(r1_user.contains("[EMAIL_"));
+    assert!(r1_user.contains("[PHONE_"));
+    assert_eq!(r1_user, r2_user, "turn-1 prefix must stay byte-identical across turns for Prefix Cache");
+
+    let r2_tool = reqs[1].messages.iter().find(|m| m.role == Role::Tool).map(wire_text).expect("wire tool msg");
+    assert!(!r2_tool.contains("bob@corp.io"));
+    assert!(!r2_tool.contains("010-2222-3333"));
+    assert!(r2_tool.contains("[EMAIL_"));
+    assert!(r2_tool.contains("[PHONE_"));
+
+    // Enabled PII redaction with an empty secret MUST fail closed before contacting the provider.
+    let bad_h = Harness::new(vec![turn(vec![text("should never run"), done(StopReason::EndTurn)])]);
+    let mut bad_cfg = config();
+    bad_cfg.pii_redaction = Some(PiiRedactionConfig { enabled: true, token_secret: String::new(), ..PiiRedactionConfig::default() });
+    let err = bad_h.run(bad_cfg, vec![], vec![AgentMessage::user("alice@example.com")]).run().await.expect_err("must fail closed");
+    assert!(bad_h.provider.requests().is_empty(), "provider must not be called when PII redaction fails closed");
+    assert!(err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", err.error);
+}

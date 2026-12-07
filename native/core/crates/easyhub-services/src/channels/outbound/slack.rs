@@ -2,18 +2,15 @@
 //!
 //! Design reference: DeerFlow `backend/app/channels/slack.py` (MIT; see `NOTICE.md`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, build_channel_http_client,
-    read_bounded_response, stop_worker_bounded,
+    ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
+    has_control_chars, read_bounded_response, validate_http_base_url,
 };
 
 // WHY: Bounds 429 Retry-After waits inline on outbound workers to 15 seconds.
@@ -45,15 +42,13 @@ impl SlackConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("slack bot_token must be non-empty"));
+        if self.bot_token.trim().is_empty() || has_control_chars(&self.bot_token) {
+            return Err(ChannelError::InvalidConfig("slack bot_token must be non-empty and free of control characters"));
         }
-        if self.app_token.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("slack app_token must be non-empty"));
+        if self.app_token.trim().is_empty() || has_control_chars(&self.app_token) {
+            return Err(ChannelError::InvalidConfig("slack app_token must be non-empty and free of control characters"));
         }
-        if self.api_base_url.trim().is_empty() {
-            return Err(ChannelError::InvalidConfig("slack api_base_url must be non-empty"));
-        }
+        validate_http_base_url(&self.api_base_url, "slack api_base_url must use http:// or https://")?;
         Ok(())
     }
 }
@@ -87,25 +82,19 @@ pub fn escape_slack_text(text: &str) -> String {
     out
 }
 
-struct WorkerState {
-    cancel: CancellationToken,
-    handle: Option<JoinHandle<()>>,
-}
-
 /// Slack Socket Mode outbound adapter requiring no public webhook endpoint.
 pub struct SlackOutboundChannel {
     config: SlackConfig,
     client: reqwest::Client,
-    running: Arc<AtomicBool>,
     socket_url: Mutex<Option<String>>,
-    worker: Mutex<Option<WorkerState>>,
+    slot: WorkerSlot,
 }
 
 impl SlackOutboundChannel {
     pub fn new(config: SlackConfig) -> Result<Self, ChannelError> {
         config.validate()?;
         let client = build_channel_http_client(config.http_timeout)?;
-        Ok(Self { config, client, running: Arc::new(AtomicBool::new(false)), socket_url: Mutex::new(None), worker: Mutex::new(None) })
+        Ok(Self { config, client, socket_url: Mutex::new(None), slot: WorkerSlot::new() })
     }
 
     pub fn resolved_socket_url(&self) -> Option<String> {
@@ -160,46 +149,28 @@ impl OutboundChannel for SlackOutboundChannel {
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.slot.is_running()
     }
 
     async fn start(&self) -> Result<(), ChannelError> {
-        if self.is_running() {
+        let Some(expected_gen) = self.slot.begin_start() else {
             return Ok(());
-        }
+        };
         let wss_url = self.open_socket_mode_url().await?;
         *self.socket_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wss_url);
-        let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
-        let interval = self.config.heartbeat_interval;
-        let running_flag = Arc::clone(&self.running);
-        running_flag.store(true, Ordering::SeqCst);
-
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = worker_cancel.cancelled() => break,
-                    () = easyhub_rt::time::sleep(interval) => {}
-                }
-            }
-            running_flag.store(false, Ordering::SeqCst);
-        });
-        *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WorkerState { cancel, handle: Some(handle) });
-        Ok(())
+        self.slot.finish_start("slack", expected_gen, self.config.heartbeat_interval)
     }
 
     async fn stop(&self, timeout: Duration) -> Result<(), ChannelError> {
-        let state = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(state) = state {
-            stop_worker_bounded("slack", &state.cancel, state.handle, timeout).await?;
-        }
-        Ok(())
+        self.slot.stop("slack", timeout).await
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<DeliveryReceipt, ChannelError> {
         if !self.is_running() {
             return Err(ChannelError::Unavailable(ChannelUnavailable::new("slack", "channel is not running")));
+        }
+        if msg.chat_id.trim().is_empty() {
+            return Err(ChannelError::PlatformRejected { channel: "slack", status: 400, detail: "chat_id must be non-empty".to_owned() });
         }
         let base = self.config.api_base_url.trim_end_matches('/');
         let url = format!("{base}/chat.postMessage");
@@ -252,7 +223,9 @@ mod tests {
     use hyper::service::service_fn;
     use hyper::{Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
+    use std::sync::Arc;
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     async fn start_mock_slack() -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -312,6 +285,80 @@ mod tests {
         let receipt = channel.send(&msg).await.expect("send");
         assert_eq!(receipt.chunks_sent, 1);
         assert_eq!(receipt.platform_message_ids, vec!["1700000000.000100"]);
+
+        channel.stop(Duration::from_secs(2)).await.expect("stop");
+        assert!(!channel.is_running());
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn slack_clamps_429_retry_after_rejects_oversized_response_and_handles_concurrent_start_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let huge_body = "x".repeat(super::super::MAX_CHANNEL_RESPONSE_BYTES + 128);
+        let server_handle = tokio::spawn(async move {
+            for _ in 0..10 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let huge = huge_body.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let huge = huge.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            if path.ends_with("/apps.connections.open") {
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(r#"{"ok":true,"url":"wss://wss.slack.com/ok"}"#)))
+                                        .unwrap(),
+                                )
+                            } else if path.ends_with("/chat.postMessage") {
+                                // First test uses channel "RATE" for 429, "HUGE" for oversized body.
+                                let body_bytes = http_body_util::BodyExt::collect(req.into_body()).await.map(|c| c.to_bytes()).unwrap_or_default();
+                                if body_bytes.windows(4).any(|w| w == b"HUGE") {
+                                    Ok::<_, hyper::Error>(Response::builder().status(StatusCode::OK).body(Full::new(Bytes::from(huge))).unwrap())
+                                } else {
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::TOO_MANY_REQUESTS)
+                                            .header("retry-after", "120")
+                                            .body(Full::new(Bytes::from(r#"{"ok":false}"#)))
+                                            .unwrap(),
+                                    )
+                                }
+                            } else {
+                                Ok::<_, hyper::Error>(Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::from("{}"))).unwrap())
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut cfg = SlackConfig::new("xoxb-test", "xapp-test");
+        cfg.api_base_url = format!("http://{addr}");
+        let channel = Arc::new(SlackOutboundChannel::new(cfg).unwrap());
+
+        // Concurrent start() calls must not leak a duplicate worker.
+        let (r1, r2) = tokio::join!(channel.start(), channel.start());
+        r1.expect("start 1");
+        r2.expect("start 2");
+        assert!(channel.is_running());
+
+        // 429 Retry-After: 120 must clamp to SLACK_MAX_OUTBOUND_RETRY_DELAY_SECS (15).
+        let rate_msg = OutboundMessage { channel_name: "slack".into(), chat_id: "RATE".into(), text: "hi".into(), ..OutboundMessage::default() };
+        let err = channel.send(&rate_msg).await.unwrap_err();
+        assert_eq!(err, ChannelError::RateLimited { channel: "slack", retry_after_secs: SLACK_MAX_OUTBOUND_RETRY_DELAY_SECS });
+
+        // Oversized (>256 KiB) platform response rejected fail-closed.
+        let huge_msg = OutboundMessage { channel_name: "slack".into(), chat_id: "HUGE".into(), text: "hi".into(), ..OutboundMessage::default() };
+        let err = channel.send(&huge_msg).await.unwrap_err();
+        assert!(matches!(err, ChannelError::PlatformRejected { detail, .. } if detail.contains("exceeded")));
 
         channel.stop(Duration::from_secs(2)).await.expect("stop");
         assert!(!channel.is_running());

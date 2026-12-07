@@ -8,7 +8,7 @@
 
 use std::sync::LazyLock;
 
-use easyhub_core_api::domain::provider::{Content, ContentPart, Message, Role};
+use easyhub_core_api::domain::provider::{Content, ContentPart, DocumentSource, Message, Role};
 use hmac::{Hmac, Mac};
 use regex::Regex;
 use serde_json::Value as JsonValue;
@@ -169,10 +169,11 @@ static API_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 static NATIONAL_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\d{17}[\dXx]|\d{3}\.\d{3}\.\d{3}-\d{2}|\d{6}-[1-8]\d{6}|\d{6}[1-8]\d{6}").expect("static national id pattern"));
 
-static CREDIT_CARD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\d{4}[ -]){3}\d{1,7}|\d{13,19}").expect("static credit card pattern"));
+static CREDIT_CARD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\d{4}[ -]){3}\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5}|\d{13,19}").expect("static credit card pattern"));
 
 static PHONE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\+82[ -]?10[ -]?\d{3,4}[ -]?\d{4}|\+\d{1,3}(?:[ -]?\d{1,4}){3,6}|010[ -]?\d{3,4}[ -]?\d{4}|1[3-9]\d{9}|\(\d{3}\) ?\d{3}[-.]?\d{4}")
+    Regex::new(r"\+82[ .-]?10[ .-]?\d{3,4}[ .-]?\d{4}|\+\d{1,3}(?:[ -]?\d{1,4}){3,6}|010[ .-]?\d{3,4}[ .-]?\d{4}|1[3-9]\d{9}|\(\d{3}\) ?\d{3}[-.]?\d{4}")
         .expect("static phone pattern")
 });
 
@@ -219,20 +220,26 @@ impl PiiRedactor {
     }
 
     /// Redacts string leaves and keys inside a JSON value without mutating the caller's copy.
-    /// Fails closed if nesting exceeds [`MAX_PII_JSON_DEPTH`].
+    /// Fails closed if nesting exceeds [`MAX_PII_JSON_DEPTH`] or cumulative string bytes exceed
+    /// [`MAX_PII_SCAN_BYTES`].
     pub fn redact_json(&self, value: &JsonValue) -> Result<(JsonValue, bool), PiiError> {
         if !self.is_enabled() {
             return Ok((value.clone(), false));
         }
-        self.redact_json_depth(value, 0)
+        let mut scanned_bytes = 0usize;
+        self.redact_json_depth(value, 0, &mut scanned_bytes)
     }
 
-    fn redact_json_depth(&self, value: &JsonValue, depth: usize) -> Result<(JsonValue, bool), PiiError> {
+    fn redact_json_depth(&self, value: &JsonValue, depth: usize, scanned_bytes: &mut usize) -> Result<(JsonValue, bool), PiiError> {
         if depth > MAX_PII_JSON_DEPTH {
             return Err(PiiError::JsonDepthExceeded { max_depth: MAX_PII_JSON_DEPTH });
         }
         match value {
             JsonValue::String(s) => {
+                *scanned_bytes = scanned_bytes.saturating_add(s.len());
+                if *scanned_bytes > MAX_PII_SCAN_BYTES {
+                    return Err(PiiError::InputTooLarge { bytes: *scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                }
                 let redacted = self.redact_text(s)?;
                 let changed = redacted != *s;
                 Ok((JsonValue::String(redacted), changed))
@@ -241,7 +248,7 @@ impl PiiRedactor {
                 let mut out = Vec::with_capacity(items.len());
                 let mut changed = false;
                 for item in items {
-                    let (next, item_changed) = self.redact_json_depth(item, depth + 1)?;
+                    let (next, item_changed) = self.redact_json_depth(item, depth + 1, scanned_bytes)?;
                     changed |= item_changed;
                     out.push(next);
                 }
@@ -251,8 +258,12 @@ impl PiiRedactor {
                 let mut out = serde_json::Map::with_capacity(map.len());
                 let mut changed = false;
                 for (k, v) in map {
+                    *scanned_bytes = scanned_bytes.saturating_add(k.len());
+                    if *scanned_bytes > MAX_PII_SCAN_BYTES {
+                        return Err(PiiError::InputTooLarge { bytes: *scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                    }
                     let next_k = self.redact_text(k)?;
-                    let (next_v, val_changed) = self.redact_json_depth(v, depth + 1)?;
+                    let (next_v, val_changed) = self.redact_json_depth(v, depth + 1, scanned_bytes)?;
                     changed |= val_changed || next_k != *k;
                     out.insert(next_k, next_v);
                 }
@@ -262,8 +273,64 @@ impl PiiRedactor {
         }
     }
 
-    /// Projects model-bound wire messages (user & tool result text) through PII masking.
-    /// Leaves non-text media parts untouched and never mutates the caller's stored transcript.
+    /// Redacts text and structured JSON inside a single [`Content`] value in place while
+    /// leaving binary media parts (`Image`, `File`, `DocumentSource::Base64`) untouched.
+    pub fn redact_content_in_place(&self, content: &mut Content) -> Result<bool, PiiError> {
+        if !self.is_enabled() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let mut scanned_bytes = 0usize;
+        match content {
+            Content::Text(text) => {
+                let redacted = self.redact_text(text)?;
+                if redacted != text.as_ref() {
+                    *text = redacted.into();
+                    changed = true;
+                }
+            }
+            Content::Parts(parts) => {
+                for part in parts.iter_mut() {
+                    match part {
+                        ContentPart::Text(text, _) => {
+                            scanned_bytes = scanned_bytes.saturating_add(text.len());
+                            if scanned_bytes > MAX_PII_SCAN_BYTES {
+                                return Err(PiiError::InputTooLarge { bytes: scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                            }
+                            let redacted = self.redact_text(text)?;
+                            if redacted != *text {
+                                *text = redacted;
+                                changed = true;
+                            }
+                        }
+                        ContentPart::Document { source: DocumentSource::Text { data, .. }, .. } => {
+                            scanned_bytes = scanned_bytes.saturating_add(data.len());
+                            if scanned_bytes > MAX_PII_SCAN_BYTES {
+                                return Err(PiiError::InputTooLarge { bytes: scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                            }
+                            let redacted = self.redact_text(data)?;
+                            if redacted != *data {
+                                *data = redacted;
+                                changed = true;
+                            }
+                        }
+                        ContentPart::Document { source: DocumentSource::Content(value), .. } => {
+                            let (next, doc_changed) = self.redact_json_depth(value, 0, &mut scanned_bytes)?;
+                            if doc_changed {
+                                *value = next;
+                                changed = true;
+                            }
+                        }
+                        ContentPart::Document { source: DocumentSource::Base64 { .. }, .. } | ContentPart::Image(_) | ContentPart::File { .. } => {}
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Projects model-bound wire messages (user & tool result text and text/JSON documents)
+    /// through PII masking. Leaves binary media parts untouched and never mutates stored transcripts.
     pub fn redact_wire_messages(&self, messages: &mut [Message]) -> Result<bool, PiiError> {
         if !self.is_enabled() {
             return Ok(false);
@@ -273,26 +340,7 @@ impl PiiRedactor {
             if !matches!(msg.role, Role::User | Role::Tool) {
                 continue;
             }
-            match &mut msg.content {
-                Content::Text(text) => {
-                    let redacted = self.redact_text(text)?;
-                    if redacted != text.as_ref() {
-                        *text = redacted.into();
-                        any_changed = true;
-                    }
-                }
-                Content::Parts(parts) => {
-                    for part in parts.iter_mut() {
-                        if let ContentPart::Text(text, _) = part {
-                            let redacted = self.redact_text(text)?;
-                            if redacted != *text {
-                                *text = redacted;
-                                any_changed = true;
-                            }
-                        }
-                    }
-                }
-            }
+            any_changed |= self.redact_content_in_place(&mut msg.content)?;
         }
         Ok(any_changed)
     }
@@ -362,12 +410,28 @@ fn boundary_and_checksum_ok(category: PiiCategory, bytes: &[u8], start: usize, e
     let prev = start.checked_sub(1).map(|i| bytes[i]);
     let next = bytes.get(end).copied();
     match category {
-        PiiCategory::Email => true,
+        // Exclude URL authority userinfo immediately after `://` (e.g. `ssh://git@github.com/org/repo`).
+        PiiCategory::Email => !(start >= 3 && &bytes[start - 3..start] == b"://"),
         PiiCategory::ApiKey => true,
         PiiCategory::NationalId => national_id_boundary_and_valid(prev, next, matched),
-        PiiCategory::CreditCard => !is_ascii_digit_opt(prev) && !is_ascii_digit_opt(next) && luhn_valid(matched),
+        PiiCategory::CreditCard => {
+            if is_ascii_alphanumeric_opt(prev) || is_ascii_alphanumeric_opt(next) {
+                return false;
+            }
+            // Reject a 16-digit prefix of a longer separator-joined numeric ID (e.g. 4532-0151-1283-0366-9999).
+            if matches!(prev, Some(b'-' | b' ')) && start >= 2 && bytes[start - 2].is_ascii_digit() {
+                return false;
+            }
+            if matches!(next, Some(b'-' | b' ')) && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            luhn_valid(matched)
+        }
         PiiCategory::Phone => {
-            if is_ascii_digit_opt(prev) || is_ascii_digit_opt(next) {
+            if is_ascii_alphanumeric_opt(prev) || is_ascii_alphanumeric_opt(next) {
+                return false;
+            }
+            if prev == Some(b'.') || next == Some(b'.') {
                 return false;
             }
             let digits = matched.bytes().filter(u8::is_ascii_digit).count();
@@ -376,25 +440,31 @@ fn boundary_and_checksum_ok(category: PiiCategory, bytes: &[u8], start: usize, e
     }
 }
 
-fn is_ascii_digit_opt(b: Option<u8>) -> bool {
-    b.is_some_and(|c| c.is_ascii_digit())
-}
-
-fn is_cn_id_boundary_char(b: Option<u8>) -> bool {
-    b.is_some_and(|c| c.is_ascii_digit() || c == b'X' || c == b'x')
+fn is_ascii_alphanumeric_opt(b: Option<u8>) -> bool {
+    b.is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 fn national_id_boundary_and_valid(prev: Option<u8>, next: Option<u8>, value: &str) -> bool {
+    if is_ascii_alphanumeric_opt(prev) || is_ascii_alphanumeric_opt(next) {
+        return false;
+    }
     if value.contains('.') {
-        return !is_ascii_digit_opt(prev) && !is_ascii_digit_opt(next) && cpf_valid(value);
+        return cpf_valid(value);
     }
     if value.len() == 18 && value.as_bytes()[..17].iter().all(u8::is_ascii_digit) {
-        return !is_cn_id_boundary_char(prev) && !is_cn_id_boundary_char(next) && cn_resident_id_valid(value);
+        return cn_resident_id_valid(value);
     }
-    if !is_ascii_digit_opt(prev) && !is_ascii_digit_opt(next) {
-        return korean_rrn_valid(value);
+    korean_rrn_valid(value)
+}
+
+fn calendar_days_in_month(year: u32, month: u32) -> u32 {
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
-    false
 }
 
 /// Luhn checksum validator for 13..=19 digit payment card numbers (separators ignored).
@@ -446,17 +516,15 @@ pub fn korean_rrn_valid(value: &str) -> bool {
     if len != 13 {
         return false;
     }
-    let month = digits[2] * 10 + digits[3];
-    let day = digits[4] * 10 + digits[5];
+    let yy = u32::from(digits[0] * 10 + digits[1]);
+    let month = u32::from(digits[2] * 10 + digits[3]);
+    let day = u32::from(digits[4] * 10 + digits[5]);
     let gender = digits[6];
     if !(1..=12).contains(&month) || !(1..=8).contains(&gender) {
         return false;
     }
-    let max_day = match month {
-        2 => 29,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
+    let century = if matches!(gender, 1 | 2 | 5 | 6) { 1900 } else { 2000 };
+    let max_day = calendar_days_in_month(century + yy, month);
     if !(1..=max_day).contains(&day) {
         return false;
     }
@@ -475,7 +543,7 @@ pub fn cn_resident_id_valid(value: &str) -> bool {
     let year = parse_u32(&bytes[6..10]);
     let month = parse_u32(&bytes[10..12]);
     let day = parse_u32(&bytes[12..14]);
-    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=calendar_days_in_month(year, month)).contains(&day) {
         return false;
     }
     let total: u32 = bytes[..17].iter().zip(CN_ID_WEIGHTS.iter()).map(|(&b, &w)| u32::from(b - b'0') * w).sum();
@@ -676,5 +744,64 @@ mod tests {
 
         let huge = "a".repeat(MAX_PII_SCAN_BYTES + 1);
         assert!(matches!(redactor.redact_text(&huge), Err(PiiError::InputTooLarge { .. })));
+
+        // Many small JSON strings summing past MAX_PII_SCAN_BYTES must fail closed cumulatively.
+        let chunk = "b".repeat(16 * 1024);
+        let many: Vec<JsonValue> = (0..(MAX_PII_SCAN_BYTES / (16 * 1024) + 2)).map(|_| json!(chunk)).collect();
+        assert!(matches!(redactor.redact_json(&JsonValue::Array(many)), Err(PiiError::InputTooLarge { .. })));
+    }
+
+    #[test]
+    fn redacts_document_parts_amex_dot_phones_and_preserves_urls_and_hex_hashes() {
+        let redactor = PiiRedactor::new(PiiRedactionConfig::enabled("edge-secret").unwrap()).unwrap();
+
+        // URLs with `://user@host` and hex digests containing 010/13x digit runs stay intact.
+        let safe = "clone ssh://git@github.com/org/repo.git sha=dead01012345678beef id=4532-0151-1283-0366-9999";
+        assert_eq!(redactor.redact_text(safe).unwrap(), safe);
+
+        // Non-leap-year Feb 29 Korean RRN is rejected.
+        let bad_leap = make_kr_rrn("900229123456");
+        assert!(!korean_rrn_valid(&bad_leap));
+
+        // Amex 4-6-5 card and dot-separated Korean 010 phone ARE redacted.
+        let sensitive = "amex 3782-822463-10005 tel 010.1234.5678 mailto:alice@example.com";
+        let masked = redactor.redact_text(sensitive).unwrap();
+        assert!(!masked.contains("3782-822463-10005"));
+        assert!(!masked.contains("010.1234.5678"));
+        assert!(!masked.contains("alice@example.com"));
+        assert!(masked.contains("[CREDIT_CARD_"));
+        assert!(masked.contains("[PHONE_"));
+        assert!(masked.contains("[EMAIL_"));
+
+        // DocumentSource::Text and DocumentSource::Content parts MUST be redacted on wire messages.
+        let mut msgs = vec![Message::new(
+            Role::User,
+            Content::Parts(vec![
+                ContentPart::Document {
+                    source: DocumentSource::Text { media_type: Some("text/plain".into()), data: "owner alice@example.com".into() },
+                    title: Some("doc.txt".into()),
+                },
+                ContentPart::Document { source: DocumentSource::Content(json!({"phone": "010-1234-5678"})), title: None },
+            ]),
+        )];
+        assert!(redactor.redact_wire_messages(&mut msgs).unwrap());
+        let Content::Parts(parts) = &msgs[0].content else {
+            panic!("expected parts");
+        };
+        match &parts[0] {
+            ContentPart::Document { source: DocumentSource::Text { data, .. }, .. } => {
+                assert!(!data.contains("alice@example.com"));
+                assert!(data.contains("[EMAIL_"));
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+        match &parts[1] {
+            ContentPart::Document { source: DocumentSource::Content(val), .. } => {
+                let s = val["phone"].as_str().unwrap();
+                assert!(!s.contains("010-1234-5678"));
+                assert!(s.contains("[PHONE_"));
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
     }
 }

@@ -340,24 +340,7 @@ pub fn redact_compaction_pii(messages: &[AgentMessage], redactor: &super::pii::P
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let mut copy = m.clone();
-        match &mut copy.message.content {
-            easyhub_core_api::domain::provider::Content::Text(text) => {
-                let redacted = redactor.redact_text(text)?;
-                if redacted != text.as_ref() {
-                    *text = redacted.into();
-                }
-            }
-            easyhub_core_api::domain::provider::Content::Parts(parts) => {
-                for part in parts.iter_mut() {
-                    if let easyhub_core_api::domain::provider::ContentPart::Text(text, _) = part {
-                        let redacted = redactor.redact_text(text)?;
-                        if redacted != *text {
-                            *text = redacted;
-                        }
-                    }
-                }
-            }
-        }
+        redactor.redact_content_in_place(&mut copy.message.content)?;
         for call in &mut copy.message.tool_calls {
             let (next_args, changed) = redactor.redact_json(&call.arguments)?;
             if changed {

@@ -18,6 +18,9 @@ pub const ERROR_DETAIL_CAP: usize = 160;
 // WHY: Hard event ceiling prevents unbounded memory allocation on pathological trace inputs.
 pub const MAX_POSTMORTEM_EVENTS: usize = 10_000;
 
+// WHY: Bounds per-event JSON payload size before DOM deserialization against multi-megabyte trace entries.
+pub const MAX_EVENT_CONTENT_BYTES: usize = 256 * 1024;
+
 /// Sealed-run metadata snapshot supplied to [`build_postmortem`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSnapshot {
@@ -68,6 +71,7 @@ pub enum AnomalyCode {
     ToolFailures,
     StoppedEarly,
     SubagentUnfinished,
+    SubagentMismatch,
     EvidenceTruncated,
     EvidenceBounded,
     EvidenceIncomplete,
@@ -84,6 +88,7 @@ impl AnomalyCode {
             Self::ToolFailures => "tool_failures",
             Self::StoppedEarly => "stopped_early",
             Self::SubagentUnfinished => "subagent_unfinished",
+            Self::SubagentMismatch => "subagent_mismatch",
             Self::EvidenceTruncated => "evidence_truncated",
             Self::EvidenceBounded => "evidence_bounded",
             Self::EvidenceIncomplete => "evidence_incomplete",
@@ -207,20 +212,25 @@ impl Postmortem {
     /// Renders a shareable Markdown report with escaped table cells.
     pub fn render_markdown(&self) -> String {
         let mut lines = vec![
-            format!("# Run postmortem — `{}`", self.run_id),
+            format!("# Run postmortem — `{}`", escape_md_code(&self.run_id)),
             String::new(),
-            self.verdict(),
+            collapse_and_cap(&self.verdict(), SUMMARY_CAP),
             String::new(),
             "## Overview".to_owned(),
             String::new(),
             "| Field | Value |".to_owned(),
             "| --- | --- |".to_owned(),
-            format!("| Thread | `{}` |", self.thread_id),
-            format!("| Agent | `{}` |", self.agent_id.as_deref().unwrap_or("-")),
-            format!("| Origin | {} |", if self.origin.is_empty() { "-" } else { &self.origin }),
-            format!("| Status | {} |", if self.status.is_empty() { "-" } else { &self.status }),
-            format!("| Stop reason | {} |", self.stop_reason.as_deref().unwrap_or("-")),
-            format!("| Evidence | {} ({}/{} events) |", if self.seal_state.is_empty() { "-" } else { &self.seal_state }, self.events_read, self.events_total),
+            format!("| Thread | `{}` |", escape_md_code(&self.thread_id)),
+            format!("| Agent | `{}` |", escape_md_code(self.agent_id.as_deref().unwrap_or("-"))),
+            format!("| Origin | {} |", escape_md_cell(if self.origin.is_empty() { "-" } else { &self.origin })),
+            format!("| Status | {} |", escape_md_cell(if self.status.is_empty() { "-" } else { &self.status })),
+            format!("| Stop reason | {} |", escape_md_cell(self.stop_reason.as_deref().unwrap_or("-"))),
+            format!(
+                "| Evidence | {} ({}/{} events) |",
+                escape_md_cell(if self.seal_state.is_empty() { "-" } else { &self.seal_state }),
+                self.events_read,
+                self.events_total
+            ),
             String::new(),
             "## Anomalies".to_owned(),
             String::new(),
@@ -230,7 +240,7 @@ impl Postmortem {
             lines.push("None detected in the retained evidence.".to_owned());
         } else {
             for anomaly in &self.anomalies {
-                lines.push(format!("- **{}** — {}", anomaly.code.as_str(), anomaly.detail));
+                lines.push(format!("- **{}** — {}", anomaly.code.as_str(), collapse_and_cap(&anomaly.detail, SUMMARY_CAP)));
             }
         }
 
@@ -258,17 +268,22 @@ impl Postmortem {
             lines.push("| - | - | No retained events |".to_owned());
         } else {
             for entry in &self.timeline {
-                let summary = entry.summary.replace('|', "\\|");
+                let summary = escape_md_cell(&entry.summary);
+                let event_type = escape_md_code(&entry.event_type);
                 let suffix = if entry.truncated { " _(truncated)_" } else { "" };
-                lines.push(format!("| {} | `{}` | {summary}{suffix} |", entry.seq, entry.event_type));
+                lines.push(format!("| {} | `{event_type}` | {summary}{suffix} |", entry.seq));
             }
         }
 
         lines.extend([String::new(), "## Evidence caveats".to_owned(), String::new()]);
         for caveat in &self.caveats {
-            lines.push(format!("- {caveat}"));
+            lines.push(format!("- {}", collapse_and_cap(caveat, SUMMARY_CAP)));
         }
-        lines.extend([String::new(), format!("_snapshot `{}` · revision `{}`_", self.snapshot_ref, self.evidence_revision), String::new()]);
+        lines.extend([
+            String::new(),
+            format!("_snapshot `{}` · revision `{}`_", escape_md_code(&self.snapshot_ref), escape_md_code(&self.evidence_revision)),
+            String::new(),
+        ]);
         lines.join("\n")
     }
 }
@@ -306,7 +321,13 @@ pub fn build_postmortem(snapshot: &RunSnapshot, events: &[RunTraceEvent], max_ev
     let mut guardrail_hits: Vec<String> = Vec::new();
 
     for event in bounded_events {
-        let parsed = serde_json::from_str::<Value>(&event.content_json).unwrap_or_else(|_| Value::String(event.content_json.clone()));
+        let oversized = event.content_json.len() > MAX_EVENT_CONTENT_BYTES;
+        let parsed = if oversized {
+            Value::String(collapse_and_cap(&event.content_json[..event.content_json.floor_char_boundary(SUMMARY_CAP * 4)], SUMMARY_CAP))
+        } else {
+            serde_json::from_str::<Value>(&event.content_json).unwrap_or_else(|_| Value::String(event.content_json.clone()))
+        };
+        let entry_truncated = event.truncated || oversized;
         *counts_by_category.entry(event.category.clone()).or_insert(0) += 1;
         *counts_by_type.entry(event.event_type.clone()).or_insert(0) += 1;
 
@@ -344,7 +365,7 @@ pub fn build_postmortem(snapshot: &RunSnapshot, events: &[RunTraceEvent], max_ev
             event_type: event.event_type.clone(),
             category: event.category.clone(),
             summary: summarize_event(event, &parsed),
-            truncated: event.truncated,
+            truncated: entry_truncated,
         });
     }
 
@@ -386,6 +407,11 @@ pub fn build_postmortem(snapshot: &RunSnapshot, events: &[RunTraceEvent], max_ev
         anomalies.push(Anomaly {
             code: AnomalyCode::SubagentUnfinished,
             detail: format!("{subagents_started} started, {subagents_ended} ended; background completion may be outside this evidence"),
+        });
+    } else if subagents_ended > subagents_started {
+        anomalies.push(Anomaly {
+            code: AnomalyCode::SubagentMismatch,
+            detail: format!("{subagents_started} started, {subagents_ended} ended; start event(s) missing from retained evidence"),
         });
     }
     if timeline.iter().any(|entry| entry.truncated) {
@@ -455,6 +481,14 @@ fn guardrail_label(event_type: &str) -> Option<&'static str> {
     }
 }
 
+fn escape_md_cell(input: &str) -> String {
+    collapse_and_cap(input, SUMMARY_CAP).replace('|', "\\|")
+}
+
+fn escape_md_code(input: &str) -> String {
+    collapse_and_cap(input, SUMMARY_CAP).replace(['|', '`'], " ")
+}
+
 fn collapse_and_cap(input: &str, cap: usize) -> String {
     let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
     if cap == 0 {
@@ -520,7 +554,7 @@ fn tool_failed(content: &Value) -> bool {
     }
     if obj.get("is_error").and_then(Value::as_bool) == Some(true)
         || obj.get("isError").and_then(Value::as_bool) == Some(true)
-        || obj.get("error").and_then(Value::as_bool) == Some(true)
+        || obj.get("error").is_some_and(|v| matches!(v, Value::Bool(true) | Value::Object(_)) || v.as_str().is_some_and(|s| !s.trim().is_empty()))
     {
         return true;
     }
@@ -723,5 +757,45 @@ mod tests {
         assert_eq!(projected["tool_failures"], 2);
         assert_eq!(projected["subagents"]["started"], 1);
         assert_eq!(projected["subagents"]["ended"], 0);
+    }
+
+    #[test]
+    fn handles_oversized_event_structured_error_ended_mismatch_and_md_injection() {
+        let oversized_payload = "x".repeat(MAX_EVENT_CONTENT_BYTES + 1024);
+        let events = vec![
+            RunTraceEvent {
+                seq: 1,
+                event_type: "llm.tool.result".into(),
+                category: "tool".into(),
+                content_json: r#"{"name":"fs","error":"permission denied"}"#.into(),
+                truncated: false,
+            },
+            RunTraceEvent {
+                seq: 2,
+                event_type: "subagent.end".into(),
+                category: "subagent".into(),
+                content_json: r#"{"name":"orphan"}"#.into(),
+                truncated: false,
+            },
+            RunTraceEvent {
+                seq: 3,
+                event_type: "custom|event`break\ninject".into(),
+                category: "trace".into(),
+                content_json: oversized_payload,
+                truncated: false,
+            },
+        ];
+        let mut snap = base_snapshot("success", events.len());
+        snap.stop_reason = Some("bad | reason\n## injected".into());
+        let report = build_postmortem(&snap, &events, None);
+        assert_eq!(report.tool_failures, 1);
+        assert!(report.timeline[2].truncated);
+        let codes: Vec<AnomalyCode> = report.anomalies.iter().map(|a| a.code).collect();
+        assert!(codes.contains(&AnomalyCode::SubagentMismatch));
+        assert!(codes.contains(&AnomalyCode::EvidenceTruncated));
+
+        let md = report.render_markdown();
+        assert!(!md.contains("\n## injected"));
+        assert!(md.contains("bad \\| reason ## injected"));
     }
 }

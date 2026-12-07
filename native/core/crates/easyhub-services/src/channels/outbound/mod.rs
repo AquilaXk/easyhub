@@ -15,6 +15,8 @@ pub mod slack;
 pub mod telegram;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -285,6 +287,95 @@ pub async fn deliver_outbox_row(channel: &dyn OutboundChannel, row: &mut OutboxR
     }
 }
 
+/// Validates that a channel API base URL uses `http://` or `https://` without control characters.
+pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result<(), ChannelError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) || has_control_chars(trimmed) {
+        return Err(ChannelError::InvalidConfig(err_msg));
+    }
+    Ok(())
+}
+
+/// Returns `true` if `value` contains any ASCII control character (`< 0x20` or `0x7F`).
+pub(crate) fn has_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+struct WorkerState {
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Race-free background worker lifecycle slot shared by outbound IM channel adapters.
+///
+/// Tracks a monotonic generation so a concurrent `stop()` during async startup aborts
+/// worker installation fail-closed, and concurrent `start()` calls never leak duplicate tasks.
+pub(crate) struct WorkerSlot {
+    running: Arc<AtomicBool>,
+    lifecycle_gen: AtomicU64,
+    worker: Mutex<Option<WorkerState>>,
+}
+
+impl WorkerSlot {
+    pub(crate) fn new() -> Self {
+        Self { running: Arc::new(AtomicBool::new(false)), lifecycle_gen: AtomicU64::new(0), worker: Mutex::new(None) }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Captures the current lifecycle generation before async bootstrap; returns `None` if already running.
+    pub(crate) fn begin_start(&self) -> Option<u64> {
+        let guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() && self.running.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(self.lifecycle_gen.load(Ordering::SeqCst))
+    }
+
+    /// Installs the background keepalive task atomically if `stop()` did not advance the generation
+    /// and no competing `start()` won the race while bootstrap was in flight.
+    pub(crate) fn finish_start(&self, channel: &'static str, expected_gen: u64, interval: Duration) -> Result<(), ChannelError> {
+        let mut guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.lifecycle_gen.load(Ordering::SeqCst) != expected_gen {
+            return Err(ChannelError::Unavailable(ChannelUnavailable::new(channel, "channel stopped during startup")));
+        }
+        if guard.is_some() {
+            return Ok(());
+        }
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let running_flag = Arc::clone(&self.running);
+        running_flag.store(true, Ordering::SeqCst);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = worker_cancel.cancelled() => break,
+                    () = easyhub_rt::time::sleep(interval) => {}
+                }
+            }
+            running_flag.store(false, Ordering::SeqCst);
+        });
+        *guard = Some(WorkerState { cancel, handle: Some(handle) });
+        Ok(())
+    }
+
+    pub(crate) async fn stop(&self, channel: &'static str, timeout: Duration) -> Result<(), ChannelError> {
+        let state = {
+            let mut guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.lifecycle_gen.fetch_add(1, Ordering::SeqCst);
+            self.running.store(false, Ordering::SeqCst);
+            guard.take()
+        };
+        if let Some(state) = state {
+            stop_worker_bounded(channel, &state.cancel, state.handle, timeout).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Builds a hardened HTTP client with redirects disabled and a bounded request timeout.
 pub(crate) fn build_channel_http_client(timeout: Duration) -> Result<reqwest::Client, ChannelError> {
     reqwest::Client::builder()
@@ -296,6 +387,15 @@ pub(crate) fn build_channel_http_client(timeout: Duration) -> Result<reqwest::Cl
 
 /// Reads a bounded HTTP response body up to [`MAX_CHANNEL_RESPONSE_BYTES`].
 pub(crate) async fn read_bounded_response(channel: &'static str, mut response: reqwest::Response) -> Result<Vec<u8>, ChannelError> {
+    if let Some(declared) = response.content_length()
+        && declared > MAX_CHANNEL_RESPONSE_BYTES as u64
+    {
+        return Err(ChannelError::PlatformRejected {
+            channel,
+            status: response.status().as_u16(),
+            detail: format!("response exceeded {MAX_CHANNEL_RESPONSE_BYTES} bytes"),
+        });
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new(channel, "response stream failed")))? {
         if body.len().saturating_add(chunk.len()) > MAX_CHANNEL_RESPONSE_BYTES {

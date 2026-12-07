@@ -533,7 +533,9 @@ impl Run {
             self.drop_eager();
             self.served_model = None;
             let request = Arc::new(self.build_request());
-            if let Some(message) = self.image_choices_refusal.take().or_else(|| self.pii_redaction_refusal.take()) {
+            let image_refusal = self.image_choices_refusal.take();
+            let pii_refusal = self.pii_redaction_refusal.take();
+            if let Some(message) = image_refusal.or(pii_refusal) {
                 let mut error = ProviderError::new(ErrorKind::InvalidRequest, DeliveryState::NotSent);
                 error.message = message;
                 return Err(AgentError::Provider(Box::new(error)));

@@ -380,6 +380,11 @@ fn format_answers(questions: &[Question], answers: &[Option<Answer>]) -> String 
 
 /// The text of an `ask_user` call for the user's decision: the answers, or the dismissal.
 pub fn result_text(questions: &[Question], resolution: &ApprovalResolution) -> String {
+    result_text_with_fields(questions, &[], resolution)
+}
+
+/// Formats answers for `questions` and/or multi-field `fields` forms from `resolution`.
+pub fn result_text_with_fields(questions: &[Question], fields: &[FormField], resolution: &ApprovalResolution) -> String {
     let ApprovalResolution::Decided { decision, .. } = resolution else {
         return ASK_USER_DISMISSED.to_owned();
     };
@@ -389,11 +394,44 @@ pub fn result_text(questions: &[Question], resolution: &ApprovalResolution) -> S
     let answers = normalize_answers(decision.answers.as_deref().unwrap_or_default(), questions);
     let reply = decision.reply.as_deref().filter(|r| utf16_len(r) <= ASK_USER_MAX_TEXT).map(str::trim).unwrap_or_default();
     let has_answers = answers.iter().any(Option::is_some);
-    if reply.is_empty() {
-        return if has_answers { format_answers(questions, &answers) } else { ASK_USER_DISMISSED.to_owned() };
+    let form_summary = format_form_answers(fields, decision.edited_args.as_ref());
+
+    let mut segments = Vec::new();
+    if !reply.is_empty() {
+        segments.push(format!("User replied in chat: {}.", quote(reply)));
     }
-    let lead = format!("User replied in chat: {}. ", quote(reply));
-    if has_answers { format!("{lead}{}", format_answers(questions, &answers)) } else { format!("{lead}{CONTINUE}") }
+    if has_answers {
+        segments.push(format_answers(questions, &answers));
+    }
+    if let Some(summary) = form_summary {
+        segments.push(summary);
+    }
+    if segments.is_empty() {
+        return ASK_USER_DISMISSED.to_owned();
+    }
+    if has_answers { segments.join(" ") } else { format!("{} {CONTINUE}", segments.join(" ")) }
+}
+
+fn format_form_answers(fields: &[FormField], edited: Option<&std::collections::BTreeMap<String, String>>) -> Option<String> {
+    if fields.is_empty() {
+        return None;
+    }
+    let map = edited?;
+    let mut parts = Vec::new();
+    for field in fields {
+        let Some(raw) = map.get(&field.name) else {
+            continue;
+        };
+        if utf16_len(raw) > ASK_USER_MAX_TEXT {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        parts.push(format!("{}={}", quote(&field.name), quote(trimmed)));
+    }
+    (!parts.is_empty()).then(|| format!("User submitted form values: {}.", parts.join("; ")))
 }
 
 pub struct AskUserTool {
@@ -451,7 +489,7 @@ impl Tool for AskUserTool {
             return text(NO_USER);
         }
         // A question left unanswered: the turn may end waiting on the user.
-        let result = result_text(&questions, &resolution);
+        let result = result_text_with_fields(&questions, &fields, &resolution);
         if result == ASK_USER_DISMISSED {
             self.todos.note_user_wait(&ctx.thread_id);
         }
@@ -563,5 +601,18 @@ mod tests {
         let opts: Vec<Value> = (0..MAX_FIELD_OPTIONS).map(|i| json!(format!("{i:02}{}", &big_opt[2..]))).collect();
         let big_form: Vec<Value> = (0..4).map(|i| json!({"name": format!("f{i}"), "type": "multi_select", "options": opts})).collect();
         assert!(validate_fields(&Value::Array(big_form)).unwrap_err().contains("16384"));
+
+        // Form answers supplied via edited_args only accept declared field keys and format cleanly.
+        let mut form_decision = decision(true);
+        let mut submitted = std::collections::BTreeMap::new();
+        submitted.insert("full_name".to_owned(), "Ada Lovelace".to_owned());
+        submitted.insert("env".to_owned(), "prod".to_owned());
+        submitted.insert("undeclared".to_owned(), "ignored".to_owned());
+        form_decision.edited_args = Some(submitted);
+        let out = result_text_with_fields(&[], &parsed, &decided(form_decision));
+        assert!(out.contains("\"full_name\"=\"Ada Lovelace\""));
+        assert!(out.contains("\"env\"=\"prod\""));
+        assert!(!out.contains("undeclared"));
+        assert!(out.ends_with(CONTINUE));
     }
 }

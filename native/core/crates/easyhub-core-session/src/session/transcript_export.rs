@@ -34,7 +34,8 @@ pub const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 pub const HTML_EXPORT_CSP_HEADER: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // WHY: Embedded meta CSP reinforces sandbox/no-script isolation for locally opened static HTML files.
-pub const HTML_EXPORT_CSP_META: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+pub const HTML_EXPORT_CSP_META: &str =
+    "sandbox; default-src 'none'; script-src 'none'; object-src 'none'; img-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 /// Error raised fail-closed when transcript projection or HTML export exceeds safety bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +56,7 @@ impl std::fmt::Display for ExportError {
 impl std::error::Error for ExportError {}
 
 /// Visible role of a projected transcript message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProjectedRole {
     User,
     Assistant,
@@ -109,7 +110,11 @@ fn is_hidden_flag(obj: &serde_json::Map<String, Value>) -> bool {
 fn is_internal_source(source: &str) -> bool {
     matches!(
         source.to_ascii_lowercase().as_str(),
-        "compact-summary"
+        "summary"
+            | "compaction"
+            | "compaction-summary"
+            | "compaction_summary"
+            | "compact-summary"
             | "compact_summary"
             | "compact-context"
             | "compact_context"
@@ -132,9 +137,9 @@ fn is_internal_envelope(text: &str) -> bool {
     let trimmed = text.trim_start();
     let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("<easyhub-runtime")
-        || lower.starts_with("<durable_context_data>")
-        || lower.starts_with("<durable_context_update>")
-        || lower.starts_with("<system-reminder>")
+        || lower.starts_with("<durable_context_data")
+        || lower.starts_with("<durable_context_update")
+        || lower.starts_with("<system-reminder")
         || lower.starts_with("[easyhub-runtime]")
 }
 
@@ -148,7 +153,11 @@ fn flatten_visible_content(content: Option<&Value>) -> String {
                 match part {
                     Value::String(s) if !s.is_empty() => out.push(s.clone()),
                     Value::Object(map) => {
-                        if let Some(text) = map.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                        let visible_kind = match map.get("type").and_then(Value::as_str) {
+                            None | Some("text" | "output_text" | "input_text") => true,
+                            Some(_) => false,
+                        };
+                        if visible_kind && let Some(text) = map.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                             out.push(text.to_owned());
                         }
                     }
@@ -161,14 +170,18 @@ fn flatten_visible_content(content: Option<&Value>) -> String {
     }
 }
 
+fn entry_byte_len(entry: &ProjectedMessage) -> usize {
+    entry.id.len().saturating_add(entry.tool_name.as_deref().map_or(0, str::len)).saturating_add(entry.text.len())
+}
+
 /// Projects raw stored messages into user-visible entries, stripping hidden, system,
-/// runtime-envelope, and internal summary messages while deduplicating message IDs.
+/// runtime-envelope, and internal summary messages while deduplicating message IDs per role.
 pub fn project_visible_transcript(messages: &[Value]) -> Result<Vec<ProjectedMessage>, ExportError> {
     if messages.len() > MAX_EXPORT_MESSAGES {
         return Err(ExportError::TooManyMessages { count: messages.len(), max: MAX_EXPORT_MESSAGES });
     }
     let mut projected: Vec<ProjectedMessage> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut positions: HashMap<(ProjectedRole, String), usize> = HashMap::new();
     let mut total_bytes = 0usize;
 
     for (index, raw) in messages.iter().enumerate() {
@@ -212,12 +225,14 @@ pub fn project_visible_transcript(messages: &[Value]) -> Result<Vec<ProjectedMes
         };
 
         let entry = ProjectedMessage { id: raw_id, role, tool_name, text };
-        if let Some(&pos) = positions.get(&dedup_id) {
-            total_bytes = total_bytes.saturating_sub(projected[pos].text.len()).saturating_add(entry.text.len());
+        let entry_bytes = entry_byte_len(&entry);
+        let key = (role, dedup_id);
+        if let Some(&pos) = positions.get(&key) {
+            total_bytes = total_bytes.saturating_sub(entry_byte_len(&projected[pos])).saturating_add(entry_bytes);
             projected[pos] = entry;
         } else {
-            total_bytes = total_bytes.saturating_add(entry.text.len());
-            positions.insert(dedup_id, projected.len());
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            positions.insert(key, projected.len());
             projected.push(entry);
         }
         if total_bytes > MAX_EXPORT_BYTES {
@@ -246,6 +261,9 @@ pub fn escape_html(input: &str) -> String {
 /// Renders a sandboxed static HTML transcript with `Content-Security-Policy: sandbox`
 /// meta and header values, excluding hidden/internal/summary messages.
 pub fn render_html_export(title: &str, messages: &[Value]) -> Result<HtmlExport, ExportError> {
+    if title.len() > MAX_EXPORT_BYTES {
+        return Err(ExportError::PayloadTooLarge { bytes: title.len(), max: MAX_EXPORT_BYTES });
+    }
     let visible = project_visible_transcript(messages)?;
     let safe_title = escape_html(if title.trim().is_empty() { "Shared conversation" } else { title.trim() });
 
@@ -417,5 +435,33 @@ mod tests {
     fn projection_fails_closed_when_message_count_exceeds_bound() {
         let too_many: Vec<Value> = (0..=MAX_EXPORT_MESSAGES).map(|i| json!({"id": format!("m{i}"), "role": "user", "content": "hi"})).collect();
         assert!(matches!(project_visible_transcript(&too_many), Err(ExportError::TooManyMessages { .. })));
+    }
+
+    #[test]
+    fn projection_excludes_thinking_blocks_avoids_cross_role_clobber_and_escapes_closing_tags() {
+        let messages = vec![
+            json!({"id": "shared-1__user", "role": "user", "content": "User prompt </pre></title><script>evil()</script>"}),
+            json!({
+                "id": "shared-1",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "PRIVATE_CHAIN_OF_THOUGHT"},
+                    {"type": "reasoning", "text": "PRIVATE_REASONING"},
+                    {"type": "text", "text": "Public answer"}
+                ]
+            }),
+        ];
+        let export = render_html_export("Title</title><script>x</script>", &messages).expect("html export");
+        assert_eq!(export.message_count, 2, "assistant with same id must not clobber user message");
+        assert!(!export.html.contains("PRIVATE_CHAIN_OF_THOUGHT"));
+        assert!(!export.html.contains("PRIVATE_REASONING"));
+        assert!(export.html.contains("Public answer"));
+        assert!(export.html.contains("User prompt &lt;/pre&gt;&lt;/title&gt;&lt;script&gt;evil()&lt;/script&gt;"));
+        assert!(!export.html.contains("</title><script>"));
+        assert!(export.html.contains("script-src 'none'"));
+
+        // Oversized title rejected upfront without allocating escaped copy.
+        let huge_title = "T".repeat(MAX_EXPORT_BYTES + 1);
+        assert!(matches!(render_html_export(&huge_title, &[]), Err(ExportError::PayloadTooLarge { .. })));
     }
 }

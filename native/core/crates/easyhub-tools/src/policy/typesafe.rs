@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use easyhub_rt::time::Instant as RtInstant;
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -42,6 +43,12 @@ pub const DEFAULT_CACHE_TTL_SECS: u64 = 300;
 
 // WHY: Bounds recursive canonicalization against stack-overflow payloads from untrusted tool arguments.
 pub const MAX_CANONICAL_JSON_DEPTH: usize = 64;
+
+// WHY: Prevents unbounded memory allocation when canonicalizing hostile multi-megabyte JSON arguments.
+pub const MAX_CANONICAL_JSON_BYTES: usize = 1024 * 1024;
+
+// WHY: Bounds tool identifiers sent to remote risk gates so oversized names cannot bypass max_state_chars.
+pub const MAX_TOOL_NAME_CHARS: usize = 256;
 
 /// Request-level TypeSafe transport or protocol error (never carries credentials or echoed body text).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +132,9 @@ fn write_canonical_json(value: &Value, depth: usize, out: &mut String) -> Result
     if depth > MAX_CANONICAL_JSON_DEPTH {
         return Err(format!("JSON nesting depth exceeds {MAX_CANONICAL_JSON_DEPTH}"));
     }
+    if out.len() > MAX_CANONICAL_JSON_BYTES {
+        return Err(format!("canonical JSON size exceeds {MAX_CANONICAL_JSON_BYTES} bytes"));
+    }
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
@@ -139,6 +149,9 @@ fn write_canonical_json(value: &Value, depth: usize, out: &mut String) -> Result
         }
         Value::String(s) => {
             let encoded = serde_json::to_string(s).map_err(|e| e.to_string())?;
+            if out.len().saturating_add(encoded.len()) > MAX_CANONICAL_JSON_BYTES {
+                return Err(format!("canonical JSON size exceeds {MAX_CANONICAL_JSON_BYTES} bytes"));
+            }
             out.push_str(&encoded);
         }
         Value::Array(items) => {
@@ -159,12 +172,18 @@ fn write_canonical_json(value: &Value, depth: usize, out: &mut String) -> Result
                     out.push(',');
                 }
                 let encoded_key = serde_json::to_string(k).map_err(|e| e.to_string())?;
+                if out.len().saturating_add(encoded_key.len()) > MAX_CANONICAL_JSON_BYTES {
+                    return Err(format!("canonical JSON size exceeds {MAX_CANONICAL_JSON_BYTES} bytes"));
+                }
                 out.push_str(&encoded_key);
                 out.push(':');
                 write_canonical_json(v, depth + 1, out)?;
             }
             out.push('}');
         }
+    }
+    if out.len() > MAX_CANONICAL_JSON_BYTES {
+        return Err(format!("canonical JSON size exceeds {MAX_CANONICAL_JSON_BYTES} bytes"));
     }
     Ok(())
 }
@@ -234,14 +253,15 @@ pub struct TypeSafeConnection {
 
 impl TypeSafeConnection {
     pub fn validate(&self) -> Result<(), TypeSafeError> {
-        if self.endpoint_url.trim().is_empty() {
-            return Err(TypeSafeError::InvalidConfig("endpoint_url must be non-empty".to_owned()));
+        let url = self.endpoint_url.trim();
+        if url.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(TypeSafeError::InvalidConfig("endpoint_url must use http:// or https://".to_owned()));
         }
-        if self.api_key.trim().is_empty() {
-            return Err(TypeSafeError::InvalidConfig("api_key must be non-empty".to_owned()));
+        if self.api_key.trim().is_empty() || self.api_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(TypeSafeError::InvalidConfig("api_key must be non-empty and free of control characters".to_owned()));
         }
-        if self.model.trim().is_empty() {
-            return Err(TypeSafeError::InvalidConfig("model must be non-empty".to_owned()));
+        if self.model.trim().is_empty() || self.model.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(TypeSafeError::InvalidConfig("model must be non-empty and free of control characters".to_owned()));
         }
         if self.max_attempts == 0 {
             return Err(TypeSafeError::InvalidConfig("max_attempts must be >= 1".to_owned()));
@@ -273,7 +293,7 @@ impl TypeSafeClient {
     /// no automatic decompression, 64 KiB body cap, and multi-point deadline enforcement.
     pub async fn ask(&self, state: &Value, questions: &BTreeMap<String, TypeSafeQuestion>) -> Result<AnswerSet, TypeSafeError> {
         let deadline_ms = u64::try_from(self.connection.deadline.as_millis()).unwrap_or(u64::MAX);
-        let deadline_at = Instant::now() + self.connection.deadline;
+        let deadline_at = RtInstant::now() + self.connection.deadline;
 
         let payload = build_request_payload(state, &self.connection.model, questions);
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| TypeSafeError::InvalidConfig("state is not JSON serializable".to_owned()))?;
@@ -317,7 +337,7 @@ impl TypeSafeClient {
         client: &reqwest::Client,
         body_bytes: &[u8],
         questions: &BTreeMap<String, TypeSafeQuestion>,
-        deadline_at: Instant,
+        deadline_at: RtInstant,
         deadline_ms: u64,
     ) -> Result<AnswerSet, TypeSafeError> {
         check_budget(deadline_at, deadline_ms)?;
@@ -345,6 +365,13 @@ impl TypeSafeClient {
         // Refuse any non-identity Content-Encoding before reading body chunks.
         reject_non_identity_encoding(response.headers())?;
 
+        // Reject declared bodies exceeding MAX_RESPONSE_BYTES before reading a single chunk.
+        if let Some(declared) = response.content_length()
+            && declared > MAX_RESPONSE_BYTES as u64
+        {
+            return Err(TypeSafeError::InvalidResponse(format!("response exceeded {MAX_RESPONSE_BYTES} bytes")));
+        }
+
         // Check #2: before streaming body chunks.
         check_budget(deadline_at, deadline_ms)?;
 
@@ -371,7 +398,7 @@ impl TypeSafeClient {
 
 fn is_retryable(err: &TypeSafeError) -> bool {
     match err {
-        TypeSafeError::Transport(_) => true,
+        TypeSafeError::Transport(kind) => !matches!(kind.as_str(), "request" | "client-build"),
         TypeSafeError::HttpStatus { retryable, .. } => *retryable,
         TypeSafeError::DeadlineExceeded { .. } | TypeSafeError::InvalidResponse(_) | TypeSafeError::InvalidConfig(_) => false,
     }
@@ -393,12 +420,12 @@ fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-fn check_budget(deadline_at: Instant, deadline_ms: u64) -> Result<(), TypeSafeError> {
-    if Instant::now() >= deadline_at { Err(TypeSafeError::DeadlineExceeded { deadline_ms }) } else { Ok(()) }
+fn check_budget(deadline_at: RtInstant, deadline_ms: u64) -> Result<(), TypeSafeError> {
+    if RtInstant::now() >= deadline_at { Err(TypeSafeError::DeadlineExceeded { deadline_ms }) } else { Ok(()) }
 }
 
-fn remaining_budget(deadline_at: Instant, deadline_ms: u64) -> Result<Duration, TypeSafeError> {
-    let now = Instant::now();
+fn remaining_budget(deadline_at: RtInstant, deadline_ms: u64) -> Result<Duration, TypeSafeError> {
+    let now = RtInstant::now();
     if now >= deadline_at { Err(TypeSafeError::DeadlineExceeded { deadline_ms }) } else { Ok(deadline_at.saturating_duration_since(now)) }
 }
 
@@ -694,6 +721,14 @@ impl TypeSafeGuardrail {
         {
             return Ok(TypeSafeVerdict::Allow { cached: false, probability: None, model: None, state_digest: None });
         }
+        if tool_name.is_empty() || tool_name.chars().count() > MAX_TOOL_NAME_CHARS {
+            return Ok(TypeSafeVerdict::Deny {
+                code: "typesafe.state_unusable",
+                reason: format!("tool_name length must be 1..={MAX_TOOL_NAME_CHARS}"),
+                cached: false,
+                state_digest: None,
+            });
+        }
         if !tool_args.is_object() {
             return Ok(TypeSafeVerdict::Deny {
                 code: "typesafe.state_unusable",
@@ -929,5 +964,65 @@ mod tests {
         let slow_guardrail = TypeSafeGuardrail::new(TypeSafeGuardrailConfig::with_defaults(slow_conn)).unwrap();
         let err = slow_guardrail.evaluate("shell", &json!({"cmd": "ls"})).await.unwrap_err();
         assert!(matches!(err, TypeSafeError::DeadlineExceeded { .. }));
+    }
+
+    #[tokio::test]
+    async fn client_rejects_duplicate_encoding_redirects_dripping_chunked_body_and_bad_config() {
+        // 1. Eager validation rejects non-http(s) URLs and CR/LF in api_key.
+        let mut bad_url = test_conn("ftp://example.com".into());
+        bad_url.endpoint_url = "ftp://example.com/v1".into();
+        assert!(matches!(TypeSafeClient::new(bad_url), Err(TypeSafeError::InvalidConfig(_))));
+        let mut bad_key = test_conn("http://127.0.0.1:9".into());
+        bad_key.api_key = "secret\r\nX-Injected: 1".into();
+        assert!(matches!(TypeSafeClient::new(bad_key), Err(TypeSafeError::InvalidConfig(_))));
+
+        // 2. Oversized tool_name rejected locally without hitting the server.
+        let unused_server = MockServer::start().await;
+        let guardrail = TypeSafeGuardrail::new(TypeSafeGuardrailConfig::with_defaults(test_conn(unused_server.uri()))).unwrap();
+        let huge_name = "t".repeat(MAX_TOOL_NAME_CHARS + 1);
+        let res = guardrail.evaluate(&huge_name, &json!({})).await.unwrap();
+        assert!(matches!(res, TypeSafeVerdict::Deny { code: "typesafe.state_unusable", .. }));
+
+        // 3. Duplicate Content-Encoding (`identity` + `gzip`) is rejected.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(CONTENT_ENCODING, reqwest::header::HeaderValue::from_static("identity"));
+        headers.append(CONTENT_ENCODING, reqwest::header::HeaderValue::from_static("gzip"));
+        assert!(matches!(reject_non_identity_encoding(&headers), Err(TypeSafeError::InvalidResponse(_))));
+
+        // 4. 302 redirect is NOT followed and returns non-retryable HttpStatus(302).
+        let redir_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/evaluate"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "http://127.0.0.1:1/evil"))
+            .expect(1)
+            .mount(&redir_server)
+            .await;
+        let mut redir_conn = test_conn(redir_server.uri());
+        redir_conn.max_attempts = 2;
+        let redir_guardrail = TypeSafeGuardrail::new(TypeSafeGuardrailConfig::with_defaults(redir_conn)).unwrap();
+        let err = redir_guardrail.evaluate("shell", &json!({"cmd": "ls"})).await.unwrap_err();
+        assert!(matches!(err, TypeSafeError::HttpStatus { status: 302, retryable: false }));
+
+        // 5. Slow-dripping chunked HTTP/1.1 body trips deadline mid-body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n5\r\n{\"mod\r\n";
+                let _ = sock.write_all(head).await;
+                let _ = sock.flush().await;
+                easyhub_rt::time::sleep(Duration::from_millis(250)).await;
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let mut drip_conn = test_conn(format!("http://{addr}"));
+        drip_conn.deadline = Duration::from_millis(60);
+        let drip_guardrail = TypeSafeGuardrail::new(TypeSafeGuardrailConfig::with_defaults(drip_conn)).unwrap();
+        let err = drip_guardrail.evaluate("shell", &json!({"cmd": "ls"})).await.unwrap_err();
+        assert!(matches!(err, TypeSafeError::DeadlineExceeded { .. }));
+        server_task.abort();
     }
 }

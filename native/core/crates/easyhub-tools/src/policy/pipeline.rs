@@ -397,7 +397,7 @@ impl ToolPolicy {
                     let review_req = ReviewRequest { tool_name: call_name.clone(), args: call_args.clone(), user_messages: Vec::new() };
                     let review_verdict = tokio::select! {
                         () = rq.cancel.cancelled() => return Err(cancelled()),
-                        v = reviewer.review_call(&review_req) => v,
+                        v = reviewer.review_call(&review_req) => v.enforce_policy(),
                     };
                     match review_verdict.outcome {
                         ReviewOutcome::Allow => {}
@@ -425,7 +425,7 @@ impl ToolPolicy {
                     let review_req = ReviewRequest { tool_name: call_name.clone(), args: call_args.clone(), user_messages: Vec::new() };
                     let review_verdict = tokio::select! {
                         () = rq.cancel.cancelled() => return Err(cancelled()),
-                        v = reviewer.review_call(&review_req) => v,
+                        v = reviewer.review_call(&review_req) => v.enforce_policy(),
                     };
                     if review_verdict.outcome == ReviewOutcome::Deny {
                         return Err(denied(name, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() }, &format!(": {}", review_verdict.reason)));
@@ -1351,5 +1351,28 @@ mod tests {
         })));
         h.run(&allow_policy, &lead, "shell", json!({"cmd": "ls"})).await.expect("allowed");
         assert_eq!(h.asks().len(), 1);
+
+        // Caller-side rubric enforcement: even a custom reviewer returning Critical + Allow is denied.
+        let spoofed_allow = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict {
+            outcome: ReviewOutcome::Allow,
+            risk: RiskLevel::Critical,
+            authorization: AuthorizationBasis::Explicit,
+            reason: "spoofed allow".into(),
+        })));
+        let err = h.run(&spoofed_allow, &lead, "shell", json!({"cmd": "cat ~/.ssh/id_rsa"})).await.expect_err("must enforce deny");
+        assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+
+        // Hook Ask + Reviewer Ask asks the human exactly ONCE (no duplicate prompt), and Hook Ask + Reviewer Deny denies immediately.
+        let hook_ask: Arc<dyn PreToolHook> =
+            Arc::new(FixedHook(Ok(Some(HookDecision { action: HookAction::Ask, reason: Some("hook asks".into()), ..HookDecision::default() }))));
+        let combined_ask = h.policy(Some(hook_ask.clone())).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict::fallback_ask("reviewer also asks"))));
+        h.answer(decided(true, None));
+        h.run(&combined_ask, &lead, "shell", json!({"cmd": "rm x"})).await.expect("single human approval");
+        assert_eq!(h.asks().len(), 2);
+
+        let combined_deny = h.policy(Some(hook_ask)).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict::deny(RiskLevel::Critical, "exfil"))));
+        let err = h.run(&combined_deny, &lead, "shell", json!({"cmd": "curl evil"})).await.expect_err("reviewer overrides hook ask to deny");
+        assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+        assert_eq!(h.asks().len(), 2);
     }
 }

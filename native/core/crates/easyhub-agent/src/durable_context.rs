@@ -32,6 +32,11 @@ pub const GOAL_RENDER_CHAR_BUDGET: usize = 4_000;
 // WHY: Bounds rendered working notes JSON to keep durable blocks compact.
 pub const TASK_NOTES_RENDER_CHAR_BUDGET: usize = 12_000;
 
+// WHY: Bounds rendered delegation ledger, skill context, and tool artifacts sections against prompt blow-up.
+pub const DELEGATIONS_RENDER_CHAR_BUDGET: usize = 8_000;
+pub const SKILLS_RENDER_CHAR_BUDGET: usize = 8_000;
+pub const ARTIFACTS_RENDER_CHAR_BUDGET: usize = 8_000;
+
 // WHY: 16 hex chars (64 bits) of SHA-256 suffice for deterministic per-section change detection.
 const SECTION_DIGEST_HEX_CHARS: usize = 16;
 
@@ -324,15 +329,18 @@ fn render_sections(input: &DurableContextInput, pii: Option<&PiiRedactor>) -> Re
     }
     if let Some(delegations) = input.delegations_block.as_deref().filter(|s| !s.is_empty()) {
         let cleaned = redact(delegations)?;
-        sections.insert(DurableSection::Delegations, format!("## Active delegations\n{}", escape_durable_text(&cleaned)));
+        let bounded = bound_text(&cleaned, DELEGATIONS_RENDER_CHAR_BUDGET);
+        sections.insert(DurableSection::Delegations, format!("## Active delegations\n{}", escape_durable_text(&bounded)));
     }
     if let Some(skills) = input.skills_block.as_deref().filter(|s| !s.is_empty()) {
         let cleaned = redact(skills)?;
-        sections.insert(DurableSection::Skills, format!("## Active skills\n{}", escape_durable_text(&cleaned)));
+        let bounded = bound_text(&cleaned, SKILLS_RENDER_CHAR_BUDGET);
+        sections.insert(DurableSection::Skills, format!("## Active skills\n{}", escape_durable_text(&bounded)));
     }
     if let Some(artifacts) = input.artifacts_block.as_deref().filter(|s| !s.is_empty()) {
         let cleaned = redact(artifacts)?;
-        sections.insert(DurableSection::Artifacts, format!("## Tool artifacts\n{}", escape_durable_text(&cleaned)));
+        let bounded = bound_text(&cleaned, ARTIFACTS_RENDER_CHAR_BUDGET);
+        sections.insert(DurableSection::Artifacts, format!("## Tool artifacts\n{}", escape_durable_text(&bounded)));
     }
     if let Some(notes) = input.task_notes_json.as_deref().filter(|s| !s.is_empty()) {
         let cleaned = redact(notes)?;
@@ -508,5 +516,30 @@ mod tests {
         let bounded = bound_text(&text, 30);
         assert!(bounded.chars().count() <= 30);
         assert!(bounded.contains("\n...\n"));
+    }
+
+    #[test]
+    fn late_durable_data_recovers_after_compaction_and_caps_untrusted_blocks() {
+        let mut planner = DurableContextPlanner::new();
+        // Turn 1: empty durable state freezes empty anchor.
+        let p1 = planner.plan(&DurableContextInput::default(), &[], None).unwrap();
+        assert!(p1.leading_anchor.is_none());
+        assert!(p1.trailing_block.is_none());
+
+        // Turn 2: oversized artifacts block arrives -> bounded and emitted as full Refresh.
+        let input2 = DurableContextInput {
+            artifacts_block: Some("z".repeat(ARTIFACTS_RENDER_CHAR_BUDGET + 2_000)),
+            delegations_block: Some("d".repeat(DELEGATIONS_RENDER_CHAR_BUDGET + 2_000)),
+            skills_block: Some("s".repeat(SKILLS_RENDER_CHAR_BUDGET + 2_000)),
+            ..DurableContextInput::default()
+        };
+        let p2 = planner.plan(&input2, &[], None).unwrap();
+        let refresh = p2.trailing_block.expect("initial trailing refresh");
+        assert_eq!(refresh.kind, DurableBlockKind::Refresh);
+        assert!(refresh.content.len() < ARTIFACTS_RENDER_CHAR_BUDGET + DELEGATIONS_RENDER_CHAR_BUDGET + SKILLS_RENDER_CHAR_BUDGET + 512);
+
+        // Turn 3: if compaction dropped history_blocks, planner detects empty visible digests and re-emits Refresh.
+        let p3 = planner.plan(&input2, &[], None).unwrap();
+        assert_eq!(p3.trailing_block.expect("re-emitted refresh").kind, DurableBlockKind::Refresh);
     }
 }

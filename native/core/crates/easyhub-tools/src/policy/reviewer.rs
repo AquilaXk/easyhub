@@ -32,6 +32,9 @@ pub const DEFAULT_REVIEWER_TIMEOUT_SECS: u64 = 15;
 // WHY: Caps reviewer rationale length persisted to approval cards and audit logs.
 pub const MAX_VERDICT_REASON_CHARS: usize = 1_000;
 
+// WHY: Caps raw reviewer model response bytes before JSON parsing to bound memory on hostile output.
+pub const MAX_VERDICT_RAW_BYTES: usize = 16 * 1024;
+
 /// Fixed tool-less pre-approval rubric sent as the system prompt.
 pub const REVIEW_POLICY: &str = "\
 You review one proposed tool operation before execution.
@@ -269,15 +272,18 @@ impl PreApprovalReviewer for IsolatedApprovalReviewer {
 
 /// Parses and validates the strict JSON verdict returned by a reviewer model.
 pub fn parse_review_verdict(raw: &str) -> Option<ReviewVerdict> {
+    if raw.len() > MAX_VERDICT_RAW_BYTES {
+        return None;
+    }
     let mut text = raw.trim();
-    if let Some(stripped) = text.strip_prefix("```json")
-        && let Some(inner) = stripped.strip_suffix("```")
+    if let Some(after_open) = text.strip_prefix("```")
+        && let Some(inner) = after_open.strip_suffix("```")
     {
-        text = inner.trim();
-    } else if let Some(stripped) = text.strip_prefix("```")
-        && let Some(inner) = stripped.strip_suffix("```")
-    {
-        text = inner.trim();
+        let stripped = match inner.split_once('\n') {
+            Some((tag, rest)) if tag.trim().is_empty() || tag.trim().eq_ignore_ascii_case("json") => rest,
+            _ => inner,
+        };
+        text = stripped.trim();
     }
     let verdict: ReviewVerdict = serde_json::from_str(text).ok()?;
     let reason = verdict.reason.trim();
@@ -355,6 +361,14 @@ mod tests {
         let extra_model = ScriptedModel::ok(r#"{"outcome":"allow","risk":"low","authorization":"explicit","reason":"ok","extra":true}"#);
         let extra_reviewer = IsolatedApprovalReviewer::new(enabled_cfg(), extra_model);
         assert_eq!(extra_reviewer.review(&rq).await.outcome, ReviewOutcome::Ask);
+
+        // Oversized raw model response (> MAX_VERDICT_RAW_BYTES) fails closed before JSON parse.
+        let huge_raw = format!(r#"{{"outcome":"allow","risk":"low","authorization":"explicit","reason":"{}"}}"#, "x".repeat(MAX_VERDICT_RAW_BYTES));
+        assert!(parse_review_verdict(&huge_raw).is_none());
+
+        // Uppercase ```JSON fence parses cleanly.
+        let upper_fence = "```JSON\n{\"outcome\":\"allow\",\"risk\":\"low\",\"authorization\":\"explicit\",\"reason\":\"safe\"}\n```";
+        assert_eq!(parse_review_verdict(upper_fence).unwrap().outcome, ReviewOutcome::Allow);
     }
 
     #[tokio::test]
