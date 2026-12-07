@@ -683,8 +683,8 @@ test('async actionHandler races: cancel before resolve/reject, concurrent tick g
   assert.equal(completed.currentState, 'done');
 
   // 4) Direct in-memory WorkflowEngine.restore() enforces MAX_SNAPSHOT_INSTANCES fail-closed.
-  const tooManyInstances = Array.from({ length: MAX_SNAPSHOT_INSTANCES + 1 }, (_, i) => ({
-    subjectKey: `s:${i}`,
+  const makeCompletedSnap = (subjectKey: string) => ({
+    subjectKey,
     workflowId: 'async-race',
     workflowVersion: 1 as const,
     currentState: 'done',
@@ -697,7 +697,11 @@ test('async actionHandler races: cancel before resolve/reject, concurrent tick g
     createdAtMs: 0,
     updatedAtMs: 0,
     history: [],
-  }));
+  });
+
+  const tooManyInstances = Array.from({ length: MAX_SNAPSHOT_INSTANCES + 1 }, (_, i) =>
+    makeCompletedSnap(`s:${i}`)
+  );
   assertWorkflowError(
     () =>
       WorkflowEngine.restore(
@@ -705,5 +709,58 @@ test('async actionHandler races: cancel before resolve/reject, concurrent tick g
         { workflows: [ir] }
       ),
     'LIMIT_EXCEEDED'
+  );
+
+  // 5) deserializeSnapshot() round-trips > 292 valid instances (not prematurely truncated by a
+  // single 4,096-node budget) and fails closed with MAX_SNAPSHOT_INSTANCES on 1,025 real instances.
+  const bulkEngine = new WorkflowEngine({ workflows: [ir], actionHandler: () => ({ value: 'ok' }) });
+  const bulkIr = workflow('bulk-done').terminal('done', 'completed').build();
+  bulkEngine.registerWorkflow(bulkIr);
+  for (let i = 0; i < 320; i += 1) {
+    await bulkEngine.start('bulk-done', `bulk:${i}`, {}, 10);
+  }
+  const bulkRaw = serializeSnapshot(bulkEngine.exportSnapshot());
+  const bulkDeserialized = deserializeSnapshot(bulkRaw);
+  assert.equal(bulkDeserialized.instances.length, 320);
+  const bulkRestored = WorkflowEngine.restore(bulkDeserialized, { workflows: [ir, bulkIr] });
+  assert.equal(bulkRestored.listInstances().length, 320);
+
+  const oversizedJson = JSON.stringify({ schemaVersion: 1, instances: tooManyInstances });
+  assert.throws(
+    () => deserializeSnapshot(oversizedJson),
+    (err: unknown) => {
+      assert.ok(err instanceof WorkflowError);
+      assert.equal(err.code, 'LIMIT_EXCEEDED');
+      assert.match(err.message, /MAX_SNAPSHOT_INSTANCES/);
+      return true;
+    }
+  );
+
+  // Root-level prototype pollution in snapshot JSON still fails closed.
+  assertWorkflowError(
+    () => deserializeSnapshot('{"schemaVersion":1,"instances":[],"__proto__":{"polluted":true}}'),
+    'PROTOTYPE_POLLUTION'
+  );
+
+  // 6) Direct restore() rejects unbounded or unknown loopCounts keys fail-closed.
+  const tooManyLoopKeys: Record<string, number> = {};
+  for (let i = 0; i <= MAX_STATES; i += 1) {
+    tooManyLoopKeys[`k${i}`] = 1;
+  }
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        { schemaVersion: 1, instances: [{ ...makeCompletedSnap('s:loops'), loopCounts: tooManyLoopKeys }] },
+        { workflows: [ir] }
+      ),
+    'LIMIT_EXCEEDED'
+  );
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        { schemaVersion: 1, instances: [{ ...makeCompletedSnap('s:unknown-loop'), loopCounts: { bogus: 1 } }] },
+        { workflows: [ir] }
+      ),
+    'SNAPSHOT_ERROR'
   );
 });

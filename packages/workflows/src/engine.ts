@@ -14,6 +14,7 @@ import {
   MAX_HISTORY_ENTRIES,
   MAX_SNAPSHOT_BYTES,
   MAX_SNAPSHOT_INSTANCES,
+  MAX_STATES,
   MAX_STEP_LOOPS,
   MAX_SUBJECT_KEY_BYTES,
   MAX_TRANSITIONS_PER_TICK,
@@ -613,10 +614,23 @@ export class WorkflowEngine {
       if (!isPlainObject(snap.loopCounts)) {
         throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot loopCounts must be an object for "${snap.subjectKey}"`);
       }
+      const loopKeys = Object.getOwnPropertyNames(snap.loopCounts);
+      if (loopKeys.length > MAX_STATES) {
+        throw new WorkflowError(
+          'LIMIT_EXCEEDED',
+          `Snapshot loopCounts key count (${loopKeys.length}) exceeds MAX_STATES (${MAX_STATES})`
+        );
+      }
       const cleanLoops = createSafeRecord<number>();
-      for (const stateId of Object.getOwnPropertyNames(snap.loopCounts)) {
+      for (const stateId of loopKeys) {
         assertSafePropertyKey(stateId, 'snapshot.loopCounts');
         if (!Object.hasOwn(snap.loopCounts, stateId)) continue;
+        if (!Object.hasOwn(ir.states, stateId)) {
+          throw new WorkflowError(
+            'SNAPSHOT_ERROR',
+            `Snapshot loopCounts references unknown state "${stateId}" in workflow "${snap.workflowId}"`
+          );
+        }
         const count = snap.loopCounts[stateId];
         if (typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > MAX_STEP_LOOPS) {
           throw new WorkflowError('SNAPSHOT_ERROR', `Invalid loopCount for state "${stateId}"`);
@@ -859,15 +873,30 @@ export function deserializeSnapshot(raw: string): WorkflowEngineSnapshot {
       `Malformed snapshot JSON: ${err instanceof Error ? err.message : String(err)}`
     );
   }
-  const clean = sanitizeValue(parsed, 'snapshot');
-  if (!isPlainObject(clean) || clean.schemaVersion !== 1 || !Array.isArray(clean.instances)) {
+  if (!isPlainObject(parsed)) {
     throw new WorkflowError('SNAPSHOT_ERROR', 'Snapshot missing schemaVersion: 1 or instances array');
   }
-  if (clean.instances.length > MAX_SNAPSHOT_INSTANCES) {
+  for (const key of Object.getOwnPropertyNames(parsed)) {
+    assertSafePropertyKey(key, 'snapshot');
+  }
+  if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.instances)) {
+    throw new WorkflowError('SNAPSHOT_ERROR', 'Snapshot missing schemaVersion: 1 or instances array');
+  }
+  if (parsed.instances.length > MAX_SNAPSHOT_INSTANCES) {
     throw new WorkflowError(
       'LIMIT_EXCEEDED',
-      `Snapshot instances count (${clean.instances.length}) exceeds MAX_SNAPSHOT_INSTANCES (${MAX_SNAPSHOT_INSTANCES})`
+      `Snapshot instances count (${parsed.instances.length}) exceeds MAX_SNAPSHOT_INSTANCES (${MAX_SNAPSHOT_INSTANCES})`
     );
   }
-  return clean as unknown as WorkflowEngineSnapshot;
+  const cleanInstances = new Array<WorkflowInstanceSnapshot>(parsed.instances.length);
+  for (let i = 0; i < parsed.instances.length; i += 1) {
+    cleanInstances[i] = sanitizeValue(
+      parsed.instances[i],
+      `snapshot.instances[${i}]`
+    ) as WorkflowInstanceSnapshot;
+  }
+  return {
+    schemaVersion: 1,
+    instances: cleanInstances,
+  };
 }

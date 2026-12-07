@@ -218,8 +218,21 @@ function stripCfgTestItems(source) {
         continue;
       }
       if (ch === '/' && next === '*') {
-        const end = source.indexOf('*/', cursor + 2);
-        cursor = end === -1 ? source.length : end + 2;
+        let blockDepth = 1;
+        cursor += 2;
+        while (cursor < source.length && blockDepth > 0) {
+          if (source[cursor] === '/' && source[cursor + 1] === '*') {
+            blockDepth += 1;
+            cursor += 2;
+            continue;
+          }
+          if (source[cursor] === '*' && source[cursor + 1] === '/') {
+            blockDepth -= 1;
+            cursor += 2;
+            continue;
+          }
+          cursor += 1;
+        }
         continue;
       }
       if (ch === 'r' && (next === '"' || next === '#')) {
@@ -237,9 +250,12 @@ function stripCfgTestItems(source) {
         }
       }
       if (ch === "'" && cursor + 2 < source.length) {
-        if (source[cursor + 1] === '\\' && source[cursor + 3] === "'") {
-          cursor += 4;
-          continue;
+        if (source[cursor + 1] === '\\') {
+          const endQuote = source.indexOf("'", cursor + 2);
+          if (endQuote !== -1 && endQuote - cursor <= 12) {
+            cursor = endQuote + 1;
+            continue;
+          }
         }
         if (source[cursor + 2] === "'") {
           cursor += 3;
@@ -282,28 +298,63 @@ function stripCfgTestItems(source) {
   return out;
 }
 
-function collectExternalRustIncludes() {
-  const cratesDir = path.join(root, 'native', 'core', 'crates');
-  const assets = new Map();
-  const literalRe = /\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)/g;
-  const manifestRe =
-    /\binclude_(?:str|bytes)!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"([^"]+)"\s*\)\s*\)/g;
+function extractBalancedMacroArgs(source, macroRe) {
+  const pairs = { '(': ')', '[': ']', '{': '}' };
+  const results = [];
+  for (const match of source.matchAll(macroRe)) {
+    const open = match[1];
+    const close = pairs[open];
+    let depth = 1;
+    let i = match.index + match[0].length;
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      if (ch === '"') {
+        i += 1;
+        while (i < source.length) {
+          if (source[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (source[i] === '"') {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === open) depth += 1;
+      else if (ch === close) depth -= 1;
+      i += 1;
+    }
+    if (depth === 0) {
+      results.push(source.slice(match.index + match[0].length, i - 1).trim());
+    }
+  }
+  return results;
+}
 
-  for (const filePath of walkCrateRustFiles(cratesDir)) {
+function collectExternalRustIncludes() {
+  const nativeDir = path.join(root, 'native');
+  const assets = new Map();
+  const includeMacroRe = /\binclude_(?:str|bytes)!\s*([(\[{])/g;
+
+  for (const filePath of walkCrateRustFiles(nativeDir)) {
     const crateRoot = findCrateRoot(filePath);
     if (!crateRoot) continue;
     const prodSource = stripCfgTestItems(fs.readFileSync(filePath, 'utf8'));
     const relFile = path.relative(root, filePath).replaceAll(path.sep, '/');
 
-    for (const match of prodSource.matchAll(literalRe)) {
-      const resolved = path.resolve(path.dirname(filePath), match[1]);
-      const relAsset = path.relative(root, resolved).replaceAll(path.sep, '/');
-      if (!relAsset.startsWith('native/') && relAsset !== 'native') {
-        assets.set(relAsset, relFile);
-      }
-    }
-    for (const match of prodSource.matchAll(manifestRe)) {
-      const resolved = path.resolve(crateRoot, match[1].replace(/^\/+/, ''));
+    for (const arg of extractBalancedMacroArgs(prodSource, includeMacroRe)) {
+      if (arg.includes('OUT_DIR')) continue;
+      const isManifest = /\benv!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)/.test(arg);
+      const segments = [...arg.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+      const pathParts = isManifest ? segments.filter((s) => s !== 'CARGO_MANIFEST_DIR') : segments;
+      if (pathParts.length === 0) continue;
+      const joined = pathParts.join('');
+      const resolved = isManifest
+        ? path.resolve(crateRoot, joined.replace(/^\/+/, ''))
+        : path.resolve(path.dirname(filePath), joined);
       const relAsset = path.relative(root, resolved).replaceAll(path.sep, '/');
       if (!relAsset.startsWith('native/') && relAsset !== 'native') {
         assets.set(relAsset, relFile);
@@ -313,34 +364,104 @@ function collectExternalRustIncludes() {
   return assets;
 }
 
-function parseBuilderCopySources(dockerfile) {
-  const lines = dockerfile.split(/\r?\n/);
-  let inBuilder = false;
-  const sources = [];
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    if (/^FROM\s+/i.test(line)) {
-      inBuilder = /\bAS\s+builder\b/i.test(line);
-      continue;
-    }
-    if (!inBuilder || !/^COPY\s+/i.test(line)) continue;
-    const tokens = line
-      .slice(4)
-      .trim()
-      .split(/\s+/)
-      .filter((tok) => !tok.startsWith('--'));
-    // Last token is destination; preceding tokens are build-context sources.
-    for (const src of tokens.slice(0, -1)) {
-      sources.push(src.replace(/^\.\//, '').replace(/\/+$/, ''));
+function joinDockerfileContinuations(dockerfile) {
+  const rawLines = dockerfile.split(/\r?\n/);
+  const logical = [];
+  let buf = '';
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!buf && (!trimmed || trimmed.startsWith('#'))) continue;
+    if (trimmed.endsWith('\\')) {
+      buf += `${trimmed.slice(0, -1)} `;
+    } else {
+      buf += trimmed;
+      logical.push(buf.trim());
+      buf = '';
     }
   }
-  return sources;
+  if (buf.trim()) logical.push(buf.trim());
+  return logical;
+}
+
+function parseBuilderCopyMappings(dockerfile) {
+  let inBuilder = false;
+  let workdir = '/';
+  const mappings = [];
+
+  for (const line of joinDockerfileContinuations(dockerfile)) {
+    if (/^FROM\s+/i.test(line)) {
+      inBuilder = /\bAS\s+builder\b/i.test(line);
+      workdir = '/';
+      continue;
+    }
+    if (!inBuilder) continue;
+
+    if (/^WORKDIR\s+/i.test(line)) {
+      const nextDir = line.slice(7).trim();
+      workdir = nextDir.startsWith('/') ? path.posix.normalize(nextDir) : path.posix.normalize(path.posix.join(workdir, nextDir));
+      continue;
+    }
+    if (!/^COPY\s+/i.test(line)) continue;
+
+    let rest = line.slice(4).trim();
+    let fromStage = false;
+    while (rest.startsWith('--')) {
+      const spaceIdx = rest.search(/\s/);
+      if (spaceIdx === -1) break;
+      const flag = rest.slice(0, spaceIdx);
+      if (/^--from=/i.test(flag)) fromStage = true;
+      rest = rest.slice(spaceIdx).trim();
+    }
+    if (fromStage) continue;
+
+    let args;
+    if (rest.startsWith('[')) {
+      args = JSON.parse(rest);
+    } else {
+      args = rest.split(/\s+/);
+    }
+    if (!Array.isArray(args) || args.length < 2) continue;
+
+    const rawDest = String(args[args.length - 1]);
+    const sources = args.slice(0, -1).map((s) => String(s));
+    const destEndsWithSlash = rawDest.endsWith('/') || rawDest === '.' || rawDest === './';
+    const baseDest = rawDest.startsWith('/')
+      ? path.posix.normalize(rawDest)
+      : path.posix.normalize(path.posix.join(workdir, rawDest));
+
+    for (const rawSrc of sources) {
+      const normSrc = path.posix.normalize(rawSrc.replace(/^\.\//, '')).replace(/\/+$/, '');
+      const isDirSource = fs.existsSync(path.join(root, normSrc)) && fs.statSync(path.join(root, normSrc)).isDirectory();
+      const containerDest =
+        destEndsWithSlash && !isDirSource
+          ? path.posix.join(baseDest, path.posix.basename(normSrc))
+          : baseDest;
+      mappings.push({ src: normSrc, dest: containerDest, workdir });
+    }
+  }
+  return mappings;
+}
+
+function isAssetCoveredByBuilderCopies(mappings, assetPath) {
+  return mappings.some(({ src, dest, workdir }) => {
+    const expectedDest = path.posix.normalize(path.posix.join(workdir, assetPath));
+    if (src === '.') {
+      return path.posix.normalize(path.posix.join(dest, assetPath)) === expectedDest;
+    }
+    if (src === assetPath) {
+      return dest === expectedDest;
+    }
+    if (assetPath.startsWith(`${src}/`)) {
+      const subRel = assetPath.slice(src.length + 1);
+      return path.posix.normalize(path.posix.join(dest, subRel)) === expectedDest;
+    }
+    return false;
+  });
 }
 
 test('Dockerfile builder stage copies every external compile-time include_str!/include_bytes! asset', () => {
   const dockerfile = fs.readFileSync(dockerfilePath, 'utf8');
-  const copySources = parseBuilderCopySources(dockerfile);
+  const copyMappings = parseBuilderCopyMappings(dockerfile);
   const externalAssets = collectExternalRustIncludes();
 
   assert.ok(
@@ -356,17 +477,29 @@ test('Dockerfile builder stage copies every external compile-time include_str!/i
     'Scanner must detect relative include_str! external assets'
   );
 
+  // Self-check: parser must reject mismatched destination paths and ignore COPY --from=...
+  const badDestMappings = parseBuilderCopyMappings(
+    'FROM rust:1.99.1-bookworm AS builder\nWORKDIR /src\nCOPY apps/desktop/src/shared/native-ui-catalogs.json ./\nCOPY --from=other src/defaults/agents.json src/defaults/agents.json\n'
+  );
+  assert.equal(
+    isAssetCoveredByBuilderCopies(badDestMappings, 'apps/desktop/src/shared/native-ui-catalogs.json'),
+    false,
+    'COPY into ./ drops parent directories and must not be counted as covered'
+  );
+  assert.equal(
+    isAssetCoveredByBuilderCopies(badDestMappings, 'src/defaults/agents.json'),
+    false,
+    'COPY --from=... does not copy from build context and must not be counted as covered'
+  );
+
   for (const [assetPath, sourceFile] of externalAssets.entries()) {
     assert.ok(
       fs.existsSync(path.join(root, assetPath)),
       `External Rust include ${assetPath} (from ${sourceFile}) does not exist on disk`
     );
-    const covered = copySources.some(
-      (copied) => copied === assetPath || assetPath.startsWith(`${copied}/`)
-    );
     assert.ok(
-      covered,
-      `docker/Dockerfile builder stage does not COPY ${assetPath} (required by ${sourceFile})`
+      isAssetCoveredByBuilderCopies(copyMappings, assetPath),
+      `docker/Dockerfile builder stage does not COPY ${assetPath} to /src/${assetPath} (required by ${sourceFile})`
     );
   }
 });
