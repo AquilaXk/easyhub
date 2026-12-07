@@ -1287,6 +1287,10 @@ fn launch_process(
     if !request.cwd.as_path().is_dir() {
         return Err(ProcessError::Io { os_code: Some(if cfg!(windows) { 3 } else { 2 }) });
     }
+    if options.detached_worker.is_some() && request.sandbox.is_some() {
+        let err = std::io::Error::new(std::io::ErrorKind::Unsupported, "sandboxed execution is not supported with detached PTY workers");
+        return Err(spawn_error(launch.program(), &err));
+    }
     let prepared_sandbox = crate::sandbox::PreparedSandbox::prepare(request.sandbox.as_ref()).map_err(|e| spawn_error(launch.program(), &e))?;
     #[cfg(windows)]
     let containment =

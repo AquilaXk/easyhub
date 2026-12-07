@@ -119,6 +119,9 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
 /// Builds a Linux Landlock + seccomp policy for `ReadOnly` confinement.
 pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Result<LinuxSandboxPolicy, SandboxError> {
     let ws = validate_linux_path(workspace_root)?;
+    if is_linux_root(&ws) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "read-only Landlock workspace root must not be '/'".to_owned() });
+    }
     let mut rules = Vec::with_capacity(LINUX_SYSTEM_READ_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1);
     for sys in LINUX_SYSTEM_READ_PATHS {
         rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnly });

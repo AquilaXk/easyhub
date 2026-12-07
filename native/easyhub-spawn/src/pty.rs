@@ -160,6 +160,17 @@ pub(crate) struct PtyParts {
     pub writer: Box<dyn Write + Send>,
 }
 
+pub(crate) struct PtySpawn<'a> {
+    pub launch: &'a Launch,
+    pub cwd: &'a Path,
+    pub env: &'a [(OsString, OsString)],
+    pub size: PtySize,
+    pub containment: &'a Containment,
+    pub sandbox: &'a crate::sandbox::PreparedSandbox,
+    pub abandoned: &'a (dyn Fn() -> bool + Sync),
+    pub ownership: PtyOwnership,
+}
+
 pub(crate) fn spawn(
     launch: &Launch,
     cwd: &Path,
@@ -169,7 +180,7 @@ pub(crate) fn spawn(
     sandbox: &crate::sandbox::PreparedSandbox,
     abandoned: &(dyn Fn() -> bool + Sync),
 ) -> io::Result<PtyParts> {
-    spawn_with_ownership(launch, cwd, env, size, containment, sandbox, abandoned, PtyOwnership::Tied)
+    spawn_with_ownership(PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned, ownership: PtyOwnership::Tied })
 }
 
 #[cfg(unix)]
@@ -257,16 +268,8 @@ mod windows {
         Ok((read, write))
     }
 
-    pub(crate) fn spawn_with_ownership(
-        launch: &Launch,
-        cwd: &Path,
-        env: &[(OsString, OsString)],
-        size: PtySize,
-        containment: &Containment,
-        sandbox: &crate::sandbox::PreparedSandbox,
-        abandoned: &(dyn Fn() -> bool + Sync),
-        _ownership: PtyOwnership,
-    ) -> io::Result<PtyParts> {
+    pub(crate) fn spawn_with_ownership(spec: super::PtySpawn<'_>) -> io::Result<PtyParts> {
+        let super::PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned, ownership: _ } = spec;
         // SAFETY: Each Win32 pipe and ConPTY handle created here is either closed on error or transferred into an RAII owner (`DirectPty`, `File`).
         unsafe {
             let (in_read, in_write) = pipe()?;
@@ -349,16 +352,8 @@ mod unix {
         libc::winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: 0, ws_ypixel: 0 }
     }
 
-    pub(crate) fn spawn_with_ownership(
-        launch: &Launch,
-        cwd: &Path,
-        env: &[(OsString, OsString)],
-        size: PtySize,
-        containment: &Containment,
-        sandbox: &crate::sandbox::PreparedSandbox,
-        _abandoned: &(dyn Fn() -> bool + Sync),
-        ownership: PtyOwnership,
-    ) -> io::Result<PtyParts> {
+    pub(crate) fn spawn_with_ownership(spec: super::PtySpawn<'_>) -> io::Result<PtyParts> {
+        let super::PtySpawn { launch, cwd, env, size, containment, sandbox, abandoned: _, ownership } = spec;
         #[cfg(target_os = "linux")]
         let linux_sandbox = sandbox.clone_linux_exec()?;
         #[cfg(not(target_os = "linux"))]

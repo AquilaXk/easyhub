@@ -319,6 +319,9 @@ pub(crate) fn validate_linux_policy(policy: &LinuxProcessSandbox) -> io::Result<
     }
     for rule in &policy.rules {
         validate_linux_path(&rule.path)?;
+        if is_proc_self_path(&rule.path) && matches!(rule.access, LinuxLandlockAccess::ReadWrite) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Landlock /proc/self rule must be ReadOnly"));
+        }
     }
     Ok(())
 }

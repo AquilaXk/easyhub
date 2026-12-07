@@ -375,10 +375,12 @@ mod tests {
         assert_ne!(exit_ro, Some(ExitStatus::Code(0)), "write inside workspace must be blocked under ReadOnly");
         assert!(!easyhub_testkit::exists(&ro_file));
 
-        // Child must be able to read its own `/proc/self/stat` and write to `/dev/null`,
+        // Child shell (PID C) must be able to read its own `/proc/self/stat` and write to `/dev/null`,
         // but must NOT be able to read the parent daemon's `/proc/<parent_pid>/environ`.
+        // Uses shell built-in redirection (`read _ < ...`) so opening `/proc/self` runs inside PID C
+        // (Landlock binds `/proc/self` to the child shell's own procfs inode).
         let parent_pid = std::process::id();
-        let proc_script = format!("cat /proc/self/stat >/dev/null && ! cat /proc/{parent_pid}/environ >/dev/null 2>&1");
+        let proc_script = format!("read _ < /proc/self/stat && ! (read _ < /proc/{parent_pid}/environ) 2>/dev/null");
         let req_proc = build_req("sb-linux-proc", proc_script, &ro_policy);
         let (_, mut ev_proc) = manager.spawn_subscribed(req_proc).await.expect("spawn proc check");
         let mut exit_proc = None;
