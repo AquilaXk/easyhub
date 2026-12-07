@@ -615,6 +615,14 @@ pub fn handle_static_request<P: ReadProof>(proof: &P, canonical_root: &Path, con
         }
     };
 
+    if config.validate().is_err() {
+        let mut resp = StaticHttpResponse::plain(500, "Internal Server Error", "server misconfigured");
+        if method == HttpMethod::Head {
+            resp.body.clear();
+        }
+        return resp;
+    }
+
     let verdict = classify_request_path(&request.target);
 
     // Always answer /.well-known/* with strict 404 before SPA fallback or file access.
@@ -639,7 +647,13 @@ pub fn handle_static_request<P: ReadProof>(proof: &P, canonical_root: &Path, con
 
     let segments = match verdict {
         PathVerdict::Segments(segments) => segments,
-        PathVerdict::WellKnownStrict404 => unreachable!("handled above"),
+        PathVerdict::WellKnownStrict404 => {
+            let mut resp = StaticHttpResponse::plain(404, "Not Found", "not found");
+            if method == HttpMethod::Head {
+                resp.body.clear();
+            }
+            return resp;
+        }
         PathVerdict::BadRequest => {
             let mut resp = StaticHttpResponse::plain(400, "Bad Request", "bad request");
             if method == HttpMethod::Head {
@@ -715,6 +729,10 @@ pub fn handle_static_request<P: ReadProof>(proof: &P, canonical_root: &Path, con
     }
 }
 
+fn is_http_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
 fn read_http_request(stream: &TcpStream) -> Option<StaticHttpRequest> {
     let mut reader = BufReader::new(stream);
     let mut head_bytes = 0usize;
@@ -723,10 +741,14 @@ fn read_http_request(stream: &TcpStream) -> Option<StaticHttpRequest> {
         let remaining = MAX_HTTP_HEAD_BYTES.checked_sub(head_bytes)?;
         let read = reader.by_ref().take((remaining + 1) as u64).read_line(&mut line).ok()?;
         head_bytes = head_bytes.saturating_add(read);
-        if head_bytes > MAX_HTTP_HEAD_BYTES || read == 0 || !line.ends_with('\n') {
+        if head_bytes > MAX_HTTP_HEAD_BYTES || read == 0 {
             return None;
         }
-        Some(line.trim_end_matches(['\r', '\n']).to_owned())
+        let stripped = line.strip_suffix("\r\n")?;
+        if stripped.contains('\r') || stripped.contains('\n') {
+            return None;
+        }
+        Some(stripped.to_owned())
     };
 
     let request_line = next_line(&mut reader)?;
@@ -734,23 +756,38 @@ fn read_http_request(stream: &TcpStream) -> Option<StaticHttpRequest> {
     let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return None;
     };
-    if !version.starts_with("HTTP/1.") || method.is_empty() || target.is_empty() {
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || method.is_empty() || target.is_empty() {
         return None;
     }
 
-    let mut accept_encoding = None;
-    let mut authorization = None;
+    let mut accept_encoding: Option<String> = None;
+    let mut authorization: Option<String> = None;
     loop {
         let line = next_line(&mut reader)?;
         if line.is_empty() {
             break;
         }
         let (name, value) = line.split_once(':')?;
-        let name_trimmed = name.trim();
+        // RFC 9110 §5.1: no whitespace is allowed between field-name and ':'.
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return None;
+        }
         let value_trimmed = value.trim();
-        if name_trimmed.eq_ignore_ascii_case("accept-encoding") && accept_encoding.is_none() {
-            accept_encoding = Some(value_trimmed.to_owned());
-        } else if name_trimmed.eq_ignore_ascii_case("authorization") && authorization.is_none() {
+        if name.eq_ignore_ascii_case("accept-encoding") {
+            match &mut accept_encoding {
+                None => accept_encoding = Some(value_trimmed.to_owned()),
+                Some(existing) => {
+                    if existing.len().saturating_add(2).saturating_add(value_trimmed.len()) <= MAX_ACCEPT_ENCODING_BYTES {
+                        existing.push_str(", ");
+                        existing.push_str(value_trimmed);
+                    }
+                }
+            }
+        } else if name.eq_ignore_ascii_case("authorization") {
+            // Fail closed on duplicate Authorization headers to prevent proxy/daemon auth ambiguity.
+            if authorization.is_some() {
+                return None;
+            }
             authorization = Some(value_trimmed.to_owned());
         }
     }
@@ -809,18 +846,18 @@ impl Drop for StaticWebUiServer {
             SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
             other => other,
         };
-        let _ = TcpStream::connect(wake_addr);
+        let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
 }
 
-struct ActiveGuard<'a>(&'a AtomicUsize);
+struct ActiveGuard(Arc<SharedState>);
 
-impl Drop for ActiveGuard<'_> {
+impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -829,20 +866,24 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<SharedState>, shutdown: &Ato
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(stream) = incoming else {
+        let Ok(mut stream) = incoming else {
             continue;
         };
         if shared.active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
             shared.active.fetch_sub(1, Ordering::AcqRel);
-            let mut stream = stream;
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = StaticHttpResponse::plain(503, "Service Unavailable", "busy").write_to(&mut stream);
             continue;
         }
-        let shared = Arc::clone(shared);
-        let _ = std::thread::Builder::new().name("easyhub-web-ui-conn".into()).spawn(move || {
-            let _guard = ActiveGuard(&shared.active);
-            serve_connection(stream, &shared);
+        let guard = ActiveGuard(Arc::clone(shared));
+        let spawn_result = std::thread::Builder::new().name("easyhub-web-ui-conn".into()).spawn(move || {
+            let _guard = guard;
+            serve_connection(stream, &_guard.0);
         });
+        if spawn_result.is_err() {
+            // `guard` was moved into the closure and dropped on Err, automatically decrementing `active`.
+            continue;
+        }
     }
 }
 
@@ -1062,6 +1103,41 @@ mod tests {
         let well_known = send_raw("GET /.well-known/acme-challenge/x HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(well_known.starts_with("HTTP/1.1 404 Not Found\r\n"));
 
+        // Multiple Accept-Encoding headers combine per RFC 9110 §5.3.
+        let combined_ae = send_raw(&format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nAccept-Encoding: gzip\r\nAccept-Encoding: br\r\n\r\n"
+        ));
+        assert!(combined_ae.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(combined_ae.contains("Content-Encoding: br\r\n"));
+
+        // Duplicate Authorization headers must fail closed with 400 Bad Request.
+        let dup_auth =
+            send_raw(&format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nAuthorization: Bearer wrong\r\n\r\n"));
+        assert!(dup_auth.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // Whitespace before header colon must fail closed with 400 Bad Request.
+        let space_before_colon = send_raw(&format!("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAuthorization : Bearer {token}\r\n\r\n"));
+        assert!(space_before_colon.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // Invalid HTTP/1.x minor version must fail closed with 400 Bad Request.
+        let bad_version = send_raw(&format!("GET /assets/app.js HTTP/1.9\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"));
+        assert!(bad_version.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
         drop(server);
+    }
+
+    #[test]
+    fn direct_handler_refuses_unauthenticated_non_loopback_config() {
+        let (_dir, root) = setup_fixture();
+        let misconfigured = StaticWebUiConfig {
+            root_dir: root.clone(),
+            bind_addr: SocketAddr::from(([0, 0, 0, 0], 8787)),
+            auth_token: None,
+            spa_fallback: true,
+            max_file_bytes: MAX_STATIC_FILE_BYTES,
+        };
+        let resp = handle_static_request(&Unlaned, &root, &misconfigured, &req("GET", "/assets/app.js", None, None));
+        assert_eq!(resp.status, 500);
+        assert_ne!(resp.body, b"console.log('raw');");
     }
 }

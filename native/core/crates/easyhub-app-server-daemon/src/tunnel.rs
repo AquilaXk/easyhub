@@ -206,6 +206,10 @@ fn validate_hostname(host: &str) -> Result<String, TunnelError> {
             return Err(TunnelError::InvalidArgument(format!("illegal character in hostname {host:?}")));
         }
     }
+    let tld = host.rsplit('.').next().unwrap_or_default();
+    if !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return Err(TunnelError::InvalidArgument(format!("hostname TLD must contain letters (IP literals rejected): {host:?}")));
+    }
     Ok(host.to_ascii_lowercase())
 }
 
@@ -267,18 +271,13 @@ pub fn build_tunnel_launch(config: &TunnelConfig) -> Result<ValidatedTunnelLaunc
 
 /// Validates and extracts an HTTPS public tunnel URL emitted by a tunnel process.
 pub fn extract_public_url(provider: TunnelProvider, text: &str) -> Option<String> {
-    let required_suffix = match provider {
-        TunnelProvider::Cloudflared => ".trycloudflare.com",
-        TunnelProvider::TailscaleFunnel => ".ts.net",
-    };
-
     let mut cursor = text;
     while let Some(pos) = cursor.find("https://") {
         let candidate_slice = &cursor[pos..];
         let raw_end =
             candidate_slice.find(|c: char| c.is_whitespace() || matches!(c, '|' | '"' | '\'' | '<' | '>' | ')' | ']' | ',')).unwrap_or(candidate_slice.len());
         let raw_url = candidate_slice[..raw_end].trim_end_matches('/');
-        if let Some(validated) = validate_discovered_url(raw_url, required_suffix) {
+        if let Some(validated) = validate_discovered_url(provider, raw_url) {
             return Some(validated);
         }
         cursor = &candidate_slice["https://".len()..];
@@ -286,7 +285,11 @@ pub fn extract_public_url(provider: TunnelProvider, text: &str) -> Option<String
     None
 }
 
-fn validate_discovered_url(raw_url: &str, required_suffix: &str) -> Option<String> {
+fn validate_discovered_url(provider: TunnelProvider, raw_url: &str) -> Option<String> {
+    let required_suffix = match provider {
+        TunnelProvider::Cloudflared => ".trycloudflare.com",
+        TunnelProvider::TailscaleFunnel => ".ts.net",
+    };
     if raw_url.len() > MAX_PUBLIC_URL_BYTES {
         return None;
     }
@@ -298,22 +301,26 @@ fn validate_discovered_url(raw_url: &str, required_suffix: &str) -> Option<Strin
         return None;
     }
     let authority = after_scheme.split('/').next()?;
-    let (host, port_opt) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
+    let (host, parsed_port) = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || port_str.starts_with('0') || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            match provider {
+                TunnelProvider::Cloudflared if port != 443 => return None,
+                TunnelProvider::TailscaleFunnel if !TAILSCALE_ALLOWED_HTTPS_PORTS.contains(&port) => return None,
+                TunnelProvider::Cloudflared | TunnelProvider::TailscaleFunnel => (h, Some(port)),
+            }
+        }
         None => (authority, None),
     };
-    if let Some(port_str) = port_opt {
-        let port: u16 = port_str.parse().ok()?;
-        if port == 0 {
-            return None;
-        }
-    }
     let normalized_host = validate_hostname(host).ok()?;
     let prefix = normalized_host.strip_suffix(required_suffix)?;
     if prefix.is_empty() || prefix.ends_with('.') {
         return None;
     }
-    match port_opt {
+    match parsed_port {
         Some(port) => Some(format!("https://{normalized_host}:{port}")),
         None => Some(format!("https://{normalized_host}")),
     }
@@ -324,8 +331,33 @@ fn named_cloudflared_ready(line: &str) -> bool {
 }
 
 struct ActiveTunnel {
-    handle: ProcessHandle,
+    handle: Option<ProcessHandle>,
     state: TunnelState,
+}
+
+/// RAII cleanup guard ensuring cancelled/dropped `start()` futures never leak a child process
+/// or leave `TunnelManager` wedged in `TunnelState::Starting`.
+struct StartGuard<'a> {
+    manager: &'a TunnelManager,
+    handle: ProcessHandle,
+    spawned: bool,
+    armed: bool,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.spawned {
+            let _ = self.manager.processes.kill(&self.handle);
+        }
+        let mut guard = self.manager.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.handle.as_ref() == Some(&self.handle) && matches!(guard.state, TunnelState::Starting { .. }) {
+            guard.handle = None;
+            guard.state = TunnelState::Stopped;
+        }
+    }
 }
 
 /// Manages at most one active external tunnel child process with tree-kill cleanup on stop/drop.
@@ -336,7 +368,7 @@ pub struct TunnelManager {
 
 impl TunnelManager {
     pub fn new(processes: Arc<dyn ProcessManager>) -> Self {
-        Self { processes, inner: Mutex::new(ActiveTunnel { handle: ProcessHandle("tunnel-idle".to_owned()), state: TunnelState::Stopped }) }
+        Self { processes, inner: Mutex::new(ActiveTunnel { handle: None, state: TunnelState::Stopped }) }
     }
 
     pub fn state(&self) -> TunnelState {
@@ -344,7 +376,7 @@ impl TunnelManager {
     }
 
     /// Validates `config`, launches the tunnel binary (`shell: false`), and waits up to
-    /// `config.startup_timeout` for readiness. Kills the child on timeout or early failure.
+    /// `config.startup_timeout` for readiness. Kills the child on timeout, cancellation, or early failure.
     pub async fn start(&self, config: &TunnelConfig, cwd: AbsPath) -> Result<String, TunnelError> {
         let launch = build_tunnel_launch(config)?;
         let handle = ProcessHandle(format!("easyhub-tunnel-{}", NEXT_TUNNEL_SEQ.fetch_add(1, Ordering::Relaxed)));
@@ -356,11 +388,13 @@ impl TunnelManager {
                     return Err(TunnelError::AlreadyRunning);
                 }
                 TunnelState::Stopped | TunnelState::Failed { .. } => {
-                    guard.handle = handle.clone();
+                    guard.handle = Some(handle.clone());
                     guard.state = TunnelState::Starting { provider: launch.provider };
                 }
             }
         }
+
+        let mut start_guard = StartGuard { manager: self, handle: handle.clone(), spawned: false, armed: true };
 
         let request = SpawnRequest {
             handle: handle.clone(),
@@ -378,13 +412,24 @@ impl TunnelManager {
 
         let spawned = self.processes.spawn_subscribed(request).await;
         let (_spawned, mut events) = match spawned {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                start_guard.spawned = true;
+                pair
+            }
             Err(error) => {
+                start_guard.armed = false;
                 let reason = format_spawn_error(&launch.program, error);
                 self.set_failed(&handle, reason.clone());
                 return Err(TunnelError::SpawnFailed(reason));
             }
         };
+
+        // Fail closed if `stop()` raced while `spawn_subscribed` was awaiting.
+        if !self.is_starting_handle(&handle) {
+            start_guard.armed = false;
+            let _ = self.processes.kill(&handle);
+            return Err(TunnelError::ExitedEarly("stopped during startup".to_owned()));
+        }
 
         let ready_fut = async {
             let mut captured = String::new();
@@ -422,18 +467,30 @@ impl TunnelManager {
 
         match timeout(config.startup_timeout, ready_fut).await {
             Ok(Ok(public_url)) => {
-                let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.handle == handle {
-                    guard.state = TunnelState::Running { provider: launch.provider, public_url: public_url.clone() };
+                start_guard.armed = false;
+                let transitioned = {
+                    let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.handle.as_ref() == Some(&handle) && matches!(guard.state, TunnelState::Starting { .. }) {
+                        guard.state = TunnelState::Running { provider: launch.provider, public_url: public_url.clone() };
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !transitioned {
+                    let _ = self.processes.kill(&handle);
+                    return Err(TunnelError::ExitedEarly("stopped during startup".to_owned()));
                 }
                 Ok(public_url)
             }
             Ok(Err(error)) => {
+                start_guard.armed = false;
                 let _ = self.processes.kill(&handle);
                 self.set_failed(&handle, error.to_string());
                 Err(error)
             }
             Err(_) => {
+                start_guard.armed = false;
                 let _ = self.processes.kill(&handle);
                 let error = TunnelError::StartupTimeout(config.startup_timeout);
                 self.set_failed(&handle, error.to_string());
@@ -447,8 +504,11 @@ impl TunnelManager {
         let handle_to_kill = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let kill = match &guard.state {
-                TunnelState::Starting { .. } | TunnelState::Running { .. } => Some(guard.handle.clone()),
-                TunnelState::Stopped | TunnelState::Failed { .. } => None,
+                TunnelState::Starting { .. } | TunnelState::Running { .. } => guard.handle.take(),
+                TunnelState::Stopped | TunnelState::Failed { .. } => {
+                    guard.handle = None;
+                    None
+                }
             };
             guard.state = TunnelState::Stopped;
             kill
@@ -458,9 +518,15 @@ impl TunnelManager {
         }
     }
 
+    fn is_starting_handle(&self, handle: &ProcessHandle) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.handle.as_ref() == Some(handle) && matches!(guard.state, TunnelState::Starting { .. })
+    }
+
     fn set_failed(&self, handle: &ProcessHandle, reason: String) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.handle == *handle {
+        if guard.handle.as_ref() == Some(handle) {
+            guard.handle = None;
             guard.state = TunnelState::Failed { reason };
         }
     }
@@ -621,6 +687,16 @@ mod tests {
         assert!(!named.args.iter().any(|arg| arg.contains("super-secret")));
         assert_eq!(named.env_set, vec![("TUNNEL_TOKEN".to_owned(), "super-secret-tunnel-token-123".to_owned())]);
         assert_eq!(named.expected_public_url.as_deref(), Some("https://agent.example.com"));
+
+        // IPv4 literal rejected as named public_hostname.
+        let ipv4_hostname_cfg = TunnelConfig {
+            mode: TunnelMode::CloudflaredNamed { token: "super-secret-tunnel-token-123".to_owned(), public_hostname: "127.0.0.1".to_owned() },
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 8787,
+            binary_override: None,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+        };
+        assert!(matches!(build_tunnel_launch(&ipv4_hostname_cfg), Err(TunnelError::InvalidArgument(_))));
     }
 
     #[test]
@@ -630,12 +706,19 @@ mod tests {
 
         let ts_log = "Available on the internet:\nhttps://devbox.tail12345.ts.net/\n|-- proxy http://127.0.0.1:8787";
         assert_eq!(extract_public_url(TunnelProvider::TailscaleFunnel, ts_log).as_deref(), Some("https://devbox.tail12345.ts.net"));
+        assert_eq!(
+            extract_public_url(TunnelProvider::TailscaleFunnel, "https://devbox.tail12345.ts.net:8443/").as_deref(),
+            Some("https://devbox.tail12345.ts.net:8443")
+        );
 
-        // Rejects http://, wrong suffix, userinfo, and query strings.
+        // Rejects http://, wrong suffix, userinfo, query strings, leading-zero ports, and disallowed ports.
         assert_eq!(extract_public_url(TunnelProvider::Cloudflared, "http://foo.trycloudflare.com"), None);
         assert_eq!(extract_public_url(TunnelProvider::Cloudflared, "https://evil.example.com"), None);
         assert_eq!(extract_public_url(TunnelProvider::Cloudflared, "https://user:pass@foo.trycloudflare.com"), None);
         assert_eq!(extract_public_url(TunnelProvider::TailscaleFunnel, "https://foo.trycloudflare.com"), None);
+        assert_eq!(extract_public_url(TunnelProvider::TailscaleFunnel, "https://devbox.tail12345.ts.net:08443"), None);
+        assert_eq!(extract_public_url(TunnelProvider::TailscaleFunnel, "https://devbox.tail12345.ts.net:8080"), None);
+        assert_eq!(extract_public_url(TunnelProvider::Cloudflared, "https://foo.trycloudflare.com:8443"), None);
     }
 
     #[tokio::test]
@@ -685,5 +768,65 @@ mod tests {
         let err2 = mgr2.start(&cfg, AbsPath::new(std::env::temp_dir()).unwrap()).await.unwrap_err();
         assert!(matches!(err2, TunnelError::ExitedEarly(_)));
         assert!(matches!(mgr2.state(), TunnelState::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_future_kills_child_and_resets_state_to_stopped() {
+        let hanging = FakeProcessManager::new(ScriptedBehavior::HangForever);
+        let mgr = Arc::new(TunnelManager::new(hanging.clone()));
+        let mut cfg = TunnelConfig::cloudflared_quick(8787);
+        cfg.startup_timeout = Duration::from_secs(5);
+        let cwd = AbsPath::new(std::env::temp_dir()).unwrap();
+
+        let mgr_task = Arc::clone(&mgr);
+        let handle = tokio::spawn(async move { mgr_task.start(&cfg, cwd).await });
+        // Wait until spawn_subscribed has been invoked.
+        for _ in 0..50 {
+            if !hanging.spawned_requests.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            easyhub_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(hanging.spawned_requests.lock().unwrap().len(), 1);
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(mgr.state(), TunnelState::Stopped);
+        assert_eq!(hanging.killed_handles.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_during_start_prevents_transition_to_running() {
+        let hanging = FakeProcessManager::new(ScriptedBehavior::HangForever);
+        let mgr = Arc::new(TunnelManager::new(hanging.clone()));
+        let mut cfg = TunnelConfig::cloudflared_quick(8787);
+        cfg.startup_timeout = Duration::from_secs(5);
+        let cwd = AbsPath::new(std::env::temp_dir()).unwrap();
+
+        let mgr_task = Arc::clone(&mgr);
+        let start_handle = tokio::spawn(async move { mgr_task.start(&cfg, cwd).await });
+        for _ in 0..50 {
+            if !hanging.spawned_requests.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            easyhub_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Caller calls stop() while start() is awaiting readiness.
+        mgr.stop();
+        assert_eq!(mgr.state(), TunnelState::Stopped);
+
+        // Even if the child subsequently emits a ready URL, start() must NOT overwrite Stopped -> Running.
+        {
+            let senders = hanging._senders.lock().unwrap();
+            let _ = senders[0].send(ProcessEvent::Output { seq: 1, stream: OutputStream::Stdout, bytes: b"https://raced-box.trycloudflare.com\n".to_vec() });
+        }
+
+        let res = start_handle.await.unwrap();
+        assert!(matches!(res, Err(TunnelError::ExitedEarly(_))));
+        assert_eq!(mgr.state(), TunnelState::Stopped);
     }
 }

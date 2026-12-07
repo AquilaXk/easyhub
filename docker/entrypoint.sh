@@ -9,16 +9,26 @@ fi
 
 BIND_HOST="${EASYHUB_BIND_HOST:-127.0.0.1}"
 DATA_DIR="${EASYHUB_DATA_DIR:-/var/lib/easyhub/data}"
-RUNTIME_DIR="${EASYHUB_RUNTIME_DIR:-/var/lib/easyhub/runtime}"
+HOME_DIR="${EASYHUB_HOME:-$DATA_DIR}"
+CONFIG_DIR="${EASYHUB_CONFIG_DIR:-$DATA_DIR/config}"
+RUNTIME_ROOT="${EASYHUB_RUNTIME_ROOT:-/var/lib/easyhub/runtime}"
 EASYHUBD_BIN="${EASYHUBD_BIN:-/usr/local/bin/easyhubd}"
 
 # Load token from secret file when EASYHUB_AUTH_TOKEN_FILE is configured.
 if [ -n "${EASYHUB_AUTH_TOKEN_FILE:-}" ]; then
-  if [ ! -r "$EASYHUB_AUTH_TOKEN_FILE" ]; then
-    echo "EASYHUB_AUTH_TOKEN_FILE is not readable: $EASYHUB_AUTH_TOKEN_FILE" >&2
+  if [ ! -f "$EASYHUB_AUTH_TOKEN_FILE" ] || [ ! -r "$EASYHUB_AUTH_TOKEN_FILE" ]; then
+    echo "EASYHUB_AUTH_TOKEN_FILE is not a readable file: $EASYHUB_AUTH_TOKEN_FILE" >&2
     exit 1
   fi
-  EASYHUB_AUTH_TOKEN="$(tr -d '\r\n' < "$EASYHUB_AUTH_TOKEN_FILE")"
+  # Bound secret file reads (512-byte token max + trailing CRLF).
+  token_bytes="$(wc -c < "$EASYHUB_AUTH_TOKEN_FILE" | tr -d '[:space:]')"
+  if [ "$token_bytes" -gt 514 ]; then
+    echo "EASYHUB_AUTH_TOKEN_FILE exceeds 512-byte token cap" >&2
+    exit 1
+  fi
+  # Strip only a single trailing CR/LF; embedded newlines must remain so validation fails closed.
+  raw_token="$(cat "$EASYHUB_AUTH_TOKEN_FILE")"
+  EASYHUB_AUTH_TOKEN="${raw_token%$(printf '\r')}"
   export EASYHUB_AUTH_TOKEN
 fi
 
@@ -38,11 +48,13 @@ validate_auth_token() {
   if [ -z "$token" ]; then
     return 1
   fi
-  if [ "${#token}" -lt 32 ]; then
+  token_len="$(printf '%s' "$token" | LC_ALL=C wc -c | tr -d '[:space:]')"
+  if [ "$token_len" -lt 32 ] || [ "$token_len" -gt 512 ]; then
     return 1
   fi
-  # Reject ASCII whitespace or control characters in bearer tokens.
-  if printf '%s' "$token" | LC_ALL=C grep -q '[[:space:][:cntrl:]]'; then
+  # Require printable non-whitespace ASCII only (0x21..=0x7E) including rejecting embedded newlines.
+  bad_bytes="$(printf '%s' "$token" | LC_ALL=C tr -d '!-~' | LC_ALL=C wc -c | tr -d '[:space:]')"
+  if [ "$bad_bytes" -ne 0 ]; then
     return 1
   fi
   return 0
@@ -51,14 +63,16 @@ validate_auth_token() {
 # Fail-Closed: exposing the daemon outside loopback requires a strong auth token.
 if ! is_loopback_host "$BIND_HOST"; then
   if ! validate_auth_token "${EASYHUB_AUTH_TOKEN:-}"; then
-    echo "Refusing non-loopback bind ($BIND_HOST) without a valid EASYHUB_AUTH_TOKEN (>= 32 non-whitespace chars)" >&2
+    echo "Refusing non-loopback bind ($BIND_HOST) without a valid EASYHUB_AUTH_TOKEN (32..=512 printable ASCII chars)" >&2
     exit 1
   fi
 fi
 
 export EASYHUB_BIND_HOST="$BIND_HOST"
+export EASYHUB_HOME="$HOME_DIR"
 export EASYHUB_DATA_DIR="$DATA_DIR"
-export EASYHUB_RUNTIME_DIR="$RUNTIME_DIR"
+export EASYHUB_CONFIG_DIR="$CONFIG_DIR"
+export EASYHUB_RUNTIME_ROOT="$RUNTIME_ROOT"
 
 if [ "$#" -eq 0 ]; then
   exec "$EASYHUBD_BIN" serve

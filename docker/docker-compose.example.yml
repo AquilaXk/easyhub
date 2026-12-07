@@ -26,8 +26,10 @@ services:
       # Loopback by default. Changing to 0.0.0.0 requires EASYHUB_AUTH_TOKEN (>= 32 chars).
       EASYHUB_BIND_HOST: "${EASYHUB_BIND_HOST:-127.0.0.1}"
       EASYHUB_AUTH_TOKEN: "${EASYHUB_AUTH_TOKEN:-}"
+      EASYHUB_HOME: /var/lib/easyhub/data
       EASYHUB_DATA_DIR: /var/lib/easyhub/data
-      EASYHUB_RUNTIME_DIR: /var/lib/easyhub/runtime
+      EASYHUB_CONFIG_DIR: /var/lib/easyhub/data/config
+      EASYHUB_RUNTIME_ROOT: /var/lib/easyhub/runtime
       EASYHUB_WEB_UI_DIR: /srv/easyhub/web
     ports:
       # Publish only on host loopback by default; place TLS reverse proxy or tunnel in front.

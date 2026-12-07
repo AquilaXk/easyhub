@@ -2,6 +2,7 @@ import { parseExpr, validateTemplate } from './expr.js';
 import {
   assertNever,
   assertSafePropertyKey,
+  sanitizeValue,
   type StateNode,
   type TransitionDef,
   WorkflowError,
@@ -13,6 +14,8 @@ import {
   MAX_STATES,
   MAX_STEP_LOOPS,
   MAX_TRANSITIONS_PER_STATE,
+  MAX_YAML_DEPTH,
+  MAX_YAML_NODES,
   utf8ByteLength,
 } from './limits.js';
 
@@ -113,10 +116,43 @@ function validateTransitions(
   return targets;
 }
 
+function validateActionParams(
+  params: Readonly<Record<string, unknown>> | undefined,
+  stateId: string
+): void {
+  if (params === undefined) return;
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+    throw new WorkflowError('VALIDATION_ERROR', `State "${stateId}".params must be an object`);
+  }
+  const clean = sanitizeValue(params, `state "${stateId}".params`, MAX_YAML_DEPTH, MAX_YAML_NODES);
+  function walk(val: unknown): void {
+    if (typeof val === 'string') {
+      if (val.includes('{{')) {
+        validateTemplate(val);
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i += 1) {
+        walk(val[i]);
+      }
+      return;
+    }
+    if (val !== null && typeof val === 'object') {
+      for (const key of Object.getOwnPropertyNames(val)) {
+        if (!Object.hasOwn(val, key)) continue;
+        walk((val as Record<string, unknown>)[key]);
+      }
+    }
+  }
+  walk(clean);
+}
+
 function outgoingTargetsOf(node: StateNode, stateIds: ReadonlySet<string>): string[] {
   switch (node.kind) {
     case 'action': {
       validateIdentifier(node.action, `state "${node.id}".action`);
+      validateActionParams(node.params, node.id);
       validateAssignMap(node.assign, `state "${node.id}"`);
       return validateTransitions(node.transitions, node.id, stateIds);
     }

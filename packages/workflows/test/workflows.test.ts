@@ -403,3 +403,188 @@ test('runtime enforces per-state maxLoops and MAX_TRANSITIONS_PER_TICK fail-clos
   await assertWorkflowRejects(() => engine2.start('tick-cap', 'sub:tick', { n: 0 }, 100), 'LIMIT_EXCEEDED');
   assert.equal(engine2.getInstance('sub:tick')?.status, 'failed');
 });
+
+test('expression parser enforces depth on binary chains, validates builtins statically, and handles quoted }} in templates', () => {
+  // Left-associative binary chain exceeding MAX_EXPR_DEPTH fails at parse time (consistent with evalNode).
+  const deepChain = Array.from({ length: MAX_EXPR_DEPTH + 4 }, () => '1').join(' + ');
+  assertWorkflowError(() => parseExpr(deepChain), 'LIMIT_EXCEEDED');
+
+  // Chain right at MAX_EXPR_DEPTH parses AND evaluates cleanly.
+  const maxValidChain = Array.from({ length: MAX_EXPR_DEPTH }, () => '1').join(' + ');
+  assert.equal(evaluateExpr(maxValidChain, {}), MAX_EXPR_DEPTH);
+
+  // Unknown functions and forbidden prototype keys in calls fail at parse time.
+  assertWorkflowError(() => parseExpr('unknownHelper(1)'), 'EXPR_ERROR');
+  assertWorkflowError(() => parseExpr('__proto__()'), 'PROTOTYPE_POLLUTION');
+  assertWorkflowError(() => parseExpr('constructor()'), 'PROTOTYPE_POLLUTION');
+
+  // Quoted "}}" inside template expressions is parsed cleanly without truncating.
+  assert.equal(renderTemplate('val={{ "a}}b" }}!', {}), 'val=a}}b!');
+  assert.equal(renderTemplate("val={{ 'x}}y' }}!", {}), 'val=x}}y!');
+
+  // Action params with invalid templates fail during build/validation, not only at runtime.
+  assertWorkflowError(() => {
+    workflow('bad-param-template')
+      .action('a', {
+        action: 'notify',
+        params: { msg: '{{ unknownFn(ctx.x) }}' },
+        transitions: [{ target: 'done' }],
+      })
+      .terminal('done', 'completed')
+      .build();
+  }, 'EXPR_ERROR');
+});
+
+test('YAML parser handles same-indent sequences, multi-space dashes, nested sequences, and JSON-style flow mappings', () => {
+  const trickyYaml = `
+version: 1
+id: tricky-yaml
+initial: step1
+states:
+  step1:
+    kind: action
+    action: run
+    params:
+      flowObj: {"a":1,"b":2}
+      matrix:
+        - - 1
+          - 2
+        - - 3
+    transitions:
+    -   target: done
+        when: "true"
+  done:
+    kind: terminal
+    outcome: completed
+`;
+  const ir = parseWorkflowYaml(trickyYaml);
+  assert.equal(ir.id, 'tricky-yaml');
+  const step1 = ir.states.step1;
+  assert.equal(step1.kind, 'action');
+  assert.deepEqual(step1.params?.flowObj, Object.assign(Object.create(null), { a: 1, b: 2 }));
+  assert.deepEqual(step1.params?.matrix, [
+    [1, 2],
+    [3],
+  ]);
+  assert.equal(step1.transitions[0].target, 'done');
+
+  // Empty element inside flow sequence fails closed.
+  const emptyFlowItemYaml = `
+version: 1
+id: bad-flow
+initial: done
+states:
+  done:
+    kind: action
+    action: run
+    params:
+      arr: [1, , 2]
+    transitions: []
+`;
+  assertWorkflowError(() => parseWorkflowYaml(emptyFlowItemYaml), 'PARSE_ERROR');
+});
+
+test('restore rejects malformed snapshots with WorkflowError and isolates actionHandler context mutations', async () => {
+  const ir = workflow('snap-guard')
+    .action('run', {
+      action: 'mutate_attempt',
+      params: { label: '{{ ctx.label }}' },
+      assign: { done: 'true' },
+      transitions: [{ target: 'done' }],
+    })
+    .terminal('done', 'completed')
+    .build();
+
+  // Malformed snapshots must throw SNAPSHOT_ERROR, never raw TypeError.
+  const baseSnap = {
+    subjectKey: 's1',
+    workflowId: 'snap-guard',
+    workflowVersion: 1 as const,
+    currentState: 'done',
+    status: 'completed' as const,
+    context: {},
+    loopCounts: {},
+    wakeAtMs: null,
+    waitingForEvent: null,
+    error: null,
+    createdAtMs: 10,
+    updatedAtMs: 10,
+    history: [],
+  };
+
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        {
+          schemaVersion: 1,
+          instances: [{ ...baseSnap, loopCounts: null as unknown as Record<string, number> }],
+        },
+        { workflows: [ir] }
+      ),
+    'SNAPSHOT_ERROR'
+  );
+
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        {
+          schemaVersion: 1,
+          instances: [{ ...baseSnap, context: 'not-an-object' as unknown as Record<string, unknown> }],
+        },
+        { workflows: [ir] }
+      ),
+    'SNAPSHOT_ERROR'
+  );
+
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        {
+          schemaVersion: 1,
+          instances: [baseSnap, baseSnap],
+        },
+        { workflows: [ir] }
+      ),
+    'SNAPSHOT_ERROR'
+  );
+
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        {
+          schemaVersion: 1,
+          instances: [{ ...baseSnap, status: 'waiting_delay', wakeAtMs: null }],
+        },
+        { workflows: [ir] }
+      ),
+    'SNAPSHOT_ERROR'
+  );
+
+  // Action handler mutating invocation.context must not corrupt durable instance context.
+  const engine = new WorkflowEngine({
+    workflows: [ir],
+    actionHandler: (inv) => {
+      (inv.context as Record<string, unknown>).tampered = 'bad';
+      return { ok: true };
+    },
+  });
+  const finished = await engine.start('snap-guard', 'sub:iso', { label: 'ok' }, 100);
+  assert.equal(finished.status, 'completed');
+  assert.equal(finished.context.tampered, undefined);
+
+  // Runtime template overflow during drive transitions instance to failed (never wedged in running).
+  const overflowIr = workflow('overflow-fail')
+    .action('boom', {
+      action: 'noop',
+      params: { huge: '{{ ctx.big }}{{ ctx.big }}{{ ctx.big }}{{ ctx.big }}' },
+      transitions: [{ target: 'done' }],
+    })
+    .terminal('done', 'completed')
+    .build();
+  const engineOverflow = new WorkflowEngine({ workflows: [overflowIr], actionHandler: () => null });
+  await assertWorkflowRejects(
+    () => engineOverflow.start('overflow-fail', 'sub:big', { big: 'x'.repeat(20_000) }, 100),
+    'LIMIT_EXCEEDED'
+  );
+  assert.equal(engineOverflow.getInstance('sub:big')?.status, 'failed');
+});

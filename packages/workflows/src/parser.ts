@@ -44,7 +44,7 @@ function stripInlineComment(line: string): string {
       inDouble = true;
     } else if (ch === "'") {
       inSingle = true;
-    } else if (ch === '#' && (i === 0 || line[i - 1] === ' ')) {
+    } else if (ch === '#' && (i === 0 || line[i - 1] === ' ' || line[i - 1] === '\t')) {
       return line.slice(0, i).trimEnd();
     }
   }
@@ -72,35 +72,57 @@ function preprocessYamlLines(source: string): YamlLine[] {
   return out;
 }
 
-function findUnquotedColon(text: string): number {
+function findUnquotedColon(text: string, allowAdjacentAfterQuote = false): number {
   let inSingle = false;
   let inDouble = false;
   let braceDepth = 0;
   let bracketDepth = 0;
+  let justClosedQuote = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (inDouble) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inDouble = false;
+      else if (ch === '"') {
+        inDouble = false;
+        justClosedQuote = true;
+      }
       continue;
     }
     if (inSingle) {
       if (ch === "'") {
         if (text[i + 1] === "'") i += 1;
-        else inSingle = false;
+        else {
+          inSingle = false;
+          justClosedQuote = true;
+        }
       }
       continue;
     }
-    if (ch === '"') inDouble = true;
-    else if (ch === "'") inSingle = true;
-    else if (ch === '{') braceDepth += 1;
-    else if (ch === '}') braceDepth -= 1;
-    else if (ch === '[') bracketDepth += 1;
-    else if (ch === ']') bracketDepth -= 1;
-    else if (ch === ':' && braceDepth === 0 && bracketDepth === 0) {
-      if (i + 1 === text.length || text[i + 1] === ' ') {
+    if (ch === '"') {
+      inDouble = true;
+      justClosedQuote = false;
+    } else if (ch === "'") {
+      inSingle = true;
+      justClosedQuote = false;
+    } else if (ch === '{') {
+      braceDepth += 1;
+      justClosedQuote = false;
+    } else if (ch === '}') {
+      braceDepth -= 1;
+      justClosedQuote = false;
+    } else if (ch === '[') {
+      bracketDepth += 1;
+      justClosedQuote = false;
+    } else if (ch === ']') {
+      bracketDepth -= 1;
+      justClosedQuote = false;
+    } else if (ch === ':' && braceDepth === 0 && bracketDepth === 0) {
+      if (i + 1 === text.length || text[i + 1] === ' ' || (allowAdjacentAfterQuote && justClosedQuote)) {
         return i;
       }
+      justClosedQuote = false;
+    } else if (ch !== ' ') {
+      justClosedQuote = false;
     }
   }
   return -1;
@@ -182,7 +204,11 @@ function splitFlowElements(inner: string, lineNo: number): string[] {
       if (depth < 0) throw new WorkflowError('PARSE_ERROR', `Unbalanced flow delimiter on line ${lineNo}`);
       current += ch;
     } else if (ch === ',' && depth === 0) {
-      parts.push(current.trim());
+      const piece = current.trim();
+      if (piece.length === 0) {
+        throw new WorkflowError('PARSE_ERROR', `Empty element in flow collection on line ${lineNo}`);
+      }
+      parts.push(piece);
       current = '';
     } else {
       current += ch;
@@ -203,8 +229,9 @@ class BoundedYamlParser {
   private pos = 0;
   private nodes = 0;
 
-  constructor(lines: readonly YamlLine[]) {
+  constructor(lines: readonly YamlLine[], initialNodes = 0) {
     this.lines = lines;
+    this.nodes = initialNodes;
   }
 
   private bumpNode(depth: number, lineNo: number): void {
@@ -257,7 +284,7 @@ class BoundedYamlParser {
       const obj = createSafeRecord<unknown>();
       if (inner.length === 0) return obj;
       for (const entry of splitFlowElements(inner, lineNo)) {
-        const colon = findUnquotedColon(entry);
+        const colon = findUnquotedColon(entry, true);
         if (colon === -1) {
           throw new WorkflowError('PARSE_ERROR', `Invalid flow mapping entry "${entry}" on line ${lineNo}`);
         }
@@ -326,7 +353,12 @@ class BoundedYamlParser {
         break;
       }
       this.pos += 1;
-      const afterDash = line.content.length > 1 ? line.content.slice(2).trim() : '';
+      let afterDashOffset = 1;
+      while (afterDashOffset < line.content.length && line.content[afterDashOffset] === ' ') {
+        afterDashOffset += 1;
+      }
+      const afterDash = line.content.slice(afterDashOffset);
+      const itemIndent = indent + afterDashOffset;
 
       if (afterDash.length === 0) {
         const next = this.lines[this.pos];
@@ -338,9 +370,21 @@ class BoundedYamlParser {
         continue;
       }
 
+      if (afterDash === '-' || afterDash.startsWith('- ')) {
+        // Inline nested sequence: `- - item`
+        this.bumpNode(depth + 1, line.lineNo);
+        const synthetic: YamlLine = { lineNo: line.lineNo, indent: itemIndent, content: afterDash };
+        const nestedLines = [synthetic, ...this.lines.slice(this.pos)];
+        const subParser = new BoundedYamlParser(nestedLines, this.nodes);
+        const nestedValue = subParser.parseSequence(itemIndent, depth + 1);
+        this.nodes = subParser.nodes;
+        this.pos += subParser.pos - 1;
+        items.push(nestedValue);
+        continue;
+      }
+
       const inlineColon = findUnquotedColon(afterDash);
       if (inlineColon !== -1 && !afterDash.startsWith('{') && !afterDash.startsWith('[')) {
-        const itemIndent = indent + 2;
         const obj = createSafeRecord<unknown>();
         this.bumpNode(depth + 1, line.lineNo);
         const key = this.parseMappingKey(afterDash.slice(0, inlineColon).trim(), line.lineNo);
@@ -400,7 +444,13 @@ class BoundedYamlParser {
       return this.parseScalarOrFlow(rawVal, depth, lineNo);
     }
     const next = this.lines[this.pos];
-    if (!next || next.indent <= parentIndent) {
+    if (!next) {
+      return null;
+    }
+    if (next.indent === parentIndent && (next.content === '-' || next.content.startsWith('- '))) {
+      return this.parseBlock(next.indent, depth);
+    }
+    if (next.indent <= parentIndent) {
       return null;
     }
     return this.parseBlock(next.indent, depth);

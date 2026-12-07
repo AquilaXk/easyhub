@@ -65,6 +65,17 @@ interface Token {
 
 const TWO_CHAR_OPS = new Set(['||', '&&', '==', '!=', '<=', '>=']);
 const ONE_CHAR_OPS = new Set(['!', '<', '>', '+', '-', '*', '/', '%']);
+const BUILTIN_FUNCTIONS = new Set([
+  'len',
+  'lower',
+  'upper',
+  'trim',
+  'contains',
+  'startsWith',
+  'endsWith',
+  'min',
+  'max',
+]);
 
 function isIdentStart(ch: string): boolean {
   const c = ch.charCodeAt(0);
@@ -255,9 +266,12 @@ class ExprParser {
   private parseOr(depth: number): ExprNode {
     this.guardDepth(depth);
     let left = this.parseAnd(depth);
+    let chainDepth = depth;
     while (this.peek().kind === 'op' && this.peek().value === '||') {
       this.advance();
-      const right = this.parseAnd(depth + 1);
+      chainDepth += 1;
+      this.guardDepth(chainDepth);
+      const right = this.parseAnd(chainDepth);
       left = { kind: 'binary', op: '||', left, right };
     }
     return left;
@@ -266,9 +280,12 @@ class ExprParser {
   private parseAnd(depth: number): ExprNode {
     this.guardDepth(depth);
     let left = this.parseEquality(depth);
+    let chainDepth = depth;
     while (this.peek().kind === 'op' && this.peek().value === '&&') {
       this.advance();
-      const right = this.parseEquality(depth + 1);
+      chainDepth += 1;
+      this.guardDepth(chainDepth);
+      const right = this.parseEquality(chainDepth);
       left = { kind: 'binary', op: '&&', left, right };
     }
     return left;
@@ -277,9 +294,12 @@ class ExprParser {
   private parseEquality(depth: number): ExprNode {
     this.guardDepth(depth);
     let left = this.parseComparison(depth);
+    let chainDepth = depth;
     while (this.peek().kind === 'op' && (this.peek().value === '==' || this.peek().value === '!=')) {
       const op = this.advance().value as '==' | '!=';
-      const right = this.parseComparison(depth + 1);
+      chainDepth += 1;
+      this.guardDepth(chainDepth);
+      const right = this.parseComparison(chainDepth);
       left = { kind: 'binary', op, left, right };
     }
     return left;
@@ -288,6 +308,7 @@ class ExprParser {
   private parseComparison(depth: number): ExprNode {
     this.guardDepth(depth);
     let left = this.parseAdditive(depth);
+    let chainDepth = depth;
     while (
       this.peek().kind === 'op' &&
       (this.peek().value === '<' ||
@@ -296,7 +317,9 @@ class ExprParser {
         this.peek().value === '>=')
     ) {
       const op = this.advance().value as '<' | '<=' | '>' | '>=';
-      const right = this.parseAdditive(depth + 1);
+      chainDepth += 1;
+      this.guardDepth(chainDepth);
+      const right = this.parseAdditive(chainDepth);
       left = { kind: 'binary', op, left, right };
     }
     return left;
@@ -305,9 +328,12 @@ class ExprParser {
   private parseAdditive(depth: number): ExprNode {
     this.guardDepth(depth);
     let left = this.parseMultiplicative(depth);
+    let chainDepth = depth;
     while (this.peek().kind === 'op' && (this.peek().value === '+' || this.peek().value === '-')) {
       const op = this.advance().value as '+' | '-';
-      const right = this.parseMultiplicative(depth + 1);
+      chainDepth += 1;
+      this.guardDepth(chainDepth);
+      const right = this.parseMultiplicative(chainDepth);
       left = { kind: 'binary', op, left, right };
     }
     return left;
@@ -316,12 +342,15 @@ class ExprParser {
   private parseMultiplicative(depth: number): ExprNode {
     this.guardDepth(depth);
     let left = this.parseUnary(depth);
+    let chainDepth = depth;
     while (
       this.peek().kind === 'op' &&
       (this.peek().value === '*' || this.peek().value === '/' || this.peek().value === '%')
     ) {
       const op = this.advance().value as '*' | '/' | '%';
-      const right = this.parseUnary(depth + 1);
+      chainDepth += 1;
+      this.guardDepth(chainDepth);
+      const right = this.parseUnary(chainDepth);
       left = { kind: 'binary', op, left, right };
     }
     return left;
@@ -396,6 +425,10 @@ class ExprParser {
       if (tok.value === 'null') return { kind: 'literal', value: null };
 
       if (this.peek().kind === 'lparen') {
+        assertSafePropertyKey(tok.value, 'expression call');
+        if (!BUILTIN_FUNCTIONS.has(tok.value)) {
+          throw new WorkflowError('EXPR_ERROR', `Unknown function "${tok.value}"`);
+        }
         this.advance();
         const args: ExprNode[] = [];
         if (this.peek().kind !== 'rparen') {
@@ -630,14 +663,13 @@ function evalNode(
             return sum;
           }
           if (typeof left === 'string' && typeof right === 'string') {
-            const combined = left + right;
-            if (utf8ByteLength(combined) > MAX_TEMPLATE_OUTPUT_BYTES) {
+            if (utf8ByteLength(left) + utf8ByteLength(right) > MAX_TEMPLATE_OUTPUT_BYTES) {
               throw new WorkflowError(
                 'LIMIT_EXCEEDED',
                 `String concatenation exceeds MAX_TEMPLATE_OUTPUT_BYTES (${MAX_TEMPLATE_OUTPUT_BYTES})`
               );
             }
-            return combined;
+            return left + right;
           }
           throw new WorkflowError('EXPR_ERROR', 'Operator "+" requires two numbers or two strings');
         }
@@ -705,7 +737,49 @@ function stringifyTemplateValue(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  return JSON.stringify(value);
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch (err) {
+    throw new WorkflowError(
+      'EXPR_ERROR',
+      `Failed to serialize template value: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+/**
+ * Finds the matching `}}` outside single/double-quoted expression string literals.
+ */
+function findTemplateClose(template: string, start: number): number {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = start; i < template.length; i += 1) {
+    const ch = template[i];
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '}' && template[i + 1] === '}') {
+      return i;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -722,7 +796,7 @@ export function validateTemplate(template: string): void {
   while (pos < template.length) {
     const open = template.indexOf('{{', pos);
     if (open === -1) break;
-    const close = template.indexOf('}}', open + 2);
+    const close = findTemplateClose(template, open + 2);
     if (close === -1) {
       throw new WorkflowError('EXPR_ERROR', 'Unclosed "{{" in template');
     }
@@ -772,7 +846,7 @@ export function renderTemplate(
     if (open > pos) {
       appendChunk(template.slice(pos, open));
     }
-    const close = template.indexOf('}}', open + 2);
+    const close = findTemplateClose(template, open + 2);
     if (close === -1) {
       throw new WorkflowError('EXPR_ERROR', 'Unclosed "{{" in template');
     }

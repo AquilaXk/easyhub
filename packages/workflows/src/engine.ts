@@ -13,6 +13,7 @@ import {
   MAX_DURATION_MS,
   MAX_HISTORY_ENTRIES,
   MAX_SNAPSHOT_BYTES,
+  MAX_STEP_LOOPS,
   MAX_SUBJECT_KEY_BYTES,
   MAX_TRANSITIONS_PER_TICK,
   utf8ByteLength,
@@ -151,6 +152,10 @@ function buildScope(
   return scope;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function applyAssign(
   targetContext: Record<string, unknown>,
   assign: Readonly<Record<string, string>> | undefined,
@@ -158,6 +163,7 @@ function applyAssign(
   budget: EvalBudget
 ): void {
   if (!assign) return;
+  const staged: Array<[string, unknown]> = [];
   for (const key of Object.getOwnPropertyNames(assign)) {
     assertSafePropertyKey(key, 'context assignment');
     if (!Object.hasOwn(assign, key)) continue;
@@ -165,7 +171,11 @@ function applyAssign(
     const value = raw.includes('{{')
       ? renderTemplate(raw, scope, budget)
       : evaluateExpr(raw, scope, budget);
-    targetContext[key] = sanitizeValue(value, `assign.${key}`);
+    staged.push([key, sanitizeValue(value, `assign.${key}`)]);
+  }
+  for (let i = 0; i < staged.length; i += 1) {
+    const [key, clean] = staged[i];
+    targetContext[key] = clean;
   }
 }
 
@@ -310,6 +320,9 @@ export class WorkflowEngine {
       throw new WorkflowError('RUNTIME_ERROR', `Instance for subjectKey "${subjectKey}" already exists`);
     }
 
+    if (!isPlainObject(initialContext)) {
+      throw new WorkflowError('VALIDATION_ERROR', 'initialContext must be a plain object');
+    }
     const sanitizedContext = sanitizeValue(initialContext, 'initialContext') as Record<string, unknown>;
     const instance: MutableInstance = {
       subjectKey,
@@ -489,13 +502,38 @@ export class WorkflowEngine {
       actionHandler?: ActionHandler;
     }
   ): WorkflowEngine {
-    if (snapshot.schemaVersion !== 1 || !Array.isArray(snapshot.instances)) {
+    if (!isPlainObject(snapshot) || snapshot.schemaVersion !== 1 || !Array.isArray(snapshot.instances)) {
       throw new WorkflowError('SNAPSHOT_ERROR', 'Invalid workflow engine snapshot schema');
     }
     const engine = new WorkflowEngine(options);
+    const validStatuses: ReadonlySet<string> = new Set([
+      'running',
+      'waiting_event',
+      'waiting_delay',
+      'completed',
+      'failed',
+      'cancelled',
+    ]);
+
     for (let i = 0; i < snapshot.instances.length; i += 1) {
-      const snap = snapshot.instances[i];
+      const rawSnap = snapshot.instances[i] as unknown;
+      if (!isPlainObject(rawSnap)) {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot instance at index ${i} must be an object`);
+      }
+      const snap = rawSnap as unknown as WorkflowInstanceSnapshot;
+      if (snap.workflowVersion !== 1) {
+        throw new WorkflowError(
+          'SNAPSHOT_ERROR',
+          `Unsupported snapshot workflowVersion "${String(snap.workflowVersion)}" at index ${i}`
+        );
+      }
       validateSubjectKey(snap.subjectKey);
+      if (engine.instances.has(snap.subjectKey)) {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Duplicate subjectKey "${snap.subjectKey}" in snapshot`);
+      }
+      if (typeof snap.workflowId !== 'string') {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Malformed workflowId at index ${i}`);
+      }
       const ir = engine.workflows.get(snap.workflowId);
       if (!ir) {
         throw new WorkflowError(
@@ -503,15 +541,21 @@ export class WorkflowEngine {
           `Snapshot references unregistered workflow "${snap.workflowId}"`
         );
       }
-      if (!Object.hasOwn(ir.states, snap.currentState)) {
+      if (typeof snap.currentState !== 'string' || !Object.hasOwn(ir.states, snap.currentState)) {
         throw new WorkflowError(
           'SNAPSHOT_ERROR',
-          `Snapshot state "${snap.currentState}" does not exist in workflow "${snap.workflowId}"`
+          `Snapshot state "${String(snap.currentState)}" does not exist in workflow "${snap.workflowId}"`
         );
       }
       validateTimestamp(snap.createdAtMs);
       validateTimestamp(snap.updatedAtMs);
+      if (snap.updatedAtMs < snap.createdAtMs) {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot updatedAtMs precedes createdAtMs for "${snap.subjectKey}"`);
+      }
       if (snap.wakeAtMs !== null) {
+        if (typeof snap.wakeAtMs !== 'number') {
+          throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot wakeAtMs must be a number or null for "${snap.subjectKey}"`);
+        }
         validateTimestamp(snap.wakeAtMs);
         if (snap.wakeAtMs - snap.updatedAtMs > MAX_DURATION_MS) {
           throw new WorkflowError(
@@ -520,25 +564,50 @@ export class WorkflowEngine {
           );
         }
       }
-      const validStatuses: ReadonlySet<string> = new Set([
-        'running',
-        'waiting_event',
-        'waiting_delay',
-        'completed',
-        'failed',
-        'cancelled',
-      ]);
-      if (!validStatuses.has(snap.status)) {
+      if (snap.waitingForEvent !== null && typeof snap.waitingForEvent !== 'string') {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot waitingForEvent must be a string or null for "${snap.subjectKey}"`);
+      }
+      if (snap.error !== null && typeof snap.error !== 'string') {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot error must be a string or null for "${snap.subjectKey}"`);
+      }
+      if (typeof snap.status !== 'string' || !validStatuses.has(snap.status)) {
         throw new WorkflowError('SNAPSHOT_ERROR', `Invalid instance status "${String(snap.status)}"`);
       }
 
+      const currentNode = ir.states[snap.currentState];
+      if (snap.status === 'waiting_delay' && (currentNode.kind !== 'delay' || snap.wakeAtMs === null)) {
+        throw new WorkflowError(
+          'SNAPSHOT_ERROR',
+          `Snapshot waiting_delay requires a delay state with non-null wakeAtMs for "${snap.subjectKey}"`
+        );
+      }
+      if (snap.status === 'waiting_event' && (currentNode.kind !== 'wait_event' || snap.waitingForEvent !== currentNode.event)) {
+        throw new WorkflowError(
+          'SNAPSHOT_ERROR',
+          `Snapshot waiting_event does not match wait_event state "${snap.currentState}" for "${snap.subjectKey}"`
+        );
+      }
+      if (snap.status === 'completed' && (currentNode.kind !== 'terminal' || currentNode.outcome !== 'completed')) {
+        throw new WorkflowError(
+          'SNAPSHOT_ERROR',
+          `Snapshot completed status requires a completed terminal state for "${snap.subjectKey}"`
+        );
+      }
+
+      if (!isPlainObject(snap.context)) {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot context must be an object for "${snap.subjectKey}"`);
+      }
       const cleanContext = sanitizeValue(snap.context, 'snapshot.context') as Record<string, unknown>;
+
+      if (!isPlainObject(snap.loopCounts)) {
+        throw new WorkflowError('SNAPSHOT_ERROR', `Snapshot loopCounts must be an object for "${snap.subjectKey}"`);
+      }
       const cleanLoops = createSafeRecord<number>();
       for (const stateId of Object.getOwnPropertyNames(snap.loopCounts)) {
         assertSafePropertyKey(stateId, 'snapshot.loopCounts');
         if (!Object.hasOwn(snap.loopCounts, stateId)) continue;
         const count = snap.loopCounts[stateId];
-        if (!Number.isInteger(count) || count < 0) {
+        if (typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > MAX_STEP_LOOPS) {
           throw new WorkflowError('SNAPSHOT_ERROR', `Invalid loopCount for state "${stateId}"`);
         }
         cleanLoops[stateId] = count;
@@ -550,21 +619,20 @@ export class WorkflowEngine {
       const cleanHistory: TransitionRecord[] = [];
       for (let j = 0; j < snap.history.length; j += 1) {
         const entry = snap.history[j] as unknown;
-        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        if (!isPlainObject(entry)) {
           throw new WorkflowError('SNAPSHOT_ERROR', `Invalid history entry at index ${j}`);
         }
-        const rec = entry as Record<string, unknown>;
-        if (typeof rec.from !== 'string' || typeof rec.to !== 'string' || typeof rec.atMs !== 'number') {
+        if (typeof entry.from !== 'string' || typeof entry.to !== 'string' || typeof entry.atMs !== 'number') {
           throw new WorkflowError('SNAPSHOT_ERROR', `Malformed history entry at index ${j}`);
         }
-        validateTimestamp(rec.atMs);
-        if (rec.event !== undefined && typeof rec.event !== 'string') {
+        validateTimestamp(entry.atMs);
+        if (entry.event !== undefined && typeof entry.event !== 'string') {
           throw new WorkflowError('SNAPSHOT_ERROR', `Malformed history event at index ${j}`);
         }
         cleanHistory.push(
-          rec.event !== undefined
-            ? { from: rec.from, to: rec.to, atMs: rec.atMs, event: rec.event }
-            : { from: rec.from, to: rec.to, atMs: rec.atMs }
+          entry.event !== undefined
+            ? { from: entry.from, to: entry.to, atMs: entry.atMs, event: entry.event }
+            : { from: entry.from, to: entry.to, atMs: entry.atMs }
         );
       }
 
@@ -626,135 +694,118 @@ export class WorkflowEngine {
   ): Promise<void> {
     let transitionsThisTick = initialTransitions;
 
-    while (instance.status === 'running') {
-      const node = ir.states[instance.currentState];
-      if (!node) {
-        const err = new WorkflowError('RUNTIME_ERROR', `Unknown state "${instance.currentState}"`);
-        instance.status = 'failed';
-        instance.error = err.message;
-        throw err;
-      }
-
-      this.enforceLoopBound(instance, node);
-
-      switch (node.kind) {
-        case 'terminal': {
-          instance.status = node.outcome;
-          instance.wakeAtMs = null;
-          instance.waitingForEvent = null;
-          instance.updatedAtMs = nowMs;
-          return;
+    try {
+      while (instance.status === 'running') {
+        const node = ir.states[instance.currentState];
+        if (!node) {
+          throw new WorkflowError('RUNTIME_ERROR', `Unknown state "${instance.currentState}"`);
         }
-        case 'delay': {
-          if (node.durationMs > MAX_DURATION_MS) {
-            throw new WorkflowError('LIMIT_EXCEEDED', `Delay exceeds MAX_DURATION_MS (${MAX_DURATION_MS})`);
+
+        this.enforceLoopBound(instance, node);
+
+        switch (node.kind) {
+          case 'terminal': {
+            instance.status = node.outcome;
+            instance.wakeAtMs = null;
+            instance.waitingForEvent = null;
+            instance.updatedAtMs = nowMs;
+            return;
           }
-          if (node.durationMs === 0) {
+          case 'delay': {
+            if (node.durationMs > MAX_DURATION_MS) {
+              throw new WorkflowError('LIMIT_EXCEEDED', `Delay exceeds MAX_DURATION_MS (${MAX_DURATION_MS})`);
+            }
+            if (node.durationMs === 0) {
+              transitionsThisTick += 1;
+              if (transitionsThisTick > MAX_TRANSITIONS_PER_TICK) {
+                throw new WorkflowError(
+                  'LIMIT_EXCEEDED',
+                  `Exceeded MAX_TRANSITIONS_PER_TICK (${MAX_TRANSITIONS_PER_TICK}) for subject "${instance.subjectKey}"`
+                );
+              }
+              this.recordTransition(instance, node.id, node.target, nowMs);
+              instance.currentState = node.target;
+              instance.updatedAtMs = nowMs;
+              break;
+            }
+            instance.status = 'waiting_delay';
+            instance.wakeAtMs = nowMs + node.durationMs;
+            instance.waitingForEvent = null;
+            instance.updatedAtMs = nowMs;
+            return;
+          }
+          case 'wait_event': {
+            instance.status = 'waiting_event';
+            instance.waitingForEvent = node.event;
+            instance.wakeAtMs = node.timeoutMs !== undefined ? nowMs + node.timeoutMs : null;
+            instance.updatedAtMs = nowMs;
+            return;
+          }
+          case 'branch': {
+            const budget = createEvalBudget();
+            const scope = buildScope(instance);
+            const chosen = pickTransition(node.transitions, scope, budget);
+            if (!chosen) {
+              throw new WorkflowError('RUNTIME_ERROR', `No matching transition from branch state "${node.id}"`);
+            }
             transitionsThisTick += 1;
             if (transitionsThisTick > MAX_TRANSITIONS_PER_TICK) {
-              const err = new WorkflowError(
+              throw new WorkflowError(
                 'LIMIT_EXCEEDED',
                 `Exceeded MAX_TRANSITIONS_PER_TICK (${MAX_TRANSITIONS_PER_TICK}) for subject "${instance.subjectKey}"`
               );
-              instance.status = 'failed';
-              instance.error = err.message;
-              throw err;
             }
-            this.recordTransition(instance, node.id, node.target, nowMs);
-            instance.currentState = node.target;
+            applyAssign(instance.context, chosen.assign, scope, budget);
+            this.recordTransition(instance, node.id, chosen.target, nowMs);
+            instance.currentState = chosen.target;
             instance.updatedAtMs = nowMs;
             break;
           }
-          instance.status = 'waiting_delay';
-          instance.wakeAtMs = nowMs + node.durationMs;
-          instance.waitingForEvent = null;
-          instance.updatedAtMs = nowMs;
-          return;
-        }
-        case 'wait_event': {
-          instance.status = 'waiting_event';
-          instance.waitingForEvent = node.event;
-          instance.wakeAtMs = node.timeoutMs !== undefined ? nowMs + node.timeoutMs : null;
-          instance.updatedAtMs = nowMs;
-          return;
-        }
-        case 'branch': {
-          const budget = createEvalBudget();
-          const scope = buildScope(instance);
-          const chosen = pickTransition(node.transitions, scope, budget);
-          if (!chosen) {
-            const err = new WorkflowError('RUNTIME_ERROR', `No matching transition from branch state "${node.id}"`);
-            instance.status = 'failed';
-            instance.error = err.message;
-            throw err;
-          }
-          transitionsThisTick += 1;
-          if (transitionsThisTick > MAX_TRANSITIONS_PER_TICK) {
-            const err = new WorkflowError(
-              'LIMIT_EXCEEDED',
-              `Exceeded MAX_TRANSITIONS_PER_TICK (${MAX_TRANSITIONS_PER_TICK}) for subject "${instance.subjectKey}"`
-            );
-            instance.status = 'failed';
-            instance.error = err.message;
-            throw err;
-          }
-          applyAssign(instance.context, chosen.assign, scope, budget);
-          this.recordTransition(instance, node.id, chosen.target, nowMs);
-          instance.currentState = chosen.target;
-          instance.updatedAtMs = nowMs;
-          break;
-        }
-        case 'action': {
-          const budget = createEvalBudget();
-          const preScope = buildScope(instance);
-          const resolvedParams = renderParams(node.params, preScope, budget);
-          let rawResult: unknown;
-          try {
-            rawResult = await this.actionHandler({
+          case 'action': {
+            const budget = createEvalBudget();
+            const preScope = buildScope(instance);
+            const resolvedParams = renderParams(node.params, preScope, budget);
+            const rawResult = await this.actionHandler({
               workflowId: ir.id,
               subjectKey: instance.subjectKey,
               stateId: node.id,
               action: node.action,
               params: resolvedParams,
-              context: instance.context,
+              context: clonePlain(instance.context) as Record<string, unknown>,
               nowMs,
             });
-          } catch (err) {
-            instance.status = 'failed';
-            instance.error = err instanceof Error ? err.message : String(err);
-            instance.updatedAtMs = nowMs;
-            throw err;
-          }
-          const cleanResult = sanitizeValue(rawResult ?? null, `action "${node.action}" result`);
-          const postScope = buildScope(instance, undefined, cleanResult);
-          applyAssign(instance.context, node.assign, postScope, budget);
+            const cleanResult = sanitizeValue(rawResult ?? null, `action "${node.action}" result`);
+            const postScope = buildScope(instance, undefined, cleanResult);
+            applyAssign(instance.context, node.assign, postScope, budget);
 
-          const chosen = pickTransition(node.transitions, postScope, budget);
-          if (!chosen) {
-            const err = new WorkflowError('RUNTIME_ERROR', `No matching transition from action state "${node.id}"`);
-            instance.status = 'failed';
-            instance.error = err.message;
-            throw err;
+            const chosen = pickTransition(node.transitions, postScope, budget);
+            if (!chosen) {
+              throw new WorkflowError('RUNTIME_ERROR', `No matching transition from action state "${node.id}"`);
+            }
+            transitionsThisTick += 1;
+            if (transitionsThisTick > MAX_TRANSITIONS_PER_TICK) {
+              throw new WorkflowError(
+                'LIMIT_EXCEEDED',
+                `Exceeded MAX_TRANSITIONS_PER_TICK (${MAX_TRANSITIONS_PER_TICK}) for subject "${instance.subjectKey}"`
+              );
+            }
+            applyAssign(instance.context, chosen.assign, postScope, budget);
+            this.recordTransition(instance, node.id, chosen.target, nowMs);
+            instance.currentState = chosen.target;
+            instance.updatedAtMs = nowMs;
+            break;
           }
-          transitionsThisTick += 1;
-          if (transitionsThisTick > MAX_TRANSITIONS_PER_TICK) {
-            const err = new WorkflowError(
-              'LIMIT_EXCEEDED',
-              `Exceeded MAX_TRANSITIONS_PER_TICK (${MAX_TRANSITIONS_PER_TICK}) for subject "${instance.subjectKey}"`
-            );
-            instance.status = 'failed';
-            instance.error = err.message;
-            throw err;
-          }
-          applyAssign(instance.context, chosen.assign, postScope, budget);
-          this.recordTransition(instance, node.id, chosen.target, nowMs);
-          instance.currentState = chosen.target;
-          instance.updatedAtMs = nowMs;
-          break;
+          default:
+            return assertNever(node, 'state node kind');
         }
-        default:
-          return assertNever(node, 'state node kind');
       }
+    } catch (err) {
+      instance.status = 'failed';
+      instance.wakeAtMs = null;
+      instance.waitingForEvent = null;
+      instance.error = err instanceof Error ? err.message : String(err);
+      instance.updatedAtMs = nowMs;
+      throw err;
     }
   }
 }
@@ -786,8 +837,8 @@ export function deserializeSnapshot(raw: string): WorkflowEngineSnapshot {
       `Malformed snapshot JSON: ${err instanceof Error ? err.message : String(err)}`
     );
   }
-  const clean = sanitizeValue(parsed, 'snapshot') as Record<string, unknown>;
-  if (clean.schemaVersion !== 1 || !Array.isArray(clean.instances)) {
+  const clean = sanitizeValue(parsed, 'snapshot');
+  if (!isPlainObject(clean) || clean.schemaVersion !== 1 || !Array.isArray(clean.instances)) {
     throw new WorkflowError('SNAPSHOT_ERROR', 'Snapshot missing schemaVersion: 1 or instances array');
   }
   return clean as unknown as WorkflowEngineSnapshot;

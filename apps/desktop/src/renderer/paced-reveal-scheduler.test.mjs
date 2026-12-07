@@ -121,6 +121,14 @@ test('rewrites clamp safely to common prefix and hostile elapsed values are sani
   const huge = stepPacedReveal(rewritten, Number.POSITIVE_INFINITY);
   assert.ok(huge.revealedChars <= rewritten.sourceText.length);
   assert.ok(Number.isFinite(huge.carryChars));
+
+  // alignSurrogateBoundary must never return NaN on non-finite offsets.
+  assert.equal(alignSurrogateBoundary('abc', Number.NaN), 0);
+  assert.equal(alignSurrogateBoundary('abc', Number.NEGATIVE_INFINITY), 0);
+  assert.equal(alignSurrogateBoundary('abc', Number.POSITIVE_INFINITY), 3);
+
+  // maxCharsPerSec < minCharsPerSec clamps to minCharsPerSec rather than jumping to default cap.
+  assert.equal(computePacedRevealRate(500, { minCharsPerSec: 120, maxCharsPerSec: 50 }), 120);
 });
 
 test('PacedRevealScheduler tracks multiple messages, snaps on endTurn, and evicts bounded history', () => {

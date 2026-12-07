@@ -60,6 +60,9 @@ function isLowSurrogate(codeUnit: number): boolean {
  * Advances by 1 code unit to include the complete character when possible.
  */
 export function alignSurrogateBoundary(text: string, offset: number): number {
+  if (!Number.isFinite(offset)) {
+    return offset === Number.POSITIVE_INFINITY ? text.length : 0;
+  }
   const clamped = Math.max(0, Math.min(text.length, Math.trunc(offset)));
   if (clamped > 0 && clamped < text.length) {
     if (isHighSurrogate(text.charCodeAt(clamped - 1)) && isLowSurrogate(text.charCodeAt(clamped))) {
@@ -90,8 +93,8 @@ function sanitizeConfig(config?: Partial<PacedRevealConfig>): PacedRevealConfig 
   const minCharsPerSec = Number.isFinite(minRaw) && minRaw > 0 ? minRaw : DEFAULT_MIN_CHARS_PER_SEC;
   const proportionalGainPerSec = Number.isFinite(gainRaw) && gainRaw >= 0 ? gainRaw : DEFAULT_PROPORTIONAL_GAIN_PER_SEC;
   const maxCharsPerSec =
-    Number.isFinite(maxRaw) && maxRaw >= minCharsPerSec
-      ? maxRaw
+    Number.isFinite(maxRaw) && maxRaw > 0
+      ? Math.max(minCharsPerSec, maxRaw)
       : Math.max(minCharsPerSec, DEFAULT_MAX_CHARS_PER_SEC);
 
   return { minCharsPerSec, proportionalGainPerSec, maxCharsPerSec };
@@ -156,10 +159,13 @@ export function syncPacedRevealSource(
     return state;
   }
 
-  const prevRevealedPrefix = state.sourceText.slice(0, state.revealedChars);
-  const revealedChars = nextSourceText.startsWith(prevRevealedPrefix)
-    ? Math.min(state.revealedChars, nextSourceText.length)
-    : commonPrefixLength(state.sourceText, nextSourceText, state.revealedChars);
+  const revealedChars =
+    state.revealedChars === 0
+      ? 0
+      : nextSourceText.length >= state.revealedChars &&
+          nextSourceText.startsWith(state.sourceText.slice(0, state.revealedChars))
+        ? state.revealedChars
+        : commonPrefixLength(state.sourceText, nextSourceText, state.revealedChars);
 
   const backlog = nextSourceText.length - revealedChars;
   const phase: PacedRevealPhase = backlog > 0 ? 'pacing' : 'caught_up';

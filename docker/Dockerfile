@@ -21,30 +21,40 @@ RUN apt-get update \
 COPY rust-toolchain.toml ./
 COPY native ./native
 
-RUN cargo build \
-    --locked \
-    --release \
-    --manifest-path native/core/Cargo.toml \
-    --bin easyhubd
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) export LIBVPX_TARGET=ubuntu-22.04_x86_64 ;; \
+      aarch64) export LIBVPX_TARGET=ubuntu-22.04_arm64 ;; \
+    esac; \
+    cargo build \
+      --locked \
+      --release \
+      --manifest-path native/core/Cargo.toml \
+      -p easyhub-cli \
+      --bin easyhubd
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates \
+       libssl3 \
        tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system easyhub \
     && useradd --uid 10001 --gid 10001 --system --home-dir /var/lib/easyhub --shell /usr/sbin/nologin easyhub \
-    && mkdir -p /var/lib/easyhub/data /var/lib/easyhub/runtime /srv/easyhub/web \
+    && mkdir -p /var/lib/easyhub/data/config /var/lib/easyhub/runtime /srv/easyhub/web \
     && chown -R 10001:10001 /var/lib/easyhub /srv/easyhub
 
 COPY --from=builder --chmod=0755 /src/native/core/target/release/easyhubd /usr/local/bin/easyhubd
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/easyhub-entrypoint.sh
 
 ENV EASYHUB_BIND_HOST=127.0.0.1 \
+    EASYHUB_HOME=/var/lib/easyhub/data \
     EASYHUB_DATA_DIR=/var/lib/easyhub/data \
-    EASYHUB_RUNTIME_DIR=/var/lib/easyhub/runtime \
+    EASYHUB_CONFIG_DIR=/var/lib/easyhub/data/config \
+    EASYHUB_RUNTIME_ROOT=/var/lib/easyhub/runtime \
     EASYHUB_WEB_UI_DIR=/srv/easyhub/web \
     EASYHUB_DAEMON_ALLOW_STDERR=1
 

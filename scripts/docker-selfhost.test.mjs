@@ -15,7 +15,7 @@ function makeFakeEasyhubd(dir) {
   const binPath = path.join(dir, 'fake-easyhubd.sh');
   fs.writeFileSync(
     binPath,
-    '#!/bin/sh\nprintf "ARGS=%s|BIND=%s|TOKEN_LEN=%d\\n" "$*" "$EASYHUB_BIND_HOST" "${#EASYHUB_AUTH_TOKEN}"\n',
+    '#!/bin/sh\nprintf "ARGS=%s|BIND=%s|TOKEN_LEN=%d|RUNTIME_ROOT=%s|HOME=%s\\n" "$*" "$EASYHUB_BIND_HOST" "${#EASYHUB_AUTH_TOKEN}" "$EASYHUB_RUNTIME_ROOT" "$EASYHUB_HOME"\n',
     { mode: 0o755 }
   );
   return binPath;
@@ -76,6 +76,40 @@ test('docker entrypoint fails closed on non-loopback bind without valid auth tok
       EASYHUB_AUTH_TOKEN: 'a'.repeat(20) + ' ' + 'b'.repeat(20),
     });
     assert.notEqual(spaceTok.status, 0);
+
+    // Token with non-ASCII bytes
+    const nonAsciiTok = runEntrypoint({
+      EASYHUBD_BIN: fakeBin,
+      EASYHUB_BIND_HOST: '0.0.0.0',
+      EASYHUB_AUTH_TOKEN: 'a'.repeat(32) + 'é',
+    });
+    assert.notEqual(nonAsciiTok.status, 0);
+
+    // Oversized token (> 512 bytes)
+    const oversizedTok = runEntrypoint({
+      EASYHUBD_BIN: fakeBin,
+      EASYHUB_BIND_HOST: '0.0.0.0',
+      EASYHUB_AUTH_TOKEN: 'a'.repeat(513),
+    });
+    assert.notEqual(oversizedTok.status, 0);
+
+    // Multi-line token file must fail closed (never concatenate lines)
+    const multiLineFile = path.join(tmp, 'multiline.secret');
+    fs.writeFileSync(multiLineFile, `${'a'.repeat(20)}\n${'b'.repeat(20)}\n`, { mode: 0o600 });
+    const multiLineRes = runEntrypoint({
+      EASYHUBD_BIN: fakeBin,
+      EASYHUB_BIND_HOST: '0.0.0.0',
+      EASYHUB_AUTH_TOKEN_FILE: multiLineFile,
+    });
+    assert.notEqual(multiLineRes.status, 0);
+
+    // Directory passed as token file must fail closed
+    const dirAsFile = runEntrypoint({
+      EASYHUBD_BIN: fakeBin,
+      EASYHUB_BIND_HOST: '0.0.0.0',
+      EASYHUB_AUTH_TOKEN_FILE: tmp,
+    });
+    assert.notEqual(dirAsFile.status, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -124,6 +158,8 @@ test('Dockerfile and docker-compose.example.yml enforce non-root, healthcheck, a
   assert.match(dockerfile, /^USER\s+10001:10001$/m, 'Dockerfile runs as non-root user');
   assert.match(dockerfile, /^HEALTHCHECK\s+/m, 'Dockerfile defines HEALTHCHECK');
   assert.match(dockerfile, /EASYHUB_BIND_HOST=127\.0\.0\.1/, 'Dockerfile defaults to loopback bind');
+  assert.match(dockerfile, /EASYHUB_RUNTIME_ROOT=\/var\/lib\/easyhub\/runtime/, 'Dockerfile sets EASYHUB_RUNTIME_ROOT');
+  assert.match(dockerfile, /EASYHUB_HOME=\/var\/lib\/easyhub\/data/, 'Dockerfile sets EASYHUB_HOME');
   assert.doesNotMatch(dockerfile, /:latest\b/, 'Dockerfile pins base image tags');
 
   const compose = fs.readFileSync(composePath, 'utf8');
@@ -131,5 +167,7 @@ test('Dockerfile and docker-compose.example.yml enforce non-root, healthcheck, a
   assert.match(compose, /no-new-privileges:true/, 'compose drops privilege escalation');
   assert.match(compose, /cap_drop:\s*\n\s*-\s*ALL/, 'compose drops all Linux capabilities');
   assert.match(compose, /127\.0\.0\.1:\$\{EASYHUB_PORT:-8787\}:8787/, 'compose binds host port to loopback by default');
+  assert.match(compose, /EASYHUB_RUNTIME_ROOT:\s*\/var\/lib\/easyhub\/runtime/, 'compose sets EASYHUB_RUNTIME_ROOT');
+  assert.match(compose, /EASYHUB_HOME:\s*\/var\/lib\/easyhub\/data/, 'compose sets EASYHUB_HOME');
   assert.match(compose, /healthcheck:/, 'compose includes healthcheck');
 });
