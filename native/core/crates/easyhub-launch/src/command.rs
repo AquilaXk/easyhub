@@ -41,6 +41,9 @@ pub const REACT_REMOVED: &str = "easyhub: --react was removed; run `easyhub` for
 pub const HELPER_SUBCOMMANDS: [&str; 9] =
     ["embedding-host", "effort-judge-host", "ext-worker", "graph-worker", "search-worker", "office-com-host", "acp-mcp-bridge", "acp-browser", "skill-run"];
 
+/// Resource-oriented daemon control subcommands forwarded directly from `easyhub` to `easyhubd`.
+pub const CONTROL_SUBCOMMANDS: [&str; 3] = ["agent", "thread", "usage"];
+
 /// `roleKey(value) === 'exec'`.
 pub fn is_exec(value: &str) -> bool {
     js_to_lowercase(js_trim(value)) == "exec"

@@ -161,6 +161,7 @@ test('all bundled ported skills validate with zero errors and zero warnings', ()
     'skill-reviewer',
     'github-deep-research',
     'systematic-literature-review',
+    'session-orchestration',
   ];
   for (const name of portedSkills) {
     const dir = join(repoRoot, 'src', 'defaults', 'skills', name);

@@ -805,6 +805,22 @@ impl AccessPolicyStore {
             }
         }
     }
+
+    /// Authenticates a bearer service token strictly from the in-memory cached policy snapshot
+    /// without blocking disk I/O (used on async request paths such as inbound orchestration MCP).
+    /// Fails closed if the cache has not been loaded or the token is invalid, revoked, or expired.
+    pub fn authenticate_cached_service_token(&self, plaintext_token: &str, now_ms: u64) -> Result<ResolvedGrant, AccessError> {
+        validate_token(plaintext_token)?;
+        let presented_hash = sha256_hex(plaintext_token.as_bytes());
+        let cache = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let policy = cache.as_ref().ok_or(AccessError::CredentialNotFound)?;
+        let cred = policy
+            .credentials
+            .values()
+            .find(|c| c.kind == CredentialKind::ServiceToken && c.token_hash.as_deref().is_some_and(|h| ct_eq(h.as_bytes(), presented_hash.as_bytes())))
+            .ok_or(AccessError::CredentialNotFound)?;
+        resolve_registered_credential(policy, cred, now_ms)
+    }
 }
 
 fn resolve_registered_credential(policy: &StoredPolicy, cred: &Credential, now_ms: u64) -> Result<ResolvedGrant, AccessError> {

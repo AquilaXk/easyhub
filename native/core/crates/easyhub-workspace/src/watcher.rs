@@ -7,6 +7,7 @@
 //! them outside the folder, a sub-folder has them above it), skipping the object
 //! store; those events carry kind `git`.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,13 +16,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
+use easyhub_fsio::Unlaned;
 use notify::EventKind;
 use notify::RecommendedWatcher;
 use notify::RecursiveMode;
@@ -35,6 +38,78 @@ use crate::pathguard::comparable;
 use crate::pathguard::is_within;
 use crate::watch::BATCH_WINDOW_MS;
 use crate::watch::git_event_delivered;
+
+// WHY: probes the OS watcher backend periodically when idle so silent FSEvents/inotify drops are detected without excess disk writes.
+const DEFAULT_CANARY_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+// WHY: allows OS event coalescing latency before treating an unanswered canary write as a missed notification.
+const DEFAULT_CANARY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// WHY: bounded degraded polling cadence when OS notifications drop so workspace changes stay visible without spinning CPU.
+const DEFAULT_DEGRADED_POLL_INTERVAL: Duration = Duration::from_secs(2);
+// WHY: avoids false degradation from a single transient OS scheduling hiccup while still tripping promptly on dead streams.
+const DEFAULT_FAILURES_TO_DEGRADE: u32 = 2;
+// WHY: requires consecutive observed OS events before exiting degraded polling so flapping backends do not oscillate.
+const DEFAULT_SUCCESSES_TO_RECOVER: u32 = 2;
+// WHY: hard cap on filesystem entries scanned per watch during degraded polling to prevent unbounded memory/CPU usage.
+const MAX_POLL_ENTRIES_PER_WATCH: usize = 8_192;
+// WHY: hard cap on directory traversal depth during degraded polling to fail closed on deeply nested or cyclic trees.
+const MAX_POLL_DEPTH: usize = 32;
+const CANARY_FILE_PREFIX: &str = ".easyhub-liveness-canary-";
+
+/// Operational health of the workspace watcher backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WatcherHealth {
+    /// OS notification stream is delivering events normally.
+    Healthy = 0,
+    /// A liveness canary probe is in flight awaiting its OS event.
+    Probing = 1,
+    /// OS notifications dropped; bounded stat polling is active while probes test for recovery.
+    DegradedPolling = 2,
+}
+
+impl WatcherHealth {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Healthy,
+            1 => Self::Probing,
+            _ => Self::DegradedPolling,
+        }
+    }
+}
+
+/// Tuning parameters for the watcher liveness canary and automatic degraded polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LivenessConfig {
+    pub probe_interval: Duration,
+    pub probe_timeout: Duration,
+    pub poll_interval: Duration,
+    pub failures_to_degrade: u32,
+    pub successes_to_recover: u32,
+}
+
+impl Default for LivenessConfig {
+    fn default() -> Self {
+        Self {
+            probe_interval: DEFAULT_CANARY_PROBE_INTERVAL,
+            probe_timeout: DEFAULT_CANARY_PROBE_TIMEOUT,
+            poll_interval: DEFAULT_DEGRADED_POLL_INTERVAL,
+            failures_to_degrade: DEFAULT_FAILURES_TO_DEGRADE,
+            successes_to_recover: DEFAULT_SUCCESSES_TO_RECOVER,
+        }
+    }
+}
+
+impl LivenessConfig {
+    fn sanitized(self) -> Self {
+        Self {
+            probe_interval: self.probe_interval.max(Duration::from_millis(10)),
+            probe_timeout: self.probe_timeout.max(Duration::from_millis(10)),
+            poll_interval: self.poll_interval.max(Duration::from_millis(10)),
+            failures_to_degrade: self.failures_to_degrade.max(1),
+            successes_to_recover: self.successes_to_recover.max(1),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChangeKind {
@@ -65,6 +140,8 @@ pub trait ChangeSink: Send + Sync + 'static {
 
 enum Message {
     Event(notify::Result<notify::Event>, QueuedChange),
+    CanaryObserved,
+    Wake,
     Stop,
 }
 
@@ -133,6 +210,33 @@ fn awaited(named: &Path) -> bool {
 #[cfg(feature = "count-jobs")]
 pub fn backend_told() -> Option<Instant> {
     BACKEND_TOLD.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|(_, told)| *told)
+}
+
+fn is_canary_path(path: &Path, roots: &(PathBuf, PathBuf)) -> bool {
+    is_within(&roots.0, path) || is_within(&roots.1, path)
+}
+
+fn is_canary_event(event: &notify::Result<notify::Event>, roots: Option<&(PathBuf, PathBuf)>) -> bool {
+    let Some(roots) = roots else { return false };
+    let Ok(event) = event else { return false };
+    !event.paths.is_empty() && event.paths.iter().all(|path| is_canary_path(path, roots))
+}
+
+fn enqueue_event_with_canary(
+    tx: &Sender<Message>,
+    pending: &Arc<AtomicUsize>,
+    canary_roots: Option<&(PathBuf, PathBuf)>,
+    event: notify::Result<notify::Event>,
+) {
+    if is_canary_event(&event, canary_roots) {
+        if let Ok(ev) = &event
+            && !matches!(ev.kind, EventKind::Access(_))
+        {
+            let _ = tx.send(Message::CanaryObserved);
+        }
+        return;
+    }
+    enqueue_event(tx, pending, event);
 }
 
 fn enqueue_event(tx: &Sender<Message>, pending: &Arc<AtomicUsize>, event: notify::Result<notify::Event>) {
@@ -244,6 +348,8 @@ struct State {
     registry: crate::watch::WatchRegistry,
     /// Told when a hold's end opens a watch's handles again.
     sink: Arc<dyn ChangeSink>,
+    /// Private canary directory watched directly on `watcher` (not tracked in `os` so `open_watches()` stays exact).
+    canary_watch_path: Option<PathBuf>,
 }
 
 /// The roots no watcher of this process may hold a handle under, one entry per live [`RootHold`].
@@ -305,6 +411,8 @@ pub struct FolderWatcher {
     state: Arc<Mutex<State>>,
     stop: Sender<Message>,
     pending: Arc<AtomicUsize>,
+    health: Arc<AtomicU8>,
+    canary: Option<Arc<Mutex<CanaryDir>>>,
 }
 
 /// The git dir and common dir of the repository a folder belongs to, found as
@@ -553,14 +661,43 @@ impl State {
 
 impl FolderWatcher {
     pub fn new(sink: Arc<dyn ChangeSink>) -> WsResult<Self> {
-        Self::build(sink, true)
+        Self::build(sink, true, Some(LivenessConfig::default()))
+    }
+
+    /// Creates a watcher with custom liveness canary and degraded polling intervals.
+    pub fn new_with_liveness(sink: Arc<dyn ChangeSink>, liveness: LivenessConfig) -> WsResult<Self> {
+        Self::build(sink, true, Some(liveness))
     }
 
     /// A watcher whose backend opens nothing and records what it is asked ([`Backend::Recorded`]): it sees only the events a
     /// test queues (`queue_test_change`).
     #[cfg(test)]
     pub(crate) fn without_backend(sink: Arc<dyn ChangeSink>) -> Self {
-        Self::build(sink, false).expect("a watcher without a backend starts")
+        Self::build(sink, false, None).expect("a watcher without a backend starts")
+    }
+
+    /// A test watcher whose backend records watches and drops all OS events, with liveness probing active so degraded
+    /// polling and canary cleanup can be tested end-to-end without waiting on OS event failure.
+    #[cfg(test)]
+    pub(crate) fn without_backend_with_liveness(sink: Arc<dyn ChangeSink>, liveness: LivenessConfig) -> Self {
+        Self::build(sink, false, Some(liveness)).expect("a test watcher with liveness starts")
+    }
+
+    /// Current backend liveness health (`Healthy`, `Probing`, or `DegradedPolling`).
+    pub fn health(&self) -> WatcherHealth {
+        WatcherHealth::from_u8(self.health.load(Ordering::SeqCst))
+    }
+
+    /// Injects a synthetic canary observation on the worker channel (test-only recovery verification).
+    #[cfg(test)]
+    fn inject_canary_observed(&self) {
+        let _ = self.stop.send(Message::CanaryObserved);
+    }
+
+    /// Returns the private canary directory path when canary probing is enabled (test-only leak verification).
+    #[cfg(test)]
+    fn canary_dir_path(&self) -> Option<PathBuf> {
+        self.canary.as_ref().map(|c| c.lock().unwrap_or_else(PoisonError::into_inner).path.clone())
     }
 
     /// What the recording backend of [`Self::without_backend`] was asked so far.
@@ -572,18 +709,30 @@ impl FolderWatcher {
         }
     }
 
-    fn build(sink: Arc<dyn ChangeSink>, backend: bool) -> WsResult<Self> {
+    fn build(sink: Arc<dyn ChangeSink>, backend: bool, liveness: Option<LivenessConfig>) -> WsResult<Self> {
         let (tx, rx) = unbounded::<Message>();
         let callback_tx = tx.clone();
         let pending = Arc::new(AtomicUsize::new(0));
         let callback_pending = pending.clone();
+        let health = Arc::new(AtomicU8::new(WatcherHealth::Healthy as u8));
+        let canary = liveness.and_then(|_| CanaryDir::create().ok()).map(|dir| Arc::new(Mutex::new(dir)));
+        let canary_roots = canary.as_ref().map(|dir| {
+            let guard = dir.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.path.clone(), guard.resolved.clone())
+        });
+        let mut canary_watch_path = None;
         let watcher = if backend {
-            Backend::Os(
-                notify::recommended_watcher(move |event| {
-                    enqueue_event(&callback_tx, &callback_pending, event);
-                })
-                .map_err(|e| WsError::new(Reason::Io, format!("Cannot start the file watcher: {e}")))?,
-            )
+            let callback_roots = canary_roots.clone();
+            let mut os_watcher = notify::recommended_watcher(move |event| {
+                enqueue_event_with_canary(&callback_tx, &callback_pending, callback_roots.as_ref(), event);
+            })
+            .map_err(|e| WsError::new(Reason::Io, format!("Cannot start the file watcher: {e}")))?;
+            if let Some((raw_canary, _)) = &canary_roots
+                && os_watcher.watch(raw_canary, RecursiveMode::NonRecursive).is_ok()
+            {
+                canary_watch_path = Some(raw_canary.clone());
+            }
+            Backend::Os(os_watcher)
         } else {
             #[cfg(test)]
             {
@@ -592,20 +741,24 @@ impl FolderWatcher {
             #[cfg(not(test))]
             unreachable!("only a test builds a watcher without the OS backend")
         };
+        let effective_liveness = if backend && canary_watch_path.is_none() { None } else { liveness.map(LivenessConfig::sanitized) };
         let state = Arc::new(Mutex::new(State {
             watcher: Some(watcher),
             subs: HashMap::new(),
             os: HashMap::new(),
             registry: crate::watch::WatchRegistry::default(),
             sink: sink.clone(),
+            canary_watch_path,
         }));
         WATCHERS.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&state));
         let worker_state = state.clone();
+        let worker_health = health.clone();
+        let worker_canary = canary.clone();
         std::thread::Builder::new()
             .name("easyhub-fs-watcher".into())
-            .spawn(move || run(rx, worker_state, sink))
+            .spawn(move || run(rx, worker_state, sink, effective_liveness, worker_canary, worker_health))
             .map_err(|e| WsError::new(Reason::Io, e.to_string()))?;
-        Ok(Self { state, stop: tx, pending })
+        Ok(Self { state, stop: tx, pending, health, canary })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -634,7 +787,12 @@ impl FolderWatcher {
             // A git dir that cannot be watched only loses its own events.
             let _ = state.add_os(git, true);
         }
+        let was_empty = state.subs.is_empty();
         state.subs.insert(id.to_owned(), Sub { path: path.to_path_buf(), recursive, git_dirs, window_ms });
+        drop(state);
+        if was_empty {
+            let _ = self.stop.send(Message::Wake);
+        }
         Ok(())
     }
 
@@ -651,6 +809,9 @@ impl FolderWatcher {
     /// The current root revision under uninterrupted recursive coverage, shared
     /// by all subscribers. `None` means the registration cannot validate a cache.
     pub(crate) fn coverage(&self, id: &str) -> Option<Arc<()>> {
+        if self.health() == WatcherHealth::DegradedPolling {
+            return None;
+        }
         let state = self.lock();
         if self.pending.load(Ordering::SeqCst) != 0 {
             return None;
@@ -662,6 +823,9 @@ impl FolderWatcher {
     /// A cache can borrow an existing recursive watch, but not a direct watch
     /// or a registration whose backend has lost coverage.
     pub fn recursive_revision(&self, path: &Path) -> Option<Arc<()>> {
+        if self.health() == WatcherHealth::DegradedPolling {
+            return None;
+        }
         let state = self.lock();
         if self.pending.load(Ordering::SeqCst) != 0 {
             return None;
@@ -698,7 +862,15 @@ impl FolderWatcher {
 impl Drop for FolderWatcher {
     fn drop(&mut self) {
         let _ = self.stop.send(Message::Stop);
+        if let Some(canary) = &self.canary {
+            canary.lock().unwrap_or_else(PoisonError::into_inner).clear_probe();
+        }
         let mut state = self.lock();
+        if let Some(canary_path) = state.canary_watch_path.take()
+            && let Some(watcher) = state.watcher.as_mut()
+        {
+            watcher.unwatch(&canary_path);
+        }
         // Closed before the backend goes: its own stop closes them later, on its thread (see `hold_root`).
         // Nothing is left to do for a backend that did not answer.
         let _ = state.close_under(None);
@@ -830,6 +1002,322 @@ impl Batcher {
         batch.sort_by(|a, b| a.0.cmp(&b.0));
         batch
     }
+
+    fn enqueue_polled(&mut self, state: &State, watch_id: &str, kind: ChangeKind, paths: Vec<String>, now: Instant) {
+        let entry = self.pending.entry((watch_id.to_owned(), kind)).or_default();
+        for path in paths {
+            entry.insert(path);
+        }
+        self.arm(state, now);
+    }
+}
+
+/// Private scratch directory holding at most one ephemeral canary file for OS backend liveness probing.
+/// Dropped cleanly when the watcher ends so user workspaces are never touched and temp files never leak.
+struct CanaryDir {
+    path: PathBuf,
+    resolved: PathBuf,
+    active_file: Option<PathBuf>,
+    seq: u64,
+}
+
+impl CanaryDir {
+    fn create() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("easyhub-watch-canary-{}", uuid::Uuid::new_v4().simple()));
+        easyhub_fsio::create_dir_all(&Unlaned, &path)?;
+        let resolved = crate::pathguard::resolved(&path);
+        Ok(Self { path, resolved, active_file: None, seq: 0 })
+    }
+
+    fn write_probe(&mut self) -> std::io::Result<PathBuf> {
+        self.clear_probe();
+        self.seq = self.seq.wrapping_add(1);
+        let file = self.path.join(format!("{CANARY_FILE_PREFIX}{}", self.seq));
+        easyhub_fsio::write(&Unlaned, &file, b"1")?;
+        self.active_file = Some(file.clone());
+        Ok(file)
+    }
+
+    fn clear_probe(&mut self) {
+        if let Some(file) = self.active_file.take() {
+            let _ = easyhub_fsio::remove_file(&Unlaned, &file);
+        }
+    }
+}
+
+impl Drop for CanaryDir {
+    fn drop(&mut self) {
+        self.clear_probe();
+        let _ = easyhub_fsio::remove_dir_all(&Unlaned, &self.path);
+    }
+}
+
+/// Explicit FSM for backend liveness probing and automatic degraded polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivenessPhase {
+    Idle,
+    Healthy { next_probe_at: Instant, consecutive_failures: u32 },
+    Probing { deadline: Instant, consecutive_failures: u32 },
+    DegradedPolling { next_poll_at: Instant, next_probe_at: Instant, probe_deadline: Option<Instant>, consecutive_recoveries: u32 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LivenessTick {
+    write_probe: bool,
+    clear_probe: bool,
+    entered_degraded: bool,
+    run_poll: bool,
+    recovered: bool,
+}
+
+struct LivenessController {
+    config: LivenessConfig,
+    phase: LivenessPhase,
+}
+
+impl LivenessController {
+    fn new(config: LivenessConfig) -> Self {
+        Self { config: config.sanitized(), phase: LivenessPhase::Idle }
+    }
+
+    fn health(&self) -> WatcherHealth {
+        match self.phase {
+            LivenessPhase::Idle | LivenessPhase::Healthy { .. } => WatcherHealth::Healthy,
+            LivenessPhase::Probing { .. } => WatcherHealth::Probing,
+            LivenessPhase::DegradedPolling { .. } => WatcherHealth::DegradedPolling,
+        }
+    }
+
+    fn sync_active(&mut self, has_watches: bool, now: Instant) -> LivenessTick {
+        let mut tick = LivenessTick::default();
+        if !has_watches {
+            if !matches!(self.phase, LivenessPhase::Idle) {
+                tick.clear_probe = true;
+                self.phase = LivenessPhase::Idle;
+            }
+            return tick;
+        }
+        if matches!(self.phase, LivenessPhase::Idle) {
+            self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
+        }
+        tick
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        match self.phase {
+            LivenessPhase::Idle => None,
+            LivenessPhase::Healthy { next_probe_at, .. } => Some(next_probe_at),
+            LivenessPhase::Probing { deadline, .. } => Some(deadline),
+            LivenessPhase::DegradedPolling { next_poll_at, next_probe_at, probe_deadline, .. } => {
+                let probe_at = probe_deadline.unwrap_or(next_probe_at);
+                Some(next_poll_at.min(probe_at))
+            }
+        }
+    }
+
+    fn on_backend_alive(&mut self, now: Instant, from_canary: bool) -> LivenessTick {
+        let mut tick = LivenessTick { clear_probe: from_canary, ..LivenessTick::default() };
+        match self.phase {
+            LivenessPhase::Idle => {}
+            LivenessPhase::Healthy { .. } => {
+                self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
+            }
+            LivenessPhase::Probing { .. } => {
+                tick.clear_probe = true;
+                self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
+            }
+            LivenessPhase::DegradedPolling { next_poll_at, consecutive_recoveries, .. } => {
+                tick.clear_probe = true;
+                let recoveries = consecutive_recoveries.saturating_add(1);
+                if recoveries >= self.config.successes_to_recover {
+                    self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
+                    tick.recovered = true;
+                } else {
+                    self.phase = LivenessPhase::DegradedPolling {
+                        next_poll_at,
+                        next_probe_at: now + self.config.probe_interval,
+                        probe_deadline: None,
+                        consecutive_recoveries: recoveries,
+                    };
+                }
+            }
+        }
+        tick
+    }
+
+    fn tick(&mut self, now: Instant) -> LivenessTick {
+        let mut out = LivenessTick::default();
+        match self.phase {
+            LivenessPhase::Idle => {}
+            LivenessPhase::Healthy { next_probe_at, consecutive_failures } => {
+                if now >= next_probe_at {
+                    self.phase = LivenessPhase::Probing { deadline: now + self.config.probe_timeout, consecutive_failures };
+                    out.write_probe = true;
+                }
+            }
+            LivenessPhase::Probing { deadline, consecutive_failures } => {
+                if now >= deadline {
+                    out.clear_probe = true;
+                    let failures = consecutive_failures.saturating_add(1);
+                    if failures >= self.config.failures_to_degrade {
+                        self.phase = LivenessPhase::DegradedPolling {
+                            next_poll_at: now + self.config.poll_interval,
+                            next_probe_at: now + self.config.probe_interval,
+                            probe_deadline: None,
+                            consecutive_recoveries: 0,
+                        };
+                        out.entered_degraded = true;
+                    } else {
+                        self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: failures };
+                    }
+                }
+            }
+            LivenessPhase::DegradedPolling { mut next_poll_at, mut next_probe_at, mut probe_deadline, mut consecutive_recoveries } => {
+                if probe_deadline.is_some_and(|deadline| now >= deadline) {
+                    out.clear_probe = true;
+                    probe_deadline = None;
+                    consecutive_recoveries = 0;
+                    next_probe_at = now + self.config.probe_interval;
+                }
+                if probe_deadline.is_none() && now >= next_probe_at {
+                    probe_deadline = Some(now + self.config.probe_timeout);
+                    out.write_probe = true;
+                }
+                if now >= next_poll_at {
+                    next_poll_at = now + self.config.poll_interval;
+                    out.run_poll = true;
+                }
+                self.phase = LivenessPhase::DegradedPolling { next_poll_at, next_probe_at, probe_deadline, consecutive_recoveries };
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryStamp {
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct ScanResult {
+    entries: BTreeMap<PathBuf, EntryStamp>,
+    truncated: bool,
+}
+
+fn scan_watch(sub: &Sub) -> ScanResult {
+    let mut entries = BTreeMap::new();
+    let mut truncated = false;
+    scan_tree(&sub.path, sub.recursive, None, 0, &mut entries, &mut truncated);
+    for git in sub.git_dirs.iter().filter(|g| !is_within(&sub.path, g)) {
+        if truncated {
+            break;
+        }
+        scan_tree(git, true, Some(git.as_path()), 0, &mut entries, &mut truncated);
+    }
+    ScanResult { entries, truncated }
+}
+
+fn scan_tree(dir: &Path, recursive: bool, git_root: Option<&Path>, depth: usize, out: &mut BTreeMap<PathBuf, EntryStamp>, truncated: &mut bool) {
+    if depth > MAX_POLL_DEPTH {
+        *truncated = true;
+        return;
+    }
+    let Ok(read_dir) = easyhub_fsio::read_dir(&Unlaned, dir) else { return };
+    for entry in read_dir {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if let Some(root) = git_root {
+            let relative = path.strip_prefix(root).unwrap_or(Path::new(""));
+            if !git_event_delivered(relative) {
+                continue;
+            }
+        }
+        let Ok(meta) = easyhub_fsio::symlink_metadata(&Unlaned, &path) else { continue };
+        if out.len() >= MAX_POLL_ENTRIES_PER_WATCH {
+            *truncated = true;
+            return;
+        }
+        let is_dir = meta.is_dir();
+        let stamp = EntryStamp { is_dir, len: meta.len(), modified: meta.modified().ok() };
+        out.insert(path.clone(), stamp);
+        if recursive && is_dir && !meta.file_type().is_symlink() {
+            let nested_git = git_root.or_else(|| (path.file_name().is_some_and(|n| n == ".git")).then_some(path.as_path()));
+            scan_tree(&path, true, nested_git, depth + 1, out, truncated);
+            if *truncated {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PollState {
+    snapshots: HashMap<String, BTreeMap<PathBuf, EntryStamp>>,
+}
+
+impl PollState {
+    fn clear(&mut self) {
+        self.snapshots.clear();
+    }
+
+    fn seed(&mut self, state: &State) {
+        self.snapshots.clear();
+        for (id, sub) in &state.subs {
+            let scanned = scan_watch(sub);
+            self.snapshots.insert(id.clone(), scanned.entries);
+        }
+    }
+
+    fn poll_once(&mut self, state: &State, batcher: &mut Batcher, now: Instant) {
+        self.snapshots.retain(|id, _| state.subs.contains_key(id));
+        for (id, sub) in &state.subs {
+            let scanned = scan_watch(sub);
+            let Some(previous) = self.snapshots.insert(id.clone(), scanned.entries.clone()) else {
+                continue;
+            };
+            let mut modified = Vec::new();
+            let mut removed = Vec::new();
+            let mut git = Vec::new();
+            let is_git_path = |path: &Path| {
+                sub.git_dirs.iter().any(|g| is_within(g, path))
+                    || path.strip_prefix(&sub.path).ok().is_some_and(|rel| rel.components().next().is_some_and(|c| c.as_os_str() == ".git"))
+            };
+            for (path, stamp) in &scanned.entries {
+                if previous.get(path) != Some(stamp) {
+                    let rendered = path.to_string_lossy().into_owned();
+                    if is_git_path(path) {
+                        git.push(rendered);
+                    } else {
+                        modified.push(rendered);
+                    }
+                }
+            }
+            for path in previous.keys() {
+                if !scanned.entries.contains_key(path) {
+                    let rendered = path.to_string_lossy().into_owned();
+                    if is_git_path(path) {
+                        git.push(rendered);
+                    } else {
+                        removed.push(rendered);
+                    }
+                }
+            }
+            if !modified.is_empty() {
+                batcher.enqueue_polled(state, id, ChangeKind::Modified, modified, now);
+            }
+            if !removed.is_empty() {
+                batcher.enqueue_polled(state, id, ChangeKind::Removed, removed, now);
+            }
+            if !git.is_empty() {
+                batcher.enqueue_polled(state, id, ChangeKind::Git, git, now);
+            }
+            if scanned.truncated {
+                batcher.enqueue_polled(state, id, ChangeKind::Overflow, Vec::new(), now);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -840,10 +1328,79 @@ pub(crate) fn queue_test_change(watcher: &FolderWatcher, path: PathBuf) {
     // Deliberately do not deliver the batch: search freshness must not depend on it.
 }
 
-fn run(rx: Receiver<Message>, state: Arc<Mutex<State>>, sink: Arc<dyn ChangeSink>) {
+fn apply_liveness_tick(
+    tick: LivenessTick,
+    canary: &Option<Arc<Mutex<CanaryDir>>>,
+    state: &Arc<Mutex<State>>,
+    poll_state: &mut PollState,
+    batcher: &mut Batcher,
+    now: Instant,
+) {
+    if tick.clear_probe
+        && let Some(canary) = canary
+    {
+        canary.lock().unwrap_or_else(PoisonError::into_inner).clear_probe();
+    }
+    if tick.entered_degraded {
+        let mut guard = state.lock().expect("watcher state");
+        for os in guard.os.values_mut() {
+            os.coverage = None;
+        }
+        poll_state.seed(&guard);
+    }
+    if tick.recovered {
+        poll_state.clear();
+        let mut guard = state.lock().expect("watcher state");
+        for os in guard.os.values_mut() {
+            if os.given.is_some() && !held(&os.path) {
+                os.coverage = Some(Arc::new(()));
+            }
+        }
+        batcher.overflow(&guard, now);
+    }
+    if tick.run_poll {
+        let guard = state.lock().expect("watcher state");
+        poll_state.poll_once(&guard, batcher, now);
+    }
+    if tick.write_probe
+        && let Some(canary) = canary
+    {
+        let _ = canary.lock().unwrap_or_else(PoisonError::into_inner).write_probe();
+    }
+}
+
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn run(
+    rx: Receiver<Message>,
+    state: Arc<Mutex<State>>,
+    sink: Arc<dyn ChangeSink>,
+    liveness_config: Option<LivenessConfig>,
+    canary: Option<Arc<Mutex<CanaryDir>>>,
+    health: Arc<AtomicU8>,
+) {
     let mut batcher = Batcher::default();
+    let mut liveness = liveness_config.map(LivenessController::new);
+    let mut poll_state = PollState::default();
     loop {
-        let message = match batcher.deadline() {
+        if let Some(ctrl) = liveness.as_mut() {
+            let has_watches = !state.lock().expect("watcher state").subs.is_empty();
+            let now = Instant::now();
+            let sync_tick = ctrl.sync_active(has_watches, now);
+            health.store(ctrl.health() as u8, Ordering::SeqCst);
+            apply_liveness_tick(sync_tick, &canary, &state, &mut poll_state, &mut batcher, now);
+            if !has_watches {
+                poll_state.clear();
+            }
+        }
+        let next_wakeup = earliest_deadline(batcher.deadline(), liveness.as_ref().and_then(LivenessController::next_deadline));
+        let message = match next_wakeup {
             Some(deadline) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
@@ -856,7 +1413,20 @@ fn run(rx: Receiver<Message>, state: Arc<Mutex<State>>, sink: Arc<dyn ChangeSink
         };
         let now = Instant::now();
         match message {
-            Some(Message::Stop) => return,
+            Some(Message::Stop) => {
+                if let Some(canary) = &canary {
+                    canary.lock().unwrap_or_else(PoisonError::into_inner).clear_probe();
+                }
+                return;
+            }
+            Some(Message::Wake) => {}
+            Some(Message::CanaryObserved) => {
+                if let Some(ctrl) = liveness.as_mut() {
+                    let tick = ctrl.on_backend_alive(now, true);
+                    health.store(ctrl.health() as u8, Ordering::SeqCst);
+                    apply_liveness_tick(tick, &canary, &state, &mut poll_state, &mut batcher, now);
+                }
+            }
             Some(Message::Event(event, queued)) => {
                 #[cfg(feature = "count-jobs")]
                 if let Ok(event) = &event
@@ -865,14 +1435,27 @@ fn run(rx: Receiver<Message>, state: Arc<Mutex<State>>, sink: Arc<dyn ChangeSink
                 {
                     WORKER_STEPS.lock().unwrap_or_else(PoisonError::into_inner).0.get_or_insert(now);
                 }
-                let mut state = state.lock().expect("watcher state");
-                match event {
-                    Ok(event) => batcher.event(&mut state, &event, now),
-                    Err(_) => batcher.lost(&mut state, now),
+                let is_ok = event.is_ok();
+                {
+                    let mut state_guard = state.lock().expect("watcher state");
+                    match event {
+                        Ok(event) => batcher.event(&mut state_guard, &event, now),
+                        Err(_) => batcher.lost(&mut state_guard, now),
+                    }
                 }
                 drop(queued);
+                if is_ok && let Some(ctrl) = liveness.as_mut() {
+                    let tick = ctrl.on_backend_alive(now, false);
+                    health.store(ctrl.health() as u8, Ordering::SeqCst);
+                    apply_liveness_tick(tick, &canary, &state, &mut poll_state, &mut batcher, now);
+                }
             }
             None => {}
+        }
+        if let Some(ctrl) = liveness.as_mut() {
+            let tick = ctrl.tick(now);
+            health.store(ctrl.health() as u8, Ordering::SeqCst);
+            apply_liveness_tick(tick, &canary, &state, &mut poll_state, &mut batcher, now);
         }
         if batcher.deadline().is_some_and(|deadline| deadline <= now) {
             for ((id, kind), paths) in batcher.flush(now) {
@@ -1323,5 +1906,198 @@ mod tests {
         std::fs::write(root.join("a.txt"), "2").unwrap();
         let (_, paths, _) = rx.recv().unwrap();
         assert!(paths.iter().any(|p| p.ends_with("a.txt")));
+    }
+
+    #[test]
+    fn liveness_fsm_degrades_after_missed_canaries_and_recovers_after_consecutive_acks() {
+        let cfg = LivenessConfig {
+            probe_interval: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_secs(1),
+            failures_to_degrade: 2,
+            successes_to_recover: 2,
+        };
+        let mut ctrl = LivenessController::new(cfg);
+        let t0 = Instant::now();
+        assert_eq!(ctrl.health(), WatcherHealth::Healthy);
+        assert!(ctrl.next_deadline().is_none(), "idle watcher schedules no probes");
+
+        ctrl.sync_active(true, t0);
+        assert_eq!(ctrl.next_deadline(), Some(t0 + Duration::from_secs(10)));
+
+        // First canary probe fires at t+10s, times out at t+12s (failure 1 of 2 -> still Healthy).
+        let t1 = t0 + Duration::from_secs(10);
+        let tick = ctrl.tick(t1);
+        assert!(tick.write_probe && !tick.entered_degraded);
+        assert_eq!(ctrl.health(), WatcherHealth::Probing);
+
+        let t2 = t1 + Duration::from_secs(2);
+        let tick = ctrl.tick(t2);
+        assert!(tick.clear_probe && !tick.entered_degraded);
+        assert_eq!(ctrl.health(), WatcherHealth::Healthy);
+
+        // Second canary probe fires at t+22s, times out at t+24s (failure 2 of 2 -> DegradedPolling).
+        let t3 = t2 + Duration::from_secs(10);
+        assert!(ctrl.tick(t3).write_probe);
+        assert_eq!(ctrl.health(), WatcherHealth::Probing);
+
+        let t4 = t3 + Duration::from_secs(2);
+        let tick = ctrl.tick(t4);
+        assert!(tick.clear_probe && tick.entered_degraded);
+        assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
+
+        // Degraded polling ticks every 1s.
+        let t5 = t4 + Duration::from_secs(1);
+        assert!(ctrl.tick(t5).run_poll);
+        assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
+
+        // First recovery observation does not recover yet (needs 2 consecutive).
+        let t6 = t5 + Duration::from_secs(1);
+        let r1 = ctrl.on_backend_alive(t6, true);
+        assert!(r1.clear_probe && !r1.recovered);
+        assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
+
+        // Second consecutive observation recovers back to Healthy.
+        let t7 = t6 + Duration::from_secs(1);
+        let r2 = ctrl.on_backend_alive(t7, true);
+        assert!(r2.clear_probe && r2.recovered);
+        assert_eq!(ctrl.health(), WatcherHealth::Healthy);
+
+        // Unwatching everything returns cleanly to Idle with no scheduled deadlines.
+        let idle = ctrl.sync_active(false, t7);
+        assert!(idle.clear_probe);
+        assert!(ctrl.next_deadline().is_none());
+    }
+
+    #[test]
+    fn dropped_os_events_trigger_degraded_polling_detect_edits_and_recover_without_canary_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let file = root.join("work.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let cfg = LivenessConfig {
+            probe_interval: Duration::from_millis(25),
+            probe_timeout: Duration::from_millis(25),
+            poll_interval: Duration::from_millis(30),
+            failures_to_degrade: 2,
+            successes_to_recover: 2,
+        };
+        let watcher = FolderWatcher::without_backend_with_liveness(Arc::new(Collect(Mutex::new(tx))), cfg);
+        let canary_dir = watcher.canary_dir_path().expect("canary dir created");
+        assert!(canary_dir.is_dir());
+
+        watcher.watch_windowed("w", &root, true, 20).unwrap();
+
+        // Wait for automatic transition to DegradedPolling (no OS events arrive on Recorded backend).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while watcher.health() != WatcherHealth::DegradedPolling {
+            assert!(Instant::now() < deadline, "watcher failed to degrade; health={:?}", watcher.health());
+            easyhub_fsio::sleep(&Unlaned, Duration::from_millis(15));
+        }
+        assert!(watcher.coverage("w").is_none(), "coverage must be revoked while degraded");
+        assert!(watcher.recursive_revision(&root).is_none(), "recursive_revision must be None while degraded");
+
+        // Mutate file on disk; degraded polling must detect and deliver Modified.
+        std::fs::write(&file, "version-two-longer").unwrap();
+        let mut saw_modified = false;
+        let mod_deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_modified {
+            let remaining = mod_deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "degraded polling did not detect file modification");
+            let (id, paths, kind) = rx.recv_timeout(remaining).expect("polled event");
+            if id == "w" && kind == ChangeKind::Modified && paths.iter().any(|p| p.ends_with("work.txt")) {
+                saw_modified = true;
+            }
+        }
+
+        // Remove file on disk; degraded polling must detect Removed.
+        std::fs::remove_file(&file).unwrap();
+        let mut saw_removed = false;
+        let rem_deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_removed {
+            let remaining = rem_deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "degraded polling did not detect file removal");
+            let (id, paths, kind) = rx.recv_timeout(remaining).expect("polled removal");
+            if id == "w" && kind == ChangeKind::Removed && paths.iter().any(|p| p.ends_with("work.txt")) {
+                saw_removed = true;
+            }
+        }
+
+        // Recover back to Healthy after 2 consecutive canary observations.
+        watcher.inject_canary_observed();
+        watcher.inject_canary_observed();
+        let rec_deadline = Instant::now() + Duration::from_secs(3);
+        while watcher.health() != WatcherHealth::Healthy {
+            assert!(Instant::now() < rec_deadline, "watcher did not recover to Healthy");
+            easyhub_fsio::sleep(&Unlaned, Duration::from_millis(15));
+        }
+        // Recovery emits Overflow and restores coverage.
+        let mut saw_overflow = false;
+        let ov_deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_overflow {
+            let remaining = ov_deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "recovery did not emit Overflow");
+            let (id, _, kind) = rx.recv_timeout(remaining).expect("overflow event");
+            if id == "w" && kind == ChangeKind::Overflow {
+                saw_overflow = true;
+            }
+        }
+        assert!(watcher.coverage("w").is_some(), "coverage restored on recovery");
+
+        // Drop watcher and confirm zero leaked canary files or directory.
+        drop(watcher);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while canary_dir.exists() && Instant::now() < cleanup_deadline {
+            easyhub_fsio::sleep(&Unlaned, Duration::from_millis(10));
+        }
+        assert!(!canary_dir.exists(), "canary directory leaked after watcher drop: {}", canary_dir.display());
+    }
+
+    #[test]
+    fn live_os_canary_stays_healthy_never_leaks_to_subscribers_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let cfg = LivenessConfig {
+            probe_interval: Duration::from_millis(40),
+            probe_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(100),
+            failures_to_degrade: 2,
+            successes_to_recover: 1,
+        };
+        let watcher = FolderWatcher::new_with_liveness(Arc::new(Collect(Mutex::new(tx))), cfg).unwrap();
+        let canary_dir = watcher.canary_dir_path().expect("canary dir");
+        watcher.watch("w", &root, true).unwrap();
+        assert_eq!(watcher.open_watches(), 1, "canary watch must not inflate open_watches");
+
+        // Allow at least one canary probe cycle to complete against the real OS watcher.
+        easyhub_fsio::sleep(&Unlaned, Duration::from_millis(150));
+        assert_ne!(watcher.health(), WatcherHealth::DegradedPolling);
+        for (_, paths, _) in rx.try_iter() {
+            assert!(paths.iter().all(|p| !p.contains(CANARY_FILE_PREFIX)), "canary event leaked into subscriber sink: {paths:?}");
+        }
+
+        drop(watcher);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while canary_dir.exists() && Instant::now() < cleanup_deadline {
+            easyhub_fsio::sleep(&Unlaned, Duration::from_millis(10));
+        }
+        assert!(!canary_dir.exists(), "canary dir must be cleaned up on drop");
+    }
+
+    #[test]
+    fn degraded_poll_enforces_max_depth_bound_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = dir.path().to_path_buf();
+        for i in 0..=(MAX_POLL_DEPTH + 2) {
+            cursor = cursor.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(cursor.join("leaf.txt"), "deep").unwrap();
+        let sub = Sub { path: dir.path().to_path_buf(), recursive: true, git_dirs: Vec::new(), window_ms: BATCH_WINDOW_MS };
+        let scanned = scan_watch(&sub);
+        assert!(scanned.truncated, "trees deeper than MAX_POLL_DEPTH must fail closed as truncated");
     }
 }

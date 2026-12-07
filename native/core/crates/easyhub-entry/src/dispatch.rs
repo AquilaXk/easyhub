@@ -37,7 +37,7 @@ fn immediate(kind: &Kind, out: &mut dyn Write, err: &mut dyn Write) -> Option<i3
             let _ = err.write_all(REACT_REMOVED.as_bytes());
             Some(1)
         }
-        Kind::Plain | Kind::Exec { .. } | Kind::General => None,
+        Kind::Plain | Kind::Exec { .. } | Kind::DaemonControl { .. } | Kind::General => None,
     }
 }
 
@@ -68,6 +68,7 @@ mod tests {
         assert_eq!(answer(&Kind::General).0, None);
         assert_eq!(answer(&Kind::Plain).0, None);
         assert_eq!(answer(&Kind::Exec { words: vec!["hi".to_owned()] }).0, None);
+        assert_eq!(answer(&Kind::DaemonControl { args: vec!["thread".to_owned(), "ls".to_owned()] }).0, None);
     }
 
     #[test]
@@ -162,10 +163,14 @@ fn execute(invocation: &Invocation) -> i32 {
     if let Some(code) = immediate(&invocation.kind, &mut std::io::stdout().lock(), &mut std::io::stderr().lock()) {
         return code;
     }
+    if let Kind::DaemonControl { args } = &invocation.kind {
+        return hand_off(&args.iter().map(OsString::from).collect::<Vec<_>>(), false);
+    }
     let Some(options) = &invocation.options else { return 1 };
     match &invocation.kind {
         Kind::Exec { words } => hand_off(&exec_line(words, options).words().into_iter().map(OsString::from).collect::<Vec<_>>(), true),
         Kind::Plain => run_interactive(Mode::Plain, options),
-        _ => run_interactive(Mode::Tui, options),
+        Kind::General => run_interactive(Mode::Tui, options),
+        Kind::Error(_) | Kind::Help | Kind::React | Kind::DaemonControl { .. } => 1,
     }
 }

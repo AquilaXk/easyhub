@@ -21,6 +21,7 @@ pub mod image;
 pub mod login;
 pub mod mcp;
 pub mod mcp_bridge;
+pub mod mcp_loopback;
 pub mod preset;
 mod quota;
 pub mod registry;

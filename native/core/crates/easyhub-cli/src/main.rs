@@ -15,6 +15,7 @@ static ALLOCATOR: alloc_profile::ProfilingAllocator = alloc_profile::ProfilingAl
 // 650-790 MB private at idle where the system heap held 294 MB for the same core a minute after boot.
 
 use easyhub_cli::exec;
+use easyhub_cli::session_ctl;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -60,6 +61,11 @@ enum Command {
     },
     /// Headless one-shot: ask once on a pristine root, print the answer.
     Exec(exec::ExecArgs),
+    /// Control sessions/threads on the running core (`ls|start|send|wait|logs|stop`).
+    #[command(visible_alias = "agent")]
+    Thread(session_ctl::ThreadArgs),
+    /// Query usage statistics, dashboard, or request logs from the running core.
+    Usage(session_ctl::UsageArgs),
     /// The helper processes a core starts as this program (`easyhub_cli::helpers`).
     #[command(flatten)]
     Helper(easyhub_cli::helpers::Helper),
@@ -178,6 +184,8 @@ fn main() -> ExitCode {
             Ok(()) => exec_command(args),
             Err(code) => code,
         },
+        Command::Thread(args) => session_ctl::run_thread(args),
+        Command::Usage(args) => session_ctl::run_usage(args),
         Command::Helper(helper) => easyhub_cli::helpers::run(helper),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::Warden => easyhub_spawn::warden::serve(),
@@ -456,5 +464,27 @@ mod tests {
         assert!(Cli::try_parse_from(["easyhubd", "ctl", "stop", "--reason", "quit"]).is_err());
         assert!(Cli::try_parse_from(["easyhubd", "ctl", "stop", "--when-idle", "--reason", "quit"]).is_ok());
         assert!(Cli::try_parse_from(["easyhubd", "ctl", "stop", "--when-idle", "--abort", "--reason", "quit"]).is_err());
+    }
+
+    #[test]
+    fn resource_session_control_and_usage_subcommands_parse_alongside_legacy_commands() {
+        for argv in [
+            vec!["easyhubd", "serve"],
+            vec!["easyhubd", "ctl", "status", "--json"],
+            vec!["easyhubd", "thread", "ls", "--limit", "10", "--json"],
+            vec!["easyhubd", "agent", "list", "--archived", "--cwd", "/tmp/ws"],
+            vec!["easyhubd", "agent", "start", "--project", "/tmp/ws", "--provider", "openai", "--model", "gpt-5", "run", "tests"],
+            vec!["easyhubd", "thread", "send", "t-1", "hello", "world", "--json"],
+            vec!["easyhubd", "thread", "wait", "t-1", "--timeout-secs", "30", "--poll-ms", "200"],
+            vec!["easyhubd", "agent", "logs", "t-1", "--limit", "25", "--include-turns"],
+            vec!["easyhubd", "thread", "stop", "t-1", "--turn-id", "turn-1"],
+            vec!["easyhubd", "usage", "--json"],
+            vec!["easyhubd", "usage", "--dashboard", "--thread", "t-1"],
+            vec!["easyhubd", "usage", "--requests"],
+        ] {
+            assert!(Cli::try_parse_from(&argv).is_ok(), "failed to parse {argv:?}");
+        }
+        assert!(Cli::try_parse_from(["easyhubd", "usage", "--dashboard", "--requests"]).is_err());
+        assert!(Cli::try_parse_from(["easyhubd", "thread", "send", "t-1"]).is_err());
     }
 }

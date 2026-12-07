@@ -438,6 +438,7 @@ mod tests {
             "skill-reviewer",
             "github-deep-research",
             "systematic-literature-review",
+            "session-orchestration",
         ];
         for name in ported {
             let skill_dir = defaults_dir.join(name);

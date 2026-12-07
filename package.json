@@ -82,6 +82,7 @@
     "release:minor": "gh workflow run deploy.yml --ref main -f bump=minor -f native=auto",
     "release:major": "gh workflow run deploy.yml --ref main -f bump=major -f native=auto",
     "tidy:engines:sync": "node scripts/tidy/sync-engines-manifest.mjs",
+    "audit:unused:advisory": "npx --no-install knip --config knip.json --no-exit-code",
     "graph:parity": "node scripts/graph-parity.mjs"
   },
   "engines": {

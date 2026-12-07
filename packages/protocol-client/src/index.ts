@@ -1,5 +1,12 @@
 export * from './api.ts';
 export { ClientFailure, connect, ladderDelay, setClientFailureText, uuidv7 } from './client.ts';
+export {
+  isKnownNotification,
+  isOfferedRequest,
+  isScopedMethod,
+  isSectionMethod,
+  methodInfo,
+} from './method-table.ts';
 export { MockConn, MockNetwork } from './mock.ts';
 export { DEFAULT_FIRST_CONNECT_DEADLINE_MS, DEFAULT_REQUEST_TIMEOUT_MS } from './request-limits.ts';
 export { historyPositionOf, mergeToolRows, rowOf, rowsHeldFrom, rowsOf } from './rows.ts';
@@ -21,4 +28,10 @@ export {
 export type { TranscriptMove, WindowWant } from './transcript-window.ts';
 export { tailRun, viewRun, windowRuns } from './positioned.ts';
 export type { HeldWindow, WindowRun } from './positioned.ts';
-export { DEFAULT_HEALTH_INTERVAL_MS, DEFAULT_HEALTH_WINDOW_MS, SCHEDULING_GAP_MS } from './health.ts';
+export {
+  DEFAULT_HEALTH_INTERVAL_MS,
+  DEFAULT_HEALTH_WINDOW_MS,
+  LinkHealth,
+  SCHEDULING_GAP_MS,
+} from './health.ts';
+export type { HealthHost, HealthOptions } from './health.ts';

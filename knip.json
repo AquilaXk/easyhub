@@ -1,0 +1,77 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "ignore": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/out/**",
+    "**/build/**",
+    "**/target/**",
+    "**/*.generated.*",
+    "docs-site/**",
+    "native/**"
+  ],
+  "workspaces": {
+    ".": {
+      "entry": [
+        "bin/easyhub.mjs",
+        "bin/easyhub-runtime.mjs",
+        "scripts/*.mjs"
+      ],
+      "project": [
+        "bin/**/*.{mjs,js,ts}",
+        "src/**/*.{mjs,js,ts}",
+        "scripts/**/*.{mjs,js,ts}"
+      ]
+    },
+    "packages/protocol": {
+      "entry": [
+        "src/index.ts"
+      ],
+      "project": [
+        "src/**/*.ts"
+      ]
+    },
+    "packages/protocol-client": {
+      "entry": [
+        "src/index.ts",
+        "src/method-table.ts",
+        "src/health.ts",
+        "src/mock.ts",
+        "src/rows.ts",
+        "src/session-state.ts",
+        "src/transcript-window.ts",
+        "src/positioned.ts",
+        "src/launch/ensure-core.mjs"
+      ],
+      "project": [
+        "src/**/*.{ts,mjs}"
+      ]
+    },
+    "apps/desktop": {
+      "entry": [
+        "src/main/index.ts",
+        "src/preload/index.ts",
+        "src/renderer/main.tsx"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx,mjs}"
+      ]
+    },
+    "apps/mobile": {
+      "entry": [
+        "src/main.ts"
+      ],
+      "project": [
+        "src/**/*.ts"
+      ]
+    },
+    "apps/relay": {
+      "entry": [
+        "server.mjs"
+      ],
+      "project": [
+        "**/*.{mjs,js,ts}"
+      ]
+    }
+  }
+}

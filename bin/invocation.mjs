@@ -6,6 +6,7 @@
 
 const VALUE_OPTIONS = ['--provider', '--model', '--effort', '--workflow'];
 const FLAG_OPTIONS = ['--no-worktree', '--readonly', '--help', '-h', '--plain', '--react', '--remote', '--onboarding', '--fast', '--web-search', '--memory', '--json'];
+const CONTROL_SUBCOMMANDS = ['agent', 'thread', 'usage'];
 const WORKTREE_NAME_MAX_LENGTH = 64;
 
 const isExec = (value) => String(value).trim().toLowerCase().replace(/[\s_]+/g, '-') === 'exec';
@@ -76,6 +77,7 @@ function parseTokens(argv, strict) {
 
 /** `classifyCliInvocation(argv).skipHostPrelude === true`. */
 export function skipsHostPrelude(argv) {
+  if (argv.length > 0 && CONTROL_SUBCOMMANDS.includes(argv[0])) return true;
   const given = (flag) => argv.includes(flag);
   const help = given('--help') || given('-h');
   const plain = given('--plain');

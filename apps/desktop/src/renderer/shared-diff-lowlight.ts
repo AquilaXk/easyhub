@@ -98,8 +98,44 @@ export function _getAST(): Record<string, never> {
   return {};
 }
 
+// WHY: prevents single-line minified or giant diffs (which bypass line-count caps) from stalling syntax highlighting.
+export const DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX = 512 * 1024;
+
 let maxLineToIgnoreSyntax = 2000;
+let maxBytesToIgnoreSyntax = DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX;
 const ignoreSyntaxHighlightList: Array<string | RegExp> = [];
+
+/** Computes exact UTF-8 byte length in a single zero-allocation pass over UTF-16 code units. */
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/** Returns true when `raw` exceeds `maxBytes` UTF-8 bytes without allocating buffers for large strings. */
+export function exceedsSyntaxHighlightByteCap(raw: string, maxBytes: number): boolean {
+  if (maxBytes <= 0) return raw.length > 0;
+  if (raw.length > maxBytes) return true;
+  if (raw.length * 3 <= maxBytes) return false;
+  return utf8ByteLength(raw) > maxBytes;
+}
 
 export const sharedDiffHighlighter = {
   name: 'lowlight',
@@ -110,6 +146,12 @@ export const sharedDiffHighlighter = {
   setMaxLineToIgnoreSyntax(value: number) {
     maxLineToIgnoreSyntax = value;
   },
+  get maxBytesToIgnoreSyntax() {
+    return maxBytesToIgnoreSyntax;
+  },
+  setMaxBytesToIgnoreSyntax(value: number) {
+    maxBytesToIgnoreSyntax = value;
+  },
   get ignoreSyntaxHighlightList() {
     return ignoreSyntaxHighlightList;
   },
@@ -118,6 +160,9 @@ export const sharedDiffHighlighter = {
     ignoreSyntaxHighlightList.push(...list);
   },
   getAST(raw: string, fileName?: string, lang?: string): ReturnType<ReturnType<typeof getSharedLowlight>['highlight']> {
+    if (typeof raw !== 'string' || exceedsSyntaxHighlightByteCap(raw, maxBytesToIgnoreSyntax)) {
+      return undefined as unknown as ReturnType<ReturnType<typeof getSharedLowlight>['highlight']>;
+    }
     if (
       fileName &&
       ignoreSyntaxHighlightList.some((item) => (item instanceof RegExp ? item.test(fileName) : fileName === item))
@@ -158,6 +203,9 @@ export function createVersionedDiffHighlighter(version: number): typeof sharedDi
     name: `lowlight-v${version}`,
     get maxLineToIgnoreSyntax() {
       return sharedDiffHighlighter.maxLineToIgnoreSyntax;
+    },
+    get maxBytesToIgnoreSyntax() {
+      return sharedDiffHighlighter.maxBytesToIgnoreSyntax;
     },
     get ignoreSyntaxHighlightList() {
       return sharedDiffHighlighter.ignoreSyntaxHighlightList;

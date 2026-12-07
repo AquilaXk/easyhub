@@ -3,13 +3,73 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "license": "Apache-2.0",
   "description": "EasyHub protocol 2 client library: handshake, typed calls, reconnect ladder, op reconciliation, blobs, feed store and DesktopSessionState fold.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AquilaXk/easyhub.git",
+    "directory": "packages/protocol-client"
+  },
+  "bugs": {
+    "url": "https://github.com/AquilaXk/easyhub/issues"
+  },
+  "homepage": "https://aquilaxk.github.io/easyhub/",
+  "keywords": [
+    "easyhub",
+    "protocol",
+    "sdk",
+    "rpc",
+    "client",
+    "coding-agent"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "sideEffects": false,
   "types": "./src/index.ts",
+  "files": [
+    "README.md",
+    "src/",
+    "!src/**/*.test.*"
+  ],
   "exports": {
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
-    }
+    },
+    "./api": {
+      "types": "./src/api.ts",
+      "default": "./src/api.ts"
+    },
+    "./health": {
+      "types": "./src/health.ts",
+      "default": "./src/health.ts"
+    },
+    "./method-table": {
+      "types": "./src/method-table.ts",
+      "default": "./src/method-table.ts"
+    },
+    "./mock": {
+      "types": "./src/mock.ts",
+      "default": "./src/mock.ts"
+    },
+    "./positioned": {
+      "types": "./src/positioned.ts",
+      "default": "./src/positioned.ts"
+    },
+    "./rows": {
+      "types": "./src/rows.ts",
+      "default": "./src/rows.ts"
+    },
+    "./session-state": {
+      "types": "./src/session-state.ts",
+      "default": "./src/session-state.ts"
+    },
+    "./transcript-window": {
+      "types": "./src/transcript-window.ts",
+      "default": "./src/transcript-window.ts"
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "typecheck": "tsc -p .",

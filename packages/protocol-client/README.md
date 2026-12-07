@@ -2,6 +2,11 @@
 
 EasyHub protocol 2 client: handshake, typed calls, reconnect ladder, op reconciliation, blobs, the feed store and the `DesktopSessionState` fold.
 
+## SDK Entrypoints
+
+- `@easyhub/protocol-client` (`.`): full public SDK surface (`connect`, `ClientFailure`, `methodInfo`, `LinkHealth`, `MockConn`/`MockNetwork`, `sessionReducer`, transcript window helpers, and protocol wire types).
+- Subpath exports: `./api`, `./health`, `./method-table`, `./mock`, `./positioned`, `./rows`, `./session-state`, `./transcript-window`.
+
 ## Folding in budgeted turns
 
 A large `app/snapshot` or `thread/snapshot` does not fold in one turn of the thread the client runs on. The fold gives the thread back (`ConnectOptions.turn`: `budgetMs` 8 by default, `now`, `yieldTurn`) whenever the turn's budget is spent:

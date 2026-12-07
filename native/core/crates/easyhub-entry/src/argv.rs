@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use easyhub_app_protocol::boundary::validate::worktree_name::worktree_name_error;
 use easyhub_js::js_trim;
+use easyhub_launch::command::CONTROL_SUBCOMMANDS;
 use easyhub_launch::command::ToolMode;
 use easyhub_launch::command::is_exec;
 use easyhub_launch::command::quoted;
@@ -63,6 +64,8 @@ pub enum Kind {
     /// `exec <message...>`: the headless one-shot, with the words of its message as the line gave them (joined, they are the
     /// message: `easyhubd exec` joins them).
     Exec { words: Vec<String> },
+    /// Resource-oriented daemon control subcommands (`agent`, `thread`, `usage`), forwarded directly to `easyhubd`.
+    DaemonControl { args: Vec<String> },
     /// Everything else: the terminal interface.
     General,
 }
@@ -191,6 +194,9 @@ fn refusal(error: impl Into<String>, skip_host_prelude: bool) -> Invocation {
 
 /// `classifyCliInvocation`: what the words of the command line (after the program's name) ask for.
 pub fn classify(argv: &[String]) -> Invocation {
+    if argv.first().is_some_and(|word| CONTROL_SUBCOMMANDS.contains(&word.as_str())) {
+        return Invocation { kind: Kind::DaemonControl { args: argv.to_vec() }, options: None, skip_host_prelude: true };
+    }
     let given = |flag: &str| argv.iter().any(|arg| arg == flag);
     let help = given("--help") || given("-h");
     let plain = given("--plain");
@@ -405,5 +411,23 @@ mod tests {
     #[test]
     fn the_read_only_flag_sets_the_tool_mode() {
         assert_eq!(line(&["--readonly"]).options.unwrap().tool_mode, ToolMode::Readonly);
+    }
+
+    #[test]
+    fn resource_control_subcommands_forward_to_easyhubd_and_skip_host_prelude() {
+        for words in [
+            &["thread", "ls", "--json"][..],
+            &["agent", "start", "--project", "/tmp/ws", "hello"][..],
+            &["usage", "--dashboard"][..],
+            &["thread", "--help"][..],
+        ] {
+            let invocation = line(words);
+            assert!(invocation.skip_host_prelude, "{words:?} must skip host prelude");
+            assert_eq!(invocation.kind, Kind::DaemonControl { args: words.iter().map(|w| (*w).to_owned()).collect() });
+        }
+        // `--` escapes subcommand routing; existing interactive/exec/plain/help flows remain intact.
+        assert_eq!(line(&["--", "thread"]).kind, Kind::General);
+        assert_eq!(line(&["--plain"]).kind, Kind::Plain);
+        assert_eq!(line(&["--help"]).kind, Kind::Help);
     }
 }

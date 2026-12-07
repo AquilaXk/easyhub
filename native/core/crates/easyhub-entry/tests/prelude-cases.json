@@ -29,5 +29,9 @@
   { "argv": ["--plain"], "skip": false },
   { "argv": ["--react", "exec", "hi"], "skip": false },
   { "argv": ["-h", "--provider"], "skip": false },
-  { "argv": ["--", "--help"], "skip": false }
+  { "argv": ["--", "--help"], "skip": false },
+  { "argv": ["thread", "ls", "--json"], "skip": true },
+  { "argv": ["agent", "start", "--project", "/tmp/ws"], "skip": true },
+  { "argv": ["usage", "--dashboard"], "skip": true },
+  { "argv": ["--", "thread"], "skip": false }
 ]
