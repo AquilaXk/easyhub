@@ -62,21 +62,21 @@ pub struct LinuxSandboxPolicy {
 }
 
 fn validate_linux_path(path: &Path) -> Result<PathBuf, SandboxError> {
-    if !path.is_absolute() {
-        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule paths must be absolute" });
-    }
-    if path.components().any(|comp| matches!(comp, std::path::Component::ParentDir)) {
-        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule paths must not contain parent traversal (..)" });
-    }
     let text = path.to_str().ok_or_else(|| SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule path is not valid UTF-8" })?;
     if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule path contains NUL or control characters" });
+    }
+    if !text.starts_with('/') {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule paths must be absolute" });
+    }
+    if text.split('/').any(|seg| seg == "..") {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Landlock rule paths must not contain parent traversal (..)" });
     }
     Ok(path.to_path_buf())
 }
 
 fn is_linux_root(path: &Path) -> bool {
-    path.components().all(|comp| matches!(comp, std::path::Component::RootDir | std::path::Component::CurDir))
+    path.to_str().is_some_and(|text| text.starts_with('/') && text.split('/').all(|seg| seg.is_empty() || seg == "."))
 }
 
 /// Builds a Linux Landlock + seccomp policy for `WorkspaceOnly` confinement.

@@ -370,14 +370,15 @@ mod tests {
 
     #[test]
     fn restricted_policies_reject_workspace_escapes() {
-        let ws = PathBuf::from("/tmp/ws");
+        let ws = if cfg!(windows) { PathBuf::from(r"C:\tmp\ws") } else { PathBuf::from("/tmp/ws") };
         let policy = SandboxPolicy::workspace_only(&ws);
-        assert_eq!(policy.try_resolve_in_workspace(&ws, Path::new("src/main.rs")).unwrap(), PathBuf::from("/tmp/ws/src/main.rs"));
+        assert_eq!(policy.try_resolve_in_workspace(&ws, Path::new("src/main.rs")).unwrap(), ws.join("src").join("main.rs"));
         let escaped = policy.try_resolve_in_workspace(&ws, Path::new("../secret")).unwrap_err();
         assert!(matches!(escaped, SandboxError::PathEscapesWorkspace { .. }));
 
         let ro = SandboxPolicy::read_only(&ws);
-        assert!(ro.try_resolve_in_workspace(&ws, Path::new("/etc/passwd")).is_err());
+        let outside = if cfg!(windows) { Path::new(r"C:\Windows\System32") } else { Path::new("/etc/passwd") };
+        assert!(ro.try_resolve_in_workspace(&ws, outside).is_err());
     }
 
     #[test]

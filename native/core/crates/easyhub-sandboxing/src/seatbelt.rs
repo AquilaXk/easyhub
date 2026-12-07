@@ -48,15 +48,15 @@ pub struct SeatbeltProfile {
 /// Validates and escapes a filesystem path for inclusion inside an SBPL double-quoted string.
 /// Rejects NUL bytes, ASCII control characters, parent-directory traversal (`..`), and non-absolute paths (fail-closed).
 pub fn escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
-    if !path.is_absolute() {
-        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile paths must be absolute" });
-    }
-    if path.components().any(|comp| matches!(comp, std::path::Component::ParentDir)) {
-        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile paths must not contain parent traversal (..)" });
-    }
     let text = path.to_str().ok_or_else(|| SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile path is not valid UTF-8" })?;
     if text.is_empty() {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile path is empty" });
+    }
+    if !text.starts_with('/') {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile paths must be absolute" });
+    }
+    if text.split('/').any(|seg| seg == "..") {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "sandbox profile paths must not contain parent traversal (..)" });
     }
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -73,7 +73,7 @@ pub fn escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
 }
 
 fn is_filesystem_root(path: &Path) -> bool {
-    path.components().all(|comp| matches!(comp, std::path::Component::RootDir | std::path::Component::CurDir))
+    path.to_str().is_some_and(|text| text.starts_with('/') && text.split('/').all(|seg| seg.is_empty() || seg == "."))
 }
 
 /// Builds a macOS SBPL profile for `WorkspaceOnly` confinement.
