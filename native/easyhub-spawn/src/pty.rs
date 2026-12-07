@@ -44,6 +44,7 @@ impl Root {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_detached(&self) -> bool {
         matches!(self, Root::Detached(_))
     }

@@ -1317,6 +1317,7 @@ fn launch_process(
 
     let Started { root, pty, readers, writer } = started;
     let pid = root.pid();
+    #[cfg(unix)]
     let detached_root = root.is_detached();
     let feed = Feed::new(options.ring_bytes.unwrap_or(inner.config.ring_bytes));
     if options.replays_after_exit {
