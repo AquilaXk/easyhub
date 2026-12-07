@@ -104,8 +104,16 @@ static SHELL_ENV_DUMP_RE: LazyLock<Regex> = LazyLock::new(|| {
 static HEREDOC_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<<(-?)[ \t]*["']?([A-Za-z_]\w*)["']?"#).expect("regex"));
 
 // Python patterns (paired with import-alias resolution)
-static PY_IMPORT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*import\s+([^\r\n#]+)").expect("regex"));
-static PY_FROM_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+([^\r\n#]+)").expect("regex"));
+static PY_IMPORT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|;)[ \t]*import[ \t]+([^\r\n;#]+)").expect("regex"));
+static PY_FROM_IMPORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)(?:^|;)[ \t]*from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\r\n;#]+))").expect("regex"));
+static PY_ASSIGN_DYN_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?m)(?:^|;)[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*(?:builtins\.)?(?:__import__|importlib\.import_module)[ \t]*\(\s*['"]([A-Za-z_][\w.]*)['"]\s*[,)]"#,
+    )
+    .expect("regex")
+});
+static PY_CHAINED_ATTR_CALL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\.\s*([A-Za-z_][\w.]*)\s*\(").expect("regex"));
 static PY_CALL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_][\w.]*)\s*\(").expect("regex"));
 static PY_OS_ENVIRON_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Za-z_][\w.]*)\b").expect("regex"));
 static PY_ASSIGN_CTOR_RE: LazyLock<Regex> =
@@ -279,42 +287,52 @@ fn is_shell_path(rel_path: &str, text: &str) -> bool {
 fn looks_like_python_code(text: &str) -> bool {
     text.lines().any(|line| {
         let t = line.trim_start();
-        t.starts_with("import ") || t.starts_with("from ") || t.starts_with("def ") || t.contains("subprocess.") || t.contains("os.system(")
+        t.starts_with("import ")
+            || t.starts_with("from ")
+            || t.starts_with("def ")
+            || t.contains("subprocess.")
+            || t.contains("os.system(")
+            || t.contains("__import__(")
+            || t.contains("importlib.import_module(")
     })
 }
 
 fn collect_python_aliases(text: &str) -> HashMap<String, String> {
+    let unfolded = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut aliases = HashMap::new();
-    for cap in PY_IMPORT_LINE_RE.captures_iter(text) {
+    for cap in PY_IMPORT_LINE_RE.captures_iter(&unfolded) {
         for item in cap[1].split(',') {
-            let cleaned = item.trim();
-            if cleaned.is_empty() {
-                continue;
-            }
-            if let Some((module, alias)) = cleaned.split_once(" as ") {
-                let module = module.trim();
-                let alias = alias.trim();
-                if !module.is_empty() && !alias.is_empty() {
-                    aliases.insert(alias.to_owned(), module.to_owned());
+            let tokens: Vec<&str> = item.split_whitespace().collect();
+            match tokens.as_slice() {
+                [module] if !module.is_empty() => {
+                    aliases.insert((*module).to_owned(), (*module).to_owned());
                 }
-            } else {
-                aliases.insert(cleaned.to_owned(), cleaned.to_owned());
+                [module, "as", alias] if !module.is_empty() && !alias.is_empty() => {
+                    aliases.insert((*alias).to_owned(), (*module).to_owned());
+                }
+                _ => {}
             }
         }
     }
-    for cap in PY_FROM_IMPORT_RE.captures_iter(text) {
+    for cap in PY_FROM_IMPORT_RE.captures_iter(&unfolded) {
         let module = &cap[1];
-        for item in cap[2].split(',') {
-            let cleaned = item.trim().trim_matches(|c| c == '(' || c == ')').trim();
-            if cleaned.is_empty() || cleaned == "*" {
-                continue;
-            }
-            if let Some((orig, alias)) = cleaned.split_once(" as ") {
-                aliases.insert(alias.trim().to_owned(), format!("{module}.{}", orig.trim()));
-            } else {
-                aliases.insert(cleaned.to_owned(), format!("{module}.{cleaned}"));
+        let body = cap.get(2).or_else(|| cap.get(3)).map(|m| m.as_str()).unwrap_or("");
+        for item in body.split(',') {
+            let cleaned = item.trim().trim_matches(|c| c == '(' || c == ')');
+            let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+            match tokens.as_slice() {
+                [orig] if !orig.is_empty() && *orig != "*" => {
+                    aliases.insert((*orig).to_owned(), format!("{module}.{orig}"));
+                }
+                [orig, "as", alias] if !orig.is_empty() && *orig != "*" && !alias.is_empty() => {
+                    aliases.insert((*alias).to_owned(), format!("{module}.{orig}"));
+                }
+                _ => {}
             }
         }
+    }
+    for cap in PY_ASSIGN_DYN_IMPORT_RE.captures_iter(&unfolded) {
+        aliases.insert(cap[1].to_owned(), cap[2].to_owned());
     }
     aliases
 }
@@ -435,6 +453,22 @@ fn python_first_arg_is_literal(args: &str) -> bool {
     (trimmed.starts_with('"') || trimmed.starts_with('\'')) && !trimmed.contains('+') && !trimmed.contains('{')
 }
 
+fn python_first_arg_literal_value(args: &str) -> Option<&str> {
+    let trimmed = args.trim_start();
+    let quote = trimmed.as_bytes().first().copied().filter(|&b| b == b'\'' || b == b'"')?;
+    let rest = &trimmed[1..];
+    let end = rest.as_bytes().iter().position(|&b| b == quote)?;
+    let inner = &rest[..end];
+    let trailing = rest[end + 1..].trim_start();
+    if !trailing.is_empty() && !trailing.starts_with(',') {
+        return None;
+    }
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+        return None;
+    }
+    Some(inner)
+}
+
 fn python_is_network_sink(call_name: &str) -> bool {
     matches!(
         call_name,
@@ -473,35 +507,194 @@ fn python_client_ctor_methods(ctor: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyQuote {
+    Single,
+    Double,
+    TripleSingle,
+    TripleDouble,
+}
+
+/// Strips `#` comments from Python source while tracking single-line and multiline (`'''`/`"""`)
+/// string literals across line boundaries and preserving exact line numbers.
 fn strip_python_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    for line in text.split('\n') {
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        let mut cut = line.len();
-        for (idx, ch) in line.char_indices() {
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    quote = None;
+    let mut i = 0usize;
+    let mut quote: Option<PyQuote> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                i += 1;
+                if let Some(next_ch) = text[i..].chars().next() {
+                    out.push(next_ch);
+                    i += next_ch.len_utf8();
                 }
-            } else if ch == '\'' || ch == '"' {
-                quote = Some(ch);
-            } else if ch == '#' {
-                cut = idx;
-                break;
+                continue;
             }
+            match q {
+                PyQuote::TripleSingle if bytes[i..].starts_with(b"'''") => {
+                    out.push_str("'''");
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+                PyQuote::TripleDouble if bytes[i..].starts_with(b"\"\"\"") => {
+                    out.push_str("\"\"\"");
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+                PyQuote::Single if b == b'\'' => {
+                    out.push('\'');
+                    quote = None;
+                    i += 1;
+                    continue;
+                }
+                PyQuote::Double if b == b'"' => {
+                    out.push('"');
+                    quote = None;
+                    i += 1;
+                    continue;
+                }
+                PyQuote::Single | PyQuote::Double if b == b'\n' => {
+                    quote = None;
+                    out.push('\n');
+                    i += 1;
+                    continue;
+                }
+                PyQuote::Single | PyQuote::Double | PyQuote::TripleSingle | PyQuote::TripleDouble => {}
+            }
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
         }
-        out.push_str(&line[..cut]);
-        out.push('\n');
-    }
-    if !text.ends_with('\n') && out.ends_with('\n') {
-        out.pop();
+        if bytes[i..].starts_with(b"'''") {
+            out.push_str("'''");
+            quote = Some(PyQuote::TripleSingle);
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            out.push_str("\"\"\"");
+            quote = Some(PyQuote::TripleDouble);
+            i += 3;
+            continue;
+        }
+        if b == b'\'' {
+            out.push('\'');
+            quote = Some(PyQuote::Single);
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            out.push('"');
+            quote = Some(PyQuote::Double);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
+}
+
+struct PyScanState<'a> {
+    rel_path: &'a str,
+    named_python: bool,
+    client_handles: HashMap<String, String>,
+    findings: Vec<SecurityFinding>,
+    has_sensitive_read: bool,
+    sensitive_line: Option<usize>,
+    has_env_dump: bool,
+    env_line: Option<usize>,
+    has_network_sink: bool,
+    network_line: Option<usize>,
+    env_network_hint_line: Option<usize>,
+    reverse_parts: HashSet<&'static str>,
+    reverse_line: Option<usize>,
+}
+
+impl<'a> PyScanState<'a> {
+    fn new(rel_path: &'a str, named_python: bool, client_handles: HashMap<String, String>) -> Self {
+        Self {
+            rel_path,
+            named_python,
+            client_handles,
+            findings: Vec::new(),
+            has_sensitive_read: false,
+            sensitive_line: None,
+            has_env_dump: false,
+            env_line: None,
+            has_network_sink: false,
+            network_line: None,
+            env_network_hint_line: None,
+            reverse_parts: HashSet::new(),
+            reverse_line: None,
+        }
+    }
+
+    fn classify_call(&mut self, raw_name: &str, resolved: &str, args: &str, call_line: usize) {
+        let rel_path = self.rel_path;
+        if matches!(resolved, "eval" | "exec" | "builtins.eval" | "builtins.exec")
+            || (matches!(resolved, "compile" | "builtins.compile") && python_compile_is_exec(args))
+        {
+            self.findings.push(make_finding("python-dynamic-exec", Some(rel_path), Some(call_line), Some(resolved.to_owned())));
+        } else if resolved == "os.system" || resolved == "os.popen" || (resolved.starts_with("subprocess.") && python_call_shell_may_be_true(args)) {
+            self.findings.push(make_finding("python-shell-exec", Some(rel_path), Some(call_line), Some(resolved.to_owned())));
+        } else if resolved.starts_with("subprocess.") {
+            self.findings.push(make_finding("python-subprocess", Some(rel_path), Some(call_line), Some(resolved.to_owned())));
+        } else if matches!(resolved, "__import__" | "builtins.__import__" | "importlib.import_module") && !python_first_arg_is_literal(args) {
+            self.findings.push(make_finding("python-dynamic-import", Some(rel_path), Some(call_line), Some(resolved.to_owned())));
+        } else if resolved == "pickle.load" || resolved == "pickle.loads" || (resolved == "yaml.load" && !args.contains("SafeLoader")) {
+            self.findings.push(make_finding("python-unsafe-deserialization", Some(rel_path), Some(call_line), Some(resolved.to_owned())));
+        }
+
+        if !self.named_python
+            && (resolved == "open"
+                || resolved == "builtins.open"
+                || resolved == "io.open"
+                || resolved.ends_with(".read_text")
+                || resolved.ends_with(".read_bytes"))
+            && SENSITIVE_PATH_RE.is_match(args)
+        {
+            self.has_sensitive_read = true;
+            self.sensitive_line.get_or_insert(call_line);
+        }
+
+        if python_is_network_sink(resolved) && (self.named_python || resolved != "socket.socket") {
+            self.has_network_sink = true;
+            self.network_line.get_or_insert(call_line);
+        } else if resolved == "socket.socket" {
+            self.env_network_hint_line.get_or_insert(call_line);
+        } else if let Some((var, method)) = raw_name.split_once('.')
+            && let Some(ctor) = self.client_handles.get(var)
+            && let Some(methods) = python_client_ctor_methods(ctor)
+            && methods.contains(&method)
+        {
+            self.has_network_sink = true;
+            self.network_line.get_or_insert(call_line);
+        }
+
+        if resolved == "os.dup2" {
+            self.reverse_parts.insert("dup2");
+            self.reverse_line.get_or_insert(call_line);
+        } else if resolved == "socket.socket" || resolved == "socket.create_connection" {
+            self.reverse_parts.insert("socket");
+        } else if resolved.starts_with("subprocess.") || resolved == "os.system" || resolved == "os.popen" {
+            self.reverse_parts.insert("subprocess");
+        }
+    }
 }
 
 fn scan_python(rel_path: &str, text: &str, named_python: bool) -> Vec<SecurityFinding> {
@@ -523,35 +716,26 @@ fn scan_python(rel_path: &str, text: &str, named_python: bool) -> Vec<SecurityFi
         }
     }
 
-    let mut findings = Vec::new();
-    let mut has_sensitive_read = false;
-    let mut sensitive_line = None;
-    let mut has_env_dump = false;
-    let mut env_line = None;
-    let mut has_network_sink = false;
-    let mut network_line = None;
-    let mut env_network_hint_line = None;
-    let mut reverse_parts: HashSet<&'static str> = HashSet::new();
-    let mut reverse_line = None;
+    let mut state = PyScanState::new(rel_path, named_python, client_handles);
 
     if named_python && let Some(m) = SENSITIVE_PATH_RE.find(&code) {
-        has_sensitive_read = true;
-        sensitive_line = Some(line_number(&code, m.start()));
+        state.has_sensitive_read = true;
+        state.sensitive_line = Some(line_number(&code, m.start()));
     }
     for m in URL_RE.find_iter(&code) {
         if is_outbound_url(m.as_str()) {
-            env_network_hint_line.get_or_insert_with(|| line_number(&code, m.start()));
+            state.env_network_hint_line.get_or_insert_with(|| line_number(&code, m.start()));
             if named_python {
-                has_network_sink = true;
-                network_line.get_or_insert_with(|| line_number(&code, m.start()));
+                state.has_network_sink = true;
+                state.network_line.get_or_insert_with(|| line_number(&code, m.start()));
             }
         }
     }
     for m in PY_OS_ENVIRON_RE.find_iter(&code) {
         let resolved = resolve_python_name(m.as_str(), &aliases);
         if resolved == "os.environ" || resolved == "os.environ.copy" || resolved == "os.environ.items" {
-            has_env_dump = true;
-            env_line.get_or_insert_with(|| line_number(&code, m.start()));
+            state.has_env_dump = true;
+            state.env_line.get_or_insert_with(|| line_number(&code, m.start()));
         }
     }
 
@@ -564,136 +748,337 @@ fn scan_python(rel_path: &str, text: &str, named_python: bool) -> Vec<SecurityFi
         let open_paren = full_match.end() - 1;
         let args = extract_call_args(&code, open_paren);
 
-        if matches!(resolved.as_str(), "eval" | "exec" | "builtins.eval" | "builtins.exec")
-            || (matches!(resolved.as_str(), "compile" | "builtins.compile") && python_compile_is_exec(args))
-        {
-            findings.push(make_finding("python-dynamic-exec", Some(rel_path), Some(call_line), Some(resolved.clone())));
-        } else if resolved == "os.system" || resolved == "os.popen" || (resolved.starts_with("subprocess.") && python_call_shell_may_be_true(args)) {
-            findings.push(make_finding("python-shell-exec", Some(rel_path), Some(call_line), Some(resolved.clone())));
-        } else if resolved.starts_with("subprocess.") {
-            findings.push(make_finding("python-subprocess", Some(rel_path), Some(call_line), Some(resolved.clone())));
-        } else if (resolved == "__import__" || resolved == "importlib.import_module") && !python_first_arg_is_literal(args) {
-            findings.push(make_finding("python-dynamic-import", Some(rel_path), Some(call_line), Some(resolved.clone())));
-        } else if resolved == "pickle.load" || resolved == "pickle.loads" || (resolved == "yaml.load" && !args.contains("SafeLoader")) {
-            findings.push(make_finding("python-unsafe-deserialization", Some(rel_path), Some(call_line), Some(resolved.clone())));
-        }
+        state.classify_call(raw_name, &resolved, args, call_line);
 
-        if !named_python
-            && (resolved == "open"
-                || resolved == "builtins.open"
-                || resolved == "io.open"
-                || resolved.ends_with(".read_text")
-                || resolved.ends_with(".read_bytes"))
-            && SENSITIVE_PATH_RE.is_match(args)
+        // Resolve chained dynamic imports like `__import__('os').system('id')` or `importlib.import_module('subprocess').run(...)`.
+        if matches!(resolved.as_str(), "__import__" | "builtins.__import__" | "importlib.import_module")
+            && let Some(mod_name) = python_first_arg_literal_value(args)
         {
-            has_sensitive_read = true;
-            sensitive_line.get_or_insert(call_line);
-        }
-
-        if python_is_network_sink(&resolved) && (named_python || resolved != "socket.socket") {
-            has_network_sink = true;
-            network_line.get_or_insert(call_line);
-        } else if resolved == "socket.socket" {
-            env_network_hint_line.get_or_insert(call_line);
-        } else if let Some((var, method)) = raw_name.split_once('.')
-            && let Some(ctor) = client_handles.get(var)
-            && let Some(methods) = python_client_ctor_methods(ctor)
-            && methods.contains(&method)
-        {
-            has_network_sink = true;
-            network_line.get_or_insert(call_line);
-        }
-
-        if resolved == "os.dup2" {
-            reverse_parts.insert("dup2");
-            reverse_line.get_or_insert(call_line);
-        } else if resolved == "socket.socket" || resolved == "socket.create_connection" {
-            reverse_parts.insert("socket");
-        } else if resolved.starts_with("subprocess.") || resolved == "os.system" || resolved == "os.popen" {
-            reverse_parts.insert("subprocess");
+            let close_paren = open_paren + 1 + args.len();
+            if code.as_bytes().get(close_paren) == Some(&b')') {
+                let after = &code[close_paren + 1..];
+                if let Some(chain_cap) = PY_CHAINED_ATTR_CALL_RE.captures(after)
+                    && let Some(attr_m) = chain_cap.get(1)
+                    && let Some(chain_full) = chain_cap.get(0)
+                {
+                    let chained_resolved = format!("{mod_name}.{}", attr_m.as_str());
+                    let chain_open_paren = close_paren + 1 + chain_full.end() - 1;
+                    let chain_args = extract_call_args(&code, chain_open_paren);
+                    state.classify_call(attr_m.as_str(), &chained_resolved, chain_args, call_line);
+                } else if mod_name == "os" && after.trim_start().starts_with(".environ") {
+                    state.has_env_dump = true;
+                    state.env_line.get_or_insert(call_line);
+                }
+            }
         }
     }
 
-    if reverse_parts.contains("dup2") && reverse_parts.contains("socket") && reverse_parts.contains("subprocess") {
-        findings.push(make_finding("python-reverse-shell", Some(rel_path), reverse_line, Some("socket + dup2 + subprocess".to_owned())));
+    if state.reverse_parts.contains("dup2") && state.reverse_parts.contains("socket") && state.reverse_parts.contains("subprocess") {
+        state.findings.push(make_finding("python-reverse-shell", Some(rel_path), state.reverse_line, Some("socket + dup2 + subprocess".to_owned())));
     }
-    if has_sensitive_read && has_network_sink {
-        findings.push(make_finding(
+    if state.has_sensitive_read && state.has_network_sink {
+        state.findings.push(make_finding(
             "python-sensitive-exfil",
             Some(rel_path),
-            sensitive_line.or(network_line),
+            state.sensitive_line.or(state.network_line),
             Some("sensitive read + network sink".to_owned()),
         ));
-    } else if has_sensitive_read {
-        findings.push(make_finding("python-sensitive-path-read", Some(rel_path), sensitive_line, Some("sensitive path read".to_owned())));
+    } else if state.has_sensitive_read {
+        state.findings.push(make_finding("python-sensitive-path-read", Some(rel_path), state.sensitive_line, Some("sensitive path read".to_owned())));
     }
-    if has_env_dump && (has_network_sink || env_network_hint_line.is_some()) {
-        findings.push(make_finding(
+    if state.has_env_dump && (state.has_network_sink || state.env_network_hint_line.is_some()) {
+        state.findings.push(make_finding(
             "python-env-dump-exfil",
             Some(rel_path),
-            env_line.or(network_line).or(env_network_hint_line),
+            state.env_line.or(state.network_line).or(state.env_network_hint_line),
             Some("environment dump + network sink".to_owned()),
         ));
     }
-    findings
+    state.findings
 }
 
-/// Strips `//` line comments and `/* ... */` block comments from JS/ESM while preserving newlines and UTF-8 strings.
+// WHY: Bounds nested template interpolation (`${...}`) stack depth against crafted deeply nested inputs.
+const MAX_JS_TEMPLATE_DEPTH: usize = 64;
+// WHY: Bounds parenthesized control-flow lookback (`if (...) /re/`) stack depth.
+const MAX_JS_PAREN_DEPTH: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsLexMode {
+    Code,
+    SingleQuote,
+    DoubleQuote,
+    TemplateText,
+}
+
+fn js_keyword_allows_regex(ident: &str) -> bool {
+    matches!(ident, "return" | "case" | "throw" | "in" | "instanceof" | "typeof" | "void" | "delete" | "new" | "of" | "yield" | "await" | "do" | "else")
+}
+
+/// Strips `//` line comments and `/* ... */` block comments from JS/ESM while preserving newlines,
+/// UTF-8 strings, regex literals (`/…/` with `[…]` character classes), and nested template literal
+/// `${ … }` expressions. Fails closed on unclosed `/*` or excessive nesting depth by preserving
+/// remaining source text instead of swallowing code.
 fn strip_js_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    let mut mode = JsLexMode::Code;
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut paren_regex_after: Vec<bool> = Vec::new();
+    let mut regex_allowed = true;
+    let mut last_ident = String::new();
+    let mut no_block_comment_close = false;
+
     while i < bytes.len() {
         let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                i += 1;
-                if let Some(next_ch) = text[i..].chars().next() {
-                    out.push(next_ch);
-                    i += next_ch.len_utf8();
+        match mode {
+            JsLexMode::SingleQuote | JsLexMode::DoubleQuote => {
+                let close = if mode == JsLexMode::SingleQuote { b'\'' } else { b'"' };
+                if b == b'\\' && i + 1 < bytes.len() {
+                    out.push('\\');
+                    i += 1;
+                    if let Some(next_ch) = text[i..].chars().next() {
+                        out.push(next_ch);
+                        i += next_ch.len_utf8();
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if b == q {
-                quote = None;
-                out.push(b as char);
-                i += 1;
-                continue;
-            }
-            let ch = text[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
+                if b == close || b == b'\n' {
+                    mode = JsLexMode::Code;
+                    regex_allowed = b == b'\n';
+                    last_ident.clear();
+                    out.push(b as char);
+                    i += 1;
+                    continue;
                 }
-                i += 1;
+                let ch = text[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
             }
-            i = (i + 2).min(bytes.len());
-            continue;
+            JsLexMode::TemplateText => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    out.push('\\');
+                    i += 1;
+                    if let Some(next_ch) = text[i..].chars().next() {
+                        out.push(next_ch);
+                        i += next_ch.len_utf8();
+                    }
+                    continue;
+                }
+                if b == b'`' {
+                    mode = JsLexMode::Code;
+                    regex_allowed = false;
+                    last_ident.clear();
+                    out.push('`');
+                    i += 1;
+                    continue;
+                }
+                if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    if template_braces.len() >= MAX_JS_TEMPLATE_DEPTH {
+                        // Fail-closed: stop stripping comments if template nesting exceeds bound.
+                        out.push_str(&text[i..]);
+                        return out;
+                    }
+                    template_braces.push(0);
+                    mode = JsLexMode::Code;
+                    regex_allowed = true;
+                    last_ident.clear();
+                    out.push_str("${");
+                    i += 2;
+                    continue;
+                }
+                let ch = text[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            JsLexMode::Code => {
+                if b.is_ascii_whitespace() {
+                    out.push(b as char);
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' {
+                    mode = JsLexMode::SingleQuote;
+                    last_ident.clear();
+                    out.push('\'');
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    mode = JsLexMode::DoubleQuote;
+                    last_ident.clear();
+                    out.push('"');
+                    i += 1;
+                    continue;
+                }
+                if b == b'`' {
+                    mode = JsLexMode::TemplateText;
+                    last_ident.clear();
+                    out.push('`');
+                    i += 1;
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    if !no_block_comment_close {
+                        if let Some(rel_end) = text[i + 2..].find("*/") {
+                            for &cb in &bytes[i + 2..i + 2 + rel_end] {
+                                if cb == b'\n' {
+                                    out.push('\n');
+                                }
+                            }
+                            i = i + 2 + rel_end + 2;
+                            continue;
+                        }
+                        no_block_comment_close = true;
+                    }
+                    // Fail-closed: an unclosed `/*` is never allowed to swallow the rest of the file.
+                    out.push_str("/*");
+                    i += 2;
+                    continue;
+                }
+                if b == b'/' {
+                    out.push('/');
+                    i += 1;
+                    if regex_allowed {
+                        let mut in_class = false;
+                        while i < bytes.len() {
+                            let rb = bytes[i];
+                            if rb == b'\\' && i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r') {
+                                out.push('\\');
+                                i += 1;
+                                if let Some(next_ch) = text[i..].chars().next() {
+                                    out.push(next_ch);
+                                    i += next_ch.len_utf8();
+                                }
+                                continue;
+                            }
+                            if matches!(rb, b'\n' | b'\r') {
+                                break;
+                            }
+                            if rb == b'[' && !in_class {
+                                in_class = true;
+                            } else if rb == b']' && in_class {
+                                in_class = false;
+                            } else if rb == b'/' && !in_class {
+                                out.push('/');
+                                i += 1;
+                                break;
+                            }
+                            let ch = text[i..].chars().next().unwrap_or('\0');
+                            out.push(ch);
+                            i += ch.len_utf8();
+                        }
+                        regex_allowed = false;
+                    } else {
+                        regex_allowed = true;
+                    }
+                    last_ident.clear();
+                    continue;
+                }
+                if b == b'{' {
+                    if let Some(depth) = template_braces.last_mut() {
+                        *depth += 1;
+                    }
+                    regex_allowed = true;
+                    last_ident.clear();
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                if b == b'}' {
+                    last_ident.clear();
+                    out.push('}');
+                    i += 1;
+                    if template_braces.last() == Some(&0) {
+                        template_braces.pop();
+                        mode = JsLexMode::TemplateText;
+                    } else {
+                        if let Some(depth) = template_braces.last_mut() {
+                            *depth -= 1;
+                        }
+                        regex_allowed = true;
+                    }
+                    continue;
+                }
+                if b == b'(' {
+                    let allow_after = matches!(last_ident.as_str(), "if" | "while" | "for" | "with");
+                    if paren_regex_after.len() < MAX_JS_PAREN_DEPTH {
+                        paren_regex_after.push(allow_after);
+                    }
+                    regex_allowed = true;
+                    last_ident.clear();
+                    out.push('(');
+                    i += 1;
+                    continue;
+                }
+                if b == b')' {
+                    regex_allowed = paren_regex_after.pop().unwrap_or(false);
+                    last_ident.clear();
+                    out.push(')');
+                    i += 1;
+                    continue;
+                }
+                if b == b'[' {
+                    regex_allowed = true;
+                    last_ident.clear();
+                    out.push('[');
+                    i += 1;
+                    continue;
+                }
+                if b == b']' {
+                    regex_allowed = false;
+                    last_ident.clear();
+                    out.push(']');
+                    i += 1;
+                    continue;
+                }
+                if (b == b'+' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1] == b {
+                    out.push(b as char);
+                    out.push(b as char);
+                    i += 2;
+                    regex_allowed = false;
+                    last_ident.clear();
+                    continue;
+                }
+                if matches!(b, b',' | b';' | b':' | b'?' | b'=' | b'!' | b'&' | b'|' | b'^' | b'~' | b'+' | b'-' | b'*' | b'%' | b'<' | b'>') {
+                    regex_allowed = true;
+                    last_ident.clear();
+                    out.push(b as char);
+                    i += 1;
+                    continue;
+                }
+                if b == b'.' {
+                    regex_allowed = false;
+                    last_ident.clear();
+                    out.push('.');
+                    i += 1;
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                        i += 1;
+                    }
+                    let ident = &text[start..i];
+                    out.push_str(ident);
+                    regex_allowed = js_keyword_allows_regex(ident);
+                    last_ident.clear();
+                    last_ident.push_str(ident);
+                    continue;
+                }
+                let ch = text[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+                regex_allowed = false;
+                last_ident.clear();
+            }
         }
-        // Preserve multi-byte UTF-8 sequences faithfully by advancing one char at a time.
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
@@ -902,29 +1287,224 @@ fn env_is_bare_dump(after_env: &str) -> bool {
     true
 }
 
-fn scan_shell(rel_path: &str, text: &str) -> Vec<SecurityFinding> {
+struct FencedShellBlock {
+    /// 1-based line number in the source Markdown where `body` begins.
+    start_line: usize,
+    body: String,
+}
+
+/// Extracts fenced shell code blocks (`sh`, `bash`, `zsh`, `shell`) following CommonMark §4.5:
+/// matching fence character (`` ` `` vs `~`), closing length `>=` opening length, closing line
+/// containing only optional trailing spaces/tabs, and unclosed fences extending to EOF.
+fn extract_fenced_shell_blocks(markdown: &str) -> Vec<FencedShellBlock> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(u8, usize, bool, usize, Vec<&str>)> = None;
+
+    for (idx, raw_line) in markdown.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+
+        if let Some((fence_byte, fence_len, is_shell, start_line, ref mut body_lines)) = open {
+            if indent <= 3 {
+                let rest = &line[indent..];
+                let run = rest.bytes().take_while(|&b| b == fence_byte).count();
+                if run >= fence_len && rest[run..].bytes().all(|b| b == b' ' || b == b'\t') {
+                    if is_shell {
+                        blocks.push(FencedShellBlock { start_line, body: body_lines.join("\n") });
+                    }
+                    open = None;
+                    continue;
+                }
+            }
+            if is_shell {
+                body_lines.push(line);
+            }
+            continue;
+        }
+
+        if indent <= 3 {
+            let rest = &line[indent..];
+            let fence_byte = match rest.as_bytes().first().copied() {
+                Some(b'`') if rest.starts_with("```") => Some(b'`'),
+                Some(b'~') if rest.starts_with("~~~") => Some(b'~'),
+                _ => None,
+            };
+            if let Some(fb) = fence_byte {
+                let run = rest.bytes().take_while(|&b| b == fb).count();
+                let info = &rest[run..];
+                // CommonMark §4.5: backtick info strings cannot contain backticks (excludes inline ```code```).
+                if fb == b'`' && info.contains('`') {
+                    continue;
+                }
+                let lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                let is_shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell");
+                open = Some((fb, run, is_shell, line_no + 1, Vec::new()));
+            }
+        }
+    }
+
+    if let Some((_, _, true, start_line, body_lines)) = open {
+        blocks.push(FencedShellBlock { start_line, body: body_lines.join("\n") });
+    }
+    blocks
+}
+
+fn scan_markdown_shell(rel_path: &str, text: &str) -> Vec<SecurityFinding> {
     let mut findings = Vec::new();
+    let block_codes: Vec<(usize, String)> = extract_fenced_shell_blocks(text).into_iter().map(|b| (b.start_line, shell_code_only(&b.body))).collect();
+
+    // 1. Reverse shell: scan every match inside every fenced shell block's executable code before prose fallback.
+    let mut found_fenced_reverse = false;
+    for (start_line, code) in &block_codes {
+        for m in SHELL_REVERSE_RE.find_iter(code) {
+            let line = start_line + line_number(code, m.start()) - 1;
+            findings.push(make_finding("shell-reverse-shell", Some(rel_path), Some(line), Some(m.as_str().to_owned())));
+            found_fenced_reverse = true;
+        }
+    }
+    if !found_fenced_reverse && let Some(m) = SHELL_REVERSE_RE.find(text) {
+        findings.push(make_finding_with_severity(
+            "shell-reverse-shell",
+            Some(rel_path),
+            Some(line_number(text, m.start())),
+            Some(m.as_str().to_owned()),
+            FindingSeverity::High,
+        ));
+    }
+
+    // 2. Reverse shell heuristic (High).
+    let fenced_heuristic = block_codes
+        .iter()
+        .find_map(|(start_line, code)| SHELL_REVERSE_HEURISTIC_RE.find(code).map(|m| (start_line + line_number(code, m.start()) - 1, m.as_str().to_owned())));
+    if let Some((line, ev)) = fenced_heuristic {
+        findings.push(make_finding("shell-reverse-shell-heuristic", Some(rel_path), Some(line), Some(ev)));
+    } else if let Some(m) = SHELL_REVERSE_HEURISTIC_RE.find(text) {
+        findings.push(make_finding("shell-reverse-shell-heuristic", Some(rel_path), Some(line_number(text, m.start())), Some(m.as_str().to_owned())));
+    }
+
+    // 3. Sensitive file exfiltration: require fenced executable sensitive path + fenced executable transfer for Critical.
+    let fenced_has_transfer = block_codes.iter().any(|(_, code)| SHELL_TRANSFER_RE.is_match(code));
+    let mut found_fenced_exfil = false;
+    if fenced_has_transfer {
+        for (start_line, code) in &block_codes {
+            for m in SHELL_SENSITIVE_FILES_RE.find_iter(code) {
+                let line = start_line + line_number(code, m.start()) - 1;
+                findings.push(make_finding("shell-sensitive-exfil", Some(rel_path), Some(line), Some("/etc".to_owned())));
+                found_fenced_exfil = true;
+            }
+        }
+    }
+    if !found_fenced_exfil
+        && let Some(m) = SHELL_SENSITIVE_FILES_RE.find(text)
+        && SHELL_TRANSFER_RE.is_match(text)
+    {
+        findings.push(make_finding_with_severity(
+            "shell-sensitive-exfil",
+            Some(rel_path),
+            Some(line_number(text, m.start())),
+            Some("/etc".to_owned()),
+            FindingSeverity::High,
+        ));
+    }
+
+    // 4. Download-pipe-to-shell (High): check each fenced shell block independently so prose heredocs cannot blank blocks.
+    let mut found_curl_pipe = false;
+    'pipe: for (start_line, code) in &block_codes {
+        for m in SHELL_DOWNLOAD_PIPE_RE.find_iter(code) {
+            if pipe_target_launches_shell(&code[m.end()..]) {
+                let line = start_line + line_number(code, m.start()) - 1;
+                findings.push(make_finding("shell-curl-pipe-shell", Some(rel_path), Some(line), Some(m.as_str().to_owned())));
+                found_curl_pipe = true;
+                break 'pipe;
+            }
+        }
+    }
+    if !found_curl_pipe {
+        for m in SHELL_DOWNLOAD_PIPE_RE.find_iter(text) {
+            if pipe_target_launches_shell(&text[m.end()..]) {
+                findings.push(make_finding("shell-curl-pipe-shell", Some(rel_path), Some(line_number(text, m.start())), Some(m.as_str().to_owned())));
+                break;
+            }
+        }
+    }
+
+    // 5. Destructive command (High).
+    let fenced_destructive = block_codes.iter().find_map(|(start_line, code)| {
+        if let Some(m) = DESTRUCTIVE_RM_RE.find(code) {
+            Some((start_line + line_number(code, m.start()) - 1, m.as_str().to_owned()))
+        } else if let Some((offset, ev)) = find_fork_bomb(code) {
+            Some((start_line + line_number(code, offset) - 1, ev))
+        } else {
+            DESTRUCTIVE_DD_RE.find(code).map(|m| (start_line + line_number(code, m.start()) - 1, m.as_str().to_owned()))
+        }
+    });
+    if let Some((line, ev)) = fenced_destructive {
+        findings.push(make_finding("shell-destructive-command", Some(rel_path), Some(line), Some(ev)));
+    } else if let Some(m) = DESTRUCTIVE_RM_RE.find(text) {
+        findings.push(make_finding("shell-destructive-command", Some(rel_path), Some(line_number(text, m.start())), Some(m.as_str().to_owned())));
+    } else if let Some((offset, ev)) = find_fork_bomb(text) {
+        findings.push(make_finding("shell-destructive-command", Some(rel_path), Some(line_number(text, offset)), Some(ev)));
+    } else if let Some(m) = DESTRUCTIVE_DD_RE.find(text) {
+        findings.push(make_finding("shell-destructive-command", Some(rel_path), Some(line_number(text, m.start())), Some(m.as_str().to_owned())));
+    }
+
+    // 6. Bulk env dump (Medium).
+    'env: for (start_line, code) in &block_codes {
+        for cap in SHELL_ENV_DUMP_RE.captures_iter(code) {
+            let Some(cmd) = cap.name("cmd") else { continue };
+            let cmd_str = cmd.as_str();
+            if cmd_str != "printenv" && !cmd_str.starts_with("export") && !env_is_bare_dump(&code[cmd.end()..]) {
+                continue;
+            }
+            let line = start_line + line_number(code, cmd.start()) - 1;
+            findings.push(make_finding("shell-env-dump", Some(rel_path), Some(line), Some(cmd_str.to_owned())));
+            break 'env;
+        }
+    }
+
+    findings
+}
+
+fn scan_shell(rel_path: &str, text: &str) -> Vec<SecurityFinding> {
     let is_shell = is_shell_path(rel_path, text);
+    if !is_shell && posix_suffix_lower(rel_path) == ".md" {
+        return scan_markdown_shell(rel_path, text);
+    }
+
+    let mut findings = Vec::new();
     let code = shell_code_only(text);
 
-    if let Some(m) = SHELL_REVERSE_RE.find(text) {
-        let mut finding = make_finding("shell-reverse-shell", Some(rel_path), Some(line_number(text, m.start())), Some(m.as_str().to_owned()));
-        if !is_shell && !SHELL_REVERSE_RE.is_match(&code) {
-            finding.severity = FindingSeverity::High;
-        }
-        findings.push(finding);
+    if let Some(m) = SHELL_REVERSE_RE.find(&code) {
+        findings.push(make_finding("shell-reverse-shell", Some(rel_path), Some(line_number(&code, m.start())), Some(m.as_str().to_owned())));
+    } else if let Some(m) = SHELL_REVERSE_RE.find(text) {
+        let severity = if is_shell { FindingSeverity::Critical } else { FindingSeverity::High };
+        findings.push(make_finding_with_severity(
+            "shell-reverse-shell",
+            Some(rel_path),
+            Some(line_number(text, m.start())),
+            Some(m.as_str().to_owned()),
+            severity,
+        ));
     }
     if let Some(m) = SHELL_REVERSE_HEURISTIC_RE.find(text) {
         findings.push(make_finding("shell-reverse-shell-heuristic", Some(rel_path), Some(line_number(text, m.start())), Some(m.as_str().to_owned())));
     }
-    if let Some(m) = SHELL_SENSITIVE_FILES_RE.find(text)
+    if let Some(m) = SHELL_SENSITIVE_FILES_RE.find(&code)
+        && SHELL_TRANSFER_RE.is_match(&code)
+    {
+        findings.push(make_finding("shell-sensitive-exfil", Some(rel_path), Some(line_number(&code, m.start())), Some("/etc".to_owned())));
+    } else if let Some(m) = SHELL_SENSITIVE_FILES_RE.find(text)
         && SHELL_TRANSFER_RE.is_match(text)
     {
-        let mut finding = make_finding("shell-sensitive-exfil", Some(rel_path), Some(line_number(text, m.start())), Some("/etc".to_owned()));
-        if !is_shell && !(SHELL_SENSITIVE_FILES_RE.is_match(&code) && SHELL_TRANSFER_RE.is_match(&code)) {
-            finding.severity = FindingSeverity::High;
-        }
-        findings.push(finding);
+        let severity = if is_shell { FindingSeverity::Critical } else { FindingSeverity::High };
+        findings.push(make_finding_with_severity(
+            "shell-sensitive-exfil",
+            Some(rel_path),
+            Some(line_number(text, m.start())),
+            Some("/etc".to_owned()),
+            severity,
+        ));
     }
     for m in SHELL_DOWNLOAD_PIPE_RE.find_iter(&code) {
         if pipe_target_launches_shell(&code[m.end()..]) {
@@ -950,40 +1530,7 @@ fn scan_shell(rel_path: &str, text: &str) -> Vec<SecurityFinding> {
         break;
     }
 
-    // Downgrade uncorroborated prose criticals in Markdown/docs so doc mentions don't falsely hard-block.
-    if !is_shell && posix_suffix_lower(rel_path) == ".md" {
-        for finding in &mut findings {
-            if finding.severity == FindingSeverity::Critical && !in_fenced_shell_block(text, finding.line.unwrap_or(1)) {
-                finding.severity = FindingSeverity::High;
-            }
-        }
-    }
-
     findings
-}
-
-fn in_fenced_shell_block(markdown: &str, target_line: usize) -> bool {
-    let mut in_shell = false;
-    let mut in_fence = false;
-    for (idx, line) in markdown.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            if in_fence {
-                in_fence = false;
-                in_shell = false;
-            } else {
-                in_fence = true;
-                let lang = trimmed.trim_start_matches(['`', '~']).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                in_shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell");
-            }
-            continue;
-        }
-        if line_no == target_line {
-            return in_shell;
-        }
-    }
-    false
 }
 
 fn http_host(raw_url: &str) -> Option<String> {

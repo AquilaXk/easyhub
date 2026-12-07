@@ -363,9 +363,13 @@ fn single_call_firsts(calls: &[ToolCall]) -> Vec<Option<String>> {
         .collect()
 }
 
+fn is_agent_spawn_call(call: &ToolCall) -> bool {
+    call.name == "agent" && call.arguments.get("type").and_then(|v| v.as_str()) == Some("spawn")
+}
+
 /// Validates `depends_on` edges across all `agent` spawn calls in one assistant turn.
 /// Any cycle, self-dependency, unknown key, duplicate key, or malformed `depends_on` field fails closed
-/// for the `agent` spawn calls in that batch so invalid dependency graphs never launch.
+/// for all `agent` spawn calls in that batch so invalid dependency graphs never launch.
 fn validate_agent_batch_dag(calls: &[ToolCall]) -> HashMap<usize, String> {
     let mut spawn_indices = Vec::new();
     let mut nodes = Vec::new();
@@ -373,13 +377,10 @@ fn validate_agent_batch_dag(calls: &[ToolCall]) -> HashMap<usize, String> {
     let mut type_errors = HashMap::new();
 
     for (idx, call) in calls.iter().enumerate() {
-        if call.name != "agent" {
+        if !is_agent_spawn_call(call) {
             continue;
         }
-        let op = call.arguments.get("op").and_then(|v| v.as_str()).unwrap_or("spawn");
-        if op != "spawn" {
-            continue;
-        }
+        spawn_indices.push(idx);
         let key = call.arguments.get("tag").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(call.id.as_str()).to_owned();
         let deps = match call.arguments.get("depends_on") {
             None | Some(serde_json::Value::Null) => Vec::new(),
@@ -396,33 +397,38 @@ fn validate_agent_batch_dag(calls: &[ToolCall]) -> HashMap<usize, String> {
                 }
                 if bad {
                     type_errors.insert(idx, "[agent-batch-dag] depends_on entries must be non-empty task/tag key strings.".to_owned());
-                    continue;
+                    Vec::new()
+                } else {
+                    if !parsed.is_empty() {
+                        has_any_deps = true;
+                    }
+                    parsed
                 }
-                if !parsed.is_empty() {
-                    has_any_deps = true;
-                }
-                parsed
             }
             Some(_) => {
                 type_errors.insert(idx, "[agent-batch-dag] depends_on must be an array of task/tag keys.".to_owned());
-                continue;
+                Vec::new()
             }
         };
-        spawn_indices.push(idx);
         nodes.push(easyhub_tools::orch::dag::DagNode { key, depends_on: deps });
     }
 
-    if !type_errors.is_empty() {
-        return type_errors;
-    }
-    if !has_any_deps {
+    let dag_error =
+        if has_any_deps { easyhub_tools::orch::dag::resolve_dependency_waves(&nodes).err().map(|err| format!("[agent-batch-dag] {err}")) } else { None };
+    if type_errors.is_empty() && dag_error.is_none() {
         return HashMap::new();
     }
-    if let Err(err) = easyhub_tools::orch::dag::resolve_dependency_waves(&nodes) {
-        let message = format!("[agent-batch-dag] {err}");
-        return spawn_indices.into_iter().map(|idx| (idx, message.clone())).collect();
+    let mut errors = HashMap::with_capacity(spawn_indices.len());
+    for idx in spawn_indices {
+        let message = match (type_errors.remove(&idx), &dag_error) {
+            (Some(te), Some(de)) => format!("{te}; {de}"),
+            (Some(te), None) => te,
+            (None, Some(de)) => de.clone(),
+            (None, None) => "[agent-batch-dag] sibling agent spawn in this batch has invalid depends_on; batch rejected fail-closed.".to_owned(),
+        };
+        errors.insert(idx, message);
     }
-    HashMap::new()
+    errors
 }
 
 /// A step's calls as the batch judges them, from its first call: the execution view ([`Run::execution_view`]) with each
@@ -442,6 +448,10 @@ pub(crate) struct StepCalls {
 impl StepCalls {
     pub(crate) fn projected_name(&self, i: usize) -> Option<&str> {
         self.calls.get(i).map(|call| call.name.as_str())
+    }
+
+    pub(crate) fn is_agent_spawn(&self, i: usize) -> bool {
+        self.calls.get(i).is_some_and(is_agent_spawn_call)
     }
 }
 
@@ -611,6 +621,7 @@ impl Run {
             || is_user_interaction(&call.name)
             || step.user_interaction.is_some()
             || step.agent_dag_errors.contains_key(&k)
+            || (decided.runs.is_empty() && is_agent_spawn_call(call))
             || self.eager_started.iter().any(|e| e.id == call.id)
             || decided.of(k) == Some(false)
             || step.dups.contains_key(&k)

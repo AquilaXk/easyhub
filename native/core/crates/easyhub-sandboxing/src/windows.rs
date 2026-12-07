@@ -48,6 +48,11 @@ pub struct WindowsSandboxPolicy {
     pub job_limits: WindowsJobLimits,
 }
 
+fn has_windows_drive_root(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn validate_windows_path(path: &Path) -> Result<PathBuf, SandboxError> {
     let text = path.to_str().ok_or_else(|| SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox path is not valid UTF-8" })?;
     if text.is_empty() || text.chars().any(|c| c == '\0' || c.is_control()) {
@@ -56,23 +61,20 @@ fn validate_windows_path(path: &Path) -> Result<PathBuf, SandboxError> {
     if text.split(['\\', '/']).any(|seg| seg == "..") {
         return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox paths must not contain parent traversal (..)" });
     }
-    // Reject NTFS alternate data stream colons beyond an optional leading drive letter (`C:\...`).
-    let after_drive = text.get(2..).filter(|_| text.as_bytes().get(1) == Some(&b':') && text.as_bytes()[0].is_ascii_alphabetic()).unwrap_or(text);
-    if after_drive.contains(':') {
-        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox path contains disallowed colon (NTFS ADS)" });
+    if !has_windows_drive_root(text) {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox paths must start with a drive root (e.g. C:\\...)" });
     }
-    let looks_absolute = path.is_absolute()
-        || (text.len() >= 3 && text.as_bytes()[0].is_ascii_alphabetic() && text.as_bytes()[1] == b':' && matches!(text.as_bytes()[2], b'\\' | b'/'));
-    if !looks_absolute {
-        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox paths must be absolute" });
+    // Reject NTFS alternate data stream colons beyond the leading drive letter (`C:\...`).
+    if text[2..].contains(':') {
+        return Err(SandboxError::InvalidProfilePath { path: path.to_path_buf(), reason: "Windows sandbox path contains disallowed colon (NTFS ADS)" });
     }
     Ok(path.to_path_buf())
 }
 
 fn is_windows_root(path: &Path) -> bool {
     let Some(text) = path.to_str() else { return false };
-    let trimmed = text.trim_end_matches(['\\', '/']);
-    trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':')
+    let rest = if has_windows_drive_root(text) { &text[3..] } else { text };
+    rest.split(['\\', '/']).all(|seg| seg.is_empty() || seg == ".")
 }
 
 /// Builds a Windows AppContainer + Job Object policy for `WorkspaceOnly` confinement.

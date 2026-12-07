@@ -230,6 +230,12 @@ fn check_security_scan<P: ReadProof>(proof: &P, skill_dir: &str, errors: &mut Ve
                 };
                 errors.push(format!("Security scan blocked [{}] at {}: {}", finding.rule_id, location, finding.message));
             }
+            for scanner_error in &scan.scanner_errors {
+                errors.push(format!("Security scan error (fail-closed): {scanner_error}"));
+            }
+            if scan.blocking_findings().is_empty() && scan.scanner_errors.is_empty() {
+                errors.push("Security scan blocked skill.".to_owned());
+            }
         }
         Ok(_) => {}
         Err(error) => {
@@ -383,6 +389,40 @@ mod tests {
         let result = validate_skill_directory(&Unlaned, Some(&dir));
         assert!(!result.ok);
         assert!(result.errors.iter().any(|e| e.contains("mjs-dynamic-exec")), "expected mjs-dynamic-exec error, got {:?}", result.errors);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_skill_fails_closed_when_skillscan_encounters_io_scanner_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, dir) = skill(
+            "unreadable-script",
+            &[
+                ("SKILL.md", &document(&["name: unreadable-script", "description: Test.", "when_to_use: Test."], &["# Body", "Do it."])),
+                ("scripts/secret.mjs", "export const ok = 1;\n"),
+            ],
+        );
+        let target = Path::new(&dir).join("scripts/secret.mjs");
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = easyhub_fsio::set_permissions(&Unlaned, &self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        easyhub_fsio::set_permissions(&Unlaned, &target, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let _guard = RestorePerms(target.clone());
+        // Root users bypass 0o000 permissions; only assert when the OS actually denies read access.
+        if easyhub_fsio::File::open(&Unlaned, &target).is_ok() {
+            return;
+        }
+        let result = validate_skill_directory(&Unlaned, Some(&dir));
+        assert!(!result.ok, "unreadable skill file must fail validation fail-closed");
+        assert!(
+            result.errors.iter().any(|e| e.contains("Security scan error (fail-closed)")),
+            "expected fail-closed scanner error message, got {:?}",
+            result.errors
+        );
     }
 
     #[test]

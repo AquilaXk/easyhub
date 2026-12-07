@@ -3013,11 +3013,19 @@ impl Run {
             if call.name == "shell"
                 && let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
             {
-                // WHY: Bounds stored shell output per recorded command to avoid retaining large transcripts in memory.
+                // WHY: Bounds stored shell output per recorded command while preserving both leading headers and trailing test summaries.
                 const MAX_RECORDED_CMD_OUTPUT_BYTES: usize = 64 * 1024;
+                const TRUNCATION_MARKER: &str = "\n...[truncated]...\n";
+                const RECORDED_CMD_HEAD_BYTES: usize = (MAX_RECORDED_CMD_OUTPUT_BYTES - TRUNCATION_MARKER.len()) / 2;
+                const RECORDED_CMD_TAIL_BYTES: usize = MAX_RECORDED_CMD_OUTPUT_BYTES - TRUNCATION_MARKER.len() - RECORDED_CMD_HEAD_BYTES;
                 let bounded_output = if output_text.len() > MAX_RECORDED_CMD_OUTPUT_BYTES {
-                    let end = output_text.floor_char_boundary(MAX_RECORDED_CMD_OUTPUT_BYTES);
-                    output_text[..end].to_owned()
+                    let head_end = output_text.floor_char_boundary(RECORDED_CMD_HEAD_BYTES);
+                    let tail_start = output_text.ceil_char_boundary(output_text.len().saturating_sub(RECORDED_CMD_TAIL_BYTES));
+                    let mut combined = String::with_capacity(head_end + TRUNCATION_MARKER.len() + (output_text.len() - tail_start));
+                    combined.push_str(&output_text[..head_end]);
+                    combined.push_str(TRUNCATION_MARKER);
+                    combined.push_str(&output_text[tail_start..]);
+                    combined
                 } else {
                     output_text
                 };

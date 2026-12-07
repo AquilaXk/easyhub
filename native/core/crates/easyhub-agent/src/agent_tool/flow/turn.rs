@@ -25,10 +25,12 @@ use super::reconcile::TerminalHook;
 use super::reconcile::reconcile_cancelled;
 use super::reconcile::reconcile_failed;
 use super::reconcile::reconcile_finally;
+use super::reconcile::reconcile_terminal_result;
 use super::reconcile::reconcile_watchdog_partial;
 use super::result::WorkerResult;
 use super::result::completion_value;
 use super::result::completion_value_with_verification;
+use super::result::naming_still_running;
 use super::result::turn_partial_handoff;
 use super::review::TurnReview;
 use super::seams::SubagentEvents;
@@ -199,6 +201,7 @@ impl TurnRunner {
                 notify_context: context.clone(),
                 sessions: self.sessions.clone(),
                 session_id: plan.session_id.clone(),
+                defer_reconcile: !plan.acceptance_criteria.is_empty(),
             });
             Arc::new(move |terminal: &super::seams::TurnResult| hook.call(terminal)) as Arc<dyn Fn(&super::seams::TurnResult) + Send + Sync>
         });
@@ -259,17 +262,23 @@ impl TurnRunner {
                     *status = FinalStatus::Cancelled;
                     return Ok(value);
                 }
-                if let Some(job) = job
-                    && (!result.receipts.is_empty() || acceptance.is_some())
-                    && value.error.is_none()
-                {
-                    job.set_terminal_value(value.clone());
+                if let Some(job) = job {
+                    if !plan.acceptance_criteria.is_empty() {
+                        let board_value = naming_still_running(value.clone(), &self.sessions.running_tasks(&plan.session_id));
+                        job.set_terminal_value(board_value.clone());
+                        self.early.notify(job, &board_value, context);
+                        reconcile_terminal_result(job, &board_value);
+                    } else if !result.receipts.is_empty() && value.error.is_none() {
+                        job.set_terminal_value(value.clone());
+                    }
                 }
                 // An abnormal-empty finish is thrown, so the failure path below (and the finally
                 // reconcile, as `failed`) render the accurate reason.
                 let Some(error) = value.error.clone() else { return Ok(value) };
                 *status = FinalStatus::Error;
-                if let Some(job) = job {
+                if let Some(job) = job
+                    && plan.acceptance_criteria.is_empty()
+                {
                     job.set_terminal_value(value);
                 }
                 TurnError::new(error)

@@ -272,6 +272,9 @@ pub struct TerminalHook {
     /// The worker's session: the report names the tasks it started that still run.
     pub sessions: Arc<dyn TurnSessions>,
     pub session_id: String,
+    /// When `true` (acceptance criteria must be evaluated after `run_turn` returns), defer early
+    /// preview and board reconciliation so the single terminal board write carries acceptance verdicts.
+    pub defer_reconcile: bool,
 }
 
 impl TerminalHook {
@@ -289,7 +292,8 @@ impl TerminalHook {
         let value = naming_still_running(value, &self.sessions.running_tasks(&self.session_id));
         self.job.set_terminal_value(value.clone());
         // A cancelled job reports once, as `cancelled`, when its turn settles.
-        if self.job.is_cancelled() {
+        // A job with acceptance criteria defers finalization until `check_acceptance` completes.
+        if self.job.is_cancelled() || self.defer_reconcile {
             return;
         }
         self.early.notify(&self.job, &value, &self.notify_context);

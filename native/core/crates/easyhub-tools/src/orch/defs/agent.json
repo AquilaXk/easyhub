@@ -109,7 +109,7 @@
           "type": "string"
         },
         "maxItems": 32,
-        "description": "spawn: optional upstream task/tag keys in this batch that must complete before this agent starts (must be acyclic)."
+        "description": "spawn: optional upstream task/tag keys declared in the same turn batch; validated as an acyclic DAG (rejects cycles, self-deps, unknown/duplicate keys) fail-closed before batch launch."
       }
     },
     "required": [

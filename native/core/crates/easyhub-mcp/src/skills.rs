@@ -310,10 +310,13 @@ pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[Sk
                 match crate::skillscan::scan_skill_dir(lane, skill_dir) {
                     Ok(scan) if scan.blocked => {
                         let blocking: Vec<_> = scan.findings.into_iter().filter(|f| f.severity.is_blocking()).collect();
+                        let findings_summary = crate::skillscan::format_findings(&blocking);
+                        let errors_summary = scan.scanner_errors.join("; ");
                         tracing::warn!(
                             skill = %document.name,
                             dir = %skill_dir.display(),
-                            findings = %crate::skillscan::format_findings(&blocking),
+                            findings = %findings_summary,
+                            scanner_errors = %errors_summary,
                             "SkillScan blocked skill at load time"
                         );
                         continue;

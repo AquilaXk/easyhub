@@ -525,24 +525,35 @@ fn normalize_command_tokens(cmd: &str) -> Vec<String> {
     cmd.split_whitespace().map(str::to_owned).collect()
 }
 
-fn command_matches_criterion(recorded_cmd: &str, expected_cmd: &str) -> bool {
-    let expected = normalize_command_tokens(expected_cmd);
-    if expected.is_empty() {
-        return false;
-    }
-    for segment in recorded_cmd.split([';', '\n']) {
-        // Reject fallback chains (`cmd || true` / `cmd || echo "1 passed"`) that can mask test failures.
-        if segment.contains("||") {
-            continue;
+fn has_disallowed_shell_chaining(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b';' | b'\n' | b'\r' | b'|') {
+            return true;
         }
-        for sub in segment.split("&&") {
-            let tokens = normalize_command_tokens(sub);
-            if tokens == expected || (tokens.len() >= expected.len() && tokens[..expected.len()] == expected[..]) {
+        if b == b'&' {
+            let is_and_and = (i > 0 && bytes[i - 1] == b'&') || bytes.get(i + 1) == Some(&b'&');
+            let is_fd_redirect = i > 0 && matches!(bytes[i - 1], b'>' | b'<');
+            if !is_and_and && !is_fd_redirect {
                 return true;
             }
         }
     }
     false
+}
+
+fn command_matches_criterion(recorded_cmd: &str, expected_cmd: &str) -> bool {
+    let expected = normalize_command_tokens(expected_cmd);
+    if expected.is_empty() || has_disallowed_shell_chaining(recorded_cmd) {
+        return false;
+    }
+    // Only match the final `&&` subcommand so trailing `&& echo "1 passed"` cannot spoof results,
+    // while legitimate setup prefixes (`cd subdir && cargo test -p foo`) still match.
+    let Some(last_sub) = recorded_cmd.rsplit("&&").next() else {
+        return false;
+    };
+    let tokens = normalize_command_tokens(last_sub);
+    tokens == expected || (tokens.len() >= expected.len() && tokens[..expected.len()] == expected[..])
 }
 
 fn check_tests_passed(criterion: &str, expected_cmd: &str, recorded_commands: &[RecordedCommand]) -> AcceptanceLeaf {
@@ -682,11 +693,28 @@ mod tests {
         assert!(verdict.leaves[0].checked && verdict.leaves[0].holds);
         assert!(!verdict.leaves[1].checked && !verdict.leaves[1].holds);
 
-        // Fallback chain (`|| true` / `|| echo ...`) must not satisfy `tests_passed:`.
-        let masked =
-            vec![RecordedCommand { command: "cargo test -p foo || echo '1 passed'".to_owned(), status: ReceiptStatus::Success, output: "1 passed".to_owned() }];
-        let masked_verdict = check_acceptance_criteria(&Unlaned, dir.path(), &["tests_passed:cargo test -p foo".to_owned()], &masked);
-        assert!(!masked_verdict.leaves[0].checked && !masked_verdict.leaves[0].holds);
+        // Fallback and chaining forms (`||`, `;`, `\n`, `|`, `&`, trailing `&& echo`) must not satisfy `tests_passed:`.
+        for spoofed in [
+            "cargo test -p foo || echo '1 passed'",
+            "cargo test -p foo ; echo '1 passed'",
+            "cargo test -p foo\necho '1 passed'",
+            "cargo test -p foo | cat",
+            "cargo test -p foo & echo '1 passed'",
+            "cargo test -p foo && echo '1 passed'",
+        ] {
+            let masked = vec![RecordedCommand { command: spoofed.to_owned(), status: ReceiptStatus::Success, output: "1 passed".to_owned() }];
+            let masked_verdict = check_acceptance_criteria(&Unlaned, dir.path(), &["tests_passed:cargo test -p foo".to_owned()], &masked);
+            assert!(!masked_verdict.leaves[0].checked && !masked_verdict.leaves[0].holds, "spoofed command must be rejected: {spoofed:?}");
+        }
+
+        // Legitimate leading `cd ... &&` setup and stderr redirection `2>&1` still match.
+        let legit = vec![RecordedCommand {
+            command: "cd crates/foo && cargo test -p foo 2>&1".to_owned(),
+            status: ReceiptStatus::Success,
+            output: "test result: ok. 2 passed; 0 failed".to_owned(),
+        }];
+        let legit_verdict = check_acceptance_criteria(&Unlaned, dir.path(), &["tests_passed:cargo test -p foo".to_owned()], &legit);
+        assert!(legit_verdict.leaves[0].checked && legit_verdict.leaves[0].holds);
     }
 
     #[test]

@@ -441,13 +441,42 @@ mod tests {
         assert!(manager.build_os_policy(&SandboxPolicy::workspace_only("/tmp/ws/.."), HostPlatform::Linux).is_err());
         assert!(manager.build_os_policy(&SandboxPolicy::workspace_only(r"C:\ws\.."), HostPlatform::Windows).is_err());
 
-        // macOS SBPL must emit /private/var read alias for un-canonicalized /var/folders/... workspaces.
+        // macOS SBPL must emit /private/var and /private/tmp aliases for both exact and nested paths.
         let var_policy = SandboxPolicy::workspace_only("/var/folders/demo/ws");
         let Some(OsSandboxPolicy::MacOsSeatbelt(profile)) = manager.build_os_policy(&var_policy, HostPlatform::MacOs).expect("var profile") else {
             panic!("expected seatbelt profile");
         };
         assert!(profile.sbpl.contains("(allow file-read* (subpath \"/private/var/folders/demo/ws\"))"));
         assert!(profile.sbpl.contains("(allow file-write* (subpath \"/private/var/folders/demo/ws\"))"));
+
+        let exact_tmp = SandboxPolicy::workspace_only("/tmp");
+        let Some(OsSandboxPolicy::MacOsSeatbelt(tmp_profile)) = manager.build_os_policy(&exact_tmp, HostPlatform::MacOs).expect("tmp profile") else {
+            panic!("expected seatbelt profile");
+        };
+        assert!(tmp_profile.sbpl.contains("(allow file-write* (subpath \"/tmp\"))"));
+        assert!(tmp_profile.sbpl.contains("(allow file-write* (subpath \"/private/tmp\"))"));
+
+        let exact_var = SandboxPolicy::workspace_only("/var");
+        let Some(OsSandboxPolicy::MacOsSeatbelt(var_exact_profile)) = manager.build_os_policy(&exact_var, HostPlatform::MacOs).expect("exact var profile")
+        else {
+            panic!("expected seatbelt profile");
+        };
+        assert!(var_exact_profile.sbpl.contains("(allow file-write* (subpath \"/var\"))"));
+        assert!(var_exact_profile.sbpl.contains("(allow file-write* (subpath \"/private/var\"))"));
+
+        // Windows root normalization rejects dot segments (`C:\.`, `C:/./`) and rejects POSIX paths even on Unix hosts.
+        assert!(matches!(
+            manager.build_os_policy(&SandboxPolicy::workspace_only(r"C:\."), HostPlatform::Windows),
+            Err(SandboxError::InvalidWorkspaceRoot { .. })
+        ));
+        assert!(matches!(
+            manager.build_os_policy(&SandboxPolicy::workspace_only("C:/./."), HostPlatform::Windows),
+            Err(SandboxError::InvalidWorkspaceRoot { .. })
+        ));
+        assert!(matches!(
+            manager.build_os_policy(&SandboxPolicy::workspace_only("/tmp/ws"), HostPlatform::Windows),
+            Err(SandboxError::InvalidProfilePath { .. })
+        ));
     }
 
     #[test]

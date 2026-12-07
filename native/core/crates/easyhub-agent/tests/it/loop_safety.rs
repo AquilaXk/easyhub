@@ -548,8 +548,8 @@ async fn agent_batch_with_cyclic_depends_on_is_rejected_fail_closed() {
 
     let h = Harness::new(vec![
         turn(vec![
-            call("a1", "agent", json!({ "op": "spawn", "tag": "alpha", "depends_on": ["beta"] })),
-            call("a2", "agent", json!({ "op": "spawn", "tag": "beta", "depends_on": ["alpha"] })),
+            call("a1", "agent", json!({ "type": "spawn", "tag": "alpha", "depends_on": ["beta"] })),
+            call("a2", "agent", json!({ "type": "spawn", "tag": "beta", "depends_on": ["alpha"] })),
             done(StopReason::ToolUse),
         ]),
         turn(vec![text("Handled cycle."), done(StopReason::EndTurn)]),
@@ -565,8 +565,107 @@ async fn agent_batch_with_cyclic_depends_on_is_rejected_fail_closed() {
 }
 
 #[tokio::test]
+async fn agent_batch_dag_filters_type_spawn_collects_mixed_errors_and_defers_streaming_eager() {
+    // 1. Non-spawn operations (`status`/`read`) must NOT be treated as `spawn` nodes.
+    let runs_ok = Arc::new(AtomicUsize::new(0));
+    let agent_ok = CountingTool::arc("agent", false, runs_ok.clone(), |_, _| tool_ok("ok"));
+    let h_ok = Harness::new(vec![
+        turn(vec![
+            call("st1", "agent", json!({ "type": "status", "tag": "alpha" })),
+            call("rd1", "agent", json!({ "type": "read", "tag": "alpha" })),
+            call("sp1", "agent", json!({ "type": "spawn", "tag": "alpha" })),
+            call("sp2", "agent", json!({ "type": "spawn", "tag": "beta", "depends_on": ["alpha"] })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("Done."), done(StopReason::EndTurn)]),
+    ]);
+    let out_ok = finish(h_ok.run(config(), vec![agent_ok], vec![AgentMessage::user("status and spawn")])).await;
+    assert_eq!(runs_ok.load(Ordering::SeqCst), 4, "valid non-spawn + acyclic spawn calls must all execute");
+    for id in ["st1", "rd1", "sp1", "sp2"] {
+        let msg = out_ok.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert_ne!(msg.tool_kind, Some(ToolKind::Error), "{id}: {}", msg.text());
+    }
+
+    // 2. Malformed `depends_on` on one spawn must not bypass cycle detection on siblings; entire batch fails closed.
+    let runs_mixed = Arc::new(AtomicUsize::new(0));
+    let agent_mixed = CountingTool::arc("agent", false, runs_mixed.clone(), |_, _| tool_ok("spawned"));
+    let h_mixed = Harness::new(vec![
+        turn(vec![
+            call("bad", "agent", json!({ "type": "spawn", "tag": "gamma", "depends_on": 123 })),
+            call("c1", "agent", json!({ "type": "spawn", "tag": "alpha", "depends_on": ["beta"] })),
+            call("c2", "agent", json!({ "type": "spawn", "tag": "beta", "depends_on": ["alpha"] })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("Rejected mixed."), done(StopReason::EndTurn)]),
+    ]);
+    let out_mixed = finish(h_mixed.run(config(), vec![agent_mixed], vec![AgentMessage::user("mixed")])).await;
+    assert_eq!(runs_mixed.load(Ordering::SeqCst), 0, "mixed malformed + cyclic spawn batch must launch 0 workers");
+    let bad_msg = out_mixed.transcript.iter().find(|m| m.tool_call_id() == Some("bad")).expect("bad");
+    assert!(bad_msg.text().contains("depends_on must be an array") && bad_msg.text().contains("cycle"), "bad: {}", bad_msg.text());
+    for id in ["c1", "c2"] {
+        let msg = out_mixed.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert!(msg.text().contains("cycle"), "{id}: {}", msg.text());
+    }
+
+    // 3. Streaming eager guard: a leading valid-looking spawn (`a1`) followed by a later duplicate/invalid
+    //    spawn (`a2`) in the same streamed turn must NOT execute eagerly before the batch closes.
+    let runs_stream = Arc::new(AtomicUsize::new(0));
+    let agent_stream = CountingTool::arc("agent", false, runs_stream.clone(), |_, _| tool_ok("spawned"));
+    let h_stream = Harness::new(vec![
+        turn(vec![
+            call("a1", "agent", json!({ "type": "spawn", "tag": "alpha" })),
+            call("a2", "agent", json!({ "type": "spawn", "tag": "alpha", "depends_on": ["missing"] })),
+            done(StopReason::ToolUse),
+        ]),
+        turn(vec![text("Blocked eager."), done(StopReason::EndTurn)]),
+    ]);
+    let out_stream = finish(h_stream.run(config(), vec![agent_stream], vec![AgentMessage::user("stream")])).await;
+    assert_eq!(runs_stream.load(Ordering::SeqCst), 0, "leading spawn must not launch eagerly before full DAG validation");
+    for id in ["a1", "a2"] {
+        let msg = out_stream.transcript.iter().find(|m| m.tool_call_id() == Some(id)).expect(id);
+        assert!(msg.text().contains("[agent-batch-dag]"), "{id}: {}", msg.text());
+        assert_eq!(msg.tool_kind, Some(ToolKind::Error), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn recorded_shell_command_preserves_head_and_tail_for_large_test_output() {
+    let shell_runs = Arc::new(AtomicUsize::new(0));
+    let huge_output = format!("HEAD-BANNER\n{}\ntest result: ok. 9 passed; 0 failed; 0 ignored\n", "log line padding\n".repeat(5000));
+    assert!(huge_output.len() > 64 * 1024);
+    let payload = huge_output.clone();
+    let shell_tool = CountingTool::arc("shell", false, shell_runs.clone(), move |_, _| tool_ok(&payload));
+
+    let h = Harness::new(vec![
+        turn(vec![call("sh1", "shell", json!({ "command": "cargo test -p big" })), done(StopReason::ToolUse)]),
+        turn(vec![text("Tests passed [r1]."), done(StopReason::EndTurn)]),
+    ]);
+    let output = finish(h.run(config(), vec![shell_tool], vec![AgentMessage::user("run big tests")])).await;
+    assert_eq!(output.recorded_commands.len(), 1);
+    let recorded = &output.recorded_commands[0];
+    assert!(recorded.output.len() <= 64 * 1024, "output must remain bounded <= 64 KiB, got {}", recorded.output.len());
+    assert!(recorded.output.contains("HEAD-BANNER"), "head must be preserved");
+    assert!(recorded.output.contains("9 passed; 0 failed"), "trailing test summary must be preserved");
+
+    let dir = easyhub_testkit::target_tmpdir();
+    let verdict = easyhub_tools::orch::acceptance::check_acceptance_criteria(
+        &easyhub_fsio::Unlaned,
+        &dir,
+        &["tests_passed:cargo test -p big".to_owned()],
+        &output.recorded_commands,
+    );
+    assert!(verdict.all_hold, "trailing test summary must satisfy tests_passed criterion: {verdict:?}");
+}
+
+#[tokio::test]
 async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
+    use easyhub_agent::agent_tool::board::JobBoard;
+    use easyhub_agent::agent_tool::board::JobMeta;
+    use easyhub_agent::agent_tool::board::JobOwner;
+    use easyhub_agent::agent_tool::board::NewJob;
     use easyhub_agent::agent_tool::flow::early::EarlyNotice;
+    use easyhub_agent::agent_tool::flow::notify::NotifyContext;
+    use easyhub_agent::agent_tool::flow::reconcile::JobHandle;
     use easyhub_agent::agent_tool::flow::seams::AssistantText;
     use easyhub_agent::agent_tool::flow::seams::OwnerNotify;
     use easyhub_agent::agent_tool::flow::seams::ReviewHandle;
@@ -583,14 +682,18 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
     use easyhub_agent::agent_tool::flow::worker_turns::Claim;
     use easyhub_agent::agent_tool::flow::worker_turns::TurnOwner;
     use easyhub_agent::env::Clock;
+    use easyhub_tools::exec::TaskNotifier;
     use easyhub_tools::orch::acceptance::AcceptanceVerdict;
     use easyhub_tools::orch::acceptance::RecordedCommand;
     use easyhub_tools::orch::acceptance::check_acceptance_criteria;
+    use easyhub_tools::orch::agent::TaskResult;
     use easyhub_tools::orch::receipts::ReceiptLedger;
     use easyhub_tools::orch::receipts::ReceiptStatus;
 
     struct VerifyingSessions {
         result: TurnResult,
+        job_for_hook_check: Arc<JobHandle>,
+        status_after_terminal_hook: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     #[async_trait]
@@ -604,7 +707,12 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
         fn not_done_report(&self, _session_id: &str) -> String {
             String::new()
         }
-        async fn run_turn(&self, _request: TurnRequest) -> Result<TurnResult, TurnError> {
+        async fn run_turn(&self, request: TurnRequest) -> Result<TurnResult, TurnError> {
+            // Simulate production session behavior: invoke `on_terminal_result` before returning.
+            if let Some(hook) = &request.hooks.on_terminal_result {
+                hook(&self.result);
+            }
+            *self.status_after_terminal_hook.lock().unwrap() = self.job_for_hook_check.status();
             Ok(self.result.clone())
         }
         fn unload_runtime(&self, _session_id: &str, _reason: &str) {}
@@ -615,7 +723,7 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
 
     struct NoOwner;
     impl TurnOwner for NoOwner {
-        fn claim(&self, _session_id: &str, _job: Option<Arc<easyhub_agent::agent_tool::flow::reconcile::JobHandle>>) -> Claim {
+        fn claim(&self, _session_id: &str, _job: Option<Arc<JobHandle>>) -> Claim {
             Claim::custom("sub-1".into(), Box::new(|_| {}))
         }
         fn observe(&self, _session_id: &str) -> bool {
@@ -643,10 +751,22 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
             false
         }
     }
-    struct NoNotify;
-    impl OwnerNotify for NoNotify {
+    struct CountingOwnerNotify(Arc<AtomicUsize>);
+    impl OwnerNotify for CountingOwnerNotify {
         fn notify(&self, _: &str, _: &str, _: &Value) -> bool {
-            false
+            self.0.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+    struct CountingTaskNotifier {
+        count: Arc<AtomicUsize>,
+        notified: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl TaskNotifier for CountingTaskNotifier {
+        async fn finished(&self, _session_id: &easyhub_protocol::ThreadId, _surface: &str, _task_id: &str, _status: &str, _text: String) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.notified.notify_one();
         }
     }
     struct FixedClock;
@@ -681,13 +801,31 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
         ..TurnResult::default()
     };
 
+    let _tokens = easyhub_rt::testing::tokens();
+    let board_notifies = Arc::new(AtomicUsize::new(0));
+    let board_notify_done = Arc::new(tokio::sync::Notify::new());
+    let early_notifies = Arc::new(AtomicUsize::new(0));
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+    let board = JobBoard::new(clock.clone(), Some(Arc::new(CountingTaskNotifier { count: board_notifies.clone(), notified: board_notify_done.clone() })), None);
+    let task_id = board
+        .register(NewJob {
+            operation: "spawn".into(),
+            label: Some("v1".into()),
+            owner: JobOwner { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), host_pid: None },
+            meta: JobMeta { session_id: Some("sess_v1".into()), tag: Some("v1".into()), agent: Some("worker".into()), ..JobMeta::default() },
+            ..NewJob::default()
+        })
+        .expect("register job");
+    let job = Arc::new(JobHandle::new(board, task_id, "spawn".into(), None));
+    let status_after_terminal_hook = Arc::new(std::sync::Mutex::new(None));
+
     let runner = TurnRunner::new(
-        Arc::new(VerifyingSessions { result }),
+        Arc::new(VerifyingSessions { result, job_for_hook_check: job.clone(), status_after_terminal_hook: status_after_terminal_hook.clone() }),
         Arc::new(NoOwner),
         Arc::new(NoReviews),
         Arc::new(NoEvents),
         Arc::new(NoInbox),
-        Arc::new(EarlyNotice::new(Arc::new(NoNotify), Arc::new(FixedClock))),
+        Arc::new(EarlyNotice::new(Arc::new(CountingOwnerNotify(early_notifies.clone())), clock)),
     );
     let plan = TurnPlan {
         kind: TurnKind::Spawn,
@@ -705,9 +843,30 @@ async fn turn_runner_attaches_receipt_and_acceptance_verdicts_on_completion() {
         canonical: false,
         acceptance_criteria: vec![r#"file:deliverable.json json-keys:["status"]"#.into(), "tests_passed:cargo test -p demo".into()],
     };
+    let notify_ctx = NotifyContext { caller_session_id: Some("lead".into()), owner_session_id: Some("lead".into()), ..NotifyContext::default() };
 
-    let worker = runner.run(plan, None, None).await.expect("worker turn completes");
+    let worker = runner.run(plan, Some(notify_ctx), Some(job.clone())).await.expect("worker turn completes");
+    easyhub_rt::time::timeout(std::time::Duration::from_secs(5), board_notify_done.notified()).await.expect("board completion notification");
+    tokio::task::yield_now().await;
     assert_eq!(worker.value["receiptVerdict"]["citation_resolved"], json!(true));
     assert_eq!(worker.value["acceptanceVerdict"]["all_hold"], json!(true));
     assert!(worker.value["acceptanceSummary"].as_str().unwrap().contains("2/2 hold"));
+
+    // Production `Some(job)` board invariant: TerminalHook must NOT mark the job completed before
+    // `check_acceptance` finishes, and the single final board completion must retain acceptance verdicts.
+    assert_eq!(
+        status_after_terminal_hook.lock().unwrap().as_deref(),
+        Some("running"),
+        "TerminalHook must defer board completion while acceptance_criteria await evaluation"
+    );
+    assert_eq!(job.status().as_deref(), Some("completed"));
+    assert_eq!(board_notifies.load(Ordering::SeqCst), 1, "board completion notification must fire exactly once");
+    assert_eq!(early_notifies.load(Ordering::SeqCst), 1, "early preview notification must fire exactly once");
+    let snap = job.snapshot().expect("job snapshot");
+    let Some(TaskResult::Json(board_value)) = snap.result else {
+        panic!("expected TaskResult::Json on completed board row, got {:?}", snap.result);
+    };
+    assert_eq!(board_value["receiptVerdict"]["citation_resolved"], json!(true));
+    assert_eq!(board_value["acceptanceVerdict"]["all_hold"], json!(true));
+    assert!(board_value["acceptanceSummary"].as_str().unwrap().contains("2/2 hold"));
 }

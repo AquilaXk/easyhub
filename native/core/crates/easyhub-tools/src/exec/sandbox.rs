@@ -80,6 +80,10 @@ mod tests {
 
     use super::*;
 
+    fn host_abs_path(posix: &str, windows: &str) -> std::path::PathBuf {
+        if cfg!(windows) { std::path::PathBuf::from(windows) } else { std::path::PathBuf::from(posix) }
+    }
+
     fn sample_request(cwd: &std::path::Path, command: ProcessCommandSpec) -> SpawnRequest {
         SpawnRequest {
             handle: ProcessHandle("sb-test".into()),
@@ -97,14 +101,16 @@ mod tests {
 
     #[test]
     fn unrestricted_leaves_spawn_request_unchanged() {
-        let req = sample_request(std::path::Path::new("/tmp"), ProcessCommandSpec::Shell { script: "echo ok".to_owned(), shell: Some("/bin/sh".to_owned()) });
+        let cwd = host_abs_path("/tmp", r"C:\tmp");
+        let req = sample_request(&cwd, ProcessCommandSpec::Shell { script: "echo ok".to_owned(), shell: Some("/bin/sh".to_owned()) });
         let out = apply_sandbox_for_platform(req.clone(), &SandboxPolicy::Unrestricted, HostPlatform::MacOs).expect("pass-through");
         assert_eq!(out, req);
     }
 
     #[test]
     fn macos_workspace_only_wraps_shell_request_with_seatbelt() {
-        let req = sample_request(std::path::Path::new("/tmp/ws"), ProcessCommandSpec::Shell { script: "echo ok".to_owned(), shell: None });
+        let cwd = host_abs_path("/tmp/ws", r"C:\tmp\ws");
+        let req = sample_request(&cwd, ProcessCommandSpec::Shell { script: "echo ok".to_owned(), shell: None });
         let policy = SandboxPolicy::workspace_only("/tmp/ws");
         let out = apply_sandbox_for_platform(req, &policy, HostPlatform::MacOs).expect("wrapped");
         match out.command {
@@ -123,8 +129,9 @@ mod tests {
 
     #[test]
     fn restricted_policy_fails_closed_on_unsupported_platform() {
-        let req = sample_request(std::path::Path::new("/tmp/ws"), ProcessCommandSpec::Argv { program: "/bin/true".to_owned(), args: Vec::new() });
-        let err = apply_sandbox_for_platform(req, &SandboxPolicy::read_only("/tmp/ws"), HostPlatform::Other).unwrap_err();
+        let cwd = host_abs_path("/tmp/ws", r"C:\tmp\ws");
+        let req = sample_request(&cwd, ProcessCommandSpec::Argv { program: "/bin/true".to_owned(), args: Vec::new() });
+        let err = apply_sandbox_for_platform(req, &SandboxPolicy::read_only(&cwd), HostPlatform::Other).unwrap_err();
         assert!(matches!(err, SandboxError::UnsupportedPlatform { .. }));
     }
 

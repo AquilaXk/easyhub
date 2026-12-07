@@ -109,8 +109,16 @@ pub fn build_read_only_profile(workspace_root: &Path, allow_network: bool) -> Re
 fn push_subpath_with_macos_aliases(lines: &mut Vec<String>, operation: &str, escaped: &str) {
     lines.push(format!("(allow {operation} (subpath \"{escaped}\"))"));
     // Cover macOS `/var` <-> `/private/var` and `/tmp` <-> `/private/tmp` symlinks so Seatbelt
-    // matches canonical kernel paths even when callers pass un-canonicalized `/var/folders/...` or `/tmp/...`.
-    if let Some(rest) = escaped.strip_prefix("/var/") {
+    // matches canonical kernel paths even when callers pass un-canonicalized `/var`, `/var/folders/...`, `/tmp`, or `/tmp/...`.
+    if escaped == "/var" {
+        lines.push(format!("(allow {operation} (subpath \"/private/var\"))"));
+    } else if escaped == "/private/var" {
+        lines.push(format!("(allow {operation} (subpath \"/var\"))"));
+    } else if escaped == "/tmp" {
+        lines.push(format!("(allow {operation} (subpath \"/private/tmp\"))"));
+    } else if escaped == "/private/tmp" {
+        lines.push(format!("(allow {operation} (subpath \"/tmp\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/var/") {
         lines.push(format!("(allow {operation} (subpath \"/private/var/{rest}\"))"));
     } else if let Some(rest) = escaped.strip_prefix("/private/var/") {
         lines.push(format!("(allow {operation} (subpath \"/var/{rest}\"))"));

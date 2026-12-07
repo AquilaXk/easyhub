@@ -1146,7 +1146,7 @@ impl Run {
                     || has_in_flight_user_interaction
                 {
                     self.abort_eager_reads();
-                } else if !awaiting_served_space {
+                } else if !awaiting_served_space && !step.is_agent_spawn(k) {
                     self.try_eager(&call, &started_in, &step, k, crate::batch::Decided::default(), None).await;
                 }
             }
