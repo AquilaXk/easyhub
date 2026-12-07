@@ -102,7 +102,7 @@ impl std::error::Error for PiiError {}
 ///
 /// Defaults to `enabled: false` so existing sessions and transcripts remain byte-identical
 /// unless explicitly opted in with a deployment-scoped `token_secret`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PiiRedactionConfig {
     pub enabled: bool,
     pub token_secret: String,
@@ -111,6 +111,20 @@ pub struct PiiRedactionConfig {
     pub redact_national_id: bool,
     pub redact_credit_card: bool,
     pub redact_phone: bool,
+}
+
+impl std::fmt::Debug for PiiRedactionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PiiRedactionConfig")
+            .field("enabled", &self.enabled)
+            .field("token_secret", &"[REDACTED]")
+            .field("redact_email", &self.redact_email)
+            .field("redact_api_key", &self.redact_api_key)
+            .field("redact_national_id", &self.redact_national_id)
+            .field("redact_credit_card", &self.redact_credit_card)
+            .field("redact_phone", &self.redact_phone)
+            .finish()
+    }
 }
 
 impl Default for PiiRedactionConfig {
@@ -303,25 +317,41 @@ impl PiiRedactor {
                                 changed = true;
                             }
                         }
-                        ContentPart::Document { source: DocumentSource::Text { data, .. }, .. } => {
-                            scanned_bytes = scanned_bytes.saturating_add(data.len());
-                            if scanned_bytes > MAX_PII_SCAN_BYTES {
-                                return Err(PiiError::InputTooLarge { bytes: scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                        ContentPart::Document { source, title } => {
+                            if let Some(title_text) = title.as_mut() {
+                                scanned_bytes = scanned_bytes.saturating_add(title_text.len());
+                                if scanned_bytes > MAX_PII_SCAN_BYTES {
+                                    return Err(PiiError::InputTooLarge { bytes: scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                                }
+                                let redacted = self.redact_text(title_text)?;
+                                if redacted != *title_text {
+                                    *title_text = redacted;
+                                    changed = true;
+                                }
                             }
-                            let redacted = self.redact_text(data)?;
-                            if redacted != *data {
-                                *data = redacted;
-                                changed = true;
+                            match source {
+                                DocumentSource::Text { data, .. } => {
+                                    scanned_bytes = scanned_bytes.saturating_add(data.len());
+                                    if scanned_bytes > MAX_PII_SCAN_BYTES {
+                                        return Err(PiiError::InputTooLarge { bytes: scanned_bytes, max_bytes: MAX_PII_SCAN_BYTES });
+                                    }
+                                    let redacted = self.redact_text(data)?;
+                                    if redacted != *data {
+                                        *data = redacted;
+                                        changed = true;
+                                    }
+                                }
+                                DocumentSource::Content(value) => {
+                                    let (next, doc_changed) = self.redact_json_depth(value, 0, &mut scanned_bytes)?;
+                                    if doc_changed {
+                                        *value = next;
+                                        changed = true;
+                                    }
+                                }
+                                DocumentSource::Base64 { .. } => {}
                             }
                         }
-                        ContentPart::Document { source: DocumentSource::Content(value), .. } => {
-                            let (next, doc_changed) = self.redact_json_depth(value, 0, &mut scanned_bytes)?;
-                            if doc_changed {
-                                *value = next;
-                                changed = true;
-                            }
-                        }
-                        ContentPart::Document { source: DocumentSource::Base64 { .. }, .. } | ContentPart::Image(_) | ContentPart::File { .. } => {}
+                        ContentPart::Image(_) | ContentPart::File { .. } => {}
                     }
                 }
             }
@@ -431,7 +461,9 @@ fn boundary_and_checksum_ok(category: PiiCategory, bytes: &[u8], start: usize, e
             if is_ascii_alphanumeric_opt(prev) || is_ascii_alphanumeric_opt(next) {
                 return false;
             }
-            if prev == Some(b'.') || next == Some(b'.') {
+            if (prev == Some(b'.') && start >= 2 && bytes[start - 2].is_ascii_digit())
+                || (next == Some(b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit))
+            {
                 return false;
             }
             let digits = matched.bytes().filter(u8::is_ascii_digit).count();
@@ -773,15 +805,20 @@ mod tests {
         assert!(masked.contains("[PHONE_"));
         assert!(masked.contains("[EMAIL_"));
 
-        // DocumentSource::Text and DocumentSource::Content parts MUST be redacted on wire messages.
+        // DocumentSource::Text, DocumentSource::Content, and Document.title (including Base64 docs)
+        // MUST be redacted on wire messages.
         let mut msgs = vec![Message::new(
             Role::User,
             Content::Parts(vec![
                 ContentPart::Document {
                     source: DocumentSource::Text { media_type: Some("text/plain".into()), data: "owner alice@example.com".into() },
-                    title: Some("doc.txt".into()),
+                    title: Some("report-for-alice@example.com.txt".into()),
                 },
                 ContentPart::Document { source: DocumentSource::Content(json!({"phone": "010-1234-5678"})), title: None },
+                ContentPart::Document {
+                    source: DocumentSource::Base64 { media_type: "application/pdf".into(), data: "JVBERi0xLjQ=".into() },
+                    title: Some("invoice-010-9999-8888.pdf".into()),
+                },
             ]),
         )];
         assert!(redactor.redact_wire_messages(&mut msgs).unwrap());
@@ -789,9 +826,12 @@ mod tests {
             panic!("expected parts");
         };
         match &parts[0] {
-            ContentPart::Document { source: DocumentSource::Text { data, .. }, .. } => {
+            ContentPart::Document { source: DocumentSource::Text { data, .. }, title } => {
                 assert!(!data.contains("alice@example.com"));
                 assert!(data.contains("[EMAIL_"));
+                let title = title.as_deref().expect("title");
+                assert!(!title.contains("alice@example.com"));
+                assert!(title.contains("[EMAIL_"));
             }
             other => panic!("unexpected part: {other:?}"),
         }
@@ -803,5 +843,23 @@ mod tests {
             }
             other => panic!("unexpected part: {other:?}"),
         }
+        match &parts[2] {
+            ContentPart::Document { source: DocumentSource::Base64 { data, .. }, title } => {
+                assert_eq!(data, "JVBERi0xLjQ=", "binary base64 payload must remain untouched");
+                let title = title.as_deref().expect("base64 doc title");
+                assert!(!title.contains("010-9999-8888"));
+                assert!(title.contains("[PHONE_"));
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+
+        // Manual Debug must never expose token_secret.
+        let cfg = PiiRedactionConfig::enabled("ultra-secret-hmac-key").unwrap();
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(!dbg_cfg.contains("ultra-secret-hmac-key"));
+        assert!(dbg_cfg.contains("[REDACTED]"));
+        let dbg_redactor = format!("{:?}", PiiRedactor::new(cfg).unwrap());
+        assert!(!dbg_redactor.contains("ultra-secret-hmac-key"));
+        assert!(dbg_redactor.contains("[REDACTED]"));
     }
 }

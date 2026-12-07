@@ -1003,3 +1003,215 @@ async fn pii_redaction_preserves_live_transcript_and_prefix_guard_and_fails_clos
     assert!(bad_h.provider.requests().is_empty(), "provider must not be called when PII redaction fails closed");
     assert!(err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", err.error);
 }
+
+#[tokio::test]
+async fn compaction_summary_redacts_pii_preserves_live_transcript_and_fails_closed_even_in_agent_mode() {
+    use easyhub_agent::boundary::CompactSettings;
+    use easyhub_agent::compact::compactor::{FreshCompactor, FreshParts, SessionCompactor, TriggerSeams};
+    use easyhub_agent::compact::estimate::{MediaMeter, PartMeter};
+    use easyhub_agent::compact::pii::{MAX_PII_SCAN_BYTES, PiiRedactionConfig};
+    use easyhub_agent::compact::summary_run::{
+        ForkRequest, ForkSource, RouteResolver, RouteStep, SummaryCall, SummaryFailure, SummaryMode, SummaryResponse, SummaryRoute, SummarySender,
+    };
+    use easyhub_agent::compact::triggers::ToolMediaMeter;
+    use easyhub_core_api::domain::provider::{Content, ContentPart};
+
+    struct TextOnly;
+    impl MediaMeter for TextOnly {
+        fn part(&self, part: &ContentPart) -> PartMeter {
+            panic!("unexpected media part: {part:?}")
+        }
+    }
+
+    struct NoToolMedia;
+    impl ToolMediaMeter for NoToolMedia {
+        fn bytes(&self, _: &Content, _: bool) -> u64 {
+            0
+        }
+        fn count(&self, _: &Content, _: bool) -> u64 {
+            0
+        }
+    }
+
+    struct WarmTrapFork;
+    #[async_trait]
+    impl ForkSource for WarmTrapFork {
+        fn warm(&self) -> bool {
+            // Deliberately claim warm so the test proves PII mode bypasses unredacted prefix forks.
+            true
+        }
+        fn request(&self) -> Option<ForkRequest> {
+            Some(ForkRequest { provider_name: "p".into(), model: "m".into(), prompt_tokens: 100, shared_prefix_messages: 1 })
+        }
+        async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+            panic!("warm fork must not be used while PII redaction is active");
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturingSummarySender {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SummarySender for CapturingSummarySender {
+        async fn send(&self, _system: &str, prompt: &str, _call: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+            self.prompts.lock().unwrap().push(prompt.to_owned());
+            Ok(SummaryResponse {
+                text: "## Goal\nReview redacted contacts.\n## Progress\nDone.\n## Decisions\nKeep masked.\n## Open Items\nProceed.".into(),
+                tool_call: false,
+                stop: Some(StopReason::EndTurn),
+                usage: None,
+                input_excludes_cache: false,
+            })
+        }
+    }
+
+    struct FixedSummaryResolver {
+        sender: Arc<CapturingSummarySender>,
+    }
+
+    #[async_trait]
+    impl RouteResolver for FixedSummaryResolver {
+        async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+            Ok(Some(SummaryRoute {
+                step,
+                provider_name: "p".into(),
+                model: "m".into(),
+                context_window: 200_000,
+                calibration: 1.0,
+                fast: false,
+                effort: None,
+                sender: self.sender.clone(),
+            }))
+        }
+    }
+
+    let make_compactor = |sender: Arc<CapturingSummarySender>| {
+        let compact_settings = CompactSettings {
+            auto: true,
+            context_window: Some(20_000),
+            explicit_boundary: Some(6_000),
+            request_reserve_tokens: 100,
+            configured_reserve_tokens: 100,
+            token_calibration: 1.0,
+            ..CompactSettings::default()
+        };
+        let compactor = FreshCompactor::for_session(SessionCompactor {
+            settings: compact_settings.clone(),
+            parts: Arc::new(FreshParts {
+                media: Arc::new(TextOnly),
+                replay_owner: crate::compact_support::replay_owner(),
+                rows: Arc::new(crate::compact_support::Rows),
+                archive: Arc::new(crate::compact_support::PreviewArchive { session: "sess_pii_compact".into() }),
+                attachments: Arc::new(crate::compact_support::NoAttachments),
+                redactor: Arc::new(crate::compact_support::NoRedaction),
+                blobs: Arc::new(crate::compact_support::NoBlobs),
+                skills: None,
+            }),
+            triggers: TriggerSeams { tool_media: Arc::new(NoToolMedia), native_pdf: false },
+            fork: Arc::new(WarmTrapFork),
+            resolver: Arc::new(FixedSummaryResolver { sender }),
+            summary_mode: SummaryMode::Smart,
+            conversation_threshold_tokens: Some(1),
+        })
+        .expect("compactor");
+        (compact_settings, compactor)
+    };
+
+    // 1. Happy path: compaction summary model receives ONLY masked PII tokens while live transcript stays raw.
+    let summary_sender = Arc::new(CapturingSummarySender::default());
+    let (compact_settings, compactor) = make_compactor(summary_sender.clone());
+    let mut h = Harness::new(vec![turn(vec![text("Compacted and answered."), done(StopReason::EndTurn)])]);
+    h.real_compactor = Some(compactor);
+
+    let mut cfg = config();
+    cfg.agent_mode = true;
+    cfg.compact = Some(compact_settings.clone());
+    cfg.pii_redaction = Some(PiiRedactionConfig::enabled("compaction-pii-secret").expect("valid secret"));
+
+    // Exceed SUMMARY_OUTPUT_TOKENS (4,096) + explicit_boundary (6,000) so `reduces()` arms compaction.
+    let filler = "details ".repeat(1_600);
+    let initial_messages = vec![
+        AgentMessage::user(format!("Contact alice@example.com or 010-1234-5678 about {filler}")),
+        AgentMessage::assistant(
+            format!("Looking up contact records. {filler}"),
+            vec![ToolCall { id: "c1".into(), name: "lookup".into(), arguments: json!({ "email": "bob@corp.io" }), native_type: None }],
+        ),
+        AgentMessage::tool_text("c1", format!("Found phone 010-2222-3333 {filler}"), ToolKind::Normal),
+        AgentMessage::user("Now follow up with carol@acme.org".to_owned()),
+    ];
+
+    let output = finish(h.run(cfg, vec![], initial_messages)).await;
+
+    let prompts = summary_sender.prompts.lock().unwrap().clone();
+    assert!(!prompts.is_empty(), "summary model must have been invoked during compaction");
+    let joined_prompts = prompts.join("\n");
+    for raw_pii in ["alice@example.com", "bob@corp.io", "carol@acme.org", "010-1234-5678", "010-2222-3333"] {
+        assert!(!joined_prompts.contains(raw_pii), "raw PII `{raw_pii}` leaked into compaction summary prompt: {joined_prompts}");
+    }
+    assert!(joined_prompts.contains("[EMAIL_"), "expected masked email token in summary prompt");
+    assert!(joined_prompts.contains("[PHONE_"), "expected masked phone token in summary prompt");
+
+    // Live transcript kept verbatim (latest user message) MUST remain unmutated with raw PII.
+    assert!(
+        output.transcript.iter().any(|m| m.role() == Role::User && m.text().contains("carol@acme.org")),
+        "live transcript must preserve raw latest user message without mutating it: {:?}",
+        output.transcript
+    );
+    // Outgoing provider wire request MUST still redact PII on the kept live message.
+    let wire_reqs = h.provider.requests();
+    assert_eq!(wire_reqs.len(), 1);
+    let all_wire_text: String = wire_reqs[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
+    assert!(!all_wire_text.contains("carol@acme.org"), "raw PII leaked to main provider wire request");
+    assert!(all_wire_text.contains("[EMAIL_"), "expected masked email on wire request");
+
+    // 2. Fail-closed under agent_mode=true on empty secret: MUST NOT be swallowed as QuietFailure.
+    let bad_sender = Arc::new(CapturingSummarySender::default());
+    let (bad_compact, bad_compactor) = make_compactor(bad_sender.clone());
+    let mut bad_h = Harness::new(vec![turn(vec![text("must never run"), done(StopReason::EndTurn)])]);
+    bad_h.real_compactor = Some(bad_compactor);
+    let mut bad_cfg = config();
+    bad_cfg.agent_mode = true;
+    bad_cfg.compact = Some(bad_compact);
+    bad_cfg.pii_redaction = Some(PiiRedactionConfig { enabled: true, token_secret: String::new(), ..PiiRedactionConfig::default() });
+    let bad_err = bad_h
+        .run(
+            bad_cfg,
+            vec![],
+            vec![
+                AgentMessage::user(format!("Contact alice@example.com {filler}")),
+                AgentMessage::assistant(format!("Ack {filler}"), Vec::new()),
+                AgentMessage::user("Next step".to_owned()),
+            ],
+        )
+        .run()
+        .await
+        .expect_err("empty PII secret in agent_mode compaction must fail closed");
+    assert!(bad_sender.prompts.lock().unwrap().is_empty(), "summary model must not be called on invalid PII config");
+    assert!(bad_h.provider.requests().is_empty(), "main provider must not be called after fail-closed compaction");
+    assert!(bad_err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", bad_err.error);
+
+    // 3. Fail-closed under agent_mode=true on scan bound exceeded (> MAX_PII_SCAN_BYTES): MUST NOT be swallowed as QuietFailure.
+    let over_sender = Arc::new(CapturingSummarySender::default());
+    let (over_compact, over_compactor) = make_compactor(over_sender.clone());
+    let mut over_h = Harness::new(vec![turn(vec![text("must never run"), done(StopReason::EndTurn)])]);
+    over_h.real_compactor = Some(over_compactor);
+    let mut over_cfg = config();
+    over_cfg.agent_mode = true;
+    over_cfg.compact = Some(over_compact);
+    over_cfg.pii_redaction = Some(PiiRedactionConfig::enabled("bound-secret").expect("valid secret"));
+    let oversized = "a".repeat(MAX_PII_SCAN_BYTES + 16);
+    let over_err = over_h
+        .run(
+            over_cfg,
+            vec![],
+            vec![AgentMessage::user(oversized), AgentMessage::assistant("Ack".to_owned(), Vec::new()), AgentMessage::user("Continue".to_owned())],
+        )
+        .run()
+        .await
+        .expect_err("oversized compaction input in agent_mode must fail closed");
+    assert!(over_sender.prompts.lock().unwrap().is_empty(), "summary model must not be called when PII scan bound exceeded");
+    assert!(over_h.provider.requests().is_empty(), "main provider must not be called after fail-closed compaction");
+    assert!(over_err.error.to_string().contains("PII redaction failed closed"), "unexpected error: {}", over_err.error);
+}

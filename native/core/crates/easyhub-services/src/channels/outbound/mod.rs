@@ -287,13 +287,41 @@ pub async fn deliver_outbox_row(channel: &dyn OutboundChannel, row: &mut OutboxR
     }
 }
 
-/// Validates that a channel API base URL uses `http://` or `https://` without control characters.
+/// Validates that an untrimmed channel API base URL parses as `http://` or `https://` with a host,
+/// without leading/trailing whitespace, control characters, query strings, or fragments.
 pub(crate) fn validate_http_base_url(url: &str, err_msg: &'static str) -> Result<(), ChannelError> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) || has_control_chars(trimmed) {
+    if url.is_empty() || url != url.trim() || has_control_chars(url) {
+        return Err(ChannelError::InvalidConfig(err_msg));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| ChannelError::InvalidConfig(err_msg))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() || parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(ChannelError::InvalidConfig(err_msg));
     }
     Ok(())
+}
+
+/// Validates that an untrimmed WebSocket URL parses as `ws://` or `wss://` with a host and no control chars.
+pub(crate) fn validate_ws_url(url: &str) -> bool {
+    if url.is_empty() || url != url.trim() || has_control_chars(url) {
+        return false;
+    }
+    reqwest::Url::parse(url).ok().is_some_and(|parsed| matches!(parsed.scheme(), "ws" | "wss") && parsed.has_host())
+}
+
+/// Classifies a `reqwest` send failure: builder/non-transport request errors reflect invalid
+/// configuration (and consume retry budget), while connect/timeout/body/decode/IO failures
+/// remain [`ChannelError::Unavailable`] so outbox rows park without losing retries.
+pub(crate) fn classify_channel_send_error(channel: &'static str, err: &reqwest::Error, transport_reason: &'static str) -> ChannelError {
+    if err.is_builder() {
+        return ChannelError::InvalidConfig("invalid channel HTTP request configuration");
+    }
+    if err.is_timeout() || err.is_connect() || err.is_body() || err.is_decode() {
+        return ChannelError::Unavailable(ChannelUnavailable::new(channel, transport_reason));
+    }
+    if err.is_request() {
+        return ChannelError::InvalidConfig("channel HTTP request rejected by client");
+    }
+    ChannelError::Unavailable(ChannelUnavailable::new(channel, transport_reason))
 }
 
 /// Returns `true` if `value` contains any ASCII control character (`< 0x20` or `0x7F`).
@@ -302,33 +330,35 @@ pub(crate) fn has_control_chars(value: &str) -> bool {
 }
 
 struct WorkerState {
+    running: Arc<AtomicBool>,
     cancel: CancellationToken,
     handle: Option<JoinHandle<()>>,
 }
 
 /// Race-free background worker lifecycle slot shared by outbound IM channel adapters.
 ///
-/// Tracks a monotonic generation so a concurrent `stop()` during async startup aborts
-/// worker installation fail-closed, and concurrent `start()` calls never leak duplicate tasks.
+/// Tracks a monotonic generation and per-generation `running` flag so a concurrent `stop()`
+/// during async startup aborts worker installation fail-closed, an exiting old worker can never
+/// clear a newer generation's `running` flag, and dropping the slot aborts any live worker task.
 pub(crate) struct WorkerSlot {
-    running: Arc<AtomicBool>,
     lifecycle_gen: AtomicU64,
     worker: Mutex<Option<WorkerState>>,
 }
 
 impl WorkerSlot {
     pub(crate) fn new() -> Self {
-        Self { running: Arc::new(AtomicBool::new(false)), lifecycle_gen: AtomicU64::new(0), worker: Mutex::new(None) }
+        Self { lifecycle_gen: AtomicU64::new(0), worker: Mutex::new(None) }
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        let guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|w| w.running.load(Ordering::SeqCst))
     }
 
     /// Captures the current lifecycle generation before async bootstrap; returns `None` if already running.
     pub(crate) fn begin_start(&self) -> Option<u64> {
         let guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some() && self.running.load(Ordering::SeqCst) {
+        if guard.as_ref().is_some_and(|w| w.running.load(Ordering::SeqCst)) {
             return None;
         }
         Some(self.lifecycle_gen.load(Ordering::SeqCst))
@@ -337,17 +367,35 @@ impl WorkerSlot {
     /// Installs the background keepalive task atomically if `stop()` did not advance the generation
     /// and no competing `start()` won the race while bootstrap was in flight.
     pub(crate) fn finish_start(&self, channel: &'static str, expected_gen: u64, interval: Duration) -> Result<(), ChannelError> {
+        self.finish_start_with(channel, expected_gen, interval, || {})
+    }
+
+    /// Same as [`Self::finish_start`], executing `on_installed` under the lifecycle lock only if
+    /// the generation check succeeds and this call installs the new worker.
+    pub(crate) fn finish_start_with(
+        &self,
+        channel: &'static str,
+        expected_gen: u64,
+        interval: Duration,
+        on_installed: impl FnOnce(),
+    ) -> Result<(), ChannelError> {
         let mut guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.lifecycle_gen.load(Ordering::SeqCst) != expected_gen {
             return Err(ChannelError::Unavailable(ChannelUnavailable::new(channel, "channel stopped during startup")));
         }
-        if guard.is_some() {
+        if guard.as_ref().is_some_and(|w| w.running.load(Ordering::SeqCst)) {
             return Ok(());
+        }
+        if let Some(old) = guard.take() {
+            old.cancel.cancel();
+            if let Some(handle) = old.handle {
+                handle.abort();
+            }
         }
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
-        let running_flag = Arc::clone(&self.running);
-        running_flag.store(true, Ordering::SeqCst);
+        let running_flag = Arc::new(AtomicBool::new(true));
+        let worker_running = Arc::clone(&running_flag);
 
         let handle = tokio::spawn(async move {
             loop {
@@ -356,23 +404,51 @@ impl WorkerSlot {
                     () = easyhub_rt::time::sleep(interval) => {}
                 }
             }
-            running_flag.store(false, Ordering::SeqCst);
+            worker_running.store(false, Ordering::SeqCst);
         });
-        *guard = Some(WorkerState { cancel, handle: Some(handle) });
+        on_installed();
+        *guard = Some(WorkerState { running: running_flag, cancel, handle: Some(handle) });
         Ok(())
     }
 
     pub(crate) async fn stop(&self, channel: &'static str, timeout: Duration) -> Result<(), ChannelError> {
+        self.stop_with(channel, timeout, || {}).await
+    }
+
+    /// Advances the lifecycle generation, clears `on_stop` state atomically under the lifecycle
+    /// lock, and tears down any live worker within `timeout`.
+    pub(crate) async fn stop_with(&self, channel: &'static str, timeout: Duration, on_stop: impl FnOnce()) -> Result<(), ChannelError> {
         let state = {
             let mut guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.lifecycle_gen.fetch_add(1, Ordering::SeqCst);
-            self.running.store(false, Ordering::SeqCst);
-            guard.take()
+            on_stop();
+            let state = guard.take();
+            if let Some(ref s) = state {
+                s.running.store(false, Ordering::SeqCst);
+            }
+            state
         };
         if let Some(state) = state {
             stop_worker_bounded(channel, &state.cancel, state.handle, timeout).await?;
         }
         Ok(())
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        let state = {
+            let mut guard = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.lifecycle_gen.fetch_add(1, Ordering::SeqCst);
+            guard.take()
+        };
+        if let Some(state) = state {
+            state.running.store(false, Ordering::SeqCst);
+            state.cancel.cancel();
+            if let Some(handle) = state.handle {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -537,5 +613,48 @@ mod tests {
         });
         let err = stop_worker_bounded("stuck", &cancel, Some(handle), Duration::from_millis(30)).await.unwrap_err();
         assert!(matches!(err, ChannelError::StopTimeout { channel: "stuck", .. }));
+    }
+
+    #[tokio::test]
+    async fn validates_untrimmed_base_urls_classifies_builder_vs_connect_errors_and_isolates_worker_generations() {
+        for bad in [" https://api.example.com", "https://api.example.com\n", "https://", "https://api.example.com?q=1", "https://api.example.com#frag"] {
+            assert!(matches!(validate_http_base_url(bad, "bad url"), Err(ChannelError::InvalidConfig(_))), "expected rejection for {bad:?}");
+        }
+        assert!(validate_http_base_url("https://api.example.com/v1", "bad url").is_ok());
+
+        // Builder errors map to InvalidConfig (consumes retry budget); closed-port connect errors map to Unavailable.
+        let client = build_channel_http_client(Duration::from_secs(2)).unwrap();
+        let builder_err = client.post("http://[::1").send().await.unwrap_err();
+        let mapped_builder = classify_channel_send_error("test", &builder_err, "transport failed");
+        assert!(matches!(mapped_builder, ChannelError::InvalidConfig(_)));
+        assert!(mapped_builder.should_consume_retry_budget());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let connect_err = client.post(format!("http://{closed_addr}/ping")).send().await.unwrap_err();
+        let mapped_connect = classify_channel_send_error("test", &connect_err, "transport failed");
+        assert!(mapped_connect.is_unavailable());
+        assert!(!mapped_connect.should_consume_retry_budget());
+
+        // Per-generation running isolation + Drop cleanup on WorkerSlot.
+        let slot = WorkerSlot::new();
+        let gen0 = slot.begin_start().unwrap();
+        slot.finish_start("test", gen0, Duration::from_secs(60)).unwrap();
+        assert!(slot.is_running());
+
+        // Advancing generation via stop() prevents a stale start from installing.
+        let stale_gen = gen0;
+        slot.stop("test", Duration::from_secs(1)).await.unwrap();
+        assert!(!slot.is_running());
+        let stale_res = slot.finish_start("test", stale_gen, Duration::from_secs(60));
+        assert!(stale_res.is_err());
+        assert!(!slot.is_running());
+
+        // Starting a new generation stays running cleanly and Drop aborts its task.
+        let gen1 = slot.begin_start().unwrap();
+        slot.finish_start("test", gen1, Duration::from_secs(60)).unwrap();
+        assert!(slot.is_running());
+        drop(slot);
     }
 }

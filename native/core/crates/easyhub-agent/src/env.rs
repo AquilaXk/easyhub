@@ -665,6 +665,9 @@ pub struct CompactRequest<'a> {
     /// Node `goalReminderText` (`latestUserPrefix`): the session's Goal and open todo snapshot the
     /// kept latest request carries; empty for none.
     pub latest_user_prefix: &'a str,
+    /// Opt-in stateless HMAC PII redaction applied to compaction summary model inputs only;
+    /// `None` (or `enabled: false`) leaves summary inputs byte-identical and never mutates live transcripts.
+    pub pii_redaction: Option<&'a crate::compact::pii::PiiRedactionConfig>,
 }
 
 pub struct CompactOutput {
@@ -723,6 +726,9 @@ pub enum CompactError {
     /// The summary failed on a route the plan resolved (Node's `error.compactRoute`): the failure
     /// names that route's provider and model, which need not be the conversation's.
     RouteFailed(String, CompactRoute),
+    /// Fail-closed policy refusal (e.g. opt-in PII redaction misconfiguration or scan bound exceeded):
+    /// never quietly swallowed or retried by `agent_mode`.
+    PolicyRefused(String),
 }
 
 /// The session's reading of a request the run has not measured itself (`resolveContextTokensWithSource` over

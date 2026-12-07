@@ -517,6 +517,7 @@ impl Run {
                 reference_latest_attachments: false,
                 active_turn: true,
                 latest_user_prefix: "",
+                pii_redaction: self.config.pii_redaction.as_ref(),
             };
             should = compactor.reduces(&request).await;
         }
@@ -581,6 +582,7 @@ impl Run {
             reference_latest_attachments: false,
             active_turn: true,
             latest_user_prefix: "",
+            pii_redaction: self.config.pii_redaction.as_ref(),
         };
         if !compactor.reduces(&request).await {
             return Ok(Resolution::Irreducible);
@@ -643,28 +645,38 @@ impl Run {
             boundary_tokens: policy.boundary_tokens,
             target_budget_tokens: budget,
         };
-        let request = CompactRequest {
-            messages: &self.messages,
-            budget_tokens: budget,
-            trigger: trigger_kind.clone(),
-            require_reduction,
-            reference_latest_attachments: reactive,
-            active_turn: true,
-            latest_user_prefix: "",
+        let outcome = if let Some(Err(err)) = self.config.pii_redaction.as_ref().filter(|c| c.enabled).map(|c| c.validate()) {
+            Err(CompactError::PolicyRefused(format!("Opt-in PII redaction failed closed: {err}")))
+        } else {
+            let request = CompactRequest {
+                messages: &self.messages,
+                budget_tokens: budget,
+                trigger: trigger_kind.clone(),
+                require_reduction,
+                reference_latest_attachments: reactive,
+                active_turn: true,
+                latest_user_prefix: "",
+                pii_redaction: self.config.pii_redaction.as_ref(),
+            };
+            or_cancelled(&self.cancel, compactor.compact(request)).await.ok_or(AgentError::Aborted)?
         };
-        let outcome = or_cancelled(&self.cancel, compactor.compact(request)).await.ok_or(AgentError::Aborted)?;
         let output = match outcome {
             Ok(output) => output,
             Err(CompactError::Aborted) => return Err(AgentError::Aborted),
             Err(error) => {
-                let (CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _)) = &error else {
-                    return Err(AgentError::Aborted);
+                let message = match &error {
+                    CompactError::Overflow(message)
+                    | CompactError::Failed(message)
+                    | CompactError::RouteFailed(message, _)
+                    | CompactError::PolicyRefused(message) => message,
+                    CompactError::Aborted => return Err(AgentError::Aborted),
                 };
                 self.emit(pass(PassStage::Failed { message: message.clone(), duration_ms: duration(&*self.env.clock) }));
                 self.emit(RunEvent::Compact(event(CompactStatus::Failed, before, pressure, duration(&*self.env.clock), 0, None)));
                 // Agent mode retries a failed compaction quietly once per
                 // turn: the context is still under the model's boundary and
-                // the next send's pass compacts again.
+                // the next send's pass compacts again. Fail-closed policy
+                // refusals (e.g. PII redaction errors) MUST propagate immediately.
                 if self.config.agent_mode && !self.quiet_compact_retry_used && matches!(error, CompactError::Failed(_) | CompactError::RouteFailed(..)) {
                     self.quiet_compact_retry_used = true;
                     return Ok(Ran::QuietFailure);
@@ -836,7 +848,7 @@ impl Run {
                 message_tokens_est: Some(pressure),
                 cause: Some(cause),
             })),
-            CompactError::Failed(cause) => {
+            CompactError::Failed(cause) | CompactError::PolicyRefused(cause) => {
                 AgentError::CompactFailed(Box::new(CompactFailure { stage: "pre_send", provider, model: self.model.clone(), cause }))
             }
             // `agentCompactFailedError`: the route that failed, not necessarily the conversation's.

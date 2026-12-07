@@ -880,6 +880,7 @@ fn request(messages: &[AgentMessage], require_reduction: bool) -> CompactRequest
         reference_latest_attachments: false,
         active_turn: false,
         latest_user_prefix: "",
+        pii_redaction: None,
     }
 }
 
@@ -1614,6 +1615,7 @@ async fn empty_assistant_text_delivers_decisive_outcome_past_300_and_tail_failur
             reference_latest_attachments: false,
             active_turn: true,
             latest_user_prefix: "",
+            pii_redaction: None,
         })
         .await
         .expect("compacts");

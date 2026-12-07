@@ -498,6 +498,7 @@ impl HostManualCompaction {
             reference_latest_attachments: false,
             active_turn: false,
             latest_user_prefix: "",
+            pii_redaction: None,
         };
         if require && !compactor.reduces(&request(true)).await {
             return Ok(Some(plan.no_token_reduction()));
@@ -514,7 +515,9 @@ impl HostManualCompaction {
         };
         let output = match compacted {
             Ok(output) => output,
-            Err(CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _)) => {
+            Err(
+                CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _) | CompactError::PolicyRefused(message),
+            ) => {
                 return self.record_failure(thread, &snapshot, &session_messages, &plan, None, (&message, Some(&message))).await.map(Some);
             }
             Err(CompactError::Aborted) => {
@@ -641,9 +644,12 @@ impl ManualCompaction for HostManualCompaction {
             reference_latest_attachments: false,
             active_turn: false,
             latest_user_prefix: "",
+            pii_redaction: None,
         };
         let output = compactor.compact(request).await.map_err(|error| match error {
-            CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _) => failed(DOMAIN, message),
+            CompactError::Overflow(message) | CompactError::Failed(message) | CompactError::RouteFailed(message, _) | CompactError::PolicyRefused(message) => {
+                failed(DOMAIN, message)
+            }
             CompactError::Aborted => failed(DOMAIN, "compact aborted"),
         })?;
         Ok(Some(output.messages.iter().map(row_of).collect()))

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    has_control_chars, read_bounded_response, validate_http_base_url,
+    classify_channel_send_error, has_control_chars, read_bounded_response, validate_http_base_url, validate_ws_url,
 };
 
 // WHY: Discord enforces a strict 2000-character limit per channel message.
@@ -22,12 +22,23 @@ const DISCORD_MAX_RETRY_AFTER_SECS: u64 = 3600;
 // WHY: Default Discord REST API base; overridable in tests for offline mock verification.
 pub const DISCORD_DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DiscordConfig {
     pub bot_token: String,
     pub api_base_url: String,
     pub http_timeout: Duration,
     pub heartbeat_interval: Duration,
+}
+
+impl std::fmt::Debug for DiscordConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscordConfig")
+            .field("bot_token", &"[REDACTED]")
+            .field("api_base_url", &self.api_base_url)
+            .field("http_timeout", &self.http_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .finish()
+    }
 }
 
 impl DiscordConfig {
@@ -41,8 +52,8 @@ impl DiscordConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.trim().is_empty() || has_control_chars(&self.bot_token) {
-            return Err(ChannelError::InvalidConfig("discord bot_token must be non-empty and free of control characters"));
+        if self.bot_token.is_empty() || self.bot_token != self.bot_token.trim() || has_control_chars(&self.bot_token) {
+            return Err(ChannelError::InvalidConfig("discord bot_token must be non-empty, trimmed, and free of control characters"));
         }
         validate_http_base_url(&self.api_base_url, "discord api_base_url must use http:// or https://")?;
         Ok(())
@@ -196,7 +207,7 @@ impl DiscordOutboundChannel {
             .header(reqwest::header::AUTHORIZATION, format!("Bot {}", self.config.bot_token))
             .send()
             .await
-            .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("discord", "gateway/bot transport failed")))?;
+            .map_err(|err| classify_channel_send_error("discord", &err, "gateway/bot transport failed"))?;
         let status = response.status().as_u16();
         let header_retry = parse_discord_retry_after_header(response.headers());
         let body = read_bounded_response("discord", response).await?;
@@ -212,11 +223,11 @@ impl DiscordOutboundChannel {
             status,
             detail: "invalid gateway/bot JSON".to_owned(),
         })?;
-        let gw_url = parsed
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
-            .ok_or_else(|| ChannelError::PlatformRejected { channel: "discord", status, detail: "missing gateway url".to_owned() })?;
+        let gw_url = parsed.get("url").and_then(Value::as_str).filter(|s| validate_ws_url(s)).ok_or_else(|| ChannelError::PlatformRejected {
+            channel: "discord",
+            status,
+            detail: "missing gateway url".to_owned(),
+        })?;
         Ok(gw_url.to_owned())
     }
 }
@@ -253,12 +264,17 @@ impl OutboundChannel for DiscordOutboundChannel {
             return Ok(());
         };
         let gw_url = self.fetch_gateway_url().await?;
-        *self.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gw_url);
-        self.slot.finish_start("discord", expected_gen, self.config.heartbeat_interval)
+        self.slot.finish_start_with("discord", expected_gen, self.config.heartbeat_interval, || {
+            *self.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gw_url);
+        })
     }
 
     async fn stop(&self, timeout: Duration) -> Result<(), ChannelError> {
-        self.slot.stop("discord", timeout).await
+        self.slot
+            .stop_with("discord", timeout, || {
+                *self.gateway_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            })
+            .await
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<DeliveryReceipt, ChannelError> {
@@ -285,7 +301,7 @@ impl OutboundChannel for DiscordOutboundChannel {
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("discord", "create message transport failed")))?;
+                .map_err(|err| classify_channel_send_error("discord", &err, "create message transport failed"))?;
             let status = response.status().as_u16();
             let header_retry = parse_discord_retry_after_header(response.headers());
             let body = read_bounded_response("discord", response).await?;
@@ -403,6 +419,12 @@ mod tests {
 
         channel.stop(Duration::from_secs(2)).await.expect("stop");
         assert!(!channel.is_running());
+        assert_eq!(channel.resolved_gateway_url(), None, "stop() must clear cached gateway_url");
         server_handle.abort();
+
+        // Manual Debug masks bot_token.
+        let dbg_cfg = format!("{:?}", DiscordConfig::new("discord-super-secret"));
+        assert!(!dbg_cfg.contains("discord-super-secret"));
+        assert!(dbg_cfg.contains("[REDACTED]"));
     }
 }

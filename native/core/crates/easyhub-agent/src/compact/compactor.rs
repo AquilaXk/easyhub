@@ -11,7 +11,7 @@ use easyhub_protocol::ProviderId;
 use easyhub_protocol::message_class::user_text::UserText;
 
 use super::conversation::conversation_compaction_input;
-use super::conversation::conversation_summary_input;
+use super::conversation::conversation_summary_input_with_pii;
 use super::dropped::Redactor;
 use super::dropped::dropped_summary;
 use super::estimate::MediaMeter;
@@ -23,13 +23,18 @@ use super::fresh::FreshContext;
 use super::fresh::FreshError;
 use super::fresh::FreshOptions;
 use super::fresh::fresh_context_compact_messages_with_skills;
+use super::pii::PiiRedactor;
 use super::skills::CurrentSkills;
+use super::summary_run::ForkRequest;
 use super::summary_run::ForkSource;
 use super::summary_run::Generated;
 use super::summary_run::RouteResolver;
 use super::summary_run::RouteStep;
 use super::summary_run::SummarizeContext;
+use super::summary_run::SummaryFailure;
 use super::summary_run::SummaryMode;
+use super::summary_run::SummaryResponse;
+use super::summary_run::SummaryRoute;
 use super::summary_run::elapsed_ms;
 use super::summary_run::plan;
 use super::summary_run::summarize_on_plan;
@@ -77,6 +82,15 @@ pub trait HandoffSource: Send + Sync {
 
     /// Cancel-safe. Called only when [`triggered`](Self::triggered).
     async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError>;
+
+    /// Cancel-safe summary handoff with optional opt-in PII redaction applied solely to summary
+    /// model inputs. Custom implementations that do not override this fail closed when `pii` is enabled.
+    async fn handoff_with_pii(&self, messages: &[AgentMessage], budget_tokens: u64, pii: Option<&PiiRedactor>) -> Result<Handoff, CompactError> {
+        if pii.is_some_and(PiiRedactor::is_enabled) {
+            return Err(CompactError::PolicyRefused("Opt-in PII redaction failed closed: handoff source does not support PII masking".into()));
+        }
+        self.handoff(messages, budget_tokens).await
+    }
 
     /// This source for the route the run moved to: its window-derived budgets from the route's compaction settings, and
     /// whatever it resolves from the session's route following the seated provider; `None` when it follows nothing.
@@ -268,6 +282,12 @@ impl Compactor for FreshCompactor {
     }
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
+        let pii_redactor = match request.pii_redaction {
+            Some(cfg) if cfg.enabled => {
+                Some(PiiRedactor::new(cfg.clone()).map_err(|err| CompactError::PolicyRefused(format!("Opt-in PII redaction failed closed: {err}")))?)
+            }
+            _ => None,
+        };
         self.prepare(request.messages).await;
         let started = tokio::time::Instant::now();
         let mut usage = None;
@@ -278,7 +298,7 @@ impl Compactor for FreshCompactor {
         if let Some(summary) = self.summary.as_ref()
             && summary.triggered(request.messages).await
         {
-            let handoff = summary.handoff(request.messages, request.budget_tokens).await?;
+            let handoff = summary.handoff_with_pii(request.messages, request.budget_tokens, pii_redactor.as_ref()).await?;
             handoff_text = handoff.text;
             usage = handoff.usage;
             input_excludes_cache = handoff.input_excludes_cache;
@@ -423,7 +443,11 @@ impl HandoffSource for PlannedHandoff {
     }
 
     async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError> {
-        let (step, generated) = self.summarize(messages, budget_tokens).await?;
+        self.handoff_with_pii(messages, budget_tokens, None).await
+    }
+
+    async fn handoff_with_pii(&self, messages: &[AgentMessage], budget_tokens: u64, pii: Option<&PiiRedactor>) -> Result<Handoff, CompactError> {
+        let (step, generated) = self.summarize_with_pii(messages, budget_tokens, pii).await?;
         let route = SummaryRouteUsed {
             step: step.name(),
             forked: generated.mode == "shared-prefix",
@@ -441,19 +465,52 @@ impl HandoffSource for PlannedHandoff {
     }
 }
 
+/// Cold fork sentinel used when opt-in PII redaction is active so summary generation never forks
+/// a cached wire prefix that may predate redaction and always routes through redacted summary input.
+struct ColdFork;
+
+#[async_trait]
+impl ForkSource for ColdFork {
+    fn warm(&self) -> bool {
+        false
+    }
+
+    fn request(&self) -> Option<ForkRequest> {
+        None
+    }
+
+    async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+        Err(SummaryFailure::Failed("shared-prefix fork disabled while PII redaction is active".into()))
+    }
+}
+
 impl PlannedHandoff {
     /// The summary on the route plan of the session's mode and cache warmth: the step whose route
     /// wrote it, and the run (fork or isolated request, and why a fork fell back).
     pub async fn summarize(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<(RouteStep, Generated), CompactError> {
+        self.summarize_with_pii(messages, budget_tokens, None).await
+    }
+
+    /// Same as [`Self::summarize`], applying opt-in HMAC PII redaction solely to the summary-bound
+    /// projection without mutating `messages`.
+    pub async fn summarize_with_pii(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        pii: Option<&PiiRedactor>,
+    ) -> Result<(RouteStep, Generated), CompactError> {
         let meter = self.parts.meter();
         let ctx = self.parts.context(&meter, false);
-        let input = conversation_summary_input(&ctx, messages).await?;
+        let input = conversation_summary_input_with_pii(&ctx, messages, pii).await?;
         let hard = 1.max((self.config.context_window as f64 / self.calibration()).floor() as u64);
         let mode = self.config.mode;
-        let warm = self.fork.warm();
+        let pii_active = pii.is_some_and(PiiRedactor::is_enabled);
+        let cold = ColdFork;
+        let fork: &dyn ForkSource = if pii_active { &cold } else { &*self.fork };
+        let warm = fork.warm();
         let cx = SummarizeContext {
             fresh: &ctx,
-            fork: &*self.fork,
+            fork,
             resolver: &*self.resolver,
             reserve_tokens: self.config.reserve_tokens,
             compact_budget_tokens: budget_tokens,

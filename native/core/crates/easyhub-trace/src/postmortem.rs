@@ -624,7 +624,8 @@ fn summarize_event(event: &RunTraceEvent, content: &Value) -> String {
         }
         _ => {
             let body = content_text(content);
-            collapse_and_cap(if body.is_empty() { &event.content_json } else { &body }, SUMMARY_CAP)
+            let fallback = if body.is_empty() { value_text(content) } else { body };
+            collapse_and_cap(&fallback, SUMMARY_CAP)
         }
     }
 }
@@ -797,5 +798,14 @@ mod tests {
         let md = report.render_markdown();
         assert!(!md.contains("\n## injected"));
         assert!(md.contains("bad \\| reason ## injected"));
+
+        // Oversized whitespace-padded payload must NOT fall back to scanning raw event.content_json.
+        let whitespace_bomb = format!("{}TAIL_SHOULD_NOT_BE_SCANNED", " ".repeat(MAX_EVENT_CONTENT_BYTES + 1024));
+        let ws_events =
+            vec![RunTraceEvent { seq: 1, event_type: "custom.whitespace".into(), category: "trace".into(), content_json: whitespace_bomb, truncated: false }];
+        let ws_report = build_postmortem(&base_snapshot("success", 1), &ws_events, None);
+        assert!(ws_report.timeline[0].truncated);
+        assert!(ws_report.timeline[0].summary.is_empty());
+        assert!(!ws_report.timeline[0].summary.contains("TAIL_SHOULD_NOT_BE_SCANNED"));
     }
 }

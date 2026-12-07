@@ -240,7 +240,7 @@ pub struct AnswerSet {
 }
 
 /// Connection settings for a single-evaluation [`TypeSafeClient`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TypeSafeConnection {
     pub endpoint_url: String,
     pub api_key: String,
@@ -251,11 +251,29 @@ pub struct TypeSafeConnection {
     pub retry_backoff: Duration,
 }
 
+impl std::fmt::Debug for TypeSafeConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypeSafeConnection")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("request_timeout", &self.request_timeout)
+            .field("deadline", &self.deadline)
+            .field("max_attempts", &self.max_attempts)
+            .field("retry_backoff", &self.retry_backoff)
+            .finish()
+    }
+}
+
 impl TypeSafeConnection {
     pub fn validate(&self) -> Result<(), TypeSafeError> {
-        let url = self.endpoint_url.trim();
-        if url.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(TypeSafeError::InvalidConfig("endpoint_url must use http:// or https://".to_owned()));
+        let raw_url = self.endpoint_url.as_str();
+        if raw_url.is_empty() || raw_url != raw_url.trim() || raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(TypeSafeError::InvalidConfig("endpoint_url must be a valid trimmed http:// or https:// URL".to_owned()));
+        }
+        let parsed = url::Url::parse(raw_url).map_err(|_| TypeSafeError::InvalidConfig("endpoint_url must be a valid http:// or https:// URL".to_owned()))?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return Err(TypeSafeError::InvalidConfig("endpoint_url must use http:// or https:// with a host".to_owned()));
         }
         if self.api_key.trim().is_empty() || self.api_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(TypeSafeError::InvalidConfig("api_key must be non-empty and free of control characters".to_owned()));
@@ -293,7 +311,9 @@ impl TypeSafeClient {
     /// no automatic decompression, 64 KiB body cap, and multi-point deadline enforcement.
     pub async fn ask(&self, state: &Value, questions: &BTreeMap<String, TypeSafeQuestion>) -> Result<AnswerSet, TypeSafeError> {
         let deadline_ms = u64::try_from(self.connection.deadline.as_millis()).unwrap_or(u64::MAX);
-        let deadline_at = RtInstant::now() + self.connection.deadline;
+        let deadline_at = RtInstant::now()
+            .checked_add(self.connection.deadline)
+            .ok_or_else(|| TypeSafeError::InvalidConfig("deadline duration overflows monotonic clock".to_owned()))?;
 
         let payload = build_request_payload(state, &self.connection.model, questions);
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| TypeSafeError::InvalidConfig("state is not JSON serializable".to_owned()))?;
@@ -589,8 +609,10 @@ impl<V: Clone> LruTtlCache<V> {
         if self.capacity == 0 || self.ttl.is_zero() {
             return;
         }
+        let Some(expires_at) = now.checked_add(self.ttl) else {
+            return;
+        };
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expires_at = now + self.ttl;
         guard.order.retain(|k| k != &key);
         guard.order.push_back(key.clone());
         guard.entries.insert(key, (value, expires_at));
@@ -743,19 +765,11 @@ impl TypeSafeGuardrail {
                 return Ok(TypeSafeVerdict::Deny { code: "typesafe.state_unusable", reason, cached: false, state_digest: None });
             }
         };
-        let state_obj = serde_json::json!({
-            "tool_call": {
-                "name": tool_name,
-                "arguments": arguments_text,
-            }
-        });
-        let state_text = canonical_json(&state_obj).map_err(TypeSafeError::InvalidConfig)?;
-        let full_cache_key = sha256_hex_prefix(state_text.as_bytes(), 64);
-        let state_digest = full_cache_key[..MODEL_DIGEST_CHARS].to_owned();
-
-        // No truncation: reject locally when canonical argument char count exceeds `max_state_chars`.
+        // No truncation: reject locally when canonical argument char count exceeds `max_state_chars`
+        // BEFORE constructing/serializing `state_obj` (escaping quotes can double byte size past MAX_CANONICAL_JSON_BYTES).
         let char_count = arguments_text.chars().count();
         if char_count > self.max_state_chars {
+            let state_digest = sha256_hex_prefix(arguments_text.as_bytes(), MODEL_DIGEST_CHARS);
             return Ok(TypeSafeVerdict::Deny {
                 code: "typesafe.state_unusable",
                 reason: format!("arguments length {char_count} exceeds max_state_chars={}", self.max_state_chars),
@@ -763,6 +777,20 @@ impl TypeSafeGuardrail {
                 state_digest: Some(state_digest),
             });
         }
+        let state_obj = serde_json::json!({
+            "tool_call": {
+                "name": tool_name,
+                "arguments": arguments_text,
+            }
+        });
+        let state_text = match canonical_json(&state_obj) {
+            Ok(text) => text,
+            Err(reason) => {
+                return Ok(TypeSafeVerdict::Deny { code: "typesafe.state_unusable", reason, cached: false, state_digest: None });
+            }
+        };
+        let full_cache_key = sha256_hex_prefix(state_text.as_bytes(), 64);
+        let state_digest = full_cache_key[..MODEL_DIGEST_CHARS].to_owned();
 
         if let Some(hit) = self.cache.get(&full_cache_key) {
             return Ok(verdict_from_cached(&hit, self.threshold, true));
@@ -1024,5 +1052,44 @@ mod tests {
         let err = drip_guardrail.evaluate("shell", &json!({"cmd": "ls"})).await.unwrap_err();
         assert!(matches!(err, TypeSafeError::DeadlineExceeded { .. }));
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn validates_untrimmed_url_masks_debug_guards_instant_overflow_and_checks_max_state_chars_before_state_obj() {
+        // 1. Untrimmed URL, missing host, and malformed URL are rejected fail-closed.
+        for bad in [" https://example.com/v1", "https://example.com/v1\n", "https://", "https://[::1/v1"] {
+            let mut conn = test_conn("http://127.0.0.1:9".into());
+            conn.endpoint_url = bad.into();
+            assert!(matches!(TypeSafeClient::new(conn), Err(TypeSafeError::InvalidConfig(_))), "expected rejection for {bad:?}");
+        }
+
+        // 2. Manual Debug masks api_key on both TypeSafeConnection and TypeSafeClient.
+        let conn = test_conn("http://127.0.0.1:9".into());
+        let dbg_conn = format!("{conn:?}");
+        assert!(!dbg_conn.contains("test-secret-key"));
+        assert!(dbg_conn.contains("[REDACTED]"));
+        let client = TypeSafeClient::new(conn).unwrap();
+        let dbg_client = format!("{client:?}");
+        assert!(!dbg_client.contains("test-secret-key"));
+        assert!(dbg_client.contains("[REDACTED]"));
+
+        // 3. Duration::MAX never panics in LruTtlCache or TypeSafeClient::ask.
+        let cache: LruTtlCache<u32> = LruTtlCache::new(4, Duration::MAX);
+        cache.put_at("k".into(), 1, Instant::now());
+        assert!(cache.is_empty());
+
+        let mut overflow_conn = test_conn("http://127.0.0.1:9".into());
+        overflow_conn.deadline = Duration::MAX;
+        let overflow_client = TypeSafeClient::new(overflow_conn).unwrap();
+        let err = overflow_client.ask(&json!({}), &BTreeMap::new()).await.unwrap_err();
+        assert!(matches!(err, TypeSafeError::InvalidConfig(ref m) if m.contains("overflows")));
+
+        // 4. Quote-heavy payload under MAX_CANONICAL_JSON_BYTES whose double-escaped state_obj would exceed
+        //    MAX_CANONICAL_JSON_BYTES MUST still return `typesafe.state_unusable`, not InvalidConfig.
+        let unused_server = MockServer::start().await;
+        let guardrail = TypeSafeGuardrail::new(TypeSafeGuardrailConfig::with_defaults(test_conn(unused_server.uri()))).unwrap();
+        let quote_heavy = json!({ "data": "\"".repeat(300_000) });
+        let verdict = guardrail.evaluate("shell", &quote_heavy).await.expect("must return Deny verdict, not Err");
+        assert!(matches!(verdict, TypeSafeVerdict::Deny { code: "typesafe.state_unusable", .. }));
     }
 }

@@ -48,7 +48,7 @@ use super::offer::Caller;
 use super::offer::Card;
 use super::offer::offered_scopes;
 use super::offer::row_fields;
-use super::reviewer::{PreApprovalReviewer, ReviewOutcome, ReviewRequest};
+use super::reviewer::{PreApprovalReviewer, ReviewOutcome, ReviewRequest, ReviewVerdict};
 use super::run_policy::RUN_FORBIDDEN_REASON;
 use super::run_policy::forbidden_in_run;
 use super::session_grants::SessionGrants;
@@ -393,27 +393,12 @@ impl ToolPolicy {
         let mut outbound_approved = false;
         match verdict {
             GateVerdict::Run { remembered } => {
-                if let Some(reviewer) = &self.reviewer {
-                    let review_req = ReviewRequest { tool_name: call_name.clone(), args: call_args.clone(), user_messages: Vec::new() };
-                    let review_verdict = tokio::select! {
-                        () = rq.cancel.cancelled() => return Err(cancelled()),
-                        v = reviewer.review_call(&review_req) => v.enforce_policy(),
-                    };
-                    match review_verdict.outcome {
-                        ReviewOutcome::Allow => {}
-                        ReviewOutcome::Deny => {
-                            return Err(denied(
-                                name,
-                                ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() },
-                                &format!(": {}", review_verdict.reason),
-                            ));
-                        }
-                        ReviewOutcome::Ask => {
-                            let _ = self
-                                .ask(&rq, AskSpec { name: &call_name, args: &call_args, reason: &review_verdict.reason, request: None, audit: None, account })
-                                .await?;
-                        }
-                    }
+                if let Some(review_verdict) = self.run_reviewer(&rq, name, &call_name, &call_args).await?
+                    && review_verdict.outcome == ReviewOutcome::Ask
+                {
+                    let _ = self
+                        .ask(&rq, AskSpec { name: &call_name, args: &call_args, reason: &review_verdict.reason, request: None, audit: None, account })
+                        .await?;
                 }
                 outbound_approved = remembered;
             }
@@ -421,16 +406,7 @@ impl ToolPolicy {
                 return Err(denied(name, ToolErrorCode::DeniedByPolicy { rule: rule.name().into() }, &format!(" by hook: {reason}")));
             }
             GateVerdict::Ask(plan) => {
-                if let Some(reviewer) = &self.reviewer {
-                    let review_req = ReviewRequest { tool_name: call_name.clone(), args: call_args.clone(), user_messages: Vec::new() };
-                    let review_verdict = tokio::select! {
-                        () = rq.cancel.cancelled() => return Err(cancelled()),
-                        v = reviewer.review_call(&review_req) => v.enforce_policy(),
-                    };
-                    if review_verdict.outcome == ReviewOutcome::Deny {
-                        return Err(denied(name, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() }, &format!(": {}", review_verdict.reason)));
-                    }
-                }
+                let _ = self.run_reviewer(&rq, name, &call_name, &call_args).await?;
                 let AskPlan { reason, request, audit } = *plan;
                 let answer = self
                     .ask(&rq, AskSpec { name: &call_name, args: &call_args, reason: &reason, request: Some(&request), audit: Some(&audit), account })
@@ -447,6 +423,33 @@ impl ToolPolicy {
 
         let allow_not_saved = self.connector_approval(&rq, &call_name, &call_args, outbound_approved, account).await?;
         Ok((Authorized { name: call_name, args: call_args, allow_not_saved }, bound.map(|bound| bound.binding)))
+    }
+
+    async fn run_reviewer(&self, rq: &AuthorizeRequest<'_>, name: &str, call_name: &str, call_args: &Value) -> Result<Option<ReviewVerdict>, ToolError> {
+        let Some(reviewer) = &self.reviewer else {
+            return Ok(None);
+        };
+        let review_req = ReviewRequest { tool_name: call_name.to_owned(), args: call_args.clone(), user_messages: Vec::new() };
+        let review_verdict = tokio::select! {
+            () = rq.cancel.cancelled() => return Err(cancelled()),
+            v = reviewer.review_call(&review_req) => v.enforce_policy(),
+        };
+        match review_verdict.outcome {
+            ReviewOutcome::Allow => Ok(Some(review_verdict)),
+            ReviewOutcome::Deny => {
+                Err(denied(name, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() }, &format!(": {}", review_verdict.reason)))
+            }
+            ReviewOutcome::Ask => {
+                if rq.facts.run.is_some_and(|run| run.is_granted()) {
+                    return Err(denied(
+                        name,
+                        ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() },
+                        &format!(": {} (interactive approval unavailable in non-interactive run)", review_verdict.reason),
+                    ));
+                }
+                Ok(Some(review_verdict))
+            }
+        }
     }
 
     async fn run_hook(&self, rq: &AuthorizeRequest<'_>) -> Result<Option<HookDecision>, ToolError> {
@@ -1374,5 +1377,46 @@ mod tests {
         let err = h.run(&combined_deny, &lead, "shell", json!({"cmd": "curl evil"})).await.expect_err("reviewer overrides hook ask to deny");
         assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
         assert_eq!(h.asks().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn non_interactive_schedule_and_webhook_runs_fail_closed_when_reviewer_returns_ask() {
+        use super::super::reviewer::{AuthorizationBasis, ReviewOutcome, ReviewVerdict, RiskLevel};
+
+        struct FixedReviewer(ReviewVerdict);
+
+        #[async_trait]
+        impl PreApprovalReviewer for FixedReviewer {
+            async fn review_call(&self, _request: &ReviewRequest) -> ReviewVerdict {
+                self.0.clone()
+            }
+        }
+
+        let tools = Tools::default().with("shell", None).with("github", Some(ActionKind::Comment));
+        let h = Harness::new(tools);
+        let ask_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict::fallback_ask("needs human verification"))));
+        let allow_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict {
+            outcome: ReviewOutcome::Allow,
+            risk: RiskLevel::Low,
+            authorization: AuthorizationBasis::Explicit,
+            reason: "low risk".into(),
+        })));
+
+        for run_kind in [RunKind::Schedule, RunKind::Webhook] {
+            let run_facts = SessionFacts { run: Some(run_kind), ..bot() };
+
+            // GateVerdict::Run + ReviewOutcome::Ask MUST fail closed (never auto-allowed by answer_for_run).
+            let err = h.run(&ask_policy, &run_facts, "shell", json!({"cmd": "rm -rf tmp"})).await.expect_err("non-interactive Ask on Run must deny");
+            assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+            assert!(err.message_for_model.contains("needs human verification"));
+
+            // GateVerdict::Ask (outbound comment) + ReviewOutcome::Ask MUST also fail closed.
+            let err = h.run(&ask_policy, &run_facts, "github", comment_args()).await.expect_err("non-interactive Ask on Outbound must deny");
+            assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+
+            // Explicit ReviewOutcome::Allow still proceeds without asking in granted runs.
+            h.run(&allow_policy, &run_facts, "shell", json!({"cmd": "ls"})).await.expect("explicit allow passes");
+        }
+        assert!(h.asks().is_empty(), "non-interactive runs must never display approval cards");
     }
 }

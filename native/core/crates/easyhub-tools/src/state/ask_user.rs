@@ -361,7 +361,7 @@ fn quote(text: &str) -> String {
     serde_json::to_string(text).expect("strings serialize")
 }
 
-fn format_answers(questions: &[Question], answers: &[Option<Answer>]) -> String {
+fn format_answers_body(questions: &[Question], answers: &[Option<Answer>]) -> String {
     let parts: Vec<String> = questions
         .iter()
         .zip(answers)
@@ -375,7 +375,7 @@ fn format_answers(questions: &[Question], answers: &[Option<Answer>]) -> String 
             }
         })
         .collect();
-    format!("User has answered your questions: {}. {CONTINUE}", parts.join("; "))
+    format!("User has answered your questions: {}.", parts.join("; "))
 }
 
 /// The text of an `ask_user` call for the user's decision: the answers, or the dismissal.
@@ -401,7 +401,7 @@ pub fn result_text_with_fields(questions: &[Question], fields: &[FormField], res
         segments.push(format!("User replied in chat: {}.", quote(reply)));
     }
     if has_answers {
-        segments.push(format_answers(questions, &answers));
+        segments.push(format_answers_body(questions, &answers));
     }
     if let Some(summary) = form_summary {
         segments.push(summary);
@@ -409,7 +409,7 @@ pub fn result_text_with_fields(questions: &[Question], fields: &[FormField], res
     if segments.is_empty() {
         return ASK_USER_DISMISSED.to_owned();
     }
-    if has_answers { segments.join(" ") } else { format!("{} {CONTINUE}", segments.join(" ")) }
+    format!("{} {CONTINUE}", segments.join(" "))
 }
 
 fn format_form_answers(fields: &[FormField], edited: Option<&std::collections::BTreeMap<String, String>>) -> Option<String> {
@@ -609,10 +609,19 @@ mod tests {
         submitted.insert("env".to_owned(), "prod".to_owned());
         submitted.insert("undeclared".to_owned(), "ignored".to_owned());
         form_decision.edited_args = Some(submitted);
-        let out = result_text_with_fields(&[], &parsed, &decided(form_decision));
+        let out = result_text_with_fields(&[], &parsed, &decided(form_decision.clone()));
         assert!(out.contains("\"full_name\"=\"Ada Lovelace\""));
         assert!(out.contains("\"env\"=\"prod\""));
         assert!(!out.contains("undeclared"));
         assert!(out.ends_with(CONTINUE));
+
+        // Simultaneous questions + fields: form values MUST precede the trailing CONTINUE guidance.
+        form_decision.answers = Some(vec![Some(QuestionAnswer { selected: vec!["A".into()], text: None }), None]);
+        let combined = result_text_with_fields(&questions(), &parsed, &decided(form_decision));
+        let q_idx = combined.find("User has answered your questions:").expect("questions section");
+        let f_idx = combined.find("User submitted form values:").expect("form section");
+        let c_idx = combined.find(CONTINUE).expect("continue guidance");
+        assert!(q_idx < f_idx && f_idx < c_idx, "unexpected ordering: {combined}");
+        assert!(combined.ends_with(CONTINUE));
     }
 }

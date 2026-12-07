@@ -155,6 +155,7 @@ mod tests {
             reference_latest_attachments: false,
             active_turn: true,
             latest_user_prefix: "",
+            pii_redaction: None,
         };
 
         retiring.compact(ask(0)).await.unwrap();

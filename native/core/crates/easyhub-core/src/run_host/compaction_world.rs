@@ -602,6 +602,7 @@ pub(crate) mod tests {
                 reference_latest_attachments: false,
                 active_turn: true,
                 latest_user_prefix: "",
+                pii_redaction: None,
             })
             .await
             .unwrap();
@@ -730,6 +731,15 @@ impl HandoffSource for FoldHandoff {
     }
 
     async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64) -> Result<Handoff, CompactError> {
+        self.handoff_with_pii(messages, budget_tokens, None).await
+    }
+
+    async fn handoff_with_pii(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        pii: Option<&easyhub_agent::compact::pii::PiiRedactor>,
+    ) -> Result<Handoff, CompactError> {
         let (saved, sender) = fork_on_seated(&self.seated, self.store.compaction_fork(&self.thread));
         // The loop can settle more tool rounds after assembly. Warmth, sizing and the send
         // must all use this fold's entry, not independently look up whatever is latest.
@@ -739,7 +749,7 @@ impl HandoffSource for FoldHandoff {
             resolver: self.planned.resolver.clone(),
             config: self.planned.config.clone(),
         };
-        planned.handoff(messages, budget_tokens).await
+        planned.handoff_with_pii(messages, budget_tokens, pii).await
     }
 }
 

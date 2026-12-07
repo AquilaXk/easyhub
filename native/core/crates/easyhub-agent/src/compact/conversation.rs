@@ -260,12 +260,29 @@ pub struct SummaryInput {
 /// active user request as orientation (kept verbatim in the successor's
 /// conversation without being replaced or duplicated).
 pub async fn conversation_summary_input(ctx: &FreshContext<'_>, messages: &[AgentMessage]) -> Result<SummaryInput, crate::env::CompactError> {
+    conversation_summary_input_with_pii(ctx, messages, None).await
+}
+
+/// Same as [`conversation_summary_input`], applying opt-in deterministic HMAC PII redaction
+/// (`redact_compaction_pii`) to the summary-bound projection only (active request, prior summary,
+/// and conversation records) without mutating the caller's live `messages` slice.
+/// Fails closed with [`crate::env::CompactError::PolicyRefused`] if redaction violates scan bounds.
+pub async fn conversation_summary_input_with_pii(
+    ctx: &FreshContext<'_>,
+    messages: &[AgentMessage],
+    pii: Option<&super::pii::PiiRedactor>,
+) -> Result<SummaryInput, crate::env::CompactError> {
+    let pii = pii.filter(|r| r.is_enabled());
+    let map_pii_err = |err: super::pii::PiiError| crate::env::CompactError::PolicyRefused(format!("Opt-in PII redaction failed closed: {err}"));
     let source = split_fresh_source(ctx, messages).await;
     let latest_user = latest_actual_user_instruction_index(&source.live);
     let active_request = match latest_user {
         Some(index) => {
             let stripped = strip_runtime_user_context(&source.live[index]);
             let mut resolved = super::text_utils::with_referenced_text(ctx.attachments, vec![stripped]).await?;
+            if let Some(redactor) = pii {
+                resolved = super::redact::redact_compaction_pii(&resolved, redactor).map_err(map_pii_err)?;
+            }
             let text = redact_raw_secret_string(&content_text(&resolved.remove(0).message.content));
             (!js_trim(&text).is_empty()).then(|| head_tail_bounded(&text, SUMMARY_TOOL_MAX_CHARS, SUMMARY_TOOL_HEAD_CHARS, SUMMARY_TOOL_TAIL_CHARS))
         }
@@ -274,8 +291,13 @@ pub async fn conversation_summary_input(ctx: &FreshContext<'_>, messages: &[Agen
     let mut turn_input: Vec<usize> = pending_task_notification_indexes(&source.live);
     turn_input.extend(latest_user);
     let rest: Vec<AgentMessage> = source.live.iter().enumerate().filter(|(i, _)| !turn_input.contains(i)).map(|(_, m)| m.clone()).collect();
-    let rest = super::text_utils::with_referenced_text(ctx.attachments, rest).await?;
-    let mut out: Vec<AgentMessage> = source.previous_summary.into_iter().collect();
+    let mut rest = super::text_utils::with_referenced_text(ctx.attachments, rest).await?;
+    let mut previous: Vec<AgentMessage> = source.previous_summary.into_iter().collect();
+    if let Some(redactor) = pii {
+        previous = super::redact::redact_compaction_pii(&previous, redactor).map_err(map_pii_err)?;
+        rest = super::redact::redact_compaction_pii(&rest, redactor).map_err(map_pii_err)?;
+    }
+    let mut out: Vec<AgentMessage> = previous;
     out.extend(conversation_rows(&rest, true));
     Ok(SummaryInput { messages: out, active_request })
 }

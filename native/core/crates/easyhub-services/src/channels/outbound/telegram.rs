@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    has_control_chars, read_bounded_response, validate_http_base_url,
+    classify_channel_send_error, has_control_chars, read_bounded_response, validate_http_base_url,
 };
 
 // WHY: Telegram Bot API caps plain sendMessage text at 4096 UTF-16 code units.
@@ -21,12 +21,23 @@ pub const TELEGRAM_POLL_TIMEOUT_SECS: u64 = 25;
 // WHY: Default Bot API base URL; overridable in tests for offline mock verification.
 pub const TELEGRAM_DEFAULT_API_BASE: &str = "https://api.telegram.org";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TelegramConfig {
     pub bot_token: String,
     pub api_base_url: String,
     pub http_timeout: Duration,
     pub poll_interval: Duration,
+}
+
+impl std::fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("bot_token", &"[REDACTED]")
+            .field("api_base_url", &self.api_base_url)
+            .field("http_timeout", &self.http_timeout)
+            .field("poll_interval", &self.poll_interval)
+            .finish()
+    }
 }
 
 impl TelegramConfig {
@@ -40,9 +51,9 @@ impl TelegramConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        let token = self.bot_token.trim();
-        if token.is_empty() || has_control_chars(token) || token.contains(['/', '?', '#', ' ', '\t']) {
-            return Err(ChannelError::InvalidConfig("telegram bot_token must be non-empty and URL-path safe"));
+        let token = self.bot_token.as_str();
+        if token.is_empty() || token != token.trim() || has_control_chars(token) || token.contains(['/', '?', '#', ' ', '\t']) {
+            return Err(ChannelError::InvalidConfig("telegram bot_token must be non-empty, trimmed, and URL-path safe"));
         }
         validate_http_base_url(&self.api_base_url, "telegram api_base_url must use http:// or https://")?;
         Ok(())
@@ -105,7 +116,7 @@ impl TelegramOutboundChannel {
             .json(&payload)
             .send()
             .await
-            .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("telegram", "getUpdates transport failed")))?;
+            .map_err(|err| classify_channel_send_error("telegram", &err, "getUpdates transport failed"))?;
         let status = response.status().as_u16();
         let body = read_bounded_response("telegram", response).await?;
         if status == 429 {
@@ -183,7 +194,7 @@ impl OutboundChannel for TelegramOutboundChannel {
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("telegram", "sendMessage transport failed")))?;
+                .map_err(|err| classify_channel_send_error("telegram", &err, "sendMessage transport failed"))?;
             let status = response.status().as_u16();
             let body = read_bounded_response("telegram", response).await?;
             if status == 429 {
@@ -284,5 +295,12 @@ mod tests {
         channel.stop(Duration::from_secs(2)).await.expect("stop");
         assert!(!channel.is_running());
         server_handle.abort();
+
+        // Untrimmed token/URL rejected and Debug masks bot_token.
+        let bad_tok = TelegramConfig::new("123456:TEST_TOKEN\r\n");
+        assert!(matches!(bad_tok.validate(), Err(ChannelError::InvalidConfig(_))));
+        let dbg_cfg = format!("{:?}", TelegramConfig::new("123456:SUPER_SECRET_BOT"));
+        assert!(!dbg_cfg.contains("SUPER_SECRET_BOT"));
+        assert!(dbg_cfg.contains("[REDACTED]"));
     }
 }

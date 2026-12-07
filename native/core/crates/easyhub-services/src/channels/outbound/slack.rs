@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     ChannelError, ChannelUnavailable, DEFAULT_CHANNEL_HTTP_TIMEOUT, DeliveryReceipt, OutboundChannel, OutboundMessage, WorkerSlot, build_channel_http_client,
-    has_control_chars, read_bounded_response, validate_http_base_url,
+    classify_channel_send_error, has_control_chars, read_bounded_response, validate_http_base_url, validate_ws_url,
 };
 
 // WHY: Bounds 429 Retry-After waits inline on outbound workers to 15 seconds.
@@ -19,7 +19,7 @@ pub const SLACK_MAX_OUTBOUND_RETRY_DELAY_SECS: u64 = 15;
 // WHY: Default Slack Web API root; overridable in tests for offline mock verification.
 pub const SLACK_DEFAULT_API_BASE: &str = "https://slack.com/api";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SlackConfig {
     /// Bot User OAuth token (`xoxb-...`) used for `chat.postMessage`.
     pub bot_token: String,
@@ -28,6 +28,18 @@ pub struct SlackConfig {
     pub api_base_url: String,
     pub http_timeout: Duration,
     pub heartbeat_interval: Duration,
+}
+
+impl std::fmt::Debug for SlackConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackConfig")
+            .field("bot_token", &"[REDACTED]")
+            .field("app_token", &"[REDACTED]")
+            .field("api_base_url", &self.api_base_url)
+            .field("http_timeout", &self.http_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .finish()
+    }
 }
 
 impl SlackConfig {
@@ -42,11 +54,11 @@ impl SlackConfig {
     }
 
     pub fn validate(&self) -> Result<(), ChannelError> {
-        if self.bot_token.trim().is_empty() || has_control_chars(&self.bot_token) {
-            return Err(ChannelError::InvalidConfig("slack bot_token must be non-empty and free of control characters"));
+        if self.bot_token.is_empty() || self.bot_token != self.bot_token.trim() || has_control_chars(&self.bot_token) {
+            return Err(ChannelError::InvalidConfig("slack bot_token must be non-empty, trimmed, and free of control characters"));
         }
-        if self.app_token.trim().is_empty() || has_control_chars(&self.app_token) {
-            return Err(ChannelError::InvalidConfig("slack app_token must be non-empty and free of control characters"));
+        if self.app_token.is_empty() || self.app_token != self.app_token.trim() || has_control_chars(&self.app_token) {
+            return Err(ChannelError::InvalidConfig("slack app_token must be non-empty, trimmed, and free of control characters"));
         }
         validate_http_base_url(&self.api_base_url, "slack api_base_url must use http:// or https://")?;
         Ok(())
@@ -111,7 +123,7 @@ impl SlackOutboundChannel {
             .bearer_auth(&self.config.app_token)
             .send()
             .await
-            .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("slack", "apps.connections.open transport failed")))?;
+            .map_err(|err| classify_channel_send_error("slack", &err, "apps.connections.open transport failed"))?;
         let status = response.status().as_u16();
         let retry_after = parse_retry_after_header(response.headers());
         let body = read_bounded_response("slack", response).await?;
@@ -129,11 +141,11 @@ impl SlackOutboundChannel {
         if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(ChannelError::PlatformRejected { channel: "slack", status, detail: "apps.connections.open returned ok=false".to_owned() });
         }
-        let wss_url = parsed
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
-            .ok_or_else(|| ChannelError::PlatformRejected { channel: "slack", status, detail: "missing Socket Mode url".to_owned() })?;
+        let wss_url = parsed.get("url").and_then(Value::as_str).filter(|s| validate_ws_url(s)).ok_or_else(|| ChannelError::PlatformRejected {
+            channel: "slack",
+            status,
+            detail: "missing Socket Mode url".to_owned(),
+        })?;
         Ok(wss_url.to_owned())
     }
 }
@@ -157,12 +169,17 @@ impl OutboundChannel for SlackOutboundChannel {
             return Ok(());
         };
         let wss_url = self.open_socket_mode_url().await?;
-        *self.socket_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wss_url);
-        self.slot.finish_start("slack", expected_gen, self.config.heartbeat_interval)
+        self.slot.finish_start_with("slack", expected_gen, self.config.heartbeat_interval, || {
+            *self.socket_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wss_url);
+        })
     }
 
     async fn stop(&self, timeout: Duration) -> Result<(), ChannelError> {
-        self.slot.stop("slack", timeout).await
+        self.slot
+            .stop_with("slack", timeout, || {
+                *self.socket_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            })
+            .await
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<DeliveryReceipt, ChannelError> {
@@ -191,7 +208,7 @@ impl OutboundChannel for SlackOutboundChannel {
             .json(&payload)
             .send()
             .await
-            .map_err(|_| ChannelError::Unavailable(ChannelUnavailable::new("slack", "chat.postMessage transport failed")))?;
+            .map_err(|err| classify_channel_send_error("slack", &err, "chat.postMessage transport failed"))?;
         let status = response.status().as_u16();
         let retry_after = parse_retry_after_header(response.headers());
         let body = read_bounded_response("slack", response).await?;
@@ -288,7 +305,14 @@ mod tests {
 
         channel.stop(Duration::from_secs(2)).await.expect("stop");
         assert!(!channel.is_running());
+        assert_eq!(channel.resolved_socket_url(), None, "stop() must clear cached socket_url");
         server_handle.abort();
+
+        // Manual Debug masks bot_token and app_token.
+        let dbg_cfg = format!("{:?}", SlackConfig::new("xoxb-secret-bot", "xapp-secret-app"));
+        assert!(!dbg_cfg.contains("xoxb-secret-bot"));
+        assert!(!dbg_cfg.contains("xapp-secret-app"));
+        assert!(dbg_cfg.contains("[REDACTED]"));
     }
 
     #[tokio::test]
@@ -362,6 +386,53 @@ mod tests {
 
         channel.stop(Duration::from_secs(2)).await.expect("stop");
         assert!(!channel.is_running());
+        assert_eq!(channel.resolved_socket_url(), None, "stop() must clear cached socket_url");
         server_handle.abort();
+
+        // A concurrent stop() while apps.connections.open is in flight MUST leave socket_url = None.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_addr = slow_listener.local_addr().expect("addr");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let slow_server = tokio::spawn(async move {
+            if let Ok((stream, _)) = slow_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let entered = Mutex::new(Some(entered_tx));
+                let release = Mutex::new(Some(release_rx));
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let tx = entered.lock().unwrap().take();
+                    let rx = release.lock().unwrap().take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"ok":true,"url":"wss://stale.slack.com/ok"}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            }
+        });
+        let mut slow_cfg = SlackConfig::new("xoxb-test", "xapp-test");
+        slow_cfg.api_base_url = format!("http://{slow_addr}");
+        let race_channel = Arc::new(SlackOutboundChannel::new(slow_cfg).unwrap());
+        let start_chan = Arc::clone(&race_channel);
+        let start_task = tokio::spawn(async move { start_chan.start().await });
+        entered_rx.await.expect("server received open request");
+        race_channel.stop(Duration::from_secs(1)).await.expect("concurrent stop");
+        let _ = release_tx.send(());
+        let start_res = start_task.await.expect("join start");
+        assert!(start_res.is_err(), "start() raced with stop() must fail closed");
+        assert!(!race_channel.is_running());
+        assert_eq!(race_channel.resolved_socket_url(), None, "stale start() must NOT populate socket_url after stop()");
+        slow_server.abort();
     }
 }
