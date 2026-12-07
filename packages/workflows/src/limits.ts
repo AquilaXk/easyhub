@@ -32,6 +32,8 @@ export const MAX_SUBJECT_KEY_BYTES = 256;
 export const MAX_HISTORY_ENTRIES = 1_024;
 // WHY: bounds serialized snapshot payload size accepted during restoration.
 export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+// WHY: bounds durable instances accepted per snapshot during in-memory or serialized restoration.
+export const MAX_SNAPSHOT_INSTANCES = 1_024;
 
 export const FORBIDDEN_PROPERTY_KEYS: ReadonlySet<string> = new Set([
   '__proto__',

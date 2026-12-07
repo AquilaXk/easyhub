@@ -13,6 +13,7 @@ import {
   MAX_DURATION_MS,
   MAX_HISTORY_ENTRIES,
   MAX_SNAPSHOT_BYTES,
+  MAX_SNAPSHOT_INSTANCES,
   MAX_STEP_LOOPS,
   MAX_SUBJECT_KEY_BYTES,
   MAX_TRANSITIONS_PER_TICK,
@@ -264,6 +265,7 @@ function toSnapshot(instance: MutableInstance): WorkflowInstanceSnapshot {
 export class WorkflowEngine {
   private readonly workflows = new Map<string, WorkflowIR>();
   private readonly instances = new Map<string, MutableInstance>();
+  private readonly activeSubjects = new Set<string>();
   private readonly actionHandler: ActionHandler;
 
   constructor(options?: {
@@ -366,6 +368,9 @@ export class WorkflowEngine {
     if (isTerminalStatus(instance.status)) {
       return toSnapshot(instance);
     }
+    if (this.activeSubjects.has(subjectKey)) {
+      throw new WorkflowError('RUNTIME_ERROR', `Instance "${subjectKey}" is currently executing an action`);
+    }
     if (instance.status !== 'waiting_event') {
       throw new WorkflowError(
         'RUNTIME_ERROR',
@@ -418,7 +423,7 @@ export class WorkflowEngine {
     if (!ir) {
       throw new WorkflowError('RUNTIME_ERROR', `Workflow "${instance.workflowId}" is not registered`);
     }
-    if (isTerminalStatus(instance.status)) {
+    if (isTerminalStatus(instance.status) || this.activeSubjects.has(subjectKey)) {
       return toSnapshot(instance);
     }
 
@@ -504,6 +509,12 @@ export class WorkflowEngine {
   ): WorkflowEngine {
     if (!isPlainObject(snapshot) || snapshot.schemaVersion !== 1 || !Array.isArray(snapshot.instances)) {
       throw new WorkflowError('SNAPSHOT_ERROR', 'Invalid workflow engine snapshot schema');
+    }
+    if (snapshot.instances.length > MAX_SNAPSHOT_INSTANCES) {
+      throw new WorkflowError(
+        'LIMIT_EXCEEDED',
+        `Snapshot instances count (${snapshot.instances.length}) exceeds MAX_SNAPSHOT_INSTANCES (${MAX_SNAPSHOT_INSTANCES})`
+      );
     }
     const engine = new WorkflowEngine(options);
     const validStatuses: ReadonlySet<string> = new Set([
@@ -692,6 +703,10 @@ export class WorkflowEngine {
     nowMs: number,
     initialTransitions: number
   ): Promise<void> {
+    if (this.activeSubjects.has(instance.subjectKey)) {
+      return;
+    }
+    this.activeSubjects.add(instance.subjectKey);
     let transitionsThisTick = initialTransitions;
 
     try {
@@ -774,6 +789,9 @@ export class WorkflowEngine {
               context: clonePlain(instance.context) as Record<string, unknown>,
               nowMs,
             });
+            if (instance.status !== 'running') {
+              return;
+            }
             const cleanResult = sanitizeValue(rawResult ?? null, `action "${node.action}" result`);
             const postScope = buildScope(instance, undefined, cleanResult);
             applyAssign(instance.context, node.assign, postScope, budget);
@@ -800,12 +818,16 @@ export class WorkflowEngine {
         }
       }
     } catch (err) {
-      instance.status = 'failed';
-      instance.wakeAtMs = null;
-      instance.waitingForEvent = null;
-      instance.error = err instanceof Error ? err.message : String(err);
-      instance.updatedAtMs = nowMs;
+      if (instance.status !== 'cancelled') {
+        instance.status = 'failed';
+        instance.wakeAtMs = null;
+        instance.waitingForEvent = null;
+        instance.error = err instanceof Error ? err.message : String(err);
+        instance.updatedAtMs = nowMs;
+      }
       throw err;
+    } finally {
+      this.activeSubjects.delete(instance.subjectKey);
     }
   }
 }
@@ -840,6 +862,12 @@ export function deserializeSnapshot(raw: string): WorkflowEngineSnapshot {
   const clean = sanitizeValue(parsed, 'snapshot');
   if (!isPlainObject(clean) || clean.schemaVersion !== 1 || !Array.isArray(clean.instances)) {
     throw new WorkflowError('SNAPSHOT_ERROR', 'Snapshot missing schemaVersion: 1 or instances array');
+  }
+  if (clean.instances.length > MAX_SNAPSHOT_INSTANCES) {
+    throw new WorkflowError(
+      'LIMIT_EXCEEDED',
+      `Snapshot instances count (${clean.instances.length}) exceeds MAX_SNAPSHOT_INSTANCES (${MAX_SNAPSHOT_INSTANCES})`
+    );
   }
   return clean as unknown as WorkflowEngineSnapshot;
 }

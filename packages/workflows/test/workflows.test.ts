@@ -10,6 +10,7 @@ import {
   MAX_EXPR_BYTES,
   MAX_EXPR_DEPTH,
   MAX_EXPR_TOKENS,
+  MAX_SNAPSHOT_INSTANCES,
   MAX_STATES,
   MAX_STEP_LOOPS,
   MAX_TEMPLATE_OUTPUT_BYTES,
@@ -587,4 +588,122 @@ test('restore rejects malformed snapshots with WorkflowError and isolates action
     'LIMIT_EXCEEDED'
   );
   assert.equal(engineOverflow.getInstance('sub:big')?.status, 'failed');
+});
+
+test('async actionHandler races: cancel before resolve/reject, concurrent tick guard, and restore instance cap', async () => {
+  const ir = workflow('async-race')
+    .action('run', {
+      action: 'slow_op',
+      assign: { output: 'result.value' },
+      transitions: [{ target: 'cooldown' }],
+    })
+    .delay('cooldown', { durationMs: 1_000, target: 'done' })
+    .terminal('done', 'completed')
+    .build();
+
+  // 1) cancel() while actionHandler is pending, then resolve -> stays cancelled with untouched state/context/history/updatedAtMs.
+  let resolveCancelled!: (value: unknown) => void;
+  const engineCancelResolve = new WorkflowEngine({
+    workflows: [ir],
+    actionHandler: () =>
+      new Promise((resolve) => {
+        resolveCancelled = resolve;
+      }),
+  });
+  const pendingResolve = engineCancelResolve.start('async-race', 'sub:cancel-resolve', { initial: true }, 100);
+  const cancelledSnap = engineCancelResolve.cancel('sub:cancel-resolve', 250);
+  assert.equal(cancelledSnap.status, 'cancelled');
+  assert.equal(cancelledSnap.updatedAtMs, 250);
+
+  resolveCancelled({ value: 'should-not-apply' });
+  const settledAfterResolve = await pendingResolve;
+  assert.equal(settledAfterResolve.status, 'cancelled');
+  assert.equal(settledAfterResolve.currentState, 'run');
+  assert.deepEqual(settledAfterResolve.context, { initial: true });
+  assert.deepEqual(settledAfterResolve.history, []);
+  assert.equal(settledAfterResolve.updatedAtMs, 250);
+  assert.equal(settledAfterResolve.error, null);
+
+  // 2) cancel() while actionHandler is pending, then reject -> stays cancelled (never overwritten to failed).
+  let rejectCancelled!: (err: unknown) => void;
+  const engineCancelReject = new WorkflowEngine({
+    workflows: [ir],
+    actionHandler: () =>
+      new Promise((_resolve, reject) => {
+        rejectCancelled = reject;
+      }),
+  });
+  const pendingReject = engineCancelReject.start('async-race', 'sub:cancel-reject', { initial: true }, 100);
+  engineCancelReject.cancel('sub:cancel-reject', 300);
+  rejectCancelled(new Error('upstream aborted'));
+  await assert.rejects(pendingReject, /upstream aborted/);
+
+  const afterReject = engineCancelReject.getInstance('sub:cancel-reject');
+  assert.equal(afterReject?.status, 'cancelled');
+  assert.equal(afterReject?.currentState, 'run');
+  assert.deepEqual(afterReject?.context, { initial: true });
+  assert.deepEqual(afterReject?.history, []);
+  assert.equal(afterReject?.updatedAtMs, 300);
+  assert.equal(afterReject?.error, null);
+
+  // 3) tick() and sendEvent() while actionHandler is in flight must not re-enter drive() or duplicate action execution.
+  let resolveInFlight!: (value: unknown) => void;
+  let invocations = 0;
+  const engineConcurrent = new WorkflowEngine({
+    workflows: [ir],
+    actionHandler: () => {
+      invocations += 1;
+      return new Promise((resolve) => {
+        resolveInFlight = resolve;
+      });
+    },
+  });
+  const pendingRun = engineConcurrent.start('async-race', 'sub:in-flight', {}, 100);
+  assert.equal(invocations, 1);
+
+  const midTick = await engineConcurrent.tick('sub:in-flight', 150);
+  assert.equal(midTick.status, 'running');
+  assert.equal(invocations, 1);
+
+  await assertWorkflowRejects(
+    () => engineConcurrent.sendEvent('sub:in-flight', { name: 'noop' }, 160),
+    'RUNTIME_ERROR'
+  );
+  assert.equal(invocations, 1);
+
+  resolveInFlight({ value: 'ok' });
+  const afterRun = await pendingRun;
+  assert.equal(afterRun.status, 'waiting_delay');
+  assert.equal(afterRun.context.output, 'ok');
+  assert.equal(invocations, 1);
+
+  // Once drive() releases activeSubjects in finally, subsequent tick() advances normally.
+  const completed = await engineConcurrent.tick('sub:in-flight', 1_100);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.currentState, 'done');
+
+  // 4) Direct in-memory WorkflowEngine.restore() enforces MAX_SNAPSHOT_INSTANCES fail-closed.
+  const tooManyInstances = Array.from({ length: MAX_SNAPSHOT_INSTANCES + 1 }, (_, i) => ({
+    subjectKey: `s:${i}`,
+    workflowId: 'async-race',
+    workflowVersion: 1 as const,
+    currentState: 'done',
+    status: 'completed' as const,
+    context: {},
+    loopCounts: {},
+    wakeAtMs: null,
+    waitingForEvent: null,
+    error: null,
+    createdAtMs: 0,
+    updatedAtMs: 0,
+    history: [],
+  }));
+  assertWorkflowError(
+    () =>
+      WorkflowEngine.restore(
+        { schemaVersion: 1, instances: tooManyInstances },
+        { workflows: [ir] }
+      ),
+    'LIMIT_EXCEEDED'
+  );
 });

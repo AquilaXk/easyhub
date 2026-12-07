@@ -19,8 +19,18 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY rust-toolchain.toml ./
+# Compile-time include_str!/include_bytes! assets referenced outside native/ by native/core crates.
+COPY apps/desktop/src/shared/native-ui-catalogs.json apps/desktop/src/shared/native-ui-catalogs.json
+COPY src/defaults/agents.json src/defaults/agents.json
+COPY src/rules/agent/40-cycle1-agent.md src/rules/agent/40-cycle1-agent.md
+COPY src/rules/agent/43-title-agent.md src/rules/agent/43-title-agent.md
+COPY src/runtime/agent/orchestrator/tools/graph-manifest.json src/runtime/agent/orchestrator/tools/graph-manifest.json
+COPY src/runtime/effort-judge/model-manifest.json src/runtime/effort-judge/model-manifest.json
+COPY src/runtime/memory/data/runtime-manifest.json src/runtime/memory/data/runtime-manifest.json
+COPY src/runtime/shared/secret-search.json src/runtime/shared/secret-search.json
 COPY native ./native
 
+# shiguredo_libvpx reads LIBVPX_TARGET to select its prebuilt static libvpx archive on Debian bookworm.
 RUN set -eu; \
     arch="$(uname -m)"; \
     case "$arch" in \
