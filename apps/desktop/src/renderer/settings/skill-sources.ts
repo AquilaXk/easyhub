@@ -1,5 +1,13 @@
 import { record } from '../record-utils';
 import { rows, type RecordValue } from './capability-data';
+import {
+  extractBlockedSkills,
+  extractSkillScan,
+  type BlockedSkillEntry,
+  type SkillScanResult,
+} from './skill-diagnostics-model';
+
+export { extractBlockedSkills, type BlockedSkillEntry };
 
 /** One source's skill from `skillsStatus`: the core lists every source's skill
  *  of a name (own, each plugin, built-in) and says which one is in use. */
@@ -21,6 +29,8 @@ export interface SkillSourceRow {
    *  feature and for a row off for its feature or its scope. */
   switchable: boolean;
   editable: boolean;
+  /** Optional static `skillscan` diagnostics attached to this skill row. */
+  scan: SkillScanResult | null;
   record: RecordValue;
 }
 
@@ -44,6 +54,7 @@ export function skillSourceRows(status: unknown): SkillSourceRow[] {
     replacesBuiltin: skill.replacesBuiltin === true,
     switchable: skill.switchable === true,
     editable: skill.editable === true,
+    scan: extractSkillScan(skill),
     record: skill,
   }));
 }

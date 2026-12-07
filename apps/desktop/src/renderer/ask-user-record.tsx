@@ -120,7 +120,13 @@ function pickedLabels(value: string, labels: string[]): string[] {
 }
 
 function closedNote(result: string): string {
-  if (result.startsWith('User has answered your questions: ') || askUserChatReply(result).reply) return '';
+  if (
+    result.startsWith('User has answered your questions: ') ||
+    result.startsWith('User submitted form values: ') ||
+    askUserChatReply(result).reply
+  ) {
+    return '';
+  }
   // Questions no longer expire, but transcripts from before still carry it.
   if (result.startsWith('User did not answer in time.')) return t('Question timed out · the agent decided');
   if (result.startsWith('No user is available')) return t('No one to answer · the agent decided');
@@ -146,6 +152,30 @@ function LoginRecord({ url, done }: { url: string; done: boolean }) {
   );
 }
 
+/** Parses `"key"="value"` entries from Rust `ask_user::format_form_answers` output. */
+function parseSubmittedFormValues(result: string): Array<{ name: string; value: string }> {
+  const marker = 'User submitted form values: ';
+  const start = result.indexOf(marker);
+  if (start < 0) return [];
+  const rest = result.slice(start + marker.length);
+  const endMarker = '. You can now continue';
+  const end = rest.indexOf(endMarker);
+  const body = (end >= 0 ? rest.slice(0, end) : rest.replace(/\.$/, '')).trim();
+  if (!body) return [];
+  const entries: Array<{ name: string; value: string }> = [];
+  const pattern = /"((?:\\.|[^"\\])*)"="((?:\\.|[^"\\])*)"/g;
+  for (const match of body.matchAll(pattern)) {
+    try {
+      const name = JSON.parse(`"${match[1]}"`) as string;
+      const value = JSON.parse(`"${match[2]}"`) as string;
+      entries.push({ name, value });
+    } catch {
+      // Malformed quoted token ignored safely.
+    }
+  }
+  return entries;
+}
+
 /** An answered ask_user call, kept in the transcript as the card it was, picks marked. A question that ended before its record
  *  landed is drawn the same from the result the session projection gives its call; one answered without the projection
  *  knowing what was said (`answerUnknown`) keeps one line per question. */
@@ -158,6 +188,16 @@ export function AskUserRecord({ item }: { item: TranscriptItem }) {
   const questions = (Array.isArray(args?.questions) ? (args.questions as unknown[]) : [])
     .map((entry) => asRecord(entry))
     .filter((entry): entry is Record<string, unknown> => Boolean(entry));
+  const fieldLabels = new Map<string, string>();
+  if (Array.isArray(args?.fields)) {
+    for (const raw of args.fields) {
+      const entry = asRecord(raw);
+      const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+      const label = typeof entry?.label === 'string' && entry.label.trim() ? entry.label.trim() : name;
+      if (name) fieldLabels.set(name, label);
+    }
+  }
+  const submittedForm = parseSubmittedFormValues(result);
   const { reply } = askUserChatReply(result);
   const note = answerUnknown ? '' : closedNote(result);
   const parsed = askUserAnswers(result);
@@ -170,9 +210,16 @@ export function AskUserRecord({ item }: { item: TranscriptItem }) {
     const answers = answer ? [...pickedLabels(answer.picked, labels), ...(answer.typed ? [answer.typed] : [])] : [];
     return { text, answers };
   });
-  const single = rows.length === 1;
+  const single = rows.length === 1 && submittedForm.length === 0;
   const doneTone = !note;
-  let title = doneTone ? t('{{count}} questions answered', { count: rows.length }) : t('Agent question');
+  let title =
+    rows.length > 0
+      ? doneTone
+        ? t('{{count}} questions answered', { count: rows.length })
+        : t('Agent question')
+      : doneTone && submittedForm.length > 0
+        ? t('Form submitted')
+        : t('Agent question');
   if (single) title = rows[0].text;
   // A chat reply stands for the unpicked questions.
   const shown = reply ? rows.filter((row) => row.answers.length > 0) : rows;
@@ -202,6 +249,14 @@ export function AskUserRecord({ item }: { item: TranscriptItem }) {
             ) : (
               <span className="ask-user-record-none">{emptyAnswer}</span>
             )}
+          </span>
+        </div>
+      ))}
+      {submittedForm.map((entry) => (
+        <div className="ask-user-record-question" key={`form:${entry.name}`} data-form-field={entry.name}>
+          <span className="ask-user-record-q">{fieldLabels.get(entry.name) ?? entry.name}</span>
+          <span className="ask-user-record-answers">
+            <span className="ask-user-record-chip">{entry.value}</span>
           </span>
         </div>
       ))}

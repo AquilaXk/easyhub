@@ -8,6 +8,8 @@ import { record } from '../record-utils';
 import { CompactSwitch } from './capability-controls';
 import type { RecordValue } from './capability-data';
 import { ExtensionDetailDialog, ExtensionField, ExtensionNote } from './extension-detail';
+import { SkillDiagnostics } from './SkillDiagnostics';
+import { extractSkillScan } from './skill-diagnostics-model';
 import { ToolNameInput } from './tool-name-input';
 
 type Dependency = { type: string; value: string; [key: string]: unknown };
@@ -144,6 +146,7 @@ export function SkillEditorDialog({
 }) {
   const editing = Boolean(skill);
   const name = String(skill?.name || '');
+  const scan = extractSkillScan(skill);
   const [formError, setFormError] = useState('');
   const [dependencies, setDependencies] = useState(() => dependenciesOf(skill?.toolDependencies));
   const [dependencyChange, setDependencyChange] = useState<'none' | 'override' | 'restore'>('none');
@@ -204,6 +207,7 @@ export function SkillEditorDialog({
       }
     >
       {editing ? scopeField : null}
+      {scan ? <SkillDiagnostics scan={scan} /> : null}
       <ExtensionField label={t('Name')} note={t('Shown in skill lists and menus.')}>
         <input
           name="skill-name"

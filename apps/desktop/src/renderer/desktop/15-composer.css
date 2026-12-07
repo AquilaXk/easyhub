@@ -1905,6 +1905,118 @@ ul.composer-island-jobs > .composer-island-row {
 .question-other input::placeholder {
   color: var(--mx-text-muted);
 }
+/* Multi-field structured ask_user form (QuestionCard.tsx). */
+.question-form {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border-top: var(--mx-hairline) solid var(--mx-border-muted);
+}
+.question-form-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.question-form-label {
+  color: var(--mx-text-soft);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-medium);
+  line-height: var(--mx-line-meta);
+}
+.question-form-required {
+  margin-left: 3px;
+  color: var(--mx-danger);
+}
+.question-form-input,
+.question-form-textarea,
+.question-form-select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--mx-border);
+  border-radius: var(--mx-radius-md, 8px);
+  background: var(--mx-bg-base);
+  color: var(--mx-text);
+  color-scheme: dark;
+  font: inherit;
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+}
+:root[data-easyhub-theme="light"] .question-form-input,
+:root[data-easyhub-theme="light"] .question-form-textarea,
+:root[data-easyhub-theme="light"] .question-form-select {
+  color-scheme: light;
+}
+.question-form-textarea {
+  min-height: 72px;
+  resize: vertical;
+}
+.question-form-input::placeholder,
+.question-form-textarea::placeholder {
+  color: var(--mx-text-muted);
+}
+.question-form-field[data-invalid] :is(.question-form-input, .question-form-textarea, .question-form-select) {
+  border-color: var(--mx-danger);
+}
+.question-card :is(.question-form-input, .question-form-textarea, .question-form-select):focus-visible {
+  outline: 2px solid var(--mx-accent);
+  outline-offset: 0;
+  border-color: var(--mx-accent);
+}
+.question-form-multi {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.question-form-chip {
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border: 1px solid var(--mx-border);
+  border-radius: var(--mx-radius-md, 8px);
+  background: var(--mx-bg-base);
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-meta);
+  cursor: pointer;
+}
+.question-form-chip:hover:not(:disabled) {
+  background: var(--mx-hover);
+}
+.question-form-chip[data-selected] {
+  border-color: var(--mx-accent);
+  background: color-mix(in srgb, var(--mx-accent) 12%, transparent);
+}
+.question-form-chip[data-selected] .question-box {
+  box-shadow: inset 0 0 0 1.5px var(--mx-accent);
+  color: var(--mx-accent);
+}
+.question-form-checkbox {
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mx-text);
+  font-size: var(--mx-font-minor);
+  line-height: var(--mx-line-minor);
+  cursor: pointer;
+}
+.question-form-checkbox input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--mx-accent);
+  cursor: pointer;
+}
+html[data-easyhub-mobile-tabs] .question-form-input,
+html[data-easyhub-mobile-tabs] .question-form-select,
+html[data-easyhub-mobile-tabs] .question-form-chip,
+html[data-easyhub-mobile-tabs] .question-form-checkbox {
+  min-height: var(--mx-touch-min);
+}
 .question-foot {
   min-height: 44px;
   display: flex;

@@ -11,7 +11,7 @@ import { t } from './i18n';
 import MarkdownBody from './MarkdownBody';
 import { QuestionCard } from './QuestionCard';
 import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
-import { approvalQuestions, type QuestionDraft } from './question-card-logic';
+import { approvalFields, approvalQuestions, type QuestionDraft } from './question-card-logic';
 import { approvalInstanceKey } from './renderer-logic.mjs';
 import { CopyControl } from './transcript-primitives';
 import { useSessionAttentionIndex } from './session-attention-index';
@@ -50,7 +50,8 @@ function HandoffQuestionCard({ pending, line }: { pending: HandoffQuestionEntry;
   const [answered, setAnswered] = useState<{ id: string; result: string } | null>(null);
   const id = String(pending.id ?? '');
   const questions = approvalQuestions(pending.args);
-  if (!context || !id || !questions) return null;
+  const fields = approvalFields(pending.args);
+  if (!context || !id || (!questions && !fields)) return null;
   const settledResult = typeof pending.record === 'string' ? pending.record : answered?.id === id ? answered.result : null;
   if (settledResult !== null) {
     const item = { kind: 'tool', id, name: 'ask_user', args: pending.args, result: settledResult, status: 'done' };
@@ -64,7 +65,7 @@ function HandoffQuestionCard({ pending, line }: { pending: HandoffQuestionEntry;
   const { chatSessionId } = context;
   const resolve = async (decision: ToolApprovalDecision) => {
     const accepted = await window.easyhubDesktop.resolveToolApprovalForSession(chatSessionId, id, decision);
-    if (accepted === true) setAnswered({ id, result: formatLocalAskUserResult(questions, decision) });
+    if (accepted === true) setAnswered({ id, result: formatLocalAskUserResult(questions ?? [], decision) });
     return accepted;
   };
   return (
@@ -72,7 +73,8 @@ function HandoffQuestionCard({ pending, line }: { pending: HandoffQuestionEntry;
       {line}
       <QuestionCard
         key={approvalInstanceKey(id)}
-        questions={questions}
+        questions={questions ?? []}
+        fields={fields ?? undefined}
         resolve={resolve}
         draftsRef={context.relay?.id === id ? context.relay.draftsRef : undefined}
         agentMode={context.agentMode}

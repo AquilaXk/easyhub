@@ -79,8 +79,324 @@ export function buildAnswers(questions: Question[], drafts: QuestionDraft[]): Qu
   });
 }
 
-/** The runtime's cap on a chat reply to a question. */
-const ASK_USER_REPLY_MAX_CHARS = 4000;
+/** The runtime's cap on a chat reply or form value. */
+// WHY: Matches Rust ask_user.rs ASK_USER_MAX_TEXT cap on typed answers and form field values.
+export const ASK_USER_REPLY_MAX_CHARS = 4000;
+
+// WHY: Matches Rust ask_user.rs MAX_FORM_FIELDS cap so runaway models cannot render an unbounded form.
+export const MAX_FORM_FIELDS = 16;
+
+// WHY: Matches Rust ask_user.rs MAX_FIELD_OPTIONS cap per select/multi_select field.
+export const MAX_FIELD_OPTIONS = 24;
+
+// WHY: Matches Rust ask_user.rs MAX_FIELD_TEXT_CHARS cap on field names, labels, placeholders, and options.
+export const MAX_FIELD_TEXT_CHARS = 200;
+
+// WHY: Blocks JS Object.prototype members so form field names cannot pollute or collide with plain objects.
+export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'toString',
+  'toLocaleString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__',
+]);
+
+export const FORM_FIELD_TYPES = [
+  'text',
+  'textarea',
+  'number',
+  'select',
+  'multi_select',
+  'checkbox',
+  'date',
+] as const;
+
+export type FormFieldType = (typeof FORM_FIELD_TYPES)[number];
+
+export interface FormFieldOption {
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+}
+
+export interface FormField {
+  readonly name: string;
+  readonly label: string;
+  readonly type: FormFieldType;
+  readonly required: boolean;
+  readonly options: readonly FormFieldOption[];
+  readonly placeholder?: string;
+}
+
+export type FormFieldValue = string | boolean | readonly string[];
+export type FormDraft = ReadonlyMap<string, FormFieldValue>;
+
+export type QuestionCardMode =
+  | { readonly kind: 'questions'; readonly questions: readonly Question[] }
+  | { readonly kind: 'fields'; readonly fields: readonly FormField[] }
+  | { readonly kind: 'combined'; readonly questions: readonly Question[]; readonly fields: readonly FormField[] };
+
+function assertNever(value: never): never {
+  throw new Error(`Unexpected variant: ${String(value)}`);
+}
+
+export function isReservedFieldName(name: string): boolean {
+  return RESERVED_FIELD_NAMES.has(name);
+}
+
+export function parseFormFieldType(raw: unknown): FormFieldType | null {
+  if (typeof raw !== 'string') return null;
+  switch (raw.trim()) {
+    case 'text':
+      return 'text';
+    case 'textarea':
+      return 'textarea';
+    case 'number':
+      return 'number';
+    case 'select':
+      return 'select';
+    case 'multi_select':
+      return 'multi_select';
+    case 'checkbox':
+      return 'checkbox';
+    case 'date':
+      return 'date';
+    default:
+      return null;
+  }
+}
+
+export function formFieldRequiresOptions(type: FormFieldType): boolean {
+  switch (type) {
+    case 'select':
+    case 'multi_select':
+      return true;
+    case 'text':
+    case 'textarea':
+    case 'number':
+    case 'checkbox':
+    case 'date':
+      return false;
+    default:
+      return assertNever(type);
+  }
+}
+
+function parseFormOption(entry: unknown, fieldName: string, index: number): FormFieldOption | null {
+  if (typeof entry === 'string') {
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed.length > MAX_FIELD_TEXT_CHARS) return null;
+    return { id: `${fieldName}-option-${index + 1}`, label: trimmed, value: trimmed };
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const record = entry as Record<string, unknown>;
+  const rawLabel = typeof record.label === 'string' ? record.label.trim() : '';
+  const rawValue = typeof record.value === 'string' ? record.value.trim() : rawLabel;
+  const label = rawLabel || rawValue;
+  const value = rawValue || rawLabel;
+  if (!label || !value || label.length > MAX_FIELD_TEXT_CHARS || value.length > MAX_FIELD_TEXT_CHARS) return null;
+  const rawId = typeof record.id === 'string' ? record.id.trim() : '';
+  const id = rawId && rawId.length <= MAX_FIELD_TEXT_CHARS ? rawId : `${fieldName}-option-${index + 1}`;
+  return { id, label, value };
+}
+
+/** Validates optional multi-field `ask_user.fields` fail-closed (null on missing, overflow, or reserved key). */
+export function approvalFields(args: unknown): FormField[] | null {
+  const raw = (args as { fields?: unknown } | null)?.fields;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_FORM_FIELDS) return null;
+  const seenNames = new Set<string>();
+  const out: FormField[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const item = entry as Record<string, unknown>;
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!name || name.length > MAX_FIELD_TEXT_CHARS || isReservedFieldName(name) || seenNames.has(name)) {
+      return null;
+    }
+    seenNames.add(name);
+    let label = name;
+    if (item.label !== undefined && item.label !== null) {
+      if (typeof item.label !== 'string') return null;
+      const trimmed = item.label.trim();
+      if (!trimmed || trimmed.length > MAX_FIELD_TEXT_CHARS) return null;
+      label = trimmed;
+    }
+    let type: FormFieldType = 'text';
+    if (item.type !== undefined && item.type !== null) {
+      const parsed = parseFormFieldType(item.type);
+      if (!parsed) return null;
+      type = parsed;
+    }
+    if (item.required !== undefined && item.required !== null && typeof item.required !== 'boolean') {
+      return null;
+    }
+    const required = item.required === true;
+    const needsOptions = formFieldRequiresOptions(type);
+    const options: FormFieldOption[] = [];
+    if (item.options !== undefined && item.options !== null) {
+      if (!needsOptions || !Array.isArray(item.options) || item.options.length === 0 || item.options.length > MAX_FIELD_OPTIONS) {
+        return null;
+      }
+      const seenValues = new Set<string>();
+      for (let i = 0; i < item.options.length; i += 1) {
+        const option = parseFormOption(item.options[i], name, i);
+        if (!option || seenValues.has(option.value)) return null;
+        seenValues.add(option.value);
+        options.push(option);
+      }
+    } else if (needsOptions) {
+      return null;
+    }
+    let placeholder: string | undefined;
+    if (item.placeholder !== undefined && item.placeholder !== null) {
+      if (typeof item.placeholder !== 'string') return null;
+      const trimmed = item.placeholder.trim();
+      if (trimmed.length > MAX_FIELD_TEXT_CHARS) return null;
+      if (trimmed) placeholder = trimmed;
+    }
+    out.push({
+      name,
+      label,
+      type,
+      required,
+      options,
+      ...(placeholder ? { placeholder } : {}),
+    });
+  }
+  return out;
+}
+
+export function resolveQuestionCardMode(
+  questions: readonly Question[],
+  fields: readonly FormField[] | undefined
+): QuestionCardMode {
+  const validFields = fields && fields.length > 0 ? fields.slice(0, MAX_FORM_FIELDS) : [];
+  if (questions.length > 0 && validFields.length > 0) {
+    return { kind: 'combined', questions, fields: validFields };
+  }
+  if (validFields.length > 0) {
+    return { kind: 'fields', fields: validFields };
+  }
+  return { kind: 'questions', questions };
+}
+
+export function initFormDraft(fields: readonly FormField[]): Map<string, FormFieldValue> {
+  const draft = new Map<string, FormFieldValue>();
+  for (const field of fields.slice(0, MAX_FORM_FIELDS)) {
+    if (isReservedFieldName(field.name)) continue;
+    switch (field.type) {
+      case 'checkbox':
+        draft.set(field.name, false);
+        break;
+      case 'multi_select':
+        draft.set(field.name, []);
+        break;
+      case 'text':
+      case 'textarea':
+      case 'number':
+      case 'select':
+      case 'date':
+        draft.set(field.name, '');
+        break;
+      default:
+        assertNever(field.type);
+    }
+  }
+  return draft;
+}
+
+export function isFormFieldFilled(field: FormField, value: FormFieldValue | undefined): boolean {
+  switch (field.type) {
+    case 'checkbox':
+      return value === true;
+    case 'multi_select':
+      return Array.isArray(value) && value.length > 0;
+    case 'number':
+      return typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Number(value.trim()));
+    case 'text':
+    case 'textarea':
+    case 'select':
+    case 'date':
+      return typeof value === 'string' && value.trim().length > 0;
+    default:
+      return assertNever(field.type);
+  }
+}
+
+export function missingRequiredFields(fields: readonly FormField[], draft: FormDraft): FormField[] {
+  return fields.filter((field) => field.required && !isFormFieldFilled(field, draft.get(field.name)));
+}
+
+export function invalidNumberFields(fields: readonly FormField[], draft: FormDraft): FormField[] {
+  return fields.filter((field) => {
+    if (field.type !== 'number') return false;
+    const raw = draft.get(field.name);
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 && !Number.isFinite(Number(trimmed));
+  });
+}
+
+export function hasAnyFormValue(fields: readonly FormField[], draft: FormDraft): boolean {
+  return fields.some((field) => isFormFieldFilled(field, draft.get(field.name)));
+}
+
+/** Builds a prototype-safe `editedArgs` map aligned with Rust `ask_user::format_form_answers`. */
+export function buildEditedArgs(fields: readonly FormField[], draft: FormDraft): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const field of fields.slice(0, MAX_FORM_FIELDS)) {
+    if (isReservedFieldName(field.name)) continue;
+    const value = draft.get(field.name);
+    let formatted = '';
+    switch (field.type) {
+      case 'checkbox':
+        formatted = value === true ? 'true' : '';
+        break;
+      case 'multi_select': {
+        if (Array.isArray(value) && value.length > 0) {
+          const allowed = new Set(field.options.map((opt) => opt.value));
+          const selected = value.filter((item) => typeof item === 'string' && allowed.has(item));
+          formatted = selected.join(', ');
+        }
+        break;
+      }
+      case 'select': {
+        if (typeof value === 'string') {
+          const trimmed = value.trim();
+          const allowed = new Set(field.options.map((opt) => opt.value));
+          if (trimmed && allowed.has(trimmed)) formatted = trimmed;
+        }
+        break;
+      }
+      case 'number': {
+        if (typeof value === 'string') {
+          const trimmed = value.trim();
+          if (trimmed && Number.isFinite(Number(trimmed))) formatted = trimmed;
+        }
+        break;
+      }
+      case 'text':
+      case 'textarea':
+      case 'date':
+        formatted = typeof value === 'string' ? value.trim() : '';
+        break;
+      default:
+        assertNever(field.type);
+    }
+    if (formatted) {
+      out[field.name] = formatted.slice(0, ASK_USER_REPLY_MAX_CHARS);
+    }
+  }
+  return out;
+}
 
 type Submit<R> = (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<R>;
 

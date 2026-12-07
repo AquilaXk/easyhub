@@ -3,6 +3,7 @@ import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchest
 import { useAgentRoom } from './agent-room-store';
 import { MarkdownMentionNamesContext } from './markdown-mentions';
 import { collapseSelectionOnPress, JumpToLatestButton } from './conversation-support';
+import { ConversationOutline } from './ConversationOutline';
 import { t } from './i18n';
 import { ImageCheckStatus } from './ImageRefusalActions';
 import {
@@ -170,7 +171,7 @@ export function ConversationTranscript({
   intro?: ReactNode;
   view: Pick<
     ConversationViewport,
-    'viewport' | 'content' | 'follow' | 'setTranscriptAnchorBottomRef' | 'scrollToEndRef'
+    'viewport' | 'content' | 'follow' | 'setTranscriptAnchorBottomRef' | 'scrollToEndRef' | 'scrollToRowRef'
   >;
   source: Pick<
     ConversationTranscriptSource,
@@ -206,7 +207,14 @@ export function ConversationTranscript({
   /** Loading cover over the viewport alone (never the composer dock). */
   cover?: ReactNode;
 }) {
-  const { viewport, content, follow } = view;
+  const { viewport, content, follow, scrollToRowRef } = view;
+  const jumpToOutlineRow = useCallback(
+    (rowIndex: number) => {
+      follow.pause();
+      scrollToRowRef.current(rowIndex);
+    },
+    [follow, scrollToRowRef]
+  );
   useScrollProgress(viewport, ':scope > .transcript-scroll-fade');
   const { requestEarlierTranscript, requestLaterTranscript, transcriptHistoryActive } = source;
   const revealed = timeline.transcriptRevealed;
@@ -308,6 +316,7 @@ export function ConversationTranscript({
                 onSelectionHold={follow.handleSelectionHold}
                 setAnchorBottomRef={view.setTranscriptAnchorBottomRef}
                 scrollToEndRef={view.scrollToEndRef}
+                scrollToRowRef={scrollToRowRef}
                 renderRow={renderRow}
                 surface={agentMode ? agentSurface : 'coding'}
               />
@@ -322,6 +331,14 @@ export function ConversationTranscript({
           viewport={viewport}
           sessionId={routeSessionId}
           sideChat={!agentMode}
+        />
+      )}
+      {!draftMode && (
+        <ConversationOutline
+          rows={timeline.transcriptRows}
+          viewport={viewport}
+          revealed={revealed}
+          onJumpToRow={jumpToOutlineRow}
         />
       )}
       {itemCount > 0 && <JumpToLatestButton visible={follow.showJump} onJump={timeline.jumpToLatest} />}

@@ -32,10 +32,11 @@ export function useRememberVirtualMeasurements({
   );
 }
 
-/** Publishes the end-pin scroll and the immediate anchor flip to the parent. */
+/** Publishes the end-pin scroll, row-index jump, and immediate anchor flip to the parent. */
 export function useTranscriptHandles({
   endPin,
   scrollToEndRef,
+  scrollToRowRef,
   setAnchorBottomRef,
   virtualizerRef,
   anchorOverride,
@@ -43,6 +44,7 @@ export function useTranscriptHandles({
 }: {
   endPin: ReturnType<typeof createTranscriptEndPin>;
   scrollToEndRef: MutableRefObject<(behavior?: ScrollBehavior) => void>;
+  scrollToRowRef?: MutableRefObject<(index: number) => void>;
   setAnchorBottomRef?: MutableRefObject<(bottom: boolean) => void>;
   virtualizerRef: MutableRefObject<TranscriptVirtualizer>;
   anchorOverride: MutableRefObject<boolean | null>;
@@ -59,6 +61,23 @@ export function useTranscriptHandles({
       }
     };
   }, [endPin, scrollToEndRef]);
+
+  useLayoutEffect(() => {
+    if (!scrollToRowRef) return undefined;
+    const scrollToRow = (index: number) => {
+      const instance = virtualizerRef.current;
+      if (!instance || index < 0 || index >= instance.options.count) return;
+      endPin.cancel();
+      settleHeldShrinks();
+      instance.scrollToIndex(index, { align: 'start', behavior: 'smooth' });
+    };
+    scrollToRowRef.current = scrollToRow;
+    return () => {
+      if (scrollToRowRef.current === scrollToRow) {
+        scrollToRowRef.current = () => {};
+      }
+    };
+  }, [endPin, scrollToRowRef, settleHeldShrinks, virtualizerRef]);
 
   useLayoutEffect(() => {
     if (!setAnchorBottomRef) return undefined;

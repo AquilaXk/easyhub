@@ -34,6 +34,7 @@ type TranscriptListProps = {
   content: MutableRefObject<HTMLDivElement | null>;
   shouldAnchorBottom: boolean;
   scrollToEndRef: MutableRefObject<(behavior?: ScrollBehavior) => void>;
+  scrollToRowRef?: MutableRefObject<(index: number) => void>;
   /** The follow hook flips the anchor here the instant it decides, without
    *  waiting for the render that carries `shouldAnchorBottom`. */
   setAnchorBottomRef?: MutableRefObject<(bottom: boolean) => void>;
@@ -67,6 +68,7 @@ export function TranscriptList({
   content,
   shouldAnchorBottom: anchorBottomProp,
   scrollToEndRef,
+  scrollToRowRef,
   setAnchorBottomRef,
   renderRow,
   markProgrammaticScroll,
@@ -247,6 +249,7 @@ export function TranscriptList({
   useTranscriptHandles({
     endPin,
     scrollToEndRef,
+    scrollToRowRef,
     setAnchorBottomRef,
     virtualizerRef,
     anchorOverride,

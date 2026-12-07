@@ -83,6 +83,12 @@ and public-IP-free outbound IM channel adapters (`native/core/crates/easyhub-ser
 reference DeerFlow's `pii_redaction_middleware.py`, `durable_context_middleware.py`, `approvals/reviewer.py`,
 `guardrails/typesafe.py`, `typesafe/client.py`, `clarification_middleware.py`, `postmortem.py`,
 `share_snapshot.py`, and `backend/app/channels/{base,telegram,slack,discord}.py` designs.
+The clean-room desktop renderer enhancements — multi-field `ask_user` form inputs
+(`apps/desktop/src/renderer/QuestionCard.tsx`, `question-card-logic.ts`), the 24-tick conversation
+outline minimap (`apps/desktop/src/renderer/ConversationOutline.tsx`, `conversation-outline-model.ts`),
+and static `skillscan` diagnostics UI (`apps/desktop/src/renderer/settings/SkillDiagnostics.tsx`,
+`skill-diagnostics-model.ts`) — reference DeerFlow's `human-input-card.tsx`,
+`conversation-outline.tsx`, and `skill-diagnostics.tsx` designs.
 Full license text: `LICENSES/MIT.txt`.
 
 ### Visual Studio Code — Copyright (c) Microsoft Corporation

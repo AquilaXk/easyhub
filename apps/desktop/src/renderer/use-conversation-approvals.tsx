@@ -12,7 +12,14 @@ import {
 import { BrowserApprovalCard, useBrowserApprovals } from './BrowserApprovalHost';
 import { QuestionCard } from './QuestionCard';
 import { useAgentChatSession } from './agent-chat-mode';
-import { approvalQuestions, buildAnswers, type QuestionDraft } from './question-card-logic';
+import {
+  approvalFields,
+  approvalQuestions,
+  buildAnswers,
+  buildEditedArgs,
+  type FormFieldValue,
+  type QuestionDraft,
+} from './question-card-logic';
 import type { ComposerIslandFlash } from './ComposerIsland';
 import type { Snapshot, TranscriptItem } from './desktop-types';
 import { CarriedFacts, carriedFold } from './list-carry';
@@ -144,6 +151,7 @@ export function useConversationApprovals(
   let answerQuestion: ((reply: string) => Promise<unknown>) | null = null;
   // The pending question card's current drafts, kept by the card.
   const questionDrafts = useRef<QuestionDraft[]>([]);
+  const formDraftRef = useRef<Map<string, FormFieldValue> | null>(null);
   // A question that ended is no card of this hook's: the session projection shows its call answered (protocol-client
   // `QuestionBook`) from its end until its record lands.
   const pendingApproval = snapshot.toolApproval;
@@ -152,6 +160,7 @@ export function useConversationApprovals(
   if (draftsApprovalId.current !== String(pendingApproval?.id ?? '')) {
     draftsApprovalId.current = String(pendingApproval?.id ?? '');
     questionDrafts.current = [];
+    formDraftRef.current = null;
   }
   // The approval id this device's accepted answer settled, held only while
   // that same pending instance stays in the snapshot: a render without it
@@ -205,29 +214,37 @@ export function useConversationApprovals(
       return accepted;
     };
     const questions = pendingApproval.kind === 'question' ? approvalQuestions(pendingApproval.args) : null;
-    if (questions && answeredHere.current && answeredHere.current === String(pendingApproval.id ?? '')) {
+    const fields = pendingApproval.kind === 'question' ? approvalFields(pendingApproval.args) : null;
+    if ((questions || fields) && answeredHere.current && answeredHere.current === String(pendingApproval.id ?? '')) {
       // This device's answer was accepted; the snapshot has not dropped the
       // approval yet. No card (a remount would show it enabled again), no
       // second answer, and the picks are spent.
       questionDrafts.current = [];
-    } else if (questions) {
+      formDraftRef.current = null;
+    } else if (questions || fields) {
       questionCard = (
         <QuestionCard
           key={approvalInstanceKey(pendingApproval.id)}
-          questions={questions}
+          questions={questions ?? []}
+          fields={fields ?? undefined}
           resolve={resolveDecision}
           draftsRef={questionDrafts}
+          formDraftRef={formDraftRef}
           agentMode={agentMode}
         />
       );
       dismissQuestion = () => resolveDecision({ approved: false, reason: 'dismissed by user' });
-      // A composer message answers the question together with the card's picks.
-      answerQuestion = (reply) =>
-        resolveDecision({
+      // A composer message answers the question together with the card's picks and form values.
+      answerQuestion = (reply) => {
+        const editedArgs =
+          fields && formDraftRef.current ? buildEditedArgs(fields, formDraftRef.current) : undefined;
+        return resolveDecision({
           approved: true,
-          answers: buildAnswers(questions, questionDrafts.current),
+          ...(questions ? { answers: buildAnswers(questions, questionDrafts.current) } : {}),
+          ...(editedArgs && Object.keys(editedArgs).length > 0 ? { editedArgs } : {}),
           reply,
         });
+      };
     } else {
       // Every request waiting for this dock: the shown one, those queued
       // behind it (this chat's own, and copies of the sessions it delegated or

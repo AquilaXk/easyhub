@@ -3,7 +3,7 @@ import type { DesktopPromptContent, DesktopSubmitOptions, ToolApprovalDecision }
 import { useHandoffTarget } from './agent-task-line';
 import type { Snapshot } from './desktop-types';
 import { t } from './i18n';
-import { approvalQuestions, buildAnswers, questionAwareSubmit, type QuestionDraft } from './question-card-logic';
+import { approvalFields, approvalQuestions, buildAnswers, questionAwareSubmit, type QuestionDraft } from './question-card-logic';
 
 type ComposerSubmit<R> = (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<R>;
 
@@ -42,7 +42,8 @@ export function useRelayedQuestion(
         const { relayQuestion: asked, dismissQuestion: dismiss, answerQuestion: answer } = live.current;
         if (answer && dismiss) return questionAwareSubmit(submit, answer, dismiss)(content, options);
         const questions = asked ? approvalQuestions(asked.args) : null;
-        if (!asked || !questions) return submit(content, options);
+        const fields = asked ? approvalFields(asked.args) : null;
+        if (!asked || (!questions && !fields)) return submit(content, options);
         const id = String(asked.id ?? '');
         const resolve = async (decision: ToolApprovalDecision) => {
           const sessionId = routeSessionIdRef.current;
@@ -52,7 +53,12 @@ export function useRelayedQuestion(
         const picks = relayDraftsId.current === id ? relayDrafts.current : [];
         return questionAwareSubmit(
           submit,
-          (reply) => resolve({ approved: true, answers: buildAnswers(questions, picks), reply }),
+          (reply) =>
+            resolve({
+              approved: true,
+              ...(questions ? { answers: buildAnswers(questions, picks) } : {}),
+              reply,
+            }),
           () => resolve({ approved: false, reason: 'dismissed by user' }),
           {
             tooLong: (max) =>

@@ -19,6 +19,7 @@ import {
 } from '../sidebar-open-state';
 import { SidebarResourceTitle, type SidebarResourceTag } from '../sidebar-resource-row';
 import {
+  extractBlockedSkills,
   isBuiltinSource,
   isSharedSkill,
   OWN_SKILLS,
@@ -26,8 +27,10 @@ import {
   sharedSkillNames,
   skillCategories,
   skillSourceRows,
+  type BlockedSkillEntry,
   type SkillSourceRow,
 } from './skill-sources';
+import { SkillDiagnostics } from './SkillDiagnostics';
 import { BuiltInFeaturesPanel } from './built-in-features-panel';
 import { PluginInfo } from './plugin-info';
 import { SkillEditorDialog } from './skill-editor';
@@ -295,11 +298,23 @@ function skillRowStatus(
   shared: ReadonlySet<string>,
   sourceLabel: (sourceKey: string) => string
 ): { tag: SidebarResourceTag | null; note: string } {
+  if (row.scan?.blocked) {
+    return {
+      tag: { label: t('Blocked'), tone: 'danger' },
+      note: t('Blocked by security scan'),
+    };
+  }
   if (row.state === 'off') return { tag: { label: t('Disabled'), tone: 'muted' }, note: '' };
   if (row.state === 'hidden') {
     return {
       tag: { label: t('Overridden'), tone: 'muted' },
       note: t('In use: {{source}}', { source: sourceLabel(row.hiddenBy) }),
+    };
+  }
+  if (row.scan && row.scan.findings.length > 0) {
+    return {
+      tag: { label: t('{{count}} warnings', { count: row.scan.findings.length }), tone: 'warn' },
+      note: row.replacesBuiltin ? t('Replaces the built-in skill') : '',
     };
   }
   return {
@@ -382,9 +397,11 @@ export function SkillsPanel({
 }: PanelContext) {
   const status = record(data.skills);
   const all = skillSourceRows(status);
+  const blockedSkills = extractBlockedSkills(status);
   const shared = sharedSkillNames(all);
   const busy = Boolean(pending);
   const [sameNamesOnly, setSameNamesOnly] = useState(false);
+  const [selectedBlocked, setSelectedBlocked] = useState<BlockedSkillEntry | null>(null);
   const filtering = sameNamesOnly && shared.size > 0;
   const [categoryOpen, toggleCategory] = useSkillCategoryOpen();
   const pluginLabels = new Map(
@@ -544,7 +561,65 @@ export function SkillsPanel({
               </section>
             );
           })}
+          {blockedSkills.length > 0 && (
+            <section
+              className="skills-category skills-blocked-section"
+              data-skill-source="blocked"
+              aria-label={t('Blocked by security scan')}
+            >
+              <div className="sidebar-category-header">
+                <div className="sidebar-recent-heading">
+                  <span>{t('Blocked by security scan')}</span>
+                  <small>{blockedSkills.length}</small>
+                </div>
+              </div>
+              <div className="skills-category-list">
+                {blockedSkills.map((entry) => (
+                  <button
+                    key={`${entry.sourceKey}:${entry.name}`}
+                    type="button"
+                    className="schedules-row utilities-row skills-row skills-row-open skills-blocked-row"
+                    data-blocked-skill={entry.name}
+                    aria-label={`${entry.name} · ${t('Blocked')}`}
+                    onClick={() => setSelectedBlocked(entry)}
+                  >
+                    <span className="extensions-row-icon sidebar-resource-icon" aria-hidden="true">
+                      <CapabilityIcon name={entry.name} />
+                    </span>
+                    <span className="schedules-row-copy utilities-row-copy">
+                      <SidebarResourceTitle
+                        label={entry.name}
+                        tag={{ label: t('Blocked'), tone: 'danger' }}
+                      />
+                      <small className="skills-row-note">
+                        {entry.scan.findings.length > 0
+                          ? t('{{count}} security finding(s)', { count: entry.scan.findings.length })
+                          : t('Blocked by security scan')}
+                      </small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
         </>
+      )}
+      {selectedBlocked && (
+        <ExtensionDetailDialog
+          width="detail"
+          title={selectedBlocked.name}
+          icon={<CapabilityIcon name={selectedBlocked.name} />}
+          titleStatus={{ label: t('Blocked'), tone: 'danger' }}
+          tagline={selectedBlocked.path}
+          onClose={() => setSelectedBlocked(null)}
+          footer={
+            <button type="button" className="secondary" onClick={() => setSelectedBlocked(null)}>
+              {t('Close')}
+            </button>
+          }
+        >
+          <SkillDiagnostics scan={selectedBlocked.scan} />
+        </ExtensionDetailDialog>
       )}
       <ScmContextMenu state={menu} onClose={() => setMenu(null)} />
       {detail && open && detail.content === null && (
