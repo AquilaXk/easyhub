@@ -22,6 +22,7 @@ fn tab() -> Arc<Tab> {
         cwd: None,
         state: Mutex::new(TabState {
             buffer: ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0),
+            input_mode: TerminalInputModeTracker::new(),
             scanner: Some(MarkerScanner::default()),
             decoder: Utf8Decoder::default(),
             activity: ActivityTracker::new(false),

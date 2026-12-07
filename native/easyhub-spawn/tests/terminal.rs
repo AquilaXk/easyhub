@@ -1127,7 +1127,10 @@ fn the_replay_window_holds_200000_units_at_its_boundary() {
         }
         let (replay_lead, replay) = buffer.read_window();
         let terminal = TerminalId { core: "core".into(), incarnation: 1 };
-        let reply = easyhub_spawn::service::attached_reply(&Attached { id: "term_window".into(), replay, replay_lead, terminal, size_owner: None }, "");
+        let reply = easyhub_spawn::service::attached_reply(
+            &Attached { id: "term_window".into(), replay, replay_lead, input_mode_preamble: None, terminal, size_owner: None },
+            "",
+        );
         let units: Vec<u64> = reply
             .get("replayLeadUnit")
             .map(|lead| lead.as_u64().unwrap())

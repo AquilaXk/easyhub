@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { attachNeedsRedraw, TerminalFeedPositions } from './terminal-feed-reader.ts';
+import { terminalReply } from './terminal-protocol.ts';
 
 test('a tab resumes from the last stamp noted; a value that is not a stamp leaves it; forget clears it', () => {
   const positions = new TerminalFeedPositions();
@@ -24,4 +25,19 @@ test('only a replay of the resumed epoch needs no redraw', () => {
   assert.equal(attachNeedsRedraw(reply('replay', 'e1'), undefined), true);
   assert.equal(attachNeedsRedraw({ id: 't1', replay: '' }, resumed), true);
   assert.equal(attachNeedsRedraw(null, resumed), true);
+});
+
+test('terminalReply prepends inputModePreamble ahead of replayLeadUnit and replay and strips the wire field', () => {
+  const out = terminalReply({
+    id: 't1',
+    replay: 'body',
+    replayLeadUnit: 0xde00,
+    inputModePreamble: '\x1b[=3;1u\x1b[?2004h',
+    client: 'c1',
+    sizeOwner: null,
+  });
+  assert.equal(out.id, 't1');
+  assert.equal(out.replay, '\x1b[=3;1u\x1b[?2004h\uDE00body');
+  assert.equal('inputModePreamble' in out, false);
+  assert.equal('replayLeadUnit' in out, false);
 });

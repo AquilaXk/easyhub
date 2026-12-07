@@ -141,6 +141,9 @@ pub fn attached_reply(attached: &Attached, client: &str) -> Value {
     if let Some(lead) = attached.replay_lead {
         reply["replayLeadUnit"] = json!(lead);
     }
+    if let Some(preamble) = &attached.input_mode_preamble {
+        reply["inputModePreamble"] = json!(preamble);
+    }
     reply
 }
 

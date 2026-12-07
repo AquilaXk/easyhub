@@ -3,6 +3,7 @@ use crate::manager::OutputFilter;
 
 pub(super) struct TabState {
     pub(super) buffer: ReplayBuffer,
+    pub(super) input_mode: TerminalInputModeTracker,
     /// Present only when the shell runs EasyHub's integration.
     pub(super) scanner: Option<MarkerScanner>,
     pub(super) decoder: Utf8Decoder,
@@ -22,6 +23,18 @@ pub(super) struct TabState {
     pub(super) held_timer: Option<easyhub_rt::TimerHandle>,
     /// A flush has taken the held tail and not yet put it into the feed: the next chunk waits for it ([`Tab::wait_flush`]).
     pub(super) flushing: bool,
+}
+
+impl TabState {
+    /// Returns the synthesized input-mode preamble only when the replay buffer has wrapped and earlier
+    /// mode sequences may have been trimmed away.
+    pub(super) fn trimmed_input_mode_preamble(&self) -> Option<String> {
+        if !self.buffer.trimmed() {
+            return None;
+        }
+        let preamble = self.input_mode.preamble();
+        (!preamble.is_empty()).then_some(preamble)
+    }
 }
 
 /// The order of a tab's activity changes against its output on the relay feed. Node, for each chunk its PTY read: appended the text and
@@ -163,6 +176,7 @@ impl Tab {
         };
         feed.admit(OutputStream::Stdout, text.as_bytes(), || {
             let mut state = self.lock();
+            state.input_mode.feed(&text);
             state.buffer.append(&text);
             Tab::emitted(&mut state, text.len());
             self.notify_output(&state);
@@ -322,6 +336,9 @@ impl TabFilter {
         let mut state = self.tab.lock();
         let text = std::mem::take(&mut self.text);
         let grew = !text.is_empty();
+        if grew {
+            state.input_mode.feed(&text);
+        }
         state.buffer.append(&text);
         Tab::emitted(&mut state, text.len());
         if grew {

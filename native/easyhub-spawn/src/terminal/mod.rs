@@ -13,6 +13,7 @@ mod bridge;
 mod claims;
 #[cfg(feature = "lease-clock")]
 mod clock_control;
+mod input_mode;
 mod integration;
 mod markers;
 mod profiles;
@@ -52,6 +53,13 @@ use tokio::sync::watch;
 pub use bridge::TerminalBridgeHost;
 pub use bridge::terminal_command_input;
 pub use claims::{HELD_FLUSH, SIZE_OWNER_LEASE};
+pub use input_mode::MAX_FEED_BYTES;
+pub use input_mode::MAX_KITTY_STACK_DEPTH;
+pub use input_mode::MAX_PENDING_BYTES;
+pub use input_mode::MAX_RESPONSES_PER_FEED;
+pub use input_mode::TerminalInputModeFeedResult;
+pub use input_mode::TerminalInputModeState;
+pub use input_mode::TerminalInputModeTracker;
 pub use integration::Integration;
 pub use integration::SpawnPlan;
 pub use integration::SpawnProfile;
@@ -261,6 +269,8 @@ pub struct Attached {
     /// The lone low surrogate Node's replay starts with when its window cut a non-BMP character, which `replay` cannot hold: it
     /// precedes `replay` ([`ReplayBuffer::read_window`]).
     pub replay_lead: Option<u16>,
+    /// Input-mode restore preamble synthesized when the replay buffer has wrapped and earlier mode sequences were trimmed.
+    pub input_mode_preamble: Option<String>,
     pub terminal: TerminalId,
     /// The size a connected view owns, which the opening view must follow.
     pub size_owner: Option<SizeOwner>,
@@ -548,8 +558,11 @@ impl TerminalTabs {
     }
 
     fn attached(&self, tab: &Tab) -> Attached {
-        let (replay_lead, replay) = tab.lock().buffer.read_window();
-        Attached { id: tab.id.clone(), replay, replay_lead, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id) }
+        let state = tab.lock();
+        let (replay_lead, replay) = state.buffer.read_window();
+        let input_mode_preamble = state.trimmed_input_mode_preamble();
+        drop(state);
+        Attached { id: tab.id.clone(), replay, replay_lead, input_mode_preamble, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id) }
     }
 
     fn claim(&self, id: &str) -> Claim {
@@ -596,11 +609,14 @@ impl TerminalTabs {
         // an event the pump has not taken yet (such an event would end past the hold and keep the pump short of the offset). The output's
         // offset is the pump's.
         let output = tab.output.get().expect("a listed tab's spawn set its output");
-        let (replay_lead, replay, emitted, held) = output.mark_then(|offset| {
-            let (lead, replay) = tab.lock().buffer.read_window();
-            (lead, replay, offset, hold(&feed, offset))
+        let (replay_lead, replay, input_mode_preamble, emitted, held) = output.mark_then(|offset| {
+            let state = tab.lock();
+            let (lead, replay) = state.buffer.read_window();
+            let preamble = state.trimmed_input_mode_preamble();
+            drop(state);
+            (lead, replay, preamble, offset, hold(&feed, offset))
         });
-        let attached = Attached { id: tab.id.clone(), replay, replay_lead, terminal, size_owner: self.claims.owner_of(&tab.id) };
+        let attached = Attached { id: tab.id.clone(), replay, replay_lead, input_mode_preamble, terminal, size_owner: self.claims.owner_of(&tab.id) };
         Some((attached, emitted, feed, held))
     }
 
@@ -714,6 +730,7 @@ impl TerminalTabs {
             cwd: request.cwd.clone().filter(|c| !c.is_empty()),
             state: Mutex::new(TabState {
                 buffer: ReplayBuffer::new(self.config.replay_limit, start),
+                input_mode: TerminalInputModeTracker::new(),
                 scanner: plan.integration.map(|_| MarkerScanner::default()),
                 decoder: Utf8Decoder::default(),
                 activity: ActivityTracker::new(plan.integration == Some(Integration::Cmd)),

@@ -51,9 +51,14 @@ export function terminalReply(reply: unknown): {
   replay: string;
   sizeOwner?: { cols: number; rows: number; own: boolean };
 } {
-  const { client: _client, sizeOwner, replayLeadUnit, ...rest } = (reply ?? {}) as Record<string, unknown>;
+  const { client: _client, sizeOwner, replayLeadUnit, inputModePreamble, ...rest } = (reply ?? {}) as Record<
+    string,
+    unknown
+  >;
   if (typeof replayLeadUnit === 'number' && typeof rest.replay === 'string')
     rest.replay = String.fromCharCode(replayLeadUnit) + rest.replay;
+  if (typeof inputModePreamble === 'string' && inputModePreamble && typeof rest.replay === 'string')
+    rest.replay = inputModePreamble + rest.replay;
   return { ...rest, ...(sizeOwner == null ? {} : { sizeOwner }) } as {
     id: string;
     replay: string;

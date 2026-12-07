@@ -395,6 +395,21 @@ no license text. libvpx is BSD-3-Clause, Copyright (c) 2010, The WebM Project
 authors, with the WebM patent license grant (PATENTS); both are in
 `LICENSES/libvpx-BSD-3-Clause.txt`, taken from the libvpx v1.17.0 tree.
 
+### Paseo (`getpaseo/paseo` v0.19.3) — Copyright Mohamed Boudra
+
+<https://github.com/getpaseo/paseo>
+
+The terminal input mode tracker in `native/easyhub-spawn/src/terminal/input_mode.rs`
+is derived from `packages/protocol/src/terminal-input-mode.ts` of Paseo v0.19.3.
+Full license text: `LICENSES/Apache-2.0.txt`.
+
+Statement of changes (Apache-2.0 section 4(b)): translated from TypeScript to a
+regex-free single-pass Rust byte state machine with fail-closed bounds
+(`MAX_KITTY_STACK_DEPTH`, `MAX_PENDING_BYTES`, `MAX_RESPONSES_PER_FEED`,
+`MAX_FEED_BYTES`), O(1) Kitty stack pop handling, lone trailing ESC retention across
+chunk boundaries, 5-bit Kitty flag masking, Kitty `CSI = flags;mode u` modes 2/3,
+and spec-compliant `CSI > u` default `0`. No Paseo source file is distributed.
+
 ## BSD-3-Clause, BSD-2-Clause, ISC and Unicode-3.0 works
 
 ### Desktop renderer
