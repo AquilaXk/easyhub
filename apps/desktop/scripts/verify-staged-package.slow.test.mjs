@@ -9,6 +9,7 @@ import { makeTempDirSync } from '../../../scripts/lib/scoped-temp.mjs';
 import { manifestBuild, SERVER_PLATFORM_TARGETS, serverBundleAsset } from '../src/main/ssh/server-manifest.mjs';
 import { CORE_READS, ortBinaryDir, remoteJsRuntimeManifest } from './core-layout.mjs';
 import { install, put } from './core-layout-fixture.mjs';
+import { packedFiles } from './stage-js-bundle.mjs';
 import {
   DEFAULT_DELETION_LIST,
   parseDeletionList,
@@ -326,10 +327,13 @@ test('the Linux package carries the WebAssembly sharp the Electron interpreter l
   );
 });
 
-test('the committed deletion list holds package paths and none a K1 survivor needs', () => {
+test('the committed deletion list holds package paths and none a K1 survivor needs', async () => {
   const text = readFileSync(DEFAULT_DELETION_LIST, 'utf8');
   const deleted = parseDeletionList(text);
   assert.ok(deleted.size > 2000);
   assert.match(text, /single authority/);
-  for (const kept of [...CORE_READS.files, 'src/skill-script-entry.mjs']) assert.equal(deleted.has(kept), false, kept);
+  for (const kept of [...CORE_READS.files, 'src/skill-script-entry.mjs', 'src/runtime/computer-bridge/actions.d.mts'])
+    assert.equal(deleted.has(kept), false, kept);
+  const packedDeleted = (await packedFiles()).filter((file) => deleted.has(file));
+  assert.deepEqual(packedDeleted, [], 'npm pack files must not appear in k1-deletion-manifest.txt');
 });

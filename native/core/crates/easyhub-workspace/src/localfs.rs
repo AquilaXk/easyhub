@@ -6791,10 +6791,13 @@ impl Scan {
                 let mut queue = Queue { out, left: &mut *left, found: &found };
                 search_file(searcher, matcher, Linked { link, ctl }, ctl, &path, how, &mut queue, &mut sent)
             });
-            ctl.in_file.store(false, Ordering::SeqCst);
+            // Keep `in_file` set until `settle` enqueues any file-scoped `TimedOut(Some(path))`,
+            // so `Streamed::pull` cannot observe `in_file == false` at the deadline instant and
+            // drop the cut file path.
             if !settle(out, left, sent, path, searched) {
                 return;
             }
+            ctl.in_file.store(false, Ordering::SeqCst);
         }
         if ctl.expired_at_end() {
             out.send(Err(timed_out(None)));
@@ -7555,7 +7558,6 @@ fn deliver<M: Matcher + Clone + Send + 'static>(readers: &Readers<M>, out: &Out<
         win.turn = None;
         window.changed.notify_all();
         drop(win);
-        ctl.in_file.store(false, Ordering::SeqCst);
         let sent = match turn {
             Some((after, sent)) => {
                 *left = after;
@@ -7566,6 +7568,7 @@ fn deliver<M: Matcher + Clone + Send + 'static>(readers: &Readers<M>, out: &Out<
         if !settle(out, left, sent, path, searched) {
             return;
         }
+        ctl.in_file.store(false, Ordering::SeqCst);
     }
     if ctl.expired_at_end() {
         out.send(Err(timed_out(None)));

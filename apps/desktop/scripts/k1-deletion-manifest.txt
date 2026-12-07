@@ -5,7 +5,7 @@
 # <easyhub-home>\data\scratch\rust-core\k1\rehearsal.md. apps/desktop/scripts/verify-staged-package.mjs fails a
 # package that packs any of them.
 
-## DELETE (4162)
+## DELETE (4161)
 native/easyhub-supervisor/Cargo.lock
 native/easyhub-supervisor/Cargo.toml
 native/easyhub-supervisor/src/main.rs
@@ -1991,7 +1991,6 @@ src/runtime/channels/lib/worker-ipc.mjs
 src/runtime/channels/lib/worker-ipc.test.mjs
 src/runtime/channels/lib/worker-main.mjs
 src/runtime/computer-bridge/action-schema.mjs
-src/runtime/computer-bridge/actions.d.mts
 src/runtime/computer-bridge/bridge-env.test-support.mjs
 src/runtime/computer-bridge/capture-size.d.mts
 src/runtime/computer-bridge/capture-size.mjs
