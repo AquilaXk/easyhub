@@ -1047,7 +1047,7 @@ impl PageServer {
     pub async fn lease_url(&self, root: &Path, rel: &str, scope: PageScope, owner_id: Option<String>) -> WsResult<String> {
         let (location_root, page) = {
             let (root, rel) = (root.to_path_buf(), rel.to_string());
-            lanes::run_fallible(self.lanes.interactive, &CancellationToken::new(), move || page_location(&root, &rel)).await?
+            lanes::run_fallible_in(self.lanes.interactive, &CancellationToken::new(), move |lane| page_location(lane, &root, &rel)).await?
         };
         let origin = self.origin().await?;
         self.check_scope(&scope, &page).await?;
@@ -1228,7 +1228,7 @@ impl PageServer {
     /// path that cannot be resolved just now is not.
     async fn recheck_pin(&self, lease: &Lease) -> Result<(), Refusal> {
         let Some(pin) = lease.pin.clone() else { return Ok(()) };
-        let current = lanes::run_fallible(self.lanes.interactive, &CancellationToken::new(), move || page_location(&pin.root, &pin.rel)).await;
+        let current = lanes::run_fallible_in(self.lanes.interactive, &CancellationToken::new(), move |lane| page_location(lane, &pin.root, &pin.rel)).await;
         match current {
             Ok((root, page)) if root == lease.root && page == lease.page => Ok(()),
             Ok(_) => Err(Refusal::Denied),

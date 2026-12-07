@@ -362,11 +362,10 @@ fn first_failing_hunk_of<'a>(entry: &'a NativeEntry, source: &Lines, fuzz: usize
 }
 // ---- routing (Node `wave.mjs`) ----
 
-#[allow(clippy::disallowed_methods, reason = "runs only as a lane job body (uses_js_writer)")]
-fn real_nearest_ancestor(path: &std::path::Path) -> std::path::PathBuf {
+fn real_nearest_ancestor<P: easyhub_fsio::ReadProof>(proof: &P, path: &std::path::Path) -> std::path::PathBuf {
     let mut cur = path.to_path_buf();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&cur) {
+        if let Ok(real) = easyhub_fsio::canonicalize(proof, &cur) {
             return real;
         }
         match cur.parent() {
@@ -377,10 +376,9 @@ fn real_nearest_ancestor(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// `(outside the base once symlinks are resolved, leaf is a live symlink)`.
-#[allow(clippy::disallowed_methods, reason = "runs only as a lane job body (uses_js_writer)")]
-fn probe_route(base: &std::path::Path, full: &std::path::Path) -> (bool, bool) {
-    let outside = super::patch_redirect::relative_inside(&real_nearest_ancestor(base), &real_nearest_ancestor(full)).is_none();
-    let symlink = std::fs::symlink_metadata(full).is_ok_and(|m| m.file_type().is_symlink()) && std::fs::canonicalize(full).is_ok();
+fn probe_route<P: easyhub_fsio::ReadProof>(proof: &P, base: &std::path::Path, full: &std::path::Path) -> (bool, bool) {
+    let outside = super::patch_redirect::relative_inside(&real_nearest_ancestor(proof, base), &real_nearest_ancestor(proof, full)).is_none();
+    let symlink = easyhub_fsio::symlink_metadata(proof, full).is_ok_and(|m| m.file_type().is_symlink()) && easyhub_fsio::canonicalize(proof, full).is_ok();
     (outside, symlink)
 }
 
@@ -389,7 +387,7 @@ fn probe_route(base: &std::path::Path, full: &std::path::Path) -> (bool, bool) {
 /// decided by the caller, which has the bytes.
 pub(super) async fn uses_js_writer(ctx: &ToolContext, base: &AbsPath, abs: &AbsPath, delete: bool) -> Result<bool, ToolError> {
     let (base, full) = (base.as_path().to_path_buf(), abs.as_path().to_path_buf());
-    let (outside, symlink) = super::common::on_interactive(ctx, move || probe_route(&base, &full)).await?;
+    let (outside, symlink) = super::common::on_interactive(ctx, move |lane| probe_route(lane, &base, &full)).await?;
     Ok(outside || (symlink && !delete))
 }
 impl NativeEntry {

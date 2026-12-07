@@ -188,15 +188,14 @@ const REPO_ROOT_CACHE_MAX: usize = 64;
 
 static REPO_ROOTS: std::sync::Mutex<Vec<(String, PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
 
-#[allow(clippy::disallowed_methods, reason = "runs only as a maintenance-lane job body (Runner::blocking)")]
-fn nearest_git_dir(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find(|dir| dir.join(".git").exists()).map(Path::to_path_buf)
+fn nearest_git_dir(lane: &easyhub_rt::InLane<easyhub_rt::MaintenanceIo>, start: &Path) -> Option<PathBuf> {
+    start.ancestors().find(|dir| easyhub_fsio::exists(lane, dir.join(".git")).unwrap_or(false)).map(Path::to_path_buf)
 }
 
 async fn cached_repo_root(runner: &Runner<'_>, key: &str, cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     let hit = REPO_ROOTS.lock().expect("repo roots").iter().find(|(k, ..)| k == key).cloned()?;
     let start = cwd.to_path_buf();
-    let nearest = runner.blocking(move || nearest_git_dir(&start)).await.flatten();
+    let nearest = runner.blocking(move |lane| nearest_git_dir(lane, &start)).await.flatten();
     let mut cache = REPO_ROOTS.lock().expect("repo roots");
     cache.retain(|(k, ..)| k != key);
     let valid = nearest.is_some_and(|n| easyhub_scm::locks::path_key(&n) == easyhub_scm::locks::path_key(&hit.1));
@@ -431,24 +430,21 @@ fn run_dir_name() -> String {
     format!("easyhub-git-stage-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only as a maintenance-lane job body (Runner::blocking)")]
-fn write_patch_file(directory: &Path, patch_path: &Path, patch: &str) -> bool {
-    std::fs::create_dir_all(directory).and_then(|()| std::fs::write(patch_path, patch)).is_ok()
+fn write_patch_file(lane: &easyhub_rt::InLane<easyhub_rt::MaintenanceIo>, directory: &Path, patch_path: &Path, patch: &str) -> bool {
+    easyhub_fsio::create_dir_all(lane, directory).and_then(|()| easyhub_fsio::write(lane, patch_path, patch)).is_ok()
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only as a maintenance-lane job body (Runner::blocking)")]
-fn folder_exists(path: &Path) -> bool {
-    path.exists()
+fn folder_exists(lane: &easyhub_rt::InLane<easyhub_rt::MaintenanceIo>, path: &Path) -> bool {
+    easyhub_fsio::exists(lane, path).unwrap_or(false)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only as a maintenance-lane job body (Runner::blocking)")]
-fn remove_dir(path: &Path) {
-    let _ = std::fs::remove_dir_all(path);
+fn remove_dir(lane: &easyhub_rt::InLane<easyhub_rt::MaintenanceIo>, path: &Path) {
+    let _ = easyhub_fsio::remove_dir_all(lane, path);
 }
 
 async fn remove_run_dir(runner: &Runner<'_>, directory: &Path) {
     let directory = directory.to_path_buf();
-    runner.blocking_cleanup(move || remove_dir(&directory)).await;
+    runner.blocking_cleanup(move |lane| remove_dir(lane, &directory)).await;
 }
 
 fn object(value: JsonValue) -> Object {
@@ -612,7 +608,7 @@ async fn run_locked_write(call: &CallEnv<'_>, plan: &Plan, repo: &Path, lock_key
     // that is gone was removed, and nothing runs there.
     let present = {
         let repo = repo.to_path_buf();
-        runner.blocking(move || folder_exists(&repo)).await
+        runner.blocking(move |lane| folder_exists(lane, &repo)).await
     };
     if present == Some(false) {
         return rejected(&format!("the worktree folder {} was removed meanwhile; nothing ran", repo.display()));
@@ -666,7 +662,7 @@ async fn apply_selected_patch(runner: &Runner<'_>, base_plan: &Plan, repo: &Path
     let patch_path = directory.join("selected.patch");
     let written = {
         let (directory, patch_path, patch) = (directory.clone(), patch_path.clone(), patch.to_owned());
-        runner.blocking(move || write_patch_file(&directory, &patch_path, &patch)).await
+        runner.blocking(move |lane| write_patch_file(lane, &directory, &patch_path, &patch)).await
     };
     if written != Some(true) {
         remove_run_dir(runner, &directory).await;

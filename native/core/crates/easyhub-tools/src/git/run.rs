@@ -4,11 +4,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+use easyhub_rt::InLane;
 use easyhub_rt::MaintenanceIo;
 use easyhub_scm::error::ScmFailure;
 use easyhub_scm::exec::Exec;
 use easyhub_scm::exec::ExecSpec;
-use easyhub_scm::repo::on_lane;
+use easyhub_scm::repo::in_lane;
 use regex::Regex;
 use tokio_util::sync::CancellationToken;
 
@@ -490,13 +491,13 @@ diff --git a/a.txt b/a.txt
 impl Runner<'_> {
     /// Blocking filesystem work as a maintenance-lane job; `None` when the call was cancelled
     /// or the lane refused it.
-    pub async fn blocking<R: Send + 'static>(&self, job: impl FnOnce() -> R + Send + 'static) -> Option<R> {
-        on_lane(self.lane, self.cancel, job).await.ok()
+    pub async fn blocking<R: Send + 'static>(&self, job: impl FnOnce(&InLane<MaintenanceIo>) -> R + Send + 'static) -> Option<R> {
+        in_lane(self.lane, self.cancel, job).await.ok()
     }
 
     /// Like [`Self::blocking`] but for cleanup that must still run after a cancellation.
-    pub async fn blocking_cleanup<R: Send + 'static>(&self, job: impl FnOnce() -> R + Send + 'static) -> Option<R> {
-        on_lane(self.lane, &CancellationToken::new(), job).await.ok()
+    pub async fn blocking_cleanup<R: Send + 'static>(&self, job: impl FnOnce(&InLane<MaintenanceIo>) -> R + Send + 'static) -> Option<R> {
+        in_lane(self.lane, &CancellationToken::new(), job).await.ok()
     }
 
     /// One git child. Reads pin `GIT_OPTIONAL_LOCKS=0` so a status never takes `index.lock`.

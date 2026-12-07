@@ -1,16 +1,13 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! Breadth-first project walks with nested `.gitignore` pruning (ports of
 //! `workspaceFiles` in `workspace-search.ts` and `walkDirectories` in
 //! `project-file-search.ts`). Both are blocking and run on the maintenance lane;
 //! `stop` is polled between entries so a superseded walk ends early.
 
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::FileType;
 use std::path::Path;
+
+use easyhub_fsio::ReadProof;
 
 use crate::glob::IgnoreRule;
 use crate::glob::ignore_rules;
@@ -26,14 +23,17 @@ const INDEX_PRUNED: &[&str] = &[".git", "node_modules"];
 
 /// A folder's entries in the order the filesystem lists them, as Node's `readdir` and `opendir` give them (neither sorts):
 /// the order of the walk is the order of the search results and of what a scan cap leaves out.
-fn listed_entries(dir: &Path) -> Option<Vec<(String, fs::FileType)>> {
-    let entries =
-        fs::read_dir(dir).ok()?.filter_map(Result::ok).filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.file_type().ok()?))).collect();
+fn listed_entries<P: ReadProof>(proof: &P, dir: &Path) -> Option<Vec<(String, FileType)>> {
+    let entries = easyhub_fsio::read_dir(proof, dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.file_type(proof).ok()?)))
+        .collect();
     Some(entries)
 }
 
-fn nested_rules(root: &Path, relative: &str, parent: &[IgnoreRule]) -> Vec<IgnoreRule> {
-    match fs::read_to_string(root.join(relative).join(".gitignore")) {
+fn nested_rules<P: ReadProof>(proof: &P, root: &Path, relative: &str, parent: &[IgnoreRule]) -> Vec<IgnoreRule> {
+    match easyhub_fsio::read_to_string(proof, root.join(relative).join(".gitignore")) {
         Ok(source) => {
             let nested = ignore_rules(&source, relative);
             if nested.is_empty() { parent.to_vec() } else { [parent, &nested].concat() }
@@ -47,15 +47,15 @@ fn join(relative: &str, name: &str) -> String {
 }
 
 /// Regular files for text search; symlinks are neither listed nor followed.
-pub fn text_files(root: &Path, stop: &dyn Fn() -> bool) -> Vec<String> {
+pub fn text_files<P: ReadProof>(proof: &P, root: &Path, stop: &dyn Fn() -> bool) -> Vec<String> {
     let mut files = Vec::new();
     let mut queue: VecDeque<(String, usize, Vec<IgnoreRule>)> = VecDeque::from([(String::new(), 0, Vec::new())]);
     while let Some((relative, depth, parent)) = queue.pop_front() {
         if files.len() >= TEXT_MAX_FILES || stop() {
             break;
         }
-        let rules = nested_rules(root, &relative, &parent);
-        let Some(entries) = listed_entries(&root.join(&relative)) else { continue };
+        let rules = nested_rules(proof, root, &relative, &parent);
+        let Some(entries) = listed_entries(proof, &root.join(&relative)) else { continue };
         for (name, kind) in entries {
             if files.len() >= TEXT_MAX_FILES {
                 break;
@@ -75,7 +75,7 @@ pub fn text_files(root: &Path, stop: &dyn Fn() -> bool) -> Vec<String> {
 
 /// A link is listed only when its canonical target lies inside the project (and
 /// is not the project itself) and is not excluded as its own path would be.
-fn link_allowed(root_real: &Path, root: &Path, path: &str, directory: bool, include_ignored: bool) -> bool {
+fn link_allowed<P: ReadProof>(proof: &P, root_real: &Path, root: &Path, path: &str, directory: bool, include_ignored: bool) -> bool {
     let Ok(target) = canonical(&root.join(path)) else { return false };
     let Ok(inside) = target.strip_prefix(root_real) else { return false };
     let segments: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
@@ -88,7 +88,7 @@ fn link_allowed(root_real: &Path, root: &Path, path: &str, directory: bool, incl
     let mut rules = Vec::new();
     for depth in 0..segments.len() {
         let base = segments[..depth].join("/");
-        match fs::read_to_string(root_real.join(&base).join(".gitignore")) {
+        match easyhub_fsio::read_to_string(proof, root_real.join(&base).join(".gitignore")) {
             Ok(source) => rules.extend(ignore_rules(&source, &base)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return false,
@@ -108,30 +108,37 @@ pub struct Pending {
     pub rules: Vec<IgnoreRule>,
 }
 
+/// Fixed parameters of a [`walk_directories`] pass.
+#[derive(Clone, Copy)]
+pub struct WalkSpec<'a> {
+    pub root: &'a Path,
+    pub root_real: &'a Path,
+    pub include_ignored: bool,
+    pub max_entries: usize,
+}
+
 /// Breadth-first walk of `queue`, reporting each listed path (folders end in `/`) to `add`.
-/// Stops after `max_entries` scanned entries and returns the folders left over: the
+/// Stops after `spec.max_entries` scanned entries and returns the folders left over: the
 /// interrupted one first, so it is rescanned whole.
-pub fn walk_directories(
-    root: &Path,
-    root_real: &Path,
+pub fn walk_directories<P: ReadProof>(
+    proof: &P,
+    spec: WalkSpec<'_>,
     mut queue: VecDeque<Pending>,
-    include_ignored: bool,
-    max_entries: usize,
     stop: &dyn Fn() -> bool,
     add: &mut dyn FnMut(String),
 ) -> Vec<Pending> {
     let mut scanned = 0usize;
     while let Some(current) = queue.pop_front() {
-        if scanned >= max_entries || stop() {
+        if scanned >= spec.max_entries || stop() {
             queue.push_front(current);
             break;
         }
-        let rules = if include_ignored { Vec::new() } else { nested_rules(root, &current.relative, &current.rules) };
-        let Some(entries) = listed_entries(&root.join(&current.relative)) else { continue };
+        let rules = if spec.include_ignored { Vec::new() } else { nested_rules(proof, spec.root, &current.relative, &current.rules) };
+        let Some(entries) = listed_entries(proof, &spec.root.join(&current.relative)) else { continue };
         let children_from = queue.len();
         let mut interrupted = false;
         for (name, kind) in entries {
-            if scanned >= max_entries || stop() {
+            if scanned >= spec.max_entries || stop() {
                 interrupted = true;
                 break;
             }
@@ -139,10 +146,10 @@ pub fn walk_directories(
             let path = join(&current.relative, &name);
             let (mut dir, mut file, mut linked) = (kind.is_dir(), kind.is_file(), false);
             if kind.is_symlink() {
-                let target = fs::metadata(root.join(&path)).ok();
+                let target = easyhub_fsio::metadata(proof, spec.root.join(&path)).ok();
                 dir = target.as_ref().is_some_and(|m| m.is_dir());
                 file = target.as_ref().is_some_and(|m| m.is_file());
-                if (dir || file) && !link_allowed(root_real, root, &path, dir, include_ignored) {
+                if (dir || file) && !link_allowed(proof, spec.root_real, spec.root, &path, dir, spec.include_ignored) {
                     dir = false;
                     file = false;
                 }
@@ -170,21 +177,30 @@ pub fn walk_directories(
 }
 
 /// Every listed path of the project plus the folders the cap left unvisited.
-pub fn index_paths(root: &Path, include_ignored: bool, max_entries: usize, stop: &dyn Fn() -> bool) -> (Vec<String>, Vec<Pending>) {
+pub fn index_paths<P: ReadProof>(proof: &P, root: &Path, include_ignored: bool, max_entries: usize, stop: &dyn Fn() -> bool) -> (Vec<String>, Vec<Pending>) {
     let mut paths = Vec::new();
     let Ok(root_real) = canonical(root) else { return (paths, Vec::new()) };
     let start = VecDeque::from([Pending { relative: String::new(), rules: Vec::new() }]);
-    let pending = walk_directories(root, &root_real, start, include_ignored, max_entries, stop, &mut |p| paths.push(p));
+    let spec = WalkSpec { root, root_real: &root_real, include_ignored, max_entries };
+    let pending = walk_directories(proof, spec, start, stop, &mut |p| paths.push(p));
     (paths, pending)
 }
 
 /// The paths of the unvisited folders that match `keep`, walked without a cap, and whether the
 /// walk finished. A walk `stop` ended early still returns what it found before it stopped (Node's
 /// `searchBeyond` answers with the partial walk); nothing is kept after `stop` turns true.
-pub fn matches_beyond(root: &Path, pending: &[Pending], include_ignored: bool, stop: &dyn Fn() -> bool, keep: &dyn Fn(&str) -> bool) -> (Vec<String>, bool) {
+pub fn matches_beyond<P: ReadProof>(
+    proof: &P,
+    root: &Path,
+    pending: &[Pending],
+    include_ignored: bool,
+    stop: &dyn Fn() -> bool,
+    keep: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, bool) {
     let Ok(root_real) = canonical(root) else { return (Vec::new(), false) };
     let mut found = Vec::new();
-    let left = walk_directories(root, &root_real, pending.iter().cloned().collect(), include_ignored, usize::MAX, stop, &mut |p| {
+    let spec = WalkSpec { root, root_real: &root_real, include_ignored, max_entries: usize::MAX };
+    let left = walk_directories(proof, spec, pending.iter().cloned().collect(), stop, &mut |p| {
         if !stop() && keep(&p) {
             found.push(p);
         }
@@ -203,16 +219,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = canonical(dir.path()).unwrap();
         for d in ["a", "b", "c"] {
-            std::fs::create_dir_all(root.join(d)).unwrap();
-            std::fs::write(root.join(d).join("hit.txt"), "").unwrap();
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, root.join(d)).unwrap();
+            easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join(d).join("hit.txt"), "").unwrap();
         }
         let pending = [Pending { relative: String::new(), rules: Vec::new() }];
-        let (all, finished) = matches_beyond(&root, &pending, false, &|| false, &|p| p.ends_with("hit.txt"));
+        let (all, finished) = matches_beyond(&easyhub_fsio::Unlaned, &root, &pending, false, &|| false, &|p| p.ends_with("hit.txt"));
         assert!((all.len(), finished) == (3, true), "{all:?}");
 
         // The deadline passes once the first match was kept: the later matches are not.
         let kept = Cell::new(0);
-        let (partial, finished) = matches_beyond(&root, &pending, false, &|| kept.get() >= 1, &|p| {
+        let (partial, finished) = matches_beyond(&easyhub_fsio::Unlaned, &root, &pending, false, &|| kept.get() >= 1, &|p| {
             let hit = p.ends_with("hit.txt");
             if hit {
                 kept.set(kept.get() + 1);
@@ -228,9 +244,10 @@ mod tests {
         // The harness found `README.md` before `hello.txt` here (a byte sort) where Node's `readdir` gave `hello.txt` first (NTFS order).
         let dir = tempfile::tempdir().unwrap();
         for name in ["README.md", "hello.txt", "Zed.txt", "alpha.txt"] {
-            fs::write(dir.path().join(name), "x").unwrap();
+            easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join(name), "x").unwrap();
         }
-        let expected: Vec<String> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(text_files(dir.path(), &|| false), expected);
+        let expected: Vec<String> =
+            easyhub_fsio::read_dir(&easyhub_fsio::Unlaned, dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(text_files(&easyhub_fsio::Unlaned, dir.path(), &|| false), expected);
     }
 }

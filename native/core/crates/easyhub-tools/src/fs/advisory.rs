@@ -1,10 +1,8 @@
 //! Node's cross-process advisory lock (`builtin/advisory-lock.mjs`): a lock file created
 //! exclusively in the user's local easyhub directory, named by the hash of the target's real
 //! location, whose holder is probed for liveness so a crashed process never wedges its path.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call is a durability-lane job body, bar the one unlink in Drop")]
 
 use std::ffi::OsString;
-use std::fs;
 use std::io;
 use std::io::Write;
 use std::path::Path;
@@ -15,6 +13,8 @@ use tokio::time::Instant;
 use easyhub_core_api::domain::tool::ToolContext;
 use easyhub_core_api::domain::tool::ToolError;
 use easyhub_core_api::domain::tool::ToolErrorCode;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_js::js_trim;
 use easyhub_scm::worktree::ownership::pid_alive_or_unknown;
 use easyhub_workspace::pathguard::canonical;
@@ -66,23 +66,22 @@ pub(super) fn lock_file_for(dir: &Path, target: &Path) -> PathBuf {
 }
 
 /// `ensurePrivateRuntimeRoot`.
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+fn ensure_private_dir<P: WriteProof>(proof: &P, dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let meta = fs::symlink_metadata(dir)?;
+        easyhub_fsio::DirBuilder::new().recursive(true).mode(0o700).create(proof, dir)?;
+        let meta = easyhub_fsio::symlink_metadata(proof, dir)?;
         // SAFETY: getuid has no preconditions.
         if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
             return Err(io::Error::other(format!("runtime root is not owned by the current user: {}", dir.display())));
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        easyhub_fsio::set_permissions(proof, dir, std::fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(dir)
+        easyhub_fsio::create_dir_all(proof, dir)
     }
 }
 
@@ -109,8 +108,8 @@ fn pid_alive(pid: i64) -> bool {
     }
 }
 
-fn read_lock_info(lock_file: &Path) -> LockInfo {
-    match fs::read(lock_file) {
+fn read_lock_info<P: ReadProof>(proof: &P, lock_file: &Path) -> LockInfo {
+    match easyhub_fsio::read(proof, lock_file) {
         Ok(bytes) => {
             let raw = js_trim(&String::from_utf8_lossy(&bytes)).to_owned();
             LockInfo { pid: leading_int(&raw), token: raw }
@@ -119,19 +118,19 @@ fn read_lock_info(lock_file: &Path) -> LockInfo {
     }
 }
 
-fn unlink_if_owned(lock_file: &Path, expected: &str) -> bool {
-    read_lock_info(lock_file).token == expected && fs::remove_file(lock_file).is_ok()
+fn unlink_if_owned<P: WriteProof>(proof: &P, lock_file: &Path, expected: &str) -> bool {
+    read_lock_info(proof, lock_file).token == expected && easyhub_fsio::remove_file(proof, lock_file).is_ok()
 }
 
-fn try_create_lock(lock_file: &Path, token: &str) -> io::Result<bool> {
-    let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(lock_file) {
+fn try_create_lock<P: WriteProof>(proof: &P, lock_file: &Path, token: &str) -> io::Result<bool> {
+    let mut file = match easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(proof, lock_file) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e),
     };
     if let Err(e) = file.write_all(token.as_bytes()) {
         drop(file);
-        let _ = fs::remove_file(lock_file);
+        let _ = easyhub_fsio::remove_file(proof, lock_file);
         return Err(e);
     }
     Ok(true)
@@ -145,7 +144,7 @@ pub(super) struct Advisory {
 impl Drop for Advisory {
     fn drop(&mut self) {
         for (file, token) in self.held.iter().rev() {
-            unlink_if_owned(file, token);
+            unlink_if_owned(&easyhub_fsio::Unlaned, file, token);
         }
     }
 }
@@ -173,8 +172,8 @@ async fn pause(ctx: &ToolContext, wait: Duration) -> Result<(), ToolError> {
 
 async fn read_info(ctx: &ToolContext, lock_file: &Path) -> Result<(LockInfo, bool), ToolError> {
     let file = lock_file.to_path_buf();
-    on_lane(ctx, move || {
-        let info = read_lock_info(&file);
+    on_lane(ctx, move |lane| {
+        let info = read_lock_info(lane, &file);
         let alive = pid_alive(info.pid);
         (info, alive)
     })
@@ -188,7 +187,7 @@ async fn acquire(ctx: &ToolContext, target: &Path, lock_file: &Path, timeout: Du
     let mut stale_retry_used = false;
     loop {
         let (file, mine) = (lock_file.to_path_buf(), token.clone());
-        let created = on_lane(ctx, move || try_create_lock(&file, &mine)).await?;
+        let created = on_lane(ctx, move |lane| try_create_lock(lane, &file, &mine)).await?;
         if created.map_err(|e| failure(&e, "open", lock_file))? {
             return Ok(token);
         }
@@ -213,7 +212,7 @@ async fn acquire(ctx: &ToolContext, target: &Path, lock_file: &Path, timeout: Du
         }
         if !second_alive {
             let (file, expected) = (lock_file.to_path_buf(), holder.token.clone());
-            on_lane(ctx, move || unlink_if_owned(&file, &expected)).await?;
+            on_lane(ctx, move |lane| unlink_if_owned(lane, &file, &expected)).await?;
             pause(ctx, Duration::from_millis(1 + u64::from(std::process::id()) % 5)).await?;
             if Instant::now() < deadline {
                 continue;
@@ -249,7 +248,7 @@ pub(super) async fn lock_in(ctx: &ToolContext, dir: &Path, paths: &[&Path], time
     let mut guard = Advisory { held: Vec::new() };
     for (_, target) in ordered {
         let (root, owned) = (dir.to_path_buf(), target.to_path_buf());
-        let prepared = on_lane(ctx, move || ensure_private_dir(&root).map(|()| lock_file_for(&root, &owned))).await?;
+        let prepared = on_lane(ctx, move |lane| ensure_private_dir(lane, &root).map(|()| lock_file_for(&root, &owned))).await?;
         let lock_file = prepared.map_err(|e| failure(&e, "mkdir", dir))?;
         if guard.held.iter().any(|(file, _)| *file == lock_file) {
             continue;

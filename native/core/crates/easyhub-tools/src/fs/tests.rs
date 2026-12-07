@@ -273,10 +273,10 @@ fn card_of(output: &ToolOutput) -> Option<&str> {
 fn a_link_to_a_unc_share_or_a_device_namespace_is_refused_by_read() {
     use super::common::target_refusal;
     assert_eq!(
-        target_refusal(&[], Path::new("//srv/share/f.txt"), "docs/f.txt").as_deref(),
+        target_refusal(&easyhub_fsio::Unlaned, &[], Path::new("//srv/share/f.txt"), "docs/f.txt").as_deref(),
         Some("Error: cannot read UNC / SMB path via symlink (network credential leak risk): docs/f.txt → //srv/share/f.txt")
     );
-    assert_eq!(target_refusal(&[], Path::new("/tmp/ordinary"), "p"), None);
+    assert_eq!(target_refusal(&easyhub_fsio::Unlaned, &[], Path::new("/tmp/ordinary"), "p"), None);
 }
 
 /// A project on a share or a mapped drive: a link's target inside the project's roots (in either form) is no leak, one
@@ -286,8 +286,8 @@ fn a_link_target_below_a_share_root_is_allowed_and_another_share_is_not() {
     use super::common::target_refusal;
     use super::path_admit::roots_of;
     let roots = [roots_of(Path::new("Z:\\proj")), roots_of(Path::new("\\\\srv\\share\\proj"))].concat();
-    assert_eq!(target_refusal(&roots, Path::new("\\\\srv\\share\\proj\\src\\a.rs"), "src/l"), None);
-    assert!(target_refusal(&roots, Path::new("\\\\evil\\share\\a.rs"), "src/l").is_some());
+    assert_eq!(target_refusal(&easyhub_fsio::Unlaned, &roots, Path::new("\\\\srv\\share\\proj\\src\\a.rs"), "src/l"), None);
+    assert!(target_refusal(&easyhub_fsio::Unlaned, &roots, Path::new("\\\\evil\\share\\a.rs"), "src/l").is_some());
 }
 
 /// The file port a tool's call reached: every stat and read it recorded.

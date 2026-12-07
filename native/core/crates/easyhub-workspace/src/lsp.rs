@@ -103,11 +103,10 @@ fn initialization_options(spec: &Spec) -> Option<Value> {
     })
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the manager only calls it through its maintenance lane")]
 /// Project servers from `<root>/.easyhub/lsp.json`.
-fn project_specs(root: &Path) -> WsResult<HashMap<String, Spec>> {
+fn project_specs<P: easyhub_fsio::ReadProof>(proof: &P, root: &Path) -> WsResult<HashMap<String, Spec>> {
     let path = root.join(".easyhub").join("lsp.json");
-    let meta = match std::fs::metadata(&path) {
+    let meta = match easyhub_fsio::metadata(proof, &path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(e) => return Err(e.into()),
@@ -115,7 +114,7 @@ fn project_specs(root: &Path) -> WsResult<HashMap<String, Spec>> {
     if meta.len() > 262_144 {
         return Err(WsError::invalid("LSP configuration is too large."));
     }
-    let value: Value = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| WsError::invalid(e.to_string()))?;
+    let value: Value = serde_json::from_slice(&easyhub_fsio::read(proof, &path)?).map_err(|e| WsError::invalid(e.to_string()))?;
     let raw = value.get("servers").cloned().unwrap_or(Value::Null);
     let rows: Vec<Value> = match raw {
         Value::Array(a) => a,
@@ -198,13 +197,11 @@ fn variants(path: PathBuf) -> Vec<PathBuf> {
     all
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the manager only calls it through its maintenance lane")]
-fn executable(path: &Path) -> bool {
-    path.is_file()
+fn executable<P: easyhub_fsio::ReadProof>(proof: &P, path: &Path) -> bool {
+    easyhub_fsio::is_file(proof, path)
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the manager only calls it through its maintenance lane")]
-fn resolve_executable(spec: &Spec, root: &Path) -> Option<PathBuf> {
+fn resolve_executable<P: easyhub_fsio::ReadProof>(proof: &P, spec: &Spec, root: &Path) -> Option<PathBuf> {
     let command = spec.command.trim_matches('"');
     let mut candidates: Vec<PathBuf> =
         spec.project_candidates.iter().map(|c| if c.is_absolute() { c.clone() } else { root.join(c) }).flat_map(variants).collect();
@@ -230,7 +227,7 @@ fn resolve_executable(spec: &Spec, root: &Path) -> Option<PathBuf> {
     }
     let mut seen = HashSet::new();
     for candidate in candidates {
-        if seen.insert(candidate.clone()) && executable(&candidate) {
+        if seen.insert(candidate.clone()) && executable(proof, &candidate) {
             return Some(candidate);
         }
     }
@@ -239,7 +236,7 @@ fn resolve_executable(spec: &Spec, root: &Path) -> Option<PathBuf> {
     }
     let extensions: Vec<&str> = if cfg!(windows) && Path::new(command).extension().is_none() { vec![".exe", ".cmd", ".bat", ""] } else { vec![""] };
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .find_map(|dir| extensions.iter().map(|e| dir.join(format!("{command}{e}"))).find(|c| executable(c)))
+        .find_map(|dir| extensions.iter().map(|e| dir.join(format!("{command}{e}"))).find(|c| executable(proof, c)))
 }
 
 /// Receives what the servers say; called from reader tasks, it must not block.
@@ -965,12 +962,12 @@ impl LspManager {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(WsError::new(crate::error::Reason::Cancelled, "LSP cancelled.")),
-            result = crate::lanes::run_fallible(self.lane, cancel, move || {
+            result = crate::lanes::run_fallible_in(self.lane, cancel, move |lane| {
                 #[cfg(test)]
                 if let Some(override_fn) = spec_override {
                     return override_fn(&root, &language);
                 }
-                let mut project = project_specs(&root)?;
+                let mut project = project_specs(lane, &root)?;
                 Ok(project.remove(&language).or_else(|| default_spec(&language)))
             }) => result,
         }
@@ -1177,12 +1174,12 @@ impl LspManager {
                 flight.outcome.store(FLIGHT_CANCELLED, Ordering::SeqCst);
                 return;
             }
-            found = crate::lanes::run(self.lane, &flight.cancel, move || {
+            found = crate::lanes::run_in(self.lane, &flight.cancel, move |lane| {
                 #[cfg(test)]
                 if let Some(resolver) = probe_override {
                     return resolver(&probe_spec, &probe_root);
                 }
-                resolve_executable(&probe_spec, &probe_root)
+                resolve_executable(lane, &probe_spec, &probe_root)
             }) => found.ok().flatten(),
         };
         if flight.is_cancelled() {
@@ -3342,7 +3339,7 @@ mod tests {
             move |root, language| {
                 spec_entered.notify_waiters();
                 let _ = release_rx.lock().unwrap().recv();
-                let mut project = project_specs(root)?;
+                let mut project = project_specs(&easyhub_fsio::Unlaned, root)?;
                 Ok(project.remove(language).or_else(|| default_spec(language)))
             }
         }));

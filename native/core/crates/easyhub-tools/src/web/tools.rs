@@ -302,8 +302,6 @@ impl HopResolver for BatchFlights {
 }
 
 mod binary_store {
-    #![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "lane job bodies are the sanctioned home of blocking file I/O (clippy.toml)")]
-
     use std::io::Write;
     use std::path::Path;
     use std::path::PathBuf;
@@ -358,7 +356,7 @@ mod binary_store {
     }
 
     fn write_bytes(lane: &InLane<DurabilityIo>, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        if let Ok(existing) = std::fs::read(path)
+        if let Ok(existing) = easyhub_fsio::read(lane, path)
             && existing == bytes
         {
             return Ok(());
@@ -371,12 +369,12 @@ mod binary_store {
         let mut file = easyhub_statefile::create_new(lane, &temp, easyhub_statefile::Access::OwnerOnly, 0o600)?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all(lane));
         drop(file);
-        let published = written.and_then(|()| match std::fs::hard_link(&temp, path) {
+        let published = written.and_then(|()| match easyhub_fsio::hard_link(lane, &temp, path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(_) => std::fs::rename(&temp, path),
+            Err(_) => easyhub_fsio::rename(lane, &temp, path),
         });
-        let _ = std::fs::remove_file(&temp);
+        let _ = easyhub_fsio::remove_file(lane, &temp);
         published
     }
 

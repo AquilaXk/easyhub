@@ -2,13 +2,13 @@
 //! native `.exe` (`git status`, `node -e …`) skips the ~330 ms PowerShell/.NET/AMSI startup.
 //! Anything that needs a shell stays on PowerShell: operators, expansion, cmdlets, aliases, and
 //! `.cmd`/`.bat`/`.ps1` wrappers. The file probes run as lane jobs.
-#![allow(clippy::disallowed_methods, reason = "lane job bodies are the sanctioned home of blocking file I/O (clippy.toml)")]
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use easyhub_fsio::ReadProof;
 use easyhub_js::JsRegex;
 use easyhub_js::is_js_space;
 use easyhub_rt::LaneToken;
@@ -175,12 +175,12 @@ pub fn tokenize_direct_argv(command: &str, strict: bool) -> Option<Vec<String>> 
     Some(tokens)
 }
 
-fn is_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+fn is_file<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    easyhub_fsio::metadata(proof, path).is_ok_and(|m| m.is_file())
 }
 
-fn is_usable_exe(path: &Path) -> bool {
-    path.to_string_lossy().to_lowercase().ends_with(".exe") && is_file(path)
+fn is_usable_exe<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    path.to_string_lossy().to_lowercase().ends_with(".exe") && is_file(proof, path)
 }
 
 /// `path.resolve(base, name)` on Windows: joined, `.`/`..` folded.
@@ -201,7 +201,7 @@ fn resolve_against(base: &Path, name: &str) -> PathBuf {
 
 /// `resolveDirectExe`: the `.exe` a bare command name or path stands for, or `None` when the
 /// shell must resolve it (a `.cmd`/`.bat`/`.ps1`/`.com` shim wins in PowerShell).
-pub fn resolve_direct_exe_blocking(token: &str, cwd: &Path, path_value: &str, max_directories: usize) -> Option<PathBuf> {
+pub fn resolve_direct_exe_blocking<P: ReadProof>(proof: &P, token: &str, cwd: &Path, path_value: &str, max_directories: usize) -> Option<PathBuf> {
     let name = easyhub_js::js_trim(token);
     if name.is_empty() || name.contains('\0') {
         return None;
@@ -213,12 +213,12 @@ pub fn resolve_direct_exe_blocking(token: &str, cwd: &Path, path_value: &str, ma
     if name.contains(['\\', '/']) || drive {
         let rooted = name.starts_with(['/', '\\']) || lazy_re!(r"^[A-Za-z]:[\\/]", "").is_match(name);
         let resolved = if rooted { PathBuf::from(name) } else { resolve_against(cwd, name) };
-        return is_usable_exe(&resolved).then_some(resolved);
+        return is_usable_exe(proof, &resolved).then_some(resolved);
     }
-    search_path(name, path_value, max_directories)
+    search_path(proof, name, path_value, max_directories)
 }
 
-fn search_path(name: &str, path_value: &str, max_directories: usize) -> Option<PathBuf> {
+fn search_path<P: ReadProof>(proof: &P, name: &str, path_value: &str, max_directories: usize) -> Option<PathBuf> {
     let explicit_exe = name.to_lowercase().ends_with(".exe");
     let mut seen: HashSet<String> = HashSet::new();
     for dir in path_value.split(';') {
@@ -234,7 +234,7 @@ fn search_path(name: &str, path_value: &str, max_directories: usize) -> Option<P
         let dir = Path::new(dir);
         if explicit_exe {
             let candidate = dir.join(name);
-            if is_usable_exe(&candidate) {
+            if is_usable_exe(proof, &candidate) {
                 return Some(candidate);
             }
             continue;
@@ -242,12 +242,12 @@ fn search_path(name: &str, path_value: &str, max_directories: usize) -> Option<P
         // PowerShell takes the first directory holding ANY runnable form of the name: a
         // `.com`/`.ps1` there outranks the `.exe`, a `.cmd`/`.bat` shim in an earlier directory
         // shadows a later `.exe`; all of these stay with the shell.
-        let has = |ext: &str| is_file(&dir.join(format!("{name}{ext}")));
+        let has = |ext: &str| is_file(proof, &dir.join(format!("{name}{ext}")));
         if has(".com") || has(".ps1") {
             return None;
         }
         let candidate = dir.join(format!("{name}.exe"));
-        if is_usable_exe(&candidate) {
+        if is_usable_exe(proof, &candidate) {
             return Some(candidate);
         }
         if has(".bat") || has(".cmd") {
@@ -304,7 +304,7 @@ pub async fn plan_direct_exe(
 ) -> Option<DirectExe> {
     let tokens = direct_exe_tokens(command, windows, powershell, disabled_by_env())?;
     let (head, cwd, path_value) = (tokens[0].clone(), cwd.to_owned(), path_value.to_owned());
-    let job = lane.submit(cancel, move |_| resolve_direct_exe_blocking(&head, &cwd, &path_value, 64)).ok()?;
+    let job = lane.submit(cancel, move |lane| resolve_direct_exe_blocking(lane, &head, &cwd, &path_value, 64)).ok()?;
     let exe = job.await.ok()??;
     Some(DirectExe { exe, argv: tokens[1..].to_vec() })
 }
@@ -441,13 +441,14 @@ mod tests {
             "d10/j.cmd",
         ] {
             let path = root.path().join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"").unwrap();
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, path.parent().unwrap()).unwrap();
+            easyhub_fsio::write(&easyhub_fsio::Unlaned, path, b"").unwrap();
         }
         let base = root.path().to_owned();
         let resolve = move |token: &str, path: &[&str]| {
             let dirs = path.iter().map(|n| base.join(n).to_string_lossy().into_owned()).collect::<Vec<_>>().join(";");
-            resolve_direct_exe_blocking(token, &base, &dirs, 64).map(|p| p.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/"))
+            resolve_direct_exe_blocking(&easyhub_fsio::Unlaned, token, &base, &dirs, 64)
+                .map(|p| p.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/"))
         };
         (root, resolve)
     }

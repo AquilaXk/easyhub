@@ -36,7 +36,6 @@ pub(crate) fn roots_of(root: &Path) -> Vec<String> {
 }
 
 /// The root's spellings for comparison, with its real path too (a mapped drive's real path is its share).
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body")]
 pub(crate) fn lane_roots(root: &Path) -> Vec<String> {
     let mut roots = roots_of(root);
     if let Ok(real) = easyhub_workspace::pathguard::canonical(root) {

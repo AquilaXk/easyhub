@@ -1,4 +1,3 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blocking file bodies run only as lane jobs (lanes::run_fallible)")]
 //! The project registry (DS §4.1): the `projects` rows of the core state store, the only registry the core reads or writes (a Node
 //! profile's `projects.json` joins them once, [`Catalog::import_registry`]). Every
 //! root-taking method resolves its root here, so a path outside the registry is refused
@@ -9,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use easyhub_core_base::ops::{OpState, PayloadDigest, set_op_row_outcome};
+use easyhub_fsio::ReadProof;
 use easyhub_store::registry::ProjectEntry;
 use easyhub_store::registry::Registry;
 use easyhub_store::registry::ensure_project_id_marker;
@@ -23,7 +23,7 @@ use crate::error::Reason;
 use crate::error::WsError;
 use crate::error::WsResult;
 use crate::lanes::Lanes;
-use crate::lanes::run_fallible;
+use crate::lanes::run_fallible_in;
 use crate::lanes::run_in;
 use crate::pathguard::canonical;
 use crate::pathguard::comparable;
@@ -49,10 +49,10 @@ fn store(error: easyhub_store::sqlite::DbError) -> WsError {
 
 /// Node's `canonicalDirectory`: the real path of `requested`, which must be a folder. `given` is the path as the caller
 /// wrote it, which is what Node's `ENOENT: ... realpath '<path>'` names.
-pub fn canonical_directory(requested: &Path, given: &str) -> WsResult<PathBuf> {
+pub fn canonical_directory<P: ReadProof>(proof: &P, requested: &Path, given: &str) -> WsResult<PathBuf> {
     let real = canonical(requested)
         .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound { WsError::new(Reason::PathMissing, given) } else { error.into() })?;
-    if real.is_dir() { Ok(real) } else { Err(WsError::new(Reason::NotADirectory, "Session workspace is not a directory.")) }
+    if easyhub_fsio::is_dir(proof, &real) { Ok(real) } else { Err(WsError::new(Reason::NotADirectory, "Session workspace is not a directory.")) }
 }
 
 /// The wire shape of a project: its display name is the alias, else the folder name.
@@ -246,7 +246,7 @@ impl Catalog {
             return Err(WsError::invalid("projectPath is invalid."));
         }
         let requested = PathBuf::from(&given);
-        let folder = run_fallible(self.lanes.interactive, cancel, move || canonical_directory(&requested, &given)).await?;
+        let folder = run_fallible_in(self.lanes.interactive, cancel, move |lane| canonical_directory(lane, &requested, &given)).await?;
         let path = folder.to_string_lossy().into_owned();
         // A row's recency starts at its making: Node orders a never-selected project by when it was added (`projectRecency`,
         // projects.mjs:121-126), and two projects of one millisecond tie and order by name, then path (`compareProjects`, :128-134).
@@ -309,8 +309,8 @@ impl Catalog {
     /// (projects.mjs:239) answers its `resolve`d path, not the real one, and any failure to make the folder is one message.
     pub async fn ensure_directory(&self, path: &str, cancel: &CancellationToken) -> WsResult<PathBuf> {
         let requested = project_path(path).ok_or_else(|| WsError::invalid("project path is required"))?;
-        run_fallible(self.lanes.durability, cancel, move || {
-            std::fs::create_dir_all(&requested).map_err(|_| WsError::new(Reason::Io, "project directory could not be created"))?;
+        run_fallible_in(self.lanes.durability, cancel, move |lane| {
+            easyhub_fsio::create_dir_all(lane, &requested).map_err(|_| WsError::new(Reason::Io, "project directory could not be created"))?;
             Ok(requested)
         })
         .await

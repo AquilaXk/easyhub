@@ -20,6 +20,7 @@ use crate::error::WsResult;
 use crate::feedpub::Publisher;
 use crate::lanes::Lanes;
 use crate::lanes::run;
+use crate::lanes::run_in;
 use crate::pathguard::comparable;
 use crate::rank::FileMatch;
 use crate::rank::compare;
@@ -245,7 +246,7 @@ impl SearchSessions {
         let walk_root = root.to_path_buf();
         let watch = SessionStop { generation, session_generation: session.generation.clone() };
         self.index_with(session, generation, root_no, root, |include_ignored, scan_cap| async move {
-            run(self.lanes.maintenance, &session.cancel, move || index_paths(&walk_root, include_ignored, scan_cap, &|| watch.superseded())).await
+            run_in(self.lanes.maintenance, &session.cancel, move |lane| index_paths(lane, &walk_root, include_ignored, scan_cap, &|| watch.superseded())).await
         })
         .await
     }
@@ -312,8 +313,8 @@ impl SearchSessions {
         let (walk_root, pending, include_ignored, q) = (root.to_path_buf(), index.pending.clone(), session.config.include_ignored, query.to_owned());
         let watch = SessionStop { generation, session_generation: session.generation.clone() };
         let deadline = std::time::Instant::now() + session.config.beyond_budget.unwrap_or(BEYOND_BUDGET);
-        let (found, finished) = run(self.lanes.maintenance, &session.cancel, move || {
-            matches_beyond(&walk_root, &pending, include_ignored, &|| watch.superseded() || std::time::Instant::now() > deadline, &|p| {
+        let (found, finished) = run_in(self.lanes.maintenance, &session.cancel, move |lane| {
+            matches_beyond(lane, &walk_root, &pending, include_ignored, &|| watch.superseded() || std::time::Instant::now() > deadline, &|p| {
                 match_file(p, &q).is_some()
             })
         })

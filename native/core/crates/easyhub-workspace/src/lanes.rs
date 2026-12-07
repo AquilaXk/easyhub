@@ -112,3 +112,13 @@ where
 {
     run(lane, cancel, job).await?
 }
+
+/// [`run_in`] for jobs that fail themselves.
+pub async fn run_fallible_in<L, R, F>(lane: L, cancel: &CancellationToken, job: F) -> WsResult<R>
+where
+    L: LaneToken,
+    R: Send + 'static,
+    F: FnOnce(&InLane<L>) -> WsResult<R> + Send + 'static,
+{
+    run_in(lane, cancel, job).await?
+}

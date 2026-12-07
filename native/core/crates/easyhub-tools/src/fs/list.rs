@@ -345,14 +345,13 @@ fn iso_utc(t: SystemTime) -> String {
 }
 
 #[cfg(unix)]
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (mode_octal)")]
-fn unix_mode(path: &std::path::Path) -> Option<u32> {
+fn unix_mode(lane: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>, path: &std::path::Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::symlink_metadata(path).ok().map(|meta| meta.permissions().mode())
+    easyhub_fsio::symlink_metadata(lane, path).ok().map(|meta| meta.permissions().mode())
 }
 
 #[cfg(not(unix))]
-fn unix_mode(_: &std::path::Path) -> Option<u32> {
+fn unix_mode(_: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>, _: &std::path::Path) -> Option<u32> {
     None
 }
 
@@ -360,7 +359,7 @@ fn unix_mode(_: &std::path::Path) -> Option<u32> {
 /// cannot be read: the whole `st_mode`, file type included, is tested, so a file of mode 000 is `000`.
 async fn mode_octal(ctx: &ToolContext, path: &AbsPath) -> String {
     let full = path.as_path().to_path_buf();
-    let Ok(job) = ctx.io.interactive.submit(&ctx.cancel, move |_| unix_mode(&full)) else { return "?".to_owned() };
+    let Ok(job) = ctx.io.interactive.submit(&ctx.cancel, move |lane| unix_mode(lane, &full)) else { return "?".to_owned() };
     match job.await {
         Ok(Some(mode)) if mode > 0 => format!("{:03o}", mode & 0o7777),
         _ => "?".to_owned(),

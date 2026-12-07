@@ -19,7 +19,7 @@ fn fixture() -> (tempfile::TempDir, String) {
 #[test]
 fn host_listing_matches_node() {
     let (dir, path) = fixture();
-    let got = browse_dirs(&dir.path().to_string_lossy(), None).expect("listing");
+    let got = browse_dirs(&easyhub_fsio::Unlaned, &dir.path().to_string_lossy(), None).expect("listing");
     assert_eq!(got, json!({ "path": path, "folders": [".hid", "a", "b", "Z"], "truncated": false }));
 }
 
@@ -28,11 +28,11 @@ fn server_listing_matches_node() {
     let (dir, path) = fixture();
     let text = dir.path().to_string_lossy().into_owned();
     assert_eq!(
-        browse_dirs(&text, Some(false)).expect("listing"),
+        browse_dirs(&easyhub_fsio::Unlaned, &text, Some(false)).expect("listing"),
         json!({ "path": path, "entries": [{ "name": "a", "git": true }, { "name": "b", "git": false }, { "name": "Z", "git": false }], "truncated": false })
     );
     assert_eq!(
-        browse_dirs(&text, Some(true)).expect("listing"),
+        browse_dirs(&easyhub_fsio::Unlaned, &text, Some(true)).expect("listing"),
         json!({ "path": path, "entries": [{ "name": ".hid", "git": false }, { "name": "a", "git": true }, { "name": "b", "git": false }, { "name": "Z", "git": false }], "truncated": false })
     );
 }
@@ -44,7 +44,7 @@ fn refusals_carry_nodes_text() {
     for (path, message) in
         [("rel/x", "path must be absolute."), (file.as_str(), "path is not a directory."), ("//?/C:/x", "path is invalid."), ("a\0b", "path is invalid.")]
     {
-        let error = browse_dirs(path, Some(false)).expect_err(path);
+        let error = browse_dirs(&easyhub_fsio::Unlaned, path, Some(false)).expect_err(path);
         assert_eq!(error.message, message, "{path}");
     }
 }

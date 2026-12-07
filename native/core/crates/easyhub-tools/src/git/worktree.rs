@@ -438,17 +438,16 @@ impl WorktreeServices {
 }
 /// `canonicalPath`: the real path of the nearest existing ancestor plus the rest. Blocking:
 /// only [`canonical_paths`] calls it, inside a maintenance-lane job.
-#[allow(clippy::disallowed_methods, reason = "runs only as a maintenance-lane job body (Runner::blocking)")]
-fn canonical_path(value: &str) -> String {
+fn canonical_path(lane: &easyhub_rt::InLane<easyhub_rt::MaintenanceIo>, value: &str) -> String {
     let full = resolve(&std::env::current_dir().unwrap_or_default(), if value.is_empty() { "." } else { value });
     let mut head = full.clone();
-    while !head.exists() {
+    while !easyhub_fsio::exists(lane, &head).unwrap_or(false) {
         match head.parent() {
             Some(parent) if parent != head => head = parent.to_path_buf(),
             _ => return full.to_string_lossy().into_owned(),
         }
     }
-    let Ok(real) = head.canonicalize() else { return full.to_string_lossy().into_owned() };
+    let Ok(real) = easyhub_fsio::canonicalize(lane, &head) else { return full.to_string_lossy().into_owned() };
     let real = strip_verbatim(&real);
     let rest = full.strip_prefix(&head).unwrap_or(Path::new(""));
     if rest.as_os_str().is_empty() { real } else { real.join(rest) }.to_string_lossy().into_owned()
@@ -456,7 +455,7 @@ fn canonical_path(value: &str) -> String {
 /// The canonical form of each path, off the async workers.
 async fn canonical_paths(env: &Env<'_>, values: Vec<String>) -> Vec<String> {
     let fallback = values.clone();
-    env.runner.blocking(move || values.iter().map(|v| canonical_path(v)).collect()).await.unwrap_or(fallback)
+    env.runner.blocking(move |lane| values.iter().map(|v| canonical_path(lane, v)).collect()).await.unwrap_or(fallback)
 }
 // ---- git probes --------------------------------------------------------------------------
 

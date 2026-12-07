@@ -40,10 +40,10 @@ pub(crate) async fn default_program(
 async fn probe_on_lane(
     lane: easyhub_rt::SpawnIo,
     cancel: &tokio_util::sync::CancellationToken,
-    probe: impl FnOnce() -> bool + Send + 'static,
+    probe: impl FnOnce(&easyhub_rt::InLane<easyhub_rt::SpawnIo>) -> bool + Send + 'static,
 ) -> Result<bool, String> {
     use easyhub_rt::LaneToken;
-    lane.submit(cancel, move |_lane| probe()).map_err(|_| "the lane is full".to_owned())?.await.map_err(|error| error.to_string())
+    lane.submit(cancel, probe).map_err(|_| "the lane is full".to_owned())?.await.map_err(|error| error.to_string())
 }
 
 /// `gitBashFromKnownWindowsRoots`: the Git-for-Windows install roots of the machine and of the user, then the fixed ones.
@@ -116,7 +116,7 @@ mod tests {
         let caller = std::thread::current().id();
         let cancel = tokio_util::sync::CancellationToken::new();
         // Await the job to completion before the test returns; no held/blocking fixture job or detached task survives it.
-        let off_caller = probe_on_lane(tokens.spawn_io, &cancel, move || std::thread::current().id() != caller).await.unwrap();
+        let off_caller = probe_on_lane(tokens.spawn_io, &cancel, move |_| std::thread::current().id() != caller).await.unwrap();
         assert!(off_caller);
     }
     #[tokio::test]
@@ -127,7 +127,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         assert!(
-            probe_on_lane(easyhub_rt::testing::tokens().spawn_io, &cancel, move || {
+            probe_on_lane(easyhub_rt::testing::tokens().spawn_io, &cancel, move |_| {
                 probe_ran.store(true, Ordering::SeqCst);
                 true
             })
@@ -161,37 +161,37 @@ mod tests {
         let make = |root: &std::path::Path, files: &[&str]| {
             for file in files {
                 let path = root.join(file);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, b"").unwrap();
+                easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, path.parent().unwrap()).unwrap();
+                easyhub_fsio::write(&easyhub_fsio::Unlaned, path, b"").unwrap();
             }
         };
         let dir = tempfile::tempdir().unwrap();
         let git = dir.path().join("Git");
         make(&git, &["cmd/git.exe", "usr/bin/bash.exe"]);
-        assert_eq!(git_bash(&[git.join("cmd")], &[]), Some(git.join("usr").join("bin").join("bash.exe")));
+        assert_eq!(git_bash(&easyhub_fsio::Unlaned, &[git.join("cmd")], &[]), Some(git.join("usr").join("bin").join("bash.exe")));
         let deep = dir.path().join("Deep");
         make(&deep, &["mingw64/bin/git.exe", "bin/bash.exe"]);
-        assert_eq!(git_bash(&[deep.join("mingw64").join("bin")], &[]), Some(deep.join("bin").join("bash.exe")));
+        assert_eq!(git_bash(&easyhub_fsio::Unlaned, &[deep.join("mingw64").join("bin")], &[]), Some(deep.join("bin").join("bash.exe")));
         let wsl = dir.path().join("Windows").join("System32");
         make(&wsl, &["bash.exe"]);
-        assert_eq!(git_bash(&[wsl.clone()], &[]), None);
+        assert_eq!(git_bash(&easyhub_fsio::Unlaned, &[wsl.clone()], &[]), None);
         let other = dir.path().join("Tools");
         make(&other, &["bash.exe"]);
-        assert_eq!(git_bash(&[wsl, other.clone()], &[]), Some(other.join("bash.exe")));
+        assert_eq!(git_bash(&easyhub_fsio::Unlaned, &[wsl, other.clone()], &[]), Some(other.join("bash.exe")));
         let installed = dir.path().join("PF");
         make(&installed.join("Git"), &["bin/bash.exe"]);
         let base = installed.to_string_lossy().into_owned();
         let roots = known_git_roots(&move |name: &str| (name == "ProgramFiles").then(|| base.clone()));
         assert_eq!(roots.first(), Some(&installed.join("Git")));
         assert_eq!(roots.len(), 3, "the machine's root, then the two fixed ones");
-        assert_eq!(git_bash(&[], &roots), Some(installed.join("Git").join("bin").join("bash.exe")));
+        assert_eq!(git_bash(&easyhub_fsio::Unlaned, &[], &roots), Some(installed.join("Git").join("bin").join("bash.exe")));
     }
     #[test]
     fn the_lookup_folders_are_the_working_directory_then_the_path_unquoted() {
         let separator = if cfg!(windows) { ';' } else { ':' };
         let entries = path_entries(Some("work".into()), &format!("\"a b\"{separator}{separator}c"));
         assert_eq!(entries.iter().map(|e| e.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["work", "a b", "c"]);
-        assert!(bash_request_is_posix(false));
+        assert!(bash_request_is_posix(&easyhub_fsio::Unlaned, false));
     }
 
     /// The shell a spawn uses: off Windows always the platform's default; on Windows the setting (stored trimmed, as the
@@ -252,9 +252,9 @@ pub(crate) async fn bash_request_is_posix_on(windows: bool, lane: easyhub_rt::Sp
     if let Some(found) = cached {
         return Ok(found);
     }
-    probe_on_lane(lane, cancel, move || bash_request_is_posix(windows)).await
+    probe_on_lane(lane, cancel, move |proof| bash_request_is_posix(proof, windows)).await
 }
-pub(crate) fn bash_request_is_posix(windows: bool) -> bool {
+pub(crate) fn bash_request_is_posix<P: easyhub_fsio::ReadProof>(proof: &P, windows: bool) -> bool {
     if !windows {
         return true;
     }
@@ -265,7 +265,7 @@ pub(crate) fn bash_request_is_posix(windows: bool) -> bool {
         return found;
     }
     let entries = path_entries(std::env::current_dir().ok(), &std::env::var("PATH").unwrap_or_default());
-    let found = git_bash(&entries, &known_git_roots(&|name: &str| std::env::var(name).ok())).is_some();
+    let found = git_bash(proof, &entries, &known_git_roots(&|name: &str| std::env::var(name).ok())).is_some();
     *slot = Some((found, std::time::Instant::now()));
     found
 }
@@ -276,34 +276,36 @@ fn path_entries(cwd: Option<std::path::PathBuf>, path: &str) -> Vec<std::path::P
     cwd.into_iter().chain(listed).filter(|entry| !entry.as_os_str().is_empty()).collect()
 }
 /// Every existing `name` in `entries`, once per path (case-insensitively).
-#[allow(clippy::disallowed_methods, reason = "Production lookup runs in bash_request_is_posix_on's SpawnIo job; tests use owned fixture paths.")]
-fn existing_on_path(entries: &[std::path::PathBuf], name: &str) -> Vec<std::path::PathBuf> {
+fn existing_on_path<P: easyhub_fsio::ReadProof>(proof: &P, entries: &[std::path::PathBuf], name: &str) -> Vec<std::path::PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    entries.iter().map(|entry| entry.join(name)).filter(|candidate| seen.insert(candidate.to_string_lossy().to_lowercase()) && candidate.exists()).collect()
+    entries
+        .iter()
+        .map(|entry| entry.join(name))
+        .filter(|candidate| seen.insert(candidate.to_string_lossy().to_lowercase()) && easyhub_fsio::exists(proof, candidate).unwrap_or(false))
+        .collect()
 }
 /// The Git-for-Windows launcher under an install root: `bin\bash.exe`, then `usr\bin\bash.exe`.
-#[allow(clippy::disallowed_methods, reason = "Production lookup runs in bash_request_is_posix_on's SpawnIo job; tests use owned fixture paths.")]
-fn bash_under(root: &std::path::Path) -> Option<std::path::PathBuf> {
+fn bash_under<P: easyhub_fsio::ReadProof>(proof: &P, root: &std::path::Path) -> Option<std::path::PathBuf> {
     let launcher = |dirs: &[&str]| dirs.iter().fold(root.to_path_buf(), |path, part| path.join(part)).join("bash.exe");
-    [launcher(&["bin"]), launcher(&["usr", "bin"])].into_iter().find(|candidate| candidate.exists())
+    [launcher(&["bin"]), launcher(&["usr", "bin"])].into_iter().find(|candidate| easyhub_fsio::exists(proof, candidate).unwrap_or(false))
 }
 /// `resolveWindowsGitBash`: the launcher beside a `git.exe` on the path (up to three folders up from it, so `cmd`, `bin` and
 /// `mingw64\bin` all lead to the install root), else a `bash.exe` on the path that is not the System32 launcher of WSL, else
 /// the well-known install `roots` ([`known_git_roots`]).
-fn git_bash(entries: &[std::path::PathBuf], roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
-    for git in existing_on_path(entries, "git.exe") {
+fn git_bash<P: easyhub_fsio::ReadProof>(proof: &P, entries: &[std::path::PathBuf], roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    for git in existing_on_path(proof, entries, "git.exe") {
         let mut dir = git.parent();
         for _ in 0..3 {
             let Some(current) = dir else { break };
-            if let Some(bash) = bash_under(current) {
+            if let Some(bash) = bash_under(proof, current) {
                 return Some(bash);
             }
             dir = current.parent();
         }
     }
     let wsl = |path: &std::path::Path| path.to_string_lossy().to_lowercase().replace('/', "\\").contains(r"\system32\");
-    if let Some(bash) = existing_on_path(entries, "bash.exe").into_iter().find(|candidate| !wsl(candidate)) {
+    if let Some(bash) = existing_on_path(proof, entries, "bash.exe").into_iter().find(|candidate| !wsl(candidate)) {
         return Some(bash);
     }
-    roots.iter().find_map(|root| bash_under(root))
+    roots.iter().find_map(|root| bash_under(proof, root))
 }

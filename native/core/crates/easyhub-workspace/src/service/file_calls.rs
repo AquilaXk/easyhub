@@ -87,7 +87,7 @@ impl WorkspaceService {
         let value = |v: Value| Ok(Reply::Value(v));
         let path = s(params, "path")?.to_owned();
         let include_hidden = params.get("includeHidden").and_then(Value::as_bool);
-        value(run_fallible(self.lanes.interactive, &cancel, move || crate::browse::browse_dirs(&path, include_hidden)).await?)
+        value(run_fallible_in(self.lanes.interactive, &cancel, move |lane| crate::browse::browse_dirs(lane, &path, include_hidden)).await?)
     }
 
     pub(super) async fn handle_project_fs_preview_file(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -303,8 +303,8 @@ impl WorkspaceService {
         let query = text_query(params.get("options").unwrap_or(&Value::Null), Self::held_lone(req, "/options/query"))?;
         let token = cancel.clone();
         let folders = (req.ctx.origin == easyhub_protocol::Origin::Relay).then(|| self.secret_folders());
-        let found = run_fallible(self.lanes.maintenance, &cancel, move || {
-            let mut found = crate::textsearch::search(&root, &query, &|| token.is_cancelled())?;
+        let found = run_fallible_in(self.lanes.maintenance, &cancel, move |lane| {
+            let mut found = crate::textsearch::search(lane, &root, &query, &|| token.is_cancelled())?;
             if let Some(folders) = folders {
                 let scopes = crate::sensitive::scopes(&folders);
                 let (secret, open): (Vec<_>, Vec<_>) =
@@ -337,7 +337,7 @@ impl WorkspaceService {
         let token = cancel.clone();
         let plan_root = root.clone();
         let folders = (req.ctx.origin == easyhub_protocol::Origin::Relay).then(|| self.secret_folders());
-        let plan = run_fallible(self.lanes.maintenance, &cancel, move || {
+        let plan = run_fallible_in(self.lanes.maintenance, &cancel, move |lane| {
             let stop = || token.is_cancelled();
             // A paired device's replace names its files: the ones asked for, else every match, without the secret ones.
             let rel_paths = match folders {
@@ -346,7 +346,7 @@ impl WorkspaceService {
                     let scopes = crate::sensitive::scopes(&folders);
                     let named = match rel_paths {
                         Some(paths) => paths,
-                        None => crate::textsearch::search(&plan_root, &query, &stop)?.files.into_iter().map(|file| file.rel_path).collect(),
+                        None => crate::textsearch::search(lane, &plan_root, &query, &stop)?.files.into_iter().map(|file| file.rel_path).collect(),
                     };
                     let open: Vec<String> = named.into_iter().filter(|rel| !crate::sensitive::is_sensitive(&plan_root.join(rel), &scopes)).collect();
                     if open.is_empty() {
@@ -355,7 +355,7 @@ impl WorkspaceService {
                     Some(open)
                 }
             };
-            crate::textsearch::plan_replace(&plan_root, &query, &replacement, rel_paths.as_deref(), &stop).map(Some)
+            crate::textsearch::plan_replace(lane, &plan_root, &query, &replacement, rel_paths.as_deref(), &stop).map(Some)
         })
         .await?;
         let Some(plan) = plan.filter(|plan| !plan.writes.is_empty()) else {

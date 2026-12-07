@@ -150,8 +150,7 @@ fn json_field(value: &str) -> String {
     text
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the body of a durability-lane job; the proof argument is the lane's")]
-fn append_audit(_lane: &InLane<DurabilityIo>, path: &Path, entry: &AuditEntry) -> Result<(), StoreError> {
+fn append_audit(lane: &InLane<DurabilityIo>, path: &Path, entry: &AuditEntry) -> Result<(), StoreError> {
     let at = entry.at_ms.unwrap_or_else(now_ms);
     let mut text = format!(
         r#"{{"at":{at},"agentId":{},"kind":{},"action":{},"tool":{},"target":{},"decision":{},"device":{}}}"#,
@@ -165,15 +164,14 @@ fn append_audit(_lane: &InLane<DurabilityIo>, path: &Path, entry: &AuditEntry) -
     );
     text.push('\n');
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io_error)?;
+        easyhub_fsio::create_dir_all(lane, dir).map_err(io_error)?;
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| file.write_all(text.as_bytes())).map_err(io_error)
+    easyhub_fsio::OpenOptions::new().create(true).append(true).open(lane, path).and_then(|mut file| file.write_all(text.as_bytes())).map_err(io_error)
 }
 
 /// Newest first; `agent_id` filters to one agent; unparseable lines are skipped.
-#[allow(clippy::disallowed_methods, reason = "the body of an interactive-lane job; the proof argument is the lane's")]
-fn read_audit_lines(_lane: &InLane<InteractiveIo>, path: &Path, agent_id: Option<&str>, limit: usize) -> Result<Vec<AuditEntry>, StoreError> {
-    let raw = match std::fs::read_to_string(path) {
+fn read_audit_lines(lane: &InLane<InteractiveIo>, path: &Path, agent_id: Option<&str>, limit: usize) -> Result<Vec<AuditEntry>, StoreError> {
+    let raw = match easyhub_fsio::read_to_string(lane, path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(io_error(error)),

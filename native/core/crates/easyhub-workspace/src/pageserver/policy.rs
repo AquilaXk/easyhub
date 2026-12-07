@@ -1,11 +1,8 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking path checks run only as lane jobs (lanes::run_fallible); the page server never calls them on an async thread"
-)]
 //! Which files a page may be served (`pageAssetType`, `pageLocation` of `local-page-server.ts`).
 
 use std::path::{Path, PathBuf};
+
+use easyhub_fsio::ReadProof;
 
 use crate::error::{WsError, WsResult};
 use crate::pathguard::{canonical, comparable, is_within, resolve};
@@ -122,7 +119,7 @@ fn denied_hidden(segment: &str) -> WsError {
 
 /// `pageLocation`: the real root and the real page for `rel` under `root`. The page must be a visible HTML file that stays inside the
 /// root after links are resolved.
-pub fn page_location(root: &Path, rel: &str) -> WsResult<(PathBuf, PathBuf)> {
+pub fn page_location<P: ReadProof>(proof: &P, root: &Path, rel: &str) -> WsResult<(PathBuf, PathBuf)> {
     let real_root = canonical(root)?;
     let requested = resolve(&real_root.join(rel.replace('\\', "/")));
     if page_asset_type(&real_root, &requested, None).is_none() {
@@ -143,7 +140,7 @@ pub fn page_location(root: &Path, rel: &str) -> WsResult<(PathBuf, PathBuf)> {
         }
         return Err(denied());
     }
-    if !html || !page.metadata()?.is_file() {
+    if !html || !easyhub_fsio::metadata(proof, &page)?.is_file() {
         return Err(denied());
     }
     Ok((real_root, page))
@@ -204,15 +201,15 @@ mod tests {
     fn page_location_needs_a_visible_html_file_inside_the_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub/index.html"), "<p>").unwrap();
-        std::fs::write(root.join("sub/app.js"), "1").unwrap();
-        std::fs::write(root.join(".hidden.html"), "<p>").unwrap();
-        let (real_root, page) = page_location(root, "sub\\index.html").unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, root.join("sub")).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join("sub/index.html"), "<p>").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join("sub/app.js"), "1").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join(".hidden.html"), "<p>").unwrap();
+        let (real_root, page) = page_location(&easyhub_fsio::Unlaned, root, "sub\\index.html").unwrap();
         assert_eq!(real_root, canonical(root).unwrap());
         assert_eq!(page, canonical(&root.join("sub/index.html")).unwrap());
         for rel in ["sub/app.js", "../x.html", "sub"] {
-            let error = page_location(root, rel).unwrap_err();
+            let error = page_location(&easyhub_fsio::Unlaned, root, rel).unwrap_err();
             assert_eq!(error.reason.code(), DENIED_CODE, "{rel}");
             assert_eq!(error.message, NOT_A_PAGE, "{rel}");
         }
@@ -222,16 +219,16 @@ mod tests {
     fn page_location_names_hidden_dot_segment_in_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join(".secret")).unwrap();
-        std::fs::write(root.join(".hidden.html"), "<p>").unwrap();
-        std::fs::write(root.join(".secret/index.html"), "<p>").unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, root.join(".secret")).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join(".hidden.html"), "<p>").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join(".secret/index.html"), "<p>").unwrap();
 
-        let file_err = page_location(root, ".hidden.html").unwrap_err();
+        let file_err = page_location(&easyhub_fsio::Unlaned, root, ".hidden.html").unwrap_err();
         assert_eq!(file_err.reason.code(), DENIED_CODE);
         assert!(file_err.message.contains("Hidden (dot-named) path segment '.hidden.html'"), "{}", file_err.message);
         assert!(file_err.message.contains(NOT_A_PAGE), "{}", file_err.message);
 
-        let dir_err = page_location(root, ".secret/index.html").unwrap_err();
+        let dir_err = page_location(&easyhub_fsio::Unlaned, root, ".secret/index.html").unwrap_err();
         assert_eq!(dir_err.reason.code(), DENIED_CODE);
         assert!(dir_err.message.contains("Hidden (dot-named) path segment '.secret'"), "{}", dir_err.message);
         assert!(dir_err.message.contains(NOT_A_PAGE), "{}", dir_err.message);

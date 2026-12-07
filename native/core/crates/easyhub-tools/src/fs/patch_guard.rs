@@ -1,12 +1,11 @@
 //! The safety net around a patch write, as Node's `content-guard` / `rollback-state` /
 //! `delete-quarantine` build it: bounded reads that refuse binary or oversized text, the pre-patch
 //! snapshot of every touched path, the restore that undoes a failed batch, and the quarantine
-//! rename that makes deleting an unsnapshotted file atomic. Every `std::fs` call here is the body
-//! of a durability-lane job.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call in this module is the body of a durability-lane job (on_lane)")]
+//! rename that makes deleting an unsnapshotted file atomic. Every file call here runs on a
+//! durability-lane job proof.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::Permissions;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -19,6 +18,10 @@ use std::time::UNIX_EPOCH;
 use easyhub_core_api::domain::common::AbsPath;
 use easyhub_core_api::domain::tool::ToolContext;
 use easyhub_core_api::domain::tool::ToolError;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
+use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use easyhub_rt::LaneToken;
 
 use super::common::*;
@@ -33,8 +36,8 @@ pub(super) const SNAPSHOT_MAX_BYTES: u64 = 8 * MIB;
 const EDIT_BUDGET_BYTES: u64 = 2 * EDIT_MAX_BYTES;
 
 /// Runs blocking work as a durability-lane job.
-pub(super) async fn on_lane<R: Send + 'static>(ctx: &ToolContext, work: impl FnOnce() -> R + Send + 'static) -> Result<R, ToolError> {
-    let job = ctx.io.durability.submit_wait(&ctx.cancel, move |_| work()).await.map_err(|_| cancelled())?;
+pub(super) async fn on_lane<R: Send + 'static>(ctx: &ToolContext, work: impl FnOnce(&InLane<DurabilityIo>) -> R + Send + 'static) -> Result<R, ToolError> {
+    let job = ctx.io.durability.submit_wait(&ctx.cancel, work).await.map_err(|_| cancelled())?;
     job.await.map_err(|_| cancelled())
 }
 
@@ -141,7 +144,7 @@ pub(super) struct Omitted {
 
 pub(super) enum Bounded {
     Absent,
-    Present { content: Vec<u8>, perms: fs::Permissions },
+    Present { content: Vec<u8>, perms: Permissions },
     Omitted(Omitted),
     Classified,
 }
@@ -169,9 +172,16 @@ struct Budget {
     total: u64,
 }
 
-fn bounded_read(path: &Path, max: u64, budget: Option<&mut Budget>, classify_only: bool, detect_binary: bool) -> Result<Bounded, ReadFail> {
+fn bounded_read<P: ReadProof>(
+    proof: &P,
+    path: &Path,
+    max: u64,
+    budget: Option<&mut Budget>,
+    classify_only: bool,
+    detect_binary: bool,
+) -> Result<Bounded, ReadFail> {
     let absent = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
-    let stat = match fs::metadata(path) {
+    let stat = match easyhub_fsio::metadata(proof, path) {
         Ok(s) => s,
         Err(e) if absent(&e) => return Ok(Bounded::Absent),
         Err(e) => return Err(ReadFail::Io(io_code(&e))),
@@ -179,12 +189,12 @@ fn bounded_read(path: &Path, max: u64, budget: Option<&mut Budget>, classify_onl
     if !stat.is_file() {
         return Err(ReadFail::NotRegular);
     }
-    let mut file = match fs::File::open(path) {
+    let mut file = match easyhub_fsio::File::open(proof, path) {
         Ok(f) => f,
         Err(e) if absent(&e) => return Ok(Bounded::Absent),
         Err(e) => return Err(ReadFail::Io(io_code(&e))),
     };
-    let meta = file.metadata().map_err(|e| ReadFail::Io(io_code(&e)))?;
+    let meta = file.metadata(proof).map_err(|e| ReadFail::Io(io_code(&e)))?;
     if !meta.is_file() {
         return Err(ReadFail::NotRegular);
     }
@@ -244,7 +254,7 @@ pub(super) fn refusal_message(display: &str, o: &Omitted) -> String {
 /// reason of "V4A update target unreadable".
 pub(super) async fn read_for_conversion(ctx: &ToolContext, abs: &AbsPath) -> Result<Result<Option<Vec<u8>>, String>, ToolError> {
     let path = abs.as_path().to_path_buf();
-    let read = on_lane(ctx, move || bounded_read(&path, EDIT_MAX_BYTES, None, false, true)).await?;
+    let read = on_lane(ctx, move |lane| bounded_read(lane, &path, EDIT_MAX_BYTES, None, false, true)).await?;
     Ok(match read {
         Ok(Bounded::Absent) => Ok(None),
         Ok(Bounded::Present { content, .. }) => Ok(Some(content)),
@@ -258,7 +268,7 @@ pub(super) async fn read_for_conversion(ctx: &ToolContext, abs: &AbsPath) -> Res
 /// The bytes of `abs` when it is a regular file within `max` (and, with `detect_binary`, text); else `None`.
 pub(super) async fn read_present(ctx: &ToolContext, abs: &AbsPath, max: u64, detect_binary: bool) -> Result<Option<Vec<u8>>, ToolError> {
     let path = abs.as_path().to_path_buf();
-    let read = on_lane(ctx, move || bounded_read(&path, max, None, false, detect_binary)).await?;
+    let read = on_lane(ctx, move |lane| bounded_read(lane, &path, max, None, false, detect_binary)).await?;
     Ok(match read {
         Ok(Bounded::Present { content, .. }) => Some(content),
         _ => None,
@@ -268,7 +278,7 @@ pub(super) async fn read_present(ctx: &ToolContext, abs: &AbsPath, max: u64, det
 /// Node `patchContentEditRefusal`: the refusal for editing `abs`, or `None` when it may proceed.
 pub(super) async fn content_edit_refusal(ctx: &ToolContext, abs: &AbsPath, display: &str) -> Result<Option<String>, ToolError> {
     let path = abs.as_path().to_path_buf();
-    let read = on_lane(ctx, move || bounded_read(&path, EDIT_MAX_BYTES, None, true, true)).await?;
+    let read = on_lane(ctx, move |lane| bounded_read(lane, &path, EDIT_MAX_BYTES, None, true, true)).await?;
     Ok(match read {
         Ok(Bounded::Omitted(o)) => Some(refusal_message(display, &o)),
         _ => None,
@@ -282,7 +292,7 @@ pub(super) struct Snapshot {
     existed: bool,
     content: Option<Vec<u8>>,
     omitted: Option<Omitted>,
-    perms: Option<fs::Permissions>,
+    perms: Option<Permissions>,
     /// The file's identity when captured.
     version: Option<super::read_state::FileVersion>,
 }
@@ -321,12 +331,12 @@ impl Snapshot {
 pub(super) async fn capture(ctx: &ToolContext, paths: &[AbsPath], delete_only: &HashSet<String>) -> Result<Result<Vec<Snapshot>, String>, ToolError> {
     let jobs: Vec<(AbsPath, u64)> =
         paths.iter().map(|p| (p.clone(), if delete_only.contains(&key(p.as_path())) { SNAPSHOT_MAX_BYTES } else { EDIT_MAX_BYTES })).collect();
-    let captured = on_lane(ctx, move || {
+    let captured = on_lane(ctx, move |lane| {
         let mut budget = Budget { remaining: EDIT_BUDGET_BYTES, total: EDIT_BUDGET_BYTES };
         let mut out = Vec::new();
         for (abs, max) in jobs {
             let shown = normalize_output_path(&abs.as_path().to_string_lossy());
-            match bounded_read(abs.as_path(), max, Some(&mut budget), false, true) {
+            match bounded_read(lane, abs.as_path(), max, Some(&mut budget), false, true) {
                 Err(ReadFail::NotRegular) => return Err(format!("apply_patch: rollback snapshot target is not a regular file: {shown}")),
                 Err(ReadFail::Io(code)) => return Err(format!("apply_patch: rollback snapshot target unreadable: {shown} ({code})")),
                 Ok(Bounded::Absent) => out.push(Snapshot { path: abs, existed: false, content: None, omitted: None, perms: None, version: None }),
@@ -355,9 +365,9 @@ pub(super) async fn capture(ctx: &ToolContext, paths: &[AbsPath], delete_only: &
 }
 
 /// An omitted snapshot holds no bytes, so it can only be confirmed untouched.
-fn omitted_issue(snapshot: &Snapshot, o: &Omitted) -> Option<String> {
+fn omitted_issue<P: ReadProof>(proof: &P, snapshot: &Snapshot, o: &Omitted) -> Option<String> {
     let what = format!("pre-patch content was not captured ({})", describe_omitted(o));
-    match fs::metadata(snapshot.path.as_path()) {
+    match easyhub_fsio::metadata(proof, snapshot.path.as_path()) {
         Err(e) => Some(format!(
             "{what}; the file is {} and cannot be restored",
             if e.kind() == std::io::ErrorKind::NotFound { "missing".to_owned() } else { format!("unreadable ({})", io_code(&e)) }
@@ -388,20 +398,19 @@ type Step<'a> = (&'static str, Option<&'a Path>, std::io::Error);
 
 /// The staging file of a restore, created with the file's own permissions from its first byte (a private file's content is
 /// never readable by others). A name that already exists is not ours: it is left alone and another is taken.
-fn create_restore_temp(path: &Path, perms: Option<&fs::Permissions>) -> std::io::Result<(PathBuf, fs::File)> {
+fn create_restore_temp<P: WriteProof>(proof: &P, path: &Path, perms: Option<&Permissions>) -> std::io::Result<(PathBuf, easyhub_fsio::File)> {
     for _ in 0..8 {
         let tmp = restore_temp_for(path);
-        let mut options = fs::OpenOptions::new();
+        let mut options = easyhub_fsio::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::fs::PermissionsExt;
             options.mode(perms.map_or(0o600, |p| p.mode() & 0o7777));
         }
         #[cfg(not(unix))]
         let _ = perms;
-        match options.open(&tmp) {
+        match options.open(proof, &tmp) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             opened => return opened.map(|file| (tmp, file)),
         }
@@ -409,27 +418,27 @@ fn create_restore_temp(path: &Path, perms: Option<&fs::Permissions>) -> std::io:
     Err(std::io::Error::other("no free restore name"))
 }
 
-fn write_restored<'a>(path: &'a Path, content: &[u8], perms: Option<&fs::Permissions>) -> Result<(), Step<'a>> {
+fn write_restored<'a, P: WriteProof>(proof: &P, path: &'a Path, content: &[u8], perms: Option<&Permissions>) -> Result<(), Step<'a>> {
     // Published by rename, as the patch replaced the file: a read-only file cannot be opened for writing, and a
     // truncating open leaves a torn file when the write fails.
-    let (tmp, mut file) = create_restore_temp(path, perms).map_err(|e| ("open", Some(path), e))?;
+    let (tmp, mut file) = create_restore_temp(proof, path, perms).map_err(|e| ("open", Some(path), e))?;
     let staged = (|| -> Result<(), Step<'a>> {
         file.write_all(content).map_err(|e| ("write", None, e))?;
-        fsync_outcome(file.sync_all()).map_err(|e| ("fsync", None, e))?;
+        fsync_outcome(file.sync_all(proof)).map_err(|e| ("fsync", None, e))?;
         // Unix gives the sibling its exact mode before the rename. Windows has only the read-only attribute: it is set on
         // the published file by the caller, so a refused rename leaves a sibling that can still be removed.
         #[cfg(unix)]
         if let Some(perms) = perms {
-            fs::set_permissions(&tmp, perms.clone()).map_err(|e| ("chmod", Some(path), e))?;
+            easyhub_fsio::set_permissions(proof, &tmp, perms.clone()).map_err(|e| ("chmod", Some(path), e))?;
         }
         Ok(())
     })()
     .and_then(|()| {
         drop(file);
-        fs::rename(&tmp, path).map_err(|e| ("rename", Some(path), e))
+        easyhub_fsio::rename(proof, &tmp, path).map_err(|e| ("rename", Some(path), e))
     });
     if staged.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = easyhub_fsio::remove_file(proof, &tmp);
     }
     staged
 }
@@ -442,24 +451,24 @@ fn restore_temp_for(path: &Path) -> PathBuf {
 /// Undoes the batch: every snapshotted path is written back (or removed when it did not exist).
 /// Returns the `path — reason` rows of what could not be restored.
 pub(super) async fn restore(ctx: &ToolContext, snapshots: Vec<Snapshot>) -> Result<(Vec<String>, Vec<Snapshot>), ToolError> {
-    on_lane(ctx, move || {
+    on_lane(ctx, move |lane| {
         let mut errors = Vec::new();
         for s in &snapshots {
             let shown = normalize_output_path(&s.path.as_path().to_string_lossy());
             if let Some(o) = &s.omitted {
-                if let Some(issue) = omitted_issue(s, o) {
+                if let Some(issue) = omitted_issue(lane, s, o) {
                     errors.push(format!("{shown} — {issue}"));
                 }
                 continue;
             }
             let path = s.path.as_path();
             let result = if s.existed {
-                let parent_ok = path.parent().map_or(Ok(()), |p| fs::create_dir_all(p).map_err(|e| ("mkdir", Some(p), e)));
+                let parent_ok = path.parent().map_or(Ok(()), |p| easyhub_fsio::create_dir_all(lane, p).map_err(|e| ("mkdir", Some(p), e)));
                 parent_ok
-                    .and_then(|()| write_restored(path, s.content.as_deref().unwrap_or_default(), s.perms.as_ref()))
-                    .and_then(|()| s.perms.clone().map_or(Ok(()), |p| fs::set_permissions(path, p).map_err(|e| ("chmod", Some(path), e))))
-            } else if path.exists() {
-                fs::remove_file(path).map_err(|e| ("unlink", Some(path), e))
+                    .and_then(|()| write_restored(lane, path, s.content.as_deref().unwrap_or_default(), s.perms.as_ref()))
+                    .and_then(|()| s.perms.clone().map_or(Ok(()), |p| easyhub_fsio::set_permissions(lane, path, p).map_err(|e| ("chmod", Some(path), e))))
+            } else if easyhub_fsio::exists(lane, path).unwrap_or(false) {
+                easyhub_fsio::remove_file(lane, path).map_err(|e| ("unlink", Some(path), e))
             } else {
                 continue;
             };
@@ -490,14 +499,14 @@ pub(super) struct Quarantine {
 
 static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn quarantine_path_for(path: &Path) -> std::io::Result<PathBuf> {
+fn quarantine_path_for<P: ReadProof>(proof: &P, path: &Path) -> std::io::Result<PathBuf> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let name: String = path.file_name().map(|n| n.to_string_lossy().chars().take(80).collect()).unwrap_or_default();
     for _ in 0..8 {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         let token = nanos ^ (QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed) << 48) ^ u64::from(std::process::id());
         let candidate = dir.join(format!("{name}.easyhub-delete-{token:016x}"));
-        match fs::symlink_metadata(&candidate) {
+        match easyhub_fsio::symlink_metadata(proof, &candidate) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Err(e) => return Err(e),
             Ok(_) => {}
@@ -507,12 +516,12 @@ fn quarantine_path_for(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Renames back, newest first; returns the `path — reason` rows of what stayed.
-fn restore_moved(items: &[Moved]) -> Vec<String> {
+fn restore_moved<P: WriteProof>(proof: &P, items: &[Moved]) -> Vec<String> {
     let mut errors = Vec::new();
     for item in items.iter().rev() {
-        let outcome = match fs::symlink_metadata(item.path.as_path()) {
+        let outcome = match easyhub_fsio::symlink_metadata(proof, item.path.as_path()) {
             Ok(_) => Err("the path was re-created meanwhile".to_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(&item.quarantine, item.path.as_path()).map_err(|e| io_code(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => easyhub_fsio::rename(proof, &item.quarantine, item.path.as_path()).map_err(|e| io_code(&e)),
             Err(e) => Err(io_code(&e)),
         };
         if let Err(reason) = outcome {
@@ -536,17 +545,17 @@ impl Quarantine {
             return Ok(true);
         }
         let path = abs.as_path().to_path_buf();
-        let read = on_lane(ctx, move || bounded_read(&path, SNAPSHOT_MAX_BYTES, None, true, true)).await?;
+        let read = on_lane(ctx, move |lane| bounded_read(lane, &path, SNAPSHOT_MAX_BYTES, None, true, true)).await?;
         Ok(matches!(read, Ok(Bounded::Omitted(_))))
     }
 
     /// Moves every target aside, all or nothing. The `Err` text is the model-facing failure.
     pub(super) async fn move_aside(&mut self, ctx: &ToolContext, targets: Vec<(AbsPath, String)>) -> Result<Result<(), String>, ToolError> {
-        let moved = on_lane(ctx, move || {
+        let moved = on_lane(ctx, move |lane| {
             let mut done: Vec<Moved> = Vec::new();
             for (abs, shown) in targets {
                 let attempt = (|| -> Result<Moved, String> {
-                    let stat = fs::symlink_metadata(abs.as_path()).map_err(|e| io_code(&e))?;
+                    let stat = easyhub_fsio::symlink_metadata(lane, abs.as_path()).map_err(|e| io_code(&e))?;
                     let kind = stat.file_type();
                     if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
                         return Err(format!(
@@ -554,14 +563,14 @@ impl Quarantine {
                             normalize_output_path(&shown)
                         ));
                     }
-                    let quarantine = quarantine_path_for(abs.as_path()).map_err(|e| io_code(&e))?;
-                    fs::rename(abs.as_path(), &quarantine).map_err(|e| io_code(&e))?;
+                    let quarantine = quarantine_path_for(lane, abs.as_path()).map_err(|e| io_code(&e))?;
+                    easyhub_fsio::rename(lane, abs.as_path(), &quarantine).map_err(|e| io_code(&e))?;
                     Ok(Moved { path: abs.clone(), shown: normalize_output_path(&shown), quarantine })
                 })();
                 match attempt {
                     Ok(item) => done.push(item),
                     Err(reason) => {
-                        let restore_errors = restore_moved(&done);
+                        let restore_errors = restore_moved(lane, &done);
                         let rollback = if restore_errors.is_empty() { String::new() } else { format!("; rollback incomplete: {}", restore_errors.join("; ")) };
                         return Err(format!(
                             "apply_patch: Delete File {} failed — it could not be moved aside for an atomic delete ({reason}); the file was left in place{rollback}",
@@ -582,17 +591,17 @@ impl Quarantine {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        on_lane(ctx, move || restore_moved(&items)).await
+        on_lane(ctx, move |lane| restore_moved(lane, &items)).await
     }
 
     /// Commit: unlinks the quarantine copies. Returns the `WARN` rows of those that stayed.
     pub(super) async fn commit(&mut self, ctx: &ToolContext) -> Result<Vec<String>, ToolError> {
         let items = std::mem::take(&mut self.moved);
-        on_lane(ctx, move || {
+        on_lane(ctx, move |lane| {
             items
                 .iter()
                 .filter_map(|item| {
-                    fs::remove_file(&item.quarantine).err().map(|e| {
+                    easyhub_fsio::remove_file(lane, &item.quarantine).err().map(|e| {
                         format!(
                             "  WARN {} was deleted, but its quarantine copy could not be removed: {} ({})",
                             item.shown,
@@ -630,21 +639,21 @@ mod fsync_tests {
     fn a_read_only_file_is_restored() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("easyhub-restore-readonly-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &dir).unwrap();
         let path = dir.join("ro.txt");
-        fs::write(&path, "patched").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-        let private = fs::Permissions::from_mode(0o600);
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, "patched").unwrap();
+        easyhub_fsio::set_permissions(&easyhub_fsio::Unlaned, &path, Permissions::from_mode(0o444)).unwrap();
+        let private = Permissions::from_mode(0o600);
         // The staging file is private from its first byte.
-        let (staged, file) = create_restore_temp(&path, Some(&private)).unwrap();
-        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o7777, 0o600);
+        let (staged, file) = create_restore_temp(&easyhub_fsio::Unlaned, &path, Some(&private)).unwrap();
+        assert_eq!(file.metadata(&easyhub_fsio::Unlaned).unwrap().permissions().mode() & 0o7777, 0o600);
         drop(file);
-        fs::remove_file(staged).unwrap();
-        write_restored(&path, b"original", Some(&private)).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"original");
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(&dir).unwrap();
+        easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, staged).unwrap();
+        write_restored(&easyhub_fsio::Unlaned, &path, b"original", Some(&private)).unwrap();
+        assert_eq!(easyhub_fsio::read(&easyhub_fsio::Unlaned, &path).unwrap(), b"original");
+        assert_eq!(easyhub_fsio::metadata(&easyhub_fsio::Unlaned, &path).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(easyhub_fsio::read_dir(&easyhub_fsio::Unlaned, &dir).unwrap().count(), 1);
+        easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &dir).unwrap();
     }
 
     /// Where the rename is refused (a read-only target on Windows) the staging file is removed, and the snapshot's read-only
@@ -653,18 +662,18 @@ mod fsync_tests {
     #[test]
     fn a_refused_restore_leaves_no_staging_file() {
         let dir = std::env::temp_dir().join(format!("easyhub-restore-refused-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &dir).unwrap();
         let path = dir.join("ro.txt");
-        fs::write(&path, "patched").unwrap();
-        let mut read_only = fs::metadata(&path).unwrap().permissions();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, "patched").unwrap();
+        let mut read_only = easyhub_fsio::metadata(&easyhub_fsio::Unlaned, &path).unwrap().permissions();
         read_only.set_readonly(true);
-        fs::set_permissions(&path, read_only.clone()).unwrap();
-        assert!(write_restored(&path, b"original", Some(&read_only)).is_err());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        assert_eq!(fs::read(&path).unwrap(), b"patched");
+        easyhub_fsio::set_permissions(&easyhub_fsio::Unlaned, &path, read_only.clone()).unwrap();
+        assert!(write_restored(&easyhub_fsio::Unlaned, &path, b"original", Some(&read_only)).is_err());
+        assert_eq!(easyhub_fsio::read_dir(&easyhub_fsio::Unlaned, &dir).unwrap().count(), 1);
+        assert_eq!(easyhub_fsio::read(&easyhub_fsio::Unlaned, &path).unwrap(), b"patched");
         #[allow(clippy::permissions_set_readonly_false, reason = "Windows: clears only the read-only attribute")]
         read_only.set_readonly(false);
-        fs::set_permissions(&path, read_only).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
+        easyhub_fsio::set_permissions(&easyhub_fsio::Unlaned, &path, read_only).unwrap();
+        easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &dir).unwrap();
     }
 }

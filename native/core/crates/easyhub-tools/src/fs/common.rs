@@ -229,10 +229,9 @@ pub(crate) async fn lock_patch_targets(ctx: &ToolContext, targets: &[AbsPath]) -
 }
 
 /// The nearest existing ancestor of `full` (itself included), as Node's `realpathNearestExisting` probes it.
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (real_target_on_lane, resolve_write_target)")]
-fn existing_probe(full: &Path) -> Option<&Path> {
+fn existing_probe<'a, P: easyhub_fsio::ReadProof>(proof: &P, full: &'a Path) -> Option<&'a Path> {
     let mut probe = full;
-    while !probe.exists() {
+    while !easyhub_fsio::exists(proof, probe).unwrap_or(false) {
         probe = probe.parent().filter(|p| *p != probe)?;
     }
     Some(probe)
@@ -240,8 +239,8 @@ fn existing_probe(full: &Path) -> Option<&Path> {
 
 /// Node `realpathNearestExisting`: the nearest existing ancestor of `full` (itself included) and
 /// its real path. `None` when nothing on the path exists or cannot be resolved.
-fn nearest_existing(full: &Path) -> Option<(&Path, PathBuf)> {
-    let probe = existing_probe(full)?;
+fn nearest_existing<'a, P: easyhub_fsio::ReadProof>(proof: &P, full: &'a Path) -> Option<(&'a Path, PathBuf)> {
+    let probe = existing_probe(proof, full)?;
     // Node's `realpathSync` has no `\\?\` prefix, and the lock key must read like the other tools'. A folder that cannot
     // be opened (a protected system folder) still resolves through Node's component walk, which only lstats.
     let real = easyhub_workspace::pathguard::canonical(probe).ok().or_else(|| easyhub_workspace::pathguard::node_realpath(probe).ok())?;
@@ -250,23 +249,22 @@ fn nearest_existing(full: &Path) -> Option<(&Path, PathBuf)> {
 
 /// [`nearest_existing`] joined back to the missing tail: the target with its nearest existing
 /// ancestor resolved through symlinks and junctions.
-fn real_target(full: &Path) -> Option<PathBuf> {
-    let (probe, real) = nearest_existing(full)?;
+fn real_target<P: easyhub_fsio::ReadProof>(proof: &P, full: &Path) -> Option<PathBuf> {
+    let (probe, real) = nearest_existing(proof, full)?;
     Some(real.join(full.strip_prefix(probe).ok()?))
 }
 
 /// Node `guardRealTarget`: when the nearest existing ancestor of the target (the target itself when it exists) is not
 /// its own real path (a link lies on the way), the real path meets `guardWritePath`; a special file is refused.
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (admit)")]
-fn guard_real_target(roots: &[String], full: &Path) -> Option<String> {
-    if let Some(probe) = existing_probe(full)
+fn guard_real_target<P: easyhub_fsio::ReadProof>(proof: &P, roots: &[String], full: &Path) -> Option<String> {
+    if let Some(probe) = existing_probe(proof, full)
         && let Ok(real) = easyhub_workspace::pathguard::node_realpath(probe)
         && real != probe
         && let Some(refusal) = super::path_admit::string_refusal(roots, &real.to_string_lossy(), Access::Write)
     {
         return Some(format!("{refusal} (symlink target of {})", super::patch_guard::normalize_output_path(&probe.to_string_lossy())));
     }
-    let special = std::fs::metadata(full).is_ok_and(|meta| easyhub_js::device_paths::is_special_file(&meta));
+    let special = easyhub_fsio::metadata(proof, full).is_ok_and(|meta| easyhub_js::device_paths::is_special_file(&meta));
     special.then(|| {
         format!(
             "Error: cannot write special file (FIFO / character / block device / socket): {}",
@@ -350,9 +348,9 @@ pub(super) async fn admit_with_cache(
         return Ok(Err(text));
     }
     let (full, root, shown) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf(), raw.to_owned());
-    let linked = on_interactive(ctx, move || match cache.as_deref() {
-        Some(cache) => symlink_target_refusal_cached(cache.lane_roots(&root), &full, &shown, Some(cache)),
-        None => symlink_target_refusal(&super::path_admit::lane_roots(&root), &full, &shown),
+    let linked = on_interactive(ctx, move |lane| match cache.as_deref() {
+        Some(cache) => symlink_target_refusal_cached(lane, cache.lane_roots(&root), &full, &shown, Some(cache)),
+        None => symlink_target_refusal(lane, &super::path_admit::lane_roots(&root), &full, &shown),
     })
     .await?;
     if let Some(text) = linked {
@@ -361,7 +359,7 @@ pub(super) async fn admit_with_cache(
     if access == Access::Write {
         assert_reachable(ctx, &abs).await?;
         let (full, root) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf());
-        if let Some(text) = on_interactive(ctx, move || guard_real_target(&super::path_admit::lane_roots(&root), &full)).await? {
+        if let Some(text) = on_interactive(ctx, move |lane| guard_real_target(lane, &super::path_admit::lane_roots(&root), &full)).await? {
             return Ok(Err(text));
         }
     }
@@ -407,8 +405,8 @@ fn link_spelling(target: &Path) -> String {
     }
 }
 
-fn refused_link_target(roots: &[String], path: &Path, refusal: &str, shown: &str) -> Option<String> {
-    target_refusal(roots, path, shown).or_else(|| Some(format!("Error: {refusal}: {shown} → {}", fwd(path))))
+fn refused_link_target<P: easyhub_fsio::ReadProof>(proof: &P, roots: &[String], path: &Path, refusal: &str, shown: &str) -> Option<String> {
+    target_refusal(proof, roots, path, shown).or_else(|| Some(format!("Error: {refusal}: {shown} → {}", fwd(path))))
 }
 
 /// Node `symlinkTargetGuard` (read-single-guards.mjs): where `full` really lives, when that is a UNC share, a Windows
@@ -416,39 +414,45 @@ fn refused_link_target(roots: &[String], path: &Path, refusal: &str, shown: &str
 /// to a remote host or hang on a device, whatever the spelling of the link. Only a link is resolved, and with the OS's
 /// own resolver as Node's `fsPromises.realpath` does: a file on a mapped drive is then the share it lives on. The
 /// refusal names the link and its target.
-fn symlink_target_refusal(roots: &[String], full: &Path, shown: &str) -> Option<String> {
-    symlink_target_refusal_cached(roots, full, shown, None)
+fn symlink_target_refusal<P: easyhub_fsio::ReadProof>(proof: &P, roots: &[String], full: &Path, shown: &str) -> Option<String> {
+    symlink_target_refusal_cached(proof, roots, full, shown, None)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
-fn symlink_target_refusal_cached(roots: &[String], full: &Path, shown: &str, cache: Option<&FollowCache>) -> Option<String> {
-    symlink_target_refusal_with(roots, full, shown, cache, |path| std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink()))
+fn symlink_target_refusal_cached<P: easyhub_fsio::ReadProof>(
+    proof: &P,
+    roots: &[String],
+    full: &Path,
+    shown: &str,
+    cache: Option<&FollowCache>,
+) -> Option<String> {
+    symlink_target_refusal_with(proof, roots, full, shown, cache, |path| easyhub_fsio::symlink_metadata(proof, path).map(|meta| meta.file_type().is_symlink()))
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
-fn resolve_link_hop(
+fn resolve_link_hop<P: easyhub_fsio::ReadProof>(
+    proof: &P,
     roots: &[String],
     link_path: &Path,
     full: &Path,
     shown: &str,
     judge: &impl Fn(&str) -> Option<&'static str>,
 ) -> Result<Option<PathBuf>, String> {
-    let Ok(target) = std::fs::read_link(link_path) else {
+    let Ok(target) = easyhub_fsio::read_link(proof, link_path) else {
         return Err(format!("Error: cannot verify symbolic link for read: {shown}"));
     };
     let spelling = link_spelling(&target);
     if let Some(refusal) = judge(&spelling) {
-        return Err(refused_link_target(roots, Path::new(&spelling), refusal, shown).unwrap_or_else(|| format!("Error: {refusal}: {shown}")));
+        return Err(refused_link_target(proof, roots, Path::new(&spelling), refusal, shown).unwrap_or_else(|| format!("Error: {refusal}: {shown}")));
     }
     let target = link_path.parent().unwrap_or(link_path).join(if cfg!(windows) { PathBuf::from(spelling) } else { target });
     let target = easyhub_workspace::pathguard::lexical(&target);
     if let Some(refusal) = judge(&fwd(&target)) {
-        return Err(refused_link_target(roots, &target, refusal, shown).unwrap_or_else(|| format!("Error: {refusal}: {shown}")));
+        return Err(refused_link_target(proof, roots, &target, refusal, shown).unwrap_or_else(|| format!("Error: {refusal}: {shown}")));
     }
     Ok(full.strip_prefix(link_path).ok().map(|tail| target.join(tail)))
 }
 
-fn symlink_target_refusal_with(
+fn symlink_target_refusal_with<P: easyhub_fsio::ReadProof>(
+    proof: &P,
     roots: &[String],
     full: &Path,
     shown: &str,
@@ -469,7 +473,7 @@ fn symlink_target_refusal_with(
             Some(AncestorState::Clean) => {
                 // Parent and all its ancestors are verified non-symlinks; only the leaf needs lstat.
                 if let Ok(true) = is_symlink(&full) {
-                    match resolve_link_hop(roots, &full, &full, shown, &judge) {
+                    match resolve_link_hop(proof, roots, &full, &full, shown, &judge) {
                         Ok(Some(next)) => next_link = Some(next),
                         Ok(None) => return None,
                         Err(refusal) => return Some(refusal),
@@ -502,7 +506,7 @@ fn symlink_target_refusal_with(
                     }
                     match is_symlink(path) {
                         Ok(true) => {
-                            match resolve_link_hop(roots, path, &full, shown, &judge) {
+                            match resolve_link_hop(proof, roots, path, &full, shown, &judge) {
                                 Ok(Some(next)) => next_link = Some(next),
                                 Ok(None) => return None,
                                 Err(refusal) => return Some(refusal),
@@ -541,11 +545,11 @@ fn symlink_target_refusal_with(
             }
             None => {
                 if let Some(reason) = judge(&fwd(&full)) {
-                    return refused_link_target(roots, &full, reason, shown);
+                    return refused_link_target(proof, roots, &full, reason, shown);
                 }
                 // Native canonicalization also identifies a mapped share when the path was reached through a link.
                 if followed && let Ok(real) = easyhub_workspace::pathguard::canonical(&full) {
-                    return target_refusal(roots, &real, shown);
+                    return target_refusal(proof, roots, &real, shown);
                 }
                 return None;
             }
@@ -555,8 +559,7 @@ fn symlink_target_refusal_with(
 }
 
 /// The refusal a link's real path `real` earns, in Node's order: blocked device, UNC, Windows device, special file.
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (symlink_refusal)")]
-pub(super) fn target_refusal(roots: &[String], real: &Path, shown: &str) -> Option<String> {
+pub(super) fn target_refusal<P: easyhub_fsio::ReadProof>(proof: &P, roots: &[String], real: &Path, shown: &str) -> Option<String> {
     let target = real.to_string_lossy().into_owned();
     // What a link's target adds below the root is no share: a root may itself be one.
     let added = super::path_admit::judged(roots, &target);
@@ -566,7 +569,7 @@ pub(super) fn target_refusal(roots: &[String], real: &Path, shown: &str) -> Opti
         "UNC / SMB path via symlink (network credential leak risk)"
     } else if super::read_paths::is_windows_device_path(&added) {
         "Windows device path via symlink (reserved name or raw-device namespace)"
-    } else if std::fs::metadata(real).is_ok_and(|meta| easyhub_js::device_paths::is_special_file(&meta)) {
+    } else if easyhub_fsio::metadata(proof, real).is_ok_and(|meta| easyhub_js::device_paths::is_special_file(&meta)) {
         "special file via symlink (FIFO / character / block device / socket)"
     } else {
         return None;
@@ -576,11 +579,14 @@ pub(super) fn target_refusal(roots: &[String], real: &Path, shown: &str) -> Opti
 
 /// Runs a step of the call as a job on the interactive lane. A busy lane is waited for, in order. A step that did not run
 /// answers the call's cancellation when that is why, else what the lane said.
-pub(crate) async fn on_interactive<R: Send + 'static>(ctx: &ToolContext, work: impl FnOnce() -> R + Send + 'static) -> Result<R, ToolError> {
+pub(crate) async fn on_interactive<R: Send + 'static>(
+    ctx: &ToolContext,
+    work: impl FnOnce(&easyhub_rt::InLane<easyhub_rt::InteractiveIo>) -> R + Send + 'static,
+) -> Result<R, ToolError> {
     let unrun = |said: String| {
         if ctx.cancel.is_cancelled() { cancelled() } else { fail(ToolErrorCode::Io { os_code: None }, format!("Error: the file step did not run: {said}")) }
     };
-    let job = ctx.io.interactive.submit_wait(&ctx.cancel, move |_| work()).await.map_err(|refused| unrun(refused.to_string()))?;
+    let job = ctx.io.interactive.submit_wait(&ctx.cancel, work).await.map_err(|refused| unrun(refused.to_string()))?;
     job.await.map_err(|dropped| unrun(dropped.to_string()))
 }
 
@@ -616,7 +622,7 @@ pub(crate) async fn assert_reachable(ctx: &ToolContext, path: &AbsPath) -> Resul
 /// [`real_target`] as a job on the interactive lane.
 async fn real_target_on_lane(ctx: &ToolContext, full: &Path) -> Result<Option<PathBuf>, ToolError> {
     let target = full.to_path_buf();
-    on_interactive(ctx, move || real_target(&target)).await
+    on_interactive(ctx, move |lane| real_target(lane, &target)).await
 }
 
 /// The locks `edit` takes: the target and where it really lives, so two routes to one file (a
@@ -978,10 +984,10 @@ mod tests {
 
         for i in 0..20 {
             let file = nested_a.join(format!("f{i}.txt"));
-            assert_eq!(symlink_target_refusal_with(&roots, &file, "f.txt", Some(&cache), &mut stat), None);
+            assert_eq!(symlink_target_refusal_with(&easyhub_fsio::Unlaned, &roots, &file, "f.txt", Some(&cache), &mut stat), None);
         }
         let sibling = nested_b.join("g0.txt");
-        assert_eq!(symlink_target_refusal_with(&roots, &sibling, "g0.txt", Some(&cache), &mut stat), None);
+        assert_eq!(symlink_target_refusal_with(&easyhub_fsio::Unlaned, &roots, &sibling, "g0.txt", Some(&cache), &mut stat), None);
 
         // Shared ancestor directories are lstat'd once; each leaf file is still lstat'd once.
         assert_eq!(counts.get(&root), Some(&1));
@@ -1008,11 +1014,14 @@ mod tests {
             total_stats.set(total_stats.get() + 1);
             std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink())
         };
-        assert_eq!(symlink_target_refusal_with(&roots, &missing_parent.join("0.txt"), "0.txt", Some(&cache), &mut stat), None);
+        assert_eq!(symlink_target_refusal_with(&easyhub_fsio::Unlaned, &roots, &missing_parent.join("0.txt"), "0.txt", Some(&cache), &mut stat), None);
         let after_first = total_stats.get();
         assert!(after_first > 0);
         for i in 1..25 {
-            assert_eq!(symlink_target_refusal_with(&roots, &missing_parent.join(format!("{i}.txt")), "x.txt", Some(&cache), &mut stat), None);
+            assert_eq!(
+                symlink_target_refusal_with(&easyhub_fsio::Unlaned, &roots, &missing_parent.join(format!("{i}.txt")), "x.txt", Some(&cache), &mut stat),
+                None
+            );
         }
         assert_eq!(total_stats.get(), after_first, "entries under a cached NotFound ancestor need zero additional lstat calls");
 
@@ -1027,7 +1036,10 @@ mod tests {
                 }
                 std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink())
             };
-            assert_eq!(symlink_target_refusal_with(&roots, &denied_dir.join(format!("{i}.txt")), "d.txt", Some(&cache), &mut probe), None);
+            assert_eq!(
+                symlink_target_refusal_with(&easyhub_fsio::Unlaned, &roots, &denied_dir.join(format!("{i}.txt")), "d.txt", Some(&cache), &mut probe),
+                None
+            );
         }
         assert_eq!(denied_probes, 2, "PermissionDenied ancestor must be re-probed, never cached as Missing");
     }
@@ -1063,13 +1075,13 @@ mod tests {
         let roots = cache.lane_roots(&root).to_vec();
 
         // Warm the cache on clean_dir via safe.txt.
-        assert_eq!(symlink_target_refusal_cached(&roots, &clean_dir.join("safe.txt"), "clean/safe.txt", Some(&cache)), None);
+        assert_eq!(symlink_target_refusal_cached(&easyhub_fsio::Unlaned, &roots, &clean_dir.join("safe.txt"), "clean/safe.txt", Some(&cache)), None);
         assert_eq!(cache.get(&clean_dir), Some(AncestorState::Clean));
         // A symlink leaf inside the cached Clean parent must still be refused.
-        let leaf_refusal = symlink_target_refusal_cached(&roots, &bad_leaf, "clean/evil-leaf", Some(&cache));
+        let leaf_refusal = symlink_target_refusal_cached(&easyhub_fsio::Unlaned, &roots, &bad_leaf, "clean/evil-leaf", Some(&cache));
         assert!(leaf_refusal.is_some(), "symlink leaf inside cached parent must still be refused");
         // A symlink ancestor directory must never be cached as Clean and must still be refused.
-        let dir_refusal = symlink_target_refusal_cached(&roots, &bad_dir.join("zero"), "evil-dir/zero", Some(&cache));
+        let dir_refusal = symlink_target_refusal_cached(&easyhub_fsio::Unlaned, &roots, &bad_dir.join("zero"), "evil-dir/zero", Some(&cache));
         assert!(dir_refusal.is_some(), "symlink ancestor directory must still be refused");
         assert_eq!(cache.get(&bad_dir), None, "symlink ancestor must never enter the Clean cache");
     }

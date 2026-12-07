@@ -63,19 +63,18 @@ fn validated_path(value: &str) -> WsResult<String> {
 
 /// The canonical directory behind `raw` and the sorted names of its subdirectories (a symlink is
 /// not one: `Dirent.isDirectory()`).
-#[allow(clippy::disallowed_methods, reason = "runs as a lane job")]
-fn directory_names(raw: &str, include_hidden: bool) -> WsResult<(String, Vec<String>)> {
+fn directory_names<P: easyhub_fsio::ReadProof>(proof: &P, raw: &str, include_hidden: bool) -> WsResult<(String, Vec<String>)> {
     let given = validated_path(raw)?;
     let canonical_dir = canonical(Path::new(&given)).at("realpath", Path::new(&given))?;
-    if !std::fs::metadata(&canonical_dir).at("stat", &canonical_dir)?.is_dir() {
+    if !easyhub_fsio::metadata(proof, &canonical_dir).at("stat", &canonical_dir)?.is_dir() {
         return Err(WsError::plain("path is not a directory."));
     }
-    let listing = std::fs::read_dir(&canonical_dir).at("scandir", &canonical_dir)?;
+    let listing = easyhub_fsio::read_dir(proof, &canonical_dir).at("scandir", &canonical_dir)?;
     let mut names = Vec::new();
     for entry in listing {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type()?.is_dir() && (include_hidden || !name.starts_with('.')) {
+        if entry.file_type(proof)?.is_dir() && (include_hidden || !name.starts_with('.')) {
             names.push(name);
         }
     }
@@ -86,15 +85,14 @@ fn directory_names(raw: &str, include_hidden: bool) -> WsResult<(String, Vec<Str
 /// `projectFs/browseDirs`. Without `includeHidden` it is `listHostDirectories` (hidden folders
 /// included, `{ path, folders, truncated }`); with it, `listServerDirectories` (hidden ones only
 /// when true, each folder with its git marker, `{ path, entries, truncated }`).
-pub fn browse_dirs(raw: &str, include_hidden: Option<bool>) -> WsResult<Value> {
-    let (path, names) = directory_names(raw, include_hidden.unwrap_or(true))?;
+pub fn browse_dirs<P: easyhub_fsio::ReadProof>(proof: &P, raw: &str, include_hidden: Option<bool>) -> WsResult<Value> {
+    let (path, names) = directory_names(proof, raw, include_hidden.unwrap_or(true))?;
     let truncated = names.len() > LIST_LIMIT;
     let shown = &names[..names.len().min(LIST_LIMIT)];
     if include_hidden.is_none() {
         return Ok(json!({ "path": path, "folders": shown, "truncated": truncated }));
     }
-    #[allow(clippy::disallowed_methods, reason = "runs as a lane job")]
     let entries: Vec<Value> =
-        shown.iter().map(|name| json!({ "name": name, "git": std::fs::metadata(Path::new(&path).join(name).join(".git")).is_ok() })).collect();
+        shown.iter().map(|name| json!({ "name": name, "git": easyhub_fsio::metadata(proof, Path::new(&path).join(name).join(".git")).is_ok() })).collect();
     Ok(json!({ "path": path, "entries": entries, "truncated": truncated }))
 }

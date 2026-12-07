@@ -44,6 +44,7 @@ use crate::fsops::BatchFile;
 use crate::fsops::ProjectFs;
 use crate::lanes::Lanes;
 use crate::lanes::run_fallible;
+use crate::lanes::run_fallible_in;
 use crate::lsp::DocumentInput;
 use crate::lsp::LspManager;
 use crate::lsp::LspSink;
@@ -1136,7 +1137,7 @@ impl WorkspaceService {
             Some(folder) => Ok(folder),
             None => {
                 let given = project.to_string_lossy().into_owned();
-                run_fallible(self.lanes.interactive, cancel, move || crate::catalog::canonical_directory(&project, &given)).await
+                run_fallible_in(self.lanes.interactive, cancel, move |lane| crate::catalog::canonical_directory(lane, &project, &given)).await
             }
         }
     }

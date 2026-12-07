@@ -15,9 +15,8 @@ impl WorkspaceService {
         // adding it as a project), resolved by `resolveProjectPath` and probed.
         let path = crate::pathguard::project_path(s(params, "path")?).ok_or_else(|| WsError::invalid("project path is required"))?;
         let probe = path.clone();
-        let (exists, directory) = run_fallible(self.lanes.interactive, &cancel, move || {
-            #[allow(clippy::disallowed_methods, reason = "lane job")]
-            Ok((probe.exists(), probe.is_dir()))
+        let (exists, directory) = run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+            Ok((easyhub_fsio::exists(lane, &probe).unwrap_or(false), easyhub_fsio::is_dir(lane, &probe)))
         })
         .await?;
         value(json!({ "path": path.to_string_lossy(), "exists": exists, "directory": directory }))
@@ -82,11 +81,7 @@ impl WorkspaceService {
             Err(refusal) if opt_bool(params, "standalone") && req.ctx.origin != easyhub_protocol::Origin::Relay => {
                 let Ok(folder) = crate::pathguard::absolute_local_path(path) else { return Err(refusal) };
                 let probe = folder.clone();
-                let directory = run_fallible(self.lanes.interactive, &cancel, move || {
-                    #[allow(clippy::disallowed_methods, reason = "lane job")]
-                    Ok(probe.is_dir())
-                })
-                .await?;
+                let directory = run_fallible_in(self.lanes.interactive, &cancel, move |lane| Ok(easyhub_fsio::is_dir(lane, &probe))).await?;
                 if !directory {
                     return Err(refusal);
                 }

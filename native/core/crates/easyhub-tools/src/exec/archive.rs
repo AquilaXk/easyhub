@@ -1,11 +1,12 @@
 //! Archive of a full captured stream (`persistToolResultArtifactSync`): a content-addressed file
 //! `<data>/tool-results/<session>/<sha256>.txt`, so compacted output can be read back whole.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "lane job bodies are the sanctioned home of blocking file I/O (clippy.toml)")]
 
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::DurabilityIo;
 use easyhub_rt::InLane;
 use easyhub_rt::LaneToken;
@@ -33,8 +34,8 @@ enum Existing {
     Foreign,
 }
 
-fn existing(path: &Path, content: &str) -> std::io::Result<Existing> {
-    let meta = match std::fs::symlink_metadata(path) {
+fn existing<P: ReadProof>(proof: &P, path: &Path, content: &str) -> std::io::Result<Existing> {
+    let meta = match easyhub_fsio::symlink_metadata(proof, path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Existing::Absent),
         Err(e) => return Err(e),
@@ -45,7 +46,7 @@ fn existing(path: &Path, content: &str) -> std::io::Result<Existing> {
     if meta.len() != content.len() as u64 {
         return Ok(if meta.len() == 0 { Existing::Damaged } else { Existing::Foreign });
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = easyhub_fsio::read(proof, path)?;
     Ok(if bytes == content.as_bytes() {
         Existing::Intact
     } else if bytes.iter().all(|b| *b == 0) {
@@ -66,7 +67,7 @@ fn unique_sibling(path: &Path, label: &str) -> PathBuf {
 }
 
 fn write(lane: &InLane<DurabilityIo>, path: &Path, content: &str) -> std::io::Result<()> {
-    match existing(path, content)? {
+    match existing(lane, path, content)? {
         Existing::Intact => return Ok(()),
         Existing::Foreign => return Err(foreign()),
         Existing::Absent | Existing::Damaged => {}
@@ -81,20 +82,20 @@ fn write(lane: &InLane<DurabilityIo>, path: &Path, content: &str) -> std::io::Re
     let mut file = easyhub_statefile::create_new(lane, &temp, easyhub_statefile::Access::OwnerOnly, 0o600)?;
     let written = file.write_all(content.as_bytes()).and_then(|()| file.sync_all(lane));
     drop(file);
-    let published = written.and_then(|()| publish(&temp, path, content));
+    let published = written.and_then(|()| publish(lane, &temp, path, content));
     // After a link the temp is a second name of the artifact; after a failure it is all that is left. Either way it goes.
-    let _ = std::fs::remove_file(&temp);
+    let _ = easyhub_fsio::remove_file(lane, &temp);
     published
 }
 
-fn publish(temp: &Path, path: &Path, content: &str) -> std::io::Result<()> {
+fn publish<P: WriteProof>(proof: &P, temp: &Path, path: &Path, content: &str) -> std::io::Result<()> {
     let mut repaired = false;
     loop {
-        match std::fs::hard_link(temp, path) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match existing(path, content)? {
+        match easyhub_fsio::hard_link(proof, temp, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match existing(proof, path, content)? {
                 Existing::Intact => return Ok(()),
                 Existing::Damaged if !repaired => {
-                    set_aside_damaged(path, content)?;
+                    set_aside_damaged(proof, path, content)?;
                     repaired = true;
                 }
                 // Gone again since the link failed: the link is retried.
@@ -106,14 +107,14 @@ fn publish(temp: &Path, path: &Path, content: &str) -> std::io::Result<()> {
     }
 }
 
-fn set_aside_damaged(path: &Path, content: &str) -> std::io::Result<()> {
+fn set_aside_damaged<P: WriteProof>(proof: &P, path: &Path, content: &str) -> std::io::Result<()> {
     let aside = unique_sibling(path, "damaged");
-    std::fs::rename(path, &aside)?;
-    if matches!(existing(&aside, content), Ok(Existing::Damaged)) {
-        return std::fs::remove_file(&aside);
+    easyhub_fsio::rename(proof, path, &aside)?;
+    if matches!(existing(proof, &aside, content), Ok(Existing::Damaged)) {
+        return easyhub_fsio::remove_file(proof, &aside);
     }
-    if std::fs::hard_link(&aside, path).is_ok() {
-        return std::fs::remove_file(&aside);
+    if easyhub_fsio::hard_link(proof, &aside, path).is_ok() {
+        return easyhub_fsio::remove_file(proof, &aside);
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -145,7 +146,8 @@ mod tests {
     }
 
     fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> =
+            easyhub_fsio::read_dir(&easyhub_fsio::Unlaned, dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
     }
@@ -154,17 +156,17 @@ mod tests {
     async fn a_foreign_file_at_the_content_address_is_left_and_the_archive_declined() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s").join("abc.txt");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "someone else's bytes").unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, path.parent().unwrap()).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, "someone else's bytes").unwrap();
         assert!(archive(&path, "the captured output").await.is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone else's bytes");
+        assert_eq!(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, &path).unwrap(), "someone else's bytes");
         assert_eq!(names(path.parent().unwrap()), ["abc.txt"], "the refused archive left no temp file");
         // A file a crash left without data (empty, or NUL bytes of the same length) is replaced whole; the verified
         // bytes are kept.
         for damaged in [String::new(), "\0".repeat("the captured output".len())] {
-            std::fs::write(&path, damaged).unwrap();
+            easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, damaged).unwrap();
             archive(&path, "the captured output").await.unwrap();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "the captured output");
+            assert_eq!(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, &path).unwrap(), "the captured output");
             assert_eq!(names(path.parent().unwrap()), ["abc.txt"]);
         }
         archive(&path, "the captured output").await.unwrap();
@@ -176,12 +178,12 @@ mod tests {
     async fn a_file_at_a_temp_name_is_never_reused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s").join("abc.txt");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, path.parent().unwrap()).unwrap();
         let stale = path.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&stale, "a stale temp").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &stale, "a stale temp").unwrap();
         archive(&path, "secret output").await.unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret output");
-        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "a stale temp");
+        assert_eq!(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, &path).unwrap(), "secret output");
+        assert_eq!(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, &stale).unwrap(), "a stale temp");
         let stale_name = stale.file_name().unwrap().to_string_lossy().into_owned();
         let mut expected = vec!["abc.txt".to_owned(), stale_name];
         expected.sort();
@@ -195,10 +197,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("abc.txt");
         let temp = dir.path().join("abc.tmp-own");
-        std::fs::write(&temp, "the captured output").unwrap();
-        std::fs::write(&path, "written since it was seen empty").unwrap();
-        assert!(publish(&temp, &path, "the captured output").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "written since it was seen empty");
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &temp, "the captured output").unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, "written since it was seen empty").unwrap();
+        assert!(publish(&easyhub_fsio::Unlaned, &temp, &path, "the captured output").is_err());
+        assert_eq!(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, &path).unwrap(), "written since it was seen empty");
         assert_eq!(names(dir.path()), ["abc.tmp-own", "abc.txt"], "nothing was set aside or left behind");
     }
 
