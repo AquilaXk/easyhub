@@ -3,12 +3,11 @@
 //! tracked entries of the index followed by the untracked files no ignore rule hides; a nested
 //! repository is listed as `name/`.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashSet;
 use std::path::Path;
 
 use async_trait::async_trait;
+use easyhub_fsio::ReadProof;
 use easyhub_rt::MaintenanceIo;
 use easyhub_workspace::zip::TrackedFiles;
 use gix::bstr::BString;
@@ -18,7 +17,7 @@ use gix::dir::entry::Status;
 use gix::dir::walk::EmissionMode;
 use tokio_util::sync::CancellationToken;
 
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 
 pub struct GixTrackedFiles {
     lane: MaintenanceIo,
@@ -36,10 +35,10 @@ struct Opened {
     prefix: String,
 }
 
-fn open(root: &Path) -> Option<Opened> {
+fn open<P: ReadProof>(proof: &P, root: &Path) -> Option<Opened> {
     let repo = gix::discover(root).ok()?;
-    let workdir = std::fs::canonicalize(repo.workdir()?).ok()?;
-    let asked = std::fs::canonicalize(root).ok()?;
+    let workdir = easyhub_fsio::canonicalize(proof, repo.workdir()?).ok()?;
+    let asked = easyhub_fsio::canonicalize(proof, root).ok()?;
     let relative = asked.strip_prefix(&workdir).ok()?;
     let mut prefix = relative.to_string_lossy().replace('\\', "/");
     if !prefix.is_empty() {
@@ -79,8 +78,8 @@ fn walk(opened: &Opened, ignored: bool) -> Option<Vec<gix::dirwalk::iter::Item>>
     iter.collect::<Result<Vec<_>, _>>().ok()
 }
 
-fn count_files(dir: &Path, tracked: &HashSet<String>, workdir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn count_files<P: ReadProof>(proof: &P, dir: &Path, tracked: &HashSet<String>, workdir: &Path) -> u64 {
+    let Ok(entries) = easyhub_fsio::read_dir(proof, dir) else {
         return 0;
     };
     entries
@@ -88,8 +87,8 @@ fn count_files(dir: &Path, tracked: &HashSet<String>, workdir: &Path) -> u64 {
         .map(|entry| {
             easyhub_rt::job_progress();
             let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => count_files(&path, tracked, workdir),
+            match entry.file_type(proof) {
+                Ok(kind) if kind.is_dir() => count_files(proof, &path, tracked, workdir),
                 Ok(_) => {
                     let rel = path.strip_prefix(workdir).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
                     u64::from(!tracked.contains(&rel))
@@ -100,8 +99,8 @@ fn count_files(dir: &Path, tracked: &HashSet<String>, workdir: &Path) -> u64 {
         .sum()
 }
 
-fn list_files(root: &Path) -> Option<Vec<String>> {
-    let opened = open(root)?;
+fn list_files<P: ReadProof>(proof: &P, root: &Path) -> Option<Vec<String>> {
+    let opened = open(proof, root)?;
     let mut files = tracked_paths(&opened)?;
     for item in walk(&opened, false)? {
         if !matches!(item.entry.status, Status::Untracked) {
@@ -120,9 +119,9 @@ fn list_files(root: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
-fn count_ignored(root: &Path) -> Option<u64> {
-    let opened = open(root)?;
-    let workdir = std::fs::canonicalize(opened.repo.workdir()?).ok()?;
+fn count_ignored<P: ReadProof>(proof: &P, root: &Path) -> Option<u64> {
+    let opened = open(proof, root)?;
+    let workdir = easyhub_fsio::canonicalize(proof, opened.repo.workdir()?).ok()?;
     let tracked: HashSet<String> = {
         let index = opened.repo.index_or_empty().ok()?;
         index.entries().iter().map(|e| e.path(&index).to_str_lossy().into_owned()).collect()
@@ -136,7 +135,7 @@ fn count_ignored(root: &Path) -> Option<u64> {
             // An ignored folder is ignored whole: its files are counted from disk.
             Some(Kind::Directory | Kind::Repository) => {
                 let dir = workdir.join(item.entry.rela_path.to_str_lossy().as_ref());
-                total += count_files(&dir, &tracked, &workdir);
+                total += count_files(proof, &dir, &tracked, &workdir);
             }
             _ => total += 1,
         }
@@ -148,16 +147,17 @@ fn count_ignored(root: &Path) -> Option<u64> {
 impl TrackedFiles for GixTrackedFiles {
     async fn files(&self, root: &Path, cancel: &CancellationToken) -> Option<Vec<String>> {
         let root = root.to_path_buf();
-        on_lane(self.lane, cancel, move || list_files(&root)).await.ok().flatten()
+        in_lane(self.lane, cancel, move |lane| list_files(lane, &root)).await.ok().flatten()
     }
 
     async fn ignored(&self, root: &Path, cancel: &CancellationToken) -> Option<u64> {
         let root = root.to_path_buf();
-        on_lane(self.lane, cancel, move || count_ignored(&root)).await.ok().flatten()
+        in_lane(self.lane, cancel, move |lane| count_ignored(lane, &root)).await.ok().flatten()
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test fixture runs git CLI")]
 mod tests {
     use std::process::Command;
 

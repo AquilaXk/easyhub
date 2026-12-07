@@ -54,7 +54,6 @@ fn pages_read(conn: &Connection, reset: bool) -> i64 {
 mod stats_reads;
 use stats_reads::{Claim, ReadKey, StatsReads};
 
-#[allow(clippy::disallowed_methods, reason = "opens a connection inside a lane job; never on an async task")]
 pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     // Reads by mapping the file (shared with the OS page cache) instead of copying pages into a private 2 MB cache: the

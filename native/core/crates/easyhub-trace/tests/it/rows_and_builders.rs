@@ -250,10 +250,10 @@ fn the_trace_file_moves_aside_once_it_is_over_ten_mebibytes() {
     fs::create_dir_all(live.parent().unwrap()).unwrap();
     fs::write(&live, vec![b'x'; 10 * 1024 * 1024]).unwrap();
     trace.append(&object(json!({"kind": "a"})), 10);
-    assert!(trace.flush(10).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 10).is_empty());
     assert!(!dir.path().join("history").join("agent-trace.jsonl.1").exists(), "exactly 10 MiB stays");
     trace.append(&object(json!({"kind": "b"})), 100);
-    assert!(trace.flush(100).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 100).is_empty());
     assert!(dir.path().join("history").join("agent-trace.jsonl.1").exists());
     assert_eq!(fs::read_to_string(&live).unwrap().lines().count(), 1, "the live file starts again");
 }

@@ -5,8 +5,6 @@
 //! The session layer supplies admission (which sessions and workers use an affected folder)
 //! through [`FolderAdmission`]; this module owns the git and ref validation.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -541,12 +539,14 @@ impl Worktrees {
     ) -> Result<crate::worktree::removal::RemoveRequest, ScmFailure> {
         let Some(record) = record.filter(|r| {
             state.kind == "managed"
-                && Path::new(&r.path).exists()
                 && (r.state == "ready" || (r.state == "deleting" && r.extra.get("deleting").and_then(|d| d.get("safeOnly")) == Some(&Value::Bool(true))))
         }) else {
             // Node's `worktreeError` with its own text and no details (branch-management.mjs).
             return Err(errors::coded_text(errors::WORKTREE_PATH_UNSAFE, "Only an unused EasyHub-managed worktree can be removed."));
         };
+        if !self.path_exists(Path::new(&record.path), cancel).await? {
+            return Err(errors::coded_text(errors::WORKTREE_PATH_UNSAFE, "Only an unused EasyHub-managed worktree can be removed."));
+        }
         let mut users: Vec<String> = Vec::new();
         for id in record.owner_session_id.iter().chain(record.shared_session_ids.iter()) {
             if retained_session_ids.contains(id) && !users.contains(id) {
@@ -613,7 +613,10 @@ impl Worktrees {
         let project = &facts.project_path;
         if let Some(source_path) = &state.path {
             let source = Path::new(source_path);
-            let operation = self.scm().open(source, cancel).await.ok().and_then(|r| crate::repo::operation_in_progress(&r.identity.git_dir));
+            let operation = match self.scm().open(source, cancel).await {
+                Ok(r) => crate::repo::operation_in_progress_on_lane(self.scm().lane, cancel, r.identity.git_dir).await?,
+                Err(_) => None,
+            };
             let dirty = match record {
                 Some(record) => self.dirty_paths(record, cancel).await?,
                 None => self.scm().uncommitted_paths(cancel, source).await?,

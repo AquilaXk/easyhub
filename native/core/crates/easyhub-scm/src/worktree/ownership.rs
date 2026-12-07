@@ -6,11 +6,11 @@
 //! Leases live at `<root>/.owners/<id>.json`, outside the checkout, so they never show up as
 //! untracked files in it.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -18,9 +18,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::errors;
-use crate::worktree::housekeeping::repo_cwd;
 use crate::worktree::manager::Worktrees;
 use crate::worktree::manager::entry_json;
 use crate::worktree::names::managed_root;
@@ -100,8 +99,8 @@ pub(crate) fn lease_path(data_dir: &Path, record: &WorktreeRecord) -> PathBuf {
     managed_root(data_dir, Path::new(&record.repo_common_dir)).join(".owners").join(format!("{}.json", record.id))
 }
 
-fn read_lease_file(path: &Path, record_id: &str) -> Result<Option<Lease>, ScmFailure> {
-    let bytes = match std::fs::read(path) {
+fn read_lease_file<P: ReadProof>(proof: &P, path: &Path, record_id: &str) -> Result<Option<Lease>, ScmFailure> {
+    let bytes = match easyhub_fsio::read(proof, path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -119,12 +118,12 @@ fn read_lease_file(path: &Path, record_id: &str) -> Result<Option<Lease>, ScmFai
     Ok(Some(lease))
 }
 
-fn write_lease_file(path: &Path, lease: &Lease) -> Result<(), ScmFailure> {
+fn write_lease_file<P: WriteProof>(proof: &P, path: &Path, lease: &Lease) -> Result<(), ScmFailure> {
     let dir = path.parent().ok_or_else(|| ScmFailure::invalid("path", "a file path"))?;
-    std::fs::create_dir_all(dir)?;
+    easyhub_fsio::create_dir_all(proof, dir)?;
     let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    std::fs::write(&temp, serde_json::to_vec(lease).map_err(|e| ScmFailure::git(e.to_string()))?)?;
-    std::fs::rename(&temp, path)?;
+    easyhub_fsio::write(proof, &temp, serde_json::to_vec(lease).map_err(|e| ScmFailure::git(e.to_string()))?)?;
+    easyhub_fsio::rename(proof, &temp, path)?;
     Ok(())
 }
 
@@ -140,12 +139,7 @@ mod tests {
     fn a_pid_is_alive_when_it_is_ours_or_unknown_and_dead_when_proven() {
         assert!(pid_alive_or_unknown(Some(std::process::id())));
         assert!(pid_alive_or_unknown(None));
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-            .args(if cfg!(windows) { vec!["/c", "exit"] } else { vec![] })
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
+        let pid = easyhub_testkit::dead_pid();
         assert!(!pid_alive_or_unknown(Some(pid)));
     }
 
@@ -154,10 +148,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".owners").join("w.json");
         let lease = Lease { owner: Owner { session_id: "s".into(), runtime_token: "t".into(), pid: Some(7) }, entry_id: "w".into(), claimed_at: Some(1) };
-        write_lease_file(&path, &lease).unwrap();
-        assert_eq!(read_lease_file(&path, "w").unwrap(), Some(lease));
-        std::fs::write(&path, b"{ nope").unwrap();
-        assert_eq!(read_lease_file(&path, "w").unwrap(), None);
+        write_lease_file(&easyhub_fsio::Unlaned, &path, &lease).unwrap();
+        assert_eq!(read_lease_file(&easyhub_fsio::Unlaned, &path, "w").unwrap(), Some(lease));
+        easyhub_testkit::write(&path, b"{ nope");
+        assert_eq!(read_lease_file(&easyhub_fsio::Unlaned, &path, "w").unwrap(), None);
     }
 }
 
@@ -168,7 +162,7 @@ impl Worktrees {
     pub async fn read_owner_lease(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Option<Lease>, ScmFailure> {
         let path = lease_path(self.data_dir(), record);
         let id = record.id.clone();
-        on_lane(self.scm().lane, cancel, move || read_lease_file(&path, &id)).await?
+        in_lane(self.scm().lane, cancel, move |lane| read_lease_file(lane, &path, &id)).await?
     }
 
     /// Binds the runtime `owner` to the worktree: writes the lease file.
@@ -176,7 +170,7 @@ impl Worktrees {
         owner.validate()?;
         let lease = Lease { owner: owner.clone(), entry_id: record.id.clone(), claimed_at: Some(now_ms()) };
         let (path, written) = (lease_path(self.data_dir(), record), lease.clone());
-        on_lane(self.scm().lane, cancel, move || write_lease_file(&path, &written)).await??;
+        in_lane(self.scm().lane, cancel, move |lane| write_lease_file(lane, &path, &written)).await??;
         Ok(lease)
     }
 
@@ -196,7 +190,8 @@ impl Worktrees {
     pub async fn claim_owner(&self, entry_id: &str, owner: Owner, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
         owner.validate()?;
         let found = self.record(cancel, entry_id).await?.ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
-        let repo = self.scm().open(&repo_cwd(&found), cancel).await?;
+        let cwd = self.repo_cwd_of(&found, cancel).await?;
+        let repo = self.scm().open(&cwd, cancel).await?;
         let _lock = repo.lock_repository().await?;
         let mut current =
             self.record(cancel, entry_id).await?.filter(|r| r.state == "ready").ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
@@ -238,7 +233,7 @@ impl Worktrees {
         let previous = self.read_owner_lease(&current, cancel).await?;
         let path = lease_path(self.data_dir(), &current);
         let written = lease.clone();
-        on_lane(self.scm().lane, cancel, move || write_lease_file(&path, &written)).await??;
+        in_lane(self.scm().lane, cancel, move |lane| write_lease_file(lane, &path, &written)).await??;
         let replaced = previous.filter(|p| !same_owner(&Some(p.owner.clone()), &owner));
         Ok(json!({ "entry": entry_json(&current), "lease": lease, "replaced": replaced }))
     }
@@ -248,12 +243,13 @@ impl Worktrees {
         let holding: Vec<WorktreeRecord> =
             self.all_records(cancel).await?.into_iter().filter(|r| r.shared_session_ids.iter().any(|id| id == session_id)).collect();
         for found in holding {
-            let repo = self.scm().open(&repo_cwd(&found), cancel).await?;
+            let cwd = self.repo_cwd_of(&found, cancel).await?;
+            let repo = self.scm().open(&cwd, cancel).await?;
             let _lock = repo.lock_repository().await?;
             let Some(mut current) = self.record(cancel, &found.id).await? else { continue };
             current.shared_session_ids.retain(|id| id != session_id);
             let mut leases = shared_leases(&current);
-            leases.remove(session_id);
+            leases.shift_remove(session_id);
             current.extra.insert("sharedLeases".into(), Value::Object(leases));
             self.put_record(cancel, current).await?;
         }
@@ -267,7 +263,8 @@ impl Worktrees {
         let Some(found) = self.record(cancel, entry_id).await? else {
             return Ok(json!({ "released": false }));
         };
-        let repo = self.scm().open(&repo_cwd(&found), cancel).await?;
+        let cwd = self.repo_cwd_of(&found, cancel).await?;
+        let repo = self.scm().open(&cwd, cancel).await?;
         let _lock = repo.lock_repository().await?;
         let Some(mut current) = self.record(cancel, entry_id).await? else {
             return Ok(json!({ "released": false }));
@@ -275,7 +272,7 @@ impl Worktrees {
         let mut leases = shared_leases(&current);
         let shared = leases.get(&owner.session_id).and_then(|v| serde_json::from_value::<Lease>(v.clone()).ok()).map(|l| l.owner);
         if same_owner(&shared, &owner) {
-            leases.remove(&owner.session_id);
+            leases.shift_remove(&owner.session_id);
             current.extra.insert("sharedLeases".into(), Value::Object(leases));
             if forget_reference {
                 current.shared_session_ids.retain(|id| *id != owner.session_id);
@@ -288,8 +285,8 @@ impl Worktrees {
             return Ok(json!({ "released": false }));
         }
         let path = lease_path(self.data_dir(), &current);
-        on_lane(self.scm().lane, cancel, move || {
-            std::fs::remove_file(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        in_lane(self.scm().lane, cancel, move |lane| {
+            easyhub_fsio::remove_file(lane, path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
         })
         .await??;
         Ok(json!({ "released": true }))

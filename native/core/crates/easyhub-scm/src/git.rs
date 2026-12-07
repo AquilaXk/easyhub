@@ -2,8 +2,6 @@
 //! scrubbing of its diagnostics, and the four ways the engine reads an answer (stdout, exit
 //! code kept, stdin supplied, NUL records).
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +17,6 @@ use crate::exec::Exec;
 use crate::exec::ExecOutput;
 use crate::exec::ExecSpec;
 use crate::git_launch;
-use crate::repo::on_lane;
 
 /// Read-only git children that back UI reads are cut off here: such a read is shared by every
 /// caller that asks meanwhile, so one wedged child would hold them all. Writes are unbounded.
@@ -128,7 +125,7 @@ pub async fn start_git(exec: &Exec, lane: MaintenanceIo, spec: ExecSpec, cancel:
     let (outcome, program) = launch_once(exec, lane, spec.clone(), cancel).await;
     // `forgetMissingGit`: only an ENOENT start, and only when the program it named is gone (a missing cwd reports ENOENT too).
     let missing = matches!(&outcome, Err(ScmFailure::Unavailable { .. } | ScmFailure::Spawn { code: "ENOENT", .. }));
-    if missing && git_launch::forget_missing(&program) {
+    if missing && crate::repo::in_lane(lane, cancel, move |lane| git_launch::forget_missing(lane, &program)).await.unwrap_or(false) {
         return launch_once(exec, lane, spec, cancel).await.0;
     }
     outcome
@@ -152,13 +149,14 @@ async fn launch_spec(lane: MaintenanceIo, mut spec: ExecSpec, cancel: &Cancellat
         let launch = match git_launch::launch_if_resolved(&base) {
             Some(launch) => launch,
             None => {
+                #[allow(clippy::disallowed_types, reason = "serializes first-time Windows PATH git resolution across awaits")]
                 static FIRST_RESOLUTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
                 // The resolution belongs to the PATH, not to a repository: every caller needs the same answer, so those that queued
                 // behind the first take it from the cache it filled instead of resolving again.
                 let _turn = FIRST_RESOLUTION.lock().await;
                 match git_launch::launch_if_resolved(&base) {
                     Some(launch) => launch,
-                    None => on_lane(lane, cancel, move || git_launch::launch_for(&base)).await?,
+                    None => crate::repo::in_lane(lane, cancel, move |lane| git_launch::launch_for(lane, &base)).await?,
                 }
             }
         };
@@ -171,13 +169,17 @@ impl Git {
         Self { exec, lane }
     }
 
+    pub(crate) fn lane(&self) -> MaintenanceIo {
+        self.lane
+    }
+
     /// Resolves the git of this process's PATH before reads are started side by side, so each of them takes its launch at once and
     /// they start in the order they were asked for (the first resolution is a file-system read that would let a later one pass).
     pub async fn prepare(&self, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         if cfg!(windows) {
             let base = child_base(&ExecSpec::new("git", Path::new(".")), git_launch::process_env());
             if git_launch::launch_if_resolved(&base).is_none() {
-                on_lane(self.lane, cancel, move || git_launch::launch_for(&base)).await?;
+                crate::repo::in_lane(self.lane, cancel, move |lane| git_launch::launch_for(lane, &base)).await?;
             }
         }
         Ok(())

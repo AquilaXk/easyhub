@@ -2,8 +2,6 @@
 //! is measured against the merge target's tip, else the base commit; commits are measured from
 //! the checkout's HEAD (detached or not), so no branch name decides it.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -11,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::manager::Worktrees;
 use crate::worktree::merge::parse_status_entries;
 use crate::worktree::registry::WorktreeRecord;
@@ -48,7 +46,7 @@ impl Worktrees {
             return Ok(0);
         };
         let path = PathBuf::from(&record.path);
-        let tip = if path.exists() {
+        let tip = if self.path_exists(&path, cancel).await? {
             let head = self.scm().git.outcome(cancel, &path, &["rev-parse", "--verify", "-q", "HEAD"], &RunOptions::read()).await?;
             if head.success() { Some(head.stdout_text().trim().to_owned()) } else { self.branch_commit(&repo_cwd(record), branch, cancel).await? }
         } else {
@@ -100,7 +98,7 @@ impl Worktrees {
     /// an include copy.
     pub async fn dirty_paths(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Vec<String>, ScmFailure> {
         let path = PathBuf::from(&record.path);
-        if !path.exists() {
+        if !self.path_exists(&path, cancel).await? {
             return Ok(Vec::new());
         }
         let status = self.scm().git.read(cancel, &path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
@@ -123,15 +121,17 @@ impl Worktrees {
         }
         let path = PathBuf::from(&record.path);
         let lane = self.scm().lane;
-        let probe = path.clone();
-        let head = on_lane(lane, cancel, move || {
-            let repo = gix::open(&probe).ok()?;
-            let top = std::fs::canonicalize(repo.workdir()?).ok()?;
-            let name = repo.head_name().ok()??;
-            Some((top, name.shorten().to_string()))
+        let (head, here) = in_lane(lane, cancel, move |lane| {
+            let here = easyhub_fsio::canonicalize(lane, &path).unwrap_or_else(|_| path.clone());
+            let head = (|| {
+                let repo = gix::open(&path).ok()?;
+                let top = easyhub_fsio::canonicalize(lane, repo.workdir()?).ok()?;
+                let name = repo.head_name().ok()??;
+                Some((top, name.shorten().to_string()))
+            })();
+            (head, here)
         })
         .await?;
-        let here = std::fs::canonicalize(&path).unwrap_or(path);
         Ok(match head {
             Some((top, branch)) if crate::locks::path_key(&top) == crate::locks::path_key(&here) => Some(branch),
             _ => record.branch.clone(),

@@ -69,29 +69,27 @@ struct Resolution {
 
 /// The nearest folder above `cwd`, itself included, whose `.git` (a folder, or a `gitdir:` file) leads to a git dir holding `HEAD`
 /// (`git-head.mjs` layoutAbove): a linked worktree's or a submodule's own dir, not the common one.
-#[allow(clippy::disallowed_methods, reason = "a stat and one tiny read per folder, called only inside the lane job or the watcher's own thread")]
-fn layout_above(cwd: &Path) -> Option<Layout> {
+fn layout_above<P: easyhub_fsio::ReadProof>(proof: &P, cwd: &Path) -> Option<Layout> {
     cwd.ancestors().find_map(|folder| {
         let dot_git = folder.join(".git");
-        let git_dir = if dot_git.is_dir() {
+        let git_dir = if easyhub_fsio::is_dir(proof, &dot_git) {
             dot_git
         } else {
-            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let text = easyhub_fsio::read_to_string(proof, &dot_git).ok()?;
             let target = text.lines().find_map(|line| line.strip_prefix("gitdir:"))?.trim();
             easyhub_workspace::pathguard::lexical(&folder.join(target))
         };
-        if !git_dir.join("HEAD").is_file() {
+        if !easyhub_fsio::is_file(proof, git_dir.join("HEAD")) {
             return None;
         }
-        let common = std::fs::read_to_string(git_dir.join("commondir")).ok().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
+        let common = easyhub_fsio::read_to_string(proof, git_dir.join("commondir")).ok().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
         let common_dir = common.map_or_else(|| git_dir.clone(), |common| easyhub_workspace::pathguard::lexical(&git_dir.join(common)));
         Some(Layout { git_dir, common_dir })
     })
 }
 
-#[allow(clippy::disallowed_methods, reason = "one tiny read, called only inside the lane job or the watcher's own thread")]
-fn read_text(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|text| text.trim().to_owned())
+fn read_text<P: easyhub_fsio::ReadProof>(proof: &P, path: &Path) -> Option<String> {
+    easyhub_fsio::read_to_string(proof, path).ok().map(|text| text.trim().to_owned())
 }
 
 /// The ref a `ref: <name>` line names.
@@ -115,10 +113,10 @@ type Head = (Option<String>, Option<String>);
 /// One read of HEAD, following its symbolic refs like git does (packed-refs never holds a symref): the branch and commit it
 /// resolves to, and every file read along the chain. `None` for a missing or half-written HEAD, so the caller keeps its last
 /// answer. A cycle or a chain over the depth limit leaves no branch.
-fn read_head(layout: &Layout) -> (Option<Head>, Vec<PathBuf>) {
+fn read_head<P: easyhub_fsio::ReadProof>(proof: &P, layout: &Layout) -> (Option<Head>, Vec<PathBuf>) {
     let head_file = layout.git_dir.join("HEAD");
     let mut files = vec![head_file.clone()];
-    let Some(text) = read_text(&head_file) else {
+    let Some(text) = read_text(proof, &head_file) else {
         return (None, files);
     };
     let Some(mut name) = symref(&text).map(str::to_owned) else {
@@ -131,7 +129,7 @@ fn read_head(layout: &Layout) -> (Option<Head>, Vec<PathBuf>) {
             break;
         }
         let file = ref_file(layout, &name);
-        let next = read_text(&file).and_then(|text| symref(&text).map(str::to_owned));
+        let next = read_text(proof, &file).and_then(|text| symref(&text).map(str::to_owned));
         files.push(file);
         let Some(next) = next else {
             resolved = Some(name);
@@ -145,12 +143,11 @@ fn read_head(layout: &Layout) -> (Option<Head>, Vec<PathBuf>) {
 
 /// Adds the watch that hears `file` change: its folder filtered to its name, or, where that folder does not exist yet, the nearest
 /// folder above that does, filtered to the name of the missing child.
-#[allow(clippy::disallowed_methods, reason = "a stat per folder, called only inside the lane job or the watcher's own thread")]
-fn watch_file(watches: &mut Watches, file: &Path) {
+fn watch_file<P: easyhub_fsio::ReadProof>(proof: &P, watches: &mut Watches, file: &Path) {
     let (Some(mut dir), Some(mut name)) = (file.parent(), file.file_name()) else {
         return;
     };
-    while !dir.is_dir() {
+    while !easyhub_fsio::is_dir(proof, dir) {
         let (Some(parent), Some(child)) = (dir.parent(), dir.file_name()) else {
             return;
         };
@@ -351,7 +348,7 @@ mod tests {
     }
 
     fn git_dir_of(cwd: &Path) -> Option<PathBuf> {
-        layout_above(cwd).map(|layout| layout.git_dir)
+        layout_above(&easyhub_fsio::Unlaned, cwd).map(|layout| layout.git_dir)
     }
 
     #[test]
@@ -366,7 +363,7 @@ mod tests {
         std::fs::write(own.join("commondir"), "../..\n").unwrap();
         std::fs::write(own.join("HEAD"), "ref: refs/heads/w\n").unwrap();
         std::fs::write(linked.path().join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
-        let found = layout_above(linked.path()).expect("the linked checkout's layout");
+        let found = layout_above(&easyhub_fsio::Unlaned, linked.path()).expect("the linked checkout's layout");
         assert_eq!(found.git_dir, easyhub_workspace::pathguard::lexical(&own));
         assert_eq!(found.common_dir, easyhub_workspace::pathguard::lexical(&main.path().join(".git")));
         // A submodule's `.git` file names its git dir under the superproject's, with no `commondir`: its own HEAD is followed,
@@ -387,19 +384,19 @@ mod tests {
     #[test]
     fn head_is_followed_through_its_symbolic_refs_like_git_does() {
         let dir = checkout("alias");
-        let layout = layout_above(dir.path()).unwrap();
+        let layout = layout_above(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let heads = dir.path().join(".git/refs/heads");
         std::fs::write(heads.join("alias"), "ref: refs/heads/main\n").unwrap();
-        let (head, files) = read_head(&layout);
+        let (head, files) = read_head(&easyhub_fsio::Unlaned, &layout);
         assert_eq!(head, Some((Some("main".to_owned()), None)), "an alias resolves to the branch it points at");
         assert_eq!(files, [dir.path().join(".git/HEAD"), heads.join("alias"), heads.join("main")]);
         // A cycle leaves no branch; a half-written HEAD leaves no answer; an object id is a detach.
         std::fs::write(heads.join("main"), "ref: refs/heads/alias\n").unwrap();
-        assert_eq!(read_head(&layout).0, Some((None, None)));
+        assert_eq!(read_head(&easyhub_fsio::Unlaned, &layout).0, Some((None, None)));
         std::fs::write(dir.path().join(".git/HEAD"), "").unwrap();
-        assert_eq!(read_head(&layout).0, None);
+        assert_eq!(read_head(&easyhub_fsio::Unlaned, &layout).0, None);
         std::fs::write(dir.path().join(".git/HEAD"), "ABCDEF0123456789ABCDEF0123456789ABCDEF01\n").unwrap();
-        assert_eq!(read_head(&layout).0, Some((None, Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()))));
+        assert_eq!(read_head(&easyhub_fsio::Unlaned, &layout).0, Some((None, Some("abcdef0123456789abcdef0123456789abcdef01".to_owned()))));
     }
 
     async fn heard(follow: &mut HeadFollow) -> bool {
@@ -604,11 +601,10 @@ mod tests {
 /// Resolves `cwd`: the checkout holding it and what it has checked out (`last` keeps the answer and watches across a half-written
 /// HEAD), or, in a folder outside any repository, the `.git` of the folder and of each ancestor (`followDotGitsAbove`), each
 /// ancestor also filtered to the name of the ancestor below it, so one that is replaced or appears later is heard through its parent.
-#[allow(clippy::disallowed_methods, reason = "a stat per ancestor, called only inside the lane job or the watcher's own thread")]
-fn resolve(cwd: &Path, last: Option<&Answer>) -> Resolution {
+fn resolve<P: easyhub_fsio::ReadProof>(proof: &P, cwd: &Path, last: Option<&Answer>) -> Resolution {
     let mut watches = Watches::new();
-    if let Some(layout) = layout_above(cwd) {
-        let (head, files) = read_head(&layout);
+    if let Some(layout) = layout_above(proof, cwd) {
+        let (head, files) = read_head(proof, &layout);
         if head.is_none()
             && let Some(last) = last.filter(|last| last.git_dir == layout.git_dir)
         {
@@ -616,20 +612,20 @@ fn resolve(cwd: &Path, last: Option<&Answer>) -> Resolution {
         }
         let (branch, commit) = head.unwrap_or_default();
         for file in files.iter().chain([&layout.git_dir]) {
-            watch_file(&mut watches, file);
+            watch_file(proof, &mut watches, file);
         }
         return Resolution { answer: Some(Answer { git_dir: layout.git_dir, branch, commit }), watches: Some(watches) };
     }
     let mut below: Option<&Path> = None;
     for folder in cwd.ancestors() {
-        if folder.is_dir() {
+        if easyhub_fsio::is_dir(proof, folder) {
             let key = easyhub_workspace::pathguard::canonical(folder).unwrap_or_else(|_| folder.to_path_buf());
             let names = watches.entry(key).or_default();
             names.insert(".git".into());
             names.extend(below.and_then(Path::file_name).map(ToOwned::to_owned));
             // A `.git` folder without HEAD is not a checkout yet: its HEAD appearing is heard.
-            if folder.join(".git").is_dir() {
-                watch_file(&mut watches, &folder.join(".git").join("HEAD"));
+            if easyhub_fsio::is_dir(proof, folder.join(".git")) {
+                watch_file(proof, &mut watches, &folder.join(".git").join("HEAD"));
             }
         }
         below = Some(folder);
@@ -644,7 +640,8 @@ impl Core {
         if inner.closed {
             return false;
         }
-        let mut resolution = resolve(&self.cwd, inner.answer.as_ref());
+        // Runs on either the watcher's dedicated OS thread or a caller's lane job.
+        let mut resolution = resolve(&easyhub_fsio::Unlaned, &self.cwd, inner.answer.as_ref());
         // Starting or releasing a watch can miss a write in between (macOS FSEvents restarts its stream on either): read once more,
         // a bounded number of times.
         for _ in 0..2 {
@@ -654,7 +651,7 @@ impl Core {
             if !self.apply(&mut inner, watches, resolution.answer.is_some()) {
                 break;
             }
-            resolution = resolve(&self.cwd, resolution.answer.as_ref());
+            resolution = resolve(&easyhub_fsio::Unlaned, &self.cwd, resolution.answer.as_ref());
         }
         let changed = lost || resolution.answer != inner.answer;
         inner.answer = resolution.answer;

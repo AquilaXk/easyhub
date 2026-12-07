@@ -257,11 +257,10 @@ pub(crate) fn run_limit(own: Option<Duration>, attempt: &Attempt) -> (Option<Dur
 }
 
 /// A work-tree file's identity as a recording's scratch repositories scripted it (see the module doc), or the real one.
-#[allow(clippy::disallowed_methods, reason = "debug builds only: a recording's scripted identity, read where the caller has just read the file's real one")]
-pub(crate) fn file_identity(path: &std::path::Path, real: (i128, i128, u64)) -> (i128, i128, u64) {
+pub(crate) fn file_identity<P: easyhub_fsio::ReadProof>(proof: &P, path: &std::path::Path, real: (i128, i128, u64)) -> (i128, i128, u64) {
     #[cfg(debug_assertions)]
     if let Some(root) = std::env::var_os("EASYHUB_SCM_DEBUG_IDENTITY_ROOT")
-        && let Ok(content) = std::fs::read(path)
+        && let Ok(content) = easyhub_fsio::read(proof, path)
     {
         let text = path.to_string_lossy().replace('/', "\\");
         let root = root.to_string_lossy().into_owned();
@@ -272,6 +271,6 @@ pub(crate) fn file_identity(path: &std::path::Path, real: (i128, i128, u64)) -> 
         }
     }
     #[cfg(not(debug_assertions))]
-    let _ = path;
+    let _ = (proof, path);
     real
 }

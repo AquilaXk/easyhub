@@ -3,8 +3,6 @@
 //! when it no longer hashes to what the caller saw, and applies only the selected runs to the
 //! index. The ids mean something only together with their `diff_id`.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -652,17 +650,24 @@ impl Repo {
 
     async fn apply_to_index(&self, diff_id: &str, patch: &str) -> Result<(), ScmFailure> {
         let directory = std::env::temp_dir().join(format!("easyhub-git-stage-{}", &digest(diff_id)[..12]));
-        std::fs::create_dir_all(&directory)?;
         let patch_path = directory.join("selected.patch");
+        let (dir_write, file_write, patch_bytes) = (directory.clone(), patch_path.clone(), patch.to_owned());
+        crate::repo::in_lane(self.scm.lane, &self.cancel, move |lane| -> std::io::Result<()> {
+            easyhub_fsio::create_dir_all(lane, &dir_write)?;
+            easyhub_fsio::write(lane, &file_write, patch_bytes)
+        })
+        .await??;
         let result = async {
-            std::fs::write(&patch_path, patch)?;
             let patch = patch_path.to_string_lossy().into_owned();
             self.run(&["apply", "--cached", "--check", "--unidiff-zero", &patch]).await?;
             self.run(&["apply", "--cached", "--unidiff-zero", &patch]).await?;
             Ok::<_, ScmFailure>(())
         }
         .await;
-        let _ = std::fs::remove_dir_all(&directory);
+        let _ = crate::repo::in_lane(self.scm.lane, &tokio_util::sync::CancellationToken::new(), move |lane| {
+            let _ = easyhub_fsio::remove_dir_all(lane, &directory);
+        })
+        .await;
         result
     }
 }

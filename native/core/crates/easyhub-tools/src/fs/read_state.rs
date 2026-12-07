@@ -180,11 +180,11 @@ enum Job {
 /// data directory, in Node's format. Calls are blocking; the state makes them only as durability
 /// lane jobs. The store also owns Node's 30-day sweep of stale scope files.
 pub trait SnapshotPersist: Send + Sync {
-    fn load(&self, scope: &str) -> Option<String>;
+    fn load(&self, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str) -> Option<String>;
     /// Every session that has a persisted file.
-    fn scopes(&self) -> Vec<String>;
+    fn scopes(&self, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> Vec<String>;
     /// `None` removes the scope's file (an empty scope leaves none behind).
-    fn save(&self, scope: &str, json: Option<&str>);
+    fn save(&self, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str, json: Option<&str>);
 }
 
 /// A store, and the durability lane its calls run on.
@@ -199,10 +199,13 @@ impl Persistence {
         Self { store, lane }
     }
 
-    async fn run<R: Send + 'static>(&self, work: impl FnOnce(&dyn SnapshotPersist) -> R + Send + 'static) -> Option<R> {
+    async fn run<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&dyn SnapshotPersist, &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> R + Send + 'static,
+    ) -> Option<R> {
         use easyhub_rt::LaneToken;
         let store = Arc::clone(&self.store);
-        let job = self.lane.submit_wait(&tokio_util::sync::CancellationToken::new(), move |_| work(store.as_ref())).await.ok()?;
+        let job = self.lane.submit_wait(&tokio_util::sync::CancellationToken::new(), move |lane| work(store.as_ref(), lane)).await.ok()?;
         job.await.ok()
     }
 }
@@ -261,9 +264,9 @@ fn next_snapshot(identity: FileVersion, meta: &SnapshotMeta, prior: Option<&Snap
     next
 }
 
-fn sweep_persisted_path(store: &dyn SnapshotPersist, path: &str) {
-    for scope in store.scopes() {
-        let Some(text) = store.load(&scope) else { continue };
+fn sweep_persisted_path(store: &dyn SnapshotPersist, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, path: &str) {
+    for scope in store.scopes(lane) {
+        let Some(text) = store.load(lane, &scope) else { continue };
         let Ok(JsonValue::Object(mut obj)) = serde_json::from_str::<JsonValue>(&text) else { continue };
         // A file persisted by an earlier build holds the key as it was spelled.
         let rows = obj.len();
@@ -272,9 +275,9 @@ fn sweep_persisted_path(store: &dyn SnapshotPersist, path: &str) {
             continue;
         }
         if obj.is_empty() {
-            store.save(&scope, None);
+            store.save(lane, &scope, None);
         } else if let Ok(json) = serde_json::to_string(&JsonValue::Object(obj)) {
-            store.save(&scope, Some(&json));
+            store.save(lane, &scope, Some(&json));
         }
     }
 }
@@ -449,14 +452,20 @@ mod tests {
     #[derive(Default)]
     struct Memory(Mutex<Vec<(String, String)>>);
 
-    impl SnapshotPersist for Memory {
-        fn load(&self, scope: &str) -> Option<String> {
+    impl Memory {
+        fn get(&self, scope: &str) -> Option<String> {
             self.0.lock().unwrap().iter().find(|(s, _)| s == scope).map(|(_, j)| j.clone())
         }
-        fn scopes(&self) -> Vec<String> {
+    }
+
+    impl SnapshotPersist for Memory {
+        fn load(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str) -> Option<String> {
+            self.get(scope)
+        }
+        fn scopes(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> Vec<String> {
             self.0.lock().unwrap().iter().map(|(s, _)| s.clone()).collect()
         }
-        fn save(&self, scope: &str, json: Option<&str>) {
+        fn save(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str, json: Option<&str>) {
             let mut files = self.0.lock().unwrap();
             files.retain(|(s, _)| s != scope);
             if let Some(json) = json {
@@ -517,13 +526,13 @@ mod tests {
     }
 
     impl SnapshotPersist for Gated {
-        fn load(&self, scope: &str) -> Option<String> {
-            self.files.load(scope)
+        fn load(&self, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str) -> Option<String> {
+            self.files.load(lane, scope)
         }
-        fn scopes(&self) -> Vec<String> {
-            self.files.scopes()
+        fn scopes(&self, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> Vec<String> {
+            self.files.scopes(lane)
         }
-        fn save(&self, scope: &str, json: Option<&str>) {
+        fn save(&self, lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str, json: Option<&str>) {
             let gate = {
                 let mut gates = self.gates.lock().unwrap();
                 gates.iter().position(|(s, _, _)| s == scope).map(|at| gates.remove(at))
@@ -532,7 +541,7 @@ mod tests {
                 arrived.notify_one();
                 let _ = wait.recv();
             }
-            self.files.save(scope, json);
+            self.files.save(lane, scope, json);
         }
     }
 
@@ -671,7 +680,7 @@ mod tests {
         easyhub_rt::time::sleep(DEBOUNCE * 4).await;
         state.settle().await;
         assert!(state.shared.lock().timers.iter().all(|(s, _)| s != "s0"), "the release cancelled the flush timer");
-        let saved = store.load("s0").expect("the released session's file survives its cancelled flush");
+        let saved = store.get("s0").expect("the released session's file survives its cancelled flush");
         assert!(saved.contains("\"/x\""));
     }
     #[tokio::test]
@@ -690,7 +699,7 @@ mod tests {
         state.forget_session("gone");
         easyhub_rt::time::sleep(DEBOUNCE * 4).await;
         state.settle().await;
-        assert!(store.load("gone").is_none());
+        assert!(store.get("gone").is_none());
         assert!(state.snapshot(Some("gone"), "/x").is_none());
     }
     /// `session-close.mjs:releaseSessionReadCaches`: a closing session's snapshots leave memory
@@ -704,16 +713,16 @@ mod tests {
         easyhub_rt::time::sleep(DEBOUNCE * 4).await;
         state.settle().await;
         assert!(state.shared.lock().scopes.iter().all(|s| s.key != "closed"), "gone from memory");
-        assert!(store.load("closed").unwrap().contains("\"/x\""), "its file is what a resume reads");
+        assert!(store.get("closed").unwrap().contains("\"/x\""), "its file is what a resume reads");
     }
     #[tokio::test]
     async fn the_exit_drain_writes_every_session_that_is_still_waiting() {
         let store = Arc::new(Memory::default());
         let state = persistent(store.clone());
         state.record(Some("a"), "/x", Some(version(1.0, 1)), SnapshotMeta::new("read"));
-        assert!(store.load("a").is_none(), "not before the debounce");
+        assert!(store.get("a").is_none(), "not before the debounce");
         state.flush_all().await;
-        assert!(store.load("a").unwrap().contains("\"/x\""));
+        assert!(store.get("a").unwrap().contains("\"/x\""));
     }
     const HELD: std::time::Duration = std::time::Duration::from_secs(10);
     /// The replay's barrier on the snapshots: a change made before it holds it until written, a change made after it, held at
@@ -757,15 +766,15 @@ mod tests {
         }
     }
     impl SnapshotPersist for Asking {
-        fn load(&self, scope: &str) -> Option<String> {
+        fn load(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str) -> Option<String> {
             self.ask();
             self.files.lock().unwrap().iter().find(|(s, _)| s == scope).map(|(_, j)| j.clone())
         }
-        fn scopes(&self) -> Vec<String> {
+        fn scopes(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>) -> Vec<String> {
             self.ask();
             self.files.lock().unwrap().iter().map(|(s, _)| s.clone()).collect()
         }
-        fn save(&self, scope: &str, json: Option<&str>) {
+        fn save(&self, _lane: &easyhub_rt::InLane<easyhub_rt::DurabilityIo>, scope: &str, json: Option<&str>) {
             self.ask();
             let mut files = self.files.lock().unwrap();
             files.retain(|(s, _)| s != scope);
@@ -946,7 +955,7 @@ impl Shared {
             };
             match job {
                 Job::Load { scope, reply } => {
-                    let text = persist.run(move |store| store.load(&scope)).await.flatten();
+                    let text = persist.run(move |store, lane| store.load(lane, &scope)).await.flatten();
                     let _ = reply.send(text);
                 }
                 Job::Flush { scope } => {
@@ -958,18 +967,18 @@ impl Shared {
                     // A session released since the flush was asked for has its own save queued, with its changes.
                     match json {
                         Some(json) => {
-                            let ran = persist.run(move |store| store.save(&scope, json.as_deref())).await;
+                            let ran = persist.run(move |store, lane| store.save(lane, &scope, json.as_deref())).await;
                             self.report(&marks, ran);
                         }
                         None => marks.into_iter().for_each(|mark| self.marks.withdrawn(mark)),
                     }
                 }
                 Job::Save { scope, json, marks } => {
-                    let ran = persist.run(move |store| store.save(&scope, json.as_deref())).await;
+                    let ran = persist.run(move |store, lane| store.save(lane, &scope, json.as_deref())).await;
                     self.report(&marks, ran);
                 }
                 Job::Sweep { path, mark } => {
-                    let ran = persist.run(move |store| sweep_persisted_path(store, &path)).await;
+                    let ran = persist.run(move |store, lane| sweep_persisted_path(store, lane, &path)).await;
                     self.report(&[mark], ran);
                 }
             }

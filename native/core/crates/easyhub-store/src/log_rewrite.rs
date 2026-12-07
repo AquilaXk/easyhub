@@ -33,7 +33,6 @@
 //! | M2 `VACUUM FULL session_search.messages` (table, TOAST and indexes written anew from the live rows) | the new rows; the old row versions in the table files and the WAL; the scrub row | M2-M4 | the new rows (waits on the table lock while M2 runs) |
 //! | M3 `pg_switch_wal()`, `CHECKPOINT`: the segments before the new redo point are removed (`wal_recycle = off`) | the old row versions in the WAL only; the scrub row | M2-M4 (M2 again is cheap) | the new rows |
 //! | M4 the scrub row deleted | nothing of the value | nothing | the new rows |
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "log file I/O runs only in lane jobs (lane proof arguments)")]
 
 use std::collections::HashMap;
 use std::io;
@@ -41,6 +40,7 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::Unlaned;
 use easyhub_rt::InLane;
 
 use crate::blobs::BlobStore;
@@ -156,7 +156,7 @@ enum Expected {
 
 fn present(path: &Path, expected: Expected) -> Result<bool, IoError> {
     // Don't follow links: a dangling link at a rewrite path isn't an absent entry.
-    let metadata = match std::fs::symlink_metadata(path) {
+    let metadata = match easyhub_fsio::symlink_metadata(&Unlaned, path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(err(IoOp::Read, path)(e)),
@@ -286,7 +286,7 @@ fn read_log(dir: &Path) -> Result<Vec<LogFile>, RewriteError> {
     let mut out = Vec::new();
     for file_no in list_logs(dir).map_err(log_error)? {
         let path = dir.join(log_name(file_no));
-        let bytes = std::fs::read(&path).map_err(err(IoOp::Read, &path))?;
+        let bytes = easyhub_fsio::read(&Unlaned, &path).map_err(err(IoOp::Read, &path))?;
         let frames = scan_file(dir, file_no, &bytes, bytes.len() as u64)?;
         out.push(LogFile { file_no, bytes, frames });
     }
@@ -342,8 +342,8 @@ fn plan_with(
         // Only the builder needs the original frame bytes. Planning reads the ordinal prefix and lets the
         // committed-frame reader do the full read, one file at a time (including pre-group migrated logs).
         let path = dir.join(log_name(file_no));
-        let mut file = std::fs::File::open(&path).map_err(err(IoOp::Open, &path))?;
-        let size = file.metadata().map_err(err(IoOp::Read, &path))?.len();
+        let mut file = easyhub_fsio::File::open(&Unlaned, &path).map_err(err(IoOp::Open, &path))?;
+        let size = file.metadata(&Unlaned).map_err(err(IoOp::Read, &path))?.len();
         let mut prefix = [0; ORDINAL_DIGITS];
         file.read_exact(&mut prefix).map_err(err(IoOp::Read, &path))?;
         drop(file);
@@ -370,7 +370,7 @@ fn plan_with(
 fn build_with(data: &Path, session: &str, io: &dyn WriterIo, blobs: &BlobStore, hook: Hook<'_>) -> Result<(), RewriteError> {
     let root = stage_dir(data, session);
     let intent_path = root.join(INTENT_FILE);
-    let intent: Intent = serde_json::from_slice(&std::fs::read(&intent_path).map_err(err(IoOp::Read, &intent_path))?).map_err(log_error)?;
+    let intent: Intent = serde_json::from_slice(&easyhub_fsio::read(&Unlaned, &intent_path).map_err(err(IoOp::Read, &intent_path))?).map_err(log_error)?;
     let replacements: HashMap<u64, String> = intent.frames.into_iter().collect();
     let (building, new) = (root.join(BUILDING_DIR), root.join(NEW_DIR));
     remove_dir(&building)?;
@@ -463,7 +463,7 @@ fn finish_with(data: &Path, session: &str, index: IndexStep<'_>, hook: Hook<'_>)
     index().map_err(RewriteError::Index)?;
     hook(Step::DropIntent)?;
     let intent = root.join(INTENT_FILE);
-    std::fs::remove_file(&intent).map_err(err(IoOp::Remove, &intent))?;
+    easyhub_fsio::remove_file(&Unlaned, &intent).map_err(err(IoOp::Remove, &intent))?;
     fsio::sync_dir(&root)?;
     hook(Step::DropFolder)?;
     remove_dir(&root)?;
@@ -524,7 +524,7 @@ pub fn undo_move<L: WriteLane>(_lane: &InLane<L>, data: &Path, session: &str) ->
 }
 
 fn remove_dir(dir: &Path) -> Result<(), IoError> {
-    match std::fs::remove_dir_all(dir) {
+    match easyhub_fsio::remove_dir_all(&Unlaned, dir) {
         Ok(()) => fsio::sync_dir(dir.parent().expect("a rewrite part in its parent")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(err(IoOp::Remove, dir)(e)),
@@ -544,7 +544,7 @@ fn recover_with(data: &Path, io: &dyn WriterIo, blobs: &BlobStore, hook: Hook<'_
     if !present(&root, Expected::Directory)? {
         return Ok(Vec::new());
     }
-    let entries = std::fs::read_dir(&root).map_err(err(IoOp::List, &root))?;
+    let entries = easyhub_fsio::read_dir(&Unlaned, &root).map_err(err(IoOp::List, &root))?;
     let mut sessions = Vec::new();
     for entry in entries {
         let session = entry.map_err(err(IoOp::List, &root))?.file_name().to_string_lossy().into_owned();

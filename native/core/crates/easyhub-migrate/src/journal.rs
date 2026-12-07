@@ -3,20 +3,14 @@
 //! frame, then appended one synced frame per transition (the append barrier). Reopening
 //! drops a torn tail (an append that was never acknowledged) and refuses damage.
 
-// The migration is a sanctioned blocking-I/O home (RL §13): it runs once, before the
-// runtime, on its own thread.
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "one-time migration: the journal's append handle and torn-tail truncation on the migration thread"
-)]
-
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+
+use easyhub_fsio::File;
+use easyhub_fsio::OpenOptions;
+use easyhub_fsio::Unlaned;
 
 use easyhub_store::fsio;
 use easyhub_store::schema::bounded::Digest;
@@ -116,8 +110,8 @@ impl Journal {
             ScanEnd::Clean => {}
             ScanEnd::Torn { offset } => {
                 durable::step(durable::Step::Truncate, path, &[]);
-                let file = OpenOptions::new().write(true).open(path).map_err(|e| Blocked::io("open", path, e))?;
-                file.set_len(offset).map_err(|e| Blocked::io("truncate", path, e))?;
+                let file = OpenOptions::new().write(true).open(&Unlaned, path).map_err(|e| Blocked::io("open", path, e))?;
+                file.set_len(&Unlaned, offset).map_err(|e| Blocked::io("truncate", path, e))?;
                 fsio::flush(&file).map_err(|e| Blocked::io("sync", path, e))?;
             }
             ScanEnd::Corrupt { offset, cause, .. } => {
@@ -126,7 +120,7 @@ impl Journal {
         }
         let mut journal = Self {
             path: path.to_path_buf(),
-            file: OpenOptions::new().append(true).open(path).map_err(|e| Blocked::io("open", path, e))?,
+            file: OpenOptions::new().append(true).open(&Unlaned, path).map_err(|e| Blocked::io("open", path, e))?,
             next_ordinal: 0,
             items: manifest.items.iter().map(|i| (i.key.as_str().to_string(), ItemProgress::planned())).collect(),
             verified_all: false,
@@ -360,7 +354,7 @@ mod tests {
         let plan = PlanEntry { manifest_sha256: Text::try_from("0".repeat(64).as_str()).unwrap(), items: 2 };
         let mut journal = Journal::create(&path, plan, &manifest).unwrap();
         let quarantined = |key: &str| JournalRecord::Quarantined(QuarantinedEntry { key: ItemKey::try_from(key).unwrap(), code: QuarantineCode::ParseError });
-        let writable = std::mem::replace(&mut journal.file, std::fs::File::open(&path).unwrap());
+        let writable = std::mem::replace(&mut journal.file, easyhub_fsio::File::open(&Unlaned, &path).unwrap());
         assert!(journal.append(quarantined("session/a")).is_err(), "a read-only handle refuses the write");
         journal.file = writable;
         let refused = journal.append(quarantined("session/b")).unwrap_err();

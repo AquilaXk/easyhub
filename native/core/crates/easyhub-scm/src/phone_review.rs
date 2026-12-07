@@ -5,8 +5,6 @@
 //! The commands, their order and the caches that decide whether one runs are Node's: nothing here writes an object into the
 //! repository, and which command a call starts depends on what an earlier call left in these caches.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -30,7 +28,7 @@ use crate::inspect::status::cache_key;
 use crate::inspect::status::cached_git_root;
 use crate::inspect::status::untracked_lines;
 use crate::inspect::status::worktree_revision;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 
 /// Untracked files a review lists; the rest are only counted.
 const REVIEW_UNTRACKED_LIMIT: usize = 256;
@@ -369,9 +367,9 @@ async fn refresh_untracked(
         let entry = match prior.and_then(|cache| cache.get(path)) {
             Some(known) if known.revision == revision && is_fresh(now, path, known.checked_at) => known.clone(),
             _ => {
-                let counted = on_lane(lane, cancel, {
+                let counted = in_lane(lane, cancel, {
                     let (root, path) = (root.to_owned(), path.clone());
-                    move || untracked_lines(Path::new(&root), &path)
+                    move |lane| untracked_lines(lane, Path::new(&root), &path)
                 })
                 .await?;
                 UntrackedEntry { revision, additions: counted, checked_at: now }
@@ -421,14 +419,14 @@ pub async fn git_review(git: &Git, lane: MaintenanceIo, cancel: &CancellationTok
     let tracked_paths: Vec<String> = candidates.keys().cloned().collect();
     let untracked_paths = status.untracked.clone();
     let all_paths: Vec<String> = tracked_paths.iter().chain(&untracked_paths).cloned().collect();
-    let revisions: HashMap<String, String> = on_lane(lane, cancel, {
+    let revisions: HashMap<String, String> = in_lane(lane, cancel, {
         let root = root.clone();
         let all_paths = all_paths.clone();
-        move || {
+        move |lane| {
             all_paths
                 .into_iter()
                 .map(|path| {
-                    let revision = worktree_revision(Path::new(&root), &path);
+                    let revision = worktree_revision(lane, Path::new(&root), &path);
                     (path, revision)
                 })
                 .collect()
@@ -478,7 +476,8 @@ pub async fn git_review_diff(git: &Git, cancel: &CancellationToken, cwd: &Path, 
     let root = cached_git_root(git, cancel, cwd).await?;
     let root_path = Path::new(&root);
     if untracked {
-        return Ok(untracked_patch(root_path, path));
+        let (root_buf, path) = (root_path.to_path_buf(), path.to_owned());
+        return in_lane(git.lane(), cancel, move |lane| untracked_patch(lane, &root_buf, &path)).await;
     }
     let (_, reference) = resolve_review_ref(git, cancel, root_path, source).await?;
     let mut args = vec!["--no-optional-locks", "diff"];
@@ -616,7 +615,23 @@ pub async fn git_review_diffs(git: &Git, cancel: &CancellationToken, cwd: &Path,
             Err(other) => return Err(other),
         }
     };
-    Ok(assemble_batch(plan, tracked_read, |path| untracked_patch(root_path, path)))
+    let mut untracked_patches: HashMap<String, String> = if plan.untracked.is_empty() {
+        HashMap::new()
+    } else {
+        let root_buf = root_path.to_path_buf();
+        let untracked_paths = plan.untracked.clone();
+        in_lane(git.lane(), cancel, move |lane| {
+            untracked_paths
+                .into_iter()
+                .map(|path| {
+                    let patch = untracked_patch(lane, &root_buf, &path);
+                    (path, patch)
+                })
+                .collect()
+        })
+        .await?
+    };
+    Ok(assemble_batch(plan, tracked_read, |path| untracked_patches.remove(path).unwrap_or_default()))
 }
 
 #[cfg(test)]

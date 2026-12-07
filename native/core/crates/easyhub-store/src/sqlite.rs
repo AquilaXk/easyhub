@@ -268,9 +268,8 @@ fn runtime_ddl() -> String {
 pub const INDEX_FILE: &str = "index/store.sqlite";
 
 /// The index at `path` opened for an in-place upgrade; `None` when there is no file or it is not an index of `version`.
-#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job of the index open")]
-fn open_at_version(path: &Path, version: i32) -> Result<Option<Connection>, DbError> {
-    if !path.exists() {
+fn open_at_version(lane: &InLane<MaintenanceIo>, path: &Path, version: i32) -> Result<Option<Connection>, DbError> {
+    if !easyhub_fsio::exists(lane, path).unwrap_or(false) {
         return Ok(None);
     }
     let conn = open_connection(path)?;
@@ -296,9 +295,8 @@ fn listed_model_parameters(summary: &serde_json::Value) -> Option<serde_json::Va
 /// the start's repairs write it from its log. A dirty row is left to its repair, which writes the member; a row with no log
 /// under `data` (a pending row of the migration, which its adoption writes whole) keeps its members as they are. `Ok(false)`:
 /// the file is not an index of version 18, and is left as it is.
-#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job of the index open")]
-fn upgrade_from_18(data: &Path, path: &Path) -> Result<bool, DbError> {
-    let Some(mut conn) = open_at_version(path, 18)? else { return Ok(false) };
+fn upgrade_from_18(lane: &InLane<MaintenanceIo>, data: &Path, path: &Path) -> Result<bool, DbError> {
+    let Some(mut conn) = open_at_version(lane, path, 18)? else { return Ok(false) };
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     {
         let rows: Vec<(String, Option<String>, String)> = tx
@@ -315,7 +313,7 @@ fn upgrade_from_18(data: &Path, path: &Path) -> Result<bool, DbError> {
                     members.insert("modelParameters".to_owned(), parameters);
                     set.execute(params![id, serde_json::Value::Object(members).to_string()])?;
                 }
-                _ if data.join("sessions").join(&id).is_dir() => drop(repair.execute([id])?),
+                _ if easyhub_fsio::is_dir(lane, data.join("sessions").join(&id)) => drop(repair.execute([id])?),
                 _ => {}
             }
         }
@@ -331,8 +329,8 @@ const HISTORY_TURN_INDEX: &str = "CREATE INDEX IF NOT EXISTS history_turn ON his
 
 /// Brings an index of version 19 to 20 in place, in one transaction: `history` gains its `history_turn` index, built from
 /// the rows it holds (one pass over the table). `Ok(false)`: the file is not an index of version 19, and is left as it is.
-fn upgrade_from_19(path: &Path) -> Result<bool, DbError> {
-    let Some(mut conn) = open_at_version(path, 19)? else { return Ok(false) };
+fn upgrade_from_19(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<bool, DbError> {
+    let Some(mut conn) = open_at_version(lane, path, 19)? else { return Ok(false) };
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(HISTORY_TURN_INDEX)?;
     tx.pragma_update(None, "user_version", 20)?;
@@ -348,8 +346,8 @@ const VERSION_21_COLUMNS: [(&str, &str, &str); 2] =
 /// columns of [`VERSION_21_COLUMNS`] at their defaults, which is what their logs say (a build that wrote an index of
 /// 20 reads no log holding a turn's end form), and `compactions` its `cid` index. A
 /// column that is there already is left. `Ok(false)`: the file is not an index of version 20, and is left as it is.
-fn upgrade_from_20(path: &Path) -> Result<bool, DbError> {
-    let Some(mut conn) = open_at_version(path, 20)? else { return Ok(false) };
+fn upgrade_from_20(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<bool, DbError> {
+    let Some(mut conn) = open_at_version(lane, path, 20)? else { return Ok(false) };
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for (table, column, declaration) in VERSION_21_COLUMNS {
         let held: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column], |r| r.get(0))?;
@@ -440,9 +438,8 @@ impl RebuildProgress {
 /// project them from their logs behind the serving core, those of `first` (all of them when `None`) before the rest. The old
 /// file is marked unusable in itself, then its WAL and shared memory go, so they never pair with the new file; a crash
 /// before the publish leaves a file that fails its open and is made anew again.
-#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job (lane proof argument)")]
 fn fresh_index(
-    _lane: &InLane<MaintenanceIo>,
+    lane: &InLane<MaintenanceIo>,
     data: &Path,
     path: &Path,
     sessions: &[String],
@@ -451,7 +448,7 @@ fn fresh_index(
     let failed = |e: String| DbError::Write(format!("index rebuild: {e}"));
     let dir = path.parent().expect("index file in a directory");
     crate::fsio::create_dir_durable(dir).map_err(|e| failed(e.to_string()))?;
-    crate::fsio::sweep_tmp_unlaned(dir).map_err(|e| failed(e.to_string()))?;
+    crate::fsio::sweep_tmp(lane, dir).map_err(|e| failed(e.to_string()))?;
     let staged = crate::fsio::tmp_path(path);
     {
         let mut conn = open_writer(&staged, Some(&runtime_ddl())).map_err(|e| failed(e.to_string()))?;
@@ -459,7 +456,7 @@ fn fresh_index(
         {
             let mut owe = tx.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)").map_err(|e| failed(e.to_string()))?;
             for session in sessions {
-                let mut written = last_written_ms(&data.join("sessions").join(session));
+                let mut written = last_written_ms(lane, &data.join("sessions").join(session));
                 if first.is_none_or(|first| first.contains(session)) {
                     written += REBUILD_FIRST;
                 }
@@ -470,11 +467,11 @@ fn fresh_index(
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(|e| failed(e.to_string()))?;
         conn.pragma_update(None, "journal_mode", "DELETE").map_err(|e| failed(e.to_string()))?;
     }
-    let whole = std::fs::OpenOptions::new().read(true).write(true).open(&staged).map_err(|e| failed(e.to_string()))?;
+    let whole = easyhub_fsio::OpenOptions::new().read(true).write(true).open(lane, &staged).map_err(|e| failed(e.to_string()))?;
     crate::fsio::sync_file(&whole, &staged).map_err(|e| failed(e.to_string()))?;
     drop(whole);
     // Until the publish the old main file must not open as a clean index without its WAL: it is marked unusable first.
-    if path.exists() {
+    if easyhub_fsio::exists(lane, path).unwrap_or(false) {
         match Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|old| {
             // Out of WAL mode first: the mark lands in the main file, not in the WAL removed next.
             old.pragma_update(None, "journal_mode", "DELETE")?;
@@ -488,7 +485,7 @@ fn fresh_index(
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = path.as_os_str().to_owned();
         side.push(suffix);
-        match std::fs::remove_file(&side) {
+        match easyhub_fsio::remove_file(lane, &side) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e.to_string())),
             _ => {}
         }
@@ -550,13 +547,12 @@ fn worker_order(c: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 /// When the session's log was last written (its newest log file's modification, ms since the epoch); 0 when unreadable.
-#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job of the index open")]
-fn last_written_ms(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+fn last_written_ms(lane: &InLane<MaintenanceIo>, dir: &Path) -> u64 {
+    let Ok(entries) = easyhub_fsio::read_dir(lane, dir) else { return 0 };
     entries
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("log."))
-        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .filter_map(|entry| entry.metadata(lane).ok()?.modified().ok())
         .filter_map(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|at| at.as_millis() as u64)
         .max()
@@ -756,8 +752,7 @@ const PURGE_TABLES: [(&str, &str); 19] = [
 
 /// The folder of a deleted session, gone: the first log file first, so a rebuild never
 /// indexes a half-removed folder. Already-removed parts are skipped.
-#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job (lane proof argument)")]
-fn remove_session_dir(_lane: &InLane<MaintenanceIo>, dir: &Path) -> Result<(), DbError> {
+fn remove_session_dir(lane: &InLane<MaintenanceIo>, dir: &Path) -> Result<(), DbError> {
     use crate::fsio::IoOp;
     let _writing = crate::log_epoch::writing_dir(dir);
     let gone = |r: std::io::Result<()>, op: IoOp, path: &Path| match r {
@@ -765,20 +760,19 @@ fn remove_session_dir(_lane: &InLane<MaintenanceIo>, dir: &Path) -> Result<(), D
         _ => Ok(()),
     };
     let first = dir.join(crate::log::log_name(0));
-    gone(std::fs::remove_file(&first), IoOp::Remove, &first)?;
-    if dir.is_dir() {
+    gone(easyhub_fsio::remove_file(lane, &first), IoOp::Remove, &first)?;
+    if easyhub_fsio::is_dir(lane, dir) {
         crate::fsio::sync_dir(dir).map_err(|e| DbError::Write(e.to_string()))?;
     }
-    gone(std::fs::remove_dir_all(dir), IoOp::Remove, dir)?;
+    gone(easyhub_fsio::remove_dir_all(lane, dir), IoOp::Remove, dir)?;
     let parent = dir.parent().expect("session folder in `sessions`");
     crate::fsio::sync_dir(parent).map_err(|e| DbError::Write(e.to_string()))
 }
 
 /// Removes folders without a first log. Only a rebuild needs the ids of the complete folders;
 /// gather those during this same walk rather than repeating the directory and log-file probes.
-#[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job (lane proof argument)")]
 fn scan_session_dirs(lane: &InLane<MaintenanceIo>, sessions: &Path, rebuilding: bool) -> Result<(Vec<String>, Vec<String>), DbError> {
-    let entries = match std::fs::read_dir(sessions) {
+    let entries = match easyhub_fsio::read_dir(lane, sessions) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(DbError::Write(format!("{}: {e}", sessions.display()))),
@@ -790,11 +784,11 @@ fn scan_session_dirs(lane: &InLane<MaintenanceIo>, sessions: &Path, rebuilding: 
         let entry = entry.map_err(|e| DbError::Write(format!("{}: {e}", sessions.display())))?;
         let Ok(name) = entry.file_name().into_string() else { continue };
         let dir = entry.path();
-        if dir.join(&first_log).is_file() {
+        if easyhub_fsio::is_file(lane, dir.join(&first_log)) {
             if rebuilding {
                 complete.push(name);
             }
-        } else if dir.is_dir() {
+        } else if easyhub_fsio::is_dir(lane, &dir) {
             incomplete.push(name);
         }
     }
@@ -2362,20 +2356,19 @@ impl Writer {
         }
     }
 
-    #[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job (lane proof argument)")]
     fn boot(lane: &InLane<MaintenanceIo>, data: &Path, path: &Path, steps: &mut Vec<(&'static str, Instant)>) -> Result<Writer, DbError> {
         let blobs = crate::blobs::BlobStore::new(data);
         let rewritten = crate::log_rewrite::recover(lane, data, &crate::log::OsIo, &blobs).map_err(|e| DbError::Write(e.to_string()))?;
         steps.push(("rewrites-recovered", Instant::now()));
         // An index the upgrade cannot read or write is the rebuild's, as any other it cannot open.
         // Each step in turn: an index of version 18 takes them all.
-        let steps_taken = upgrade_from_18(data, path).and_then(|from_18| Ok(upgrade_from_19(path)? || from_18));
-        match steps_taken.and_then(|earlier| Ok(upgrade_from_20(path)? || earlier)) {
+        let steps_taken = upgrade_from_18(lane, data, path).and_then(|from_18| Ok(upgrade_from_19(lane, path)? || from_18));
+        match steps_taken.and_then(|earlier| Ok(upgrade_from_20(lane, path)? || earlier)) {
             Ok(true) => steps.push(("upgraded-in-place", Instant::now())),
             Ok(false) => {}
             Err(_) => steps.push(("in-place-upgrade-refused", Instant::now())),
         }
-        let existing = match path.exists().then(|| Writer::start(path)) {
+        let existing = match easyhub_fsio::exists(lane, path).unwrap_or(false).then(|| Writer::start(path)) {
             Some(Ok(writer)) => Some(writer),
             Some(Err(e)) if !needs_rebuild(&e) => return Err(e),
             _ => None,
@@ -3480,7 +3473,6 @@ impl SqliteStore {
     /// behind the serving core by the repairs, most recently written session first, on several threads. Until a session's
     /// repair ends, an access that names it waits for that repair (asked for ahead of the rest), a listing does not hold it,
     /// and a reader that decides from every row waits for them all ([`Self::reconciled`]). What is owed outlives a stop.
-    #[allow(clippy::disallowed_methods, reason = "runs on the maintenance lane job (lane proof argument)")]
     pub fn open_reporting(
         lane: &InLane<MaintenanceIo>,
         thread: SqliteWriterThread,
@@ -4754,7 +4746,6 @@ impl ProjectTo for Handoff {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "blocking by contract: the caller is a maintenance lane job or the migration's own thread")]
 fn project_sessions(
     conn: &mut Connection,
     data: &Path,
@@ -5075,16 +5066,15 @@ impl SqliteStore {
 
     /// The sessions still listed by a pending row that have no log under `<data>/sessions`: listed, and not there. What
     /// its caller withdraws: the complete set, read once every session owed its rows is ready, or an error and nothing.
-    #[allow(clippy::disallowed_methods, reason = "runs on the read lane job (lane proof argument)")]
     pub async fn pending_sessions(&self, data: &Path) -> Result<Vec<String>, DbError> {
         let sessions = data.join("sessions");
         Ok(self
             .shared
             .gate
-            .read_exact_in_lane(Need::All, move |_, c| {
+            .read_exact_in_lane(Need::All, move |lane, c| {
                 let mut stmt = c.prepare_cached("SELECT id FROM sessions WHERE log_id = ?1 AND deleted = 0")?;
                 let listed: Vec<String> = stmt.query_map([PENDING_LOG_ID], |r| r.get(0))?.collect::<Result<_, _>>()?;
-                Ok(listed.into_iter().filter(|id| !sessions.join(id).join(crate::log::log_name(0)).is_file()).collect())
+                Ok(listed.into_iter().filter(|id| !easyhub_fsio::is_file(lane, sessions.join(id).join(crate::log::log_name(0)))).collect())
             })
             .await?)
     }
@@ -5097,7 +5087,6 @@ impl SqliteStore {
     /// replaces it. A process that ends in between leaves the row to be taken in again, from its cursor.
     ///
     /// Blocks the calling thread on the log's reads and the writer's answers: it must be no runtime's thread.
-    #[allow(clippy::disallowed_methods, reason = "blocking by contract: the caller is the migration's own thread")]
     pub fn adopt(&self, data: &Path, session: &str) -> Result<(), DbError> {
         let held: Option<String> =
             self.with_of(&[session], |c| Ok(c.prepare_cached("SELECT log_id FROM sessions WHERE id = ?1")?.query_row([session], |r| r.get(0)).optional()?))?;
@@ -5131,7 +5120,6 @@ impl SqliteStore {
 
 /// The rows of a rewritten session rebuilt from its log ([`SqliteStore::reproject`]): its rows purged, its hole recorded
 /// with the first of them, its log read here and replayed by the writer, then its row, with which the hole goes.
-#[allow(clippy::disallowed_methods, reason = "blocking by contract: runs inside a read lane job")]
 fn replay_rewritten(sender: &mpsc::Sender<Command>, rewrite: &Rewritten) -> Result<(), String> {
     let Rewritten { data, session, dirty } = rewrite;
     let to = ToWriter { sender, session };
@@ -5179,7 +5167,6 @@ fn repair_and_settle(repairer: &gate::Repairer, data: &Path, blobs: &crate::blob
 /// The repair of one session: its log projected from the index's cursor on, then its row, written clean; rebuilt from its
 /// first frame when its rows hold frames past the cursor. A session of the withheld set is not projected (unless
 /// `forced`: it is being released, its rewrite done). `Ok(None)`: the test seam ended it, as a process ending there.
-#[allow(clippy::disallowed_methods, reason = "blocking by contract: runs on the repairs' own thread")]
 fn repair_session(
     repairer: &gate::Repairer,
     data: &Path,
@@ -5195,7 +5182,7 @@ fn repair_session(
     let meta_held = |key: String| pool.with(|c| Ok(c.prepare_cached("SELECT 1 FROM meta WHERE key = ?1")?.exists([key])?)).map_err(|e| e.to_string());
     let holed = meta_held(hole_key(session))?;
     let owed_rebuild = !holed && meta_held(rebuild_key(session))?;
-    if !holed && !owed_rebuild && !dir.is_dir() {
+    if !holed && !owed_rebuild && !easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, &dir) {
         return Ok(Some(gate::Repaired::Done));
     }
     #[cfg(test)]
@@ -5203,7 +5190,7 @@ fn repair_session(
         return Err("the test seam failed the index write".to_owned());
     }
     let to = ToWriter { sender, session };
-    if !dir.is_dir() {
+    if !easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, &dir) {
         // A session owed its rows whose folder went meanwhile: nothing is left to rebuild them from.
         to.send(RepairWork::Forget { session: session.to_owned() })?;
         return Ok(Some(gate::Repaired::Done));

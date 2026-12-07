@@ -31,7 +31,7 @@ fn ship_mode_writes_no_local_trace_but_keeps_failures() {
     let record = json!({"kind": "loop"});
     assert!(!trace.append(object(&record), 1));
     trace.append_tool_failure(&json!({"tool": "edit"}), 1);
-    trace.flush(1);
+    trace.flush(&easyhub_fsio::Unlaned, 1);
     let history = dir.path().join("history");
     assert!(!history.join("agent-trace.jsonl").exists());
     assert_eq!(fs::read_to_string(history.join("tool-failures.jsonl")).unwrap(), "{\"tool\":\"edit\"}\n");
@@ -44,11 +44,11 @@ fn explicit_path_and_disable_switches() {
     let path = explicit.to_string_lossy().into_owned();
     let trace = AgentTrace::new(&config(dir.path(), &[("EASYHUB_MODE", "ship"), ("EASYHUB_AGENT_TRACE_PATH", path.as_str())]));
     trace.append(object(&json!({"kind": "a", "ts": 1})), 1);
-    trace.flush(1);
+    trace.flush(&easyhub_fsio::Unlaned, 1);
     assert_eq!(fs::read_to_string(&explicit).unwrap(), "{\"kind\":\"a\",\"ts\":1,\"session_id\":\"no-session\",\"payload\":{}}\n");
     let off = AgentTrace::new(&config(dir.path(), &[("EASYHUB_AGENT_TRACE_PATH", path.as_str()), ("EASYHUB_AGENT_TRACE_DISABLE", "1")]));
     assert!(!off.append(object(&json!({"kind": "b"})), 1));
-    off.flush(1);
+    off.flush(&easyhub_fsio::Unlaned, 1);
     assert_eq!(fs::read_to_string(&explicit).unwrap().lines().count(), 1);
 }
 
@@ -61,11 +61,11 @@ fn due_after_one_second_or_hundred_lines_and_failed_write_warns() {
     assert!(!trace.append(object(&json!({"kind": "a"})), 1000));
     assert!(!trace.due(1999));
     assert!(trace.due(2000));
-    let warnings = trace.flush(2000);
+    let warnings = trace.flush(&easyhub_fsio::Unlaned, 2000);
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].key, "agent-trace:local-spool");
     assert!(warnings[0].message.starts_with("[agent-trace] local spool failed ("));
-    assert!(trace.flush(2001).is_empty(), "the failed chunk was dropped");
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 2001).is_empty(), "the failed chunk was dropped");
 }
 
 #[test]

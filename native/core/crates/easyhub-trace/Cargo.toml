@@ -12,6 +12,7 @@ workspace = true
 flush-probe = []
 
 [dependencies]
+easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -23,4 +24,6 @@ tempfile = { workspace = true }
 easyhub-trace = { path = ".", features = ["flush-probe"] }
 # Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
 # whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
 easyhub-js = { workspace = true, features = ["prefilter-probe"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }

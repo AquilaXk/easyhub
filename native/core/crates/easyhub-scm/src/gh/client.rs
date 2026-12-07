@@ -2,8 +2,6 @@
 //! no token ever passes through this process. Writes to one remote repository are serialized
 //! in one queue and never retried; a failed write says the remote state is unknown.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the std::fs calls here are bodies of lane jobs")]
-
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,8 +77,8 @@ fn windows_gh_present() -> bool {
         .split(';')
         .map(|dir| dir.replace('"', "").trim().to_owned())
         .filter(|dir| !dir.is_empty())
-        .any(|dir| PathBuf::from(dir).join("gh.exe").exists());
-    from_path || gh_candidates().iter().any(|path| path.exists())
+        .any(|dir| easyhub_fsio::exists(&easyhub_fsio::Unlaned, PathBuf::from(dir).join("gh.exe")).unwrap_or(false));
+    from_path || gh_candidates().iter().any(|path| easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false))
 }
 
 /// stdout of a command that must exit 0; a failure carries `gh`'s bounded diagnostic, and a
@@ -120,7 +118,10 @@ fn gh_candidates() -> Vec<PathBuf> {
 }
 
 pub fn resolve_gh_program() -> String {
-    gh_candidates().into_iter().find(|path| path.exists()).map_or_else(|| "gh".to_owned(), |path| path.to_string_lossy().into_owned())
+    gh_candidates()
+        .into_iter()
+        .find(|path| easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false))
+        .map_or_else(|| "gh".to_owned(), |path| path.to_string_lossy().into_owned())
 }
 
 pub struct ProcessGh {
@@ -644,7 +645,7 @@ impl GhClient {
         if let Some(dest) = &destination {
             // Reserve the new directory atomically; an intervening creator wins. A failed
             // clone is left in place for recovery, never removed.
-            std::fs::create_dir(dest)?;
+            easyhub_fsio::create_dir(&easyhub_fsio::Unlaned, dest)?;
         }
         dispatchable(cancel)?;
         if action == "pr.checks" {
@@ -787,7 +788,7 @@ fn clone_destination(value: &str) -> Result<PathBuf, ScmFailure> {
     if path.parent().is_none() || path_key(path) == path_key(&home) {
         return Err(contract::type_error("Cannot clone into a filesystem root or home directory."));
     }
-    match std::fs::symlink_metadata(path) {
+    match easyhub_fsio::symlink_metadata(&easyhub_fsio::Unlaned, path) {
         Ok(_) => {
             return Err(ScmFailure::Refused {
                 domain: crate::error::GIT_DOMAIN,
@@ -799,6 +800,6 @@ fn clone_destination(value: &str) -> Result<PathBuf, ScmFailure> {
         Err(error) => return Err(error.into()),
     }
     let parent = path.parent().ok_or_else(invalid)?;
-    std::fs::canonicalize(parent)?;
+    easyhub_fsio::canonicalize(&easyhub_fsio::Unlaned, parent)?;
     Ok(path.to_path_buf())
 }

@@ -128,9 +128,12 @@ impl Discovery {
 
     /// Reads the file anew; callers read it on every connection attempt because the token and the ports change per core.
     /// One read of a document under 1 KiB. The lane-job rule is for core runtime threads; a client process has no lane.
-    #[allow(clippy::disallowed_methods)]
     pub fn read(path: &Path) -> Result<Self, DiscoveryError> {
-        match std::fs::read(path) {
+        Self::read_on(&easyhub_fsio::Unlaned, path)
+    }
+
+    pub fn read_on<P: easyhub_fsio::ReadProof>(proof: &P, path: &Path) -> Result<Self, DiscoveryError> {
+        match easyhub_fsio::read(proof, path) {
             Ok(bytes) => Self::parse(&bytes, path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(DiscoveryError::Absent(path.to_path_buf())),
             Err(source) => Err(DiscoveryError::Read { path: path.to_path_buf(), source }),

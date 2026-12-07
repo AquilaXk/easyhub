@@ -6,8 +6,6 @@
 //! An *automatic* removal is never resumed blindly: what it took apart is put back and the
 //! record returns to `ready` with `removalIncomplete`, to be verified afresh.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -23,13 +21,12 @@ use tokio_util::sync::CancellationToken;
 type CheckedCheckout = (String, (Option<Value>, Vec<String>));
 
 use crate::error::ScmFailure;
-use crate::repo::on_lane;
-use crate::repo::operation_in_progress;
+use crate::repo::in_lane;
+use crate::repo::operation_in_progress_on_lane;
 use crate::worktree::activity::Grant;
 use crate::worktree::dependencies::dependency_artefacts;
 use crate::worktree::errors;
 use crate::worktree::housekeeping::remnant;
-use crate::worktree::housekeeping::repo_cwd;
 use crate::worktree::include;
 use crate::worktree::manager::Worktrees;
 use crate::worktree::manager::is_snapshot;
@@ -191,7 +188,7 @@ impl Worktrees {
 
     pub(crate) async fn remove_owner_lease(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let path = lease_path(self.data_dir(), record);
-        on_lane(self.scm().lane, cancel, move || match std::fs::remove_file(path) {
+        in_lane(self.scm().lane, cancel, move |lane| match easyhub_fsio::remove_file(lane, path) {
             Err(error) if !matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Err(ScmFailure::from(error)),
             _ => Ok(()),
         })
@@ -200,7 +197,7 @@ impl Worktrees {
 
     async fn delete_record(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let id = record.id.clone();
-        self.with_registry(cancel, move |registry| registry.delete(&id)).await?;
+        self.with_registry(cancel, move |lane, registry| registry.delete(lane, &id)).await?;
         self.sizes().forget(Path::new(&record.path));
         Ok(())
     }
@@ -208,7 +205,7 @@ impl Worktrees {
     /// The HEAD commit of a branch worktree's checkout, read while it still exists.
     pub(crate) async fn checkout_head_commit(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
         let path = PathBuf::from(&record.path);
-        if is_snapshot(record) || !path.exists() {
+        if is_snapshot(record) || !self.path_exists(&path, cancel).await? {
             return Ok(None);
         }
         let (ok, stdout, _) = self.git_try(cancel, &path, &["rev-parse", "--verify", "-q", "HEAD"]).await?;
@@ -219,7 +216,8 @@ impl Worktrees {
     /// there is no admission to hold it against). A turn or command already inside refuses.
     pub(crate) async fn hold_folder(&self, record: &WorktreeRecord) -> Result<Option<Grant>, ScmFailure> {
         let Some(activity) = self.activity() else { return Ok(None) };
-        if !Path::new(&record.path).join(".git").exists() {
+        let dot_git = Path::new(&record.path).join(".git");
+        if !in_lane(self.scm().lane, &CancellationToken::new(), move |lane| easyhub_fsio::exists(lane, &dot_git).unwrap_or(false)).await? {
             return Ok(None);
         }
         Ok(Some(activity.hold(&[PathBuf::from(&record.path)], None, false).await?))
@@ -252,24 +250,24 @@ impl Worktrees {
         self.assert_managed_path(record, cancel).await?;
         self.assert_no_unrecorded_links(record, cancel).await?;
         let links = include::ledger_of(record);
-        let stuck = on_lane(self.scm().lane, cancel, move || include::remove_include_links(&links)).await?;
+        let stuck = in_lane(self.scm().lane, cancel, move |lane| include::remove_include_links(lane, &links)).await?;
         if !stuck.is_empty() {
             return Ok(stuck.into_iter().map(|path| remnant("link", Some(&path), None)).collect());
         }
-        let (cwd, path) = (repo_cwd(record), PathBuf::from(&record.path));
-        if path.exists() {
+        let (cwd, path) = (self.repo_cwd_of(record, cancel).await?, PathBuf::from(&record.path));
+        if self.path_exists(&path, cancel).await? {
             // A built-in fsmonitor daemon holds the folder open (Windows) until stopped.
             self.git_try(cancel, &path, &["fsmonitor--daemon", "stop"]).await?;
         }
         if self.registration_for(record, cancel).await?.is_some() {
             self.git_try(cancel, &cwd, &["worktree", "unlock", &record.path]).await?;
-            if path.exists() {
+            if self.path_exists(&path, cancel).await? {
                 self.git_try(cancel, &cwd, &["worktree", "remove", "--force", &record.path]).await?;
             }
         }
-        if path.exists() {
+        if self.path_exists(&path, cancel).await? {
             let error = self.remove_tree(&path, cancel).await?;
-            if path.exists() {
+            if self.path_exists(&path, cancel).await? {
                 return Ok(vec![remnant("directory", Some(&record.path), Some(error.as_deref().unwrap_or("busy")))]);
             }
         }
@@ -280,25 +278,26 @@ impl Worktrees {
     /// Puts back what an automatic removal attempt took apart in a checkout that survived: the
     /// recorded include links and EasyHub's worktree lock. Never fails; what could not be put back.
     pub(crate) async fn undo_automatic_attempt(&self, record: &WorktreeRecord, undo: &Value, cancel: &CancellationToken) -> Vec<RemovalRemnant> {
-        if undo.is_null() || !Path::new(&record.path).exists() {
+        if undo.is_null() || !self.path_exists(Path::new(&record.path), cancel).await.unwrap_or(false) {
             return Vec::new();
         }
         let mut failures = Vec::new();
         if undo.get("links").and_then(Value::as_bool) == Some(true) {
             let links = include::ledger_of(record);
-            if let Ok(left) = on_lane(self.scm().lane, cancel, move || include::restore_include_links(&links)).await {
+            if let Ok(left) = in_lane(self.scm().lane, cancel, move |lane| include::restore_include_links(lane, &links)).await {
                 failures.extend(left.into_iter().map(|(path, error)| remnant("link", Some(&path), Some(&error))));
             }
         }
         if let Some(reason) = undo.get("lock").and_then(Value::as_str) {
             match self.registration_for(record, cancel).await {
-                Ok(Some(registration)) if registration.locked.is_none() => {
-                    match self.git_try(cancel, &repo_cwd(record), &["worktree", "lock", "--reason", reason, &record.path]).await {
+                Ok(Some(registration)) if registration.locked.is_none() => match self.repo_cwd_of(record, cancel).await {
+                    Ok(cwd) => match self.git_try(cancel, &cwd, &["worktree", "lock", "--reason", reason, &record.path]).await {
                         Ok((true, ..)) => {}
                         Ok((false, _, stderr)) => failures.push(remnant("lock", Some(&record.path), Some(first_line(&stderr)))),
                         Err(error) => failures.push(remnant("undo", Some(&record.path), Some(&error.to_string()))),
-                    }
-                }
+                    },
+                    Err(error) => failures.push(remnant("undo", Some(&record.path), Some(&error.to_string()))),
+                },
                 Err(error) => failures.push(remnant("undo", Some(&record.path), Some(&error.to_string()))),
                 _ => {}
             }
@@ -312,11 +311,15 @@ impl Worktrees {
         self.assert_recovery_stores_clear(record, cancel).await?;
         self.assert_managed_path(record, cancel).await?;
         self.assert_no_unrecorded_links(record, cancel).await?;
-        let (cwd, path) = (repo_cwd(record), PathBuf::from(&record.path));
+        let (cwd, path) = (self.repo_cwd_of(record, cancel).await?, PathBuf::from(&record.path));
         let Some(registration) = self.registration_for(record, cancel).await? else {
-            return Ok(if path.exists() { vec![remnant("directory", Some(&record.path), Some("not-registered"))] } else { Vec::new() });
+            return Ok(if self.path_exists(&path, cancel).await? {
+                vec![remnant("directory", Some(&record.path), Some("not-registered"))]
+            } else {
+                Vec::new()
+            });
         };
-        if path.exists() {
+        if self.path_exists(&path, cancel).await? {
             let lock = registration.locked.clone();
             if lock.as_deref().is_some_and(|reason| !lock_reason_is_ours(reason)) {
                 return Ok(vec![remnant("lock", Some(&record.path), Some("external-lock"))]);
@@ -327,7 +330,7 @@ impl Worktrees {
             set_deleting(record, "undo", undo.clone());
             self.put_record(cancel, record.clone()).await?;
             let links = include::ledger_of(record);
-            let unlinked = on_lane(self.scm().lane, cancel, move || include::remove_include_links(&links)).await?;
+            let unlinked = in_lane(self.scm().lane, cancel, move |lane| include::remove_include_links(lane, &links)).await?;
             if !unlinked.is_empty() {
                 let mut out: Vec<RemovalRemnant> = unlinked.into_iter().map(|path| remnant("link", Some(&path), None)).collect();
                 out.extend(self.undo_automatic_attempt(record, &undo, cancel).await);
@@ -342,7 +345,7 @@ impl Worktrees {
                 Err(error) => (false, String::new(), error.to_string()),
                 Ok(done) => done,
             };
-            if !ok || path.exists() {
+            if !ok || self.path_exists(&path, cancel).await? {
                 let reason = if !stderr.trim().is_empty() {
                     first_line(&stderr).to_owned()
                 } else if ok {
@@ -362,7 +365,7 @@ impl Worktrees {
     /// Folder-only cleanup never force-removes a checkout or user files.
     async fn remove_checkout_safely(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Vec<RemovalRemnant>, ScmFailure> {
         let registration = self.registration_for(record, cancel).await?;
-        if registration.is_none() && !Path::new(&record.path).exists() {
+        if registration.is_none() && !self.path_exists(Path::new(&record.path), cancel).await? {
             return Ok(Vec::new());
         }
         self.assert_managed_path(record, cancel).await?;
@@ -377,11 +380,11 @@ impl Worktrees {
         let links = include::ledger_of(record);
         let left = {
             let links = links.clone();
-            on_lane(self.scm().lane, cancel, move || include::remove_include_links(&links)).await?
+            in_lane(self.scm().lane, cancel, move |lane| include::remove_include_links(lane, &links)).await?
         };
         let restore = |links: Vec<include::IncludeItem>| async move {
             // A restore that never ran restored nothing: say so, rather than report no failures.
-            on_lane(self.scm().lane, cancel, move || include::restore_include_links(&links))
+            in_lane(self.scm().lane, cancel, move |lane| include::restore_include_links(lane, &links))
                 .await
                 .unwrap_or_else(|_| vec![("the linked folders".to_owned(), "the restore did not run".to_owned())])
         };
@@ -393,7 +396,7 @@ impl Worktrees {
             }
             return Err(errors::busy_text(message));
         }
-        let cwd = repo_cwd(record);
+        let cwd = self.repo_cwd_of(record, cancel).await?;
         let mut unlocked = false;
         let attempt: Result<(), ScmFailure> = async {
             if locked.as_deref() == Some(owned_lock.as_str()) {
@@ -513,7 +516,10 @@ impl Worktrees {
         Ok(match &record.branch {
             Some(_) if deleting_flag(record, "safeOnly") || deleting_flag(record, "preserveBranch") || existing == Some(true) => BranchFate::default(),
             Some(name) if existing == Some(false) => self.delete_created_branch(record, name, cancel).await?,
-            Some(name) => self.keep_branch(&repo_cwd(record), name, cancel).await?,
+            Some(name) => {
+                let cwd = self.repo_cwd_of(record, cancel).await?;
+                self.keep_branch(&cwd, name, cancel).await?
+            }
             None => BranchFate::default(),
         })
     }
@@ -525,7 +531,7 @@ impl Worktrees {
         branch_head: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<Vec<String>, ScmFailure> {
-        let cwd = repo_cwd(record);
+        let cwd = self.repo_cwd_of(record, cancel).await?;
         let head_commit = record.extra.get("deleting").and_then(|d| d.get("headCommit")).and_then(Value::as_str).map(str::to_owned);
         let mut commits: Vec<String> = head_commit.into_iter().chain(branch_head).collect();
         commits.dedup();
@@ -553,7 +559,7 @@ impl Worktrees {
     /// it, or when its changes are all in the merge reference (head-guarded). A branch checked
     /// out in any worktree stays. Unmerged work stays and is reported `preserved`.
     async fn delete_created_branch(&self, record: &WorktreeRecord, name: &str, cancel: &CancellationToken) -> Result<BranchFate, ScmFailure> {
-        let cwd = repo_cwd(record);
+        let cwd = self.repo_cwd_of(record, cancel).await?;
         let Some(head) = self.branch_commit(&cwd, name, cancel).await? else { return Ok(BranchFate::default()) };
         let holders: Vec<_> = self.list_git_worktrees(&cwd, cancel).await?.into_iter().filter(|row| row.branch.as_deref() == Some(name)).collect();
         if holders.iter().any(|row| !row.prunable) {
@@ -584,7 +590,7 @@ impl Worktrees {
     /// Keeps `commit` reachable at `refs/easyhub/recovered/<id>/<commit>`, created only where
     /// none is, so nothing is ever overwritten.
     async fn keep_commit(&self, record: &WorktreeRecord, commit: &str, cancel: &CancellationToken) -> Result<String, ScmFailure> {
-        let cwd = repo_cwd(record);
+        let cwd = self.repo_cwd_of(record, cancel).await?;
         let reference = format!("refs/easyhub/recovered/{}/{commit}", record.id);
         let message = format!("easyhub: removed worktree {}", record.id);
         let (made, _, stderr) = self.git_try(cancel, &cwd, &["update-ref", "-m", &message, &reference, commit, ""]).await?;
@@ -603,7 +609,7 @@ impl Worktrees {
         if record.extra.get("existingBranch").and_then(Value::as_bool) == Some(true) {
             return Ok(Some("pre-existing".into()));
         }
-        let cwd = repo_cwd(record);
+        let cwd = self.repo_cwd_of(record, cancel).await?;
         if self.branch_commit(&cwd, name, cancel).await?.is_none() {
             return Ok(Some("missing".into()));
         }
@@ -652,7 +658,8 @@ impl Worktrees {
                     // The slug was free when this transaction reserved it, so a branch still at
                     // the base commit is the one `worktree add -b` made; one that moved holds
                     // someone's commits and is kept.
-                    let tip = self.branch_commit(&repo_cwd(record), &branch, cancel).await?;
+                    let cwd = self.repo_cwd_of(record, cancel).await?;
+                    let tip = self.branch_commit(&cwd, &branch, cancel).await?;
                     match tip {
                         Some(tip) if Some(&tip) == record.base_commit.as_ref() => {
                             if let Some(reason) = self.delete_branch_if_free(record, &branch, cancel).await? {
@@ -696,7 +703,7 @@ impl Worktrees {
     /// A cheap fingerprint of what the cleanup's slow checks looked at: HEAD, the index file's
     /// stamp, the folder's own stamp, the branch tip and the merge target's tip.
     pub(crate) async fn checkout_token(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<String, ScmFailure> {
-        let (cwd, path) = (repo_cwd(record), PathBuf::from(&record.path));
+        let (cwd, path) = (self.repo_cwd_of(record, cancel).await?, PathBuf::from(&record.path));
         // The three reads run together (Node `checkoutToken`).
         let ((code, paths, _), tip, target) = tokio::try_join!(
             self.git_try(cancel, &path, &["rev-parse", "HEAD", "--git-path", "index"]),
@@ -718,8 +725,8 @@ impl Worktrees {
         let index = lines.next().unwrap_or("").trim().to_owned();
         let index_path = (!index.is_empty()).then(|| path.join(&index));
         let folder = path.clone();
-        let stamps = on_lane(self.scm().lane, cancel, move || {
-            let stamp = |p: &Path| match std::fs::metadata(p) {
+        let stamps = in_lane(self.scm().lane, cancel, move |lane| {
+            let stamp = |p: &Path| match easyhub_fsio::metadata(lane, p) {
                 Ok(meta) => {
                     format!("{}:{}", meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()), meta.len())
                 }
@@ -749,13 +756,13 @@ impl Worktrees {
         let roots = self.include_roots(record);
         let identity = Self::identity_path(record);
         let base = PathBuf::from(&record.path);
-        on_lane(self.scm().lane, cancel, move || {
+        in_lane(self.scm().lane, cancel, move |lane| {
             let identity_dir = identity.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
             let mut tagged: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
             let mut cache_dir = |dir: &str| {
                 *tagged.entry(dir.to_owned()).or_insert_with(|| {
                     let tag = dir.split('/').fold(base.clone(), |p, s| p.join(s)).join("CACHEDIR.TAG");
-                    std::fs::read(tag).is_ok_and(|bytes| bytes.starts_with(CACHEDIR_SIGNATURE.as_bytes()))
+                    easyhub_fsio::read(lane, tag).is_ok_and(|bytes| bytes.starts_with(CACHEDIR_SIGNATURE.as_bytes()))
                 })
             };
             let mut kept = Vec::new();
@@ -769,8 +776,9 @@ impl Worktrees {
                 }
                 if path == identity_dir {
                     let folder = path.split('/').fold(base.clone(), |p, s| p.join(s));
-                    let names: Option<Vec<String>> =
-                        std::fs::read_dir(folder).ok().map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect());
+                    let names: Option<Vec<String>> = easyhub_fsio::read_dir(lane, folder)
+                        .ok()
+                        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect());
                     if names.is_some_and(|n| n.len() == 1 && n[0] == "project.id") {
                         continue;
                     }
@@ -798,7 +806,7 @@ impl Worktrees {
         cancel: &CancellationToken,
     ) -> Result<(Vec<String>, Vec<String>, Vec<String>), ScmFailure> {
         let path = PathBuf::from(&record.path);
-        if !path.exists() {
+        if !self.path_exists(&path, cancel).await? {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         // Node runs the two reads together (`Promise.all` in `automaticKeepPaths`).
@@ -826,7 +834,7 @@ impl Worktrees {
         cancel: &CancellationToken,
     ) -> Result<Option<Value>, ScmFailure> {
         let path = PathBuf::from(&record.path);
-        if !path.exists() {
+        if !self.path_exists(&path, cancel).await? {
             return Ok(None);
         }
         let started = std::time::Instant::now();
@@ -885,7 +893,7 @@ impl Worktrees {
         }
         // As assert_removable: an operation in progress keeps the checkout.
         if let Ok(opened) = self.scm().open(Path::new(&record.path), cancel).await
-            && operation_in_progress(&opened.identity.git_dir).is_some()
+            && operation_in_progress_on_lane(self.scm().lane, cancel, opened.identity.git_dir).await?.is_some()
         {
             return Ok((Some(kept("dirty")), artefacts));
         }
@@ -924,7 +932,8 @@ impl Worktrees {
         if let Some(keep) = keep {
             return Ok(Auto::Kept(keep));
         }
-        let opened = self.scm().open(&repo_cwd(record), cancel).await?;
+        let cwd = self.repo_cwd_of(record, cancel).await?;
+        let opened = self.scm().open(&cwd, cancel).await?;
         let _lock = opened.lock_repository().await?;
         if self.record(cancel, &snapshot.id).await?.as_ref() != Some(&snapshot) {
             return Ok(Auto::Kept(kept("changed")));
@@ -1052,7 +1061,8 @@ impl Worktrees {
         cancel: &CancellationToken,
     ) -> Result<Value, ScmFailure> {
         let record = self.record(cancel, entry_id).await?.ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
-        let opened = self.scm().open(&repo_cwd(&record), cancel).await?;
+        let cwd = self.repo_cwd_of(&record, cancel).await?;
+        let opened = self.scm().open(&cwd, cancel).await?;
         let _lock = opened.lock_repository().await?;
         let mut current =
             self.record(cancel, entry_id).await?.filter(|r| !is_snapshot(r)).ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
@@ -1090,7 +1100,8 @@ impl Worktrees {
         // This read only names the repository whose lock to take (a record never changes repository); the routing is
         // decided from the locked read below.
         let Some(found) = self.record(cancel, &request.entry_id).await? else { return missing() };
-        let opened = self.scm().open(&repo_cwd(&found), cancel).await?;
+        let cwd = self.repo_cwd_of(&found, cancel).await?;
+        let opened = self.scm().open(&cwd, cancel).await?;
         let mut automatic = {
             let _lock = opened.lock_repository().await?;
             let Some(mut current) = self.record(cancel, &request.entry_id).await? else { return missing() };
@@ -1120,7 +1131,8 @@ impl Worktrees {
     /// session's mark carries no archive rule.
     pub async fn mark_disposable(&self, entry_id: &str, disposable: bool, cancel: &CancellationToken) -> Result<WorktreeRecord, ScmFailure> {
         let record = self.record(cancel, entry_id).await?.ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
-        let opened = self.scm().open(&repo_cwd(&record), cancel).await?;
+        let cwd = self.repo_cwd_of(&record, cancel).await?;
+        let opened = self.scm().open(&cwd, cancel).await?;
         let _lock = opened.lock_repository().await?;
         let mut current = self.record(cancel, entry_id).await?.ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
         current.extra.insert("disposable".into(), json!(disposable));
@@ -1145,7 +1157,8 @@ impl Worktrees {
             if is_snapshot(&record) || !record.owner_session_id.as_ref().is_some_and(|id| session_ids.contains(id)) {
                 continue;
             }
-            let opened = self.scm().open(&repo_cwd(&record), cancel).await?;
+            let cwd = self.repo_cwd_of(&record, cancel).await?;
+            let opened = self.scm().open(&cwd, cancel).await?;
             let _lock = opened.lock_repository().await?;
             let Some(mut current) = self.record(cancel, &record.id).await? else { continue };
             let still_owned = current.owner_session_id.as_ref().is_some_and(|id| session_ids.contains(id));

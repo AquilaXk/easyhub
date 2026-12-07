@@ -228,9 +228,8 @@ impl SummaryHost for ProcessSummaryHost {
 }
 
 /// The saved catalog file, `None` when it cannot be read.
-#[allow(clippy::disallowed_methods, reason = "runs on the interactive-io lane job (lane proof argument)")]
-fn read_saved(_lane: &InLane<InteractiveIo>, path: &Path) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+fn read_saved(lane: &InLane<InteractiveIo>, path: &Path) -> Option<Vec<u8>> {
+    easyhub_fsio::read(lane, path).ok()
 }
 
 /// `makeModelCache(...).loadSync({ allowStale })`: the saved record's `models`, when it is of

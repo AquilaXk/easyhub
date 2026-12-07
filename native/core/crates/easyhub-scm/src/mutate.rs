@@ -3,8 +3,6 @@
 //! destructive step (clean work tree, no operation in progress, a commit that is really one)
 //! live here once, not per front end.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 
 use easyhub_core_api::domain::repo::RepoOperation;
@@ -14,8 +12,8 @@ use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
 use crate::locks::RepoGuard;
-use crate::repo::on_lane;
-use crate::repo::operation_in_progress;
+use crate::repo::in_lane;
+use crate::repo::operation_in_progress_on_lane;
 use crate::repo::operation_verb;
 
 /// The reset the pane asks for a dirty work tree to confirm.
@@ -54,13 +52,13 @@ fn escape_ignore_literal(value: &str) -> String {
     out
 }
 
-fn append_ignore(path: &Path, pattern: &str) -> Result<(), ScmFailure> {
-    let current = std::fs::read_to_string(path).unwrap_or_default();
+fn append_ignore<P: easyhub_fsio::WriteProof>(proof: &P, path: &Path, pattern: &str) -> Result<(), ScmFailure> {
+    let current = easyhub_fsio::read_to_string(proof, path).unwrap_or_default();
     if current.lines().any(|line| line.trim_end_matches('\r') == pattern) {
         return Ok(());
     }
     let separator = if !current.is_empty() && !current.ends_with('\n') { "\n" } else { "" };
-    std::fs::write(path, format!("{current}{separator}{pattern}\n"))?;
+    easyhub_fsio::write(proof, path, format!("{current}{separator}{pattern}\n"))?;
     Ok(())
 }
 
@@ -90,8 +88,8 @@ impl Repo {
         self.succeeds(&["rev-parse", "--verify", "HEAD"]).await
     }
 
-    pub fn operation(&self) -> Option<RepoOperation> {
-        operation_in_progress(&self.identity.git_dir)
+    pub async fn operation(&self) -> Result<Option<RepoOperation>, ScmFailure> {
+        operation_in_progress_on_lane(self.scm.lane, &self.cancel, self.identity.git_dir.clone()).await
     }
 
     /// Paths with uncommitted changes. This guards a destructive step, so it never trusts a
@@ -108,7 +106,7 @@ impl Repo {
     }
 
     async fn assert_no_operation(&self, action: &str) -> Result<(), ScmFailure> {
-        if let Some(operation) = self.operation() {
+        if let Some(operation) = self.operation().await? {
             return Err(ScmFailure::refused(
                 "OPERATION_IN_PROGRESS",
                 format!("A {} is already in progress. Continue or abort it before {action}.", operation_verb(operation)),
@@ -208,7 +206,7 @@ impl Repo {
         // gitIgnore asks git for the repository root each time (git-mutations.ts): the file goes where it names, else beside `cwd`.
         let top = self.run(&["rev-parse", "--show-toplevel"]).await?;
         let ignore_path = if top.trim().is_empty() { self.cwd.join(".gitignore") } else { std::path::PathBuf::from(top.trim()).join(".gitignore") };
-        on_lane(self.scm.lane, &self.cancel, move || append_ignore(&ignore_path, &pattern)).await?
+        in_lane(self.scm.lane, &self.cancel, move |lane| append_ignore(lane, &ignore_path, &pattern)).await?
     }
 
     pub async fn commit(&self, message: &str) -> Result<String, ScmFailure> {
@@ -308,7 +306,7 @@ impl Repo {
 
     /// `continue` / `abort` of the operation in progress, by git's own subcommand name.
     pub async fn finish_operation(&self, flag: &str, verb: &str) -> Result<String, ScmFailure> {
-        let operation = self.operation().ok_or_else(|| ScmFailure::refused("NO_OPERATION", format!("There is no Git operation to {verb}.")))?;
+        let operation = self.operation().await?.ok_or_else(|| ScmFailure::refused("NO_OPERATION", format!("There is no Git operation to {verb}.")))?;
         let _scope = self.write_scope().await?;
         self.run(&[operation_verb(operation), flag]).await
     }
@@ -389,8 +387,12 @@ impl Repo {
 
     async fn sequencer_failure(&self, operation: RepoOperation, verb: &str, commit: &str, failure: ScmFailure) -> ScmFailure {
         // git-mutations.ts:321 `sequencerFailure`: a diagnostic naming a conflict counts as one even with no operation in progress.
-        if !failure.to_string().to_lowercase().contains("conflict") && self.operation() != Some(operation) {
-            return failure;
+        if !failure.to_string().to_lowercase().contains("conflict") {
+            match self.operation().await {
+                Ok(current) if current == Some(operation) => {}
+                Ok(_) => return failure,
+                Err(err) => return err,
+            }
         }
         let files = self.conflicted_paths().await;
         let listed = if files.is_empty() {

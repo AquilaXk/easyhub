@@ -18,12 +18,12 @@
 //!
 //! The blocking file work here runs on the maintenance lane; git is asked through the engine.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_protocol::DomainErrorDetail;
 use serde::Deserialize;
 use serde::Serialize;
@@ -35,7 +35,7 @@ use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
 use crate::repo::hex;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::errors::WORKTREE_UNSUPPORTED_REPO;
 use crate::worktree::manager::Worktrees;
 use crate::worktree::measure::covered_by;
@@ -197,30 +197,30 @@ pub struct IncludeItem {
     pub dependency: bool,
 }
 
-fn is_unity_project(dir: &Path) -> bool {
-    dir.join(UNITY_MARKER).is_file()
+fn is_unity_project<P: ReadProof>(proof: &P, dir: &Path) -> bool {
+    easyhub_fsio::is_file(proof, dir.join(UNITY_MARKER))
 }
 
-fn inside_unity_library(root: &Path, parts: &[&str]) -> bool {
-    (0..parts.len()).any(|i| parts[i].eq_ignore_ascii_case("library") && is_unity_project(&parts[..i].iter().fold(root.to_path_buf(), |p, s| p.join(s))))
+fn inside_unity_library<P: ReadProof>(proof: &P, root: &Path, parts: &[&str]) -> bool {
+    (0..parts.len()).any(|i| parts[i].eq_ignore_ascii_case("library") && is_unity_project(proof, &parts[..i].iter().fold(root.to_path_buf(), |p, s| p.join(s))))
 }
 
-fn is_unity_library_dir(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("library")) && path.parent().is_some_and(is_unity_project)
+fn is_unity_library_dir<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("library")) && path.parent().is_some_and(|parent| is_unity_project(proof, parent))
 }
 
-fn tree_bytes(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+fn tree_bytes<P: ReadProof>(proof: &P, path: &Path) -> u64 {
+    let Ok(meta) = easyhub_fsio::symlink_metadata(proof, path) else { return 0 };
     if meta.file_type().is_symlink() {
         return 0;
     }
     if !meta.is_dir() {
         return meta.len();
     }
-    if is_unity_library_dir(path) {
+    if is_unity_library_dir(proof, path) {
         return 0;
     }
-    std::fs::read_dir(path).map(|entries| entries.flatten().map(|e| tree_bytes(&e.path())).sum()).unwrap_or(0)
+    easyhub_fsio::read_dir(proof, path).map(|entries| entries.flatten().map(|e| tree_bytes(proof, &e.path())).sum()).unwrap_or(0)
 }
 
 fn strip_verbatim(path: PathBuf) -> PathBuf {
@@ -231,13 +231,21 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-fn plan_entry(root: &Path, rel: &str, link: bool, line: usize, items: &mut Vec<PlannedItem>, warnings: &mut Vec<String>) -> Result<u64, ScmFailure> {
+fn plan_entry<P: ReadProof>(
+    proof: &P,
+    root: &Path,
+    rel: &str,
+    link: bool,
+    line: usize,
+    items: &mut Vec<PlannedItem>,
+    warnings: &mut Vec<String>,
+) -> Result<u64, ScmFailure> {
     let source = rel.split('/').fold(root.to_path_buf(), |p, s| p.join(s));
-    if std::fs::symlink_metadata(&source).is_err() {
+    if easyhub_fsio::symlink_metadata(proof, &source).is_err() {
         warnings.push(format!("include-missing:{rel}"));
         return Ok(0);
     }
-    let real = strip_verbatim(std::fs::canonicalize(&source)?);
+    let real = strip_verbatim(easyhub_fsio::canonicalize(proof, &source)?);
     if !real.starts_with(root) || real == root {
         return Err(invalid(line, &format!("\"{rel}\" resolves outside the repository")));
     }
@@ -247,14 +255,14 @@ fn plan_entry(root: &Path, rel: &str, link: bool, line: usize, items: &mut Vec<P
         return Err(invalid(line, &format!("\"{rel}\" resolves into .git")));
     }
     let given: Vec<&str> = rel.split('/').collect();
-    if inside_unity_library(root, &given) || inside_unity_library(root, &real_parts) {
+    if inside_unity_library(proof, root, &given) || inside_unity_library(proof, root, &real_parts) {
         return Err(invalid(line, &format!("\"{rel}\" is a Unity Library folder, which is never copied or linked")));
     }
-    let meta = std::fs::metadata(&real)?;
-    if link && meta.is_dir() && is_unity_project(&real) {
+    let meta = easyhub_fsio::metadata(proof, &real)?;
+    if link && meta.is_dir() && is_unity_project(proof, &real) {
         return Err(invalid(line, &format!("\"{rel}\" is a Unity project; linking it would share its Library folder")));
     }
-    let bytes = if link { 0 } else { tree_bytes(&real) };
+    let bytes = if link { 0 } else { tree_bytes(proof, &real) };
     items.push(PlannedItem { link, rel: rel.to_owned(), source: real, directory: meta.is_dir(), bytes });
     Ok(bytes)
 }
@@ -269,14 +277,14 @@ fn digest_type(meta: &std::fs::Metadata) -> char {
     }
 }
 
-fn assert_plain_parents(worktree: &Path, dest: &Path) -> Result<(), ()> {
+fn assert_plain_parents<P: ReadProof>(proof: &P, worktree: &Path, dest: &Path) -> Result<(), ()> {
     let Ok(relative) = dest.parent().unwrap_or(dest).strip_prefix(worktree) else {
         return Ok(());
     };
     let mut current = worktree.to_path_buf();
     for part in relative.components() {
         current.push(part);
-        match std::fs::symlink_metadata(&current) {
+        match easyhub_fsio::symlink_metadata(proof, &current) {
             Err(_) => return Ok(()),
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Err(()),
             Ok(_) => {}
@@ -285,23 +293,24 @@ fn assert_plain_parents(worktree: &Path, dest: &Path) -> Result<(), ()> {
     Ok(())
 }
 
-fn make_link(kind: &str, source: &Path, dest: &Path) -> std::io::Result<()> {
+fn make_link<P: WriteProof>(proof: &P, kind: &str, source: &Path, dest: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         match kind {
-            "file" => std::os::windows::fs::symlink_file(source, dest),
-            "hard" => std::fs::hard_link(source, dest),
+            "file" => easyhub_fsio::symlink_file(proof, source, dest),
+            "hard" => easyhub_fsio::hard_link(proof, source, dest),
             _ => junction(source, dest),
         }
     }
     #[cfg(unix)]
     {
         let _ = kind;
-        std::os::unix::fs::symlink(source, dest)
+        easyhub_fsio::symlink_file(proof, source, dest)
     }
 }
 
 #[cfg(windows)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "Windows directory junctions use mklink /J on the maintenance lane")]
 fn junction(source: &Path, dest: &Path) -> std::io::Result<()> {
     let mut command = std::process::Command::new("cmd");
     command.args(["/c", "mklink", "/J"]).arg(dest).arg(source);
@@ -312,7 +321,7 @@ fn junction(source: &Path, dest: &Path) -> std::io::Result<()> {
 
 /// Makes one link of the item's kind; the kind made is returned. A link that cannot be made
 /// fails clearly: it is never replaced by a copy.
-fn link_item(item: &PlannedItem, dest: &Path) -> Result<&'static str, ScmFailure> {
+fn link_item<P: WriteProof>(proof: &P, item: &PlannedItem, dest: &Path) -> Result<&'static str, ScmFailure> {
     let attempts: &[&str] = if item.directory {
         &["directory"]
     } else if cfg!(windows) {
@@ -322,7 +331,7 @@ fn link_item(item: &PlannedItem, dest: &Path) -> Result<&'static str, ScmFailure
     };
     let mut failures = Vec::new();
     for kind in attempts {
-        match make_link(kind, &item.source, dest) {
+        match make_link(proof, kind, &item.source, dest) {
             Ok(()) => return Ok(kind),
             Err(error) => failures.push(error.raw_os_error().map_or_else(|| error.to_string(), |c| c.to_string())),
         }
@@ -340,48 +349,41 @@ fn link_item(item: &PlannedItem, dest: &Path) -> Result<&'static str, ScmFailure
     ))
 }
 
-fn copy_tree(source: &Path, dest: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(source)?;
+fn copy_tree<P: WriteProof>(proof: &P, source: &Path, dest: &Path) -> std::io::Result<()> {
+    let meta = easyhub_fsio::symlink_metadata(proof, source)?;
     if meta.is_dir() {
-        if is_unity_library_dir(source) {
+        if is_unity_library_dir(proof, source) {
             return Ok(());
         }
-        std::fs::create_dir(dest)?;
-        for entry in std::fs::read_dir(source)? {
+        easyhub_fsio::create_dir(proof, dest)?;
+        for entry in easyhub_fsio::read_dir(proof, source)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
+            copy_tree(proof, &entry.path(), &dest.join(entry.file_name()))?;
         }
         Ok(())
     } else if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(source)?;
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, dest)
-        }
-        #[cfg(windows)]
-        {
-            if source.is_dir() { std::os::windows::fs::symlink_dir(target, dest) } else { std::os::windows::fs::symlink_file(target, dest) }
-        }
+        let target = easyhub_fsio::read_link(proof, source)?;
+        if easyhub_fsio::is_dir(proof, source) { easyhub_fsio::symlink_dir(proof, target, dest) } else { easyhub_fsio::symlink_file(proof, target, dest) }
     } else {
-        if dest.exists() {
+        if easyhub_fsio::exists(proof, dest).unwrap_or(false) {
             return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
         }
-        std::fs::copy(source, dest).map(drop)
+        easyhub_fsio::copy(proof, source, dest).map(drop)
     }
 }
 
 /// Removes the links this worktree made, never traversing their targets. Copies stay (they
 /// live inside the checkout and go with it). Returns the links that could not be removed.
-pub fn remove_include_links(items: &[IncludeItem]) -> Vec<String> {
+pub fn remove_include_links<P: WriteProof>(proof: &P, items: &[IncludeItem]) -> Vec<String> {
     let mut remaining = Vec::new();
     for item in items.iter().filter(|i| i.mode == "link") {
         let path = Path::new(&item.path);
-        let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+        let Ok(meta) = easyhub_fsio::symlink_metadata(proof, path) else { continue };
         // A hard-linked file is a regular file: unlinking it drops only this name.
         if !meta.file_type().is_symlink() && !meta.is_file() && !is_junction(&meta) {
             continue;
         }
-        let removed = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+        let removed = easyhub_fsio::remove_file(proof, path).or_else(|_| easyhub_fsio::remove_dir(proof, path));
         if removed.is_err() {
             remaining.push(item.path.clone());
         }
@@ -403,7 +405,7 @@ pub(crate) fn is_junction(_: &std::fs::Metadata) -> bool {
 /// Puts back the links `remove_include_links` took away after a removal that did not go
 /// through. A path that exists again is left alone; an earlier version's dependency link is
 /// never put back.
-pub fn restore_include_links(items: &[IncludeItem]) -> Vec<(String, String)> {
+pub fn restore_include_links<P: WriteProof>(proof: &P, items: &[IncludeItem]) -> Vec<(String, String)> {
     let mut failures = Vec::new();
     for item in items {
         if item.mode != "link" || item.status != "created" || item.dependency {
@@ -411,10 +413,10 @@ pub fn restore_include_links(items: &[IncludeItem]) -> Vec<(String, String)> {
         }
         let Some(source) = &item.source else { continue };
         let path = Path::new(&item.path);
-        if std::fs::symlink_metadata(path).is_ok() {
+        if easyhub_fsio::symlink_metadata(proof, path).is_ok() {
             continue;
         }
-        if let Err(error) = make_link(item.link_type.as_deref().unwrap_or("directory"), Path::new(source), path) {
+        if let Err(error) = make_link(proof, item.link_type.as_deref().unwrap_or("directory"), Path::new(source), path) {
             failures.push((item.path.clone(), error.to_string()));
         }
     }
@@ -466,26 +468,26 @@ mod tests {
     fn copies_are_digested_and_a_changed_copy_is_reported() {
         let source = tempfile::tempdir().unwrap();
         let tree = tempfile::tempdir().unwrap();
-        std::fs::write(source.path().join("f.txt"), "one").unwrap();
+        easyhub_testkit::write(source.path().join("f.txt"), "one");
         let plan = IncludePlan {
             items: vec![PlannedItem { link: false, rel: "f.txt".into(), source: source.path().join("f.txt"), directory: false, bytes: 3 }],
             copy_bytes: 3,
             warnings: Vec::new(),
         };
         let mut ledger = Vec::new();
-        apply_includes(&plan, tree.path(), &mut |item| {
+        apply_includes(&easyhub_fsio::Unlaned, &plan, tree.path(), &mut |item| {
             ledger.push(item.clone());
             Ok(())
         })
         .unwrap();
         let made: Vec<IncludeItem> = vec![ledger.last().unwrap().clone()];
         assert_eq!(made[0].status, "created");
-        assert!(modified_include_copies(&made).is_empty());
-        std::fs::write(tree.path().join("f.txt"), "changed!").unwrap();
-        assert_eq!(modified_include_copies(&made), ["f.txt"]);
+        assert!(modified_include_copies(&easyhub_fsio::Unlaned, &made).is_empty());
+        easyhub_testkit::write(tree.path().join("f.txt"), "changed!");
+        assert_eq!(modified_include_copies(&easyhub_fsio::Unlaned, &made), ["f.txt"]);
         // An existing path is never overwritten.
         let mut again = Vec::new();
-        let warnings = apply_includes(&plan, tree.path(), &mut |i| {
+        let warnings = apply_includes(&easyhub_fsio::Unlaned, &plan, tree.path(), &mut |i| {
             again.push(i.clone());
             Ok(())
         })
@@ -519,11 +521,11 @@ fn sort_js(names: &mut [String]) {
 
 /// Digest of a copied tree (relative path, type, size, mtime). `None` when the tree is gone or
 /// too large to fingerprint.
-fn tree_digest(path: &Path) -> Option<String> {
+fn tree_digest<P: ReadProof>(proof: &P, path: &Path) -> Option<String> {
     let mut hash = Sha256::new();
     let mut count = 0usize;
-    fn walk(current: &Path, rel: &str, hash: &mut Sha256, count: &mut usize) -> Option<()> {
-        let meta = std::fs::symlink_metadata(current).ok()?;
+    fn walk<P: ReadProof>(proof: &P, current: &Path, rel: &str, hash: &mut Sha256, count: &mut usize) -> Option<()> {
+        let meta = easyhub_fsio::symlink_metadata(proof, current).ok()?;
         *count += 1;
         if *count > MAX_DIGEST_ENTRIES {
             return None;
@@ -539,28 +541,33 @@ fn tree_digest(path: &Path) -> Option<String> {
         if kind != 'd' {
             return Some(());
         }
-        let mut names: Vec<String> = std::fs::read_dir(current).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = easyhub_fsio::read_dir(proof, current).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         sort_js(&mut names);
         for name in names {
             let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            walk(&current.join(&name), &child, hash, count)?;
+            walk(proof, &current.join(&name), &child, hash, count)?;
         }
         Some(())
     }
-    walk(path, "", &mut hash, &mut count)?;
+    walk(proof, path, "", &mut hash, &mut count)?;
     Some(hex(&hash.finalize()))
 }
 /// Copies/links every planned item into `worktree`. `record` is told `pending` before each
 /// resource is made and `created` after.
-pub fn apply_includes(plan: &IncludePlan, worktree: &Path, record: &mut dyn FnMut(&IncludeItem) -> Result<(), ScmFailure>) -> Result<Vec<String>, ScmFailure> {
+pub fn apply_includes<P: WriteProof>(
+    proof: &P,
+    plan: &IncludePlan,
+    worktree: &Path,
+    record: &mut dyn FnMut(&IncludeItem) -> Result<(), ScmFailure>,
+) -> Result<Vec<String>, ScmFailure> {
     let mut warnings = Vec::new();
     for item in &plan.items {
         let dest = item.rel.split('/').fold(worktree.to_path_buf(), |p, s| p.join(s));
-        if std::fs::symlink_metadata(&dest).is_ok() {
+        if easyhub_fsio::symlink_metadata(proof, &dest).is_ok() {
             warnings.push(format!("include-exists:{}", item.rel));
             continue;
         }
-        if assert_plain_parents(worktree, &dest).is_err() {
+        if assert_plain_parents(proof, worktree, &dest).is_err() {
             warnings.push(format!("include-skipped:{}", item.rel));
             continue;
         }
@@ -576,27 +583,27 @@ pub fn apply_includes(plan: &IncludePlan, worktree: &Path, record: &mut dyn FnMu
         };
         record(&ledger)?;
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            easyhub_fsio::create_dir_all(proof, parent)?;
         }
         if item.link {
-            ledger.link_type = Some(link_item(item, &dest)?.to_owned());
+            ledger.link_type = Some(link_item(proof, item, &dest)?.to_owned());
         } else {
-            copy_tree(&item.source, &dest)?;
+            copy_tree(proof, &item.source, &dest)?;
         }
         ledger.status = "created".into();
         if !item.link {
-            ledger.digest = tree_digest(&dest);
+            ledger.digest = tree_digest(proof, &dest);
         }
         record(&ledger)?;
     }
     Ok(warnings)
 }
 /// Copied include paths whose content changed since creation (or are unknown).
-pub fn modified_include_copies(items: &[IncludeItem]) -> Vec<String> {
+pub fn modified_include_copies<P: ReadProof>(proof: &P, items: &[IncludeItem]) -> Vec<String> {
     items
         .iter()
-        .filter(|item| item.mode == "copy" && std::fs::symlink_metadata(&item.path).is_ok())
-        .filter(|item| item.status != "created" || item.digest.is_none() || tree_digest(Path::new(&item.path)) != item.digest)
+        .filter(|item| item.mode == "copy" && easyhub_fsio::symlink_metadata(proof, &item.path).is_ok())
+        .filter(|item| item.status != "created" || item.digest.is_none() || tree_digest(proof, Path::new(&item.path)) != item.digest)
         .map(|item| item.rel.clone())
         .collect()
 }
@@ -614,9 +621,9 @@ impl Worktrees {
         let mut working = record.clone();
         let plan = plan.clone();
         let worktree = worktree.to_path_buf();
-        let (warnings, ledger, outcome) = on_lane(self.scm().lane, cancel, move || {
+        let (warnings, ledger, outcome) = in_lane(self.scm().lane, cancel, move |lane| {
             let mut ledger: Vec<IncludeItem> = Vec::new();
-            let outcome = apply_includes(&plan, &worktree, &mut |item| {
+            let outcome = apply_includes(lane, &plan, &worktree, &mut |item| {
                 match ledger.iter_mut().find(|known| known.rel == item.rel) {
                     Some(known) => *known = item.clone(),
                     None => ledger.push(item.clone()),
@@ -624,7 +631,7 @@ impl Worktrees {
                 let mut resources = working.extra.get("resources").cloned().unwrap_or_else(|| serde_json::json!({}));
                 resources["includes"] = serde_json::to_value(&ledger).unwrap_or(serde_json::Value::Null);
                 working.extra.insert("resources".into(), resources);
-                registry.put(working.clone())
+                registry.put(lane, working.clone())
             });
             match outcome {
                 Ok(warnings) => (warnings, ledger, Ok(())),
@@ -645,7 +652,8 @@ impl Worktrees {
     /// exists, as the include creation does. Works for every kind of worktree.
     pub async fn record_link(&self, entry_id: &str, rel: &str, source: &Path, status: &str, cancel: &CancellationToken) -> Result<IncludeItem, ScmFailure> {
         let record = self.record(cancel, entry_id).await?.ok_or_else(|| crate::worktree::errors::missing(Some(entry_id.to_owned()), None, None))?;
-        let opened = self.scm().open(&crate::worktree::housekeeping::repo_cwd(&record), cancel).await?;
+        let cwd = self.repo_cwd_of(&record, cancel).await?;
+        let opened = self.scm().open(&cwd, cancel).await?;
         let _lock = opened.lock_repository().await?;
         let mut current = self.record(cancel, entry_id).await?.ok_or_else(|| crate::worktree::errors::missing(Some(entry_id.to_owned()), None, None))?;
         let path = rel.split('/').filter(|part| !part.is_empty()).fold(PathBuf::from(&current.path), |p, part| p.join(part));
@@ -685,7 +693,7 @@ impl Worktrees {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        on_lane(self.scm().lane, cancel, move || modified_include_copies(&items)).await
+        in_lane(self.scm().lane, cancel, move |lane| modified_include_copies(lane, &items)).await
     }
 
     /// The local env files of the main checkout a new worktree starts with, with nothing to
@@ -707,8 +715,11 @@ impl Worktrees {
         }
         let listed: Vec<String> = nul_records(&out.stdout_text()).map(str::to_owned).collect();
         let base = root.to_path_buf();
-        on_lane(self.scm().lane, cancel, move || {
-            listed.into_iter().filter(|rel| std::fs::symlink_metadata(rel.split('/').fold(base.clone(), |p, s| p.join(s))).is_ok_and(|m| m.is_file())).collect()
+        in_lane(self.scm().lane, cancel, move |lane| {
+            listed
+                .into_iter()
+                .filter(|rel| easyhub_fsio::symlink_metadata(lane, rel.split('/').fold(base.clone(), |p, s| p.join(s))).is_ok_and(|m| m.is_file()))
+                .collect()
         })
         .await
     }
@@ -838,7 +849,9 @@ impl Worktrees {
         env_files: Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<IncludePlan, ScmFailure> {
-        let root_real = strip_verbatim(std::fs::canonicalize(root)?);
+        let lane = self.scm().lane;
+        let root_buf = root.to_path_buf();
+        let root_real = in_lane(lane, cancel, move |lane| easyhub_fsio::canonicalize(lane, &root_buf).map(strip_verbatim)).await??;
         let (mut planned, patterns, mut warnings) = split_entries(entries);
         let explicit: Vec<String> = planned.iter().map(|(rel, ..)| key(rel)).collect();
         let matched = if patterns.is_empty() { Vec::new() } else { self.ignored_pattern_matches(&root_real, &patterns, &mut warnings, cancel).await? };
@@ -852,12 +865,11 @@ impl Worktrees {
                 Err(_) => warnings.push(format!("include-skipped:{path}")),
             }
         }
-        let lane = self.scm().lane;
         let base = root_real.clone();
-        let (items, copy_bytes, extra) = on_lane(lane, cancel, move || {
+        let (items, copy_bytes, extra) = in_lane(lane, cancel, move |lane| {
             let (mut items, mut warnings, mut total) = (Vec::new(), Vec::new(), 0u64);
             for (rel, link, line, pattern) in planned {
-                match plan_entry(&base, &rel, link, line, &mut items, &mut warnings) {
+                match plan_entry(lane, &base, &rel, link, line, &mut items, &mut warnings) {
                     Ok(bytes) => total += bytes,
                     // A rule-breaking entry is skipped, never a failure; an I/O failure of an
                     // explicit entry still is one.

@@ -3,13 +3,13 @@
 //! name and the holder's token are the ones the Node and tool locks use, so every process of the user agrees on it),
 //! whose holder is probed for liveness so a crashed process never wedges its path.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call is the body of a lane job, bar the one unlink in Drop")]
-
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::MaintenanceIo;
 use easyhub_workspace::pathguard::canonical;
 use easyhub_workspace::pathguard::lexical;
@@ -18,7 +18,7 @@ use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::ownership::pid_alive_or_unknown;
 
 const POLL: Duration = Duration::from_millis(25);
@@ -26,23 +26,22 @@ const POLL: Duration = Duration::from_millis(25);
 const TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// `ensurePrivateRuntimeRoot`: the lock folder is the user's own, mode 0700 on unix.
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+fn ensure_private_dir<P: WriteProof>(proof: &P, dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let meta = std::fs::symlink_metadata(dir)?;
+        easyhub_fsio::DirBuilder::new().recursive(true).mode(0o700).create(proof, dir)?;
+        let meta = easyhub_fsio::symlink_metadata(proof, dir)?;
         // SAFETY: getuid has no preconditions.
         if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
             return Err(std::io::Error::other(format!("runtime root is not owned by the current user: {}", dir.display())));
         }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        easyhub_fsio::set_permissions(proof, dir, std::fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(dir)
+        easyhub_fsio::create_dir_all(proof, dir)
     }
 }
 
@@ -94,8 +93,8 @@ fn holder_dead(pid: i64) -> bool {
     }
 }
 
-fn read_token(file: &Path) -> String {
-    std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()).unwrap_or_default()
+fn read_token<P: ReadProof>(proof: &P, file: &Path) -> String {
+    easyhub_fsio::read(proof, file).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()).unwrap_or_default()
 }
 
 /// A held lock file, released on drop while it still carries this holder's token.
@@ -107,8 +106,8 @@ pub(crate) struct PathLock {
 
 impl Drop for PathLock {
     fn drop(&mut self) {
-        if read_token(&self.file) == self.token {
-            let _ = std::fs::remove_file(&self.file);
+        if read_token(&easyhub_fsio::Unlaned, &self.file) == self.token {
+            let _ = easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, &self.file);
         }
     }
 }
@@ -128,21 +127,21 @@ fn new_token() -> String {
 
 async fn try_create(lane: MaintenanceIo, dir: &Path, target: &Path, token: &str, cancel: &CancellationToken) -> Result<Attempt, ScmFailure> {
     let (root, owned, mine) = (dir.to_path_buf(), target.to_path_buf(), token.to_owned());
-    on_lane(lane, cancel, move || -> std::io::Result<Attempt> {
-        ensure_private_dir(&root)?;
+    in_lane(lane, cancel, move |lane| -> std::io::Result<Attempt> {
+        ensure_private_dir(lane, &root)?;
         let file = lock_file_for(&root, &owned);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+        match easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(lane, &file) {
             Ok(mut created) => {
                 use std::io::Write;
                 if let Err(error) = created.write_all(mine.as_bytes()) {
                     drop(created);
-                    let _ = std::fs::remove_file(&file);
+                    let _ = easyhub_fsio::remove_file(lane, &file);
                     return Err(error);
                 }
                 Ok(Attempt::Taken(file))
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let held = read_token(&file);
+                let held = read_token(lane, &file);
                 Ok(Attempt::Held(file, held))
             }
             Err(error) => Err(error),
@@ -230,7 +229,7 @@ impl PathLock {
                 // holder is unchanged and dead on a second probe.
                 easyhub_rt::time::sleep(Duration::from_millis(50)).await;
                 let again = file.clone();
-                let second = on_lane(lane, cancel, move || read_token(&again)).await?;
+                let second = in_lane(lane, cancel, move |lane| read_token(lane, &again)).await?;
                 if second != held {
                     if std::time::Instant::now() >= deadline {
                         let second_pid = holder_pid(&second);
@@ -240,9 +239,9 @@ impl PathLock {
                 }
                 if holder_dead(pid) {
                     let (stale, expected) = (file.clone(), held.clone());
-                    on_lane(lane, cancel, move || {
-                        if read_token(&stale) == expected {
-                            let _ = std::fs::remove_file(&stale);
+                    in_lane(lane, cancel, move |lane| {
+                        if read_token(lane, &stale) == expected {
+                            let _ = easyhub_fsio::remove_file(lane, &stale);
                         }
                     })
                     .await?;
@@ -278,17 +277,17 @@ mod tests {
     async fn a_held_path_waits_for_its_holder_and_a_dead_holders_lock_is_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
         let (locks, target) = (dir.path().join("locks"), dir.path().join("folder"));
-        std::fs::create_dir_all(&target).unwrap();
+        easyhub_testkit::create_dir_all(&target);
         let cancel = CancellationToken::new();
         let held = PathLock::acquire_in(lane(), &locks, &target, Duration::from_millis(100), &cancel).await.unwrap();
         let file = lock_file_for(&locks, &target);
-        assert!(file.exists());
+        assert!(easyhub_testkit::exists(&file));
         let refused = PathLock::acquire_in(lane(), &locks, &target, Duration::from_millis(30), &cancel).await.err().expect("a held path is not shared");
         assert!(refused.to_string().contains("advisory lock timeout"), "{refused}");
         drop(held);
-        assert!(!file.exists(), "released with the guard");
+        assert!(!easyhub_testkit::exists(&file), "released with the guard");
         // A holder that is not a live process (no pid at all) never wedges the path.
-        std::fs::write(&file, "0.stale").unwrap();
+        easyhub_testkit::write(&file, "0.stale");
         drop(PathLock::acquire_in(lane(), &locks, &target, Duration::from_millis(100), &cancel).await.expect("a dead holder's lock is reclaimed"));
     }
 }

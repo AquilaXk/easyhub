@@ -3,8 +3,6 @@
 //! Settings → Worktrees list its dirty/unmerged counts, folder size, owner title, archive flag,
 //! last activity and the reason the automatic cleanup would take it.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -15,7 +13,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::maintenance::CleanupReason;
 use crate::worktree::maintenance::CleanupRow;
 use crate::worktree::maintenance::SelectOptions;
@@ -128,7 +126,7 @@ impl Worktrees {
     async fn add_folder_size(&self, record: &WorktreeRecord, row: &mut Value, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let path = PathBuf::from(&record.path);
         let probe = path.clone();
-        let present = on_lane(self.scm().lane, cancel, move || probe.exists()).await?;
+        let present = in_lane(self.scm().lane, cancel, move |lane| easyhub_fsio::exists(lane, &probe).unwrap_or(false)).await?;
         let measured = if present { Some(self.cached_folder_bytes(&path, cancel).await?) } else { None };
         row["sizeBytes"] = json!(measured.map(|m| m.bytes));
         row["sizeComplete"] = json!(measured.is_none_or(|m| m.complete));

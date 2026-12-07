@@ -765,7 +765,6 @@ fn normalize_abs(path: &str, cwd: &str) -> Option<String> {
     Some(path.to_str()?.to_owned())
 }
 /// The sha256 of the file's bytes, `None` when it is unreadable or past the budget.
-#[allow(clippy::disallowed_methods, reason = "runs inside a lane job body")]
 fn digest_of(lane: &InLane<InteractiveIo>, abs: &str) -> Option<String> {
     use sha2::Digest;
     use std::io::Read;
@@ -776,7 +775,6 @@ fn digest_of(lane: &InLane<InteractiveIo>, abs: &str) -> Option<String> {
     (!bytes.starts_with(b"%PDF-") && bytes.len() as u64 <= READ_PREFIX_HASH_BYTES).then(|| format!("{:x}", sha2::Sha256::digest(&bytes)))
 }
 /// Node's `statSync`: one metadata call per path argument, taken inside an io-interactive lane job.
-#[allow(clippy::disallowed_methods, reason = "takes the lane's proof: it runs inside a lane job body")]
 fn stat_tuple(lane: &InLane<InteractiveIo>, abs: &str) -> Option<Stat> {
     if Path::new(abs).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
         return None;
@@ -788,7 +786,7 @@ fn stat_tuple(lane: &InLane<InteractiveIo>, abs: &str) -> Option<Stat> {
     {
         return None;
     }
-    let meta = std::fs::metadata(abs).ok()?;
+    let meta = easyhub_fsio::metadata(lane, abs).ok()?;
     if !meta.is_file() || meta.len() > READ_PREFIX_HASH_BYTES {
         return None;
     }

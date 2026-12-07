@@ -5,12 +5,9 @@
 //! fsync and its group commit touch only its own files, so a slow session never delays
 //! another. A batch is written with one write and one `sync_file`; batches are strictly
 //! sequential (the next starts only after this call returns).
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "log file I/O runs only in lane jobs (lane proof arguments)")]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::File;
-use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
 use std::io::Seek;
@@ -22,6 +19,10 @@ use std::sync::Arc;
 
 use easyhub_core_api::domain::ownership::FenceReason;
 use easyhub_core_api::domain::ownership::Ownership;
+use easyhub_fsio::File;
+use easyhub_fsio::OpenOptions;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::Unlaned;
 use easyhub_rt::DurabilityIo;
 use easyhub_rt::InLane;
 
@@ -63,8 +64,12 @@ fn parse_log_name(name: &str) -> Option<u32> {
 /// The log files of a session directory, ascending. Tmp files of `publish_file` and run drafts (`draft_file`) are
 /// skipped; any other entry is a format error.
 pub fn list_logs(dir: &Path) -> Result<Vec<u32>, OpenError> {
+    list_logs_on(&Unlaned, dir)
+}
+
+pub(crate) fn list_logs_on<P: ReadProof>(proof: &P, dir: &Path) -> Result<Vec<u32>, OpenError> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(err(IoOp::List, dir))? {
+    for entry in easyhub_fsio::read_dir(proof, dir).map_err(err(IoOp::List, dir))? {
         let entry = entry.map_err(err(IoOp::List, dir))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(n) = parse_log_name(&name) {
@@ -228,8 +233,8 @@ fn read_head_of(dir: &Path, files: Vec<u32>) -> Result<HeadRead, OpenError> {
         return Err(OpenError::Missing(dir.to_path_buf()));
     };
     let path = dir.join(log_name(newest));
-    let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
-    let size = file.metadata().map_err(err(IoOp::Read, &path))?.len();
+    let mut file = File::open(&Unlaned, &path).map_err(err(IoOp::Open, &path))?;
+    let size = file.metadata(&Unlaned).map_err(err(IoOp::Read, &path))?.len();
 
     let group_file = is_group_file(&files, newest);
     if group_file {
@@ -313,7 +318,7 @@ pub(crate) fn anchor_fold_before_unlaned(dir: &Path, before: FramePos, resolve: 
         return None;
     }
     let path = dir.join(log_name(before.file_no));
-    let mut file = File::open(&path).ok()?;
+    let mut file = File::open(&Unlaned, &path).ok()?;
     let window = locate_anchor(&mut file, &path, before.offset, &mut 0).ok()?;
     let scan = framing::scan(&window.buf, window.window_start, window.anchor_start, window.anchor_ordinal);
     let (anchor, _) = scan.frames.split_first()?;
@@ -465,7 +470,7 @@ fn read_group_file(mut head: HeadRead, blobs: &BlobStore, index: &dyn LineageInd
     // `Some(None)`: a member that is no record; `Some(Some(_))`: one that did not fold.
     let mut halted: Option<Option<OpenError>> = None;
     if whole {
-        let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
+        let mut file = File::open(&Unlaned, &path).map_err(err(IoOp::Open, &path))?;
         let mut check = framing::GroupCheck::new(marker, ordinal + 1, false);
         let mut at = head_len;
         while at < head.size {
@@ -615,13 +620,13 @@ fn decode_tail_unlaned(tail: TailRead) -> OpenedLog {
 }
 
 /// J2: a window or open-set frame read and checked, left unparsed (decode parses it).
-pub fn read_frame_payload<L: IoLane>(_lane: &InLane<L>, dir: &Path, pos: FramePos, frame_len: u64) -> Result<Vec<u8>, ReadError> {
+pub fn read_frame_payload<L: IoLane>(lane: &InLane<L>, dir: &Path, pos: FramePos, frame_len: u64) -> Result<Vec<u8>, ReadError> {
     let path = dir.join(log_name(pos.file_no));
     let damaged = || ReadError::Damaged(Damage { file_no: pos.file_no, offset: pos.offset, ordinal: pos.ordinal });
     if frame_len as usize > MAX_FRAME_LEN {
         return Err(damaged());
     }
-    let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
+    let mut file = File::open(lane, &path).map_err(err(IoOp::Open, &path))?;
     let mut buf = match read_range(&mut file, &path, pos.offset, frame_len as usize) {
         Ok(b) => b,
         Err(e) if e.source.kind() == io::ErrorKind::UnexpectedEof => return Err(damaged()),
@@ -652,17 +657,13 @@ pub enum ReadError {
 }
 
 /// One positioned read of a committed frame, checked (header, CRC, terminator) and parsed.
-pub fn read_frame<L: IoLane>(_lane: &InLane<L>, dir: &Path, pos: FramePos, frame_len: u64) -> Result<Record, ReadError> {
-    read_frame_unlaned(dir, pos, frame_len)
-}
-
-pub(crate) fn read_frame_unlaned(dir: &Path, pos: FramePos, frame_len: u64) -> Result<Record, ReadError> {
+pub fn read_frame<L: IoLane>(lane: &InLane<L>, dir: &Path, pos: FramePos, frame_len: u64) -> Result<Record, ReadError> {
     let path = dir.join(log_name(pos.file_no));
     let damaged = || ReadError::Damaged(Damage { file_no: pos.file_no, offset: pos.offset, ordinal: pos.ordinal });
     if frame_len as usize > MAX_FRAME_LEN {
         return Err(damaged());
     }
-    let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
+    let mut file = File::open(lane, &path).map_err(err(IoOp::Open, &path))?;
     let buf = match read_range(&mut file, &path, pos.offset, frame_len as usize) {
         Ok(b) => b,
         Err(e) if e.source.kind() == io::ErrorKind::UnexpectedEof => return Err(damaged()),
@@ -675,15 +676,19 @@ pub(crate) fn read_frame_unlaned(dir: &Path, pos: FramePos, frame_len: u64) -> R
 /// The ordinal of the `session` frame (0, or a fork's `base.end_ordinal_exclusive`),
 /// from the header of `log.000000`; checked by the read that follows.
 pub(crate) fn first_ordinal_unlaned(dir: &Path) -> Result<u64, OpenError> {
+    first_ordinal_on(&Unlaned, dir)
+}
+
+fn first_ordinal_on<P: ReadProof>(proof: &P, dir: &Path) -> Result<u64, OpenError> {
     let path = dir.join(log_name(0));
-    let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
+    let mut file = File::open(proof, &path).map_err(err(IoOp::Open, &path))?;
     let digits = read_range(&mut file, &path, 0, ORDINAL_DIGITS)?;
     ordinal_of(&digits).ok_or_else(|| OpenError::Format(format!("{}: no frame header", path.display())))
 }
 
 /// Where a log's first frame starts ([`read_forward`] from here reads every committed frame).
-pub fn first_frame<L: IoLane>(_lane: &InLane<L>, dir: &Path) -> Result<FramePos, OpenError> {
-    Ok(FramePos { ordinal: first_ordinal_unlaned(dir)?, file_no: 0, offset: 0 })
+pub fn first_frame<L: IoLane>(lane: &InLane<L>, dir: &Path) -> Result<FramePos, OpenError> {
+    Ok(FramePos { ordinal: first_ordinal_on(lane, dir)?, file_no: 0, offset: 0 })
 }
 
 /// `read_frame` when only the position is known (open-set records, whose checkpoint
@@ -691,7 +696,7 @@ pub fn first_frame<L: IoLane>(_lane: &InLane<L>, dir: &Path) -> Result<FramePos,
 pub fn read_frame_at<L: IoLane>(lane: &InLane<L>, dir: &Path, pos: FramePos) -> Result<Record, ReadError> {
     let path = dir.join(log_name(pos.file_no));
     let damaged = || ReadError::Damaged(Damage { file_no: pos.file_no, offset: pos.offset, ordinal: pos.ordinal });
-    let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
+    let mut file = File::open(lane, &path).map_err(err(IoOp::Open, &path))?;
     let header = match read_range(&mut file, &path, pos.offset, HEADER_LEN) {
         Ok(h) => h,
         Err(e) if e.source.kind() == io::ErrorKind::UnexpectedEof => return Err(damaged()),
@@ -725,16 +730,20 @@ pub enum ForwardEnd {
     Damaged(Damage),
 }
 
-pub fn read_forward<L: IoLane>(_lane: &InLane<L>, dir: &Path, from: FramePos, max_bytes: u64) -> Result<ForwardRead, OpenError> {
-    read_forward_unlaned(dir, from, max_bytes)
+pub fn read_forward<L: IoLane>(lane: &InLane<L>, dir: &Path, from: FramePos, max_bytes: u64) -> Result<ForwardRead, OpenError> {
+    read_forward_on(lane, dir, from, max_bytes)
 }
 
 pub(crate) fn read_forward_unlaned(dir: &Path, from: FramePos, max_bytes: u64) -> Result<ForwardRead, OpenError> {
-    let files = list_logs(dir)?;
+    read_forward_on(&Unlaned, dir, from, max_bytes)
+}
+
+fn read_forward_on<P: ReadProof>(proof: &P, dir: &Path, from: FramePos, max_bytes: u64) -> Result<ForwardRead, OpenError> {
+    let files = list_logs_on(proof, dir)?;
     let newest = *files.last().ok_or_else(|| OpenError::Missing(dir.to_path_buf()))?;
     let path = dir.join(log_name(from.file_no));
-    let mut file = File::open(&path).map_err(err(IoOp::Open, &path))?;
-    let size = file.metadata().map_err(err(IoOp::Read, &path))?.len();
+    let mut file = File::open(proof, &path).map_err(err(IoOp::Open, &path))?;
+    let size = file.metadata(proof).map_err(err(IoOp::Read, &path))?.len();
     let window = max_bytes.max(MAX_FRAME_LEN as u64);
     if is_group_file(&files, from.file_no) {
         return read_forward_group_file(&mut file, &path, &files, from, size, window);
@@ -915,17 +924,17 @@ impl LogFile for OsFile {
     }
 
     fn truncate(&mut self, len: u64) -> io::Result<()> {
-        self.0.set_len(len)
+        self.0.set_len(&Unlaned, len)
     }
 
     fn size(&mut self) -> io::Result<u64> {
-        self.0.metadata().map(|meta| meta.len())
+        self.0.metadata(&Unlaned).map(|meta| meta.len())
     }
 }
 
 impl WriterIo for OsIo {
     fn open_append(&self, path: &Path) -> io::Result<Box<dyn LogFile>> {
-        Ok(Box::new(OsFile(OpenOptions::new().read(true).write(true).open(path)?)))
+        Ok(Box::new(OsFile(OpenOptions::new().read(true).write(true).open(&Unlaned, path)?)))
     }
 
     fn publish(&self, path: &Path, bytes: &[u8]) -> Result<(), IoError> {
@@ -1553,7 +1562,7 @@ pub fn escape_key(key: &str) -> String {
 
 /// The quarantine key and folder of this repair of `damage`: the first of the place's keys whose folder holds no
 /// reason file (the reason is written last, so such a folder is this repair interrupted).
-fn free_quarantine_key(data_dir: &Path, session: &str, damage: Damage) -> (String, PathBuf) {
+fn free_quarantine_key<P: ReadProof>(proof: &P, data_dir: &Path, session: &str, damage: Damage) -> (String, PathBuf) {
     use crate::schema::migration::{QUARANTINE_DIR, REASON_FILE};
     let place = format!("damage/{session}/{}/{}", damage.file_no, damage.offset);
     let quarantined = data_dir.join(QUARANTINE_DIR).join("session_damage");
@@ -1563,7 +1572,7 @@ fn free_quarantine_key(data_dir: &Path, session: &str, damage: Damage) -> (Strin
             let qdir = quarantined.join(escape_key(&key));
             (key, qdir)
         })
-        .find(|(_, qdir)| !qdir.join(REASON_FILE).exists())
+        .find(|(_, qdir)| !easyhub_fsio::exists(proof, qdir.join(REASON_FILE)).unwrap_or(false))
         .expect("a place has a free quarantine key")
 }
 
@@ -1572,12 +1581,12 @@ fn free_quarantine_key(data_dir: &Path, session: &str, damage: Damage) -> (Strin
 /// the damage point and syncs. A damaged group file (§3.6) is used whole or not at all: it is
 /// moved whole, wherever in it the damage was found, and the file before it becomes the newest.
 /// The caller then opens the log and appends `meta{set:{repairedAt, repairCutOrdinal}}`.
-pub fn repair_damage(_lane: &InLane<DurabilityIo>, data_dir: &Path, session: &str, damage: Damage) -> Result<PathBuf, IoError> {
+pub fn repair_damage(lane: &InLane<DurabilityIo>, data_dir: &Path, session: &str, damage: Damage) -> Result<PathBuf, IoError> {
     use crate::schema::migration::*;
     let dir = data_dir.join("sessions").join(session);
     let _writing = crate::log_epoch::writing(session);
-    let (key, qdir) = free_quarantine_key(data_dir, session, damage);
-    let files = list_logs(&dir).map_err(|e| match e {
+    let (key, qdir) = free_quarantine_key(lane, data_dir, session, damage);
+    let files = list_logs_on(lane, &dir).map_err(|e| match e {
         OpenError::Io(e) => e,
         other => IoError { op: IoOp::List, path: dir.clone(), source: io::Error::other(other.to_string()) },
     })?;
@@ -1586,20 +1595,20 @@ pub fn repair_damage(_lane: &InLane<DurabilityIo>, data_dir: &Path, session: &st
     let mut sources = Vec::new();
     let mut cut_file = None;
     if !whole {
-        let mut file = OpenOptions::new().read(true).write(true).open(&path).map_err(err(IoOp::Open, &path))?;
-        let size = file.metadata().map_err(err(IoOp::Read, &path))?.len();
+        let mut file = OpenOptions::new().read(true).write(true).open(lane, &path).map_err(err(IoOp::Open, &path))?;
+        let size = file.metadata(lane).map_err(err(IoOp::Read, &path))?.len();
         let cut = read_range(&mut file, &path, damage.offset, (size - damage.offset.min(size)) as usize)?;
         sources.push(QuarantinedSource {
             root: Root::Data,
             path: format!("sessions/{session}/{}", log_name(damage.file_no)),
             sha256: crate::blobs::digest_of(&cut).as_str()["sha256:".len()..].to_owned(),
         });
-        fsio::publish_file_unlaned(&qdir.join(log_name(damage.file_no)), &cut)?;
+        fsio::publish_file(lane, &qdir.join(log_name(damage.file_no)), &cut)?;
         cut_file = Some(file);
     }
     for &n in files.iter().filter(|&&n| n > damage.file_no || (whole && n == damage.file_no)) {
         let from = dir.join(log_name(n));
-        let bytes = std::fs::read(&from).map_err(err(IoOp::Read, &from))?;
+        let bytes = easyhub_fsio::read(lane, &from).map_err(err(IoOp::Read, &from))?;
         sources.push(QuarantinedSource {
             root: Root::Data,
             path: format!("sessions/{session}/{}", log_name(n)),
@@ -1617,9 +1626,9 @@ pub fn repair_damage(_lane: &InLane<DurabilityIo>, data_dir: &Path, session: &st
         sources,
     };
     let reason = serde_json::to_vec(&reason).expect("reason encodes");
-    fsio::publish_file_unlaned(&qdir.join(REASON_FILE), &reason)?;
+    fsio::publish_file(lane, &qdir.join(REASON_FILE), &reason)?;
     if let Some(file) = cut_file {
-        file.set_len(damage.offset).map_err(err(IoOp::Truncate, &path))?;
+        file.set_len(lane, damage.offset).map_err(err(IoOp::Truncate, &path))?;
         fsio::sync_file(&file, &path)?;
     }
     Ok(qdir)

@@ -2,8 +2,6 @@
 //! scope, computed once per inspector key. The summary is small and inline; the per-file
 //! patches stay here and are paged out to `review/diff/get` from this cache.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
@@ -23,7 +21,7 @@ use crate::git::STATUS_MAX_BYTES;
 use crate::inspect::history::DISPLAY_DIFF_ARGS;
 use crate::inspect::status::parse_numstat;
 use crate::repo::RepoIdentity;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 
 /// Untracked files a review lists; the rest are not part of it.
 /// Patch text kept per review; files past it are listed without a patch.
@@ -171,9 +169,9 @@ pub async fn work_tree_tree(
 ) -> Result<String, ScmFailure> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = scratch.to_path_buf();
-    on_lane(lane, cancel, {
+    in_lane(lane, cancel, {
         let dir = dir.clone();
-        move || std::fs::create_dir_all(dir)
+        move |lane| easyhub_fsio::create_dir_all(lane, dir)
     })
     .await??;
     let index = dir.join(format!("{}-{}.index", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -201,7 +199,7 @@ pub async fn work_tree_tree(
         Ok::<_, ScmFailure>(git.text(cancel, root, &["write-tree"], &options).await?.trim().to_owned())
     }
     .await;
-    let _ = std::fs::remove_file(&index);
+    let _ = in_lane(lane, &CancellationToken::new(), move |lane| easyhub_fsio::remove_file(lane, &index)).await;
     built
 }
 
@@ -285,7 +283,7 @@ mod tests {
 
     #[test]
     fn raw_and_numstat_rows_join_by_path() {
-        let rows = parse_raw_numstat(":100644 100644 aaa bbb M\0a.txt\0:000000 100644 000 ccc A\0b.txt\02\t1\ta.txt\05\t0\tb.txt\0");
+        let rows = parse_raw_numstat(":100644 100644 aaa bbb M\0a.txt\0:000000 100644 000 ccc A\0b.txt\x002\t1\ta.txt\x005\t0\tb.txt\0");
         assert_eq!(rows["a.txt"], (ChangeKind::Modified, 2, 1));
         assert_eq!(rows["b.txt"], (ChangeKind::Added, 5, 0));
     }

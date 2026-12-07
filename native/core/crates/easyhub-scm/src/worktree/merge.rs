@@ -16,7 +16,7 @@ use crate::engine::Scm;
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
-use crate::repo::operation_in_progress;
+use crate::repo::operation_in_progress_on_lane;
 use crate::repo::operation_verb;
 use crate::worktree::errors;
 
@@ -182,7 +182,7 @@ impl Scm {
             return Err(errors::merge_failed("detached-head", None, None));
         };
         let git_dir = crate::repo::discover(cwd)?.git_dir;
-        if let Some(operation) = operation_in_progress(&git_dir) {
+        if let Some(operation) = operation_in_progress_on_lane(self.lane, cancel, git_dir.clone()).await? {
             return Err(errors::merge_target_dirty(operation_verb(operation), Vec::new(), None));
         }
         let dirty = self.project_changes(cancel, cwd).await?;
@@ -218,7 +218,7 @@ impl Scm {
         }
         // No operation was in progress before this call, so a MERGE_HEAD now is the merge
         // this call started.
-        let started = operation_in_progress(git_dir) == Some(RepoOperation::Merge);
+        let started = operation_in_progress_on_lane(self.lane, cancel, git_dir.to_path_buf()).await? == Some(RepoOperation::Merge);
         let aborted = started && self.outcome(cancel, cwd, &["merge", "--abort"]).await?.success();
         let diagnostic = [merged.stderr_text(), merged.stdout_text()]
             .iter()

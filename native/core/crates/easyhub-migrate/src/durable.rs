@@ -12,7 +12,6 @@
 
 use std::fs;
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -97,7 +96,7 @@ pub fn step(_: Step, _: &Path, _: &[u8]) {}
 
 /// Syncs a file's data and metadata.
 pub fn sync_file(path: &Path) -> Result<()> {
-    let file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| Blocked::io("open", path, e))?;
+    let file = easyhub_fsio::OpenOptions::new().read(true).write(true).open(&easyhub_fsio::Unlaned, path).map_err(|e| Blocked::io("open", path, e))?;
     fsio::sync_file(&file, path).map_err(Blocked::fsio)
 }
 
@@ -121,7 +120,7 @@ pub fn durable_rename(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Writes `bytes` in two halves, so that the boundary between them is a real partial file.
-fn write_halves(file: &mut File, path: &Path, bytes: &[u8], midway: Step) -> Result<()> {
+fn write_halves(file: &mut impl Write, path: &Path, bytes: &[u8], midway: Step) -> Result<()> {
     let (first, second) = bytes.split_at(bytes.len() / 2);
     file.write_all(first).map_err(|e| Blocked::io("write", path, e))?;
     step(midway, path, bytes);
@@ -189,7 +188,7 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
         create_dir_all(parent)?;
     }
     step(Step::Create, path, bytes);
-    let mut file = File::create(path).map_err(|e| Blocked::io("create", path, e))?;
+    let mut file = easyhub_fsio::File::create(&easyhub_fsio::Unlaned, path).map_err(|e| Blocked::io("create", path, e))?;
     write_halves(&mut file, path, bytes, Step::Write)?;
     step(Step::Sync, path, bytes);
     fsio::flush(&file).map_err(|e| Blocked::io("sync", path, e))

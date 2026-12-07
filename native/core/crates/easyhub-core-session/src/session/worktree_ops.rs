@@ -10,7 +10,6 @@ use easyhub_protocol::DomainErrorDetail;
 use easyhub_rt::CancellationToken;
 use easyhub_scm::error::ScmFailure;
 use easyhub_scm::repo::in_lane;
-use easyhub_scm::repo::on_lane;
 use easyhub_scm::worktree::errors;
 use easyhub_scm::worktree::manager::CreateRequest;
 use easyhub_scm::worktree::manager::RepoFacts;
@@ -69,10 +68,6 @@ impl Ops {
     }
 
     /// Blocking disk work as a maintenance-lane job.
-    pub async fn on_disk<R: Send + 'static>(&self, cancel: &CancellationToken, job: impl FnOnce() -> R + Send + 'static) -> Result<R, ScmFailure> {
-        on_lane(self.wt.scm().lane, cancel, job).await
-    }
-
     pub async fn in_disk<R: Send + 'static>(
         &self,
         cancel: &CancellationToken,
@@ -98,7 +93,7 @@ impl Ops {
 
     pub async fn records(&self, cancel: &CancellationToken) -> Result<Vec<WorktreeRecord>, ScmFailure> {
         let registry = self.wt.registry().clone();
-        Ok(self.on_disk(cancel, move || registry.read()).await??.into_values().collect())
+        Ok(self.in_disk(cancel, move |lane| registry.read(lane)).await??.into_values().collect())
     }
 
     /// The checkout's own branch (a `git branch -m` or switch inside it) in place of the recorded.

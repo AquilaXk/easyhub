@@ -25,8 +25,6 @@
 //! process outside EasyHub can still write between the final comparison and the clear; such a
 //! write is not captured.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -38,8 +36,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
-use crate::repo::on_lane;
-use crate::repo::operation_in_progress;
+use crate::repo::in_lane;
+use crate::repo::operation_in_progress_on_lane;
 use crate::repo::operation_verb;
 use crate::worktree::errors::DirtyDetail;
 use crate::worktree::manager::Worktrees;
@@ -169,7 +167,7 @@ mod tests {
     #[test]
     fn status_v2_rows_know_untracked_unmerged_and_submodules() {
         let rows = parse_status_v2(
-            "1 .M N... 100644 100644 100644 a b src/a b.txt\02 R. N... 100644 100644 100644 a b R100 new.txt\0old.txt\0u UU N... 100644 100644 100644 100644 a b c conflict.txt\01 .M S.M. 160000 160000 160000 a b sub\0? new.bin\0",
+            "1 .M N... 100644 100644 100644 a b src/a b.txt\x002 R. N... 100644 100644 100644 a b R100 new.txt\0old.txt\0u UU N... 100644 100644 100644 100644 a b c conflict.txt\x001 .M S.M. 160000 160000 160000 a b sub\0? new.bin\0",
         );
         let paths: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, ["src/a b.txt", "new.txt", "conflict.txt", "sub", "new.bin"]);
@@ -256,7 +254,7 @@ impl Worktrees {
         let identity = self.scm().open(top, cancel).await?.identity;
         let hidden = self.hidden_index_entries(top, cancel).await?;
         let checkout = self.inspect_checkout(top, subdir, cancel).await?;
-        if let Some(operation) = operation_in_progress(&identity.git_dir) {
+        if let Some(operation) = operation_in_progress_on_lane(self.scm().lane, cancel, identity.git_dir).await? {
             let verb = operation_verb(operation);
             let mut detail = refusal("operation-in-progress", &format!("A {verb} is in progress in the project folder; finish or abort it first."));
             detail.operation = Some(verb.to_owned());
@@ -316,10 +314,10 @@ impl Worktrees {
             return Err(detail.failure());
         }
         let (root, untracked) = (top.to_path_buf(), untracked.to_vec());
-        let over = on_lane(self.scm().lane, cancel, move || {
+        let over = in_lane(self.scm().lane, cancel, move |lane| {
             let mut bytes = 0u64;
             for rel in &untracked {
-                bytes += std::fs::symlink_metadata(rel.split('/').fold(root.clone(), |p, s| p.join(s))).map_or(0, |m| m.len());
+                bytes += easyhub_fsio::symlink_metadata(lane, rel.split('/').fold(root.clone(), |p, s| p.join(s))).map_or(0, |m| m.len());
                 if bytes > UNTRACKED_MAX_BYTES {
                     return true;
                 }
@@ -365,14 +363,17 @@ impl Worktrees {
         let built = async {
             // The live index is read once; both working copies come from that capture.
             let (live, to) = (index_file.clone(), captured.clone());
-            let copied =
-                on_lane(self.scm().lane, cancel, move || if live.exists() { std::fs::copy(&live, &to).map(drop).map(|()| true) } else { Ok(false) }).await??;
+            let copied = in_lane(self.scm().lane, cancel, move |lane| {
+                if easyhub_fsio::exists(lane, &live).unwrap_or(false) { easyhub_fsio::copy(lane, &live, &to).map(drop).map(|()| true) } else { Ok(false) }
+            })
+            .await??;
             if !copied {
                 let options = RunOptions { index_file: Some(captured.clone()), ..RunOptions::default() };
                 self.gtext(cwd, &["read-tree", &head], &options, cancel).await?;
             }
             let (from, a, b) = (captured.clone(), staged.clone(), tree_index.clone());
-            on_lane(self.scm().lane, cancel, move || std::fs::copy(&from, &a).and_then(|_| std::fs::copy(&from, &b)).map(drop)).await??;
+            in_lane(self.scm().lane, cancel, move |lane| easyhub_fsio::copy(lane, &from, &a).and_then(|_| easyhub_fsio::copy(lane, &from, &b)).map(drop))
+                .await??;
             let exclude = identity.map(|path| format!(":(exclude,literal){path}"));
             let tree_options = RunOptions { index_file: Some(tree_index.clone()), ..RunOptions::default() };
             let mut add = vec!["add", "--all", "--", "."];
@@ -387,10 +388,10 @@ impl Worktrees {
         }
         .await;
         let leftovers = [captured, staged, tree_index];
-        let _ = on_lane(self.scm().lane, cancel, move || {
+        let _ = in_lane(self.scm().lane, &CancellationToken::new(), move |lane| {
             for file in leftovers {
-                let _ = std::fs::remove_file(&file);
-                let _ = std::fs::remove_file(format!("{}.lock", file.display()));
+                let _ = easyhub_fsio::remove_file(lane, &file);
+                let _ = easyhub_fsio::remove_file(lane, format!("{}.lock", file.display()));
             }
         })
         .await;
@@ -454,11 +455,11 @@ impl Worktrees {
     async fn clear_checkout(&self, top: &Path, untracked: &[String], cancel: &CancellationToken) -> Result<(), ScmFailure> {
         self.gtext(top, &["reset", "--hard", "--quiet", "HEAD"], &RunOptions::default(), cancel).await?;
         let (root, files) = (top.to_path_buf(), untracked.to_vec());
-        on_lane(self.scm().lane, cancel, move || {
+        in_lane(self.scm().lane, cancel, move |lane| {
             let mut folders: Vec<PathBuf> = Vec::new();
             for rel in &files {
                 let path = rel.split('/').fold(root.clone(), |p, s| p.join(s));
-                let _ = std::fs::remove_file(&path);
+                let _ = easyhub_fsio::remove_file(lane, &path);
                 let mut dir = path.parent().map(Path::to_path_buf);
                 while let Some(current) = dir {
                     if current.as_os_str().len() <= root.as_os_str().len() || !current.starts_with(&root) {
@@ -472,7 +473,7 @@ impl Worktrees {
             }
             folders.sort_by_key(|f| std::cmp::Reverse(f.as_os_str().len()));
             for dir in folders {
-                let _ = std::fs::remove_dir(dir);
+                let _ = easyhub_fsio::remove_dir(lane, dir);
             }
         })
         .await?;

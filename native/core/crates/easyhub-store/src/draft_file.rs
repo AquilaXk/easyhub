@@ -3,7 +3,6 @@
 //! the run streams; a value marked sensitive replaces the whole file with one redacted body (a published tmp renamed over it,
 //! so a kill leaves the old file or the new one, never a mix); the file goes once the run's end record is durable. The log
 //! never holds the draft, so nothing of a redacted draft outlives its rewrite. A torn last line (a kill mid-append) is not read.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "store file I/O runs only in lane jobs (lane proof arguments)")]
 
 use std::io::Write;
 use std::path::Path;
@@ -78,12 +77,12 @@ fn step(step_name: &'static str, rid: &str, body: Option<&Value>, path: &Path) -
 }
 
 /// Appends `body` to run `rid`'s draft, creating the file; durable when this returns.
-pub fn append<L: WriteLane>(_lane: &InLane<L>, dir: &Path, rid: &str, body: &Value) -> Result<(), IoError> {
+pub fn append<L: WriteLane>(lane: &InLane<L>, dir: &Path, rid: &str, body: &Value) -> Result<(), IoError> {
     let path = path(dir, rid);
     step("append", rid, Some(body), &path)?;
     let mut line = serde_json::to_vec(body).expect("a JSON value serializes");
     line.push(b'\n');
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(err(IoOp::Open, &path))?;
+    let mut file = easyhub_fsio::OpenOptions::new().create(true).append(true).open(lane, &path).map_err(err(IoOp::Open, &path))?;
     file.write_all(&line).map_err(err(IoOp::Write, &path))?;
     fsio::sync_file(&file, &path)?;
     step("appended", rid, Some(body), &path)
@@ -100,10 +99,10 @@ pub fn replace<L: WriteLane>(lane: &InLane<L>, dir: &Path, rid: &str, body: &Val
 }
 
 /// Removes run `rid`'s draft; none is not an error.
-pub fn remove<L: WriteLane>(_lane: &InLane<L>, dir: &Path, rid: &str) -> Result<(), IoError> {
+pub fn remove<L: WriteLane>(lane: &InLane<L>, dir: &Path, rid: &str) -> Result<(), IoError> {
     let path = path(dir, rid);
     step("remove", rid, None, &path)?;
-    match std::fs::remove_file(&path) {
+    match easyhub_fsio::remove_file(lane, &path) {
         Ok(()) => fsio::sync_dir(dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(err(IoOp::Remove, &path)(e)),
@@ -111,9 +110,9 @@ pub fn remove<L: WriteLane>(_lane: &InLane<L>, dir: &Path, rid: &str) -> Result<
 }
 
 /// The run ids of the drafts in `dir`.
-pub fn list<L: IoLane>(_lane: &InLane<L>, dir: &Path) -> Result<Vec<String>, IoError> {
+pub fn list<L: IoLane>(lane: &InLane<L>, dir: &Path) -> Result<Vec<String>, IoError> {
     let mut rids = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(err(IoOp::List, dir))? {
+    for entry in easyhub_fsio::read_dir(lane, dir).map_err(err(IoOp::List, dir))? {
         let name = entry.map_err(err(IoOp::List, dir))?.file_name().to_string_lossy().into_owned();
         if let Some(rid) = rid_of(&name) {
             rids.push(rid.to_owned());
@@ -124,9 +123,9 @@ pub fn list<L: IoLane>(_lane: &InLane<L>, dir: &Path) -> Result<Vec<String>, IoE
 }
 
 /// The bodies of run `rid`'s draft in order; none for no file. A last line without its newline (a kill mid-append) is left out.
-pub fn read<L: IoLane>(_lane: &InLane<L>, dir: &Path, rid: &str) -> Result<Vec<Value>, IoError> {
+pub fn read<L: IoLane>(lane: &InLane<L>, dir: &Path, rid: &str) -> Result<Vec<Value>, IoError> {
     let path = path(dir, rid);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match easyhub_fsio::read(lane, &path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(err(IoOp::Read, &path)(e)),
@@ -146,7 +145,7 @@ mod tests {
         let job = move |lane: &InLane<easyhub_rt::DurabilityIo>| {
             append(lane, &root, "r1", &serde_json::json!({ "text": "a" })).unwrap();
             append(lane, &root, "r1", &serde_json::json!({ "text": "b" })).unwrap();
-            let mut file = std::fs::OpenOptions::new().append(true).open(path(&root, "r1")).unwrap();
+            let mut file = easyhub_fsio::OpenOptions::new().append(true).open(lane, path(&root, "r1")).unwrap();
             file.write_all(b"{\"text\":\"c").unwrap();
             drop(file);
             assert_eq!(read(lane, &root, "r1").unwrap(), [serde_json::json!({ "text": "a" }), serde_json::json!({ "text": "b" })]);

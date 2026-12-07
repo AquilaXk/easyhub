@@ -643,8 +643,7 @@ impl CreateHost for DirectoryCreate {
         let cancel = easyhub_rt::CancellationToken::new();
         let job = easyhub_rt::LaneToken::submit(self.io, &cancel, move |lane| {
             let metadata = easyhub_statefile::metadata(lane, &path).ok()?;
-            #[allow(clippy::disallowed_methods, reason = "runs as an interactive-lane job")]
-            let real = metadata.is_dir().then(|| std::fs::canonicalize(&path).ok()).flatten()?;
+            let real = metadata.is_dir().then(|| easyhub_fsio::canonicalize(lane, &path).ok()).flatten()?;
             let real = real.to_string_lossy().into_owned();
             // `realpathSync` names a local drive without the verbatim prefix.
             Some(real.strip_prefix(r"\\?\").filter(|rest| !rest.starts_with("UNC")).map(str::to_owned).unwrap_or(real))

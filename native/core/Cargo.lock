@@ -1972,6 +1972,7 @@ dependencies = [
  "base64 0.22.1",
  "easyhub-app-protocol",
  "easyhub-app-server-client",
+ "easyhub-fsio",
  "easyhub-js",
  "easyhub-protocol",
  "easyhub-rt",
@@ -4245,6 +4246,7 @@ dependencies = [
  "async-trait",
  "easyhub-app-protocol",
  "easyhub-app-server-client",
+ "easyhub-fsio",
  "easyhub-js",
  "easyhub-rt",
  "easyhub-view-model",
@@ -4509,7 +4511,9 @@ dependencies = [
 name = "easyhub-trace"
 version = "0.1.0"
 dependencies = [
+ "easyhub-fsio",
  "easyhub-js",
+ "easyhub-rt",
  "easyhub-testkit",
  "easyhub-trace",
  "easyhub-workspace-hack",

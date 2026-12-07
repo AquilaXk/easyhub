@@ -3,8 +3,6 @@
 //! linked artefact is never installed through. The plan is what the session's first turn runs;
 //! this module only names the commands and the notes for what it leaves alone.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,7 +24,6 @@ use crate::error::ScmFailure;
 use crate::exec::ExecSpec;
 use crate::git::RunOptions;
 use crate::repo::in_lane;
-use crate::repo::on_lane;
 
 struct Stack {
     name: &'static str,
@@ -119,7 +116,7 @@ struct Meta {
 }
 
 async fn lstat(scm: &Scm, cancel: &CancellationToken, path: PathBuf) -> Result<Option<Meta>, ScmFailure> {
-    on_lane(scm.lane, cancel, move || match std::fs::symlink_metadata(&path) {
+    in_lane(scm.lane, cancel, move |lane| match easyhub_fsio::symlink_metadata(lane, &path) {
         Ok(info) => Ok(Some(Meta { symlink: info.file_type().is_symlink(), dir: info.is_dir() })),
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
         Err(error) => Err(ScmFailure::from(error)),
@@ -128,7 +125,7 @@ async fn lstat(scm: &Scm, cancel: &CancellationToken, path: PathBuf) -> Result<O
 }
 
 async fn read_or_none(scm: &Scm, cancel: &CancellationToken, path: PathBuf) -> Result<Option<Vec<u8>>, ScmFailure> {
-    on_lane(scm.lane, cancel, move || std::fs::read(&path).ok()).await
+    in_lane(scm.lane, cancel, move |lane| easyhub_fsio::read(lane, &path).ok()).await
 }
 
 /// The `packages:` list of a pnpm-workspace.yaml (block or flow style).
@@ -572,18 +569,15 @@ mod tests {
     #[tokio::test]
     async fn yarn_behind_a_cmd_shim_is_versioned_through_the_interpreter() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = easyhub_testkit::canonical(dir.path());
         // cmd.exe cannot run a `\\?\` path, which canonicalize returns and PATH never holds.
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("yarn.cmd"), "@echo 3.6.0\r\n").unwrap();
-        std::fs::write(repo.join("package.json"), "{}").unwrap();
-        std::fs::write(repo.join("yarn.lock"), "").unwrap();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
-        };
+        easyhub_testkit::create_dir_all(&bin);
+        easyhub_testkit::write(bin.join("yarn.cmd"), "@echo 3.6.0\r\n");
+        easyhub_testkit::write(repo.join("package.json"), "{}");
+        easyhub_testkit::write(repo.join("yarn.lock"), "");
         crate::golden_tests::copy_tree(&crate::golden_tests::empty_repo_template().join("repo"), &repo);
-        git(&["add", "-f", "package.json", "yarn.lock"]);
+        crate::golden_tests::git(&repo, &["add", "-f", "package.json", "yarn.lock"]);
         let scm = Scm::new(crate::testing::TestProcesses::shared(), easyhub_rt::testing::tokens().maintenance_io, dir.path().join("scratch"));
         let cancel = CancellationToken::new();
         let plan = plan_dependency_setup(
@@ -600,11 +594,7 @@ mod tests {
     #[tokio::test]
     async fn folders_come_from_committed_files_and_workspaces_and_links_block_installs() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = std::fs::canonicalize(dir.path()).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
-            assert!(out.status.success(), "{args:?}");
-        };
+        let repo = easyhub_testkit::canonical(dir.path());
         crate::golden_tests::copy_tree(&crate::golden_tests::empty_repo_template().join("repo"), &repo);
         for (path, text) in [
             ("package.json", "{\"workspaces\":[\"packages/*\"]}"),
@@ -616,10 +606,10 @@ mod tests {
             ("node_modules/skip/package.json", "{}"),
         ] {
             let file = repo.join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
+            easyhub_testkit::create_dir_all(file.parent().unwrap());
+            easyhub_testkit::write(file, text);
         }
-        git(&["add", "-f", "."]);
+        crate::golden_tests::git(&repo, &["add", "-f", "."]);
         let scm = Scm::new(crate::testing::TestProcesses::shared(), easyhub_rt::testing::tokens().maintenance_io, dir.path().join("scratch"));
         let cancel = CancellationToken::new();
         let found = find_lockfile_folders(&scm, &cancel, &repo, None).await.unwrap();

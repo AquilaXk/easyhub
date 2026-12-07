@@ -215,9 +215,8 @@ struct Shared {
 }
 
 /// Brings a `user_version` 1 file to 2 in one transaction. Any other file is left to `open_schema`'s checks.
-#[allow(clippy::disallowed_methods, reason = "part of `CoreState::open`, which opens the SQLite file itself on the same boot call")]
 pub(crate) fn upgrade_v1(path: &Path) -> Result<(), DbError> {
-    if !path.exists() {
+    if !easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false) {
         return Ok(());
     }
     let mut conn = crate::sqlite::open_connection(path)?;
@@ -240,7 +239,6 @@ pub struct SetAside {
     pub project_rows: usize,
 }
 
-#[allow(clippy::disallowed_methods, reason = "part of `CoreState::open_or_set_aside`, which opens the SQLite file itself on the same boot call")]
 fn may_be_set_aside(path: &Path) -> bool {
     let read = || -> rusqlite::Result<(i32, i32)> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;

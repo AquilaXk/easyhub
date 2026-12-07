@@ -13,6 +13,7 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
+easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-store = { workspace = true }

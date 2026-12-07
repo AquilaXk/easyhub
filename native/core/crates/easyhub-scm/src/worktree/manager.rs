@@ -2,13 +2,13 @@
 //! under the repository's whole-repository write lock and revalidates only what it needs from
 //! git; refusals are the typed ones of [`crate::worktree::errors`].
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use easyhub_rt::InLane;
+use easyhub_rt::MaintenanceIo;
 use easyhub_workspace::pathguard::canonical_path;
 use serde_json::Value;
 use serde_json::json;
@@ -20,8 +20,9 @@ use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::inspect::status::path_text;
 use crate::locks::path_key;
+use crate::repo::in_lane;
 use crate::repo::on_lane;
-use crate::repo::operation_in_progress;
+use crate::repo::operation_in_progress_on_lane;
 use crate::repo::operation_verb;
 use crate::worktree::errors;
 use crate::worktree::include;
@@ -399,26 +400,37 @@ impl Worktrees {
         &self.registry
     }
 
+    pub(crate) async fn path_exists(&self, path: &Path, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        let probe = path.to_path_buf();
+        in_lane(self.scm.lane, cancel, move |lane| easyhub_fsio::exists(lane, &probe).unwrap_or(false)).await
+    }
+
+    pub(crate) async fn repo_cwd_of(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<PathBuf, ScmFailure> {
+        let project = PathBuf::from(&record.project_path);
+        let common = PathBuf::from(&record.repo_common_dir);
+        in_lane(self.scm.lane, cancel, move |lane| if easyhub_fsio::exists(lane, &project).unwrap_or(false) { project } else { common }).await
+    }
+
     pub(crate) async fn with_registry<R: Send + 'static>(
         &self,
         cancel: &CancellationToken,
-        job: impl FnOnce(&Registry) -> Result<R, ScmFailure> + Send + 'static,
+        job: impl FnOnce(&InLane<MaintenanceIo>, &Registry) -> Result<R, ScmFailure> + Send + 'static,
     ) -> Result<R, ScmFailure> {
         let registry = self.registry.clone();
-        on_lane(self.scm.lane, cancel, move || job(&registry)).await?
+        in_lane(self.scm.lane, cancel, move |lane| job(lane, &registry)).await?
     }
 
     pub async fn record(&self, cancel: &CancellationToken, id: &str) -> Result<Option<WorktreeRecord>, ScmFailure> {
         let id = id.to_owned();
-        self.with_registry(cancel, move |r| r.get(&id)).await
+        self.with_registry(cancel, move |lane, r| r.get(lane, &id)).await
     }
 
     async fn put(&self, cancel: &CancellationToken, record: WorktreeRecord) -> Result<(), ScmFailure> {
-        self.with_registry(cancel, move |r| r.put(record)).await
+        self.with_registry(cancel, move |lane, r| r.put(lane, record)).await
     }
 
     async fn all(&self, cancel: &CancellationToken) -> Result<Vec<WorktreeRecord>, ScmFailure> {
-        self.with_registry(cancel, |r| Ok(r.read()?.into_values().collect())).await
+        self.with_registry(cancel, |lane, r| Ok(r.read(lane)?.into_values().collect())).await
     }
 
     /// Repository facts of `project`: `WORKTREE_PROJECT_UNKNOWN` when the folder is gone,
@@ -426,7 +438,11 @@ impl Worktrees {
     pub async fn inspect_repo(&self, project: &Path, cancel: &CancellationToken) -> Result<RepoFacts, ScmFailure> {
         let project = &self.canonical_paths(vec![project.to_path_buf()], cancel).await?[0];
         let project_text = path_text(project);
-        if !project.is_dir() {
+        let is_dir = {
+            let probe = project.clone();
+            in_lane(self.scm.lane, cancel, move |lane| easyhub_fsio::is_dir(lane, &probe)).await?
+        };
+        if !is_dir {
             return Err(errors::project_unknown_text(project_text, "missing", "The project folder no longer exists."));
         }
         let repo = match self.scm.open(project, cancel).await {
@@ -519,15 +535,21 @@ impl Worktrees {
         let mut attempt = 0;
         let (mut record, path) = loop {
             attempt += 1;
-            // `x` is also taken while a branch `x/...` exists (the ref would be a directory).
-            let taken = |name: &str| {
-                let key = format!("{prefix}{name}").to_lowercase();
-                branches.contains(&key) || branches.iter().any(|b| b.starts_with(&format!("{key}/")))
-            };
             let ids: HashSet<String> = self.all(cancel).await?.into_iter().map(|r| r.id.to_lowercase()).collect();
-            let slug = names::unique_slug(&names::slug_from_hint(&request.name_hint), |candidate| {
-                ids.contains(&candidate.to_lowercase()) || taken(candidate) || root.join(candidate).exists()
-            });
+            let slug = in_lane(self.scm.lane, cancel, {
+                let (branches, prefix, hint, root) = (branches.clone(), prefix.clone(), request.name_hint.clone(), root.clone());
+                move |lane| {
+                    // `x` is also taken while a branch `x/...` exists (the ref would be a directory).
+                    let taken = |name: &str| {
+                        let key = format!("{prefix}{name}").to_lowercase();
+                        branches.contains(&key) || branches.iter().any(|b| b.starts_with(&format!("{key}/")))
+                    };
+                    names::unique_slug(&names::slug_from_hint(&hint), |candidate| {
+                        ids.contains(&candidate.to_lowercase()) || taken(candidate) || easyhub_fsio::exists(lane, root.join(candidate)).unwrap_or(false)
+                    })
+                }
+            })
+            .await?;
             let branch = request.branch.clone().unwrap_or_else(|| format!("{prefix}{slug}"));
             if !self.scm.git.succeeds(cancel, &facts.top_level, &["check-ref-format", "--branch", &branch]).await? {
                 return Err(ScmFailure::coded(
@@ -553,7 +575,7 @@ impl Worktrees {
             self.put(cancel, record.clone()).await?;
             let target = path_text(&path);
             let parent = root.clone();
-            on_lane(self.scm.lane, cancel, move || std::fs::create_dir_all(parent)).await??;
+            in_lane(self.scm.lane, cancel, move |lane| easyhub_fsio::create_dir_all(lane, parent)).await??;
             // The ledger is persisted `pending` before git makes the checkout, so a crash leaves a record
             // whose rollback knows to look for it.
             if let Err(failure) = self.set_resource(&mut record, "worktree", "pending", cancel).await {
@@ -569,7 +591,7 @@ impl Worktrees {
                     if attempt == 1 && request.branch.is_none() && (text.contains("already exists") || text.contains("exists; cannot create")) {
                         branches.insert(branch.to_lowercase());
                         let id = record.id.clone();
-                        if let Err(error) = self.with_registry(cancel, move |r| r.delete(&id)).await {
+                        if let Err(error) = self.with_registry(cancel, move |lane, r| r.delete(lane, &id)).await {
                             self.undo_failed_creation(&mut record, &error, cancel).await;
                             return Err(error);
                         }
@@ -605,7 +627,7 @@ impl Worktrees {
 
     async fn read_include_entries(&self, top_level: &Path, cancel: &CancellationToken) -> Result<Vec<include::IncludeEntry>, ScmFailure> {
         let file = top_level.join(include::INCLUDE_FILE);
-        let text = on_lane(self.scm.lane, cancel, move || match std::fs::read_to_string(file) {
+        let text = in_lane(self.scm.lane, cancel, move |lane| match easyhub_fsio::read_to_string(lane, file) {
             Ok(text) => Ok(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(error) => Err(ScmFailure::from(error)),
@@ -848,12 +870,16 @@ impl Worktrees {
         // The same size preflight as a branch worktree, before anything is made.
         let settings = self.current_settings().await;
         self.assert_checkout_fits(&facts.top_level, commit, 0, &root, settings.size_warn_bytes, confirm_large, cancel).await?;
-        let slug = names::unique_slug("snapshot", |c| ids.contains(&c.to_lowercase()) || root.join(c).exists());
+        let slug = in_lane(self.scm.lane, cancel, {
+            let root = root.clone();
+            move |lane| names::unique_slug("snapshot", |c| ids.contains(&c.to_lowercase()) || easyhub_fsio::exists(lane, root.join(c)).unwrap_or(false))
+        })
+        .await?;
         let path = names::managed_path(&self.data_dir, &facts.common_dir, &slug);
         let mut record = snapshot_record(&facts, &slug, &path, commit, holder_id, tx_id);
         self.put(cancel, record.clone()).await?;
         let parent = root.clone();
-        on_lane(self.scm.lane, cancel, move || std::fs::create_dir_all(parent)).await??;
+        in_lane(self.scm.lane, cancel, move |lane| easyhub_fsio::create_dir_all(lane, parent)).await??;
         if let Err(failure) = self.add_snapshot_checkout(&mut record, &facts, holder, commit, &path, cancel).await {
             // `rollbackCreation` over the ledger as far as it got; the creation's failure is the one surfaced.
             self.undo_failed_creation(&mut record, &failure, cancel).await;
@@ -919,9 +945,9 @@ impl Worktrees {
         let path = PathBuf::from(&record.path);
         // A merge, rebase, pick, revert or bisect may hold work that neither the files nor HEAD
         // show yet.
-        if path.exists()
+        if self.path_exists(&path, cancel).await?
             && let Ok(identity) = self.scm.open(&path, cancel).await
-            && operation_in_progress(&identity.identity.git_dir).is_some()
+            && operation_in_progress_on_lane(self.scm.lane, cancel, identity.identity.git_dir).await?.is_some()
         {
             return Err(errors::dirty(Some(record.id.clone()), None, None, None));
         }
@@ -959,7 +985,11 @@ impl Worktrees {
         if key != path_key(&real_expected) || key == root || !key.starts_with(&format!("{root}/")) {
             return Err(unsafe_("outside-managed-root"));
         }
-        if crate::worktree::housekeeping::is_gone(path) {
+        let gone = {
+            let probe = path.to_path_buf();
+            in_lane(self.scm.lane, cancel, move |lane| crate::worktree::housekeeping::is_gone(lane, &probe)).await?
+        };
+        if gone {
             return Ok(());
         }
         self.assert_back_link(record, cancel).await
@@ -969,24 +999,47 @@ impl Worktrees {
     async fn assert_back_link(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let unsafe_ = |reason: &str| errors::path_unsafe(record.id.clone(), record.path.clone(), Some(reason));
         let common = Path::new(&record.repo_common_dir);
-        let path = Path::new(&record.path);
-        let dot_git = path.join(".git");
-        let info = match dot_git.symlink_metadata() {
-            Ok(info) => info,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let path = PathBuf::from(&record.path);
+        enum BackLink {
+            Text(String),
+            NotFound(Option<bool>),
+            NotFile,
+            Unreadable,
+        }
+        let probed = in_lane(self.scm.lane, cancel, move |lane| {
+            let dot_git = path.join(".git");
+            let info = match easyhub_fsio::symlink_metadata(lane, &dot_git) {
+                Ok(info) => info,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let empty = easyhub_fsio::read_dir(lane, &path).ok().map(|mut entries| entries.next().is_none());
+                    return BackLink::NotFound(empty);
+                }
+                Err(_) => return BackLink::Unreadable,
+            };
+            if !info.is_file() {
+                return BackLink::NotFile;
+            }
+            match easyhub_fsio::read_to_string(lane, &dot_git) {
+                Ok(text) => BackLink::Text(text),
+                Err(_) => BackLink::Unreadable,
+            }
+        })
+        .await?;
+        let text = match probed {
+            BackLink::Text(text) => text,
+            BackLink::NotFound(empty) => {
                 let truthy = |value: Option<&Value>| value.is_some_and(|v| !v.is_null() && v != &json!(false) && v != &json!(0) && v != &json!(""));
                 let attempted = truthy(record.extra.get("deleting").and_then(|deleting| deleting.get("lastAttemptAt")))
                     || truthy(record.extra.get("recovery").and_then(|recovery| recovery.get("remaining")))
                     || record.state == "recovery";
-                let empty = std::fs::read_dir(path).map_err(|_| unsafe_("no-back-link"))?.next().is_none();
+                let Some(empty) = empty else {
+                    return Err(unsafe_("no-back-link"));
+                };
                 return if attempted || empty { Ok(()) } else { Err(unsafe_("no-back-link")) };
             }
-            Err(_) => return Err(unsafe_("unreadable")),
+            BackLink::NotFile => return Err(unsafe_("not-a-linked-checkout")),
+            BackLink::Unreadable => return Err(unsafe_("unreadable")),
         };
-        if !info.is_file() {
-            return Err(unsafe_("not-a-linked-checkout"));
-        }
-        let text = std::fs::read_to_string(&dot_git).map_err(|_| unsafe_("unreadable"))?;
         let gitdir = text.lines().find_map(|line| line.strip_prefix("gitdir:")).map(str::trim).filter(|gitdir| !gitdir.is_empty());
         let admin = common.join("worktrees");
         let linked = match gitdir {
@@ -1079,10 +1132,14 @@ impl Worktrees {
         };
         let project = PathBuf::from(&record.project_path);
         // The lock follows the repository (the common dir when the project folder moved), as Node's `withRepoLock(record.repoCommonDir)`.
-        let repo: Repo = self.scm.open(&crate::worktree::housekeeping::repo_cwd(&record), cancel).await?;
+        let cwd = self.repo_cwd_of(&record, cancel).await?;
+        let repo: Repo = self.scm.open(&cwd, cancel).await?;
         let _lock = repo.lock_repository().await?;
         let source = PathBuf::from(&record.path);
-        let operation = self.scm.open(&source, cancel).await.ok().and_then(|r| operation_in_progress(&r.identity.git_dir));
+        let operation = match self.scm.open(&source, cancel).await {
+            Ok(r) => operation_in_progress_on_lane(self.scm.lane, cancel, r.identity.git_dir).await?,
+            Err(_) => None,
+        };
         let dirty = self.scm.uncommitted_paths(cancel, &source).await?;
         if operation.is_some() || !dirty.is_empty() {
             return Err(errors::dirty(Some(record.id.clone()), operation.map(|o| operation_verb(o).to_owned()), Some(dirty.len() as u64), None));

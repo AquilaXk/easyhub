@@ -2,11 +2,11 @@
 //! revision, stash list. Text formats are git's own (relative dates included), parsed into the
 //! shapes the panes already receive.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+
+use easyhub_fsio::ReadProof;
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn name_status_and_numstat_join_by_path() {
-        let files = parse_commit_files("M\0a.txt\0R100\0old\0new\0", "2\t1\ta.txt\03\t0\t\0old\0new\0");
+        let files = parse_commit_files("M\0a.txt\0R100\0old\0new\0", "2\t1\ta.txt\x003\t0\t\0old\0new\0");
         assert_eq!(files[0].additions, 2);
         assert_eq!(files[1].old_path.as_deref(), Some("old"));
         assert_eq!(files[1].path, "new");
@@ -363,8 +363,11 @@ mod tests {
     #[test]
     fn untracked_patch_adds_every_line() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("new.txt"), "untracked\n").unwrap();
-        assert_eq!(untracked_patch(dir.path(), "new.txt"), "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+untracked\n");
+        easyhub_testkit::write(dir.path().join("new.txt"), "untracked\n");
+        assert_eq!(
+            untracked_patch(&easyhub_fsio::Unlaned, dir.path(), "new.txt"),
+            "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+untracked\n"
+        );
     }
 }
 
@@ -376,8 +379,8 @@ mod untracked_join_tests {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("secret.txt");
-        std::fs::write(&secret, "outside\n").unwrap();
-        assert_eq!(super::untracked_patch(root.path(), &secret.to_string_lossy()), "");
+        easyhub_testkit::write(&secret, "outside\n");
+        assert_eq!(super::untracked_patch(&easyhub_fsio::Unlaned, root.path(), &secret.to_string_lossy()), "");
     }
 }
 
@@ -389,11 +392,11 @@ pub async fn show_diff(git: &Git, cancel: &CancellationToken, cwd: &Path, hash: 
     git.read(cancel, cwd, &args).await
 }
 /// A patch for a file that is not tracked yet: every line added.
-pub fn untracked_patch(root: &Path, path: &str) -> String {
+pub fn untracked_patch<P: ReadProof>(proof: &P, root: &Path, path: &str) -> String {
     // Node's `join(root, path)` appends: an absolute `path` names a place under the root (`C:\repo\C:\outside\x`), never outside it
     // (`Path::join` would replace the root).
     let under_root = PathBuf::from(format!("{}{}{}", root.display(), std::path::MAIN_SEPARATOR, path.trim_start_matches(['/', '\\'])));
-    let Ok(bytes) = std::fs::read(under_root) else {
+    let Ok(bytes) = easyhub_fsio::read(proof, under_root) else {
         return String::new();
     };
     if bytes.is_empty() || bytes.contains(&0) {
@@ -425,7 +428,8 @@ pub async fn diff(
     untracked: bool,
 ) -> Result<String, ScmFailure> {
     if untracked {
-        return Ok(untracked_patch(root, path));
+        let (root, path) = (root.to_path_buf(), path.to_owned());
+        return crate::repo::in_lane(git.lane(), cancel, move |lane| untracked_patch(lane, &root, &path)).await;
     }
     let base = if staged {
         "--cached".to_owned()

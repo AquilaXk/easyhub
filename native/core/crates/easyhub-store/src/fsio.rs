@@ -4,15 +4,16 @@
 //!
 //! The functions take a lane proof: store file I/O runs only inside io-interactive,
 //! io-durability or io-maintenance jobs (RL §7, §13).
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "store file I/O runs only in lane jobs (lane proof arguments)")]
 
-use std::fs::File;
-use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::File;
+use easyhub_fsio::OpenOptions;
+use easyhub_fsio::Unlaned;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::InLane;
 // One definition of the file-lane traits and of `Access` (with its Windows owner-only ACL code)
 // for the store and the state files.
@@ -76,12 +77,12 @@ pub use easyhub_fsio::elide::sqlite_synchronous;
 
 /// `File::sync_all` (`fsync` / `FlushFileBuffers`), for callers that report the failure in their own terms.
 pub fn flush(file: &File) -> io::Result<()> {
-    easyhub_fsio::elide::sync_all(file)
+    file.sync_all(&Unlaned)
 }
 
 /// `File::sync_data` (`fdatasync`), for callers that report the failure in their own terms.
 pub fn flush_data(file: &File) -> io::Result<()> {
-    easyhub_fsio::elide::sync_data(file)
+    file.sync_data(&Unlaned)
 }
 
 /// `fsync` / `FlushFileBuffers`.
@@ -137,18 +138,18 @@ fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(windows))]
 fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::rename(from, to)
+    easyhub_fsio::rename(&Unlaned, from, to)
 }
 
 /// Creates `dir` and every missing ancestor, syncing each new entry's parent.
 pub fn create_dir_durable(dir: &Path) -> Result<(), IoError> {
-    if dir.is_dir() {
+    if easyhub_fsio::is_dir(&Unlaned, dir) {
         return Ok(());
     }
     create_dir_durable(parent(dir))?;
-    match std::fs::create_dir(dir) {
+    match easyhub_fsio::create_dir(&Unlaned, dir) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && easyhub_fsio::is_dir(&Unlaned, dir) => return Ok(()),
         Err(e) => return Err(err(IoOp::CreateDir, dir)(e)),
     }
     sync_dir(parent(dir))
@@ -187,7 +188,7 @@ pub fn create_new_file(path: &Path, access: Access) -> Result<File, IoError> {
 
 fn create_new_platform(path: &Path, access: Access) -> io::Result<File> {
     // 0o666: the umask decides, as a plain `open` does.
-    easyhub_statefile::unlaned::create_new(path, access, 0o666).map(easyhub_fsio::File::into_std)
+    easyhub_statefile::unlaned::create_new(path, access, 0o666)
 }
 
 /// Whether only the current user can open `path`: Unix no group/other mode bits;
@@ -289,7 +290,7 @@ pub fn publish_file_with(path: &Path, bytes: &[u8], access: Access) -> Result<()
         sync_rename_parents(&tmp, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = easyhub_fsio::remove_file(&Unlaned, &tmp);
     }
     result
 }
@@ -313,21 +314,21 @@ fn write_body(file: &mut File, tmp: &Path, bytes: &[u8]) -> Result<(), IoError> 
 }
 
 /// Publishes a staged directory as `target` (SM §7.3; migration targets only).
-pub fn publish_dir<L: WriteLane>(_lane: &InLane<L>, stage: &Path, target: &Path) -> Result<(), IoError> {
-    sync_tree(stage)?;
+pub fn publish_dir<L: WriteLane>(lane: &InLane<L>, stage: &Path, target: &Path) -> Result<(), IoError> {
+    sync_tree(lane, stage)?;
     durable_rename(stage, target)
 }
 
-fn sync_tree(dir: &Path) -> Result<(), IoError> {
-    for entry in std::fs::read_dir(dir).map_err(err(IoOp::List, dir))? {
+fn sync_tree<P: WriteProof>(proof: &P, dir: &Path) -> Result<(), IoError> {
+    for entry in easyhub_fsio::read_dir(proof, dir).map_err(err(IoOp::List, dir))? {
         let entry = entry.map_err(err(IoOp::List, dir))?;
         let path = entry.path();
-        let kind = entry.file_type().map_err(err(IoOp::List, &path))?;
+        let kind = entry.file_type(proof).map_err(err(IoOp::List, &path))?;
         if kind.is_dir() {
-            sync_tree(&path)?;
+            sync_tree(proof, &path)?;
         } else {
             // FlushFileBuffers needs a handle with write access on Windows.
-            let file = OpenOptions::new().write(true).open(&path).map_err(err(IoOp::Open, &path))?;
+            let file = OpenOptions::new().write(true).open(proof, &path).map_err(err(IoOp::Open, &path))?;
             sync_file(&file, &path)?;
         }
     }
@@ -335,17 +336,21 @@ fn sync_tree(dir: &Path) -> Result<(), IoError> {
 }
 
 /// Deletes every `publish_file` tmp in `dir` (SM §7.4 open sweep). Returns how many.
-pub fn sweep_tmp<L: WriteLane>(_lane: &InLane<L>, dir: &Path) -> Result<usize, IoError> {
-    sweep_tmp_unlaned(dir)
+pub fn sweep_tmp<L: WriteLane>(lane: &InLane<L>, dir: &Path) -> Result<usize, IoError> {
+    sweep_tmp_on(lane, dir)
 }
 
 pub(crate) fn sweep_tmp_unlaned(dir: &Path) -> Result<usize, IoError> {
+    sweep_tmp_on(&Unlaned, dir)
+}
+
+fn sweep_tmp_on<P: WriteProof>(proof: &P, dir: &Path) -> Result<usize, IoError> {
     let mut removed = 0;
-    for entry in std::fs::read_dir(dir).map_err(err(IoOp::List, dir))? {
+    for entry in easyhub_fsio::read_dir(proof, dir).map_err(err(IoOp::List, dir))? {
         let entry = entry.map_err(err(IoOp::List, dir))?;
         if is_tmp_name(&entry.file_name().to_string_lossy()) {
             let path = entry.path();
-            std::fs::remove_file(&path).map_err(err(IoOp::Remove, &path))?;
+            easyhub_fsio::remove_file(proof, &path).map_err(err(IoOp::Remove, &path))?;
             removed += 1;
         }
     }
@@ -366,7 +371,7 @@ pub fn boot_probe<L: WriteLane>(lane: &InLane<L>, data_dir: &Path) -> Result<(),
     sync_dir(data_dir)?;
     let probe = data_dir.join(format!(".store-probe-{:016x}", rand::random::<u64>()));
     publish_file(lane, &probe, b"probe")?;
-    std::fs::remove_file(&probe).map_err(err(IoOp::Remove, &probe))?;
+    easyhub_fsio::remove_file(lane, &probe).map_err(err(IoOp::Remove, &probe))?;
     Ok(())
 }
 
@@ -411,9 +416,9 @@ mod tests {
         let path = dir.path().join("a/b/c.json");
         publish_file_unlaned(&path, b"one").unwrap();
         publish_file_unlaned(&path, b"two").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-        std::fs::write(dir.path().join("a/b/.c.json.tmp-0123456789abcdef"), b"").unwrap();
+        assert_eq!(easyhub_testkit::read(&path), b"two");
+        assert_eq!(easyhub_testkit::entry_names(path.parent().unwrap()).len(), 1);
+        easyhub_testkit::write(dir.path().join("a/b/.c.json.tmp-0123456789abcdef"), b"");
         assert_eq!(sweep_tmp_unlaned(&dir.path().join("a/b")).unwrap(), 1);
         sync_dir(dir.path()).unwrap();
     }
@@ -438,17 +443,17 @@ mod tests {
         drop(create_new_file(&created, Access::OwnerOnly).unwrap());
         assert!(is_owner_only(&created).unwrap());
         drop(create_new_file(&deep.join("plain.bin"), Access::Inherit).unwrap());
-        std::fs::write(deep.join(".x.tmp-0123456789abcdef"), b"").unwrap();
+        easyhub_testkit::write(deep.join(".x.tmp-0123456789abcdef"), b"");
         assert_eq!(sweep_tmp_unlaned(&deep).unwrap(), 1);
         let stage = dir.path().join("s".repeat(150)).join("t".repeat(150));
         create_dir_durable(&stage).unwrap();
         publish_file_unlaned(&stage.join("inner.json"), b"{}").unwrap();
         let target = dir.path().join("u".repeat(150)).join("v".repeat(160));
         create_dir_durable(target.parent().unwrap()).unwrap();
-        sync_tree(&stage).unwrap();
+        sync_tree(&Unlaned, &stage).unwrap();
         durable_rename(&stage, &target).unwrap();
-        assert_eq!(std::fs::read(target.join("inner.json")).unwrap(), b"{}");
-        assert_eq!(std::fs::read(&moved).unwrap(), b"two");
+        assert_eq!(easyhub_testkit::read(target.join("inner.json")), b"{}");
+        assert_eq!(easyhub_testkit::read(&moved), b"two");
     }
 
     #[test]
@@ -463,7 +468,7 @@ mod tests {
         let published = dir.path().join("p/config.json");
         publish_file_with(&published, b"{}", Access::OwnerOnly).unwrap();
         assert!(is_owner_only(&published).unwrap());
-        assert_eq!(std::fs::read(&published).unwrap(), b"{}");
+        assert_eq!(easyhub_testkit::read(&published), b"{}");
         let plain = dir.path().join("plain.txt");
         publish_file_with(&plain, b"x", Access::Inherit).unwrap();
         assert!(!is_owner_only(&plain).unwrap());

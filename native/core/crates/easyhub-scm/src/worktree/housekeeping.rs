@@ -3,12 +3,12 @@
 //! links the ledger does not know, and the recursive delete. The sync functions are bodies of
 //! lane jobs; the `Worktrees` methods run them there.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_protocol::RemovalRemnant;
 use easyhub_workspace::pathguard::canonical_path;
 use sha2::Digest;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
 use crate::locks::path_key;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::errors;
 use crate::worktree::include;
 use crate::worktree::manager::GitWorktree;
@@ -30,15 +30,9 @@ const REMOVE_RETRIES: u32 = 6;
 const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(150);
 const EDITOR_RECOVERY: &str = "editor-recovery";
 
-/// A directory git can run in for this record's repository.
-pub(crate) fn repo_cwd(record: &WorktreeRecord) -> PathBuf {
-    let project = PathBuf::from(&record.project_path);
-    if project.exists() { project } else { PathBuf::from(&record.repo_common_dir) }
-}
-
 /// True only when `path` definitely does not exist; an unreadable location is not "gone".
-pub(crate) fn is_gone(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
+pub(crate) fn is_gone<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    match easyhub_fsio::symlink_metadata(proof, path) {
         Ok(_) => false,
         Err(error) => matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
     }
@@ -52,13 +46,13 @@ pub(crate) struct AdminRegistration {
 }
 
 /// The repository's `<common dir>/worktrees/<name>` admin dirs; unreadable ones are skipped.
-pub(crate) fn admin_registrations(common_dir: &Path) -> Vec<AdminRegistration> {
+pub(crate) fn admin_registrations<P: ReadProof>(proof: &P, common_dir: &Path) -> Vec<AdminRegistration> {
     let root = common_dir.join("worktrees");
-    let Ok(names) = std::fs::read_dir(&root) else { return Vec::new() };
+    let Ok(names) = easyhub_fsio::read_dir(proof, &root) else { return Vec::new() };
     let mut out = Vec::new();
     for name in names.filter_map(|e| e.ok()) {
         let admin = name.path();
-        let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else { continue };
+        let Ok(text) = easyhub_fsio::read_to_string(proof, admin.join("gitdir")) else { continue };
         let gitdir = text.lines().next().unwrap_or("").trim().to_owned();
         if gitdir.is_empty() {
             continue;
@@ -71,21 +65,21 @@ pub(crate) fn admin_registrations(common_dir: &Path) -> Vec<AdminRegistration> {
 
 /// Drops the git admin dir of a registration whose checkout is definitely gone. A `locked`
 /// registration stays unless `allow_locked`.
-pub(crate) fn prune_registration(common_dir: &Path, worktree_path: &Path, allow_locked: bool) -> bool {
-    if !is_gone(worktree_path) {
+pub(crate) fn prune_registration<P: WriteProof>(proof: &P, common_dir: &Path, worktree_path: &Path, allow_locked: bool) -> bool {
+    if !is_gone(proof, worktree_path) {
         return false;
     }
     let mut pruned = false;
     // `samePath`: git records the real path, the record may spell it through a link or junction.
     let wanted = path_key(&canonical_path(worktree_path));
-    for registration in admin_registrations(common_dir) {
+    for registration in admin_registrations(proof, common_dir) {
         if path_key(&canonical_path(&registration.worktree_path)) != wanted {
             continue;
         }
-        if !allow_locked && !is_gone(&registration.admin.join("locked")) {
+        if !allow_locked && !is_gone(proof, &registration.admin.join("locked")) {
             continue;
         }
-        if std::fs::remove_dir_all(&registration.admin).is_ok() {
+        if easyhub_fsio::remove_dir_all(proof, &registration.admin).is_ok() {
             pruned = true;
         }
     }
@@ -93,16 +87,16 @@ pub(crate) fn prune_registration(common_dir: &Path, worktree_path: &Path, allow_
 }
 
 /// Recursive delete with the retries a busy Windows folder needs. The error text, if it stays.
-pub(crate) fn remove_tree(path: &Path) -> Option<String> {
+pub(crate) fn remove_tree<P: WriteProof>(proof: &P, path: &Path) -> Option<String> {
     let mut last = None;
     for attempt in 0..=REMOVE_RETRIES {
-        match std::fs::remove_dir_all(path) {
+        match easyhub_fsio::remove_dir_all(proof, path) {
             Ok(()) => return None,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => last = Some(error.to_string()),
         }
         if attempt < REMOVE_RETRIES {
-            std::thread::sleep(REMOVE_RETRY_DELAY);
+            easyhub_fsio::sleep(proof, REMOVE_RETRY_DELAY);
         }
     }
     last
@@ -110,9 +104,9 @@ pub(crate) fn remove_tree(path: &Path) -> Option<String> {
 
 /// After the last worktree of a repository is gone, its empty store folder goes (rmdir only,
 /// so another checkout or owner lease keeps it).
-pub(crate) fn prune_empty_root(root: &Path) {
+pub(crate) fn prune_empty_root<P: WriteProof>(proof: &P, root: &Path) {
     for dir in [root.join(".owners"), root.to_path_buf()] {
-        let _ = std::fs::remove_dir(dir);
+        let _ = easyhub_fsio::remove_dir(proof, dir);
     }
 }
 
@@ -162,11 +156,11 @@ fn recovery_scopes(record: &WorktreeRecord, journals: &Path) -> Option<Vec<Scope
 
 /// A store is empty when every existing ancestor is a plain directory and nothing is in it;
 /// anything unreadable or unknown is retained.
-fn store_is_empty(scope: &Scope) -> bool {
+fn store_is_empty<P: ReadProof>(proof: &P, scope: &Scope) -> bool {
     let Some(parent) = scope.directory.parent() else { return false };
     let chain = [parent.parent(), Some(parent), Some(scope.directory.as_path())];
     for directory in chain.into_iter().flatten() {
-        match std::fs::symlink_metadata(directory) {
+        match easyhub_fsio::symlink_metadata(proof, directory) {
             Ok(info) => {
                 let real = easyhub_workspace::pathguard::canonical(directory).ok();
                 if !info.is_dir() || info.file_type().is_symlink() || real.as_deref().map(resolved_text) != Some(resolved_text(directory)) {
@@ -177,7 +171,7 @@ fn store_is_empty(scope: &Scope) -> bool {
             Err(_) => return false,
         }
     }
-    match std::fs::read_dir(&scope.directory) {
+    match easyhub_fsio::read_dir(proof, &scope.directory) {
         Ok(mut entries) => entries.next().is_none(),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
@@ -185,7 +179,7 @@ fn store_is_empty(scope: &Scope) -> bool {
 
 /// An old descriptor may still name Electron's profile after migration moved its journals.
 /// Keep the descriptor unchanged, but check both migration destinations before pruning it.
-fn store_is_clear(scope: &Scope, journals: &Path) -> bool {
+fn store_is_clear<P: ReadProof>(proof: &P, scope: &Scope, journals: &Path) -> bool {
     let Some(digest) = scope.directory.file_name() else { return false };
     let mut directories = vec![scope.directory.clone(), journals.join(digest)];
     if let Some(data) = journals.parent() {
@@ -193,19 +187,19 @@ fn store_is_clear(scope: &Scope, journals: &Path) -> bool {
     }
     directories.sort();
     directories.dedup();
-    directories.into_iter().all(|directory| store_is_empty(&Scope { root: scope.root.clone(), directory }))
+    directories.into_iter().all(|directory| store_is_empty(proof, &Scope { root: scope.root.clone(), directory }))
 }
 
 /// The first retained store's root, `Err(path)` of the record when its descriptors are malformed.
-fn retained_store(record: &WorktreeRecord, journals: &Path) -> Option<String> {
+fn retained_store<P: ReadProof>(proof: &P, record: &WorktreeRecord, journals: &Path) -> Option<String> {
     match recovery_scopes(record, journals) {
         None => Some(record.path.clone()),
-        Some(scopes) => scopes.iter().find(|scope| !store_is_clear(scope, journals)).map(|scope| scope.root.to_string_lossy().into_owned()),
+        Some(scopes) => scopes.iter().find(|scope| !store_is_clear(proof, scope, journals)).map(|scope| scope.root.to_string_lossy().into_owned()),
     }
 }
 
-fn links_to_directory(path: &Path) -> bool {
-    match std::fs::metadata(path) {
+fn links_to_directory<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    match easyhub_fsio::metadata(proof, path) {
         Ok(info) => info.is_dir(),
         // Dangling: nothing to descend into.
         Err(error) => !matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
@@ -213,7 +207,7 @@ fn links_to_directory(path: &Path) -> bool {
 }
 
 /// The directory links in the checkout that the ledger does not know, or why it cannot tell.
-fn unrecorded_links(record: &WorktreeRecord) -> Result<Vec<String>, (&'static str, String)> {
+fn unrecorded_links<P: ReadProof>(proof: &P, record: &WorktreeRecord) -> Result<Vec<String>, (&'static str, String)> {
     let recorded: std::collections::HashSet<String> =
         include::ledger_of(record).iter().filter(|item| item.mode == "link").map(|item| path_key(Path::new(&item.path))).collect();
     let base = PathBuf::from(&record.path);
@@ -221,7 +215,7 @@ fn unrecorded_links(record: &WorktreeRecord) -> Result<Vec<String>, (&'static st
     let mut pending = vec![base.clone()];
     let mut scanned = 0usize;
     while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match easyhub_fsio::read_dir(proof, &dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -241,11 +235,11 @@ fn unrecorded_links(record: &WorktreeRecord) -> Result<Vec<String>, (&'static st
                 continue;
             }
             let path = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(meta) = entry.metadata(proof) else { continue };
             // A junction is a link here too (a reparse point), so it is never descended.
             let link = meta.file_type().is_symlink() || include::is_junction(&meta);
             if link {
-                if !recorded.contains(&path_key(&path)) && links_to_directory(&path) {
+                if !recorded.contains(&path_key(&path)) && links_to_directory(proof, &path) {
                     let rel = path.strip_prefix(&base).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                     found.push(rel);
                 }
@@ -272,38 +266,39 @@ mod tests {
         let common = dir.path().join("common");
         let gone = dir.path().join("gone");
         let admin = common.join("worktrees").join("a");
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::write(admin.join("gitdir"), format!("{}\n", gone.join(".git").display())).unwrap();
-        std::fs::write(admin.join("locked"), "").unwrap();
-        assert!(!prune_registration(&common, &gone, false), "locked stays");
-        assert!(prune_registration(&common, &gone, true));
-        assert!(!admin.exists());
-        std::fs::create_dir_all(&gone).unwrap();
-        assert!(!prune_registration(&common, &gone, true), "an existing checkout is never pruned");
+        easyhub_testkit::create_dir_all(&admin);
+        easyhub_testkit::write(admin.join("gitdir"), format!("{}\n", gone.join(".git").display()));
+        easyhub_testkit::write(admin.join("locked"), "");
+        assert!(!prune_registration(&easyhub_fsio::Unlaned, &common, &gone, false), "locked stays");
+        assert!(prune_registration(&easyhub_fsio::Unlaned, &common, &gone, true));
+        assert!(!easyhub_testkit::exists(&admin));
+        easyhub_testkit::create_dir_all(&gone);
+        assert!(!prune_registration(&easyhub_fsio::Unlaned, &common, &gone, true), "an existing checkout is never pruned");
     }
 
+    #[cfg_attr(windows, allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "Windows test fixture falls back to mklink /J"))]
     #[test]
     fn an_unrecorded_directory_link_is_found_and_a_recorded_one_is_not() {
         let dir = crate::golden_tests::real_tempdir();
         let checkout = dir.path().join("co");
         let target = dir.path().join("target");
-        std::fs::create_dir_all(checkout.join("sub")).unwrap();
-        std::fs::create_dir_all(&target).unwrap();
+        easyhub_testkit::create_dir_all(checkout.join("sub"));
+        easyhub_testkit::create_dir_all(&target);
         let link = checkout.join("sub").join("deps");
         #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_dir(&target, &link).is_ok()
+        let made = easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, &target, &link).is_ok()
             || std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().is_ok_and(|o| o.status.success());
         #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        let made = easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, &target, &link).is_ok();
         assert!(made);
         let mut record = crate::worktree::retention::test_record(&checkout);
-        assert_eq!(unrecorded_links(&record).unwrap(), ["sub/deps"]);
+        assert_eq!(unrecorded_links(&easyhub_fsio::Unlaned, &record).unwrap(), ["sub/deps"]);
         record.extra.insert(
             "resources".into(),
             serde_json::json!({ "includes": [{ "rel": "sub/deps", "path": link.to_string_lossy(), "mode": "link", "status": "created" }] }),
         );
-        assert!(unrecorded_links(&record).unwrap().is_empty());
-        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        assert!(unrecorded_links(&easyhub_fsio::Unlaned, &record).unwrap().is_empty());
+        assert!(easyhub_testkit::entry_names(&target).is_empty());
     }
 
     #[test]
@@ -320,15 +315,15 @@ mod tests {
         let mut record = crate::worktree::retention::test_record(&checkout);
         record.extra.insert("editorRecoveryStores".into(), serde_json::json!([{ "root": root, "directory": old }]));
         let descriptor = record.extra.clone();
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::write(staged.join("journal"), "pending recovery").unwrap();
-        assert!(!old.exists());
-        assert_eq!(retained_store(&record, &journals), Some(root.to_string_lossy().into_owned()));
-        std::fs::create_dir_all(&journals).unwrap();
-        std::fs::rename(&staged, &current).unwrap();
-        assert_eq!(retained_store(&record, &journals), Some(root.to_string_lossy().into_owned()));
-        std::fs::remove_file(current.join("journal")).unwrap();
-        assert_eq!(retained_store(&record, &journals), None);
+        easyhub_testkit::create_dir_all(&staged);
+        easyhub_testkit::write(staged.join("journal"), "pending recovery");
+        assert!(!easyhub_testkit::exists(&old));
+        assert_eq!(retained_store(&easyhub_fsio::Unlaned, &record, &journals), Some(root.to_string_lossy().into_owned()));
+        easyhub_testkit::create_dir_all(&journals);
+        easyhub_fsio::rename(&easyhub_fsio::Unlaned, &staged, &current).unwrap();
+        assert_eq!(retained_store(&easyhub_fsio::Unlaned, &record, &journals), Some(root.to_string_lossy().into_owned()));
+        easyhub_testkit::remove_file(current.join("journal"));
+        assert_eq!(retained_store(&easyhub_fsio::Unlaned, &record, &journals), None);
         assert_eq!(record.extra, descriptor, "probing must not expand persisted descriptors");
     }
 
@@ -341,14 +336,18 @@ mod tests {
         let store = dir.path().join("data").join(EDITOR_RECOVERY).join(digest);
         let mut record = crate::worktree::retention::test_record(&checkout);
         record.extra.insert("editorRecoveryStores".into(), serde_json::json!([{ "root": root, "directory": store }]));
-        assert_eq!(retained_store(&record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)), None);
-        std::fs::create_dir_all(&store).unwrap();
-        assert_eq!(retained_store(&record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)), None, "an empty store is clear");
-        std::fs::write(store.join("journal"), "x").unwrap();
-        assert!(retained_store(&record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)).is_some());
+        assert_eq!(retained_store(&easyhub_fsio::Unlaned, &record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)), None);
+        easyhub_testkit::create_dir_all(&store);
+        assert_eq!(
+            retained_store(&easyhub_fsio::Unlaned, &record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)),
+            None,
+            "an empty store is clear"
+        );
+        easyhub_testkit::write(store.join("journal"), "x");
+        assert!(retained_store(&easyhub_fsio::Unlaned, &record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)).is_some());
         record.extra.insert("editorRecoveryStores".into(), serde_json::json!([{ "root": root, "directory": dir.path() }]));
         assert_eq!(
-            retained_store(&record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)),
+            retained_store(&easyhub_fsio::Unlaned, &record, &dir.path().join("data").join(easyhub_workspace::recovery::JOURNALS_DIR)),
             Some(record.path.clone()),
             "a malformed descriptor retains"
         );
@@ -360,17 +359,18 @@ impl Worktrees {
     /// the record's is compared canonical too (`samePath`).
     pub(crate) async fn registration_for(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Option<GitWorktree>, ScmFailure> {
         let wanted = path_key(&self.canonical_paths(vec![PathBuf::from(&record.path)], cancel).await?[0]);
-        Ok(self.list_git_worktrees(&repo_cwd(record), cancel).await?.into_iter().find(|row| path_key(Path::new(&row.path)) == wanted))
+        let cwd = self.repo_cwd_of(record, cancel).await?;
+        Ok(self.list_git_worktrees(&cwd, cancel).await?.into_iter().find(|row| path_key(Path::new(&row.path)) == wanted))
     }
 
     pub(crate) async fn prune_registration(&self, record: &WorktreeRecord, allow_locked: bool, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
         let (common, path) = (PathBuf::from(&record.repo_common_dir), PathBuf::from(&record.path));
-        on_lane(self.scm().lane, cancel, move || prune_registration(&common, &path, allow_locked)).await
+        in_lane(self.scm().lane, cancel, move |lane| prune_registration(lane, &common, &path, allow_locked)).await
     }
 
     pub(crate) async fn remove_tree(&self, path: &Path, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
         let path = path.to_path_buf();
-        on_lane(self.scm().lane, cancel, move || remove_tree(&path)).await
+        in_lane(self.scm().lane, cancel, move |lane| remove_tree(lane, &path)).await
     }
 
     pub(crate) async fn prune_empty_repo_root(&self, repo_common_dir: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
@@ -379,7 +379,7 @@ impl Worktrees {
             return Ok(());
         }
         let root = crate::worktree::names::managed_root(self.data_dir(), Path::new(repo_common_dir));
-        on_lane(self.scm().lane, cancel, move || prune_empty_root(&root)).await
+        in_lane(self.scm().lane, cancel, move |lane| prune_empty_root(lane, &root)).await
     }
 
     /// File-host seam (Node `withWorktreeRecoveryStore`): records the host-owned journal scope
@@ -402,7 +402,7 @@ impl Worktrees {
         let contained = self.all_records(cancel).await?.into_iter().find(|r| easyhub_workspace::pathguard::is_within(Path::new(&r.path), root));
         let Some(entry) = contained else {
             let (store, wanted) = (self.data_dir().join(crate::worktree::registry::STORE_DIR), root.to_path_buf());
-            let inside = on_lane(self.scm().lane, cancel, move || {
+            let inside = in_lane(self.scm().lane, cancel, move |_lane| {
                 let canonical = easyhub_workspace::pathguard::canonical(&store).ok();
                 [Some(store), canonical].into_iter().flatten().any(|s| easyhub_workspace::pathguard::is_within(&s, &wanted))
             })
@@ -412,7 +412,8 @@ impl Worktrees {
             }
             return run().await;
         };
-        let opened = self.scm().open(&repo_cwd(&entry), cancel).await?;
+        let cwd = self.repo_cwd_of(&entry, cancel).await?;
+        let opened = self.scm().open(&cwd, cancel).await?;
         let _lock = opened.lock_repository().await?;
         let needs_ready = matches!(action, RecoveryAction::Write | RecoveryAction::Restore);
         let Some(record) = self.record(cancel, &entry.id).await?.filter(|r| !(needs_ready && r.state != "ready")) else {
@@ -440,11 +441,11 @@ impl Worktrees {
                 // Only descriptors of verifiably empty or missing stores may be pruned.
                 let probe = record.clone();
                 let journals = journals.clone();
-                let kept = on_lane(self.scm().lane, cancel, move || {
+                let kept = in_lane(self.scm().lane, cancel, move |lane| {
                     recovery_scopes(&probe, &journals)
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|s| !store_is_clear(s, &journals))
+                        .filter(|s| !store_is_clear(lane, s, &journals))
                         .map(|s| serde_json::json!({ "root": s.root, "directory": s.directory }))
                         .collect::<Vec<_>>()
                 })
@@ -472,7 +473,7 @@ impl Worktrees {
             return Ok(());
         }
         let (probe, journals) = (record.clone(), self.journals());
-        match on_lane(self.scm().lane, cancel, move || retained_store(&probe, &journals)).await? {
+        match in_lane(self.scm().lane, cancel, move |lane| retained_store(lane, &probe, &journals)).await? {
             Some(root) => Err(errors::file_recovery(record.id.clone(), record.path.clone(), root)),
             None => Ok(()),
         }
@@ -482,7 +483,7 @@ impl Worktrees {
     /// remove` can descend through one on Windows and delete its target's files.
     pub(crate) async fn assert_no_unrecorded_links(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let probe = record.clone();
-        let scan = on_lane(self.scm().lane, cancel, move || unrecorded_links(&probe)).await?;
+        let scan = in_lane(self.scm().lane, cancel, move |lane| unrecorded_links(lane, &probe)).await?;
         match scan {
             Err((reason, message)) => Err(errors::path_unsafe_with(record.id.clone(), record.path.clone(), reason, message, None)),
             Ok(found) if found.is_empty() => Ok(()),

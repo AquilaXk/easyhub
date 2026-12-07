@@ -602,14 +602,14 @@ impl Checkouts for Inner {
         let registry = self.ops.wt.registry().clone();
         let folder = PathBuf::from(folder);
         self.ops
-            .on_disk(cancel, move || {
+            .in_disk(cancel, move |lane| {
                 let Ok(identity) = easyhub_scm::repo::discover(&folder) else { return Ok(None) };
                 let Some(top) = identity.work_tree else { return Ok(None) };
                 let key = |p: &std::path::Path| easyhub_scm::locks::path_key(p);
                 if key(&identity.git_dir) == key(&identity.common_dir) {
                     return Ok(Some(Checkout { top_level: text(&top), external: false }));
                 }
-                let entries = registry.read().map_err(|_| errors::busy(RefusalReason::WorkspaceAdmissionUnreadable))?;
+                let entries = registry.read(lane).map_err(|_| errors::busy(RefusalReason::WorkspaceAdmissionUnreadable))?;
                 let managed = entries.values().any(|r| key(std::path::Path::new(&r.path)) == key(&top));
                 Ok(Some(Checkout { top_level: text(&top), external: !managed }))
             })

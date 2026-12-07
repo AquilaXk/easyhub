@@ -1,15 +1,12 @@
 //! One buffered, rotating JSONL file: Node's `_appendLocalTrace` / `_flushLocalTrace` /
 //! `_rotateLocalTraceIfNeeded` (and the same shapes for `tool-failures.jsonl`).
 
-// Sanctioned home of the trace's blocking file work: `flush` runs as a job on a blocking lane
-// (see the crate docs), never on RT-C/RT-W.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the trace spool's flush is blocking file I/O run on a blocking lane")]
-
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+use easyhub_fsio::WriteProof;
 
 /// Test hooks (feature `flush-probe`) for the spool file at one path: `writing` runs with each chunk just before it is
 /// appended (a test holds the flush there), `blocked` runs when a flush finds another flush writing and waits for it.
@@ -128,7 +125,7 @@ impl Spool {
         Warning { key: format!("{}:{name}", self.kind.prefix()), message: format!("[{}] {text} ({error})", self.kind.prefix()) }
     }
 
-    pub(crate) fn flush(&self, now_ms: i64) -> Vec<Warning> {
+    pub(crate) fn flush<P: WriteProof>(&self, proof: &P, now_ms: i64) -> Vec<Warning> {
         // One write at a time, as Node keeps one in flight: a second flusher that took the next chunk must not reach the
         // file before the chunk ahead of it.
         #[cfg(feature = "flush-probe")]
@@ -148,48 +145,50 @@ impl Spool {
         };
         let mut warnings = Vec::new();
         let (spool_name, spool_text) = self.kind.spool_warning();
-        if let Err(error) = ensure_parent(&self.path) {
+        if let Err(error) = ensure_parent(proof, &self.path) {
             warnings.push(self.warning(spool_name, spool_text, &error));
             return warnings;
         }
         if self.rotates {
-            warnings.extend(self.maybe_rotate(now_ms));
+            warnings.extend(self.maybe_rotate(proof, now_ms));
         }
         #[cfg(feature = "flush-probe")]
         if let Some(probe) = flush_probe::get(&self.path) {
             probe.writing(&chunk);
         }
-        if let Err(error) = append(&self.path, chunk.as_bytes()) {
+        if let Err(error) = append(proof, &self.path, chunk.as_bytes()) {
             warnings.push(self.warning(spool_name, spool_text, &error));
         }
         warnings
     }
 
     /// Stat check at most once per `check_ms` (the first flush always checks).
-    fn maybe_rotate(&self, now_ms: i64) -> Option<Warning> {
+    fn maybe_rotate<P: WriteProof>(&self, proof: &P, now_ms: i64) -> Option<Warning> {
         let mut state = self.lock();
         if state.last_rotate_check_ms != 0 && now_ms - state.last_rotate_check_ms < self.check_ms {
             return None;
         }
         state.last_rotate_check_ms = now_ms;
         drop(state);
-        let size = fs::metadata(&self.path).ok()?.len();
+        let size = easyhub_fsio::metadata(proof, &self.path).ok()?.len();
         if size <= MAX_BYTES {
             return None;
         }
         // Both files rotate through `_rotateLocalTraceIfNeeded`, whose one handler warns under the trace's key.
-        self.rotate().err().map(|error| Warning { key: "agent-trace:local-rotate".to_owned(), message: format!("[agent-trace] local rotate failed ({error})") })
+        self.rotate(proof)
+            .err()
+            .map(|error| Warning { key: "agent-trace:local-rotate".to_owned(), message: format!("[agent-trace] local rotate failed ({error})") })
     }
 
     /// `.N-1 -> .N` … `.1 -> .2`, live -> `.1`; the oldest generation is overwritten.
-    fn rotate(&self) -> std::io::Result<()> {
+    fn rotate<P: WriteProof>(&self, proof: &P) -> std::io::Result<()> {
         for generation in (1..self.keep).rev() {
             let source = numbered(&self.path, generation);
-            if source.exists() {
-                fs::rename(&source, numbered(&self.path, generation + 1))?;
+            if easyhub_fsio::exists(proof, &source).unwrap_or(false) {
+                easyhub_fsio::rename(proof, &source, numbered(&self.path, generation + 1))?;
             }
         }
-        fs::rename(&self.path, numbered(&self.path, 1))
+        easyhub_fsio::rename(proof, &self.path, numbered(&self.path, 1))
     }
 }
 
@@ -199,22 +198,22 @@ fn numbered(path: &Path, generation: usize) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn ensure_parent(path: &Path) -> std::io::Result<()> {
+fn ensure_parent<P: WriteProof>(proof: &P, path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let mut builder = fs::DirBuilder::new();
+    let mut builder = easyhub_fsio::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(parent)
+    builder.mode(0o700);
+    builder.create(proof, parent)
 }
 
-fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = fs::OpenOptions::new();
+fn append<P: WriteProof>(proof: &P, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = easyhub_fsio::OpenOptions::new();
     options.create(true).append(true);
     // The mode applies on creation only; Windows ignores POSIX bits.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(bytes)
+    options.mode(0o600);
+    options.open(proof, path)?.write_all(bytes)
 }

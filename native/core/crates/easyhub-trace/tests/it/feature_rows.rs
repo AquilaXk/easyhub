@@ -109,7 +109,7 @@ fn the_trace_and_failure_files_never_hold_a_credential() {
         "resultText": "Session \"s\" closed: aborted during call",
     }));
     trace.tool(&cancelled, 1001);
-    assert!(trace.flush(1002).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 1002).is_empty());
     let traced = fs::read_to_string(&trace_path).unwrap();
     let failed = fs::read_to_string(&failures_path).unwrap();
     for secret in ["tok-abc", "hunter2", "sekret", "pw-xyz", "qq9", "key-777"] {
@@ -171,7 +171,7 @@ fn the_writer_leaves_the_cache_break_row_in_the_trace_file() {
         "source": "image_strip_retry", "provider": "p", "model": "m", "previousCount": 2, "nextCount": 2,
     }));
     trace.cache_break(&record, 1_700_000_000_000);
-    assert!(trace.flush(1_700_000_000_000).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 1_700_000_000_000).is_empty());
     let written = fs::read_to_string(dir.path().join("history").join("agent-trace.jsonl")).unwrap();
     let lines: Vec<Value> = written.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 1);
@@ -309,12 +309,12 @@ fn a_flush_started_while_another_writes_waits_and_keeps_the_rows_in_order() {
         // Owned here: a failed assertion drops it, which frees the held flush instead of leaving the scope waiting for it.
         let release = release;
         trace.append(&row(1), now);
-        let first = scope.spawn(|| trace.flush(now));
+        let first = scope.spawn(|| trace.flush(&easyhub_fsio::Unlaned, now));
         let Event::Writing(chunk) = next() else { panic!("the first flush did not write first") };
         assert_eq!(chunk.lines().collect::<Vec<_>>(), [line(1)], "the first write holds only the row queued before it");
         trace.append(&row(2), now);
         trace.append(&row(3), now);
-        let second = scope.spawn(|| trace.flush(now));
+        let second = scope.spawn(|| trace.flush(&easyhub_fsio::Unlaned, now));
         assert!(matches!(next(), Event::Blocked), "a second flush wrote while the first held its write");
         release.send(()).unwrap();
         let Event::Writing(chunk) = next() else { panic!("the second flush did not write after the first") };

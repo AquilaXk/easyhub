@@ -1,8 +1,6 @@
 //! The engine shared by every front end (tools, panes, turn review, worktrees): one git
 //! runner, one inspector, one set of per-repository write locks.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -109,7 +107,7 @@ impl Scm {
     /// nothing else. Returns how many it removed.
     pub async fn sweep_commit_scratch(&self, cancel: &CancellationToken) -> Result<usize, ScmFailure> {
         let root = self.commit_root.clone();
-        on_lane(self.lane, cancel, move || sweep_dead_commit_scratch(&root, SystemTime::now())).await
+        crate::repo::in_lane(self.lane, cancel, move |lane| sweep_dead_commit_scratch(lane, &root, SystemTime::now())).await
     }
 
     /// The GitHub sign-in flow (DS §5.4).
@@ -192,8 +190,8 @@ fn scratch_owner_alive(owner: u64) -> bool {
 /// a pid decides by liveness alone (no age override: a commit parked in a slow hook for a day
 /// still owns its index); a name without one (an older build, a foreign copy) only ages out
 /// after an hour. Every other entry is left alone.
-pub(crate) fn sweep_dead_commit_scratch(root: &Path, now: SystemTime) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else {
+pub(crate) fn sweep_dead_commit_scratch<P: easyhub_fsio::WriteProof>(proof: &P, root: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = easyhub_fsio::read_dir(proof, root) else {
         return 0;
     };
     entries
@@ -203,7 +201,7 @@ pub(crate) fn sweep_dead_commit_scratch(root: &Path, now: SystemTime) -> usize {
             let Some(after) = name.to_str().and_then(|name| name.strip_prefix(COMMIT_SCRATCH_PREFIX)) else {
                 return false;
             };
-            let Ok(info) = std::fs::metadata(entry.path()) else {
+            let Ok(info) = easyhub_fsio::metadata(proof, entry.path()) else {
                 return false;
             };
             let orphaned = match scratch_owner(after) {
@@ -215,7 +213,7 @@ pub(crate) fn sweep_dead_commit_scratch(root: &Path, now: SystemTime) -> usize {
             }
             // Restarts the lane lease per scratch folder removed.
             easyhub_rt::job_progress();
-            let removed = if info.is_dir() { std::fs::remove_dir_all(entry.path()) } else { std::fs::remove_file(entry.path()) };
+            let removed = if info.is_dir() { easyhub_fsio::remove_dir_all(proof, entry.path()) } else { easyhub_fsio::remove_file(proof, entry.path()) };
             removed.is_ok()
         })
         .count()

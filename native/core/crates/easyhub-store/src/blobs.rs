@@ -3,11 +3,13 @@
 //! (`easyhub_migrate::legacy_blobs`).
 //!
 //! Nothing deletes a blob (FORMAT.md §4.3), and a log rewrite deletes none, so a published blob needs no hold.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blob file I/O runs only in lane jobs (lane proof arguments)")]
 
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::Unlaned;
 
 use easyhub_protocol::BlobDescriptor;
 use easyhub_protocol::MAX_BLOB_BYTES;
@@ -87,40 +89,44 @@ impl BlobStore {
 
     /// [`Self::put_unlaned`] creating the file with `access` ([`crate::fsio::publish_file_with`], which needs no write
     /// lane): the session's prompt-attachment intake and staged originals publish from the lane they run on.
-    pub fn put_with<L: IoLane>(&self, _lane: &InLane<L>, bytes: &[u8], access: Access) -> Result<Digest, BlobError> {
-        self.put_unlaned(bytes, |path, bytes| crate::fsio::publish_file_with(path, bytes, access))
+    pub fn put_with<L: IoLane>(&self, lane: &InLane<L>, bytes: &[u8], access: Access) -> Result<Digest, BlobError> {
+        self.put_on(lane, bytes, |path, bytes| crate::fsio::publish_file_with(path, bytes, access))
     }
 
     /// [`Self::put_unlaned`] on a write lane.
     pub fn put<L: crate::fsio::WriteLane>(&self, lane: &InLane<L>, bytes: &[u8]) -> Result<Digest, BlobError> {
-        self.put_unlaned(bytes, |path, bytes| crate::fsio::publish_file(lane, path, bytes))
+        self.put_on(lane, bytes, |path, bytes| crate::fsio::publish_file(lane, path, bytes))
     }
 
     /// Publishes `bytes` (SM §7.5 step 1) for a frame about to be committed and returns their digest. An existing file whose
     /// bytes hash to its name is kept; any other (unreadable, or cut short by a crash) is replaced by the publish's rename:
     /// these bytes are the ones the name stands for (`saveBuffer`, `attachments/store.mjs:146-160`).
     pub(crate) fn put_unlaned(&self, bytes: &[u8], publish: impl FnOnce(&Path, &[u8]) -> Result<(), IoError>) -> Result<Digest, BlobError> {
+        self.put_on(&Unlaned, bytes, publish)
+    }
+
+    fn put_on<P: ReadProof>(&self, proof: &P, bytes: &[u8], publish: impl FnOnce(&Path, &[u8]) -> Result<(), IoError>) -> Result<Digest, BlobError> {
         if bytes.len() as u64 > MAX_BLOB_BYTES {
             return Err(BlobError::ItemTooLarge { bytes: bytes.len() as u64 });
         }
         let digest = digest_of(bytes);
         let path = self.path(&digest);
-        if read_verified(&path, &digest).is_err() {
+        if read_verified(proof, &path, &digest).is_err() {
             publish(&path, bytes)?;
         }
         Ok(digest)
     }
 
     /// The bytes of `digest`, verified (`blobCorrupt` on a mismatch).
-    pub fn read<L: IoLane>(&self, _lane: &InLane<L>, digest: &Digest) -> Result<Vec<u8>, BlobError> {
-        read_verified(&self.path(digest), digest)
+    pub fn read<L: IoLane>(&self, lane: &InLane<L>, digest: &Digest) -> Result<Vec<u8>, BlobError> {
+        read_verified(lane, &self.path(digest), digest)
     }
 
     /// The size of the stored file of `digest` (`statSync(attachmentPath(ref)).size`, no
     /// verification); `None` when it is not there.
-    pub fn len<L: IoLane>(&self, _lane: &InLane<L>, digest: &Digest) -> Result<Option<u64>, BlobError> {
+    pub fn len<L: IoLane>(&self, lane: &InLane<L>, digest: &Digest) -> Result<Option<u64>, BlobError> {
         let path = self.path(digest);
-        match std::fs::metadata(&path) {
+        match easyhub_fsio::metadata(lane, &path) {
             Ok(meta) => Ok(Some(meta.len())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(err(IoOp::Open, &path)(e).into()),
@@ -130,9 +136,9 @@ impl BlobStore {
     /// Streams the file of `digest` through SHA-256 without holding its bytes: its length when they hash to its name
     /// (`blobCorrupt` otherwise). A reader that pages a blob verifies it once with this, then reads pages with
     /// [`Self::read_range`].
-    pub fn verify<L: IoLane>(&self, _lane: &InLane<L>, digest: &Digest) -> Result<u64, BlobError> {
+    pub fn verify<L: IoLane>(&self, lane: &InLane<L>, digest: &Digest) -> Result<u64, BlobError> {
         let path = self.path(digest);
-        let file = open_blob(&path, digest)?;
+        let file = open_blob(lane, &path, digest)?;
         let mut hasher = Sha256::new();
         let len = std::io::copy(&mut file.take(MAX_BLOB_BYTES + 1), &mut HashWriter(&mut hasher)).map_err(err(IoOp::Read, &path))?;
         let hash = hasher.finalize();
@@ -149,10 +155,10 @@ impl BlobStore {
 
     /// Up to `len` bytes of the file of `digest` from `offset` (fewer at its end), not verified: for a blob
     /// [`Self::verify`] accepted.
-    pub fn read_range<L: IoLane>(&self, _lane: &InLane<L>, digest: &Digest, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+    pub fn read_range<L: IoLane>(&self, lane: &InLane<L>, digest: &Digest, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
         use std::io::Seek as _;
         let path = self.path(digest);
-        let mut file = open_blob(&path, digest)?;
+        let mut file = open_blob(lane, &path, digest)?;
         file.seek(std::io::SeekFrom::Start(offset)).map_err(err(IoOp::Read, &path))?;
         let mut bytes = Vec::with_capacity(len.min(1 << 20));
         file.take(len as u64).read_to_end(&mut bytes).map_err(err(IoOp::Read, &path))?;
@@ -160,7 +166,7 @@ impl BlobStore {
     }
 
     pub(crate) fn read_unlaned(&self, digest: &Digest) -> Result<Vec<u8>, BlobError> {
-        read_verified(&self.path(digest), digest)
+        read_verified(&Unlaned, &self.path(digest), digest)
     }
 }
 
@@ -178,16 +184,16 @@ impl std::io::Write for HashWriter<'_> {
     }
 }
 
-fn open_blob(path: &Path, digest: &Digest) -> Result<std::fs::File, BlobError> {
-    match std::fs::File::open(path) {
+fn open_blob<P: ReadProof>(proof: &P, path: &Path, digest: &Digest) -> Result<easyhub_fsio::File, BlobError> {
+    match easyhub_fsio::File::open(proof, path) {
         Ok(f) => Ok(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(BlobError::Missing { digest: digest.clone() }),
         Err(e) => Err(err(IoOp::Open, path)(e).into()),
     }
 }
 
-fn read_verified(path: &Path, digest: &Digest) -> Result<Vec<u8>, BlobError> {
-    let mut file = match std::fs::File::open(path) {
+fn read_verified<P: ReadProof>(proof: &P, path: &Path, digest: &Digest) -> Result<Vec<u8>, BlobError> {
+    let mut file = match easyhub_fsio::File::open(proof, path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(BlobError::Missing { digest: digest.clone() });

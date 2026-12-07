@@ -176,10 +176,10 @@ impl AgentTrace {
 
     /// Writes what both spools hold (Node's flush, `drainAgentTrace` and the exit hook). The
     /// returned warnings are Node's warn-once stderr lines; a failed write drops its chunk.
-    pub fn flush(&self, now_ms: i64) -> Vec<Warning> {
+    pub fn flush<P: easyhub_fsio::WriteProof>(&self, proof: &P, now_ms: i64) -> Vec<Warning> {
         let mut warnings = Vec::new();
         for spool in [&self.local, &self.failures].into_iter().flatten() {
-            warnings.extend(spool.flush(now_ms));
+            warnings.extend(spool.flush(proof, now_ms));
         }
         warnings
     }

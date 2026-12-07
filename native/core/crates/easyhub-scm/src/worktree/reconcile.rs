@@ -8,8 +8,6 @@
 //! session in the store still references. The count/age limits (`maintenance`) add
 //! `remove_entry_ids`; favorites and `min_age_ms` exempt those and archived-session marks.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -21,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
 use crate::locks::path_key;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::errors;
 use crate::worktree::housekeeping::admin_registrations;
 use crate::worktree::housekeeping::is_gone;
@@ -169,15 +167,22 @@ impl Worktrees {
         let common = PathBuf::from(common_dir);
         let stale = {
             let common = common.clone();
-            on_lane(self.scm().lane, cancel, move || admin_registrations(&common).into_iter().filter(|r| is_gone(&r.worktree_path)).collect::<Vec<_>>()).await?
+            in_lane(self.scm().lane, cancel, move |lane| {
+                admin_registrations(lane, &common).into_iter().filter(|r| is_gone(lane, &r.worktree_path)).collect::<Vec<_>>()
+            })
+            .await?
         };
         if stale.is_empty() {
             return Ok(Vec::new());
         }
         let common_text = common.to_string_lossy().into_owned();
         self.scm().git.outcome(cancel, &common, &["--git-dir", &common_text, "worktree", "prune"], &crate::git::RunOptions::default()).await?;
-        let gone = on_lane(self.scm().lane, cancel, move || {
-            stale.into_iter().filter(|r| !r.admin.exists()).map(|r| r.worktree_path.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        let gone = in_lane(self.scm().lane, cancel, move |lane| {
+            stale
+                .into_iter()
+                .filter(|r| !easyhub_fsio::exists(lane, &r.admin).unwrap_or(false))
+                .map(|r| r.worktree_path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         })
         .await?;
         Ok(gone)
@@ -227,14 +232,14 @@ impl Worktrees {
         let mut stale = Vec::new();
         for repo in repos {
             let common = PathBuf::from(&repo);
-            let found = on_lane(self.scm().lane, cancel, move || {
-                if !common.exists() {
+            let found = in_lane(self.scm().lane, cancel, move |lane| {
+                if !easyhub_fsio::exists(lane, &common).unwrap_or(false) {
                     return Vec::new();
                 }
-                admin_registrations(&common)
+                admin_registrations(lane, &common)
                     .into_iter()
                     // git keeps a locked registration through prune.
-                    .filter(|r| !r.admin.join("locked").exists() && is_gone(&r.worktree_path))
+                    .filter(|r| !easyhub_fsio::exists(lane, r.admin.join("locked")).unwrap_or(false) && is_gone(lane, &r.worktree_path))
                     .map(|r| r.worktree_path.to_string_lossy().into_owned())
                     .collect()
             })
@@ -260,10 +265,7 @@ impl Worktrees {
         }
         let mut budget_used = 0usize;
         for (key, common, project) in repos {
-            let present = {
-                let common = PathBuf::from(&common);
-                on_lane(self.scm().lane, cancel, move || common.exists()).await?
-            };
+            let present = self.path_exists(Path::new(&common), cancel).await?;
             if !present {
                 report.errors.push(json!({ "repoCommonDir": common, "error": "repository missing" }));
                 continue;
@@ -402,7 +404,7 @@ impl Worktrees {
             self.remove_owner_lease(record, cancel).await?;
             report.leases_released.push(record.id.clone());
         }
-        if !Path::new(&record.path).exists() {
+        if !self.path_exists(Path::new(&record.path), cancel).await? {
             report.missing.push(record.id.clone());
         }
         if options.remove_orphans && !owner_live && cleanup_wants(record, is_retained, &options.rules) {

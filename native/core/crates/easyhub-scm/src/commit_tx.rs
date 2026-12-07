@@ -4,8 +4,6 @@
 //! `index.lock`). Everything before `update-ref HEAD <new> <old>` (compare-and-swap) touches only the scratch index and the object
 //! database, so an interrupted run leaves the index, HEAD and every ref as they were.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,8 +11,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::COMMIT_SCRATCH_PREFIX;
 use crate::engine::Repo;
@@ -22,7 +23,7 @@ use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
 use crate::inspect::status::GitFileEntry;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 
 /// The hooks git runs for `commit -m`, in git's own order.
 const COMMIT_HOOKS: [&str; 4] = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"];
@@ -71,7 +72,7 @@ struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &self.0);
     }
 }
 fn not_in_repository(paths: &[String]) -> ScmFailure {
@@ -80,8 +81,8 @@ fn not_in_repository(paths: &[String]) -> ScmFailure {
 
 /// git's own rule for "there is a hook here": the file must be executable, not merely present.
 /// Windows has no executable bit, so there presence is the whole test.
-fn executable_hook(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+fn executable_hook<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    let Ok(meta) = easyhub_fsio::metadata(proof, path) else {
         return false;
     };
     if !meta.is_file() {
@@ -123,15 +124,15 @@ mod tests {
     #[test]
     fn a_scratch_directory_is_named_for_its_owner_and_removed_with_it() {
         let root = tempfile::tempdir().unwrap();
-        let (first, second) = (Scratch::create(root.path()).unwrap(), Scratch::create(root.path()).unwrap());
+        let (first, second) = (Scratch::create(&easyhub_fsio::Unlaned, root.path()).unwrap(), Scratch::create(&easyhub_fsio::Unlaned, root.path()).unwrap());
         assert_ne!(first.0, second.0);
         let name = first.0.file_name().unwrap().to_str().unwrap().to_owned();
         let suffix = name.strip_prefix(&format!("easyhub-commit-{}-", std::process::id())).expect("owner pid in the name");
         assert!(suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_alphanumeric()), "{name}");
-        assert!(first.0.is_dir());
+        assert!(easyhub_testkit::is_dir(&first.0));
         let path = first.0.clone();
         drop(first);
-        assert!(!path.exists());
+        assert!(!easyhub_testkit::exists(&path));
     }
 }
 
@@ -228,7 +229,7 @@ impl Repo {
         if !comparable_text(&absolute.to_string_lossy()).starts_with(&prefix) {
             return Ok(false);
         }
-        Ok(absolute.exists())
+        in_lane(self.scm.lane, &self.cancel, move |lane| easyhub_fsio::exists(lane, &absolute).unwrap_or(false)).await
     }
     /// Commits `paths` with `message`; the result is git's one-line summary.
     pub async fn commit_paths(&self, message: &str, paths: &[String]) -> Result<String, ScmFailure> {
@@ -246,7 +247,7 @@ impl Repo {
         // (`realpath(resolve(cwd))`, git-commit-transaction.ts:1288); a spelling the OS resolves differently would place every
         // selected file outside the repository. An unresolvable cwd stays as given, as Node's `.catch`.
         let place = self.cwd.clone();
-        let real = on_lane(self.scm.lane, &self.cancel, move || std::fs::canonicalize(&place).ok().map(plain_path)).await?;
+        let real = in_lane(self.scm.lane, &self.cancel, move |lane| easyhub_fsio::canonicalize(lane, &place).ok().map(plain_path)).await?;
         let at = Repo { cwd: real.unwrap_or_else(|| self.cwd.clone()), ..self.clone() };
         at.commit_paths_at(message, paths).await
     }
@@ -392,8 +393,10 @@ impl Repo {
             return Ok(Vec::new());
         }
         let hooks_dir = self.root()?.join(dir.trim());
-        on_lane(self.scm.lane, &self.cancel, move || COMMIT_HOOKS.iter().copied().filter(|name| executable_hook(&hooks_dir.join(name))).collect::<Vec<_>>())
-            .await
+        in_lane(self.scm.lane, &self.cancel, move |lane| {
+            COMMIT_HOOKS.iter().copied().filter(|name| executable_hook(lane, &hooks_dir.join(name))).collect::<Vec<_>>()
+        })
+        .await
     }
 
     /// `commit.cleanup`, read the way git reads it: exit 1 is "not set", any other failure is
@@ -437,7 +440,8 @@ impl Repo {
         // Config git validates before it runs anything is validated first too: an unusable
         // `commit.cleanup` must not cost a hook run.
         let cleanup = self.cleanup_mode().await?;
-        ensure_no_index_lock(&git_dir)?;
+        let check_dir = git_dir.clone();
+        in_lane(self.scm.lane, &self.cancel, move |lane| ensure_no_index_lock(lane, &check_dir)).await??;
         let hooks = self.hook_runner_available().await?;
         let present = self.present_hooks().await?;
         if !hooks && !present.is_empty() {
@@ -454,7 +458,8 @@ impl Repo {
         let index_before = self.index_snapshot().await?;
         // A killed commit never ran its cleanup: every commit sweeps the dead processes' leftovers.
         self.scm.sweep_commit_scratch(&self.cancel).await?;
-        let scratch = Scratch::create(self.scm.commit_scratch_root())?;
+        let scratch_root = self.scm.commit_scratch_root().to_path_buf();
+        let scratch = in_lane(self.scm.lane, &self.cancel, move |lane| Scratch::create(lane, &scratch_root)).await??;
         let index_file = scratch.0.join("commit.index");
         let scratch_options = RunOptions { index_file: Some(index_file.clone()), ..RunOptions::default() };
         let git = &self.scm.git;
@@ -543,12 +548,12 @@ impl Repo {
         let path = self.identity.git_dir.join("COMMIT_EDITMSG");
         let text = if message.ends_with('\n') { message.to_owned() } else { format!("{message}\n") };
         let target = path.clone();
-        on_lane(self.scm.lane, &self.cancel, move || std::fs::write(target, text)).await??;
+        in_lane(self.scm.lane, &self.cancel, move |lane| easyhub_fsio::write(lane, target, text)).await??;
         let file = path.to_string_lossy().into_owned();
         self.hook(index_file, hooks, "prepare-commit-msg", &[&file, "message"], false).await?;
         self.hook(index_file, hooks, "commit-msg", &[&file], false).await?;
         let read = path.clone();
-        Ok(on_lane(self.scm.lane, &self.cancel, move || std::fs::read_to_string(read)).await??)
+        Ok(in_lane(self.scm.lane, &self.cancel, move |lane| easyhub_fsio::read_to_string(lane, read)).await??)
     }
 
     /// The paths a tree changes against HEAD: the commit's real reach.
@@ -565,7 +570,7 @@ impl Repo {
 
     async fn reset_copy_of_index(&self, commit: &str, refreshable: &[&String], index_path: &Path, staging: &Path) -> Result<Vec<u8>, String> {
         let (from, to) = (index_path.to_path_buf(), staging.to_path_buf());
-        on_lane(self.scm.lane, &self.cancel, move || match std::fs::copy(&from, &to) {
+        in_lane(self.scm.lane, &self.cancel, move |lane| match easyhub_fsio::copy(lane, &from, &to) {
             // A repository with no index file yet starts from an empty one.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
             other => other,
@@ -581,7 +586,10 @@ impl Repo {
         #[cfg(test)]
         commit_gate::between_read_and_replace(&self.identity.git_dir).await;
         let read = staging.to_path_buf();
-        on_lane(self.scm.lane, &self.cancel, move || std::fs::read(read)).await.map_err(|failure| failure.to_string())?.map_err(|error| error.to_string())
+        in_lane(self.scm.lane, &self.cancel, move |lane| easyhub_fsio::read(lane, read))
+            .await
+            .map_err(|failure| failure.to_string())?
+            .map_err(|error| error.to_string())
     }
 
     /// Moves the user's index entries of the committed paths to the new commit: `index.lock` is created exclusively and held
@@ -595,7 +603,8 @@ impl Repo {
         let index_path = self.identity.git_dir.join("index");
         let lock_path = self.identity.git_dir.join("index.lock");
         let taking = lock_path.clone();
-        let created = on_lane(self.scm.lane, &self.cancel, move || std::fs::OpenOptions::new().write(true).create_new(true).open(&taking)).await?;
+        let created =
+            in_lane(self.scm.lane, &self.cancel, move |lane| easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(lane, &taking)).await?;
         let mut lock = match created {
             Ok(file) => Some(file),
             Err(error) => {
@@ -628,13 +637,13 @@ impl Repo {
             // Every byte on disk and verified before anything is published.
             let (mut file, target) = (lock.take().expect("the lock is held"), index_path.clone());
             let source = lock_path.clone();
-            let wrote = on_lane(self.scm.lane, &self.cancel, move || -> std::io::Result<()> {
+            let wrote = in_lane(self.scm.lane, &self.cancel, move |lane| -> std::io::Result<()> {
                 use std::io::Write;
                 file.write_all(&updated)?;
-                file.set_len(updated.len() as u64)?;
-                file.sync_all()?;
+                file.set_len(lane, updated.len() as u64)?;
+                file.sync_all(lane)?;
                 drop(file);
-                std::fs::rename(&source, &target)
+                easyhub_fsio::rename(lane, &source, &target)
             })
             .await?;
             wrote.map_err(|error| refresh_failure(&refreshable, error.to_string()))?;
@@ -645,7 +654,7 @@ impl Repo {
         // Only ever the lock this call created: after the rename there is nothing of ours left.
         if !published {
             let gone = lock_path.clone();
-            let _ = on_lane(self.scm.lane, &self.cancel, move || std::fs::remove_file(gone)).await;
+            let _ = in_lane(self.scm.lane, &CancellationToken::new(), move |lane| easyhub_fsio::remove_file(lane, gone)).await;
         }
         let moved = outcome?;
         if !moved.is_empty() {
@@ -708,9 +717,9 @@ fn selection_specs(selected: Vec<(String, Option<&GitFileEntry>)>) -> Vec<String
     specs
 }
 
-fn ensure_no_index_lock(git_dir: &Path) -> Result<(), ScmFailure> {
+fn ensure_no_index_lock<P: ReadProof>(proof: &P, git_dir: &Path) -> Result<(), ScmFailure> {
     let lock = git_dir.join("index.lock");
-    match std::fs::symlink_metadata(&lock) {
+    match easyhub_fsio::symlink_metadata(proof, &lock) {
         Ok(_) => Err(ScmFailure::refused(
             "INDEX_LOCK_HELD",
             format!(
@@ -753,7 +762,7 @@ fn refuse_hook_index_writes(prefixes: &[String], before: &HashMap<String, String
 impl Scratch {
     /// `mkdtemp(<root>/easyhub-commit-<pid>-XXXXXX)`: named for its owner from the moment it
     /// exists, so a later commit's sweep can tell when the owner is gone.
-    fn create(root: &Path) -> Result<Self, ScmFailure> {
+    fn create<P: WriteProof>(proof: &P, root: &Path) -> Result<Self, ScmFailure> {
         const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
@@ -763,7 +772,7 @@ impl Scratch {
             hash.update(NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
             let suffix: String = hash.finalize().iter().take(6).map(|byte| char::from(ALPHABET[usize::from(*byte) % ALPHABET.len()])).collect();
             let path = root.join(format!("{COMMIT_SCRATCH_PREFIX}{}-{suffix}", std::process::id()));
-            match std::fs::create_dir(&path) {
+            match easyhub_fsio::create_dir(proof, &path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),

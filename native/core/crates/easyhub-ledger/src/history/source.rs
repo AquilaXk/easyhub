@@ -1,8 +1,7 @@
-#![allow(clippy::disallowed_methods, reason = "a maintenance-lane job body: it runs on the lane's thread, not an async task")]
-
 use std::io::ErrorKind;
 use std::path::Path;
 
+use easyhub_fsio::ReadProof;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
@@ -28,8 +27,8 @@ pub(super) struct Originals {
     pub warnings: Vec<String>,
 }
 
-fn optional(path: &Path) -> Result<Option<String>> {
-    match std::fs::read(path) {
+fn optional<P: ReadProof>(proof: &P, path: &Path) -> Result<Option<String>> {
+    match easyhub_fsio::read(proof, path) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -45,8 +44,8 @@ fn is_trace_name(name: &str) -> bool {
     }
 }
 
-pub(super) fn trace_names(history: &Path) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(history) {
+pub(super) fn trace_names<P: ReadProof>(proof: &P, history: &Path) -> Result<Vec<String>> {
+    let entries = match easyhub_fsio::read_dir(proof, history) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
@@ -112,7 +111,7 @@ fn rollup_days(text: &str) -> std::result::Result<Value, String> {
     let Value::Object(mut root) = parsed else {
         return Err("legacy rollup root is not an object".to_owned());
     };
-    let Some(days) = root.remove("days") else {
+    let Some(days) = root.shift_remove("days") else {
         return Err("legacy rollup days is missing".to_owned());
     };
     match days {
@@ -121,13 +120,13 @@ fn rollup_days(text: &str) -> std::result::Result<Value, String> {
     }
 }
 
-pub(super) fn read_gateway(data_dir: &Path) -> Result<Originals> {
+pub(super) fn read_gateway<P: ReadProof>(proof: &P, data_dir: &Path) -> Result<Originals> {
     let mut originals = Originals { gateway: None, rollup_days: None, ready: true, warnings: Vec::new() };
     // The JSONL store supersedes the legacy JSON file (it is migrated from it).
-    let jsonl = optional(&data_dir.join("gateway-usage.local.jsonl"))?;
+    let jsonl = optional(proof, &data_dir.join("gateway-usage.local.jsonl"))?;
     let legacy = match jsonl {
         Some(_) => None,
-        None => optional(&data_dir.join("gateway-usage.local.json"))?,
+        None => optional(proof, &data_dir.join("gateway-usage.local.json"))?,
     };
     if let Some(jsonl) = jsonl {
         let events = jsonl
@@ -155,18 +154,18 @@ pub(super) fn read_gateway(data_dir: &Path) -> Result<Originals> {
     Ok(originals)
 }
 
-pub(super) fn read_pid(data_dir: &Path) -> Result<Option<String>> {
-    Ok(optional(&data_dir.join("pgdata").join("postmaster.pid"))?.filter(|pid| !pid.is_empty()))
+pub(super) fn read_pid<P: ReadProof>(proof: &P, data_dir: &Path) -> Result<Option<String>> {
+    Ok(optional(proof, &data_dir.join("pgdata").join("postmaster.pid"))?.filter(|pid| !pid.is_empty()))
 }
 
-pub(super) fn read_trace_file(path: &Path) -> Result<TraceFile> {
-    let original = std::fs::read(path)?;
+pub(super) fn read_trace_file<P: ReadProof>(proof: &P, path: &Path) -> Result<TraceFile> {
+    let original = easyhub_fsio::read(proof, path)?;
     Ok(trace_file(path, &String::from_utf8_lossy(&original)))
 }
 
-pub(super) fn read_rollup(data_dir: &Path, mut originals: Originals) -> Result<Originals> {
+pub(super) fn read_rollup<P: ReadProof>(proof: &P, data_dir: &Path, mut originals: Originals) -> Result<Originals> {
     let rollup_path = data_dir.join("usage-rollup.local.json");
-    if let Some(rollup) = optional(&rollup_path)? {
+    if let Some(rollup) = optional(proof, &rollup_path)? {
         match rollup_days(&rollup) {
             Ok(days) => originals.rollup_days = Some(days),
             Err(reason) => {

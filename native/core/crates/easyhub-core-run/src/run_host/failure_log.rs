@@ -377,9 +377,9 @@ impl FailureWriter {
         let Ok(job) = self
             .io
             .durability
-            .submit_wait(&CancellationToken::new(), move |_lane| {
+            .submit_wait(&CancellationToken::new(), move |lane| {
                 let _end = end;
-                let warnings = trace.flush(now);
+                let warnings = trace.flush(lane, now);
                 #[cfg(test)]
                 if let Some(on_lane) = on_lane {
                     on_lane();

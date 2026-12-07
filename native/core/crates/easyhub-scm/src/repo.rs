@@ -2,8 +2,6 @@
 //! checksum, and the state markers of an operation in progress. Everything here is blocking
 //! and runs on the maintenance lane through [`on_lane`].
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -13,6 +11,7 @@ use std::path::PathBuf;
 use easyhub_core_api::domain::repo::InspectorKey;
 use easyhub_core_api::domain::repo::ObjectId;
 use easyhub_core_api::domain::repo::RepoOperation;
+use easyhub_fsio::ReadProof;
 use easyhub_rt::InLane;
 use easyhub_rt::JobHandle;
 use easyhub_rt::LaneToken;
@@ -68,15 +67,15 @@ pub fn head_oid(identity: &RepoIdentity) -> Result<Option<ObjectId>, ScmFailure>
 }
 
 /// The checksum that ends the index file (its content address), read without loading it.
-pub fn index_checksum(identity: &RepoIdentity) -> Result<Option<String>, ScmFailure> {
+pub fn index_checksum<P: ReadProof>(proof: &P, identity: &RepoIdentity) -> Result<Option<String>, ScmFailure> {
     let path = identity.git_dir.join("index");
-    let mut file = match std::fs::File::open(&path) {
+    let mut file = match easyhub_fsio::File::open(proof, &path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let hash_len = open(&identity.git_dir)?.object_hash().len_in_bytes() as i64;
-    let size = file.metadata()?.len() as i64;
+    let size = file.metadata(proof)?.len() as i64;
     if size < hash_len {
         return Ok(None);
     }
@@ -96,8 +95,8 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// `(HEAD oid, index checksum, worktree token)`. The token is the generation of the repo's
 /// change evidence, so it moves exactly when the watcher saw the work tree change.
-pub fn key(identity: &RepoIdentity, generation: u64) -> Result<InspectorKey, ScmFailure> {
-    Ok(InspectorKey { head: head_oid(identity)?, index_checksum: index_checksum(identity)?, worktree_token: generation.to_string() })
+pub fn key<P: ReadProof>(proof: &P, identity: &RepoIdentity, generation: u64) -> Result<InspectorKey, ScmFailure> {
+    Ok(InspectorKey { head: head_oid(identity)?, index_checksum: index_checksum(proof, identity)?, worktree_token: generation.to_string() })
 }
 
 /// Current id of each ref (`None` = absent). `HEAD`, full ref names and `<rev>^{commit}` all
@@ -108,8 +107,8 @@ pub fn resolve_refs(identity: &RepoIdentity, refs: &[String]) -> Result<Vec<Opti
 }
 
 /// The operation in progress in this work tree, from git's own state markers.
-pub fn operation_in_progress(git_dir: &Path) -> Option<RepoOperation> {
-    let exists = |name: &str| git_dir.join(name).exists();
+pub fn operation_in_progress<P: ReadProof>(proof: &P, git_dir: &Path) -> Option<RepoOperation> {
+    let exists = |name: &str| easyhub_fsio::exists(proof, git_dir.join(name)).unwrap_or(false);
     if exists("rebase-merge") || exists("rebase-apply") {
         Some(RepoOperation::Rebase)
     } else if exists("MERGE_HEAD") {
@@ -123,12 +122,17 @@ pub fn operation_in_progress(git_dir: &Path) -> Option<RepoOperation> {
     } else if exists("sequencer") {
         // A multi-commit pick between two commits has no CHERRY_PICK_HEAD; its todo list
         // names the verb.
-        let todo = std::fs::read_to_string(git_dir.join("sequencer").join("todo")).unwrap_or_default();
+        let todo = easyhub_fsio::read_to_string(proof, git_dir.join("sequencer").join("todo")).unwrap_or_default();
         let first = todo.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or("");
         if first.split_whitespace().next() == Some("revert") { Some(RepoOperation::Revert) } else { Some(RepoOperation::CherryPick) }
     } else {
         None
     }
+}
+
+/// [`operation_in_progress`] run as a maintenance-lane job.
+pub async fn operation_in_progress_on_lane(lane: MaintenanceIo, cancel: &CancellationToken, git_dir: PathBuf) -> Result<Option<RepoOperation>, ScmFailure> {
+    in_lane(lane, cancel, move |lane| operation_in_progress(lane, &git_dir)).await
 }
 
 /// git's own subcommand name for `operation`, for `continue` / `abort`.

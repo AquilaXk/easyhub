@@ -1491,8 +1491,8 @@ fn an_ownerless_directory_ages_out_after_an_hour() {
     let path = root.path().join("easyhub-commit-nobody-1");
     std::fs::create_dir(&path).unwrap();
     let now = std::time::SystemTime::now();
-    assert_eq!(crate::engine::sweep_dead_commit_scratch(root.path(), now), 0);
-    assert_eq!(crate::engine::sweep_dead_commit_scratch(root.path(), now + std::time::Duration::from_secs(2 * 60 * 60)), 1);
+    assert_eq!(crate::engine::sweep_dead_commit_scratch(&easyhub_fsio::Unlaned, root.path(), now), 0);
+    assert_eq!(crate::engine::sweep_dead_commit_scratch(&easyhub_fsio::Unlaned, root.path(), now + std::time::Duration::from_secs(2 * 60 * 60)), 1);
     assert!(!path.exists());
 }
 
@@ -2184,10 +2184,10 @@ async fn a_snapshot_is_deleted_under_the_cross_process_lock_of_its_folder() {
 fn a_review_revision_names_the_file_identity_or_deleted() {
     let dir = real_tempdir();
     std::fs::write(dir.path().join("a.txt"), "abc").unwrap();
-    let revision = crate::inspect::status::worktree_revision(dir.path(), "a.txt");
+    let revision = crate::inspect::status::worktree_revision(&easyhub_fsio::Unlaned, dir.path(), "a.txt");
     assert!(revision.starts_with("3:"), "size first: {revision}");
     assert_eq!(revision.split(':').count(), 4);
-    assert_eq!(crate::inspect::status::worktree_revision(dir.path(), "gone.txt"), "deleted");
+    assert_eq!(crate::inspect::status::worktree_revision(&easyhub_fsio::Unlaned, dir.path(), "gone.txt"), "deleted");
 }
 
 /// What a dirty repository reads as: the status rows with their staged and unstaged counts, the branches, the log with its refs,
@@ -2383,7 +2383,7 @@ fn the_commit_scratch_sweep_removes_dead_owners_and_stale_unowned_entries_only()
         }
     }
     let removed = entries.iter().filter(|entry| !entry.3).count();
-    assert_eq!(crate::engine::sweep_dead_commit_scratch(root.path(), now), removed);
+    assert_eq!(crate::engine::sweep_dead_commit_scratch(&easyhub_fsio::Unlaned, root.path(), now), removed);
     for (name, _, _, kept) in &entries {
         assert_eq!(root.path().join(name).exists(), *kept, "{name}");
     }

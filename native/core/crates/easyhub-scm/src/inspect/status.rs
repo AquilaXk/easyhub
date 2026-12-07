@@ -2,8 +2,6 @@
 //! summary and the operation in progress, folded into the desktop's `GitStatusResult` and
 //! the inspector's `RepoStatus` from the same scan.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,6 +12,8 @@ use easyhub_core_api::domain::repo::ObjectId;
 use easyhub_core_api::domain::repo::RepoOperation;
 use easyhub_core_api::domain::repo::StatusEntry;
 use easyhub_core_api::domain::repo::Upstream;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::MaintenanceIo;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -26,7 +26,7 @@ use crate::git::RunOptions;
 use crate::git::STATUS_MAX_BYTES;
 use crate::git::nul_records;
 use crate::repo::RepoIdentity;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::repo::operation_in_progress;
 
 /// Untracked rows one status lists. Each costs a file read for its line count and a row in
@@ -272,12 +272,12 @@ fn parse_remotes(text: &str) -> (Vec<String>, String) {
 }
 
 /// Lines of an untracked file; 0 for what cannot be counted (binary, empty, oversized, gone).
-pub(crate) fn untracked_lines(root: &Path, path: &str) -> u64 {
+pub(crate) fn untracked_lines<P: ReadProof>(proof: &P, root: &Path, path: &str) -> u64 {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(root.join(path)) else {
+    let Ok(mut file) = easyhub_fsio::File::open(proof, root.join(path)) else {
         return 0;
     };
-    let Ok(meta) = file.metadata() else { return 0 };
+    let Ok(meta) = file.metadata(proof) else { return 0 };
     if meta.len() == 0 || meta.len() > UNTRACKED_MAX_BYTES {
         return 0;
     }
@@ -296,8 +296,8 @@ pub(crate) fn untracked_lines(root: &Path, path: &str) -> u64 {
 /// `stat(path, { bigint: true })` that libuv fills, `size:mtimeNs:ctimeNs:ino`, or `deleted` when
 /// the file is gone. Any write moves the change time even when a tool restores the modify time,
 /// and a replacing rename moves the file id.
-pub fn worktree_revision(root: &Path, path: &str) -> String {
-    revision_of(&root.join(path)).unwrap_or_else(|| "deleted".to_owned())
+pub fn worktree_revision<P: WriteProof>(proof: &P, root: &Path, path: &str) -> String {
+    revision_of(proof, &root.join(path)).unwrap_or_else(|| "deleted".to_owned())
 }
 
 fn revision_text(size: u64, mtime_ns: i128, ctime_ns: i128, ino: u64) -> String {
@@ -305,12 +305,12 @@ fn revision_text(size: u64, mtime_ns: i128, ctime_ns: i128, ino: u64) -> String 
 }
 
 #[cfg(unix)]
-fn revision_of(path: &Path) -> Option<String> {
+fn revision_of<P: WriteProof>(proof: &P, path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = easyhub_fsio::metadata(proof, path).ok()?;
     let nanos = |seconds: i64, nsec: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nsec);
     let (mtime_ns, ctime_ns, ino) =
-        crate::seam::file_identity(path, (nanos(meta.mtime(), meta.mtime_nsec()), nanos(meta.ctime(), meta.ctime_nsec()), meta.ino()));
+        crate::seam::file_identity(proof, path, (nanos(meta.mtime(), meta.mtime_nsec()), nanos(meta.ctime(), meta.ctime_nsec()), meta.ino()));
     Some(revision_text(meta.size(), mtime_ns, ctime_ns, ino))
 }
 
@@ -326,9 +326,8 @@ fn filetime_ns(ticks: i64) -> i128 {
 /// 64-bit file index (`FILE_INTERNAL_INFORMATION.IndexNumber`, the same value as
 /// `nFileIndexHigh`/`nFileIndexLow`).
 #[cfg(windows)]
-fn revision_of(path: &Path) -> Option<String> {
+fn revision_of<P: WriteProof>(proof: &P, path: &Path) -> Option<String> {
     use std::ffi::c_void;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
     use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
@@ -342,11 +341,11 @@ fn revision_of(path: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::FileStandardInfo;
     use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
     use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
-    let file = std::fs::OpenOptions::new()
+    let file = easyhub_fsio::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
+        .open(proof, path)
         .ok()?;
     let handle = file.as_raw_handle();
     // SAFETY: `handle` is open for the whole block; each call fills a zeroed out-struct of the
@@ -367,6 +366,7 @@ fn revision_of(path: &Path) -> Option<String> {
             return None;
         }
         let (mtime_ns, ctime_ns, ino) = crate::seam::file_identity(
+            proof,
             path,
             (filetime_ns(basic.LastWriteTime), filetime_ns(basic.ChangeTime), (u64::from(index.nFileIndexHigh) << 32) | u64::from(index.nFileIndexLow)),
         );
@@ -492,11 +492,11 @@ async fn cached_git_dir(git: &Git, lane: MaintenanceIo, cancel: &CancellationTok
         Folder,
         Missing,
     }
-    let probe = on_lane(lane, cancel, {
+    let probe = in_lane(lane, cancel, {
         let dot_git = dot_git.clone();
-        move || match std::fs::read_to_string(&dot_git) {
+        move |lane| match easyhub_fsio::read_to_string(lane, &dot_git) {
             Ok(text) => DotGit::File(text),
-            Err(_) if dot_git.join("HEAD").exists() => DotGit::Folder,
+            Err(_) if easyhub_fsio::exists(lane, dot_git.join("HEAD")).unwrap_or(false) => DotGit::Folder,
             Err(_) => DotGit::Missing,
         }
     })
@@ -643,7 +643,7 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.txt\0\
 
     #[test]
     fn numstat_reads_renames_and_binary_rows() {
-        let stats = parse_numstat("1\t0\ta.txt\0-\t-\timg.png\03\t1\t\0old\0new\0");
+        let stats = parse_numstat("1\t0\ta.txt\0-\t-\timg.png\x003\t1\t\0old\0new\0");
         assert_eq!(stats["a.txt"], (1, 0));
         assert_eq!(stats["img.png"], (0, 0));
         assert_eq!(stats["new"], (3, 1));
@@ -660,19 +660,19 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.txt\0\
     #[test]
     fn a_revision_read_matches_std_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("f.txt"), "hello").unwrap();
-        let revision = worktree_revision(dir.path(), "f.txt");
+        easyhub_testkit::write(dir.path().join("f.txt"), "hello");
+        let revision = worktree_revision(&easyhub_fsio::Unlaned, dir.path(), "f.txt");
         let parts: Vec<&str> = revision.split(':').collect();
         assert_eq!(parts.len(), 4, "{revision}");
         assert_eq!(parts[0], "5");
-        let modified = std::fs::metadata(dir.path().join("f.txt")).unwrap().modified().unwrap();
+        let modified = easyhub_fsio::metadata(&easyhub_fsio::Unlaned, dir.path().join("f.txt")).unwrap().modified().unwrap();
         let nanos = modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         assert_eq!(parts[1].parse::<u128>().unwrap(), nanos);
         assert!(parts[2].parse::<u128>().unwrap() > 0 && parts[3].parse::<u64>().unwrap() > 0);
         // A directory opens too (libuv's backup semantics); a missing file is `deleted`.
-        std::fs::create_dir(dir.path().join("sub")).unwrap();
-        assert_eq!(worktree_revision(dir.path(), "sub").split(':').count(), 4);
-        assert_eq!(worktree_revision(dir.path(), "missing"), "deleted");
+        easyhub_testkit::create_dir(dir.path().join("sub"));
+        assert_eq!(worktree_revision(&easyhub_fsio::Unlaned, dir.path(), "sub").split(':').count(), 4);
+        assert_eq!(worktree_revision(&easyhub_fsio::Unlaned, dir.path(), "missing"), "deleted");
     }
 
     /// A work tree revision is `size:mtimeNs:ctimeNs:ino`; Windows file times (100 ns ticks since 1601) read back as the
@@ -731,11 +731,11 @@ async fn count_line_stats(
 ) -> Result<(), ScmFailure> {
     let untracked_paths: Vec<String> = files.iter().filter(|file| count_untracked && file.untracked).map(|file| file.path.clone()).collect();
     let counted_root = root.to_path_buf();
-    let untracked_counts = on_lane(lane, cancel, move || {
+    let untracked_counts = in_lane(lane, cancel, move |lane| {
         untracked_paths
             .into_iter()
             .map(|path| {
-                let lines = untracked_lines(&counted_root, &path);
+                let lines = untracked_lines(lane, &counted_root, &path);
                 (path, lines)
             })
             .collect::<HashMap<_, _>>()
@@ -813,7 +813,7 @@ pub async fn scan(
     let unstaged = parse_numstat(&unstaged);
     let (remote_names, remote_url) = remotes;
     let git_dir = identity.git_dir.clone();
-    let operation = on_lane(lane, cancel, move || operation_in_progress(&git_dir)).await?;
+    let operation = in_lane(lane, cancel, move |lane| operation_in_progress(lane, &git_dir)).await?;
     count_line_stats(lane, cancel, &root, &mut parsed.files, &staged, &unstaged, line_stats).await?;
     let (json, branch, upstream) = fold(path_text(&root), parsed, &remote_names, remote_url, operation);
     let entries = json.files.iter().map(entry_view).collect();
@@ -858,7 +858,7 @@ pub async fn node_status(
         },
         async {
             match cached_git_dir(git, lane, cancel, cwd).await {
-                Ok(dir) => Ok(on_lane(lane, cancel, move || operation_in_progress(&dir)).await?),
+                Ok(dir) => Ok(in_lane(lane, cancel, move |lane| operation_in_progress(lane, &dir)).await?),
                 Err(failure @ ScmFailure::TimedOut { .. }) => Err(failure),
                 Err(_) => Ok(None),
             }

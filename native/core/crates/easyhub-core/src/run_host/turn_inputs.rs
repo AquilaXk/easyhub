@@ -53,21 +53,21 @@ impl BotReads {
     }
 
     /// The route in a bot folder's `agent.json` when it is complete.
-    fn route_in(&self, bot: &str) -> Option<Value> {
-        read_object(&self.bot_dir(bot).join("agent.json"))?.get("route").filter(|r| is_complete(r)).cloned()
+    fn route_in(&self, lane: &InLane<InteractiveIo>, bot: &str) -> Option<Value> {
+        read_object(lane, &self.bot_dir(bot).join("agent.json"))?.get("route").filter(|r| is_complete(r)).cloned()
     }
 }
 
 impl BotReads {
     fn bot_route(&self, lane: &InLane<InteractiveIo>, agent_id: &str) -> Option<Option<Value>> {
-        is_store_bot(lane, &self.data_dir, agent_id).then(|| self.route_in(agent_id))
+        is_store_bot(lane, &self.data_dir, agent_id).then(|| self.route_in(lane, agent_id))
     }
 
     fn stored_bot_route(&self, lane: &InLane<InteractiveIo>, agent_id: &str) -> Option<Value> {
         if self.data_dir.as_os_str().is_empty() {
             return None;
         }
-        if agent_id == MIXY_AGENT_ID { self.route_in(MIXY_BOT_ID) } else { self.bot_route(lane, agent_id).flatten() }
+        if agent_id == MIXY_AGENT_ID { self.route_in(lane, MIXY_BOT_ID) } else { self.bot_route(lane, agent_id).flatten() }
     }
 }
 
@@ -92,9 +92,8 @@ fn is_complete(route: &Value) -> bool {
 }
 
 /// A JSON object file; a missing or damaged one falls back to its last good copy (`.bak`).
-#[allow(clippy::disallowed_methods, reason = "body of a lane job")]
-fn read_object(file: &Path) -> Option<Map<String, Value>> {
-    let parse = |path: &Path| match easyhub_statefile::parse_json_text(&std::fs::read(path).ok()?) {
+fn read_object(lane: &InLane<InteractiveIo>, file: &Path) -> Option<Map<String, Value>> {
+    let parse = |path: &Path| match easyhub_statefile::parse_json_text(&easyhub_fsio::read(lane, path).ok()?) {
         Ok(Value::Object(map)) => Some(map),
         _ => None,
     };

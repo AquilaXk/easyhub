@@ -159,9 +159,8 @@ fn is_uuid(text: &str) -> bool {
         && matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
 }
 
-#[allow(clippy::disallowed_methods, reason = "body of a lane job")]
-fn read_id(path: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
+fn read_id(lane: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>, path: &Path) -> std::io::Result<String> {
+    easyhub_fsio::read_to_string(lane, path)
 }
 
 /// `writeFileAtomicSync(file, id, { createOnly, mode: 0o644 })`: `Exists` when `create_only` and
@@ -188,7 +187,7 @@ pub async fn resolve_installation_id(env: &dyn Environment, lanes: &LaneTokens, 
     // `None`: the read never ran, which says nothing about the file. Only a read that ran and found
     // no uuid may lead to replacing the file; otherwise a valid id would be overwritten.
     let read = |file: PathBuf| {
-        let job = lanes.interactive_io.submit(&CancellationToken::new(), move |_lane| read_id(&file));
+        let job = lanes.interactive_io.submit(&CancellationToken::new(), move |lane| read_id(lane, &file));
         async move { Some(job.ok()?.await.ok()?.ok().map(|t| easyhub_js::js_trim(&t).to_lowercase()).filter(|t| is_uuid(t))) }
     };
     match read(file.clone()).await {
@@ -238,13 +237,12 @@ enum Refresh {
 
 /// The body of the lane job: stat the file, and read it only when its signature differs from
 /// `known`.
-#[allow(clippy::disallowed_methods, reason = "body of a lane job")]
-fn refresh(path: &Path, known: Option<Signature>) -> Refresh {
-    let sig = std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+fn refresh(lane: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>, path: &Path, known: Option<Signature>) -> Refresh {
+    let sig = easyhub_fsio::metadata(lane, path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
     if known == Some(sig) {
         return Refresh::Unchanged;
     }
-    Refresh::Loaded { sig, bytes: std::fs::read(path).ok() }
+    Refresh::Loaded { sig, bytes: easyhub_fsio::read(lane, path).ok() }
 }
 
 impl FileRejections {
@@ -263,7 +261,7 @@ impl EffortRejections for FileRejections {
     async fn entry(&self, provider: &str, model: &str) -> Option<RejectionEntry> {
         let known = self.cached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|c| c.sig);
         let path = self.path.clone();
-        let job = self.lane.submit(&CancellationToken::new(), move |_lane| refresh(&path, known));
+        let job = self.lane.submit(&CancellationToken::new(), move |lane| refresh(lane, &path, known));
         let refreshed = match job {
             Ok(job) => job.await.ok(),
             Err(_) => None,

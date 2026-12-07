@@ -11,8 +11,6 @@
 //! run, management refuses. A `bounded` request still unanswered after the bound reports an
 //! unknown outcome, and a grant it completes later is withdrawn at once.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -27,6 +25,9 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 
 use easyhub_workspace::pathguard::canonical_through_existing;
 use easyhub_workspace::pathguard::is_within;
@@ -130,10 +131,10 @@ struct Copy {
 struct FileLock(PathBuf);
 
 impl FileLock {
-    fn acquire(path: PathBuf) -> Result<Self, ScmFailure> {
+    fn acquire<P: WriteProof>(proof: &P, path: PathBuf) -> Result<Self, ScmFailure> {
         let started = Instant::now();
         loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(proof, &path) {
                 Ok(mut file) => {
                     use std::io::Write;
                     let _ = write!(file, "{}", std::process::id());
@@ -141,15 +142,15 @@ impl FileLock {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     // A lock whose owner is proven dead is stale.
-                    let owner = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok());
+                    let owner = easyhub_fsio::read_to_string(proof, &path).ok().and_then(|t| t.trim().parse::<u32>().ok());
                     if owner.is_some_and(|pid| !pid_alive_or_unknown(Some(pid))) {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = easyhub_fsio::remove_file(proof, &path);
                         continue;
                     }
                     if started.elapsed() > LOCK_TIMEOUT {
                         return Err(unverifiable());
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    easyhub_fsio::sleep(proof, Duration::from_millis(20));
                 }
                 Err(_) => return Err(unverifiable()),
             }
@@ -159,22 +160,22 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, &self.0);
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomic<P: WriteProof>(proof: &P, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".tmp-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     let temp = path.with_file_name(name);
-    let mut file = std::fs::File::create(&temp)?;
+    let mut file = easyhub_fsio::File::create(proof, &temp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    file.sync_all(proof)?;
     drop(file);
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
+    easyhub_fsio::rename(proof, &temp, path).inspect_err(|_| {
+        let _ = easyhub_fsio::remove_file(proof, &temp);
     })
 }
 
@@ -187,7 +188,7 @@ fn copy_paths(common_dir: &Path) -> [PathBuf; 2] {
 /// One copy as read under the ledger lock. A copy that cannot be read or that a newer build
 /// wrote refuses everything and is never written; anything else that is not a ledger, or holds
 /// an invalid lease record, is damaged (its valid records still count).
-fn read_copy(path: &Path, primary: bool) -> Result<Copy, ScmFailure> {
+fn read_copy<P: ReadProof>(proof: &P, path: &Path, primary: bool) -> Result<Copy, ScmFailure> {
     let empty = |bytes: Option<Vec<u8>>| Copy {
         path: path.to_owned(),
         bytes,
@@ -197,7 +198,7 @@ fn read_copy(path: &Path, primary: bool) -> Result<Copy, ScmFailure> {
         complete: false,
         recovered_at: None,
     };
-    let bytes = match std::fs::read(path) {
+    let bytes = match easyhub_fsio::read(proof, path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty(None)),
         Err(_) => return Err(unverifiable()),
@@ -265,7 +266,7 @@ impl Ledger {
         if same_path(&found.git_dir, &found.common_dir) {
             return Ok(false);
         }
-        let entries = Registry::new(&self.data_dir).read().map_err(|_| unverifiable())?;
+        let entries = Registry::new(&self.data_dir).read(&easyhub_fsio::Unlaned).map_err(|_| unverifiable())?;
         Ok(!entries.values().any(|record| same_path(Path::new(&record.path), &found.top_level)))
     }
 
@@ -296,7 +297,7 @@ impl Ledger {
             let mut name = copy.path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
             name.push(format!(".corrupt-{}", now_ms()));
             let aside = copy.path.with_file_name(name);
-            write_atomic(&aside, copy.bytes.as_deref().unwrap_or_default()).map_err(|_| unverifiable())?;
+            write_atomic(&easyhub_fsio::Unlaned, &aside, copy.bytes.as_deref().unwrap_or_default()).map_err(|_| unverifiable())?;
             easyhub_rt::node_stderr!("[state] {} is damaged; kept as {}", copy.path.display(), aside.display());
         }
         Ok(())
@@ -311,7 +312,7 @@ impl Ledger {
                 continue;
             }
             copy.bytes = None; // Unknown until the write lands.
-            write_atomic(&copy.path, &text)?;
+            write_atomic(&easyhub_fsio::Unlaned, &copy.path, &text)?;
             copy.bytes = Some(text.clone());
         }
         Ok(())
@@ -329,8 +330,8 @@ impl Ledger {
     /// pending removals and the ledger without them is published again.
     fn mutate<R>(&mut self, common_dir: &Path, update: impl FnOnce(&mut Vec<Lease>, bool) -> Result<R, ScmFailure>) -> Result<R, ScmFailure> {
         let paths = copy_paths(common_dir);
-        let _lock = FileLock::acquire(PathBuf::from(format!("{}.lock", paths[0].display())))?;
-        let mut copies = vec![read_copy(&paths[0], true)?, read_copy(&paths[1], false)?];
+        let _lock = FileLock::acquire(&easyhub_fsio::Unlaned, PathBuf::from(format!("{}.lock", paths[0].display())))?;
+        let mut copies = vec![read_copy(&easyhub_fsio::Unlaned, &paths[0], true)?, read_copy(&easyhub_fsio::Unlaned, &paths[1], false)?];
         Self::keep_aside(&copies)?;
         let withdrawn: Vec<String> = self.pending.iter().filter(|(_, dir)| dir.as_path() == common_dir).map(|(t, _)| t.clone()).collect();
         let (base, recovered_at) = self.recover(common_dir, &copies);
@@ -370,7 +371,7 @@ impl Ledger {
     // process holds there and none of the tokens it is withdrawing. Repair, never proof.
     fn in_sync(&self, common_dir: &Path) -> bool {
         let [primary, mirror] = copy_paths(common_dir);
-        let (Ok(a), Ok(b)) = (std::fs::read(primary), std::fs::read(mirror)) else { return false };
+        let (Ok(a), Ok(b)) = (easyhub_fsio::read(&easyhub_fsio::Unlaned, primary), easyhub_fsio::read(&easyhub_fsio::Unlaned, mirror)) else { return false };
         if a != b {
             return false;
         }
@@ -593,7 +594,7 @@ mod tests {
         assert!(again.is_some());
         // Both copies carry the same ledger.
         let [primary, mirror] = ledger_files(&root);
-        assert_eq!(std::fs::read(primary).unwrap(), std::fs::read(mirror).unwrap());
+        assert_eq!(easyhub_testkit::read(primary), easyhub_testkit::read(mirror));
     }
 
     #[tokio::test]
@@ -611,15 +612,14 @@ mod tests {
         let [primary, mirror] = ledger_files(&root);
         let dead = r#"{"version":2,"leases":[{"kind":"management","pid":2147483646,"token":"t","path":"__ROOT__"}]}"#
             .replace("__ROOT__", &canonical_text(&root).replace('\\', "\\\\"));
-        std::fs::write(&primary, &dead).unwrap();
-        std::fs::write(&mirror, b"not json").unwrap();
+        easyhub_testkit::write(&primary, &dead);
+        easyhub_testkit::write(&mirror, b"not json");
         let activity = Activity::new(&dir.path().join("data"));
         let grant = activity.try_admit(Some("s"), &root, "turn", false).await.unwrap();
         assert!(grant.is_some(), "a proven-dead pid does not hold the checkout");
-        let kept: Vec<_> =
-            std::fs::read_dir(root.join(".git")).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).collect();
+        let kept: Vec<_> = easyhub_testkit::entry_names(root.join(".git")).into_iter().filter(|name| name.to_string_lossy().contains(".corrupt-")).collect();
         assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read(&primary).unwrap(), std::fs::read(&mirror).unwrap());
+        assert_eq!(easyhub_testkit::read(&primary), easyhub_testkit::read(&mirror));
     }
 
     #[tokio::test]
@@ -627,7 +627,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = repo(dir.path());
         let [primary, _] = ledger_files(&root);
-        std::fs::write(&primary, br#"{"version":2,"leases":[],"recoveredAt":5}"#).unwrap();
+        easyhub_testkit::write(&primary, br#"{"version":2,"leases":[],"recoveredAt":5}"#);
         let activity = Activity::new(&dir.path().join("data"));
         assert!(activity.try_admit(Some("s"), &root, "turn", false).await.unwrap().is_some());
         let refused = activity.hold(&[root.clone()], Some("s"), false).await.err().unwrap();
@@ -639,10 +639,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = repo(dir.path());
         let [primary, _] = ledger_files(&root);
-        std::fs::write(&primary, br#"{"version":3,"leases":[]}"#).unwrap();
+        easyhub_testkit::write(&primary, br#"{"version":3,"leases":[]}"#);
         let activity = Activity::new(&dir.path().join("data"));
         assert!(activity.try_admit(Some("s"), &root, "turn", false).await.is_err());
-        assert_eq!(std::fs::read(&primary).unwrap(), br#"{"version":3,"leases":[]}"#);
+        assert_eq!(easyhub_testkit::read(&primary), br#"{"version":3,"leases":[]}"#);
     }
 }
 

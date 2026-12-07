@@ -443,7 +443,6 @@ impl UsageWriter {
         Self::start(thread, maintenance, path, Some(changed), BUILD_BUDGET)
     }
 
-    #[allow(clippy::disallowed_methods, reason = "boot-time open of the ledger file, before any lane serves")]
     fn start(
         thread: SqliteWriterThread,
         maintenance: MaintenanceIo,

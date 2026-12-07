@@ -9,13 +9,13 @@
 //! outside such a layout, an ambiguous or incomplete install — keeps plain `git` and the
 //! caller's environment.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+
+use easyhub_fsio::ReadProof;
 
 /// The wrapper's compile-time MSYSTEM, lower-cased, names its binary directory.
 const MSYSTEM_DIRECTORIES: [&str; 3] = ["mingw64", "clangarm64", "mingw32"];
@@ -37,12 +37,12 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
 }
 
-fn is_file(path: &Path) -> bool {
-    path.is_file()
+fn is_file<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    easyhub_fsio::metadata(proof, path).is_ok_and(|meta| meta.is_file())
 }
 
-fn is_dir(path: &Path) -> bool {
-    path.is_dir()
+fn is_dir<P: ReadProof>(proof: &P, path: &Path) -> bool {
+    easyhub_fsio::metadata(proof, path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// `path.win32.isAbsolute`.
@@ -59,7 +59,7 @@ fn win32_is_absolute(entry: &str) -> bool {
 
 /// libuv's search for a bare `git` (no directory, no extension): each PATH entry in order,
 /// `git.com` before `git.exe`.
-fn launcher_on_path(path_value: &str) -> Option<PathBuf> {
+fn launcher_on_path<P: ReadProof>(proof: &P, path_value: &str) -> Option<PathBuf> {
     for raw in path_value.split(';') {
         let raw = raw.trim();
         let entry = raw.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(raw);
@@ -70,11 +70,11 @@ fn launcher_on_path(path_value: &str) -> Option<PathBuf> {
         if !win32_is_absolute(entry) {
             return None;
         }
-        if is_file(&Path::new(entry).join("git.com")) {
+        if is_file(proof, &Path::new(entry).join("git.com")) {
             return None;
         }
         let candidate = Path::new(entry).join("git.exe");
-        if is_file(&candidate) {
+        if is_file(proof, &candidate) {
             return Some(candidate);
         }
     }
@@ -83,8 +83,8 @@ fn launcher_on_path(path_value: &str) -> Option<PathBuf> {
 
 /// `realpathSync.native`: libuv drops the `\\?\` of a drive path and turns `\\?\UNC\server\share`
 /// into `\\server\share`; any other verbatim form is an error.
-pub fn native_realpath(path: &Path) -> Option<String> {
-    let resolved = std::fs::canonicalize(path).ok()?.to_string_lossy().into_owned();
+pub fn native_realpath<P: ReadProof>(proof: &P, path: &Path) -> Option<String> {
+    let resolved = easyhub_fsio::canonicalize(proof, path).ok()?.to_string_lossy().into_owned();
     let Some(rest) = resolved.strip_prefix(r"\\?\") else {
         return Some(resolved);
     };
@@ -101,8 +101,8 @@ pub fn normalize_verbatim(after_prefix: &str) -> Option<String> {
 }
 
 /// etc\git-bash.config `MSYS=` lines, each prepended to MSYS in file order.
-fn read_msys_config(root: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(root.join("etc").join("git-bash.config")) else {
+fn read_msys_config<P: ReadProof>(proof: &P, root: &Path) -> Vec<String> {
+    let Ok(bytes) = easyhub_fsio::read(proof, root.join("etc").join("git-bash.config")) else {
         return Vec::new();
     };
     String::from_utf8_lossy(&bytes)
@@ -122,12 +122,12 @@ pub const BUILD_PLATFORM: &str = if cfg!(windows) {
 };
 
 /// `resolveGitLaunch({ platform, pathValue })`: only Windows has a launcher to bypass.
-pub fn resolve_layout(platform: &str, path_value: &str) -> Option<Layout> {
+pub fn resolve_layout<P: ReadProof>(proof: &P, platform: &str, path_value: &str) -> Option<Layout> {
     if platform != "win32" {
         return None;
     }
-    let found = launcher_on_path(path_value)?;
-    let launcher = PathBuf::from(native_realpath(&found)?);
+    let found = launcher_on_path(proof, path_value)?;
+    let launcher = PathBuf::from(native_realpath(proof, &found)?);
     if !launcher.file_name()?.eq_ignore_ascii_case("git.exe") {
         return None;
     }
@@ -138,10 +138,10 @@ pub fn resolve_layout(platform: &str, path_value: &str) -> Option<Layout> {
     }
     let root = directory.parent()?;
     // The installer and PortableGit ship git-bash.exe; MinGit and other layouts do not.
-    if !is_file(&root.join("git-bash.exe")) || !is_dir(&root.join("usr").join("bin")) {
+    if !is_file(proof, &root.join("git-bash.exe")) || !is_dir(proof, &root.join("usr").join("bin")) {
         return None;
     }
-    let installed: Vec<&str> = MSYSTEM_DIRECTORIES.into_iter().filter(|name| is_file(&root.join(name).join("bin").join("git.exe"))).collect();
+    let installed: Vec<&str> = MSYSTEM_DIRECTORIES.into_iter().filter(|name| is_file(proof, &root.join(name).join("bin").join("git.exe"))).collect();
     let [msystem_directory] = installed.as_slice() else {
         return None;
     };
@@ -149,7 +149,7 @@ pub fn resolve_layout(platform: &str, path_value: &str) -> Option<Layout> {
         command: root.join(msystem_directory).join("bin").join("git.exe").to_string_lossy().into_owned(),
         root: root.to_string_lossy().into_owned(),
         msystem: msystem_directory.to_uppercase(),
-        msys_config: read_msys_config(root),
+        msys_config: read_msys_config(proof, root),
     })
 }
 
@@ -210,11 +210,11 @@ fn process_system_root() -> String {
 
 /// `gitLaunchEnvironment(layout, base)`: `base` as the launcher would hand it to the real git
 /// (setup_environment).
-pub fn launch_environment(layout: &Layout, base: &Env) -> Env {
-    launch_environment_in(layout, base, &process_system_root())
+pub fn launch_environment<P: ReadProof>(proof: &P, layout: &Layout, base: &Env) -> Env {
+    launch_environment_in(proof, layout, base, &process_system_root())
 }
 
-fn launch_environment_in(layout: &Layout, base: &Env, system_root: &str) -> Env {
+fn launch_environment_in<P: ReadProof>(proof: &P, layout: &Layout, base: &Env, system_root: &str) -> Env {
     let mut env = base.clone();
     env_set(&mut env, "MSYSTEM", layout.msystem.clone());
     if env_value(&env, "PLINK_PROTOCOL").is_none() {
@@ -223,7 +223,7 @@ fn launch_environment_in(layout: &Layout, base: &Env, system_root: &str) -> Env 
     if env_value(&env, "HOME").is_none() {
         let home_path = env_value(&env, "HOMEPATH");
         let drive = format!("{}{}", env_value(&env, "HOMEDRIVE").unwrap_or_default(), home_path.clone().unwrap_or_default());
-        if home_path.is_some() && !is_system_directory(&drive, system_root) && is_dir(Path::new(&drive)) {
+        if home_path.is_some() && !is_system_directory(&drive, system_root) && is_dir(proof, Path::new(&drive)) {
             env_set(&mut env, "HOME", drive);
         } else if let Some(profile) = env_value(&env, "USERPROFILE") {
             env_set(&mut env, "HOME", profile);
@@ -255,9 +255,9 @@ fn resolved() -> &'static Mutex<HashMap<String, Option<Layout>>> {
     RESOLVED.get_or_init(Mutex::default)
 }
 
-fn layout_for(path_value: &str) -> Option<Layout> {
+fn layout_for<P: ReadProof>(proof: &P, path_value: &str) -> Option<Layout> {
     let mut cache = resolved().lock().unwrap_or_else(|e| e.into_inner());
-    cache.entry(path_value.to_owned()).or_insert_with(|| resolve_layout(BUILD_PLATFORM, path_value)).clone()
+    cache.entry(path_value.to_owned()).or_insert_with(|| resolve_layout(proof, BUILD_PLATFORM, path_value)).clone()
 }
 
 /// The environment of this process.
@@ -267,11 +267,11 @@ pub fn process_env() -> Env {
 
 /// `gitCommand(env)` and `gitChildEnv(env)` together, for `base` (the environment the child
 /// would inherit): the program, and the variables that differ from `base`.
-pub fn launch_for(base: &Env) -> Launch {
-    let Some(layout) = layout_for(&env_value(base, "PATH").unwrap_or_default()) else {
+pub fn launch_for<P: ReadProof>(proof: &P, base: &Env) -> Launch {
+    let Some(layout) = layout_for(proof, &env_value(base, "PATH").unwrap_or_default()) else {
         return Launch { program: "git".to_owned(), env: Vec::new() };
     };
-    let changed = launch_environment(&layout, base)
+    let changed = launch_environment(proof, &layout, base)
         .into_iter()
         .filter(|(key, value)| base.iter().find(|(k, _)| k == key).is_none_or(|(_, before)| before != value))
         .collect();
@@ -282,21 +282,21 @@ pub fn launch_for(base: &Env) -> Launch {
 pub fn launch_if_resolved(base: &Env) -> Option<Launch> {
     let path = env_value(base, "PATH").unwrap_or_default();
     let known = resolved().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&path);
-    known.then(|| launch_for(base))
+    known.then(|| launch_for(&easyhub_fsio::Unlaned, base))
 }
 
 /// `gitCommand()`: the program a git child of this process is started with, and the one a
 /// timeout message names (`run-child.mjs`: `${command} ${args} timed out after ${ms}ms`).
 pub fn git_command() -> String {
     let base = process_env();
-    layout_for(&env_value(&base, "PATH").unwrap_or_default()).map_or_else(|| "git".to_owned(), |layout| layout.command)
+    layout_for(&easyhub_fsio::Unlaned, &env_value(&base, "PATH").unwrap_or_default()).map_or_else(|| "git".to_owned(), |layout| layout.command)
 }
 
 /// `forgetMissingGit`: whether a spawn of `program` failed because that resolved binary is gone
 /// (an uninstalled or moved Git). Its resolutions are dropped then, so the next resolution reads
 /// PATH afresh.
-pub fn forget_missing(program: &str) -> bool {
-    if program == "git" || is_file(Path::new(program)) {
+pub fn forget_missing<P: ReadProof>(proof: &P, program: &str) -> bool {
+    if program == "git" || is_file(proof, Path::new(program)) {
         return false;
     }
     resolved().lock().unwrap_or_else(|e| e.into_inner()).retain(|_, layout| layout.as_ref().is_none_or(|l| l.command != program));
@@ -330,7 +330,7 @@ mod launch_tests {
     #[test]
     fn no_layout_is_resolved_off_windows() {
         for platform in ["linux", "darwin"] {
-            assert_eq!(resolve_layout(platform, "C:\\Git\\cmd"), None);
+            assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, platform, "C:\\Git\\cmd"), None);
         }
     }
 
@@ -340,7 +340,7 @@ mod launch_tests {
     #[test]
     fn the_launch_environment_is_what_the_launcher_would_build() {
         let base = env(&[("Path", "C:\\Windows"), ("USERPROFILE", "C:\\Users\\me")]);
-        let built = launch_environment_in(&layout(&[]), &base, "C:\\Windows");
+        let built = launch_environment_in(&easyhub_fsio::Unlaned, &layout(&[]), &base, "C:\\Windows");
         let get = |name: &str| built.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         assert_eq!(get("MSYSTEM"), Some("MINGW64"));
         assert_eq!(get("PLINK_PROTOCOL"), Some("ssh"));
@@ -349,7 +349,7 @@ mod launch_tests {
         assert_eq!(get("PATH"), None);
 
         let kept = env(&[("PATH", "p"), ("HOME", "C:\\h"), ("PLINK_PROTOCOL", "telnet"), ("MSYS", "old")]);
-        let built = launch_environment_in(&layout(&["a", "b"]), &kept, "C:\\Windows");
+        let built = launch_environment_in(&easyhub_fsio::Unlaned, &layout(&["a", "b"]), &kept, "C:\\Windows");
         let get = |name: &str| built.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         assert_eq!((get("HOME"), get("PLINK_PROTOCOL")), (Some("C:\\h"), Some("telnet")));
         assert_eq!(get("MSYS"), Some("b a old"));
@@ -360,20 +360,20 @@ mod launch_tests {
     #[test]
     fn a_home_that_does_not_exist_is_replaced_by_the_user_profile() {
         let base = env(&[("PATH", "p"), ("HOMEDRIVE", "Z:"), ("HOMEPATH", "\\no\\such\\home"), ("USERPROFILE", "C:\\Users\\me")]);
-        let built = launch_environment_in(&layout(&[]), &base, "C:\\Windows");
+        let built = launch_environment_in(&easyhub_fsio::Unlaned, &layout(&[]), &base, "C:\\Windows");
         assert_eq!(built.iter().find(|(k, _)| k == "HOME").map(|(_, v)| v.as_str()), Some("C:\\Users\\me"));
     }
 
     /// An install laid out `<root>\<cmd|bin>\git.exe` with `git-bash.exe`, `usr\bin` and exactly one `<msystem>\bin\git.exe`.
     #[cfg(windows)]
     fn install(root: &Path, launcher_dir: &str, msystems: &[&str]) {
-        std::fs::create_dir_all(root.join(launcher_dir)).unwrap();
-        std::fs::write(root.join(launcher_dir).join("git.exe"), b"").unwrap();
-        std::fs::write(root.join("git-bash.exe"), b"").unwrap();
-        std::fs::create_dir_all(root.join("usr").join("bin")).unwrap();
+        easyhub_testkit::create_dir_all(root.join(launcher_dir));
+        easyhub_testkit::write(root.join(launcher_dir).join("git.exe"), b"");
+        easyhub_testkit::write(root.join("git-bash.exe"), b"");
+        easyhub_testkit::create_dir_all(root.join("usr").join("bin"));
         for msystem in msystems {
-            std::fs::create_dir_all(root.join(msystem).join("bin")).unwrap();
-            std::fs::write(root.join(msystem).join("bin").join("git.exe"), b"").unwrap();
+            easyhub_testkit::create_dir_all(root.join(msystem).join("bin"));
+            easyhub_testkit::write(root.join(msystem).join("bin").join("git.exe"), b"");
         }
     }
 
@@ -384,10 +384,10 @@ mod launch_tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("Git");
             install(&root, launcher_dir, &["mingw64"]);
-            std::fs::create_dir_all(root.join("etc")).unwrap();
-            std::fs::write(root.join("etc").join("git-bash.config"), "x=1\r\nMSYS=winsymlinks:nativestrict\r\nMSYS=noglob\n").unwrap();
-            let real_root = native_realpath(&root).unwrap();
-            let found = resolve_layout("win32", &format!("{};C:\\Elsewhere", root.join(launcher_dir).display())).expect(launcher_dir);
+            easyhub_testkit::create_dir_all(root.join("etc"));
+            easyhub_testkit::write(root.join("etc").join("git-bash.config"), "x=1\r\nMSYS=winsymlinks:nativestrict\r\nMSYS=noglob\n");
+            let real_root = native_realpath(&easyhub_fsio::Unlaned, &root).unwrap();
+            let found = resolve_layout(&easyhub_fsio::Unlaned, "win32", &format!("{};C:\\Elsewhere", root.join(launcher_dir).display())).expect(launcher_dir);
             assert_eq!(found.root, real_root);
             assert_eq!(found.command, format!("{real_root}\\mingw64\\bin\\git.exe"));
             assert_eq!(found.msystem, "MINGW64");
@@ -404,28 +404,32 @@ mod launch_tests {
         let path_of = |root: &Path, launcher_dir: &str| format!("{}", root.join(launcher_dir).display());
         let mingit = dir.path().join("mingit");
         install(&mingit, "cmd", &["mingw64"]);
-        std::fs::remove_file(mingit.join("git-bash.exe")).unwrap();
-        assert_eq!(resolve_layout("win32", &path_of(&mingit, "cmd")), None);
+        easyhub_testkit::remove_file(mingit.join("git-bash.exe"));
+        assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, "win32", &path_of(&mingit, "cmd")), None);
 
         let shim = dir.path().join("scoop");
         install(&shim, "shims", &["mingw64"]);
-        assert_eq!(resolve_layout("win32", &path_of(&shim, "shims")), None);
+        assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, "win32", &path_of(&shim, "shims")), None);
 
         let two = dir.path().join("two");
         install(&two, "cmd", &["mingw64", "mingw32"]);
-        assert_eq!(resolve_layout("win32", &path_of(&two, "cmd")), None);
+        assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, "win32", &path_of(&two, "cmd")), None);
 
         let none = dir.path().join("none");
         install(&none, "cmd", &[]);
-        assert_eq!(resolve_layout("win32", &path_of(&none, "cmd")), None);
+        assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, "win32", &path_of(&none, "cmd")), None);
 
         let good = dir.path().join("good");
         install(&good, "cmd", &["mingw64"]);
-        assert!(resolve_layout("win32", &path_of(&good, "cmd")).is_some());
-        assert_eq!(resolve_layout("win32", &format!("relative;{}", path_of(&good, "cmd"))), None, "a relative entry cannot be decided once");
-        std::fs::write(good.join("cmd").join("git.com"), b"").unwrap();
-        assert_eq!(resolve_layout("win32", &path_of(&good, "cmd")), None, "git.com is found before git.exe");
-        assert_eq!(resolve_layout("win32", ""), None);
+        assert!(resolve_layout(&easyhub_fsio::Unlaned, "win32", &path_of(&good, "cmd")).is_some());
+        assert_eq!(
+            resolve_layout(&easyhub_fsio::Unlaned, "win32", &format!("relative;{}", path_of(&good, "cmd"))),
+            None,
+            "a relative entry cannot be decided once"
+        );
+        easyhub_testkit::write(good.join("cmd").join("git.com"), b"");
+        assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, "win32", &path_of(&good, "cmd")), None, "git.com is found before git.exe");
+        assert_eq!(resolve_layout(&easyhub_fsio::Unlaned, "win32", ""), None);
     }
 
     /// The first PATH entry that holds a `git.exe` decides, a quoted entry is read unquoted, and an empty one is skipped.
@@ -438,18 +442,18 @@ mod launch_tests {
         install(&first, "cmd", &["mingw64"]);
         install(&second, "cmd", &["mingw64"]);
         let path = format!(";\"{}\";{}", first.join("cmd").display(), second.join("cmd").display());
-        let found = resolve_layout("win32", &path).unwrap();
-        assert_eq!(found.root, native_realpath(&first).unwrap());
+        let found = resolve_layout(&easyhub_fsio::Unlaned, "win32", &path).unwrap();
+        assert_eq!(found.root, native_realpath(&easyhub_fsio::Unlaned, &first).unwrap());
     }
 
     /// A resolved binary that is gone (an uninstalled Git) is forgotten; plain `git` and a binary still there are not.
     #[test]
     fn a_missing_resolved_binary_is_forgotten_and_others_are_not() {
-        assert!(!forget_missing("git"));
+        assert!(!forget_missing(&easyhub_fsio::Unlaned, "git"));
         let dir = tempfile::tempdir().unwrap();
         let present = dir.path().join("git.exe");
-        std::fs::write(&present, b"").unwrap();
-        assert!(!forget_missing(&present.to_string_lossy()));
-        assert!(forget_missing(&dir.path().join("gone.exe").to_string_lossy()));
+        easyhub_testkit::write(&present, b"");
+        assert!(!forget_missing(&easyhub_fsio::Unlaned, &present.to_string_lossy()));
+        assert!(forget_missing(&easyhub_fsio::Unlaned, &dir.path().join("gone.exe").to_string_lossy()));
     }
 }

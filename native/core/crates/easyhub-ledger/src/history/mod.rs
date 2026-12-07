@@ -182,12 +182,12 @@ impl HistoryImporter {
             return Ok(true);
         }
         let data_dir = self.data_dir.clone();
-        let names = self.read(move || source::trace_names(&data_dir.join("history"))).await?;
+        let names = self.read(move |lane| source::trace_names(lane, &data_dir.join("history"))).await?;
         let mut receipt = Receipt { source_rows: 0, unrecordable_rows: 0, torn_trace_lines: 0, files: Vec::new(), trace_rows: 0, until };
         let mut inserted = 0;
         for name in names {
             let path = self.data_dir.join("history").join(name);
-            let file = self.read(move || source::read_trace_file(&path)).await?;
+            let file = self.read(move |lane| source::read_trace_file(lane, &path)).await?;
             if file.torn > 0 {
                 easyhub_rt::node_stderr!("[usage-ledger] warning: {} has {} torn trace line(s); skipped", file.path, file.torn);
             }
@@ -197,7 +197,7 @@ impl HistoryImporter {
             receipt.files.push(file_receipt);
         }
         let data_dir = self.data_dir.clone();
-        let pid = self.read(move || source::read_pid(&data_dir)).await?;
+        let pid = self.read(move |lane| source::read_pid(lane, &data_dir)).await?;
         let trace_rows = match pid {
             Some(pid) => self.trace.rows(&pid, until as i64).await?,
             None => Vec::new(),
@@ -206,7 +206,7 @@ impl HistoryImporter {
         inserted += self.accept(writer, trace_rows, until, &mut receipt).await?;
         // Gateway IO and mapping happen after trace commits, and rollup IO after gateway commits.
         let data_dir = self.data_dir.clone();
-        let mut originals = self.read(move || source::read_gateway(&data_dir)).await?;
+        let mut originals = self.read(move |lane| source::read_gateway(lane, &data_dir)).await?;
         for warning in &originals.warnings {
             easyhub_rt::node_stderr!("{warning}");
         }
@@ -215,7 +215,7 @@ impl HistoryImporter {
             inserted += self.accept(writer, events, until, &mut receipt).await?;
         }
         let data_dir = self.data_dir.clone();
-        let originals = self.read(move || source::read_rollup(&data_dir, originals)).await?;
+        let originals = self.read(move |lane| source::read_rollup(lane, &data_dir, originals)).await?;
         for warning in &originals.warnings {
             easyhub_rt::node_stderr!("{warning}");
         }
@@ -231,9 +231,9 @@ impl HistoryImporter {
         Ok(writer.import_history(write).await?.marked)
     }
 
-    async fn read<T: Send + 'static>(&self, work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    async fn read<T: Send + 'static>(&self, work: impl FnOnce(&InLane<MaintenanceIo>) -> Result<T> + Send + 'static) -> Result<T> {
         self.maintenance
-            .submit(&CancellationToken::new(), move |_: &InLane<MaintenanceIo>| work())
+            .submit(&CancellationToken::new(), move |lane: &InLane<MaintenanceIo>| work(lane))
             .map_err(|_| LedgerError::Busy { queue: "io-maintenance" })?
             .await
             .map_err(|_| LedgerError::Stopped)?

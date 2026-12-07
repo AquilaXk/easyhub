@@ -58,7 +58,7 @@ fn rows_wait_for_the_fiftieth_line_or_a_second_and_are_lost_unflushed() {
     }
     assert!(!file(dir.path()).exists(), "nothing is written before the flush");
     assert!(trace.tool_failure(&failure(49), 1000), "the 50th line is due");
-    assert!(trace.flush(1000).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 1000).is_empty());
     assert_eq!(fs::read_to_string(file(dir.path())).unwrap().lines().count(), 50);
 
     assert!(!trace.tool_failure(&failure(50), 5000));
@@ -77,12 +77,12 @@ fn the_live_file_moves_to_dot_one_only_above_ten_mebibytes() {
     fs::create_dir_all(live.parent().unwrap()).unwrap();
     fs::write(&live, vec![b'x'; 10 * 1024 * 1024]).unwrap();
     trace.tool_failure(&failure(0), 10);
-    assert!(trace.flush(10).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 10).is_empty());
     assert!(fs::metadata(&live).unwrap().len() > 10 * 1024 * 1024, "the row was appended to the 10 MB file");
     assert!(!dir.path().join("history").join("tool-failures.jsonl.1").exists(), "exactly 10 MB is not above the bound");
 
     trace.tool_failure(&failure(1), 100);
-    assert!(trace.flush(100).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 100).is_empty());
     let rotated = dir.path().join("history").join("tool-failures.jsonl.1");
     assert!(rotated.exists(), "above 10 MB the live file moves to .1");
     assert_eq!(fs::read_to_string(&live).unwrap().lines().count(), 1, "the live file starts again");
@@ -94,14 +94,14 @@ fn a_failed_write_warns_with_its_key_and_drops_the_chunk() {
     fs::write(dir.path().join("history"), "a file where the directory belongs").unwrap();
     let trace = trace_in(dir.path(), &[]);
     trace.tool_failure(&failure(0), 1);
-    let warnings = trace.flush(2);
+    let warnings = trace.flush(&easyhub_fsio::Unlaned, 2);
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].key, "tool-failure-log:append");
     assert!(warnings[0].message.starts_with("[tool-failure-log] append failed ("));
-    assert!(trace.flush(3).is_empty(), "the chunk was dropped, not retried");
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 3).is_empty(), "the chunk was dropped, not retried");
     fs::remove_file(dir.path().join("history")).unwrap();
     trace.tool_failure(&failure(1), 4);
-    assert!(trace.flush(5).is_empty());
+    assert!(trace.flush(&easyhub_fsio::Unlaned, 5).is_empty());
     assert_eq!(fs::read_to_string(file(dir.path())).unwrap().lines().count(), 1, "only the later row exists");
 }
 
@@ -118,7 +118,7 @@ fn successive_rotations_keep_three_generations_and_overwrite_the_oldest() {
         over.push(b'\n');
         fs::write(&live, over).unwrap();
         trace.tool_failure(&failure(usize::from(round)), i64::from(round) * 100);
-        assert!(trace.flush(i64::from(round) * 100).is_empty());
+        assert!(trace.flush(&easyhub_fsio::Unlaned, i64::from(round) * 100).is_empty());
         assert_eq!(fs::read_to_string(&live).unwrap().lines().count(), 1, "round {round}: the live file starts again");
     }
     let first_byte = |n: usize| fs::read(generation(n)).unwrap()[0];
@@ -142,7 +142,7 @@ fn a_failed_rotation_warns_under_the_traces_rotate_key() {
         fs::write(folder.join("keep"), "x").unwrap();
     }
     trace.tool_failure(&failure(0), 10);
-    let warnings = trace.flush(10);
+    let warnings = trace.flush(&easyhub_fsio::Unlaned, 10);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0].key, "agent-trace:local-rotate");
     assert!(warnings[0].message.starts_with("[agent-trace] local rotate failed ("), "{}", warnings[0].message);

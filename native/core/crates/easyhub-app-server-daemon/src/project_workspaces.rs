@@ -15,6 +15,7 @@ use easyhub_js::js_trim;
 use easyhub_mcp::skills_service::ProjectWorkspaces;
 use easyhub_rt::CancellationToken;
 use easyhub_scm::locks::path_key;
+use easyhub_scm::repo::in_lane;
 use easyhub_scm::repo::on_lane;
 use easyhub_scm::worktree::manager::Worktrees;
 
@@ -38,7 +39,7 @@ impl SessionProjectWorkspaces {
     async fn managed(&self, requested: &str) -> Option<(String, String)> {
         let path = self.projects.canonical_directory(requested).await.ok()?;
         let registry = self.worktrees.registry().clone();
-        let records = on_lane(self.worktrees.scm().lane, &CancellationToken::new(), move || registry.read()).await.ok()?.ok()?;
+        let records = in_lane(self.worktrees.scm().lane, &CancellationToken::new(), move |lane| registry.read(lane)).await.ok()?.ok()?;
         let key = path_key(Path::new(&path));
         let entry = records.into_values().find(|record| within(&key, &path_key(Path::new(&record.path))))?;
         if entry.state != "ready" {
@@ -86,10 +87,10 @@ impl easyhub_workspace::service::ManagedProjects for SessionProjectWorkspaces {
         let requested = easyhub_workspace::pathguard::resolve(Path::new(path));
         let registry = self.worktrees.registry().clone();
         let probe = requested.clone();
-        let entry = on_lane(self.worktrees.scm().lane, &CancellationToken::new(), move || {
+        let entry = in_lane(self.worktrees.scm().lane, &CancellationToken::new(), move |lane| {
             use easyhub_workspace::pathguard::{canonical_path, is_within};
             let wanted = canonical_path(&probe);
-            registry.read().ok().and_then(|records| records.into_values().find(|record| is_within(&canonical_path(Path::new(&record.path)), &wanted)))
+            registry.read(lane).ok().and_then(|records| records.into_values().find(|record| is_within(&canonical_path(Path::new(&record.path)), &wanted)))
         })
         .await
         .ok()??;

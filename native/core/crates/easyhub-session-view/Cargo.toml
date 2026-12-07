@@ -26,3 +26,4 @@ tokio = { workspace = true, features = ["rt", "macros", "sync"] }
 easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
 easyhub-app-server-client = { workspace = true, features = ["test-support"] }
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }

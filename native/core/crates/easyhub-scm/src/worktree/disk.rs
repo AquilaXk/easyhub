@@ -1,8 +1,6 @@
 //! Disk estimate for a new worktree: tracked checkout bytes (blob sizes of the base commit's
 //! tree) + include copies + a safety margin, compared with free space on the destination volume.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every blocking std::fs call in this module is the body of a lane job")]
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -13,6 +11,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use easyhub_fsio::ReadProof;
+use easyhub_rt::InLane;
 use easyhub_rt::MaintenanceIo;
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +20,7 @@ use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
 use crate::locks::path_key;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::manager::Worktrees;
 
 /// The least free-space margin kept over the checkout (`disk.mjs:12` `MARGIN_MIN_BYTES`).
@@ -49,7 +49,7 @@ struct Slot {
     flight: Option<Flight>,
 }
 
-pub type Measure = Arc<dyn Fn(&Path) -> (u64, bool) + Send + Sync>;
+pub type Measure = Arc<dyn Fn(&InLane<MaintenanceIo>, &Path) -> (u64, bool) + Send + Sync>;
 
 /// Per-path folder sizes for the worktree list (Node `cachedFolderBytes`): a fresh entry is
 /// returned as is, a stale one at once while one background walk refreshes it, and only a path
@@ -87,7 +87,7 @@ impl Drop for RefreshTurn {
 impl Worktrees {
     /// The size of a worktree folder through the shared cache.
     pub async fn cached_folder_bytes(&self, path: &Path, cancel: &CancellationToken) -> Result<Measured, ScmFailure> {
-        let measure: Measure = Arc::new(|folder| folder_bytes(folder, FOLDER_WALK_ENTRIES));
+        let measure: Measure = Arc::new(|lane, folder| folder_bytes(lane, folder, FOLDER_WALK_ENTRIES));
         self.sizes().get(self.scm().lane, path, FOLDER_SIZE_TTL, measure, cancel).await
     }
 
@@ -102,10 +102,7 @@ impl Worktrees {
         let mut rows = self.list(repo_common_dir, retention, cancel).await?;
         for row in &mut rows {
             let path = PathBuf::from(row["path"].as_str().unwrap_or_default());
-            let present = {
-                let path = path.clone();
-                on_lane(self.scm().lane, cancel, move || path.exists()).await?
-            };
+            let present = self.path_exists(&path, cancel).await?;
             let measured = if present { Some(self.cached_folder_bytes(&path, cancel).await?) } else { None };
             row["sizeBytes"] = serde_json::json!(measured.map(|m| m.bytes));
             row["sizeComplete"] = serde_json::json!(measured.is_none_or(|m| m.complete));
@@ -150,11 +147,11 @@ pub fn parse_tree_sizes(listing: &str) -> Tracked {
 
 /// Bytes of the files under `path`; links are not followed and unreadable entries are skipped.
 /// The walk stops after `max_entries`, reporting `complete: false` (a lower bound).
-pub fn folder_bytes(path: &Path, max_entries: usize) -> (u64, bool) {
+pub fn folder_bytes<P: ReadProof>(proof: &P, path: &Path, max_entries: usize) -> (u64, bool) {
     let (mut bytes, mut seen) = (0u64, 0usize);
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = easyhub_fsio::read_dir(proof, &dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -163,11 +160,11 @@ pub fn folder_bytes(path: &Path, max_entries: usize) -> (u64, bool) {
             if seen > max_entries {
                 return (bytes, false);
             }
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type(proof) else { continue };
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
-                bytes += entry.metadata().map_or(0, |m| m.len());
+                bytes += entry.metadata(proof).map_or(0, |m| m.len());
             }
         }
     }
@@ -176,9 +173,9 @@ pub fn folder_bytes(path: &Path, max_entries: usize) -> (u64, bool) {
 
 /// Free bytes available to this user on the volume holding the nearest existing ancestor of
 /// `path`.
-pub fn free_bytes_at(path: &Path) -> Option<u64> {
+pub fn free_bytes_at<P: ReadProof>(proof: &P, path: &Path) -> Option<u64> {
     let mut dir: PathBuf = path.to_path_buf();
-    while !dir.exists() {
+    while !easyhub_fsio::exists(proof, &dir).unwrap_or(false) {
         dir = dir.parent()?.to_path_buf();
     }
     fs_free(&dir)
@@ -229,7 +226,7 @@ impl Worktrees {
         let estimate = tracked.bytes + extra_bytes;
         let needed = required_bytes(estimate);
         let target = root.to_path_buf();
-        let free = on_lane(self.scm().lane, cancel, move || free_bytes_at(&target)).await?;
+        let free = in_lane(self.scm().lane, cancel, move |lane| free_bytes_at(lane, &target)).await?;
         if let Some(free) = free.filter(|free| *free < needed) {
             return Err(ScmFailure::coded(
                 crate::worktree::errors::WORKTREE_DISK_INSUFFICIENT,
@@ -258,7 +255,7 @@ mod tests {
 
     #[test]
     fn tree_listings_sum_blobs_and_flag_submodules() {
-        let listing = "100644 blob aaa      12\ta.txt\0100644 blob bbb       3\tdir/b.txt\0160000 commit ccc       -\tsub\0";
+        let listing = "100644 blob aaa      12\ta.txt\x00100644 blob bbb       3\tdir/b.txt\x00160000 commit ccc       -\tsub\0";
         let tracked = parse_tree_sizes(listing);
         assert_eq!((tracked.bytes, tracked.files, tracked.submodules), (15, 2, true));
     }
@@ -272,9 +269,9 @@ mod tests {
     #[test]
     fn free_space_is_read_from_the_nearest_existing_folder() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(free_bytes_at(&dir.path().join("not/yet/there")).is_some());
-        std::fs::write(dir.path().join("f"), vec![0u8; 100]).unwrap();
-        assert_eq!(folder_bytes(dir.path(), 10), (100, true));
+        assert!(free_bytes_at(&easyhub_fsio::Unlaned, &dir.path().join("not/yet/there")).is_some());
+        easyhub_testkit::write(dir.path().join("f"), vec![0u8; 100]);
+        assert_eq!(folder_bytes(&easyhub_fsio::Unlaned, dir.path(), 10), (100, true));
     }
 
     /// A measure whose n-th walk ends only once `release(n)` is called, so a test orders the walks itself.
@@ -288,7 +285,7 @@ mod tests {
     impl Gates {
         fn measure(self: &Arc<Self>) -> Measure {
             let gates = self.clone();
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 let mine = {
                     let mut started = gates.started.lock().unwrap();
                     *started += 1;
@@ -381,7 +378,7 @@ mod tests {
         let (walks, bytes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(100)));
         let measure: Measure = {
             let (walks, bytes) = (walks.clone(), bytes.clone());
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 walks.fetch_add(1, Ordering::SeqCst);
                 (bytes.load(Ordering::SeqCst), true)
             })
@@ -425,7 +422,7 @@ mod tests {
         assert_eq!(cache.get(lane, b, Duration::ZERO, measure.clone(), &cancel).await.unwrap().bytes, 2);
         assert!(refreshing(a) && !refreshing(b), "one background refresh for two stale entries");
         // A path never measured still gets its own walk while the refresh runs.
-        let unbounded: Measure = Arc::new(|_| (7, true));
+        let unbounded: Measure = Arc::new(|_, _| (7, true));
         let fresh = cache.get(lane, Path::new("/virtual/worktree-size-bound-new"), FOLDER_SIZE_TTL, unbounded, &cancel);
         assert_eq!(fresh.await.unwrap().bytes, 7);
         gates.started(3).await;
@@ -480,11 +477,11 @@ impl SizeCache {
         let (cache, folder) = (self.clone(), path.to_path_buf());
         tokio::spawn(async move {
             // The walk itself holds the turn: a lane job runs on after the task awaiting it is dropped.
-            let walk = move || {
+            let walk = move |lane: &InLane<MaintenanceIo>| {
                 let _turn = turn;
-                measure(&folder)
+                measure(lane, &folder)
             };
-            let walked = on_lane(lane, &CancellationToken::new(), walk).await;
+            let walked = in_lane(lane, &CancellationToken::new(), walk).await;
             let result = walked.map(|(bytes, complete)| Measured { bytes, complete, at: epoch_ms() });
             cache.finish(&key, token, result.as_ref().ok().copied());
             flight.send_replace(Some(result));

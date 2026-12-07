@@ -123,9 +123,8 @@ async fn ignored_entries(processes: &dyn ProcessManager, directory: &Path, names
 }
 
 /// `_posixStartupShell`, looked up in an io-interactive lane job.
-#[allow(clippy::disallowed_methods, reason = "takes the lane's proof: it runs inside a lane job body")]
-fn shell_candidate(_lane: &InLane<InteractiveIo>) -> Option<&'static str> {
-    ["/bin/bash", "/usr/bin/bash", "/bin/sh"].into_iter().find(|candidate| Path::new(candidate).is_file())
+fn shell_candidate(lane: &InLane<InteractiveIo>) -> Option<&'static str> {
+    ["/bin/bash", "/usr/bin/bash", "/bin/sh"].into_iter().find(|candidate| easyhub_fsio::is_file(lane, candidate))
 }
 
 /// `_probeShellToolsStartupStateAsync` on POSIX: `<shell> -lc 'command -v <names>'`, the line of what

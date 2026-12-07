@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
-use crate::repo::on_lane;
+use crate::repo::in_lane;
 use crate::worktree::dependencies::linked_artefacts;
 use crate::worktree::include;
 use crate::worktree::include::IncludeItem;
@@ -73,7 +73,7 @@ impl Worktrees {
             return Ok((ledger, false));
         }
         let doomed = links.clone();
-        let stuck = on_lane(self.scm().lane, cancel, move || include::remove_include_links(&doomed)).await?;
+        let stuck = in_lane(self.scm().lane, cancel, move |lane| include::remove_include_links(lane, &doomed)).await?;
         ledger.retain(|item| !is_dependency_link(item) || stuck.contains(&item.path));
         set_ledger(current, &ledger);
         Ok((ledger, stuck.len() < links.len()))
@@ -108,7 +108,8 @@ impl Worktrees {
         if !setup_pending(&record) && !include::ledger_of(&record).iter().any(is_dependency_link) {
             return Ok(None);
         }
-        let repo = self.scm().open(&crate::worktree::housekeeping::repo_cwd(&record), cancel).await?;
+        let cwd = self.repo_cwd_of(&record, cancel).await?;
+        let repo = self.scm().open(&cwd, cancel).await?;
         let _lock = repo.lock_repository().await?;
         let Some(mut current) = self.record(cancel, entry_id).await? else { return Ok(None) };
         if current.state != "ready" {

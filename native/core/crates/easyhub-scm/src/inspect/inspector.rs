@@ -39,6 +39,7 @@ use crate::inspect::status::StatusScan;
 use crate::inspect::status::scan;
 use crate::repo;
 use crate::repo::RepoIdentity;
+use crate::repo::in_lane;
 use crate::repo::on_lane;
 
 type Outcome<T> = Result<Arc<T>, ScmError>;
@@ -184,7 +185,7 @@ impl GitInspector {
         let identity = identity.clone();
         let generation = cell.generation.load(Ordering::Acquire);
         let id = cell.id.clone();
-        let mut key = on_lane(lane, &CancellationToken::new(), move || repo::key(&identity, generation)).await??;
+        let mut key = in_lane(lane, &CancellationToken::new(), move |lane| repo::key(lane, &identity, generation)).await??;
         key.worktree_token = format!("{id}.{}", key.worktree_token);
         Ok(key)
     }

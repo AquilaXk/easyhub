@@ -13,10 +13,7 @@
 //! of this process queue on an in-process lock first, so they do not wait on the file lock.
 //!
 //! Every method is the body of a lane job: it takes the lane proof of a writing lane.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call here is the body of a lane job (lane proof arguments)")]
-
 use std::cmp::Ordering;
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -406,12 +403,12 @@ fn try_marker<L: WriteLane>(lane: &InLane<L>, abs: &str, name: &str) -> io::Resu
         return Ok(());
     }
     let dir = Path::new(abs);
-    if !dir.is_dir() {
+    if !easyhub_fsio::is_dir(lane, dir) {
         return Ok(());
     }
     let marker = dir.join(".easyhub").join("project.id");
-    let present = marker.exists();
-    if present && !holds_no_data(&fs::read(&marker)?) {
+    let present = easyhub_fsio::exists(lane, &marker).unwrap_or(false);
+    if present && !holds_no_data(&easyhub_fsio::read(lane, &marker)?) {
         return Ok(());
     }
     let value = match easyhub_js::js_trim(name) {
@@ -427,8 +424,8 @@ fn try_marker<L: WriteLane>(lane: &InLane<L>, abs: &str, name: &str) -> io::Resu
         write_file(lane, &marker, bytes.as_bytes(), &Opts::default()).map(drop).map_err(state_error_plain)
     } else {
         // Created only if still missing: a concurrent creator's marker wins.
-        fs::create_dir_all(marker.parent().unwrap_or(dir))?;
-        match fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+        easyhub_fsio::create_dir_all(lane, marker.parent().unwrap_or(dir))?;
+        match easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(lane, &marker) {
             Ok(mut file) => io::Write::write_all(&mut file, bytes.as_bytes()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(e),
@@ -452,14 +449,14 @@ mod tests {
     /// A registry in a fresh directory, its working directory `work`.
     fn registry_in() -> (tempfile::TempDir, std::path::PathBuf, Registry) {
         let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().canonicalize().unwrap().join("work");
-        fs::create_dir_all(&work).unwrap();
+        let work = easyhub_testkit::canonical(dir.path()).join("work");
+        easyhub_testkit::create_dir_all(&work);
         let registry = Registry::new(work.join("projects.json"));
         (dir, work, registry)
     }
 
     fn write_registry(work: &Path, projects: Value) {
-        fs::write(work.join("projects.json"), json!({ "projects": projects }).to_string()).unwrap();
+        easyhub_testkit::write(work.join("projects.json"), json!({ "projects": projects }).to_string());
     }
 
     fn names(entries: &[ProjectEntry]) -> Vec<&str> {
@@ -469,7 +466,7 @@ mod tests {
     #[test]
     fn adding_registers_the_resolved_path_once_under_the_folders_name() {
         let (_dir, work, registry) = registry_in();
-        fs::create_dir_all(work.join("alpha")).unwrap();
+        easyhub_testkit::create_dir_all(work.join("alpha"));
         let (added, again, relative, blank) = on_lane({
             let work = work.clone();
             move |lane| {
@@ -490,7 +487,7 @@ mod tests {
         let listed = on_lane(move |lane| registry.list(lane));
         assert_eq!(listed, vec![added]);
         assert_eq!(
-            fs::read_to_string(work.join("alpha").join(".easyhub").join("project.id")).unwrap(),
+            easyhub_testkit::read_string(work.join("alpha").join(".easyhub").join("project.id")),
             "alpha\n",
             "the project-id marker is written beside the project"
         );
@@ -547,10 +544,10 @@ mod tests {
         assert_eq!(renamed.name, "Fancy");
         assert_eq!(reset.name, "proj", "a blank name resets to the folder's name");
         assert!(gone && !gone_again);
-        assert!(work.join("proj").exists() == false, "the directory itself is never touched");
-        let kept: Value = serde_json::from_str(&fs::read_to_string(work.join("projects.json")).unwrap()).unwrap();
+        assert!(!easyhub_testkit::exists(work.join("proj")), "the directory itself is never touched");
+        let kept: Value = serde_json::from_str(&easyhub_testkit::read_string(work.join("projects.json"))).unwrap();
         assert_eq!(kept["projects"], json!([]));
-        let backup: Value = serde_json::from_str(&fs::read_to_string(work.join("projects.json.bak")).unwrap()).unwrap();
+        let backup: Value = serde_json::from_str(&easyhub_testkit::read_string(work.join("projects.json.bak"))).unwrap();
         assert_eq!(backup["projects"][0]["name"], "proj", "the replaced version stays as the backup");
     }
 
@@ -558,11 +555,11 @@ mod tests {
     fn a_damaged_registry_is_set_aside_and_the_last_good_backup_comes_back() {
         let (_dir, work, registry) = registry_in();
         let abs = work.join("proj").to_string_lossy().into_owned();
-        fs::write(work.join("projects.json"), "{\"projects\":").unwrap();
-        fs::write(work.join("projects.json.bak"), json!({"projects": [{"name": "kept", "path": abs, "addedAt": 1}]}).to_string()).unwrap();
+        easyhub_testkit::write(work.join("projects.json"), "{\"projects\":");
+        easyhub_testkit::write(work.join("projects.json.bak"), json!({"projects": [{"name": "kept", "path": abs, "addedAt": 1}]}).to_string());
         let listed = on_lane(move |lane| registry.list(lane));
         assert_eq!(names(&listed), ["kept"]);
-        let aside = fs::read_dir(&work).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".corrupt-")).count();
+        let aside = easyhub_testkit::entry_names(&work).into_iter().filter(|n| n.to_string_lossy().contains(".corrupt-")).count();
         assert_eq!(aside, 1);
     }
 }
