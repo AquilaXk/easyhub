@@ -18,9 +18,13 @@ export const MAX_LIST_INDENT = 200;
 
 const LINE_SPLIT_RE = /(\r\n|\r|\n)/;
 
-type HtmlBlockEndKind = 'type1' | 'type2' | 'type3' | 'type4' | 'type5' | 'blank';
+type HtmlType1Tag = 'pre' | 'script' | 'style' | 'textarea';
+
+type HtmlBlockEndKind = HtmlType1Tag | 'type2' | 'type3' | 'type4' | 'type5' | 'blank';
 
 type LinkRefLineKind = 'none' | 'ambiguous' | 'maybeTitle' | 'complete';
+
+type ClosingFenceKind = 'none' | 'exact' | 'tab';
 
 type SafeScanState = {
   // Part index of the matching closing fence for the active verified top-level fence, or -1.
@@ -32,6 +36,7 @@ type SafeScanState = {
   inAmbiguousLinkRef: boolean;
   maybeLinkRefTitle: boolean;
   inList: boolean;
+  listSawBlank: boolean;
   inParagraph: boolean;
 };
 
@@ -43,28 +48,43 @@ type LineContext = {
   cols: number;
 };
 
-const HTML_TYPE1_OPEN_RE = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const HTML_TYPE1_OPEN_RE = /^<(pre|script|style|textarea)(?:[ \t>]|$)/i;
 const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_TYPE1_OWN_CLOSE_RE: Record<HtmlType1Tag, RegExp> = {
+  pre: /<\/pre>/i,
+  script: /<\/script>/i,
+  style: /<\/style>/i,
+  textarea: /<\/textarea>/i,
+};
 const HTML_TYPE6_OPEN_RE =
   /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|\/?>|$)/i;
 const HTML_TYPE7_OPEN_RE =
   /^<(?:[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?|\/[A-Za-z][A-Za-z0-9-]*[ \t]*)>[ \t]*$/;
 const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/;
 
-function htmlBlockClosesOnLine(line: string, endKind: HtmlBlockEndKind): boolean {
+function htmlBlockLineStatus(line: string, endKind: HtmlBlockEndKind): { closes: boolean; diverges: boolean } {
   switch (endKind) {
-    case 'type1':
-      return HTML_TYPE1_CLOSE_RE.test(line);
+    case 'pre':
+    case 'script':
+    case 'style':
+    case 'textarea': {
+      if (HTML_TYPE1_OWN_CLOSE_RE[endKind].test(line)) {
+        return { closes: true, diverges: false };
+      }
+      // CommonMark closes any Type 1 HTML block on any `</pre|script|style|textarea>`, whereas
+      // `marked` only closes on the matching tag; treat a mismatched closer as a parser divergence.
+      return { closes: false, diverges: HTML_TYPE1_CLOSE_RE.test(line) };
+    }
     case 'type2':
-      return line.includes('-->');
+      return { closes: line.includes('-->'), diverges: false };
     case 'type3':
-      return line.includes('?>');
+      return { closes: line.includes('?>'), diverges: false };
     case 'type4':
-      return line.includes('>');
+      return { closes: line.includes('>'), diverges: false };
     case 'type5':
-      return line.includes(']]>');
+      return { closes: line.includes(']]>'), diverges: false };
     case 'blank':
-      return false;
+      return { closes: false, diverges: false };
     default: {
       const _exhaustive: never = endKind;
       return _exhaustive;
@@ -77,8 +97,12 @@ function tryOpenHtmlBlock(line: string, wsLen: number, leadingCols: number): Htm
     return null;
   }
   const rest = line.slice(wsLen);
-  if (HTML_TYPE1_OPEN_RE.test(rest)) {
-    return 'type1';
+  const type1Match = HTML_TYPE1_OPEN_RE.exec(rest);
+  if (type1Match !== null) {
+    const tag = type1Match[1]!.toLowerCase();
+    if (tag === 'pre' || tag === 'script' || tag === 'style' || tag === 'textarea') {
+      return tag;
+    }
   }
   if (rest.startsWith('<!--')) {
     return 'type2';
@@ -302,10 +326,10 @@ function tryParseOpeningFence(line: string, wsLen: number, leadingCols: number):
   return { ch, len: runLen };
 }
 
-function isClosingFenceLine(line: string, fenceChar: number, minLen: number): boolean {
+function classifyClosingFenceLine(line: string, fenceChar: number, minLen: number): ClosingFenceKind {
   const { wsLen, cols } = measureLeadingWhitespace(line);
   if (cols > 3 || wsLen >= line.length) {
-    return false;
+    return 'none';
   }
   let pos = wsLen;
   let count = 0;
@@ -314,22 +338,31 @@ function isClosingFenceLine(line: string, fenceChar: number, minLen: number): bo
     pos += 1;
   }
   if (count < minLen) {
-    return false;
+    return 'none';
   }
+  let hasTrailingTab = false;
   while (pos < line.length) {
     const code = line.charCodeAt(pos);
-    if (code !== 32 && code !== 9) {
-      return false;
+    if (code === 9) {
+      hasTrailingTab = true;
+    } else if (code !== 32) {
+      return 'none';
     }
     pos += 1;
   }
-  return true;
+  return hasTrailingTab ? 'tab' : 'exact';
 }
 
 function findClosingFencePart(parts: readonly string[], openPartIdx: number, fenceChar: number, minLen: number): number {
   for (let j = openPartIdx + 2; j < parts.length; j += 2) {
-    if (isClosingFenceLine(parts[j]!, fenceChar, minLen)) {
+    const status = classifyClosingFenceLine(parts[j]!, fenceChar, minLen);
+    if (status === 'exact') {
       return j;
+    }
+    if (status === 'tab') {
+      // CommonMark closes a fence on trailing tabs whereas `marked` only accepts trailing spaces;
+      // refuse to exempt this fence so parser divergence cannot leave deep nesting uncapped.
+      return -1;
     }
   }
   return -1;
@@ -343,8 +376,18 @@ function createSafeScanState(): SafeScanState {
     inAmbiguousLinkRef: false,
     maybeLinkRefTitle: false,
     inList: false,
+    listSawBlank: false,
     inParagraph: false,
   };
+}
+
+function maybeTerminateListAtCol0(state: SafeScanState, cols: number): void {
+  // Only clear `inList` after an intervening blank line so lazy continuations inside a list
+  // (including link references or HTML blocks) cannot expose subsequent 4-space lines as safe code.
+  if (cols === 0 && !state.inParagraph && state.listSawBlank) {
+    state.inList = false;
+    state.listSawBlank = false;
+  }
 }
 
 function advanceSafeScanState(parts: readonly string[], partIdx: number, state: SafeScanState): LineContext {
@@ -363,10 +406,17 @@ function advanceSafeScanState(parts: readonly string[], partIdx: number, state: 
     state.inParagraph = false;
     state.inAmbiguousLinkRef = false;
     state.maybeLinkRefTitle = false;
+    if (state.inList) {
+      state.listSawBlank = true;
+    }
     if (state.htmlBlockEndKind === 'blank') {
       state.htmlBlockEndKind = null;
     }
     return { inSafeFence: false, isSafeIndentedCode: false, isBlank: true, wsLen, cols };
+  }
+
+  if (state.inList && cols > 0) {
+    state.listSawBlank = false;
   }
 
   const wasMaybeTitle = state.maybeLinkRefTitle;
@@ -376,10 +426,14 @@ function advanceSafeScanState(parts: readonly string[], partIdx: number, state: 
     if (!state.fenceTainted && lineHasFenceDelimiter(line, wsLen)) {
       state.fenceTainted = true;
     }
-    if (htmlBlockClosesOnLine(line, state.htmlBlockEndKind)) {
+    const status = htmlBlockLineStatus(line, state.htmlBlockEndKind);
+    if (status.diverges) {
+      state.fenceTainted = true;
+    }
+    if (status.closes) {
       state.htmlBlockEndKind = null;
     }
-    state.inParagraph = state.htmlBlockEndKind === 'blank';
+    state.inParagraph = state.inParagraph || state.htmlBlockEndKind === 'blank';
     return { inSafeFence: false, isSafeIndentedCode: false, isBlank: false, wsLen, cols };
   }
 
@@ -396,6 +450,7 @@ function advanceSafeScanState(parts: readonly string[], partIdx: number, state: 
         state.safeFenceClosePart = closePart;
         if (cols === 0) {
           state.inList = false;
+          state.listSawBlank = false;
         }
         state.inParagraph = false;
         return { inSafeFence: true, isSafeIndentedCode: false, isBlank: false, wsLen, cols };
@@ -409,13 +464,15 @@ function advanceSafeScanState(parts: readonly string[], partIdx: number, state: 
 
   const openedHtml = tryOpenHtmlBlock(line, wsLen, cols);
   if (openedHtml !== null) {
-    if (!htmlBlockClosesOnLine(line, openedHtml)) {
+    const status = htmlBlockLineStatus(line, openedHtml);
+    if (status.diverges) {
+      state.fenceTainted = true;
+    }
+    if (!status.closes) {
       state.htmlBlockEndKind = openedHtml;
     }
-    if (cols === 0 && !state.inParagraph) {
-      state.inList = false;
-    }
-    state.inParagraph = openedHtml === 'blank';
+    maybeTerminateListAtCol0(state, cols);
+    state.inParagraph = state.inParagraph || openedHtml === 'blank';
     return { inSafeFence: false, isSafeIndentedCode: false, isBlank: false, wsLen, cols };
   }
 
@@ -424,45 +481,43 @@ function advanceSafeScanState(parts: readonly string[], partIdx: number, state: 
   }
 
   if (cols <= 3 && isThematicBreak(line, wsLen)) {
-    if (cols === 0 && !state.inParagraph) {
-      state.inList = false;
-    }
+    maybeTerminateListAtCol0(state, cols);
     state.inParagraph = false;
     return { inSafeFence: false, isSafeIndentedCode: false, isBlank: false, wsLen, cols };
   }
 
-  const linkRefKind = classifyLinkRefLine(line, wsLen, cols);
-  if (linkRefKind !== 'none') {
-    if (cols === 0 && !state.inParagraph) {
-      state.inList = false;
-    }
-    switch (linkRefKind) {
-      case 'ambiguous':
-        state.inAmbiguousLinkRef = true;
-        state.inParagraph = true;
-        break;
-      case 'maybeTitle':
-        state.maybeLinkRefTitle = true;
-        state.inParagraph = false;
-        break;
-      case 'complete':
-        state.inParagraph = false;
-        break;
-      default: {
-        const _exhaustive: never = linkRefKind;
-        return _exhaustive;
+  // CommonMark §4.7: a link reference definition cannot interrupt a paragraph.
+  if (!state.inParagraph) {
+    const linkRefKind = classifyLinkRefLine(line, wsLen, cols);
+    if (linkRefKind !== 'none') {
+      maybeTerminateListAtCol0(state, cols);
+      switch (linkRefKind) {
+        case 'ambiguous':
+          state.inAmbiguousLinkRef = true;
+          state.inParagraph = true;
+          break;
+        case 'maybeTitle':
+          state.maybeLinkRefTitle = true;
+          state.inParagraph = false;
+          break;
+        case 'complete':
+          state.inParagraph = false;
+          break;
+        default: {
+          const _exhaustive: never = linkRefKind;
+          return _exhaustive;
+        }
       }
+      return { inSafeFence: false, isSafeIndentedCode: false, isBlank: false, wsLen, cols };
     }
-    return { inSafeFence: false, isSafeIndentedCode: false, isBlank: false, wsLen, cols };
   }
 
   if (matchListMarkerEnd(line, wsLen) !== -1) {
     state.inList = true;
+    state.listSawBlank = false;
     state.inParagraph = true;
   } else {
-    if (cols === 0 && !state.inParagraph) {
-      state.inList = false;
-    }
+    maybeTerminateListAtCol0(state, cols);
     const rest = line.slice(wsLen);
     state.inParagraph = !(cols <= 3 && ATX_HEADING_RE.test(rest));
   }

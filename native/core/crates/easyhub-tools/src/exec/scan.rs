@@ -167,6 +167,14 @@ pub fn strip_quoted_and_heredoc(s: &str) -> String {
     while i < n {
         let ch = t[i];
         if ch == '\\' {
+            if i + 1 < n && t[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && t[i + 1] == '\r' && t[i + 2] == '\n' {
+                i += 3;
+                continue;
+            }
             out.push(ch);
             if i + 1 < n {
                 out.push(t[i + 1]);
@@ -253,7 +261,8 @@ pub struct HeredocEntry {
     pub executable_context: bool,
 }
 
-/// Unquotes a single shell token (handling paired `'` / `"` segments and backslash escapes).
+/// Unquotes a single shell token (handling paired `'` / `"` segments, backslash escapes, and
+/// POSIX `\\\n` / `\\\r\n` line continuations outside single quotes).
 pub(crate) fn unquote_shell_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
     let n = chars.len();
@@ -267,8 +276,14 @@ pub(crate) fn unquote_shell_token(token: &str) -> String {
                 q = None;
                 i += 1;
             } else if quote == '"' && c == '\\' && i + 1 < n {
-                out.push(chars[i + 1]);
-                i += 2;
+                if chars[i + 1] == '\n' {
+                    i += 2;
+                } else if chars[i + 1] == '\r' && i + 2 < n && chars[i + 2] == '\n' {
+                    i += 3;
+                } else {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                }
             } else {
                 out.push(c);
                 i += 1;
@@ -277,8 +292,14 @@ pub(crate) fn unquote_shell_token(token: &str) -> String {
             q = Some(c);
             i += 1;
         } else if c == '\\' && i + 1 < n {
-            out.push(chars[i + 1]);
-            i += 2;
+            if chars[i + 1] == '\n' {
+                i += 2;
+            } else if chars[i + 1] == '\r' && i + 2 < n && chars[i + 2] == '\n' {
+                i += 3;
+            } else {
+                out.push(chars[i + 1]);
+                i += 2;
+            }
         } else {
             out.push(c);
             i += 1;
@@ -336,28 +357,55 @@ fn is_heredoc_exec_command(name: &str) -> bool {
 }
 
 /// Returns how many tokens to skip if `raw` is a shell redirection prefix (`<<'EOF'`, `0<<EOF`,
-/// `> /tmp/out`, `>/tmp/out`, `2>&1`, `&>/dev/null`, `&>> /tmp/out`, `< /dev/null`, etc.).
+/// `> /tmp/out`, `>/tmp/out`, `2>&1`, `2>&1>`, `&>/dev/null`, `&>> /tmp/out`, `< /dev/null`, etc.).
 /// Never matches process substitutions (`<(...)`, `>(...)`).
 pub(crate) fn redirection_str_skip(raw: &str, has_next: bool) -> Option<usize> {
     if raw.starts_with("&>") {
-        let standalone_op = matches!(raw, "&>" | "&>>");
-        return Some(if standalone_op && has_next { 2 } else { 1 });
+        let needs_target = raw.ends_with(['<', '>']) || raw.ends_with(">&") || raw.ends_with("<&") || raw.ends_with(">|") || raw.ends_with("<<-");
+        return Some(if needs_target && has_next { 2 } else { 1 });
     }
     let after_fd = raw.trim_start_matches(|c: char| c.is_ascii_digit());
     if !after_fd.starts_with(['<', '>']) || after_fd.starts_with("<(") || after_fd.starts_with(">(") {
         return None;
     }
-    let standalone_op = matches!(after_fd, "<" | ">" | ">>" | "<>" | "<<" | "<<-" | "<<<" | "<&" | ">&" | ">|");
-    Some(if standalone_op && has_next { 2 } else { 1 })
+    let needs_target =
+        after_fd.ends_with(['<', '>']) || after_fd.ends_with(">&") || after_fd.ends_with("<&") || after_fd.ends_with(">|") || after_fd.ends_with("<<-");
+    Some(if needs_target && has_next { 2 } else { 1 })
 }
 
 pub(crate) fn redirection_token_skip(tokens: &[String], i: usize) -> Option<usize> {
     redirection_str_skip(tokens[i].as_str(), i + 1 < tokens.len())
 }
 
+pub(crate) fn next_non_redir_arg(tokens: &[String], mut idx: usize) -> Option<usize> {
+    while idx < tokens.len() {
+        if let Some(skip) = redirection_token_skip(tokens, idx) {
+            idx += skip;
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn wrapper_short_opt_takes_arg(wrapper: &str, opt: u8) -> bool {
+    matches!(
+        (wrapper, opt),
+        ("sudo" | "doas", b'u' | b'g' | b'C' | b'h' | b'p' | b'r' | b't' | b'T')
+            | ("env", b'u' | b'C')
+            | ("exec", b'a')
+            | ("timeout", b'k' | b's')
+            | ("nice", b'n')
+            | ("stdbuf", b'i' | b'o' | b'e')
+            | ("taskset", b'c')
+            | ("ionice", b'c' | b'n' | b'p' | b'P' | b'u')
+            | ("xargs" | "parallel", b'n' | b'I' | b'L' | b'P' | b'd' | b's' | b'E' | b'a')
+    )
+}
+
 pub(crate) fn wrapper_option_takes_arg(wrapper: &str, flag: &str) -> bool {
-    let long_takes_arg = LONG_OPT.is_match(flag)
-        && !matches!(
+    if LONG_OPT.is_match(flag) {
+        return !matches!(
             flag,
             "--ignore-environment"
                 | "--null"
@@ -370,18 +418,20 @@ pub(crate) fn wrapper_option_takes_arg(wrapper: &str, flag: &str) -> bool {
                 | "--foreground"
                 | "--preserve-status"
         );
-    long_takes_arg
-        || matches!(
-            (wrapper, flag),
-            ("sudo" | "doas", "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T")
-                | ("env", "-u" | "-C")
-                | ("timeout", "-k" | "-s")
-                | ("nice", "-n")
-                | ("stdbuf", "-i" | "-o" | "-e")
-                | ("taskset", "-c")
-                | ("ionice", "-c" | "-n" | "-p" | "-P" | "-u")
-                | ("xargs" | "parallel", "-n" | "-I" | "-L" | "-P" | "-d" | "-s" | "-E" | "-a")
-        )
+    }
+    if flag.starts_with('-') && !flag.starts_with("--") && flag.len() >= 2 {
+        let bytes = flag.as_bytes();
+        for pos in 1..bytes.len() {
+            let b = bytes[pos];
+            if wrapper_short_opt_takes_arg(wrapper, b) {
+                return pos + 1 == bytes.len();
+            }
+            if !b.is_ascii_alphanumeric() {
+                break;
+            }
+        }
+    }
+    false
 }
 
 /// Extracts the split-string payload of an `env` `-S`/`--split-string`/combined `-iS...` option.
@@ -637,6 +687,45 @@ enum HeredocStripMode {
     AllNonExec,
 }
 
+/// Returns `(effective_end, ends_with_pipe)` for a single line slice, ignoring trailing
+/// whitespace and any unquoted `#` comment at word start.
+fn continuation_line_pipe_info(line: &[char]) -> (usize, bool) {
+    let n = line.len();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut effective_end = n;
+    while i < n {
+        let c = line[i];
+        if !in_sq && c == '\\' && i + 1 < n {
+            i += 2;
+            continue;
+        }
+        if !in_dq && c == '\'' {
+            in_sq = !in_sq;
+            i += 1;
+            continue;
+        }
+        if !in_sq && c == '"' {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if !in_sq && !in_dq && c == '#' && is_comment_start(line, i) {
+            effective_end = i;
+            break;
+        }
+        i += 1;
+    }
+    let mut end = effective_end;
+    while end > 0 && matches!(line[end - 1], ' ' | '\t' | '\r') {
+        end -= 1;
+    }
+    let ends_with_pipe =
+        if end >= 1 && line[end - 1] == '|' { !(end >= 2 && line[end - 2] == '|') } else { end >= 2 && line[end - 1] == '&' && line[end - 2] == '|' };
+    (end, ends_with_pipe)
+}
+
 fn read_heredoc_continuation(t: &[char], from: usize) -> Option<String> {
     // WHY: bound line-continuation joining after a trailing pipe to prevent unbounded scans.
     const MAX_CONTINUATION_LINES: usize = 32;
@@ -665,9 +754,17 @@ fn read_heredoc_continuation(t: &[char], from: usize) -> Option<String> {
             trim_end -= 1;
         }
         let trailing_bs = (cursor..trim_end).rev().take_while(|&k| t[k] == '\\').count();
-        let continues = trailing_bs % 2 == 1;
-        if continues {
+        let continues_bs = trailing_bs % 2 == 1;
+        if continues_bs {
             combined.extend(&t[cursor..trim_end - 1]);
+            combined.push(' ');
+            cursor = line_end;
+            joined += 1;
+            continue;
+        }
+        let (effective_end, ends_with_pipe) = continuation_line_pipe_info(&t[cursor..line_end]);
+        if ends_with_pipe {
+            combined.extend(&t[cursor..cursor + effective_end]);
             combined.push(' ');
             cursor = line_end;
             joined += 1;
@@ -881,6 +978,14 @@ pub fn tokenize(s: &str) -> Vec<String> {
             continue;
         }
         if c == '\\' && i + 1 < src.len() {
+            if src[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if src[i + 1] == '\r' && i + 2 < src.len() && src[i + 2] == '\n' {
+                i += 3;
+                continue;
+            }
             cur.push(src[i]);
             cur.push(src[i + 1]);
             i += 2;
@@ -1016,9 +1121,7 @@ fn is_flag(t: &str) -> bool {
     t.starts_with('-') || t.starts_with('+')
 }
 
-/// Skips redirections, env-var assignments, and known wrapper commands (with their option
-/// arguments, unquoting tokens) so the underlying program reaches classification.
-pub fn peel_wrappers(tokens: &[String]) -> &[String] {
+fn peel_wrappers_inner(tokens: &[String], stop_at_elevation: bool) -> &[String] {
     let mut i = 0;
     while i < tokens.len() {
         if let Some(skip) = redirection_token_skip(tokens, i) {
@@ -1031,7 +1134,10 @@ pub fn peel_wrappers(tokens: &[String]) -> &[String] {
             continue;
         }
         let name = bare_command_name(&tokens[i]);
-        if is_wrapper_name(&name) || matches!(name.as_str(), "command" | "builtin" | "exec") {
+        if stop_at_elevation && matches!(name.as_str(), "sudo" | "doas" | "pkexec" | "gsudo") {
+            break;
+        }
+        if is_wrapper_name(&name) || matches!(name.as_str(), "command" | "builtin" | "exec" | "busybox") {
             i += 1;
             while i < tokens.len() {
                 if let Some(skip) = redirection_token_skip(tokens, i) {
@@ -1043,9 +1149,15 @@ pub fn peel_wrappers(tokens: &[String]) -> &[String] {
                     i += 1;
                     break;
                 }
-                if name == "env" && is_assignment(&flag) {
-                    i += 1;
-                    continue;
+                if name == "env" {
+                    if let Some((_, consumed)) = extract_env_split_string(tokens, i) {
+                        i += consumed;
+                        continue;
+                    }
+                    if is_assignment(&flag) {
+                        i += 1;
+                        continue;
+                    }
                 }
                 if !is_flag(&flag) && !DURATION.is_match(&flag) {
                     break;
@@ -1061,6 +1173,81 @@ pub fn peel_wrappers(tokens: &[String]) -> &[String] {
         break;
     }
     &tokens[i..]
+}
+
+/// Skips redirections, env-var assignments, and known wrapper commands (with their option
+/// arguments, unquoting tokens) so the underlying program reaches classification.
+pub fn peel_wrappers(tokens: &[String]) -> &[String] {
+    peel_wrappers_inner(tokens, false)
+}
+
+/// Like `peel_wrappers`, but stops at privilege-escalation wrappers (`sudo`, `doas`, `pkexec`,
+/// `gsudo`) so elevation detection sees them through outer wrappers (`env`, `command`, `exec`).
+pub(crate) fn peel_non_elevation_wrappers(tokens: &[String]) -> &[String] {
+    peel_wrappers_inner(tokens, true)
+}
+
+/// Collects any `env -S` / `--split-string` / `-iS...` payloads reached while peeling wrappers
+/// on a single command segment (bounded recursion for nested `env -S`).
+fn collect_env_split_payloads(tokens: &[String], out: &mut Vec<String>, depth: usize) {
+    // WHY: cap recursive `env -S` extraction to avoid pathological self-nesting.
+    const MAX_ENV_S_DEPTH: usize = 4;
+    if depth >= MAX_ENV_S_DEPTH {
+        return;
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Some(skip) = redirection_token_skip(tokens, i) {
+            i += skip;
+            continue;
+        }
+        let unq = unquote_shell_token(&tokens[i]);
+        if is_assignment(&unq) {
+            i += 1;
+            continue;
+        }
+        let name = bare_command_name(&tokens[i]);
+        if is_wrapper_name(&name) || matches!(name.as_str(), "command" | "builtin" | "exec" | "busybox") {
+            i += 1;
+            while i < tokens.len() {
+                if let Some(skip) = redirection_token_skip(tokens, i) {
+                    i += skip;
+                    continue;
+                }
+                let flag = unquote_shell_token(&tokens[i]);
+                if flag == "--" {
+                    i += 1;
+                    break;
+                }
+                if name == "env" {
+                    if let Some((payload, consumed)) = extract_env_split_string(tokens, i) {
+                        if !js_trim(&payload).is_empty() {
+                            out.push(payload.clone());
+                            for inner_seg in split_segments(&tokenize(&payload)) {
+                                collect_env_split_payloads(&inner_seg, out, depth + 1);
+                            }
+                        }
+                        i += consumed;
+                        continue;
+                    }
+                    if is_assignment(&flag) {
+                        i += 1;
+                        continue;
+                    }
+                }
+                if !is_flag(&flag) && !DURATION.is_match(&flag) {
+                    break;
+                }
+                let takes_arg = wrapper_option_takes_arg(&name, &flag) && i + 1 < tokens.len() && redirection_token_skip(tokens, i + 1).is_none() && {
+                    let next_unq = unquote_shell_token(&tokens[i + 1]);
+                    !is_flag(&next_unq) && !is_assignment(&next_unq)
+                };
+                i += if takes_arg { 2 } else { 1 };
+            }
+            continue;
+        }
+        break;
+    }
 }
 
 static AWK_SYSTEM_SQ: LazyLock<JsRegex> = LazyLock::new(|| cs(r"system\s*\(\s*'([\s\S]*?)'\s*\)"));
@@ -1120,7 +1307,8 @@ fn find_exec_payloads(peeled: &[String], out: &mut Vec<String>) {
             let mut cmd = Vec::new();
             let mut k = j + 1;
             while k < peeled.len() && !matches!(peeled[k].as_str(), ";" | "\\;" | "+") {
-                cmd.push(strip_quotes(&peeled[k]));
+                let s = strip_quotes(&peeled[k]);
+                cmd.push(if s.chars().any(char::is_whitespace) { peeled[k].as_str() } else { s });
                 k += 1;
             }
             if !cmd.is_empty() {
@@ -1172,10 +1360,10 @@ fn interpreter_inline_payload(leaf: &str, peeled: &[String], out: &mut Vec<Strin
         }
         let t = unquote_shell_token(&peeled[j]);
         if t == flag || (leaf == "perl" && t == "-E") {
-            if let Some(arg) = peeled.get(j + 1)
-                && !arg.is_empty()
+            if let Some(arg_idx) = next_non_redir_arg(peeled, j + 1)
+                && !peeled[arg_idx].is_empty()
             {
-                out.push(strip_quotes(arg).to_owned());
+                out.push(strip_quotes(&peeled[arg_idx]).to_owned());
             }
             break;
         }
@@ -1190,10 +1378,11 @@ fn interpreter_inline_payload(leaf: &str, peeled: &[String], out: &mut Vec<Strin
 static COMBINED_C: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^-[a-zA-Z]+c$"));
 
 /// `-c <payload>` (and `--command <payload>`) of shell invocations, including combined short
-/// flags like `-lc`, plus the payloads leaf commands embed.
+/// flags like `-lc`, `env -S` split-string payloads, plus the payloads leaf commands embed.
 pub fn extract_shell_c_inner(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     for seg in split_segments(&tokenize(s)) {
+        collect_env_split_payloads(&seg, &mut out, 0);
         let peeled = peel_wrappers(&seg);
         if peeled.is_empty() {
             continue;
@@ -1211,10 +1400,10 @@ pub fn extract_shell_c_inner(s: &str) -> Vec<String> {
             }
             let t = unquote_shell_token(&peeled[i]);
             if t == "-c" || t == "--command" || COMBINED_C.is_match(&t) {
-                if let Some(arg) = peeled.get(i + 1)
-                    && !arg.is_empty()
+                if let Some(arg_idx) = next_non_redir_arg(peeled, i + 1)
+                    && !peeled[arg_idx].is_empty()
                 {
-                    out.push(strip_quotes(arg).to_owned());
+                    out.push(strip_quotes(&peeled[arg_idx]).to_owned());
                 }
                 break;
             }
@@ -1330,7 +1519,13 @@ mod tests {
     fn shell_payloads_are_extracted() {
         assert_eq!(extract_shell_c_inner("sudo bash -lc 'rm -rf /'"), vec!["rm -rf /"]);
         assert_eq!(extract_shell_c_inner("bash 2>&1 -c 'rm -rf /'"), vec!["rm -rf /"]);
+        assert_eq!(extract_shell_c_inner("bash -c 2>&1 'rm -rf /'"), vec!["rm -rf /"]);
+        assert_eq!(extract_shell_c_inner("bash \\\n-c 'rm -rf /'"), vec!["rm -rf /"]);
+        assert_eq!(extract_shell_c_inner("ba\\\nsh -c 'rm -rf /'"), vec!["rm -rf /"]);
         assert_eq!(extract_shell_c_inner("env \"-i\" bash -c 'rm -rf /'"), vec!["rm -rf /"]);
+        assert_eq!(extract_shell_c_inner("env -iu FOO bash -c 'rm -rf /'"), vec!["rm -rf /"]);
+        assert_eq!(extract_shell_c_inner("exec -a foo bash -c 'rm -rf /'"), vec!["rm -rf /"]);
+        assert_eq!(extract_shell_c_inner("env -S \"rm -rf /\""), vec!["rm -rf /"]);
         assert_eq!(extract_shell_c_inner("find . -exec rm -rf {} ;"), vec!["rm -rf {}"]);
         assert_eq!(extract_powershell_command_inner("pwsh -NoProfile -Command \"Remove-Item x\""), vec!["Remove-Item x"]);
     }
@@ -1343,6 +1538,7 @@ mod tests {
         assert_eq!(tokenize("bash &>/dev/null <<'EOF'"), vec!["bash", "&>/dev/null", "<<'EOF'"]);
         assert_eq!(tokenize("echo x &>> /etc/hosts"), vec!["echo", "x", "&>>", "/etc/hosts"]);
         assert_eq!(tokenize("a & b && c"), vec!["a", "&", "b", "&&", "c"]);
+        assert_eq!(tokenize("ba\\\nsh -c 'rm -rf /'"), vec!["bash", "-c", "'rm -rf /'"]);
         assert_eq!(split_segments(&tokenize("curl x |& bash")), vec![vec!["curl", "x"], vec!["bash"]]);
     }
 
@@ -1352,7 +1548,11 @@ mod tests {
             "bash <<'EOF' -s \"a\nb\"\nrm -rf /\nEOF",
             "bash -s \"a\nb\" <<'EOF'\nrm -rf /\nEOF",
             "bash <<'EOF' \\\n-s\nrm -rf /\nEOF",
+            "env \\\nbash <<'EOF'\nrm -rf /\nEOF",
+            "exec -a foo bash <<'EOF'\nrm -rf /\nEOF",
             "cat <<'EOF' |\nrm -rf /\nEOF\n# comment\nenv bash",
+            "cat <<'EOF' |\nrm -rf /\nEOF\n# comment\ncat |\n# comment 2\nenv bash",
+            "cat <<'EOF' |\nrm -rf /\nEOF\ncat |&\n# comment\nenv bash",
             "cat <<'EOF' |& bash\nrm -rf /\nEOF",
             "2>&1 bash <<'EOF'\nrm -rf /\nEOF",
             "bash &>/dev/null <<'EOF'\nrm -rf /\nEOF",
