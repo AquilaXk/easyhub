@@ -74,8 +74,10 @@ type Lookup = Result<Option<Value>, ApiError>;
 
 #[derive(Default)]
 struct RuntimeState {
+    /// Monotonic identifier fencing [`InflightGuard`] removals against newer forced flights.
+    next_flight_id: u64,
     /// Single-flight deduplication map: concurrent callers for the same provider await one request.
-    inflight: HashMap<String, watch::Receiver<Option<Lookup>>>,
+    inflight: HashMap<String, (u64, watch::Receiver<Option<Lookup>>)>,
     /// Per-provider `retryAt` backoff state after transient / 429 failures.
     backoff: HashMap<String, RetryBackoffState>,
     /// Last successful snapshot per provider, paired with its credential digest.
@@ -85,15 +87,23 @@ struct RuntimeState {
 struct InflightGuard<'a> {
     state: &'a Mutex<RuntimeState>,
     key: String,
+    flight_id: u64,
     tx: Option<watch::Sender<Option<Lookup>>>,
 }
 
 impl InflightGuard<'_> {
+    fn remove_if_current(&self) {
+        let mut runtime = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if runtime.inflight.get(&self.key).is_some_and(|(id, _)| *id == self.flight_id) {
+            runtime.inflight.remove(&self.key);
+        }
+    }
+
     fn finish(mut self, result: Lookup) -> Lookup {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(result.clone()));
         }
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).inflight.remove(&self.key);
+        self.remove_if_current();
         result
     }
 }
@@ -101,7 +111,7 @@ impl InflightGuard<'_> {
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         if self.tx.is_some() {
-            self.state.lock().unwrap_or_else(PoisonError::into_inner).inflight.remove(&self.key);
+            self.remove_if_current();
         }
     }
 }
@@ -801,9 +811,16 @@ impl ApiUsageService {
         let key_remaining = key_obj.and_then(|k| num(first_present(k, &["limit_remaining", "limitRemaining"]), None));
         let key_usage = key_obj.and_then(|k| num(first_present(k, &["usage"]), None));
 
-        let remaining = key_remaining.or(credits_remaining);
-        let limit = key_limit.or(total_credits);
-        let used = key_usage.or(total_usage);
+        // Keep key-cap scope and account-credits scope coherent so remaining/used/limit are never
+        // mixed across mismatched denominators (e.g. account total_credits vs per-key usage).
+        let (remaining, limit, used) = if key_limit.is_some() || key_remaining.is_some() {
+            let derived_remaining = key_remaining.or_else(|| key_limit.zip(key_usage).map(|(l, u)| (l - u).max(0.0)));
+            (derived_remaining, key_limit, key_usage)
+        } else if total_credits.is_some() || total_usage.is_some() {
+            (credits_remaining, total_credits, total_usage.or(key_usage))
+        } else {
+            (None, None, key_usage)
+        };
         if remaining.is_none() && limit.is_none() && used.is_none() {
             return None;
         }
@@ -843,10 +860,11 @@ impl ApiUsageService {
         .await;
         let key_ok = key_res.as_ref().ok();
         let credits_ok = credits_res.as_ref().ok();
-        if key_ok.is_some() || credits_ok.is_some() {
-            return Ok(self.parse_openrouter_usage(key_ok, credits_ok));
+        if let Some(parsed) = self.parse_openrouter_usage(key_ok, credits_ok) {
+            return Ok(Some(parsed));
         }
-        // Both failed: propagate the first error (refusals become `unavailable`; transient errors trigger backoff/fallback).
+        // No usable reading: propagate any endpoint failure so refusals become `unavailable`
+        // and transient/429 failures trigger `retryAt` backoff and `lastSuccessful` fallback.
         match (key_res, credits_res) {
             (Err(err), _) => Err(err),
             (_, Err(err)) => Err(err),
@@ -859,42 +877,57 @@ impl ApiUsageService {
     /// `fetchApiUsageSnapshot` with single-flight deduplication, `retryAt` backoff, and `lastSuccessful` fallback.
     pub async fn fetch(&self, provider: &str, force: bool) -> Lookup {
         let id = cache_key(provider);
-        if !force && let Some(fresh) = self.cached(&id, false).await {
-            return Ok(Some(fresh));
-        }
-        let digest = self.credential_digest(&id).await;
+        // WHY: Bound leader-takeover retries if preceding single-flight leaders are repeatedly cancelled.
+        const MAX_FLIGHT_RETRIES: usize = 4;
 
-        // Honor `retryAt` backoff on non-forced requests by returning `lastSuccessful` if matching.
-        if !force {
-            let now = self.now();
-            let runtime = self.runtime();
-            if runtime.backoff.get(&id).is_some_and(|b| b.is_backing_off(now)) {
-                if let Some((saved_digest, snap)) = runtime.last_successful.get(&id)
-                    && saved_digest == &digest
-                {
-                    return Ok(Some(snap.clone()));
+        let mut digest = String::new();
+        let mut guard: Option<InflightGuard<'_>> = None;
+        for attempt in 0..=MAX_FLIGHT_RETRIES {
+            if !force && let Some(fresh) = self.cached(&id, false).await {
+                return Ok(Some(fresh));
+            }
+            digest = self.credential_digest(&id).await;
+
+            // Honor `retryAt` backoff on non-forced requests by returning `lastSuccessful` if matching.
+            if !force {
+                let now = self.now();
+                let runtime = self.runtime();
+                if runtime.backoff.get(&id).is_some_and(|b| b.is_backing_off(now)) {
+                    if let Some((saved_digest, snap)) = runtime.last_successful.get(&id)
+                        && saved_digest == &digest
+                    {
+                        return Ok(Some(snap.clone()));
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
             }
-        }
 
-        // Single-flight deduplication: join an already-running lookup for the same provider.
-        let (guard, mut join_rx) = {
-            let mut runtime = self.runtime();
-            if !force && let Some(rx) = runtime.inflight.get(&id) {
-                (None, Some(rx.clone()))
-            } else {
-                let (tx, rx) = watch::channel(None);
-                runtime.inflight.insert(id.clone(), rx);
-                (Some(InflightGuard { state: &self.runtime, key: id.clone(), tx: Some(tx) }), None)
-            }
-        };
+            // Single-flight deduplication: join an already-running lookup for the same provider.
+            let join_rx = {
+                let mut runtime = self.runtime();
+                if !force
+                    && attempt < MAX_FLIGHT_RETRIES
+                    && let Some((_, rx)) = runtime.inflight.get(&id)
+                {
+                    Some(rx.clone())
+                } else {
+                    runtime.next_flight_id = runtime.next_flight_id.wrapping_add(1).max(1);
+                    let flight_id = runtime.next_flight_id;
+                    let (tx, rx) = watch::channel(None);
+                    runtime.inflight.insert(id.clone(), (flight_id, rx));
+                    guard = Some(InflightGuard { state: &self.runtime, key: id.clone(), flight_id, tx: Some(tx) });
+                    None
+                }
+            };
 
-        if let Some(ref mut rx) = join_rx {
+            let Some(mut rx) = join_rx else {
+                break;
+            };
             let _ = rx.wait_for(Option::is_some).await;
             if let Some(res) = rx.borrow().clone() {
                 return res;
             }
+            // The leader dropped before publishing a result; re-enter to elect a single new leader.
         }
 
         let looked_up = match id.as_str() {

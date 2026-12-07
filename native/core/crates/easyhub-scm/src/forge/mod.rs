@@ -351,10 +351,49 @@ pub(crate) fn validate_web_url(raw: &str, domain: &'static str) -> Result<String
         return Err(ScmFailure::Command { domain, text: "Forge returned an invalid change-request URL.".into() });
     }
     let parsed = Url::parse(trimmed).map_err(|_| ScmFailure::Command { domain, text: "Forge returned a malformed change-request URL.".into() })?;
-    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
-        return Err(ScmFailure::Command { domain, text: "Forge returned a non-HTTP(S) change-request URL.".into() });
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ScmFailure::Command { domain, text: "Forge returned an unsafe change-request URL.".into() });
     }
     Ok(trimmed.to_owned())
+}
+
+pub(crate) fn validate_remote_ref(remote: &RemoteRepoRef, allow_nested_owner: bool) -> Result<(), ScmFailure> {
+    let _ = normalize_host(&remote.host)?;
+    let owner_segments: Vec<&str> = remote.owner.split('/').collect();
+    let max_owner_segments = if allow_nested_owner { 15 } else { 1 };
+    if owner_segments.is_empty() || owner_segments.len() > max_owner_segments {
+        return Err(ScmFailure::invalid("remote.owner", "invalid repository owner"));
+    }
+    for segment in owner_segments.iter().chain(std::iter::once(&remote.repo.as_str())) {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.starts_with('-')
+            || segment.len() > 128
+            || segment.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'?' | b'#' | b'\\' | b'/'))
+        {
+            return Err(ScmFailure::invalid("remote", "contains invalid repository path segment"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_created_number(output: &str, marker: &str, domain: &'static str) -> Result<u64, ScmFailure> {
+    for token in output.split_whitespace().rev() {
+        let candidate = token.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | ';'));
+        if !(candidate.starts_with("https://") || candidate.starts_with("http://")) {
+            continue;
+        }
+        if let Some((_, tail)) = candidate.rsplit_once(marker) {
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(number) = digits.parse::<u64>()
+                && validate_change_request_number(number).is_ok()
+            {
+                return Ok(number);
+            }
+        }
+    }
+    Err(ScmFailure::Command { domain, text: "Forge CLI did not return a valid change-request URL.".into() })
 }
 
 pub(crate) fn validate_branch_name(raw: &str, field: &'static str) -> Result<String, ScmFailure> {
@@ -446,7 +485,11 @@ impl ForgeRegistry {
         if self.rules.len() >= MAX_HOST_RULES {
             return Err(ScmFailure::Command { domain: FORGE_DOMAIN, text: format!("Forge host rule limit ({MAX_HOST_RULES}) exceeded.") });
         }
-        self.rules.push((matcher, kind));
+        let normalized = match matcher {
+            HostMatcher::Exact(host) => HostMatcher::exact(&host)?,
+            HostMatcher::Suffix(domain) => HostMatcher::suffix(&domain)?,
+        };
+        self.rules.push((normalized, kind));
         Ok(())
     }
 
@@ -513,8 +556,13 @@ mod tests {
         assert_eq!(reg.match_host("not-gitlab.evil.example"), None);
 
         reg.register_host_rule(HostMatcher::suffix("corp.example").unwrap(), ForgeKind::GitLab).unwrap();
-        reg.register_host_rule(HostMatcher::exact("gh.corp.example").unwrap(), ForgeKind::GitHub).unwrap();
+        reg.register_host_rule(HostMatcher::Exact("GH.CORP.EXAMPLE".into()), ForgeKind::GitHub).unwrap();
         assert_eq!(reg.match_host("git.corp.example"), Some(ForgeKind::GitLab));
         assert_eq!(reg.match_host("gh.corp.example"), Some(ForgeKind::GitHub));
+        assert!(reg.register_host_rule(HostMatcher::Exact("-invalid".into()), ForgeKind::GitHub).is_err());
+
+        // Web URLs with embedded credentials are rejected fail-closed.
+        assert!(validate_web_url("https://user:pass@github.com/org/repo/pull/1", FORGE_DOMAIN).is_err());
+        assert_eq!(extract_created_number("Note: /pull/draft\nCreated: https://github.com/org/repo/pull/42\n", "/pull/", FORGE_DOMAIN).unwrap(), 42);
     }
 }

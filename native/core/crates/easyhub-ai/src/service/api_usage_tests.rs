@@ -380,3 +380,210 @@ async fn concurrent_fetches_are_deduplicated_into_a_single_flight() {
     assert_eq!(r2["balance"]["remainingUsd"], 12.3457);
     assert_eq!(http.calls.load(Ordering::SeqCst), 1, "concurrent fetches must share one flight");
 }
+
+#[tokio::test]
+async fn openrouter_keeps_key_and_account_credit_scopes_coherent_and_propagates_partial_errors() {
+    let env = [("OPENROUTER_API_KEY", "sk-or-test")];
+
+    // Unlimited key (limit: null, usage: 0.0) + account credits (20.0 total, 5.0 used) must use account totals coherently.
+    let unlimited = lookups(
+        vec![
+            Reply {
+                url: "https://openrouter.ai/api/v1/key".into(),
+                status: 200,
+                text: r#"{"data":{"usage":0.0,"limit":null,"limit_remaining":null,"is_free_tier":false}}"#.into(),
+                fail: false,
+                used: false,
+            },
+            Reply {
+                url: "https://openrouter.ai/api/v1/credits".into(),
+                status: 200,
+                text: r#"{"data":{"total_credits":20.0,"total_usage":5.0}}"#.into(),
+                fail: false,
+                used: false,
+            },
+        ],
+        &env,
+    );
+    let snap = unlimited.service.fetch("openrouter", false).await.unwrap().expect("unlimited key snapshot");
+    assert_eq!(snap["balance"]["limitUsd"], 20.0);
+    assert_eq!(snap["balance"]["usedUsd"], 5.0);
+    assert_eq!(snap["balance"]["remainingUsd"], 15.0);
+
+    // Key with explicit cap (limit: 10.0, usage: 3.0, no limit_remaining) derives remaining 7.0 rather than leaking account's 45.0.
+    let capped = lookups(
+        vec![
+            Reply {
+                url: "https://openrouter.ai/api/v1/key".into(),
+                status: 200,
+                text: r#"{"data":{"usage":3.0,"limit":10.0}}"#.into(),
+                fail: false,
+                used: false,
+            },
+            Reply {
+                url: "https://openrouter.ai/api/v1/credits".into(),
+                status: 200,
+                text: r#"{"data":{"total_credits":50.0,"total_usage":5.0}}"#.into(),
+                fail: false,
+                used: false,
+            },
+        ],
+        &env,
+    );
+    let snap = capped.service.fetch("openrouter", false).await.unwrap().expect("capped key snapshot");
+    assert_eq!(snap["balance"]["limitUsd"], 10.0);
+    assert_eq!(snap["balance"]["usedUsd"], 3.0);
+    assert_eq!(snap["balance"]["remainingUsd"], 7.0);
+
+    // Empty /key 200 + 429 /credits must propagate the 429 error instead of returning Ok(None).
+    let partial_err = lookups(
+        vec![
+            Reply { url: "https://openrouter.ai/api/v1/key".into(), status: 200, text: r#"{"data":{}}"#.into(), fail: false, used: false },
+            Reply { url: "https://openrouter.ai/api/v1/credits".into(), status: 429, text: "{}".into(), fail: false, used: false },
+        ],
+        &env,
+    );
+    let err = partial_err.service.fetch("openrouter", false).await.unwrap_err();
+    assert_eq!(err.status, Some(429));
+    assert!(partial_err.service.retry_at("openrouter").is_some());
+}
+
+#[tokio::test]
+async fn routed_usage_http_aborts_streaming_body_past_byte_cap_without_reading_trailing_chunks() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::transport::http::BodyStream;
+
+    struct BombStream {
+        polls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BodyStream for BombStream {
+        async fn next(&mut self) -> Option<Result<Bytes, easyhub_core_api::domain::provider::TransportFault>> {
+            let idx = self.polls.fetch_add(1, Ordering::SeqCst);
+            if idx < 10 { Some(Ok(Bytes::from(vec![b'x'; 256 * 1024]))) } else { None }
+        }
+    }
+
+    struct BombNet {
+        polls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HttpSend for BombNet {
+        async fn send(&self, _: WireRequest, _: Exchange) -> Result<HttpResponse, ProviderError> {
+            Ok(HttpResponse { status: 200, headers: Vec::new(), body: Box::new(BombStream { polls: self.polls.clone() }) })
+        }
+    }
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let http = RoutedUsageHttp::following(Arc::new(BombNet { polls: polls.clone() }));
+    let err = http.get("https://openrouter.ai/api/v1/credits", &[], Duration::from_secs(5)).await.err().expect("must reject oversized stream");
+    assert!(err.message.contains("exceeded"), "{err:?}");
+    // 4 chunks == 1 MiB, 5th chunk tips over MAX_USAGE_RESPONSE_BYTES; chunks 6..10 must never be polled.
+    assert_eq!(polls.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn forced_flight_is_not_evicted_by_earlier_flight_and_cancelled_leader_does_not_stampede() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct PerCallGatedHttp {
+        calls: AtomicUsize,
+        gates: Mutex<Vec<watch::Receiver<bool>>>,
+        started: watch::Sender<usize>,
+    }
+
+    #[async_trait]
+    impl UsageHttp for PerCallGatedHttp {
+        async fn get(&self, _: &str, _: &[(String, String)], _: Duration) -> Result<super::super::oauth_usage::UsageResponse, UsageError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut gate = self.gates.lock().unwrap()[idx].clone();
+            self.started.send_replace(idx + 1);
+            let _ = gate.wait_for(|open| *open).await;
+            Ok(super::super::oauth_usage::UsageResponse { status: 200, body: BALANCE.into(), headers: Vec::new() })
+        }
+
+        async fn post_json(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration) -> Result<super::super::oauth_usage::UsageResponse, UsageError> {
+            Err(UsageError::new("unused"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(MemoryVault::default());
+    let env: Arc<dyn Environment> = Arc::new(Env(HashMap::from([("DEEPSEEK_API_KEY".into(), "k".into())])));
+    let tokens = easyhub_rt::testing::tokens();
+    let (g0_tx, g0_rx) = watch::channel(false);
+    let (g1_tx, g1_rx) = watch::channel(false);
+    let (g2_tx, g2_rx) = watch::channel(false);
+    let (g3_tx, g3_rx) = watch::channel(false);
+    let (started_tx, mut started_rx) = watch::channel(0usize);
+    let http = Arc::new(PerCallGatedHttp { calls: AtomicUsize::new(0), gates: Mutex::new(vec![g0_rx, g1_rx, g2_rx, g3_rx]), started: started_tx });
+    let now = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let clock = now.clone();
+    let service = Arc::new(ApiUsageService::new(
+        http.clone(),
+        ApiKeyStore::new(vault.clone(), env.clone(), false),
+        vault,
+        env,
+        CredentialIo { read: tokens.interactive_io, write: tokens.durability_io },
+        dir.path().to_path_buf(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    ));
+
+    // Flight 0 (non-forced) starts, then Flight 1 (forced) starts and supersedes the slot.
+    let f0 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    started_rx.wait_for(|n| *n >= 1).await.unwrap();
+    let f1 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", true).await }
+    });
+    started_rx.wait_for(|n| *n >= 2).await.unwrap();
+
+    // Flight 0 finishes first; Flight 1's inflight entry must stay registered (and we expire cache so f2 tests single-flight).
+    g0_tx.send_replace(true);
+    assert!(f0.await.unwrap().unwrap().is_some());
+    now.fetch_add(10 * 60_000, Ordering::SeqCst);
+
+    let f2 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    tokio::task::yield_now().await;
+    g1_tx.send_replace(true);
+    assert!(f1.await.unwrap().unwrap().is_some());
+    assert!(f2.await.unwrap().unwrap().is_some());
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2, "f2 must join forced flight f1 instead of starting a 3rd HTTP request");
+
+    // Expire cache, start a leader (call index 2) + two followers, then abort the leader mid-flight:
+    // the two followers must coalesce into one single replacement HTTP call (call index 3) rather than stampeding.
+    now.fetch_add(10 * 60_000, Ordering::SeqCst);
+    let leader = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    started_rx.wait_for(|n| *n >= 3).await.unwrap();
+    let w1 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    let w2 = tokio::spawn({
+        let s = service.clone();
+        async move { s.fetch("deepseek", false).await }
+    });
+    tokio::task::yield_now().await;
+    leader.abort();
+    let _ = leader.await;
+
+    // Wait for the replacement leader (call index 3, count == 4) to start, then release it.
+    started_rx.wait_for(|n| *n >= 4).await.unwrap();
+    let _ = g2_tx;
+    g3_tx.send_replace(true);
+    assert!(w1.await.unwrap().unwrap().is_some());
+    assert!(w2.await.unwrap().unwrap().is_some());
+    assert_eq!(http.calls.load(Ordering::SeqCst), 4, "aborted leader must elect a single replacement flight for waiting followers");
+}

@@ -71,7 +71,11 @@ export function scanText(text, filePath, today) {
 }
 
 function listTrackedFiles(root) {
-  const res = spawnSync('git', ['ls-files', '--', ...SCAN_PREFIXES], { cwd: root, encoding: 'utf8' });
+  const res = spawnSync('git', ['ls-files', '--', ...SCAN_PREFIXES], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
   if (res.status !== 0) {
     throw new Error(`git ls-files failed: ${res.stderr}`);
   }

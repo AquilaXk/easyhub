@@ -21,12 +21,14 @@ use crate::forge::MAX_FORGE_TEXT_BYTES;
 use crate::forge::MergeMethod;
 use crate::forge::RemoteRepoRef;
 use crate::forge::clamp_list_limit;
+use crate::forge::extract_created_number;
 use crate::forge::parse_bounded_json;
 use crate::forge::run_checked_output;
 use crate::forge::truncate_text;
 use crate::forge::validate_branch_name;
 use crate::forge::validate_change_request_number;
 use crate::forge::validate_create_input;
+use crate::forge::validate_remote_ref;
 use crate::forge::validate_web_url;
 
 /// GitLab adapter running `glab` non-interactively with strict output validation.
@@ -45,6 +47,7 @@ impl GitLabForgeAdapter {
     }
 
     async fn run_glab(&self, remote: &RemoteRepoRef, cwd: &Path, cancel: &CancellationToken, args: Vec<String>, mutation: bool) -> Result<String, ScmFailure> {
+        validate_remote_ref(remote, true)?;
         let cmd = ForgeCliCommand {
             program: self.program.clone(),
             args,
@@ -176,11 +179,7 @@ impl ForgeAdapter for GitLabForgeAdapter {
             args.push("--draft".into());
         }
         let output = self.run_glab(remote, cwd, cancel, args, true).await?;
-        let number = output
-            .find("/merge_requests/")
-            .map(|at| output[at + 16..].chars().take_while(char::is_ascii_digit).collect::<String>())
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .ok_or_else(|| ScmFailure::Command { domain: GITLAB_DOMAIN, text: "GitLab mr create did not return a merge request URL.".into() })?;
+        let number = extract_created_number(&output, "/merge_requests/", GITLAB_DOMAIN)?;
         self.view(remote, cwd, cancel, number).await
     }
 

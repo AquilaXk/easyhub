@@ -702,12 +702,17 @@ impl OAuthUsage {
         if observed.quota_windows.is_empty() {
             return None;
         }
-        let existing = caches.last_successful.get(&slot);
+        let existing = caches.last_successful.get(&slot).filter(|saved| saved.get(CREDENTIAL_STAMP).and_then(Value::as_str) == credential_stamp);
         let mut merged = merge_observed_windows(existing, &provider, &observed.quota_windows, now);
         if let Some(obj) = merged.as_object_mut() {
             obj.insert("accountId".into(), Value::String(route.account_id.clone()));
-            if let Some(stamp) = credential_stamp {
-                obj.insert(CREDENTIAL_STAMP.into(), Value::String(stamp.to_owned()));
+            match credential_stamp {
+                Some(stamp) => {
+                    obj.insert(CREDENTIAL_STAMP.into(), Value::String(stamp.to_owned()));
+                }
+                None => {
+                    obj.shift_remove(CREDENTIAL_STAMP);
+                }
             }
         }
         caches.last_successful.insert(slot, merged.clone());
@@ -1160,11 +1165,18 @@ impl OAuthUsage {
             // The slot's readings that sign-in measured are gone from here on, so a withdrawn limit is not served
             // again; the file's erase is its own task, which this measurement does not wait for. Not for a ticket
             // overtaken meanwhile: then the roster keeps its usage too.
-            if self.cache.retire_stamped(ticket, stamp).is_some()
-                && ACCOUNT_PROVIDERS.contains(&provider)
-                && let Err(e) = self.deps.store.retire_usage(provider, &route.account_id, stamp).await
-            {
-                self.log(&format!("Account usage could not be retired: {e}"));
+            if self.cache.retire_stamped(ticket, stamp).is_some() {
+                {
+                    let mut caches = self.caches();
+                    if caches.last_successful.get(provider_only).and_then(|s| s.get(CREDENTIAL_STAMP)).and_then(Value::as_str) == Some(stamp) {
+                        caches.last_successful.remove(provider_only);
+                    }
+                }
+                if ACCOUNT_PROVIDERS.contains(&provider)
+                    && let Err(e) = self.deps.store.retire_usage(provider, &route.account_id, stamp).await
+                {
+                    self.log(&format!("Account usage could not be retired: {e}"));
+                }
             }
             // Do not replace another sign-in's cached reading with a slot-wide negative entry.
             return None;

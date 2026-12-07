@@ -19,6 +19,8 @@ use crate::error::ScmFailure;
 
 // WHY: Bound in-memory PR transition latch entries so untrusted polling streams cannot grow unbounded.
 pub const MAX_LATCH_ENTRIES: usize = 2_048;
+// WHY: Match worktree identifier length cap across worktree modules.
+const MAX_WORKTREE_ID_BYTES: usize = 128;
 
 /// Opt-in policy for automatic worktree archiving on PR merge. Default is disabled (`false`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,13 +89,14 @@ struct LatchKey {
 enum LatchState {
     SawOpen,
     SawNonOpenWithoutOpen,
-    InFlight,
+    InFlight { attempt_id: u64 },
     Archived { head_sha: String },
 }
 
 /// Tracks observed `Open -> Merged` PR transitions per `(worktree_id, pr_number)`.
 #[derive(Default)]
 pub struct PrMergeLatch {
+    next_attempt_id: u64,
     entries: HashMap<LatchKey, LatchState>,
 }
 
@@ -110,7 +113,7 @@ impl PrMergeLatch {
         self.entries.retain(|key, _| key.worktree_id != worktree_id);
     }
 
-    fn record_observation(&mut self, key: LatchKey, state: PrLifecycleState) -> Result<bool, ArchiveSkipReason> {
+    fn record_observation(&mut self, key: LatchKey, state: PrLifecycleState, enabled: bool) -> Result<bool, ArchiveSkipReason> {
         let existing = self.entries.get(&key).cloned();
         if existing.is_none() && self.entries.len() >= MAX_LATCH_ENTRIES {
             return Err(ArchiveSkipReason::LatchCapacityExceeded);
@@ -118,7 +121,7 @@ impl PrMergeLatch {
         match state {
             PrLifecycleState::Open => {
                 match existing {
-                    Some(LatchState::InFlight) => return Err(ArchiveSkipReason::InFlight),
+                    Some(LatchState::InFlight { .. }) => return Err(ArchiveSkipReason::InFlight),
                     Some(LatchState::Archived { .. }) => {
                         // A reopened PR resets back to SawOpen so a future merge can be re-evaluated.
                         self.entries.insert(key, LatchState::SawOpen);
@@ -131,7 +134,7 @@ impl PrMergeLatch {
             }
             PrLifecycleState::Closed => {
                 match existing {
-                    Some(LatchState::InFlight) => return Err(ArchiveSkipReason::InFlight),
+                    Some(LatchState::InFlight { .. }) => return Err(ArchiveSkipReason::InFlight),
                     Some(LatchState::Archived { .. }) => return Err(ArchiveSkipReason::AlreadyArchived),
                     Some(LatchState::SawOpen | LatchState::SawNonOpenWithoutOpen) | None => {
                         self.entries.insert(key, LatchState::SawNonOpenWithoutOpen);
@@ -140,8 +143,16 @@ impl PrMergeLatch {
                 Err(ArchiveSkipReason::PrNotMerged)
             }
             PrLifecycleState::Merged => match existing {
-                Some(LatchState::SawOpen) => Ok(true),
-                Some(LatchState::InFlight) => Err(ArchiveSkipReason::InFlight),
+                Some(LatchState::SawOpen) => {
+                    if !enabled {
+                        // A merge that already happened while auto-archive was disabled must not fire
+                        // retroactively if the user enables the setting later.
+                        self.entries.insert(key, LatchState::SawNonOpenWithoutOpen);
+                        return Err(ArchiveSkipReason::Disabled);
+                    }
+                    Ok(true)
+                }
+                Some(LatchState::InFlight { .. }) => Err(ArchiveSkipReason::InFlight),
                 Some(LatchState::Archived { .. }) => Err(ArchiveSkipReason::AlreadyArchived),
                 Some(LatchState::SawNonOpenWithoutOpen) | None => {
                     self.entries.insert(key, LatchState::SawNonOpenWithoutOpen);
@@ -150,6 +161,10 @@ impl PrMergeLatch {
             },
         }
     }
+}
+
+fn is_valid_worktree_id(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= MAX_WORKTREE_ID_BYTES && raw.trim() == raw && !raw.bytes().any(|b| b.is_ascii_control())
 }
 
 /// Validates a full git commit SHA (40 hex chars for SHA-1 or 64 hex chars for SHA-256).
@@ -166,14 +181,14 @@ pub fn normalize_commit_sha(raw: &str) -> Option<String> {
 
 /// Evaluates every `archive-if-safe` invariant against `latch`, `policy`, `obs`, and `git`.
 ///
-/// Updates `latch` with `obs.state` (even when disabled so turning the setting on later has
-/// accurate transition history, unless `obs` itself is invalid).
+/// Updates `latch` with `obs.state` (recording `Open` transitions while disabled, and consuming
+/// `Merged` transitions seen while disabled so enabling the setting later never archives old merges).
 pub fn evaluate_archive_if_safe(latch: &mut PrMergeLatch, policy: AutoArchivePolicy, obs: &PrObservation, git: &WorktreeGitState) -> ArchiveDecision {
-    if obs.worktree_id.trim().is_empty() || obs.pr_number == 0 {
+    if !is_valid_worktree_id(&obs.worktree_id) || obs.pr_number == 0 {
         return ArchiveDecision::Skip(ArchiveSkipReason::InvalidWorktreeOrPr);
     }
     let key = LatchKey { worktree_id: obs.worktree_id.clone(), pr_number: obs.pr_number };
-    let transitioned = latch.record_observation(key, obs.state);
+    let transitioned = latch.record_observation(key, obs.state, policy.enabled);
     if !policy.enabled {
         return ArchiveDecision::Skip(ArchiveSkipReason::Disabled);
     }
@@ -214,6 +229,34 @@ pub enum AutoArchiveOutcome {
     Failed(String),
 }
 
+struct ArchiveFlightGuard<'a> {
+    latch: &'a Mutex<PrMergeLatch>,
+    key: LatchKey,
+    attempt_id: u64,
+    completed: bool,
+}
+
+impl ArchiveFlightGuard<'_> {
+    fn finish(mut self, next: LatchState) {
+        self.completed = true;
+        let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+        if latch.entries.get(&self.key) == Some(&LatchState::InFlight { attempt_id: self.attempt_id }) {
+            latch.entries.insert(self.key.clone(), next);
+        }
+    }
+}
+
+impl Drop for ArchiveFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+            if latch.entries.get(&self.key) == Some(&LatchState::InFlight { attempt_id: self.attempt_id }) {
+                latch.entries.insert(self.key.clone(), LatchState::SawOpen);
+            }
+        }
+    }
+}
+
 /// Thread-safe coordinator combining [`PrMergeLatch`], [`evaluate_archive_if_safe`], and [`WorktreeArchiver`].
 pub struct AutoArchiveExecutor {
     latch: Mutex<PrMergeLatch>,
@@ -232,28 +275,28 @@ impl AutoArchiveExecutor {
     /// Evaluates the PR observation and archives the worktree only if every safety invariant passes.
     pub async fn handle_observation(&self, policy: AutoArchivePolicy, obs: &PrObservation, git: &WorktreeGitState) -> AutoArchiveOutcome {
         let key = LatchKey { worktree_id: obs.worktree_id.clone(), pr_number: obs.pr_number };
-        let claimed_sha = {
+        let (claimed_sha, guard) = {
             let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
             match evaluate_archive_if_safe(&mut latch, policy, obs, git) {
                 ArchiveDecision::Skip(reason) => return AutoArchiveOutcome::Skipped(reason),
                 ArchiveDecision::Archive => {
                     let sha = normalize_commit_sha(&obs.pr_head_sha).unwrap_or_default();
-                    latch.entries.insert(key.clone(), LatchState::InFlight);
-                    sha
+                    latch.next_attempt_id = latch.next_attempt_id.wrapping_add(1).max(1);
+                    let attempt_id = latch.next_attempt_id;
+                    latch.entries.insert(key.clone(), LatchState::InFlight { attempt_id });
+                    (sha, ArchiveFlightGuard { latch: &self.latch, key, attempt_id, completed: false })
                 }
             }
         };
 
         match self.archiver.archive(&obs.worktree_id).await {
             Ok(()) => {
-                let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
-                latch.entries.insert(key, LatchState::Archived { head_sha: claimed_sha });
+                guard.finish(LatchState::Archived { head_sha: claimed_sha });
                 AutoArchiveOutcome::Archived
             }
             Err(error) => {
                 // Restore SawOpen so a transient archive failure can be retried on a later poll.
-                let mut latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
-                latch.entries.insert(key, LatchState::SawOpen);
+                guard.finish(LatchState::SawOpen);
                 AutoArchiveOutcome::Failed(error.to_string())
             }
         }
@@ -430,5 +473,74 @@ mod tests {
         *failing.fail.lock().unwrap() = None;
         assert_eq!(exec_retry.handle_observation(on, &obs(PrLifecycleState::Merged, SHA_A), &clean_git(SHA_A)).await, AutoArchiveOutcome::Archived);
         assert_eq!(failing.count(), 2);
+    }
+
+    #[test]
+    fn merge_observed_while_disabled_does_not_fire_retroactively_when_enabled_later() {
+        let mut latch = PrMergeLatch::default();
+        let off = AutoArchivePolicy { enabled: false };
+        let on = AutoArchivePolicy { enabled: true };
+
+        assert_eq!(
+            evaluate_archive_if_safe(&mut latch, off, &obs(PrLifecycleState::Open, SHA_A), &clean_git(SHA_A)),
+            ArchiveDecision::Skip(ArchiveSkipReason::Disabled)
+        );
+        assert_eq!(
+            evaluate_archive_if_safe(&mut latch, off, &obs(PrLifecycleState::Merged, SHA_A), &clean_git(SHA_A)),
+            ArchiveDecision::Skip(ArchiveSkipReason::Disabled)
+        );
+        // Enabling auto-archive after the PR already merged must NOT retroactively archive it.
+        assert_eq!(
+            evaluate_archive_if_safe(&mut latch, on, &obs(PrLifecycleState::Merged, SHA_A), &clean_git(SHA_A)),
+            ArchiveDecision::Skip(ArchiveSkipReason::NotOpenToMergedTransition)
+        );
+
+        // Control chars and leading/trailing spaces in worktree_id are rejected fail-closed.
+        let bad_id = PrObservation { worktree_id: " wt-1\n".into(), pr_number: 42, state: PrLifecycleState::Open, pr_head_sha: SHA_A.into() };
+        assert_eq!(evaluate_archive_if_safe(&mut latch, on, &bad_id, &clean_git(SHA_A)), ArchiveDecision::Skip(ArchiveSkipReason::InvalidWorktreeOrPr));
+    }
+
+    #[tokio::test]
+    async fn cancelled_archive_future_rolls_back_inflight_and_forget_worktree_prevents_reinsertion() {
+        struct GatedArchiver {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl WorktreeArchiver for GatedArchiver {
+            async fn archive(&self, _worktree_id: &str) -> Result<(), ScmFailure> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(())
+            }
+        }
+
+        let on = AutoArchivePolicy { enabled: true };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let exec = Arc::new(AutoArchiveExecutor::new(Arc::new(GatedArchiver { started: started.clone(), release: release.clone() })));
+        let _ = exec.handle_observation(on, &obs(PrLifecycleState::Open, SHA_A), &clean_git(SHA_A)).await;
+
+        // Abort the archive task mid-flight: RAII guard must release InFlight back to SawOpen.
+        let task = tokio::spawn({
+            let exec = exec.clone();
+            async move { exec.handle_observation(on, &obs(PrLifecycleState::Merged, SHA_A), &clean_git(SHA_A)).await }
+        });
+        started.notified().await;
+        task.abort();
+        let _ = task.await;
+
+        // Retry now succeeds instead of staying wedged in InFlight.
+        let task2 = tokio::spawn({
+            let exec = exec.clone();
+            async move { exec.handle_observation(on, &obs(PrLifecycleState::Merged, SHA_A), &clean_git(SHA_A)).await }
+        });
+        started.notified().await;
+        // Forgetting the worktree while in flight prevents completion from re-inserting Archived.
+        exec.forget_worktree("wt-1");
+        release.notify_waiters();
+        assert_eq!(task2.await.unwrap(), AutoArchiveOutcome::Archived);
+        assert!(exec.latch.lock().unwrap().is_empty());
     }
 }

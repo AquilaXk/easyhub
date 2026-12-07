@@ -94,6 +94,15 @@ impl HttpResponse {
         Ok(ErrorResponse { status: Some(self.status), headers: self.headers, body })
     }
 
+    /// Reads the body up to `max_bytes` without buffering unbounded data in memory.
+    /// Returns `Ok(None)` immediately when the stream exceeds `max_bytes` (Fail-Closed).
+    pub async fn read_bounded(mut self, max_bytes: usize) -> Result<Option<ErrorResponse>, ProviderError> {
+        let Some(body) = drain_bounded(&mut self.body, max_bytes).await? else {
+            return Ok(None);
+        };
+        Ok(Some(ErrorResponse { status: Some(self.status), headers: self.headers, body }))
+    }
+
     /// [`Self::read_all`] with the connection kept out of the pool until the returned body is dropped
     /// ([`BodyStream::hold_connection`]).
     pub async fn read_all_held(mut self) -> Result<(ErrorResponse, Box<dyn BodyStream>), ProviderError> {
@@ -127,6 +136,35 @@ async fn drain(stream: &mut Box<dyn BodyStream>) -> Result<Vec<u8>, ProviderErro
         .map_err(|expired| deadline_error(expired, DeliveryState::Accepted, NODE_DISPATCHER.surface))?;
     drained?;
     Ok(body)
+}
+
+/// Drains `stream` up to `max_bytes` bytes; returns `Ok(None)` immediately if a chunk would exceed `max_bytes`.
+async fn drain_bounded(stream: &mut Box<dyn BodyStream>, max_bytes: usize) -> Result<Option<Vec<u8>>, ProviderError> {
+    let mut body = Vec::new();
+    let drained = NODE_DISPATCHER
+        .liveness
+        .bound_head(async {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        if body.len().saturating_add(bytes.len()) > max_bytes {
+                            return Ok(false);
+                        }
+                        body.extend_from_slice(&bytes);
+                    }
+                    Err(fault) => {
+                        return Err(stream.expired(Exposure::default()).unwrap_or_else(|| ProviderError::transport(fault, DeliveryState::Accepted)));
+                    }
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|expired| deadline_error(expired, DeliveryState::Accepted, NODE_DISPATCHER.surface))?;
+    if !drained? {
+        return Ok(None);
+    }
+    Ok(Some(body))
 }
 
 /// What the link does with a 3xx answer, chosen per request to match the Node call site

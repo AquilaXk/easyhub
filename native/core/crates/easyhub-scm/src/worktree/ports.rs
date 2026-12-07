@@ -309,6 +309,7 @@ impl WorktreePortAllocator {
         for _ in 0..ephemeral_budget {
             attempts += 1;
             if let Some(port) = self.inner.prober.probe_ephemeral()
+                && port >= 1024
                 && !is_fetch_blocked_port(port)
                 && !state.reserved_ports.contains(&port)
             {
@@ -452,7 +453,8 @@ mod tests {
     #[test]
     fn exhausted_range_falls_back_to_ephemeral_or_fails_closed() {
         let range = PortRange::new(40_000, 40_002).unwrap();
-        let prober = Arc::new(ScriptedProber::new([40_000, 40_001, 40_002], vec![45_123]));
+        // Prober pops from the end: privileged port 80 and WHATWG-blocked 10080 must both be skipped.
+        let prober = Arc::new(ScriptedProber::new([40_000, 40_001, 40_002], vec![45_123, 10_080, 80]));
         let alloc = WorktreePortAllocator::with_prober(range, prober);
         let lease = alloc.allocate("wt-eph", "svc", None).unwrap();
         assert_eq!(lease.port(), 45_123);

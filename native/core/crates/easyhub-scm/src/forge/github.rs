@@ -21,11 +21,13 @@ use crate::forge::MAX_FORGE_TEXT_BYTES;
 use crate::forge::MergeMethod;
 use crate::forge::RemoteRepoRef;
 use crate::forge::clamp_list_limit;
+use crate::forge::extract_created_number;
 use crate::forge::parse_bounded_json;
 use crate::forge::truncate_text;
 use crate::forge::validate_branch_name;
 use crate::forge::validate_change_request_number;
 use crate::forge::validate_create_input;
+use crate::forge::validate_remote_ref;
 use crate::forge::validate_web_url;
 use crate::gh::client::GhClient;
 
@@ -108,6 +110,7 @@ impl GitHubForgeAdapter {
         max_pages: usize,
         max_entries: usize,
     ) -> Result<Vec<ChangeRequestSummary>, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         if page_size == 0 || page_size > MAX_GRAPHQL_PAGE_SIZE {
             return Err(ScmFailure::invalid("pageSize", "must be in 1..=100"));
         }
@@ -150,7 +153,7 @@ impl GitHubForgeAdapter {
                 .get("nodes")
                 .and_then(Value::as_array)
                 .ok_or_else(|| ScmFailure::Command { domain: GITHUB_DOMAIN, text: "GitHub GraphQL response is missing pullRequests.nodes.".into() })?;
-            for node in nodes {
+            for node in nodes.iter().take(MAX_GRAPHQL_PAGE_SIZE) {
                 if results.len() >= max_entries {
                     break;
                 }
@@ -165,13 +168,15 @@ impl GitHubForgeAdapter {
             if !has_next || results.len() >= max_entries {
                 break;
             }
-            let next_cursor =
-                page_info.and_then(|p| p.get("endCursor")).and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty() && c.len() <= 512).ok_or_else(
-                    || ScmFailure::Command {
-                        domain: GITHUB_DOMAIN,
-                        text: "GitHub GraphQL pagination reported hasNextPage=true with an invalid endCursor.".into(),
-                    },
-                )?;
+            let next_cursor = page_info
+                .and_then(|p| p.get("endCursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && c.len() <= 512 && !c.bytes().any(|b| b.is_ascii_control()))
+                .ok_or_else(|| ScmFailure::Command {
+                    domain: GITHUB_DOMAIN,
+                    text: "GitHub GraphQL pagination reported hasNextPage=true with an invalid endCursor.".into(),
+                })?;
             if !seen_cursors.insert(next_cursor.to_owned()) {
                 return Err(ScmFailure::Command { domain: GITHUB_DOMAIN, text: "GitHub GraphQL pagination detected a cursor cycle.".into() });
             }
@@ -190,6 +195,7 @@ impl GitHubForgeAdapter {
         cancel: &CancellationToken,
         numbers: &[u64],
     ) -> Result<Vec<ChangeRequestSummary>, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
@@ -319,6 +325,7 @@ impl ForgeAdapter for GitHubForgeAdapter {
     }
 
     async fn default_branch(&self, remote: &RemoteRepoRef, cwd: &Path, cancel: &CancellationToken) -> Result<String, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         let slug = remote.slug();
         let raw = self
             .client
@@ -334,6 +341,7 @@ impl ForgeAdapter for GitHubForgeAdapter {
     }
 
     async fn list_open(&self, remote: &RemoteRepoRef, cwd: &Path, cancel: &CancellationToken, limit: usize) -> Result<Vec<ChangeRequestSummary>, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         let limit = clamp_list_limit(limit)?;
         let slug = remote.slug();
         let limit_str = limit.to_string();
@@ -353,6 +361,7 @@ impl ForgeAdapter for GitHubForgeAdapter {
     }
 
     async fn view(&self, remote: &RemoteRepoRef, cwd: &Path, cancel: &CancellationToken, number: u64) -> Result<ChangeRequestSummary, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         let number = validate_change_request_number(number)?.to_string();
         let slug = remote.slug();
         let raw = self
@@ -370,6 +379,7 @@ impl ForgeAdapter for GitHubForgeAdapter {
         cancel: &CancellationToken,
         input: &CreateChangeRequestInput,
     ) -> Result<ChangeRequestSummary, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         let valid = validate_create_input(input)?;
         let slug = remote.slug();
         let mut args = vec!["pr", "create", "--repo", &slug, "--base", &valid.base, "--head", &valid.head, "--title", &valid.title, "--body", &valid.body];
@@ -377,15 +387,12 @@ impl ForgeAdapter for GitHubForgeAdapter {
             args.push("--draft");
         }
         let output = self.client.run_args_for_host(cwd, cancel, &args, Some(remote.host.clone()), true).await?;
-        let number = output
-            .find("/pull/")
-            .map(|at| output[at + 6..].chars().take_while(char::is_ascii_digit).collect::<String>())
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .ok_or_else(|| ScmFailure::Command { domain: GITHUB_DOMAIN, text: "GitHub pr create did not return a pull request URL.".into() })?;
+        let number = extract_created_number(&output, "/pull/", GITHUB_DOMAIN)?;
         self.view(remote, cwd, cancel, number).await
     }
 
     async fn merge(&self, remote: &RemoteRepoRef, cwd: &Path, cancel: &CancellationToken, number: u64, method: MergeMethod) -> Result<String, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         let number = validate_change_request_number(number)?.to_string();
         let slug = remote.slug();
         let flag = match method {
@@ -523,5 +530,16 @@ mod tests {
         let gql_err = ScriptedGh::new(vec![ok_json(json!({ "errors": [{ "message": "API rate limit exceeded" }] }))]);
         let adapter = test_adapter(gql_err);
         assert!(adapter.poll_pr_batch_graphql(&remote(), Path::new("/tmp"), &CancellationToken::new(), &[12]).await.is_err());
+
+        // Rejects control characters in GraphQL endCursor and invalid RemoteRepoRef fail-closed.
+        let bad_cursor = ScriptedGh::new(vec![ok_json(json!({ "data": { "repository": { "pullRequests": {
+            "pageInfo": { "hasNextPage": true, "endCursor": "cur\nsor" },
+            "nodes": [sample_node(1, "OPEN")]
+        } } } }))]);
+        let adapter = test_adapter(bad_cursor);
+        assert!(adapter.poll_open_prs_graphql(&remote(), Path::new("/tmp"), &CancellationToken::new(), 10, 5, 50).await.is_err());
+
+        let bad_remote = RemoteRepoRef { host: "github.com".into(), owner: "--flag".into(), repo: "repo".into() };
+        assert!(adapter.poll_open_prs_graphql(&bad_remote, Path::new("/tmp"), &CancellationToken::new(), 10, 5, 50).await.is_err());
     }
 }

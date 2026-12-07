@@ -99,7 +99,13 @@ impl RoutedUsageHttp {
         let head = self.http.send(request, exchange).await.map_err(failed)?;
         let status = head.status;
         let response_headers = head.headers.clone();
-        let whole = head.read_all().await.map_err(failed)?;
+        let Some(whole) = head.read_bounded(super::usage_infra::MAX_USAGE_RESPONSE_BYTES).await.map_err(failed)? else {
+            return Err(UsageError {
+                status: None,
+                message: format!("usage response exceeded {} bytes", super::usage_infra::MAX_USAGE_RESPONSE_BYTES),
+                retry_after_ms: None,
+            });
+        };
         Ok(UsageResponse { status, body: String::from_utf8_lossy(&whole.body).into_owned(), headers: response_headers })
     }
 }

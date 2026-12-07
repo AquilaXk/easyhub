@@ -27,6 +27,7 @@ use crate::forge::truncate_text;
 use crate::forge::validate_branch_name;
 use crate::forge::validate_change_request_number;
 use crate::forge::validate_create_input;
+use crate::forge::validate_remote_ref;
 use crate::forge::validate_web_url;
 
 /// Gitea and Forgejo forge adapter running `tea` non-interactively with strict output validation.
@@ -45,6 +46,7 @@ impl GiteaForgeAdapter {
     }
 
     async fn run_tea(&self, remote: &RemoteRepoRef, cwd: &Path, cancel: &CancellationToken, args: Vec<String>, mutation: bool) -> Result<String, ScmFailure> {
+        validate_remote_ref(remote, false)?;
         let cmd = ForgeCliCommand {
             program: self.program.clone(),
             args,
@@ -118,7 +120,15 @@ impl ForgeAdapter for GiteaForgeAdapter {
             .run_tea(remote, cwd, cancel, vec!["repos".into(), "ls".into(), "--repo".into(), remote.slug(), "--output".into(), "json".into()], false)
             .await?;
         let parsed = parse_bounded_json(&raw, GITEA_DOMAIN)?;
-        let obj = parsed.as_array().and_then(|arr| arr.first()).unwrap_or(&parsed);
+        let slug = remote.slug();
+        let obj = match parsed.as_array() {
+            Some(arr) => arr
+                .iter()
+                .find(|entry| entry.get("full_name").and_then(Value::as_str).is_some_and(|name| name.eq_ignore_ascii_case(&slug)))
+                .or_else(|| (arr.len() == 1).then(|| &arr[0]))
+                .ok_or_else(|| ScmFailure::Command { domain: GITEA_DOMAIN, text: format!("Gitea/Forgejo did not return metadata for '{slug}'.") })?,
+            None => &parsed,
+        };
         let branch = obj.get("default_branch").and_then(Value::as_str).unwrap_or("");
         validate_branch_name(branch, "defaultBranch")
     }
@@ -280,5 +290,17 @@ mod tests {
         let cli = ScriptedCli::new(vec![ForgeCliOutput { code: Some(0), stdout: bad_state.to_string(), stderr: String::new() }]);
         let adapter = GiteaForgeAdapter::new(cli);
         assert!(adapter.view(&remote(), Path::new("/tmp"), &CancellationToken::new(), 1).await.is_err());
+
+        // Multi-repo response selects the matching full_name rather than blindly grabbing index 0.
+        let repos = json!([
+            { "full_name": "other/repo", "default_branch": "wrong" },
+            { "full_name": "alice/demo", "default_branch": "develop" }
+        ]);
+        let cli = ScriptedCli::new(vec![ForgeCliOutput { code: Some(0), stdout: repos.to_string(), stderr: String::new() }]);
+        let adapter = GiteaForgeAdapter::new(cli);
+        assert_eq!(adapter.default_branch(&remote(), Path::new("/tmp"), &CancellationToken::new()).await.unwrap(), "develop");
+
+        let bad_remote = RemoteRepoRef { host: "-evil".into(), owner: "alice".into(), repo: "demo".into() };
+        assert!(adapter.default_branch(&bad_remote, Path::new("/tmp"), &CancellationToken::new()).await.is_err());
     }
 }

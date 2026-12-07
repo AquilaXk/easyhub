@@ -104,6 +104,7 @@ pub fn parse_compat_line(line: &str) -> Option<Result<CompatTag, CompatTagError>
         return Some(Err(CompatTagError::Malformed("missing `remove after YYYY-MM-DD` clause")));
     };
     let date_token = after_remove.split_whitespace().next().unwrap_or("");
+    let date_token = date_token.strip_suffix("*/").unwrap_or(date_token);
     let Some(remove_after) = CalendarDate::parse(date_token) else {
         return Some(Err(CompatTagError::InvalidDate(date_token.to_owned())));
     };
@@ -122,6 +123,10 @@ mod tests {
         assert_eq!(parsed.remove_after, CalendarDate { year: 2027, month: 6, day: 30 });
         assert!(!parsed.remove_after.is_expired_on(CalendarDate::parse("2027-06-30").unwrap()));
         assert!(parsed.remove_after.is_expired_on(CalendarDate::parse("2027-07-01").unwrap()));
+
+        let block = parse_compat_line("/* COMPAT(block-shim): added in v1.2, remove after 2027-06-30*/").unwrap().unwrap();
+        assert_eq!(block.name, "block-shim");
+        assert_eq!(block.remove_after, CalendarDate { year: 2027, month: 6, day: 30 });
     }
 
     #[test]

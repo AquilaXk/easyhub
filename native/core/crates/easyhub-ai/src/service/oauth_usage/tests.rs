@@ -1911,4 +1911,18 @@ async fn oauth_usage_observes_response_headers_and_falls_back_to_last_successful
     assert_eq!(fallback["quotaWindows"][0]["usedPct"], 61.0);
     assert_eq!(r.http.urls().len(), 2);
     assert!(r.usage.retry_at(&rt).is_some());
+
+    // Switching credential stamp in observe_usage must NOT merge windows from the previous account's snapshot.
+    let other_account = r
+        .usage
+        .observe_usage(&rt, &[("anthropic-ratelimit-unified-7d-utilization".into(), "0.12".into())], Some("other-stamp"))
+        .expect("other account observed snapshot");
+    let labels: Vec<&str> = other_account["quotaWindows"].as_array().unwrap().iter().filter_map(|w| w["label"].as_str()).collect();
+    assert_eq!(labels, ["7D"], "stale 5H window from previous credential stamp must not leak");
+    assert_eq!(other_account[CREDENTIAL_STAMP], "other-stamp");
+
+    // Observing with credential_stamp=None must strip any prior credential stamp.
+    let unstamped =
+        r.usage.observe_usage(&rt, &[("anthropic-ratelimit-unified-5h-utilization".into(), "0.22".into())], None).expect("unstamped observed snapshot");
+    assert!(unstamped.get(CREDENTIAL_STAMP).is_none());
 }
