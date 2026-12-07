@@ -93,9 +93,11 @@ export function SkillDiagnostics({
     () => SKILL_SCAN_SEVERITIES.filter((severity) => counts[severity] > 0),
     [counts]
   );
+  // Reset an active severity filter cleanly if the incoming scan no longer has findings at that severity.
+  const activeFilter: SeverityFilter = filter === 'ALL' || counts[filter] > 0 ? filter : 'ALL';
   const visibleFindings = useMemo(
-    () => (filter === 'ALL' ? scan.findings : scan.findings.filter((finding) => finding.severity === filter)),
-    [filter, scan.findings]
+    () => (activeFilter === 'ALL' ? scan.findings : scan.findings.filter((finding) => finding.severity === activeFilter)),
+    [activeFilter, scan.findings]
   );
 
   let statusTone: 'danger' | 'warn' | 'ok';
@@ -193,7 +195,7 @@ export function SkillDiagnostics({
             <button
               type="button"
               className="skill-diag-filter-chip"
-              aria-pressed={filter === 'ALL'}
+              aria-pressed={activeFilter === 'ALL'}
               onClick={() => setFilter('ALL')}
             >
               <span>{t('All')}</span>
@@ -206,7 +208,7 @@ export function SkillDiagnostics({
                 className="skill-diag-filter-chip"
                 data-severity={severity}
                 data-tone={severityTone(severity)}
-                aria-pressed={filter === severity}
+                aria-pressed={activeFilter === severity}
                 onClick={() => setFilter(severity)}
               >
                 <span>{severityLabel(severity)}</span>

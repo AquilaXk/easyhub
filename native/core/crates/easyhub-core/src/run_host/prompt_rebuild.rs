@@ -234,6 +234,7 @@ mod tests {
             plugin: None,
             requires: Vec::new(),
             tool_dependencies: SkillToolDependencies::none(),
+            scan: None,
         }
     }
 

@@ -57,6 +57,8 @@ function FormFieldControl({
   disabled,
   invalid,
   onChange,
+  onBadInput,
+  onCompositionChange,
   onKeyDown,
 }: {
   field: FormField;
@@ -65,6 +67,8 @@ function FormFieldControl({
   disabled: boolean;
   invalid: boolean;
   onChange: (next: FormFieldValue) => void;
+  onBadInput: (bad: boolean) => void;
+  onCompositionChange: (composing: boolean) => void;
   onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
 }) {
   switch (field.type) {
@@ -83,6 +87,9 @@ function FormFieldControl({
           disabled={disabled}
           autoComplete="off"
           onChange={(event) => onChange(event.target.value)}
+          onCompositionStart={() => onCompositionChange(true)}
+          onCompositionEnd={() => onCompositionChange(false)}
+          onBlur={() => onCompositionChange(false)}
           onKeyDown={onKeyDown}
         />
       );
@@ -100,6 +107,9 @@ function FormFieldControl({
           aria-invalid={invalid || undefined}
           disabled={disabled}
           onChange={(event) => onChange(event.target.value)}
+          onCompositionStart={() => onCompositionChange(true)}
+          onCompositionEnd={() => onCompositionChange(false)}
+          onBlur={() => onCompositionChange(false)}
           onKeyDown={onKeyDown}
         />
       );
@@ -116,7 +126,13 @@ function FormFieldControl({
           required={field.required}
           aria-invalid={invalid || undefined}
           disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => {
+            onBadInput(Boolean(event.target.validity?.badInput));
+            onChange(event.target.value);
+          }}
+          onInput={(event) => {
+            onBadInput(Boolean(event.currentTarget.validity?.badInput));
+          }}
           onKeyDown={onKeyDown}
         />
       );
@@ -232,6 +248,8 @@ function FormFieldsSection({
   disabled,
   idPrefix,
   onFieldChange,
+  onFieldBadInput,
+  onCompositionChange,
   onFieldKeyDown,
 }: {
   fields: readonly FormField[];
@@ -240,6 +258,8 @@ function FormFieldsSection({
   disabled: boolean;
   idPrefix: string;
   onFieldChange: (name: string, next: FormFieldValue) => void;
+  onFieldBadInput: (name: string, bad: boolean) => void;
+  onCompositionChange: (composing: boolean) => void;
   onFieldKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
 }) {
   return (
@@ -258,6 +278,8 @@ function FormFieldsSection({
                 disabled={disabled}
                 invalid={invalid}
                 onChange={(next) => onFieldChange(field.name, next)}
+                onBadInput={(bad) => onFieldBadInput(field.name, bad)}
+                onCompositionChange={onCompositionChange}
                 onKeyDown={onFieldKeyDown}
               />
             </div>
@@ -291,6 +313,8 @@ function FormFieldsSection({
               disabled={disabled}
               invalid={invalid}
               onChange={(next) => onFieldChange(field.name, next)}
+              onBadInput={(bad) => onFieldBadInput(field.name, bad)}
+              onCompositionChange={onCompositionChange}
               onKeyDown={onFieldKeyDown}
             />
           </div>
@@ -411,6 +435,19 @@ export function QuestionCard({
     return kept && kept.size > 0 ? new Map(kept) : initFormDraft(activeFields);
   });
   const [invalidFieldNames, setInvalidFieldNames] = useState<ReadonlySet<string>>(() => new Set());
+  // Tracks Chromium <input type="number"> badInput state, where event.target.value stays "" on non-numeric text.
+  const [badNumberNames, setBadNumberNames] = useState<ReadonlySet<string>>(() => new Set());
+  const badNumberNamesRef = useRef<ReadonlySet<string>>(badNumberNames);
+  badNumberNamesRef.current = badNumberNames;
+  const updateFieldBadInput = useCallback((name: string, bad: boolean) => {
+    const current = badNumberNamesRef.current;
+    if (bad === current.has(name)) return;
+    const next = new Set(current);
+    if (bad) next.add(name);
+    else next.delete(name);
+    badNumberNamesRef.current = next;
+    setBadNumberNames(next);
+  }, []);
   // The ref is advanced with the same transition as the state, so a second
   // click or key before React re-renders still builds on the first one.
   const stateRef = useRef(state);
@@ -498,22 +535,33 @@ export function QuestionCard({
 
   const validateAndSubmitForm = useCallback(
     (answers?: QuestionAnswer[]) => {
+      const domBadNumbers = new Set<string>(badNumberNamesRef.current);
+      if (cardRef.current) {
+        for (const input of cardRef.current.querySelectorAll<HTMLInputElement>('.question-form input[type="number"]')) {
+          if (input.name && input.validity?.badInput) domBadNumbers.add(input.name);
+        }
+      }
+      const badNumbers = activeFields.filter(
+        (field) =>
+          field.type === 'number' &&
+          (domBadNumbers.has(field.name) ||
+            invalidNumberFields([field], formValuesRef.current).length > 0)
+      );
+      if (badNumbers.length > 0) {
+        setInvalidFieldNames(new Set(badNumbers.map((field) => field.name)));
+        setError(
+          t('Please enter a valid number for: {{fields}}', {
+            fields: badNumbers.map((field) => field.label).join(', '),
+          })
+        );
+        return;
+      }
       const missing = missingRequiredFields(activeFields, formValuesRef.current);
       if (missing.length > 0) {
         setInvalidFieldNames(new Set(missing.map((field) => field.name)));
         setError(
           t('Please fill in required fields: {{fields}}', {
             fields: missing.map((field) => field.label).join(', '),
-          })
-        );
-        return;
-      }
-      const badNumbers = invalidNumberFields(activeFields, formValuesRef.current);
-      if (badNumbers.length > 0) {
-        setInvalidFieldNames(new Set(badNumbers.map((field) => field.name)));
-        setError(
-          t('Please enter a valid number for: {{fields}}', {
-            fields: badNumbers.map((field) => field.label).join(', '),
           })
         );
         return;
@@ -612,14 +660,11 @@ export function QuestionCard({
       event.preventDefault();
       event.stopPropagation();
       void close();
-    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      advance();
     }
   };
 
   const typed = draft.text.trim().length > 0;
-  const formHasValues = hasFields && hasAnyFormValue(activeFields, formValues);
+  const formHasValues = hasFields && (hasAnyFormValue(activeFields, formValues) || badNumberNames.size > 0);
   const formHasRequired = hasFields && activeFields.some((field) => field.required);
   let primary: 'skip' | 'next' | 'send' | 'close';
   switch (mode.kind) {
@@ -671,6 +716,14 @@ export function QuestionCard({
           .filter(Boolean)
           .join(' · ');
 
+  const handleCardKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (!showFormNow || composingRef.current || isImeKey(event.nativeEvent)) return;
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      advance();
+    }
+  };
+
   return (
     // biome-ignore lint/a11y/useSemanticElements: an <article> must keep its tag; role="group" names the question region
     <article
@@ -682,6 +735,7 @@ export function QuestionCard({
       data-multi={multi || undefined}
       data-has-fields={hasFields || undefined}
       data-agent-mode={agentMode || undefined}
+      onKeyDown={handleCardKeyDown}
     >
       <div className="question-head">
         <span className="question-icon" aria-hidden="true">
@@ -770,6 +824,10 @@ export function QuestionCard({
           disabled={resolving}
           idPrefix={idPrefix}
           onFieldChange={updateFormField}
+          onFieldBadInput={updateFieldBadInput}
+          onCompositionChange={(composing) => {
+            composingRef.current = composing;
+          }}
           onFieldKeyDown={handleFormKeyDown}
         />
       )}

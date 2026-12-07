@@ -499,7 +499,7 @@ export function SkillsPanel({
           onSave={(payload) => void save(payload)}
         />
       )}
-      {!sectionLoaded(data, 'skills') && all.length === 0 ? (
+      {!sectionLoaded(data, 'skills') && all.length === 0 && blockedSkills.length === 0 ? (
         <ListEmpty text={t('Loading skills…')} />
       ) : (
         <>
@@ -618,7 +618,7 @@ export function SkillsPanel({
             </button>
           }
         >
-          <SkillDiagnostics scan={selectedBlocked.scan} />
+          <SkillDiagnostics key={`${selectedBlocked.sourceKey}:${selectedBlocked.name}`} scan={selectedBlocked.scan} />
         </ExtensionDetailDialog>
       )}
       <ScmContextMenu state={menu} onClose={() => setMenu(null)} />

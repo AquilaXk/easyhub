@@ -3,7 +3,15 @@ import type { DesktopPromptContent, DesktopSubmitOptions, ToolApprovalDecision }
 import { useHandoffTarget } from './agent-task-line';
 import type { Snapshot } from './desktop-types';
 import { t } from './i18n';
-import { approvalFields, approvalQuestions, buildAnswers, questionAwareSubmit, type QuestionDraft } from './question-card-logic';
+import {
+  approvalFields,
+  approvalQuestions,
+  buildAnswers,
+  buildEditedArgs,
+  questionAwareSubmit,
+  type FormFieldValue,
+  type QuestionDraft,
+} from './question-card-logic';
 
 type ComposerSubmit<R> = (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<R>;
 
@@ -18,10 +26,12 @@ export function useRelayedQuestion(
   const relayQuestion = hasOwnApproval ? undefined : relayPending[0];
   const relayId = String(relayQuestion?.id ?? '');
   const relayDrafts = useRef<QuestionDraft[]>([]);
+  const relayFormDraft = useRef<Map<string, FormFieldValue> | null>(null);
   const relayDraftsId = useRef('');
   if (relayDraftsId.current !== relayId) {
     relayDraftsId.current = relayId;
     relayDrafts.current = [];
+    relayFormDraft.current = null;
   }
   const relayHandoff = (relayQuestion?.handoff ?? {}) as { title?: unknown; agentId?: unknown };
   const relayName = useHandoffTarget(
@@ -31,7 +41,7 @@ export function useRelayedQuestion(
   ).name;
   let answerHint: string | undefined = own.dismiss ? t('Sending answers the question') : undefined;
   if (relayQuestion) answerHint = t('Sending answers the question from {{name}}', { name: relayName });
-  const relay = relayQuestion ? { id: relayId, draftsRef: relayDrafts } : null;
+  const relay = relayQuestion ? { id: relayId, draftsRef: relayDrafts, formDraftRef: relayFormDraft } : null;
   const live = useRef({ relayQuestion, dismissQuestion: own.dismiss, answerQuestion: own.answer });
   live.current = { relayQuestion, dismissQuestion: own.dismiss, answerQuestion: own.answer };
   /** `submit` as this chat's composer sends: its own question's answer, else
@@ -51,12 +61,17 @@ export function useRelayedQuestion(
           return window.easyhubDesktop.resolveToolApprovalForSession(sessionId, id, decision);
         };
         const picks = relayDraftsId.current === id ? relayDrafts.current : [];
+        const editedArgs =
+          fields && relayDraftsId.current === id && relayFormDraft.current
+            ? buildEditedArgs(fields, relayFormDraft.current)
+            : undefined;
         return questionAwareSubmit(
           submit,
           (reply) =>
             resolve({
               approved: true,
               ...(questions ? { answers: buildAnswers(questions, picks) } : {}),
+              ...(editedArgs && Object.keys(editedArgs).length > 0 ? { editedArgs } : {}),
               reply,
             }),
           () => resolve({ approved: false, reason: 'dismissed by user' }),

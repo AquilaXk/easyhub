@@ -92,6 +92,9 @@ export const MAX_FIELD_OPTIONS = 24;
 // WHY: Matches Rust ask_user.rs MAX_FIELD_TEXT_CHARS cap on field names, labels, placeholders, and options.
 export const MAX_FIELD_TEXT_CHARS = 200;
 
+// WHY: Matches Rust ask_user.rs MAX_FORM_SERIALIZED_BYTES (16 KiB) cap so oversized forms fail closed.
+export const MAX_FORM_SERIALIZED_BYTES = 16_384;
+
 // WHY: Blocks JS Object.prototype members so form field names cannot pollute or collide with plain objects.
 export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
   '__proto__',
@@ -271,6 +274,8 @@ export function approvalFields(args: unknown): FormField[] | null {
       ...(placeholder ? { placeholder } : {}),
     });
   }
+  const serializedBytes = new TextEncoder().encode(JSON.stringify(out)).byteLength;
+  if (serializedBytes > MAX_FORM_SERIALIZED_BYTES) return null;
   return out;
 }
 

@@ -229,8 +229,9 @@ fn decision(params: Option<&Value>) -> Checked {
         return refuse(&at("scope"), "decision.scope is invalid.");
     }
     if let Some(edited) = object.get("editedArgs") {
+        // WHY: Matches ask_user::MAX_FORM_FIELDS (16) so full multi-field forms pass protocol validation.
         let valid =
-            edited.as_object().is_some_and(|map| map.len() <= 8 && map.values().all(|text| text.as_str().is_some_and(|text| utf16_len(text) <= 40_000)));
+            edited.as_object().is_some_and(|map| map.len() <= 16 && map.values().all(|text| text.as_str().is_some_and(|text| utf16_len(text) <= 40_000)));
         if !valid {
             return refuse(&at("editedArgs"), "decision.editedArgs is invalid.");
         }

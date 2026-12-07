@@ -161,11 +161,66 @@ test('ConversationOutline renders, jumps on click, supports roving keyboard navi
       while (frames.length) frames.shift()(16);
     });
     assert.equal(ticks[23].getAttribute('aria-current'), 'location');
+
+    // Switching to another 48-turn conversation (same 24 tick count) resyncs active tick from scrollTop.
+    scrollTop = 0;
+    const otherRows = makeRows(48).map((row) => ({ ...row, key: `other-${row.key}` }));
+    await act(async () =>
+      root.render(
+        React.createElement(ConversationOutline, {
+          rows: otherRows,
+          viewport,
+          onJumpToRow: (idx) => jumped.push(idx),
+        })
+      )
+    );
+    const otherTicks = [...host.querySelectorAll('.conversation-outline-tick')];
+    assert.equal(otherTicks[0].getAttribute('aria-current'), 'location');
   } finally {
     await act(async () => root.unmount());
     host.remove();
     viewportEl.remove();
     dom.window.requestAnimationFrame = origRaf;
     dom.window.cancelAnimationFrame = origCaf;
+  }
+});
+
+test('useTranscriptHandles scrollToRowRef uses synchronous auto scroll so follow cannot re-arm from bottom', async () => {
+  const { useTranscriptHandles } = await import('./transcript-list-handles.ts');
+  const calls = [];
+  const scrollToRowRef = { current: () => {} };
+  const scrollToEndRef = { current: () => {} };
+  const virtualizerRef = {
+    current: {
+      options: { count: 20, anchorTo: 'start', followOnAppend: false, scrollEndThreshold: 12 },
+      scrollToIndex: (index, options) => calls.push({ index, options }),
+      setOptions() {},
+    },
+  };
+  let cancelled = 0;
+  let settled = 0;
+  function Probe() {
+    useTranscriptHandles({
+      endPin: { request() {}, cancel() { cancelled += 1; } },
+      scrollToEndRef,
+      scrollToRowRef,
+      virtualizerRef,
+      anchorOverride: { current: null },
+      settleHeldShrinks() { settled += 1; },
+    });
+    return null;
+  }
+  const host = dom.window.document.createElement('div');
+  dom.window.document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(React.createElement(Probe)));
+    scrollToRowRef.current(7);
+    assert.equal(cancelled, 1);
+    assert.equal(settled, 1);
+    assert.deepEqual(calls, [{ index: 7, options: { align: 'start', behavior: 'auto' } }]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
   }
 });

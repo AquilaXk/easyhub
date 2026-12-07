@@ -206,6 +206,24 @@ pub struct Skill {
     /// `metadata.requires`: features that must be active for the skill to be offered.
     pub requires: Vec<String>,
     pub tool_dependencies: SkillToolDependencies,
+    /// Static `skillscan` output for external (non-builtin) skills.
+    pub scan: Option<crate::skillscan::ScanResult>,
+}
+
+/// A skill blocked by static `skillscan` at load time, surfaced in `skills/skillsStatus`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BlockedSkill {
+    pub name: String,
+    pub source_key: String,
+    pub path: PathBuf,
+    pub scan: crate::skillscan::ScanResult,
+}
+
+/// Loaded skills paired with any skills blocked by static `skillscan` during collection.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct CollectedSkills {
+    pub skills: Vec<Skill>,
+    pub blocked: Vec<BlockedSkill>,
 }
 
 /// The source part of a disabled-list entry: `global`, `plugin:<id>` or `builtin`.
@@ -286,8 +304,14 @@ fn walk_skill_dir<P: easyhub_fsio::ReadProof>(
 /// use is [`SkillGate::states`]. A non-plugin skill's folder name must equal its name; plugins
 /// ship nested layouts and load by their declared name. Unparseable documents are skipped.
 pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[SkillRoot]) -> Vec<Skill> {
+    collect_skills_with_diagnostics(lane, data_dir, roots).skills
+}
+
+/// Collects skills together with static `skillscan` diagnostics for both loaded and blocked skills.
+pub fn collect_skills_with_diagnostics(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[SkillRoot]) -> CollectedSkills {
     let mut seen = HashSet::new();
     let mut skills = Vec::new();
+    let mut blocked = Vec::new();
     for root in roots {
         let mut files = Vec::new();
         skill_files(lane, &root.dir, &mut files);
@@ -298,18 +322,20 @@ pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[Sk
             if root.source != SkillSource::Plugin && folder != Some(document.name.as_str()) {
                 continue;
             }
-            if !seen.insert((source_key(root.source, root.plugin.as_deref()), document.name.clone())) {
+            let src_key = source_key(root.source, root.plugin.as_deref());
+            if !seen.insert((src_key.clone(), document.name.clone())) {
                 continue;
             }
             // Shipped built-in skills are first-party assets whose scripts are integrity-verified by
             // `easyhub-skill-scripts::shipped` (e.g. `pptx` legitimately spawns `easyhubd`). All
             // external/user/project/plugin skills are scanned fail-closed before loading.
+            let mut scan_result = None;
             if root.source != SkillSource::Builtin
                 && let Some(skill_dir) = file.parent()
             {
                 match crate::skillscan::scan_skill_dir(lane, skill_dir) {
                     Ok(scan) if scan.blocked => {
-                        let blocking: Vec<_> = scan.findings.into_iter().filter(|f| f.severity.is_blocking()).collect();
+                        let blocking: Vec<_> = scan.findings.iter().filter(|f| f.severity.is_blocking()).cloned().collect();
                         let findings_summary = crate::skillscan::format_findings(&blocking);
                         let errors_summary = scan.scanner_errors.join("; ");
                         tracing::warn!(
@@ -319,18 +345,28 @@ pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[Sk
                             scanner_errors = %errors_summary,
                             "SkillScan blocked skill at load time"
                         );
+                        blocked.push(BlockedSkill { name: document.name, source_key: src_key, path: skill_dir.to_path_buf(), scan });
                         continue;
                     }
                     Err(error) => {
+                        let message = error.to_string();
                         tracing::warn!(
                             skill = %document.name,
                             dir = %skill_dir.display(),
-                            error = %error,
+                            error = %message,
                             "SkillScan failed closed while loading skill"
                         );
+                        blocked.push(BlockedSkill {
+                            name: document.name,
+                            source_key: src_key,
+                            path: skill_dir.to_path_buf(),
+                            scan: crate::skillscan::ScanResult { findings: Vec::new(), blocked: true, scanner_errors: vec![message] },
+                        });
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(scan) => {
+                        scan_result = Some(scan);
+                    }
                 }
             }
             skills.push(Skill {
@@ -342,10 +378,11 @@ pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[Sk
                 file_path: file,
                 source: root.source,
                 plugin: root.plugin.clone(),
+                scan: scan_result,
             });
         }
     }
-    skills
+    CollectedSkills { skills, blocked }
 }
 
 /// Where a skill stands among the skills of its name.
@@ -641,6 +678,7 @@ mod tests {
             plugin: None,
             requires: vec![FEATURE_JS_RUNTIME.to_owned()],
             tool_dependencies: SkillToolDependencies::none(),
+            scan: None,
         };
         let mut gate = SkillGate::default();
         assert!(matches!(gate.refusal(&skill), Some(SkillRefusal::MissingFeature { .. })));
@@ -662,6 +700,7 @@ mod tests {
             plugin: None,
             requires: Vec::new(),
             tool_dependencies: SkillToolDependencies::none(),
+            scan: None,
         };
         let skills: Vec<Skill> = (0..200).map(make).collect();
         let refs: Vec<&Skill> = skills.iter().collect();
@@ -707,6 +746,7 @@ mod tests {
                 source: crate::skill_deps::DependencySource::Declaration,
                 issues: Vec::new(),
             },
+            scan: None,
         };
         assert_eq!(skill.requires, vec!["browser"]);
         let mut gate = SkillGate::default();

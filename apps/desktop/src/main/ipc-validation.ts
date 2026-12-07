@@ -1837,11 +1837,12 @@ export function requiredToolApprovalDecision(value: unknown): ToolApprovalDecisi
   }
   if (decision.editedArgs !== undefined) {
     const edited = decision.editedArgs as unknown;
+    // WHY: Matches ask_user::MAX_FORM_FIELDS (16) so full multi-field forms cross the IPC boundary.
     if (
       !edited ||
       typeof edited !== 'object' ||
       Array.isArray(edited) ||
-      Object.keys(edited).length > 8 ||
+      Object.keys(edited).length > 16 ||
       Object.values(edited).some((value) => typeof value !== 'string' || value.length > 40_000)
     ) {
       throw new TypeError('decision.editedArgs is invalid.');

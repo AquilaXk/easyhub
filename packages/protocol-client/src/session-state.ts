@@ -1021,6 +1021,7 @@ function approvalResultOf(id: string, resolution: Obj): Obj | undefined {
     };
     if (Array.isArray(decision.answers)) out.answers = decision.answers as Json;
     if (typeof decision.reply === 'string') out.reply = decision.reply;
+    if (isObj(decision.editedArgs)) out.editedArgs = decision.editedArgs as Json;
     return out;
   }
   if (kind === 'timedOut') return { id, approved: false, device: '', at, expired: true };
@@ -1030,8 +1031,9 @@ function approvalResultOf(id: string, resolution: Obj): Obj | undefined {
   return undefined;
 }
 
-/** A result that carries the answer (`answers`, `reply`) tells more than one of a core that sends neither. */
-const toldAnswer = (result: Obj): boolean => result.answers !== undefined || result.reply !== undefined;
+/** A result that carries the answer (`answers`, `reply`, `editedArgs`) tells more than one of a core that sends none. */
+const toldAnswer = (result: Obj): boolean =>
+  result.answers !== undefined || result.reply !== undefined || result.editedArgs !== undefined;
 
 /** Whether a thread's own `toolApprovalResult` (`own`) has caught up with the one a resolution told (`resolved`): it is a later
  *  request's, or the same request's telling at least as much. */
@@ -1066,7 +1068,7 @@ function askUserAnswer(question: Obj, given: unknown): AskUserAnswer {
   return selected.length || text ? { selected, text } : null;
 }
 
-function askUserAnswersText(questions: readonly Obj[], answers: readonly AskUserAnswer[]): string {
+function askUserAnswersBody(questions: readonly Obj[], answers: readonly AskUserAnswer[]): string {
   const parts = questions.map((question, at) => {
     const asked = JSON.stringify(String(question.question ?? ''));
     const answer = answers[at];
@@ -1075,12 +1077,35 @@ function askUserAnswersText(questions: readonly Obj[], answers: readonly AskUser
     const typed = answer.text ? `${JSON.stringify(answer.text)} (typed)` : '';
     return `${asked}=${[picked, typed].filter(Boolean).join(' + ')}`;
   });
-  return `User has answered your questions: ${parts.join('; ')}. ${ASK_USER_CONTINUE}`;
+  return `User has answered your questions: ${parts.join('; ')}.`;
 }
 
-/** The result an `ask_user` call returns for a decision on its questions (ask_user.rs `result_text`). */
-export function askUserResultText(questions: readonly unknown[], decision: unknown): string {
+// WHY: Matches ask_user::MAX_FORM_FIELDS (16) so projected form summaries stay bounded.
+const ASK_USER_MAX_FORM_FIELDS = 16;
+
+function askUserFormSummary(fields: readonly Obj[], editedArgs: unknown): string {
+  if (!fields.length || !isObj(editedArgs)) return '';
+  const parts: string[] = [];
+  for (const field of fields.slice(0, ASK_USER_MAX_FORM_FIELDS)) {
+    const name = typeof field.name === 'string' ? field.name.trim() : '';
+    if (!name || !Object.prototype.hasOwnProperty.call(editedArgs, name)) continue;
+    const raw = editedArgs[name];
+    if (typeof raw !== 'string' || raw.length > ASK_USER_MAX_TEXT) continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    parts.push(`${JSON.stringify(name)}=${JSON.stringify(trimmed)}`);
+  }
+  return parts.length ? `User submitted form values: ${parts.join('; ')}.` : '';
+}
+
+/** The result an `ask_user` call returns for a decision on its questions/fields (ask_user.rs `result_text_with_fields`). */
+export function askUserResultText(
+  questions: readonly unknown[],
+  decision: unknown,
+  fields: readonly unknown[] = []
+): string {
   const asked = questions.map(asObj);
+  const formFields = fields.map(asObj);
   const decided = asObj(decision);
   if (decided.approved !== true) return ASK_USER_DISMISSED;
   const given = Array.isArray(decided.answers) ? decided.answers : [];
@@ -1088,16 +1113,20 @@ export function askUserResultText(questions: readonly unknown[], decision: unkno
   const reply =
     typeof decided.reply === 'string' && decided.reply.length <= ASK_USER_MAX_TEXT ? decided.reply.trim() : '';
   const answered = answers.some(Boolean);
-  if (!reply) return answered ? askUserAnswersText(asked, answers) : ASK_USER_DISMISSED;
-  const lead = `User replied in chat: ${JSON.stringify(reply)}. `;
-  return lead + (answered ? askUserAnswersText(asked, answers) : ASK_USER_CONTINUE);
+  const formSummary = askUserFormSummary(formFields, decided.editedArgs);
+  const segments: string[] = [];
+  if (reply) segments.push(`User replied in chat: ${JSON.stringify(reply)}.`);
+  if (answered) segments.push(askUserAnswersBody(asked, answers));
+  if (formSummary) segments.push(formSummary);
+  if (!segments.length) return ASK_USER_DISMISSED;
+  return `${segments.join(' ')} ${ASK_USER_CONTINUE}`;
 }
 
 /** What an `ask_user` call returns for how its request ended; undefined for an end this client does not know. */
-function askUserEndText(questions: readonly Obj[], resolution: Obj): string | undefined {
+function askUserEndText(questions: readonly Obj[], fields: readonly Obj[], resolution: Obj): string | undefined {
   switch (resolution.kind) {
     case 'decided':
-      return askUserResultText(questions, resolution.decision);
+      return askUserResultText(questions, resolution.decision, fields);
     case 'timedOut':
     case 'withdrawn':
       return ASK_USER_DISMISSED;
@@ -1131,6 +1160,7 @@ interface Asked {
   /** The card's id, the one `toolApprovalResult` names. */
   readonly card: string;
   readonly questions: readonly Obj[];
+  readonly fields: readonly Obj[];
   /** In `pendingServerRequests`: what ends it is the core's resolution, not a result its thread shows meanwhile. */
   held: boolean;
   end?: HeldQuestion;
@@ -1142,8 +1172,8 @@ function askUserResultEnd(asked: Asked, result: Obj): HeldQuestion {
   if (result.interrupted === true) return { callId, result: STOPPED_RESULT };
   if (result.approved !== true) return { callId, result: ASK_USER_DISMISSED };
   if (!toldAnswer(result)) return { callId, result: '', unknown: true };
-  const decision = { approved: true, answers: result.answers, reply: result.reply };
-  return { callId, result: askUserResultText(asked.questions, decision) };
+  const decision = { approved: true, answers: result.answers, reply: result.reply, editedArgs: result.editedArgs };
+  return { callId, result: askUserResultText(asked.questions, decision, asked.fields) };
 }
 
 /** Whether `items` hold the record of call `callId`: its row with its result. */
@@ -1201,7 +1231,7 @@ class QuestionBook implements RequestBook<SessionFold> {
     }
     if (!asked) return;
     asked.held = false;
-    const text = askUserEndText(asked.questions, told);
+    const text = askUserEndText(asked.questions, asked.fields, told);
     if (text !== undefined) this.end(asked, { callId: asked.callId, result: text });
   }
 
@@ -1271,7 +1301,9 @@ class QuestionBook implements RequestBook<SessionFold> {
     const known = this.asked.get(key);
     if (known?.request === id) return known;
     if (known) this.drop(key, known);
-    const questions = asObj(card.args).questions;
+    const cardArgs = asObj(card.args);
+    const questions = cardArgs.questions;
+    const fields = cardArgs.fields;
     const asked: Asked = {
       request: id,
       thread: p.threadId,
@@ -1279,6 +1311,7 @@ class QuestionBook implements RequestBook<SessionFold> {
       callId,
       card: cardIdOf(request),
       questions: Array.isArray(questions) ? questions.map(asObj) : [],
+      fields: Array.isArray(fields) ? fields.map(asObj) : [],
       held: false,
     };
     this.asked.set(key, asked);

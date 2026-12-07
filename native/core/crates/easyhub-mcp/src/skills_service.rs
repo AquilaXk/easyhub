@@ -250,7 +250,7 @@ impl SkillsService {
     /// [`status`](Self::status); `scoped`, the winner of a name is chosen as for a session in `cwd`: among the skills its
     /// project scope admits there, the others reporting `offBy: "scope"`.
     async fn status_in(&self, cwd: &Path, scoped: bool) -> Result<Value, Failure> {
-        let skills = self.catalog.every_skill().await.map_err(|e| e.to_string())?;
+        let (skills, blocked) = self.catalog.every_skill_with_blocked().await.map_err(|e| e.to_string())?;
         let settings = self.settings.current();
         let gate = &settings.gate;
         let states = gate.states_where(&skills, |s| !scoped || settings.scopes.skill_allowed_for_cwd(s, cwd));
@@ -273,7 +273,7 @@ impl SkillsService {
                     SkillSource::Builtin => json!({"kind": "builtin", "feature": skill.requires.first()}),
                     SkillSource::Global => json!({"kind": "user"}),
                 };
-                json!({
+                let mut row = json!({
                     "name": skill.name,
                     "key": skill.key(),
                     "sourceKey": skill.source_key(),
@@ -300,10 +300,33 @@ impl SkillsService {
                     "declaredToolDependencies": skill.tool_dependencies.declared,
                     "dependencySource": skill.tool_dependencies.source.name(),
                     "dependencyIssues": skill.tool_dependencies.issues,
-                })
+                });
+                if let Some(scan) = &skill.scan
+                    && let Some(obj) = row.as_object_mut()
+                {
+                    obj.insert("skillScan".to_owned(), json!(scan));
+                }
+                row
             })
             .collect();
-        Ok(json!({"cwd": path_text(cwd), "count": rows.len(), "tools": tools, "skills": rows}))
+        let mut status = json!({"cwd": path_text(cwd), "count": rows.len(), "tools": tools, "skills": rows});
+        if !blocked.is_empty()
+            && let Some(obj) = status.as_object_mut()
+        {
+            let blocked_rows: Vec<Value> = blocked
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "sourceKey": entry.source_key,
+                        "path": path_text(&entry.path),
+                        "skillScan": entry.scan,
+                    })
+                })
+                .collect();
+            obj.insert("blockedSkills".to_owned(), Value::Array(blocked_rows));
+        }
+        Ok(status)
     }
 
     async fn current_cwd(&self, params: &Value) -> Result<PathBuf, Failure> {

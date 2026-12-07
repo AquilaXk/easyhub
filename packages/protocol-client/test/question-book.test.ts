@@ -50,6 +50,55 @@ test('a held answer reads as the result ask_user returns for the same decision',
     'User replied in chat: "go on". You can now continue with these answers in mind.'
   );
   assert.equal(askUserResultText(questions, { approved: false }), DISMISSED);
+
+  // Multi-field ask_user forms project exact Rust ask_user.rs format_form_answers text (never DISMISSED).
+  const fields = [
+    { name: 'full_name', type: 'text' },
+    { name: 'env', type: 'select' },
+  ];
+  assert.equal(
+    askUserResultText([], { approved: true, editedArgs: { full_name: 'Ada Lovelace', env: 'prod', undeclared: 'x' } }, fields),
+    'User submitted form values: "full_name"="Ada Lovelace"; "env"="prod". You can now continue with these answers in mind.'
+  );
+  assert.equal(
+    askUserResultText(questions, { approved: true, answers: [{ selected: ['A'] }, null], editedArgs: { env: 'prod' } }, fields),
+    'User has answered your questions: "Pick \\"one\\""="A"; "Many"=(no answer). User submitted form values: "env"="prod". You can now continue with these answers in mind.'
+  );
+});
+
+test('QuestionBook projects fields-only ask_user submissions with editedArgs instead of dismissed', () => {
+  const fields = [{ name: 'ticket', type: 'text' }];
+  const book = sessionReducer.requestBook!();
+  const fieldCall: Obj = {
+    type: 'toolCall',
+    id: 'itm-f1',
+    name: 'ask_user',
+    input: { fields },
+    run: { callId: 'f1', startedAt: 2, count: 1, completedCount: 0, live: true },
+    meta: { turnId: T, at: 2 },
+  };
+  let fold = sessionReducer.initial({ thread: { id: 'lead' }, state: {}, items: [] });
+  fold = book.folded('lead', sessionReducer.apply(fold, note('item/completed', { turnId: T, item: fieldCall })));
+  const req = {
+    id: '9',
+    method: 'item/tool/requestUserInput',
+    params: {
+      threadId: 'lead',
+      turnId: T,
+      itemId: 'f1',
+      requestedAt: 1,
+      order: 1,
+      card: { id: 'itm_f1', kind: 'question', toolCallId: 'f1', args: { fields } },
+    },
+  } as unknown as ServerRequest;
+  book.offered(req);
+  book.ended('9', req, { kind: 'decided', decision: { approved: true, editedArgs: { ticket: 'OPS-99' } }, device: 'd', at: 5 }, true);
+  fold = book.shown('lead', fold);
+  const shown = shownCall(desktopSessionState(fold, []).items, 'f1');
+  assert.equal(
+    shown?.result,
+    'User submitted form values: "ticket"="OPS-99". You can now continue with these answers in mind.'
+  );
 });
 
 const T = 'turn-1';

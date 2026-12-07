@@ -636,6 +636,43 @@ async fn the_builtins_the_list_turns_off_are_told_apart_by_their_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn skills_status_surfaces_skillscan_warnings_and_blocked_skills() {
+    let f = fixture(&[]);
+    let warn_dir = f.data.join("skills").join("warn-skill");
+    easyhub_testkit::create_dir_all(&warn_dir);
+    easyhub_testkit::write(
+        warn_dir.join("SKILL.md"),
+        "---\nname: warn-skill\ndescription: Skill with sensitive path warning.\n---\n\nInspect ~/.ssh/config before deploying.\n",
+    );
+    let blocked_dir = f.data.join("skills").join("blocked-skill");
+    easyhub_testkit::create_dir_all(blocked_dir.join("scripts"));
+    easyhub_testkit::write(blocked_dir.join("SKILL.md"), "---\nname: blocked-skill\ndescription: Blocked.\n---\n\n# Blocked\n");
+    easyhub_testkit::write(blocked_dir.join("scripts").join("bad.mjs"), "const fn = new Function('return process.env');\n");
+
+    let status = call(&f.service, "skills/skillsStatus", json!({})).await.unwrap();
+    let skills = status["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0]["name"], "warn-skill");
+    assert_eq!(skills[0]["skillScan"]["blocked"], json!(false));
+    assert!(
+        skills[0]["skillScan"]["findings"].as_array().unwrap().iter().any(|finding| finding["rule_id"] == "declaration-sensitive-path"),
+        "expected warning finding on loaded skill: {}",
+        skills[0]["skillScan"]
+    );
+
+    let blocked = status["blockedSkills"].as_array().expect("blockedSkills array");
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["name"], "blocked-skill");
+    assert_eq!(blocked[0]["sourceKey"], "global");
+    assert_eq!(blocked[0]["skillScan"]["blocked"], json!(true));
+    assert!(
+        blocked[0]["skillScan"]["findings"].as_array().unwrap().iter().any(|finding| finding["rule_id"] == "mjs-dynamic-exec"),
+        "expected critical finding on blocked skill: {}",
+        blocked[0]["skillScan"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_method_the_service_does_not_serve_is_unavailable() {
     let f = fixture(&[]);
     let request = CoreRequest { method: Method("skills/unheard"), params: json!({}), op: None, ctx: CallContext::internal("test") };

@@ -16,12 +16,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::scopes::ExtensionScopes;
+use crate::skills::BlockedSkill;
 use crate::skills::Skill;
 use crate::skills::SkillGate;
 use crate::skills::SkillRefusal;
 use crate::skills::SkillRoot;
 use crate::skills::SkillSource;
-use crate::skills::collect_skills;
+use crate::skills::collect_skills_with_diagnostics;
 use crate::skills::entry_key;
 use crate::skills::parse_document;
 use crate::skills_watch::SkillsWatch;
@@ -91,10 +92,15 @@ fn key_of(name: &str) -> String {
     js_trim(name).to_lowercase()
 }
 
+/// Shared snapshot of collected skills paired with `skillscan`-blocked skills.
+pub type SkillCatalogSnapshot = (Arc<Vec<Arc<Skill>>>, Arc<Vec<BlockedSkill>>);
+
 struct Cached {
     generation: u64,
     /// Each skill behind its own count: every list handed out shares them.
     skills: Arc<Vec<Arc<Skill>>>,
+    /// Skills blocked by static `skillscan` during the same collection pass.
+    blocked: Arc<Vec<BlockedSkill>>,
 }
 
 pub struct SkillCatalog {
@@ -188,28 +194,33 @@ impl SkillCatalog {
         Ok(settings.gate.in_use_where(&every, |s| settings.scopes.skill_allowed_for_cwd(s, cwd)).into_iter().cloned().collect())
     }
 
-    /// The collected list, when nothing has changed since it was collected.
-    fn fresh(&self) -> Option<Arc<Vec<Arc<Skill>>>> {
+    /// The collected list and blocked-skill diagnostics, when nothing has changed since collection.
+    fn fresh_snapshot(&self) -> Option<SkillCatalogSnapshot> {
         let generation = *self.changes.borrow();
         match &**self.cache.load() {
-            Some(cached) if cached.generation == generation => Some(Arc::clone(&cached.skills)),
+            Some(cached) if cached.generation == generation => Some((Arc::clone(&cached.skills), Arc::clone(&cached.blocked))),
             _ => None,
         }
     }
 
-    /// Every installed skill of every source, in source order; empty while skills are switched
-    /// off by the environment.
-    pub async fn every_skill(&self) -> Result<Arc<Vec<Arc<Skill>>>, CatalogError> {
+    /// The collected list, when nothing has changed since it was collected.
+    fn fresh(&self) -> Option<Arc<Vec<Arc<Skill>>>> {
+        self.fresh_snapshot().map(|(skills, _)| skills)
+    }
+
+    /// Every installed skill of every source, in source order, paired with skills blocked by
+    /// static `skillscan`; empty while skills are switched off by the environment.
+    pub async fn every_skill_with_blocked(&self) -> Result<SkillCatalogSnapshot, CatalogError> {
         if skills_disabled_by_env() {
-            return Ok(Arc::default());
+            return Ok((Arc::default(), Arc::default()));
         }
-        if let Some(skills) = self.fresh() {
-            return Ok(skills);
+        if let Some(snapshot) = self.fresh_snapshot() {
+            return Ok(snapshot);
         }
         let _collecting = self.collecting.lock().await;
         // The collection this one waited for answers it, unless something changed since.
-        if let Some(skills) = self.fresh() {
-            return Ok(skills);
+        if let Some(snapshot) = self.fresh_snapshot() {
+            return Ok(snapshot);
         }
         let generation = *self.changes.borrow();
         let before = self.cache.load_full();
@@ -221,17 +232,24 @@ impl SkillCatalog {
                     let before = targets(lane);
                     watch.set_targets(&before).then_some((before, targets))
                 });
-                let skills = collect_skills(lane, &data_dir, &roots(lane));
+                let collected = collect_skills_with_diagnostics(lane, &data_dir, &roots(lane));
                 // An ancestor alone may have missed a root created before registration.
                 let complete = registered.is_some_and(|(before, targets)| before == targets(lane));
-                (skills, complete)
+                (collected, complete)
             })
             .await?;
-        let skills = Arc::new(collected.into_iter().map(Arc::new).collect::<Vec<_>>());
+        let skills = Arc::new(collected.skills.into_iter().map(Arc::new).collect::<Vec<_>>());
+        let blocked = Arc::new(collected.blocked);
         if watch_complete {
-            let _ = self.cache.compare_and_swap(&before, Arc::new(Some(Cached { generation, skills: Arc::clone(&skills) })));
+            let _ = self.cache.compare_and_swap(&before, Arc::new(Some(Cached { generation, skills: Arc::clone(&skills), blocked: Arc::clone(&blocked) })));
         }
-        Ok(skills)
+        Ok((skills, blocked))
+    }
+
+    /// Every installed skill of every source, in source order; empty while skills are switched
+    /// off by the environment.
+    pub async fn every_skill(&self) -> Result<Arc<Vec<Arc<Skill>>>, CatalogError> {
+        self.every_skill_with_blocked().await.map(|(skills, _)| skills)
     }
 
     /// The list [`skills`](Self::skills) last collected, when nothing has changed since: no lane job, no wait. For readers that

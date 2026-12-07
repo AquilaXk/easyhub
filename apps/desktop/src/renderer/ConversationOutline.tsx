@@ -102,7 +102,7 @@ export function ConversationOutline({
       element.removeEventListener('scroll', schedule);
       if (frame) window.cancelAnimationFrame(frame);
     };
-  }, [revealed, ticks.length, viewport]);
+  }, [revealed, ticks, viewport]);
 
   const jumpToTick = useCallback(
     (tick: OutlineTick) => {

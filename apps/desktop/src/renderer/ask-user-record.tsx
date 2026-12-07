@@ -6,7 +6,7 @@ import { carriedLast } from './list-carry';
 import { t } from './i18n';
 import { asRecord } from './text-format';
 import { desktopToolDisplayIdentity } from './transcript-tool-core';
-import { askUserAnswers, askUserChatReply, toolActivityResultValue } from './transcript-tool-result';
+import { askUserAnswers, askUserChatReply, askUserFormValues, toolActivityResultValue } from './transcript-tool-result';
 
 /** The ask_user arguments of a call, direct or through the call_tool bridge; null for any other call.
  *  A handoff is `handoff_user`, or (older transcripts) an `ask_user` call with a `handoff`. */
@@ -59,7 +59,11 @@ export function questionCardCallId(questionCard: ReactNode, fallbackCallId: stri
 }
 
 /** This device's accepted `ask_user` decision as the result the call returns (the session projection's own text). */
-export const formatLocalAskUserResult: (questions: readonly unknown[], decision: unknown) => string = askUserResultText;
+export const formatLocalAskUserResult: (
+  questions: readonly unknown[],
+  decision: unknown,
+  fields?: readonly unknown[]
+) => string = askUserResultText;
 
 /** Where a transcript's newest waiting question is, carried on from the list a frame made it from. */
 const lastWaitingAskUser = carriedLast<TranscriptItem>((item) => holdsWaitingAskUser(item));
@@ -152,30 +156,6 @@ function LoginRecord({ url, done }: { url: string; done: boolean }) {
   );
 }
 
-/** Parses `"key"="value"` entries from Rust `ask_user::format_form_answers` output. */
-function parseSubmittedFormValues(result: string): Array<{ name: string; value: string }> {
-  const marker = 'User submitted form values: ';
-  const start = result.indexOf(marker);
-  if (start < 0) return [];
-  const rest = result.slice(start + marker.length);
-  const endMarker = '. You can now continue';
-  const end = rest.indexOf(endMarker);
-  const body = (end >= 0 ? rest.slice(0, end) : rest.replace(/\.$/, '')).trim();
-  if (!body) return [];
-  const entries: Array<{ name: string; value: string }> = [];
-  const pattern = /"((?:\\.|[^"\\])*)"="((?:\\.|[^"\\])*)"/g;
-  for (const match of body.matchAll(pattern)) {
-    try {
-      const name = JSON.parse(`"${match[1]}"`) as string;
-      const value = JSON.parse(`"${match[2]}"`) as string;
-      entries.push({ name, value });
-    } catch {
-      // Malformed quoted token ignored safely.
-    }
-  }
-  return entries;
-}
-
 /** An answered ask_user call, kept in the transcript as the card it was, picks marked. A question that ended before its record
  *  landed is drawn the same from the result the session projection gives its call; one answered without the projection
  *  knowing what was said (`answerUnknown`) keeps one line per question. */
@@ -197,7 +177,7 @@ export function AskUserRecord({ item }: { item: TranscriptItem }) {
       if (name) fieldLabels.set(name, label);
     }
   }
-  const submittedForm = parseSubmittedFormValues(result);
+  const submittedForm = askUserFormValues(result);
   const { reply } = askUserChatReply(result);
   const note = answerUnknown ? '' : closedNote(result);
   const parsed = askUserAnswers(result);

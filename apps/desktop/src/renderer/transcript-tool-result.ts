@@ -87,6 +87,7 @@ export function toolActivityResultValue(item: TranscriptItem): unknown {
 }
 
 const ASK_USER_RESULT_PREFIX = 'User has answered your questions: ';
+const ASK_USER_FORM_PREFIX = 'User submitted form values: ';
 
 /** A JSON string literal starting at `at`: its value and the index after it. */
 function readQuoted(text: string, at: number): [string, number] | null {
@@ -112,44 +113,67 @@ export function askUserChatReply(result: string): { reply: string; rest: string 
   return { reply: quoted[0], rest: result.slice(quoted[1]).replace(/^\. /, '') };
 }
 
-/** The answers in an ask_user result, by question text: the picked labels (as
- *  the runtime joined them) and the typed text. Grammar per question:
- *  `"q"=(no answer)`, `"q"="picked"`, `"q"="typed" (typed)` or
- *  `"q"="picked" + "typed" (typed)`, joined by `; `. */
-export function askUserAnswers(result: string): Map<string, { picked: string; typed: string }> {
+function scanAskUserAnswers(body: string): { answers: Map<string, { picked: string; typed: string }>; rest: string } {
   const answers = new Map<string, { picked: string; typed: string }>();
-  const body = askUserChatReply(result).rest;
-  if (!body.startsWith(ASK_USER_RESULT_PREFIX)) return answers;
-  result = body;
+  if (!body.startsWith(ASK_USER_RESULT_PREFIX)) return { answers, rest: body };
   const TYPED = ' (typed)';
   let at = ASK_USER_RESULT_PREFIX.length;
   for (;;) {
-    const key = readQuoted(result, at);
-    if (!key || result[key[1]] !== '=') break;
+    const key = readQuoted(body, at);
+    if (!key || body[key[1]] !== '=') break;
     at = key[1] + 1;
     let picked = '';
     let typed = '';
-    if (result.startsWith('(no answer)', at)) at += '(no answer)'.length;
+    if (body.startsWith('(no answer)', at)) at += '(no answer)'.length;
     else {
-      const first = readQuoted(result, at);
+      const first = readQuoted(body, at);
       if (!first) break;
       at = first[1];
-      if (result.startsWith(' + ', at)) {
-        const second = readQuoted(result, at + 3);
+      if (body.startsWith(' + ', at)) {
+        const second = readQuoted(body, at + 3);
         if (!second) break;
         picked = first[0];
         typed = second[0];
-        at = second[1] + (result.startsWith(TYPED, second[1]) ? TYPED.length : 0);
-      } else if (result.startsWith(TYPED, at)) {
+        at = second[1] + (body.startsWith(TYPED, second[1]) ? TYPED.length : 0);
+      } else if (body.startsWith(TYPED, at)) {
         typed = first[0];
         at += TYPED.length;
       } else picked = first[0];
     }
     answers.set(key[0], { picked, typed });
-    if (!result.startsWith('; ', at)) break;
+    if (!body.startsWith('; ', at)) break;
     at += 2;
   }
-  return answers;
+  const rest = body.slice(at).replace(/^\.\s*/, '');
+  return { answers, rest };
+}
+
+/** The answers in an ask_user result, by question text: the picked labels (as
+ *  the runtime joined them) and the typed text. Grammar per question:
+ *  `"q"=(no answer)`, `"q"="picked"`, `"q"="typed" (typed)` or
+ *  `"q"="picked" + "typed" (typed)`, joined by `; `. */
+export function askUserAnswers(result: string): Map<string, { picked: string; typed: string }> {
+  return scanAskUserAnswers(askUserChatReply(result).rest).answers;
+}
+
+/** Parses `"name"="value"` entries strictly from the `User submitted form values: ` grammar
+ *  section (after optional chat reply and question answers), immune to quoted spoofing. */
+export function askUserFormValues(result: string): Array<{ name: string; value: string }> {
+  const afterQuestions = scanAskUserAnswers(askUserChatReply(result).rest).rest;
+  if (!afterQuestions.startsWith(ASK_USER_FORM_PREFIX)) return [];
+  const entries: Array<{ name: string; value: string }> = [];
+  let at = ASK_USER_FORM_PREFIX.length;
+  for (;;) {
+    const name = readQuoted(afterQuestions, at);
+    if (!name || afterQuestions[name[1]] !== '=') break;
+    const value = readQuoted(afterQuestions, name[1] + 1);
+    if (!value) break;
+    entries.push({ name: name[0], value: value[0] });
+    at = value[1];
+    if (!afterQuestions.startsWith('; ', at)) break;
+    at += 2;
+  }
+  return entries;
 }
 
 function toolActivityAnswer(result: unknown, question: Record<string, unknown>, index: number, total: number): string {

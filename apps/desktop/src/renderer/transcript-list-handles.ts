@@ -69,7 +69,8 @@ export function useTranscriptHandles({
       if (!instance || index < 0 || index >= instance.options.count) return;
       endPin.cancel();
       settleHeldShrinks();
-      instance.scrollToIndex(index, { align: 'start', behavior: 'smooth' });
+      // Synchronous auto scroll updates scrollTop immediately so follow's settleAtEnd cannot re-arm from the pre-jump bottom.
+      instance.scrollToIndex(index, { align: 'start', behavior: 'auto' });
     };
     scrollToRowRef.current = scrollToRow;
     return () => {

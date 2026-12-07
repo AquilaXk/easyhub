@@ -190,3 +190,39 @@ test('SkillEditorDialog embeds SkillDiagnostics and SkillsPanel lists blockedSki
     host.remove();
   }
 });
+
+test('SkillDiagnostics resets orphaned severity filter back to All when scan updates', async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const criticalScan = parseSkillScanResult(SAMPLE_RUST_SCAN);
+  const highOnlyScan = parseSkillScanResult({
+    blocked: false,
+    scanner_errors: [],
+    findings: [
+      {
+        rule_id: 'declaration-sensitive-path',
+        severity: 'HIGH',
+        file: 'SKILL.md',
+        line: 5,
+        message: 'References sensitive path.',
+        remediation: 'Remove sensitive path reference.',
+      },
+    ],
+  });
+  try {
+    await act(async () => root.render(React.createElement(SkillDiagnostics, { scan: criticalScan })));
+    const criticalChip = host.querySelector('.skill-diag-filter-chip[data-severity="CRITICAL"]');
+    await act(async () => criticalChip.click());
+    assert.equal(host.querySelectorAll('.skill-diag-finding').length, 1);
+
+    // Updating scan to one without CRITICAL findings must fall back to All instead of showing 0 rows.
+    await act(async () => root.render(React.createElement(SkillDiagnostics, { scan: highOnlyScan })));
+    assert.equal(host.querySelectorAll('.skill-diag-finding').length, 1);
+    const allChip = host.querySelector('.skill-diag-filter-chip');
+    assert.equal(allChip.getAttribute('aria-pressed'), 'true');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});

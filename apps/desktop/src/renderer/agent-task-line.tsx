@@ -11,7 +11,7 @@ import { t } from './i18n';
 import MarkdownBody from './MarkdownBody';
 import { QuestionCard } from './QuestionCard';
 import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
-import { approvalFields, approvalQuestions, type QuestionDraft } from './question-card-logic';
+import { approvalFields, approvalQuestions, type FormFieldValue, type QuestionDraft } from './question-card-logic';
 import { approvalInstanceKey } from './renderer-logic.mjs';
 import { CopyControl } from './transcript-primitives';
 import { useSessionAttentionIndex } from './session-attention-index';
@@ -28,7 +28,11 @@ export const HandoffQuestionsContext = createContext<{
   chatSessionId: string;
   questions: readonly HandoffQuestionEntry[];
   agentMode: boolean;
-  relay?: { id: string; draftsRef: MutableRefObject<QuestionDraft[]> } | null;
+  relay?: {
+    id: string;
+    draftsRef: MutableRefObject<QuestionDraft[]>;
+    formDraftRef?: MutableRefObject<Map<string, FormFieldValue> | null>;
+  } | null;
 } | null>(null);
 
 /** The pending (or else the settled) question `sessionId` asks among `questions`. */
@@ -65,7 +69,9 @@ function HandoffQuestionCard({ pending, line }: { pending: HandoffQuestionEntry;
   const { chatSessionId } = context;
   const resolve = async (decision: ToolApprovalDecision) => {
     const accepted = await window.easyhubDesktop.resolveToolApprovalForSession(chatSessionId, id, decision);
-    if (accepted === true) setAnswered({ id, result: formatLocalAskUserResult(questions ?? [], decision) });
+    if (accepted === true) {
+      setAnswered({ id, result: formatLocalAskUserResult(questions ?? [], decision, fields ?? undefined) });
+    }
     return accepted;
   };
   return (
@@ -77,6 +83,7 @@ function HandoffQuestionCard({ pending, line }: { pending: HandoffQuestionEntry;
         fields={fields ?? undefined}
         resolve={resolve}
         draftsRef={context.relay?.id === id ? context.relay.draftsRef : undefined}
+        formDraftRef={context.relay?.id === id ? context.relay.formDraftRef : undefined}
         agentMode={context.agentMode}
       />
     </>
