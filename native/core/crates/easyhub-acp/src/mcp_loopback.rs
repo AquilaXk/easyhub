@@ -93,6 +93,12 @@ fn plain(status: StatusCode) -> Reply {
     response
 }
 
+fn plain_close(status: StatusCode) -> Reply {
+    let mut response = plain(status);
+    response.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("close"));
+    response
+}
+
 fn answered(message: Value) -> Reply {
     let mut response = Response::new(Full::new(Bytes::from(message.to_string())));
     response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
@@ -179,12 +185,13 @@ async fn handle_http_request<H: LoopbackMcpHandler>(handler: &Arc<H>, request: R
     if request.headers().contains_key(header::ORIGIN) {
         return refused(request.into_body(), StatusCode::UNAUTHORIZED).await;
     }
-    let bearer = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty() && token.len() <= MAX_BEARER_TOKEN_BYTES);
+    let mut auth_headers = request.headers().get_all(header::AUTHORIZATION).iter();
+    let bearer = match (auth_headers.next(), auth_headers.next()) {
+        (Some(value), None) => {
+            value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")).filter(|token| !token.is_empty() && token.len() <= MAX_BEARER_TOKEN_BYTES)
+        }
+        _ => None,
+    };
     let Some(token) = bearer else {
         return refused(request.into_body(), StatusCode::UNAUTHORIZED).await;
     };
@@ -200,7 +207,7 @@ async fn handle_http_request<H: LoopbackMcpHandler>(handler: &Arc<H>, request: R
     }
     let body = match read_bounded_body(request.into_body(), MAX_MCP_BODY_BYTES).await {
         Ok(bytes) => bytes,
-        Err(status) => return plain(status),
+        Err(status) => return plain_close(status),
     };
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return answered(json!({
@@ -317,6 +324,22 @@ mod tests {
         assert_eq!(status, 200);
         let parsed: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(parsed["error"]["code"], -32600);
+
+        // Duplicate Authorization headers -> 401 fail-closed.
+        let (status, _) = raw_http(
+            port,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nAuthorization: Bearer other\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Wrong path -> 404, non-POST -> 405.
+        let (status, _) =
+            raw_http(port, "POST /other HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        assert_eq!(status, 404);
+        let (status, _) = raw_http(port, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 405);
 
         // Valid request via mcp_bridge::post succeeds.
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();

@@ -218,10 +218,15 @@ fn cut_item(item: &mut Map<String, Value>, display: &Display) -> bool {
         )
         })
         .flatten();
+    let already_noted = |field: &str| {
+        item.get("meta").and_then(|meta| meta.get("ext")).and_then(|ext| ext.get(NOTES)).and_then(Value::as_object).is_some_and(|map| map.contains_key(field))
+    };
+    let result_already_noted = already_noted("result");
+    let raw_already_noted = already_noted("rawResult");
     let mut longest = 0;
     let mut notes = Map::new();
-    let mut note = |field: &str, text: &mut Value, longest: &mut usize| {
-        let cut_result = if preview_eligible { bound_preview_text(text, display.chars, lines) } else { bound_fallback_text(text) };
+    let mut note = |field: &str, text: &mut Value, field_already_noted: bool, longest: &mut usize| {
+        let cut_result = if preview_eligible && !field_already_noted { bound_preview_text(text, display.chars, lines) } else { bound_fallback_text(text) };
         if let Some((kept, length, note)) = cut_result {
             *text = Value::String(kept);
             *longest = (*longest).max(length);
@@ -229,14 +234,14 @@ fn cut_item(item: &mut Map<String, Value>, display: &Display) -> bool {
         }
     };
     if let Some(output) = item.get_mut("output") {
-        note("result", output, &mut longest);
+        note("result", output, result_already_noted, &mut longest);
     }
     if let Some(run) = item.get_mut("run").and_then(Value::as_object_mut) {
         if let Some(result) = run.get_mut("result") {
-            note("result", result, &mut longest);
+            note("result", result, result_already_noted, &mut longest);
         }
         if let Some(raw) = run.get_mut("rawResult") {
-            note("rawResult", raw, &mut longest);
+            note("rawResult", raw, raw_already_noted, &mut longest);
         }
     }
     if notes.is_empty() {
@@ -303,31 +308,36 @@ fn cut_entries(item: &mut Map<String, Value>, display: &Display) -> bool {
 /// The text `text` shows at `chars` characters, `lines` lines, and [`MAX_PREVIEW_BYTES`] UTF-8 bytes, its length and what was left
 /// out; `None` when it fits.
 fn preview_str(text: &str, chars: usize, lines: usize) -> Option<(String, usize, Value)> {
-    let length = text.chars().count();
-    let mut end = length.min(chars);
-    let mut at = 0;
-    for _ in 0..lines {
-        match text.chars().skip(at).position(|c| c == '\n') {
-            Some(offset) => at += offset + 1,
-            None => {
-                at = usize::MAX;
-                break;
+    let mut total_chars = 0usize;
+    let mut kept_chars = 0usize;
+    let mut kept_byte_end = 0usize;
+    let mut newlines = 0usize;
+    let mut capturing = lines > 0 && chars > 0;
+    for (byte_idx, ch) in text.char_indices() {
+        total_chars += 1;
+        if !capturing {
+            continue;
+        }
+        let next_byte_end = byte_idx + ch.len_utf8();
+        if ch == '\n' {
+            newlines += 1;
+            if newlines >= lines {
+                capturing = false;
+                continue;
             }
         }
+        if kept_chars >= chars || next_byte_end > MAX_PREVIEW_BYTES {
+            capturing = false;
+            continue;
+        }
+        kept_chars += 1;
+        kept_byte_end = next_byte_end;
     }
-    if at != usize::MAX {
-        end = end.min(at - 1);
-    }
-    let mut kept: String = text.chars().take(end).collect();
-    if kept.len() > MAX_PREVIEW_BYTES {
-        let byte_end = kept.floor_char_boundary(MAX_PREVIEW_BYTES);
-        kept.truncate(byte_end);
-        end = kept.chars().count();
-    }
-    if end >= length {
+    if kept_chars >= total_chars {
         return None;
     }
-    Some((kept, length, json!({ "kind": "omitted", "at": end, "omitted": length - end })))
+    let kept = text[..kept_byte_end].to_owned();
+    Some((kept, total_chars, json!({ "kind": "omitted", "at": kept_chars, "omitted": total_chars - kept_chars })))
 }
 
 /// The outputs a card reads whole: structured text, and the task and answer notices (the phone's `HISTORY_WHOLE_OUTPUT`).
@@ -480,8 +490,9 @@ mod tests {
 
     #[test]
     fn a_row_that_failed_was_stopped_or_says_it_is_an_error_is_sent_whole() {
+        type FailureMarker = (&'static str, fn(&mut Value));
         let text = "line of output\n".repeat(400);
-        let marks: [(&str, fn(&mut Value)); 4] = [
+        let marks: [FailureMarker; 4] = [
             ("status failed", |item| item["meta"]["status"] = json!("failed")),
             ("status interrupted", |item| item["meta"]["status"] = json!("interrupted")),
             ("ext isError", |item| item["meta"]["ext"]["isError"] = json!(true)),
@@ -581,5 +592,26 @@ mod tests {
         let f = Bytes::from(serde_json::to_vec(&json!({ "method": "thread/snapshot", "params": nested })).unwrap());
         let out = cut_frame(f.clone(), &SHOWN);
         assert_eq!(out, f, "frames deeper than MAX_WALK_DEPTH stop walking safely");
+    }
+
+    #[test]
+    fn shown_whole_command_with_exit_marker_in_omitted_middle_is_still_idempotent() {
+        let giant_middle_marker = format!("{}\n[exit code: 1]\n{}", "H".repeat(40 * 1024), "T".repeat(40 * 1024));
+        let mut item = tool(&giant_middle_marker);
+        item["name"] = json!("bash");
+        let once = cut_frame(frame(Some("thread/snapshot"), item), &SHOWN);
+        let parsed = first_item(&once);
+        assert_eq!(parsed["output"].as_str().unwrap().len(), MAX_FALLBACK_OUTPUT_BYTES);
+        let twice = cut_frame(once.clone(), &SHOWN);
+        assert_eq!(twice, once, "second pass must not re-cut fallback-bounded row to preview size");
+    }
+
+    #[test]
+    fn preview_str_handles_zero_lines_without_underflow() {
+        let (kept, len, note) = preview_str("hello\nworld", 600, 0).expect("truncated");
+        assert_eq!(kept, "");
+        assert_eq!(len, 11);
+        assert_eq!(note, json!({ "kind": "omitted", "at": 0, "omitted": 11 }));
+        assert_eq!(preview_str("", 600, 0), None);
     }
 }

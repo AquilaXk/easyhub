@@ -35,6 +35,9 @@ const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 10_000;
 const DEFAULT_POLL_MS: u64 = 500;
 const MAX_ID_BYTES: usize = 128;
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_SEARCH_BYTES: usize = 256;
+const MAX_EFFORT_BYTES: usize = 64;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -162,6 +165,18 @@ fn validate_id(label: &str, value: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_bounded_text(label: &str, value: &str, max_bytes: usize, allow_controls: bool) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    let bad_byte = if allow_controls { trimmed.bytes().any(|b| b == 0) } else { trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) };
+    if trimmed.len() > max_bytes || bad_byte {
+        return Err(format!("{label} exceeds {max_bytes} bytes or contains invalid characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn validate_prompt(words: &[String], required: bool) -> Result<Option<String>, String> {
     let joined = words.join(" ");
     if joined.trim().is_empty() {
@@ -269,10 +284,10 @@ pub async fn execute_thread(client: &dyn ProtocolClient, action: &ThreadAction) 
             let mut params = serde_json::Map::new();
             params.insert("limit".to_owned(), json!(limit));
             if let Some(cwd) = cwd {
-                params.insert("cwd".to_owned(), json!(cwd));
+                params.insert("cwd".to_owned(), json!(validate_bounded_text("--cwd", cwd, MAX_PATH_BYTES, true)?));
             }
             if let Some(search) = search {
-                params.insert("searchTerm".to_owned(), json!(search));
+                params.insert("searchTerm".to_owned(), json!(validate_bounded_text("--search", search, MAX_SEARCH_BYTES, false)?));
             }
             if *archived {
                 params.insert("archived".to_owned(), json!(true));
@@ -282,33 +297,53 @@ pub async fn execute_thread(client: &dyn ProtocolClient, action: &ThreadAction) 
             Ok(CommandOutput { json: reply, human })
         }
         ThreadAction::Start { project, provider, model, effort, workflow, prompt } => {
+            let validated_effort = match effort.as_deref() {
+                Some(raw) => Some(validate_bounded_text("--effort", raw, MAX_EFFORT_BYTES, false)?),
+                None => None,
+            };
             let route = match (provider.as_deref(), model.as_deref()) {
                 (Some(p), Some(m)) => {
+                    let p = validate_id("--provider", p)?;
+                    let m = validate_id("--model", m)?;
                     let mut route = json!({ "provider": p, "model": m });
-                    if let Some(effort) = effort {
+                    if let Some(effort) = validated_effort {
                         route["effort"] = json!(effort);
                     }
                     Some(route)
                 }
-                (None, None) => None,
+                (None, None) => {
+                    if validated_effort.is_some() {
+                        return Err("--effort requires both --provider and --model".to_owned());
+                    }
+                    None
+                }
                 _ => return Err("--provider and --model must be provided together".to_owned()),
+            };
+            let project = match project.as_deref() {
+                Some(raw) => Some(validate_bounded_text("--project", raw, MAX_PATH_BYTES, true)?),
+                None => None,
+            };
+            let workflow = match workflow.as_deref() {
+                Some(raw) => Some(validate_id("--workflow", raw)?),
+                None => None,
             };
             let prompt_text = validate_prompt(prompt, false)?;
             let kind = if project.is_some() { "projectTask" } else { "task" };
             let mut params = serde_json::Map::new();
+            params.insert("opId".to_owned(), json!(uuid::Uuid::new_v4().to_string()));
             params.insert("kind".to_owned(), json!(kind));
-            if let Some(project) = project {
+            if let Some(project) = &project {
                 params.insert("projectPath".to_owned(), json!(project));
             }
             if route.is_some() || workflow.is_some() || project.is_some() {
                 let mut draft = serde_json::Map::new();
-                if let Some(project) = project {
+                if let Some(project) = &project {
                     draft.insert("projectPath".to_owned(), json!(project));
                 }
                 if let Some(route) = route {
                     draft.insert("route".to_owned(), route);
                 }
-                if let Some(workflow) = workflow {
+                if let Some(workflow) = &workflow {
                     draft.insert("workflowId".to_owned(), json!(workflow));
                 }
                 params.insert("draft".to_owned(), Value::Object(draft));
@@ -326,6 +361,7 @@ pub async fn execute_thread(client: &dyn ProtocolClient, action: &ThreadAction) 
             let text = validate_prompt(message, true)?.expect("required prompt");
             let params = json!({
                 "threadId": thread_id,
+                "opId": uuid::Uuid::new_v4().to_string(),
                 "input": { "prompt": text },
             });
             let reply = client.call_raw("turn/start", params, CallOptions::default()).await.map_err(|e| e.to_string())?;
@@ -620,8 +656,32 @@ mod tests {
         let usage = execute_usage(&client, &UsageArgs { json: false, thread: Some("t-2".into()), dashboard: false, requests: false }).await.unwrap();
         assert_eq!(usage.json["totalTokens"], 420);
 
-        let methods: Vec<String> = client.seen().into_iter().map(|(m, _)| m).collect();
+        let seen = client.seen();
+        let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(methods, ["thread/list", "thread/start", "turn/start", "thread/read", "turn/interrupt", "usage/getUsageStats"]);
+
+        // Confirm every emitted payload deserializes cleanly into the wire protocol structs.
+        let list_params: easyhub_app_protocol::v2::thread::ThreadListParams = serde_json::from_value(seen[0].1.clone()).expect("ThreadListParams");
+        assert_eq!(list_params.limit, Some(10));
+        assert_eq!(list_params.cwd.as_deref(), Some("/repo"));
+
+        let start_params: easyhub_app_protocol::v2::thread::ThreadStartParams = serde_json::from_value(seen[1].1.clone()).expect("ThreadStartParams");
+        assert!(!start_params.op_id.as_str().is_empty());
+        assert_eq!(start_params.project_path.as_deref(), Some("/repo"));
+
+        let send_params: easyhub_app_protocol::v2::thread::TurnStartParams = serde_json::from_value(seen[2].1.clone()).expect("TurnStartParams");
+        assert!(!send_params.op_id.as_str().is_empty());
+        assert_eq!(send_params.thread_id.as_str(), "t-2");
+
+        let read_params: easyhub_app_protocol::v2::thread::ThreadReadParams = serde_json::from_value(seen[3].1.clone()).expect("ThreadReadParams");
+        assert_eq!(read_params.thread_id.as_str(), "t-2");
+
+        let stop_params: easyhub_app_protocol::v2::thread::TurnInterruptParams = serde_json::from_value(seen[4].1.clone()).expect("TurnInterruptParams");
+        assert_eq!(stop_params.thread_id.as_str(), "t-2");
+
+        let usage_params: easyhub_app_protocol::v2::params::UsageGetUsageStatsParams =
+            serde_json::from_value(seen[5].1.clone()).expect("UsageGetUsageStatsParams");
+        assert_eq!(usage_params.thread_id.as_ref().map(|id| id.as_str()), Some("t-2"));
     }
 
     #[tokio::test]
@@ -633,6 +693,7 @@ mod tests {
         let out = execute_thread(&client, &ThreadAction::Wait { thread_id: "t-w".into(), timeout_secs: 5, poll_ms: 50 }).await.unwrap();
         assert_eq!(out.human, "t-w\tactive(waitingOnUserInput)");
         assert_eq!(client.seen().len(), 2);
+        let _: easyhub_app_protocol::v2::thread::ThreadReadParams = serde_json::from_value(client.seen()[0].1.clone()).expect("Wait ThreadReadParams");
     }
 
     #[tokio::test]
@@ -640,12 +701,32 @@ mod tests {
         let client = ScriptedClient::new(vec![]);
         assert!(execute_thread(&client, &ThreadAction::Ls { limit: 0, cwd: None, search: None, archived: false }).await.is_err());
         assert!(execute_thread(&client, &ThreadAction::Ls { limit: MAX_LIST_LIMIT + 1, cwd: None, search: None, archived: false }).await.is_err());
+        assert!(
+            execute_thread(&client, &ThreadAction::Ls { limit: 10, cwd: Some("x".repeat(MAX_PATH_BYTES + 1)), search: None, archived: false }).await.is_err()
+        );
+        assert!(execute_thread(&client, &ThreadAction::Ls { limit: 10, cwd: None, search: Some("bad\nsearch".into()), archived: false }).await.is_err());
         assert!(execute_thread(&client, &ThreadAction::Send { thread_id: "   ".into(), message: vec!["hi".into()] }).await.is_err());
         assert!(execute_thread(&client, &ThreadAction::Send { thread_id: "t-1".into(), message: vec!["   ".into()] }).await.is_err());
         assert!(
             execute_thread(
                 &client,
                 &ThreadAction::Start { project: None, provider: Some("openai".into()), model: None, effort: None, workflow: None, prompt: vec![] }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_thread(
+                &client,
+                &ThreadAction::Start { project: None, provider: None, model: None, effort: Some("high".into()), workflow: None, prompt: vec![] }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_thread(
+                &client,
+                &ThreadAction::Start { project: None, provider: Some("  ".into()), model: Some("gpt".into()), effort: None, workflow: None, prompt: vec![] }
             )
             .await
             .is_err()

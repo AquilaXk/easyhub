@@ -105,8 +105,8 @@ let maxLineToIgnoreSyntax = 2000;
 let maxBytesToIgnoreSyntax = DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX;
 const ignoreSyntaxHighlightList: Array<string | RegExp> = [];
 
-/** Computes exact UTF-8 byte length in a single zero-allocation pass over UTF-16 code units. */
-function utf8ByteLength(text: string): number {
+/** Computes UTF-8 byte length in a single zero-allocation pass, stopping early once `limit` is exceeded. */
+function exceedsUtf8ByteLength(text: string, limit: number): boolean {
   let bytes = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -125,16 +125,17 @@ function utf8ByteLength(text: string): number {
     } else {
       bytes += 3;
     }
+    if (bytes > limit) return true;
   }
-  return bytes;
+  return false;
 }
 
-/** Returns true when `raw` exceeds `maxBytes` UTF-8 bytes without allocating buffers for large strings. */
+/** Returns true when `raw` exceeds `maxBytes` UTF-8 bytes without allocating buffers for large strings. Fails closed on non-finite caps. */
 export function exceedsSyntaxHighlightByteCap(raw: string, maxBytes: number): boolean {
-  if (maxBytes <= 0) return raw.length > 0;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return raw.length > 0;
   if (raw.length > maxBytes) return true;
   if (raw.length * 3 <= maxBytes) return false;
-  return utf8ByteLength(raw) > maxBytes;
+  return exceedsUtf8ByteLength(raw, maxBytes);
 }
 
 export const sharedDiffHighlighter = {
@@ -150,7 +151,7 @@ export const sharedDiffHighlighter = {
     return maxBytesToIgnoreSyntax;
   },
   setMaxBytesToIgnoreSyntax(value: number) {
-    maxBytesToIgnoreSyntax = value;
+    maxBytesToIgnoreSyntax = Number.isFinite(value) && value >= 0 ? value : DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX;
   },
   get ignoreSyntaxHighlightList() {
     return ignoreSyntaxHighlightList;

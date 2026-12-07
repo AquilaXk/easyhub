@@ -340,11 +340,25 @@ impl InboundMcpDispatcher {
 
     /// Dispatches one parsed JSON-RPC MCP message under `grant`.
     pub async fn dispatch_message(&self, grant: &SessionGrant, message: &Value) -> Option<Value> {
-        let id = message.get("id").filter(|id| !id.is_null())?.clone();
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
+        let Some(obj) = message.as_object() else {
+            return Some(rpc_error(Value::Null, -32600, "JSON-RPC message must be an object"));
+        };
+        let id = match obj.get("id") {
+            None => return None,
+            Some(Value::Null) => {
+                return if obj.get("method").and_then(Value::as_str).is_some() {
+                    None
+                } else {
+                    Some(rpc_error(Value::Null, -32600, "missing JSON-RPC method"))
+                };
+            }
+            Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+            Some(_) => return Some(rpc_error(Value::Null, -32600, "JSON-RPC id must be a string, number, or null")),
+        };
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
             return Some(rpc_error(id, -32600, "missing JSON-RPC method"));
         };
-        let params = message.get("params").unwrap_or(&Value::Null);
+        let params = obj.get("params").unwrap_or(&Value::Null);
         match method {
             "initialize" => {
                 let version = negotiate_protocol_version(params.get("protocolVersion").and_then(Value::as_str));
@@ -397,6 +411,7 @@ impl InboundMcpDispatcher {
     async fn execute_tool(&self, tool: InboundTool, grant: &SessionGrant, args: &Value) -> Result<Value, ToolFailure> {
         match tool {
             InboundTool::DaemonStatus => {
+                reject_unknown_keys(args, &[])?;
                 let mut status = self.backend.daemon_status().await.map_err(ToolFailure::Backend)?;
                 let perms: Vec<&'static str> = DaemonPermission::ALL.iter().copied().filter(|p| grant.allows(*p)).map(DaemonPermission::as_str).collect();
                 if let Some(obj) = status.as_object_mut() {
@@ -407,15 +422,17 @@ impl InboundMcpDispatcher {
                 Ok(status)
             }
             InboundTool::ThreadList => {
+                reject_unknown_keys(args, &["limit", "cwd", "searchTerm", "archived", "cursor"])?;
                 let limit = optional_u32_bounded(args, "limit", 1, MAX_LIST_LIMIT)?.unwrap_or(DEFAULT_LIST_LIMIT);
-                let cwd = optional_bounded_string(args, "cwd", MAX_PATH_BYTES)?;
-                let search_term = optional_bounded_string(args, "searchTerm", MAX_SEARCH_TERM_BYTES)?;
-                let cursor = optional_bounded_string(args, "cursor", MAX_SEARCH_TERM_BYTES)?;
+                let cwd = optional_non_empty_bounded_string(args, "cwd", MAX_PATH_BYTES)?;
+                let search_term = optional_non_empty_bounded_string(args, "searchTerm", MAX_SEARCH_TERM_BYTES)?;
+                let cursor = optional_non_empty_bounded_string(args, "cursor", MAX_SEARCH_TERM_BYTES)?;
                 let archived = optional_bool(args, "archived")?;
                 let params = ThreadListParams { cursor, limit: Some(limit), sort_key: None, sort_direction: None, archived, cwd, search_term };
                 self.backend.thread_list(params).await.map_err(ToolFailure::Backend)
             }
             InboundTool::ThreadStatus => {
+                reject_unknown_keys(args, &["threadId", "lastItems", "includeTurns"])?;
                 let thread_id = required_identifier(args, "threadId", MAX_THREAD_ID_BYTES)?;
                 let last_items = optional_u32_bounded(args, "lastItems", 1, u32::from(MAX_READ_ITEMS))?.map(|v| v as u16).unwrap_or(DEFAULT_READ_ITEMS);
                 let include_turns = optional_bool(args, "includeTurns")?;
@@ -423,11 +440,12 @@ impl InboundMcpDispatcher {
                 self.backend.thread_read(params).await.map_err(ToolFailure::Backend)
             }
             InboundTool::ThreadStart => {
-                let project_path = optional_bounded_string(args, "projectPath", MAX_PATH_BYTES)?;
+                reject_unknown_keys(args, &["projectPath", "prompt", "provider", "model", "effort"])?;
+                let project_path = optional_non_empty_bounded_string(args, "projectPath", MAX_PATH_BYTES)?;
                 let prompt = optional_prompt(args, "prompt")?;
-                let provider = optional_bounded_string(args, "provider", MAX_THREAD_ID_BYTES)?;
-                let model = optional_bounded_string(args, "model", MAX_THREAD_ID_BYTES)?;
-                let effort = optional_bounded_string(args, "effort", 64)?;
+                let provider = optional_identifier(args, "provider", MAX_THREAD_ID_BYTES)?;
+                let model = optional_identifier(args, "model", MAX_THREAD_ID_BYTES)?;
+                let effort = optional_identifier(args, "effort", 64)?;
                 let route = match (provider, model) {
                     (Some(provider), Some(model)) => Some(ModelSelection {
                         provider,
@@ -442,7 +460,12 @@ impl InboundMcpDispatcher {
                         fallbacks: None,
                         only_if_empty: None,
                     }),
-                    (None, None) => None,
+                    (None, None) => {
+                        if effort.is_some() {
+                            return Err(ToolFailure::InvalidInput("`effort` requires both `provider` and `model`".to_owned()));
+                        }
+                        None
+                    }
                     _ => return Err(ToolFailure::InvalidInput("both `provider` and `model` must be supplied together".to_owned())),
                 };
                 let draft = if route.is_some() || project_path.is_some() {
@@ -456,6 +479,7 @@ impl InboundMcpDispatcher {
                 self.backend.thread_start(params).await.map_err(ToolFailure::Backend)
             }
             InboundTool::ThreadSend => {
+                reject_unknown_keys(args, &["threadId", "prompt"])?;
                 let thread_id = required_identifier(args, "threadId", MAX_THREAD_ID_BYTES)?;
                 let prompt = required_prompt(args, "prompt")?;
                 let params = TurnStartParams {
@@ -466,12 +490,14 @@ impl InboundMcpDispatcher {
                 self.backend.turn_start(params).await.map_err(ToolFailure::Backend)
             }
             InboundTool::ThreadStop => {
+                reject_unknown_keys(args, &["threadId", "turnId"])?;
                 let thread_id = required_identifier(args, "threadId", MAX_THREAD_ID_BYTES)?;
                 let turn_id = optional_identifier(args, "turnId", MAX_THREAD_ID_BYTES)?.map(TurnId::from);
                 let params = TurnInterruptParams { thread_id: ThreadId::from(thread_id), turn_id, restore_prompt: None, submission_id: None };
                 self.backend.turn_interrupt(params).await.map_err(ToolFailure::Backend)
             }
             InboundTool::UsageSummary => {
+                reject_unknown_keys(args, &["threadId"])?;
                 let thread_id = optional_identifier(args, "threadId", MAX_THREAD_ID_BYTES)?.map(ThreadId::from);
                 let params = UsageGetUsageStatsParams { thread_id, options: None };
                 self.backend.usage_stats(params).await.map_err(ToolFailure::Backend)
@@ -547,8 +573,12 @@ fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
 fn mcp_tool_text(payload: Value, is_error: bool) -> Value {
     let mut text = payload.to_string();
     if text.len() > MAX_TOOL_RESPONSE_BYTES {
-        let end = text.floor_char_boundary(MAX_TOOL_RESPONSE_BYTES);
-        let omitted = text.len().saturating_sub(end);
+        let total = text.len();
+        // Reserve enough bytes for the suffix so final text.len() <= MAX_TOOL_RESPONSE_BYTES strictly.
+        let worst_suffix_len = format!("\n[truncated {total} bytes]").len();
+        let budget = MAX_TOOL_RESPONSE_BYTES.saturating_sub(worst_suffix_len);
+        let end = text.floor_char_boundary(budget);
+        let omitted = total.saturating_sub(end);
         text.truncate(end);
         text.push_str(&format!("\n[truncated {omitted} bytes]"));
     }
@@ -556,6 +586,16 @@ fn mcp_tool_text(payload: Value, is_error: bool) -> Value {
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
     })
+}
+
+fn reject_unknown_keys(args: &Value, allowed: &[&str]) -> Result<(), ToolFailure> {
+    let Some(map) = args.as_object() else { return Ok(()) };
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolFailure::InvalidInput(format!("unknown argument `{key}`")));
+        }
+    }
+    Ok(())
 }
 
 fn required_identifier(args: &Value, field: &str, max_bytes: usize) -> Result<String, ToolFailure> {
@@ -574,9 +614,12 @@ fn optional_identifier(args: &Value, field: &str, max_bytes: usize) -> Result<Op
     Ok(Some(value.to_owned()))
 }
 
-fn optional_bounded_string(args: &Value, field: &str, max_bytes: usize) -> Result<Option<String>, ToolFailure> {
+fn optional_non_empty_bounded_string(args: &Value, field: &str, max_bytes: usize) -> Result<Option<String>, ToolFailure> {
     let Some(raw) = args.get(field).filter(|v| !v.is_null()) else { return Ok(None) };
-    let value = raw.as_str().ok_or_else(|| ToolFailure::InvalidInput(format!("`{field}` must be a string")))?;
+    let value = raw.as_str().ok_or_else(|| ToolFailure::InvalidInput(format!("`{field}` must be a string")))?.trim();
+    if value.is_empty() {
+        return Err(ToolFailure::InvalidInput(format!("`{field}` must not be empty")));
+    }
     if value.len() > max_bytes || value.bytes().any(|b| b == 0) {
         return Err(ToolFailure::InvalidInput(format!("`{field}` exceeds {max_bytes} bytes or contains NUL bytes")));
     }
@@ -780,9 +823,14 @@ mod tests {
         let before_invalid = backend.calls().len();
         let bad_cases = [
             json!({ "name": "easyhub_thread_list", "arguments": { "limit": 999 } }),
+            json!({ "name": "easyhub_thread_list", "arguments": { "cwd": "   " } }),
+            json!({ "name": "easyhub_thread_list", "arguments": { "unknownKey": true } }),
+            json!({ "name": "easyhub_daemon_status", "arguments": { "extra": 1 } }),
             json!({ "name": "easyhub_thread_send", "arguments": { "threadId": "", "prompt": "hi" } }),
             json!({ "name": "easyhub_thread_send", "arguments": { "threadId": "t-1", "prompt": "x".repeat(MAX_PROMPT_BYTES + 1) } }),
             json!({ "name": "easyhub_thread_start", "arguments": { "provider": "openai" } }),
+            json!({ "name": "easyhub_thread_start", "arguments": { "effort": "high" } }),
+            json!({ "name": "easyhub_thread_start", "arguments": { "provider": "  ", "model": "gpt-5" } }),
         ];
         for (idx, params) in bad_cases.into_iter().enumerate() {
             let reply =
@@ -861,5 +909,17 @@ mod tests {
             .unwrap();
         let denied_json: Value = serde_json::from_str(&denied_line).unwrap();
         assert_eq!(denied_json["error"]["code"], JSONRPC_PERMISSION_DENIED);
+
+        // Non-object JSON-RPC message and invalid `id` types fail closed with -32600 (never silent 202).
+        let non_obj: Value = serde_json::from_str(&dispatcher.dispatch_line(&grant, "123").await.unwrap()).unwrap();
+        assert_eq!(non_obj["error"]["code"], -32600);
+        let bad_id: Value = serde_json::from_str(&dispatcher.dispatch_line(&grant, r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#).await.unwrap()).unwrap();
+        assert_eq!(bad_id["error"]["code"], -32600);
+
+        // Oversized tool reply strictly fits within MAX_TOOL_RESPONSE_BYTES including its truncation marker.
+        let giant = mcp_tool_text(json!({ "blob": "A".repeat(MAX_TOOL_RESPONSE_BYTES * 2) }), false);
+        let rendered = giant["content"][0]["text"].as_str().unwrap();
+        assert!(rendered.len() <= MAX_TOOL_RESPONSE_BYTES, "rendered len {} exceeded cap {MAX_TOOL_RESPONSE_BYTES}", rendered.len());
+        assert!(rendered.contains("[truncated "));
     }
 }

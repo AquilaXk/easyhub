@@ -21,6 +21,26 @@ test('exceedsSyntaxHighlightByteCap enforces exact UTF-8 byte bounds across ASCI
   // Emoji surrogate pair: 2 UTF-16 code units, 4 UTF-8 bytes.
   assert.equal(exceedsSyntaxHighlightByteCap('🚀', 4), false);
   assert.equal(exceedsSyntaxHighlightByteCap('🚀', 3), true);
+
+  // Non-finite or negative caps fail closed (never silently disable the byte cap).
+  assert.equal(exceedsSyntaxHighlightByteCap('a', Number.NaN), true);
+  assert.equal(exceedsSyntaxHighlightByteCap('a', Number.POSITIVE_INFINITY), true);
+  assert.equal(exceedsSyntaxHighlightByteCap('a', -1), true);
+  assert.equal(exceedsSyntaxHighlightByteCap('', Number.NaN), false);
+});
+
+test('setMaxBytesToIgnoreSyntax rejects non-finite or negative values by falling back to default cap', () => {
+  const previousCap = sharedDiffHighlighter.maxBytesToIgnoreSyntax;
+  try {
+    sharedDiffHighlighter.setMaxBytesToIgnoreSyntax(Number.NaN);
+    assert.equal(sharedDiffHighlighter.maxBytesToIgnoreSyntax, DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX);
+    sharedDiffHighlighter.setMaxBytesToIgnoreSyntax(Number.POSITIVE_INFINITY);
+    assert.equal(sharedDiffHighlighter.maxBytesToIgnoreSyntax, DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX);
+    sharedDiffHighlighter.setMaxBytesToIgnoreSyntax(-100);
+    assert.equal(sharedDiffHighlighter.maxBytesToIgnoreSyntax, DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX);
+  } finally {
+    sharedDiffHighlighter.setMaxBytesToIgnoreSyntax(previousCap);
+  }
 });
 
 test('sharedDiffHighlighter skips syntax highlighting for single-line minified diffs above the byte cap', () => {

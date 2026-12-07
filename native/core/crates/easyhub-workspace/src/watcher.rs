@@ -140,7 +140,7 @@ pub trait ChangeSink: Send + Sync + 'static {
 
 enum Message {
     Event(notify::Result<notify::Event>, QueuedChange),
-    CanaryObserved,
+    CanaryObserved(Option<u64>),
     Wake,
     Stop,
 }
@@ -222,6 +222,13 @@ fn is_canary_event(event: &notify::Result<notify::Event>, roots: Option<&(PathBu
     !event.paths.is_empty() && event.paths.iter().all(|path| is_canary_path(path, roots))
 }
 
+fn canary_probe_seq(event: &notify::Event) -> Option<u64> {
+    event
+        .paths
+        .iter()
+        .find_map(|path| path.file_name().and_then(|n| n.to_str()).and_then(|name| name.strip_prefix(CANARY_FILE_PREFIX)).and_then(|s| s.parse().ok()))
+}
+
 fn enqueue_event_with_canary(
     tx: &Sender<Message>,
     pending: &Arc<AtomicUsize>,
@@ -230,9 +237,9 @@ fn enqueue_event_with_canary(
 ) {
     if is_canary_event(&event, canary_roots) {
         if let Ok(ev) = &event
-            && !matches!(ev.kind, EventKind::Access(_))
+            && !matches!(ev.kind, EventKind::Access(_) | EventKind::Remove(_))
         {
-            let _ = tx.send(Message::CanaryObserved);
+            let _ = tx.send(Message::CanaryObserved(canary_probe_seq(ev)));
         }
         return;
     }
@@ -253,6 +260,7 @@ fn enqueue_event(tx: &Sender<Message>, pending: &Arc<AtomicUsize>, event: notify
     let _ = tx.send(Message::Event(event, change));
 }
 
+#[derive(Clone)]
 struct Sub {
     path: PathBuf,
     recursive: bool,
@@ -690,8 +698,8 @@ impl FolderWatcher {
 
     /// Injects a synthetic canary observation on the worker channel (test-only recovery verification).
     #[cfg(test)]
-    fn inject_canary_observed(&self) {
-        let _ = self.stop.send(Message::CanaryObserved);
+    fn inject_canary_observed(&self, seq: Option<u64>) {
+        let _ = self.stop.send(Message::CanaryObserved(seq));
     }
 
     /// Returns the private canary directory path when canary probing is enabled (test-only leak verification).
@@ -1018,7 +1026,6 @@ struct CanaryDir {
     path: PathBuf,
     resolved: PathBuf,
     active_file: Option<PathBuf>,
-    seq: u64,
 }
 
 impl CanaryDir {
@@ -1026,13 +1033,12 @@ impl CanaryDir {
         let path = std::env::temp_dir().join(format!("easyhub-watch-canary-{}", uuid::Uuid::new_v4().simple()));
         easyhub_fsio::create_dir_all(&Unlaned, &path)?;
         let resolved = crate::pathguard::resolved(&path);
-        Ok(Self { path, resolved, active_file: None, seq: 0 })
+        Ok(Self { path, resolved, active_file: None })
     }
 
-    fn write_probe(&mut self) -> std::io::Result<PathBuf> {
+    fn write_probe(&mut self, seq: u64) -> std::io::Result<PathBuf> {
         self.clear_probe();
-        self.seq = self.seq.wrapping_add(1);
-        let file = self.path.join(format!("{CANARY_FILE_PREFIX}{}", self.seq));
+        let file = self.path.join(format!("{CANARY_FILE_PREFIX}{seq}"));
         easyhub_fsio::write(&Unlaned, &file, b"1")?;
         self.active_file = Some(file.clone());
         Ok(file)
@@ -1052,18 +1058,27 @@ impl Drop for CanaryDir {
     }
 }
 
+/// Signal proving the OS notification backend delivered an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliveSignal {
+    /// Canary directory event, optionally carrying the exact probe sequence parsed from the filename.
+    Canary(Option<u64>),
+    /// Ordinary non-canary workspace event delivered by the OS backend.
+    WorkspaceEvent,
+}
+
 /// Explicit FSM for backend liveness probing and automatic degraded polling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LivenessPhase {
     Idle,
     Healthy { next_probe_at: Instant, consecutive_failures: u32 },
-    Probing { deadline: Instant, consecutive_failures: u32 },
-    DegradedPolling { next_poll_at: Instant, next_probe_at: Instant, probe_deadline: Option<Instant>, consecutive_recoveries: u32 },
+    Probing { probe_seq: u64, deadline: Instant, consecutive_failures: u32 },
+    DegradedPolling { next_poll_at: Instant, next_probe_at: Instant, active_probe: Option<(u64, Instant)>, consecutive_recoveries: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LivenessTick {
-    write_probe: bool,
+    write_probe: Option<u64>,
     clear_probe: bool,
     entered_degraded: bool,
     run_poll: bool,
@@ -1073,11 +1088,17 @@ struct LivenessTick {
 struct LivenessController {
     config: LivenessConfig,
     phase: LivenessPhase,
+    next_probe_seq: u64,
 }
 
 impl LivenessController {
     fn new(config: LivenessConfig) -> Self {
-        Self { config: config.sanitized(), phase: LivenessPhase::Idle }
+        Self { config: config.sanitized(), phase: LivenessPhase::Idle, next_probe_seq: 0 }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_probe_seq = self.next_probe_seq.wrapping_add(1).max(1);
+        self.next_probe_seq
     }
 
     fn health(&self) -> WatcherHealth {
@@ -1108,26 +1129,55 @@ impl LivenessController {
             LivenessPhase::Idle => None,
             LivenessPhase::Healthy { next_probe_at, .. } => Some(next_probe_at),
             LivenessPhase::Probing { deadline, .. } => Some(deadline),
-            LivenessPhase::DegradedPolling { next_poll_at, next_probe_at, probe_deadline, .. } => {
-                let probe_at = probe_deadline.unwrap_or(next_probe_at);
+            LivenessPhase::DegradedPolling { next_poll_at, next_probe_at, active_probe, .. } => {
+                let probe_at = active_probe.map_or(next_probe_at, |(_, deadline)| deadline);
                 Some(next_poll_at.min(probe_at))
             }
         }
     }
 
-    fn on_backend_alive(&mut self, now: Instant, from_canary: bool) -> LivenessTick {
-        let mut tick = LivenessTick { clear_probe: from_canary, ..LivenessTick::default() };
-        match self.phase {
-            LivenessPhase::Idle => {}
-            LivenessPhase::Healthy { .. } => {
+    fn on_backend_alive(&mut self, now: Instant, signal: AliveSignal) -> LivenessTick {
+        let mut tick = LivenessTick::default();
+        match (self.phase, signal) {
+            (LivenessPhase::Idle, _) => {}
+            // Late/duplicate canary events after a probe already finished must not shift timers.
+            (LivenessPhase::Healthy { .. }, AliveSignal::Canary(_)) => {}
+            (LivenessPhase::Healthy { .. }, AliveSignal::WorkspaceEvent) => {
                 self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
             }
-            LivenessPhase::Probing { .. } => {
+            (LivenessPhase::Probing { probe_seq, .. }, AliveSignal::Canary(seen)) => {
+                if seen.is_none_or(|seq| seq == probe_seq) {
+                    tick.clear_probe = true;
+                    self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
+                }
+            }
+            (LivenessPhase::Probing { .. }, AliveSignal::WorkspaceEvent) => {
                 tick.clear_probe = true;
                 self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
             }
-            LivenessPhase::DegradedPolling { next_poll_at, consecutive_recoveries, .. } => {
-                tick.clear_probe = true;
+            // During degraded polling, canary events only advance recovery when they answer an in-flight probe (at most once per probe).
+            (LivenessPhase::DegradedPolling { active_probe: None, .. }, AliveSignal::Canary(_)) => {}
+            (LivenessPhase::DegradedPolling { next_poll_at, active_probe: Some((probe_seq, _)), consecutive_recoveries, .. }, AliveSignal::Canary(seen)) => {
+                if seen.is_none_or(|seq| seq == probe_seq) {
+                    tick.clear_probe = true;
+                    let recoveries = consecutive_recoveries.saturating_add(1);
+                    if recoveries >= self.config.successes_to_recover {
+                        self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
+                        tick.recovered = true;
+                    } else {
+                        self.phase = LivenessPhase::DegradedPolling {
+                            next_poll_at,
+                            next_probe_at: now + self.config.probe_interval,
+                            active_probe: None,
+                            consecutive_recoveries: recoveries,
+                        };
+                    }
+                }
+            }
+            (LivenessPhase::DegradedPolling { next_poll_at, active_probe, consecutive_recoveries, .. }, AliveSignal::WorkspaceEvent) => {
+                if active_probe.is_some() {
+                    tick.clear_probe = true;
+                }
                 let recoveries = consecutive_recoveries.saturating_add(1);
                 if recoveries >= self.config.successes_to_recover {
                     self.phase = LivenessPhase::Healthy { next_probe_at: now + self.config.probe_interval, consecutive_failures: 0 };
@@ -1136,7 +1186,7 @@ impl LivenessController {
                     self.phase = LivenessPhase::DegradedPolling {
                         next_poll_at,
                         next_probe_at: now + self.config.probe_interval,
-                        probe_deadline: None,
+                        active_probe: None,
                         consecutive_recoveries: recoveries,
                     };
                 }
@@ -1151,11 +1201,12 @@ impl LivenessController {
             LivenessPhase::Idle => {}
             LivenessPhase::Healthy { next_probe_at, consecutive_failures } => {
                 if now >= next_probe_at {
-                    self.phase = LivenessPhase::Probing { deadline: now + self.config.probe_timeout, consecutive_failures };
-                    out.write_probe = true;
+                    let seq = self.alloc_seq();
+                    self.phase = LivenessPhase::Probing { probe_seq: seq, deadline: now + self.config.probe_timeout, consecutive_failures };
+                    out.write_probe = Some(seq);
                 }
             }
-            LivenessPhase::Probing { deadline, consecutive_failures } => {
+            LivenessPhase::Probing { deadline, consecutive_failures, .. } => {
                 if now >= deadline {
                     out.clear_probe = true;
                     let failures = consecutive_failures.saturating_add(1);
@@ -1163,7 +1214,7 @@ impl LivenessController {
                         self.phase = LivenessPhase::DegradedPolling {
                             next_poll_at: now + self.config.poll_interval,
                             next_probe_at: now + self.config.probe_interval,
-                            probe_deadline: None,
+                            active_probe: None,
                             consecutive_recoveries: 0,
                         };
                         out.entered_degraded = true;
@@ -1172,22 +1223,23 @@ impl LivenessController {
                     }
                 }
             }
-            LivenessPhase::DegradedPolling { mut next_poll_at, mut next_probe_at, mut probe_deadline, mut consecutive_recoveries } => {
-                if probe_deadline.is_some_and(|deadline| now >= deadline) {
+            LivenessPhase::DegradedPolling { mut next_poll_at, mut next_probe_at, mut active_probe, mut consecutive_recoveries } => {
+                if active_probe.is_some_and(|(_, deadline)| now >= deadline) {
                     out.clear_probe = true;
-                    probe_deadline = None;
+                    active_probe = None;
                     consecutive_recoveries = 0;
                     next_probe_at = now + self.config.probe_interval;
                 }
-                if probe_deadline.is_none() && now >= next_probe_at {
-                    probe_deadline = Some(now + self.config.probe_timeout);
-                    out.write_probe = true;
+                if active_probe.is_none() && now >= next_probe_at {
+                    let seq = self.alloc_seq();
+                    active_probe = Some((seq, now + self.config.probe_timeout));
+                    out.write_probe = Some(seq);
                 }
                 if now >= next_poll_at {
                     next_poll_at = now + self.config.poll_interval;
                     out.run_poll = true;
                 }
-                self.phase = LivenessPhase::DegradedPolling { next_poll_at, next_probe_at, probe_deadline, consecutive_recoveries };
+                self.phase = LivenessPhase::DegradedPolling { next_poll_at, next_probe_at, active_probe, consecutive_recoveries };
             }
         }
         out
@@ -1252,6 +1304,14 @@ fn scan_tree(dir: &Path, recursive: bool, git_root: Option<&Path>, depth: usize,
     }
 }
 
+struct PolledWatch {
+    id: String,
+    modified: Vec<String>,
+    removed: Vec<String>,
+    git: Vec<String>,
+    truncated: bool,
+}
+
 #[derive(Default)]
 struct PollState {
     snapshots: HashMap<String, BTreeMap<PathBuf, EntryStamp>>,
@@ -1262,17 +1322,27 @@ impl PollState {
         self.snapshots.clear();
     }
 
-    fn seed(&mut self, state: &State) {
+    /// Seeds poll snapshots outside `state.lock()`, skipping any root currently covered by a `RootHold`.
+    fn seed_subs(&mut self, subs: &[(String, Sub)]) {
         self.snapshots.clear();
-        for (id, sub) in &state.subs {
+        for (id, sub) in subs {
+            if held(&sub.path) {
+                continue;
+            }
             let scanned = scan_watch(sub);
             self.snapshots.insert(id.clone(), scanned.entries);
         }
     }
 
-    fn poll_once(&mut self, state: &State, batcher: &mut Batcher, now: Instant) {
-        self.snapshots.retain(|id, _| state.subs.contains_key(id));
-        for (id, sub) in &state.subs {
+    /// Scans registered watches outside `state.lock()`, skipping any root covered by an active `RootHold`.
+    fn poll_subs(&mut self, subs: &[(String, Sub)]) -> Vec<PolledWatch> {
+        let active_ids: BTreeSet<&str> = subs.iter().map(|(id, _)| id.as_str()).collect();
+        self.snapshots.retain(|id, _| active_ids.contains(id.as_str()));
+        let mut results = Vec::new();
+        for (id, sub) in subs {
+            if held(&sub.path) {
+                continue;
+            }
             let scanned = scan_watch(sub);
             let Some(previous) = self.snapshots.insert(id.clone(), scanned.entries.clone()) else {
                 continue;
@@ -1304,19 +1374,11 @@ impl PollState {
                     }
                 }
             }
-            if !modified.is_empty() {
-                batcher.enqueue_polled(state, id, ChangeKind::Modified, modified, now);
-            }
-            if !removed.is_empty() {
-                batcher.enqueue_polled(state, id, ChangeKind::Removed, removed, now);
-            }
-            if !git.is_empty() {
-                batcher.enqueue_polled(state, id, ChangeKind::Git, git, now);
-            }
-            if scanned.truncated {
-                batcher.enqueue_polled(state, id, ChangeKind::Overflow, Vec::new(), now);
+            if !modified.is_empty() || !removed.is_empty() || !git.is_empty() || scanned.truncated {
+                results.push(PolledWatch { id: id.clone(), modified, removed, git, truncated: scanned.truncated });
             }
         }
+        results
     }
 }
 
@@ -1342,30 +1404,62 @@ fn apply_liveness_tick(
         canary.lock().unwrap_or_else(PoisonError::into_inner).clear_probe();
     }
     if tick.entered_degraded {
-        let mut guard = state.lock().expect("watcher state");
-        for os in guard.os.values_mut() {
-            os.coverage = None;
-        }
-        poll_state.seed(&guard);
+        let subs: Vec<(String, Sub)> = {
+            let mut guard = state.lock().expect("watcher state");
+            for os in guard.os.values_mut() {
+                os.coverage = None;
+            }
+            guard.subs.iter().map(|(id, sub)| (id.clone(), sub.clone())).collect()
+        };
+        poll_state.seed_subs(&subs);
     }
     if tick.recovered {
         poll_state.clear();
+        let candidates: Vec<(PathBuf, PathBuf)> = {
+            let guard = state.lock().expect("watcher state");
+            guard.os.iter().filter(|(_, os)| os.given.is_some() && !held(&os.path)).map(|(key, os)| (key.clone(), os.path.clone())).collect()
+        };
+        let live_keys: BTreeSet<PathBuf> =
+            candidates.into_iter().filter(|(_, path)| !held(path) && easyhub_fsio::metadata(&Unlaned, path).is_ok()).map(|(key, _)| key).collect();
         let mut guard = state.lock().expect("watcher state");
-        for os in guard.os.values_mut() {
-            if os.given.is_some() && !held(&os.path) {
+        for (key, os) in &mut guard.os {
+            if live_keys.contains(key) && os.given.is_some() && !held(&os.path) {
                 os.coverage = Some(Arc::new(()));
             }
         }
         batcher.overflow(&guard, now);
     }
     if tick.run_poll {
-        let guard = state.lock().expect("watcher state");
-        poll_state.poll_once(&guard, batcher, now);
+        let subs: Vec<(String, Sub)> = {
+            let guard = state.lock().expect("watcher state");
+            guard.subs.iter().map(|(id, sub)| (id.clone(), sub.clone())).collect()
+        };
+        let polled = poll_state.poll_subs(&subs);
+        if !polled.is_empty() {
+            let guard = state.lock().expect("watcher state");
+            for item in polled {
+                if !guard.subs.contains_key(&item.id) {
+                    continue;
+                }
+                if !item.modified.is_empty() {
+                    batcher.enqueue_polled(&guard, &item.id, ChangeKind::Modified, item.modified, now);
+                }
+                if !item.removed.is_empty() {
+                    batcher.enqueue_polled(&guard, &item.id, ChangeKind::Removed, item.removed, now);
+                }
+                if !item.git.is_empty() {
+                    batcher.enqueue_polled(&guard, &item.id, ChangeKind::Git, item.git, now);
+                }
+                if item.truncated {
+                    batcher.enqueue_polled(&guard, &item.id, ChangeKind::Overflow, Vec::new(), now);
+                }
+            }
+        }
     }
-    if tick.write_probe
+    if let Some(seq) = tick.write_probe
         && let Some(canary) = canary
     {
-        let _ = canary.lock().unwrap_or_else(PoisonError::into_inner).write_probe();
+        let _ = canary.lock().unwrap_or_else(PoisonError::into_inner).write_probe(seq);
     }
 }
 
@@ -1420,9 +1514,9 @@ fn run(
                 return;
             }
             Some(Message::Wake) => {}
-            Some(Message::CanaryObserved) => {
+            Some(Message::CanaryObserved(seq)) => {
                 if let Some(ctrl) = liveness.as_mut() {
-                    let tick = ctrl.on_backend_alive(now, true);
+                    let tick = ctrl.on_backend_alive(now, AliveSignal::Canary(seq));
                     health.store(ctrl.health() as u8, Ordering::SeqCst);
                     apply_liveness_tick(tick, &canary, &state, &mut poll_state, &mut batcher, now);
                 }
@@ -1445,7 +1539,7 @@ fn run(
                 }
                 drop(queued);
                 if is_ok && let Some(ctrl) = liveness.as_mut() {
-                    let tick = ctrl.on_backend_alive(now, false);
+                    let tick = ctrl.on_backend_alive(now, AliveSignal::WorkspaceEvent);
                     health.store(ctrl.health() as u8, Ordering::SeqCst);
                     apply_liveness_tick(tick, &canary, &state, &mut poll_state, &mut batcher, now);
                 }
@@ -1928,7 +2022,7 @@ mod tests {
         // First canary probe fires at t+10s, times out at t+12s (failure 1 of 2 -> still Healthy).
         let t1 = t0 + Duration::from_secs(10);
         let tick = ctrl.tick(t1);
-        assert!(tick.write_probe && !tick.entered_degraded);
+        assert!(tick.write_probe.is_some() && !tick.entered_degraded);
         assert_eq!(ctrl.health(), WatcherHealth::Probing);
 
         let t2 = t1 + Duration::from_secs(2);
@@ -1938,7 +2032,7 @@ mod tests {
 
         // Second canary probe fires at t+22s, times out at t+24s (failure 2 of 2 -> DegradedPolling).
         let t3 = t2 + Duration::from_secs(10);
-        assert!(ctrl.tick(t3).write_probe);
+        assert!(ctrl.tick(t3).write_probe.is_some());
         assert_eq!(ctrl.health(), WatcherHealth::Probing);
 
         let t4 = t3 + Duration::from_secs(2);
@@ -1951,15 +2045,30 @@ mod tests {
         assert!(ctrl.tick(t5).run_poll);
         assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
 
-        // First recovery observation does not recover yet (needs 2 consecutive).
-        let t6 = t5 + Duration::from_secs(1);
-        let r1 = ctrl.on_backend_alive(t6, true);
-        assert!(r1.clear_probe && !r1.recovered);
+        // Stale canary event while NO probe is in flight must be ignored.
+        let stale = ctrl.on_backend_alive(t5, AliveSignal::Canary(Some(1)));
+        assert!(!stale.clear_probe && !stale.recovered);
         assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
 
-        // Second consecutive observation recovers back to Healthy.
-        let t7 = t6 + Duration::from_secs(1);
-        let r2 = ctrl.on_backend_alive(t7, true);
+        // First recovery probe fires at t4 + 10s.
+        let t6 = t4 + Duration::from_secs(10);
+        let p1 = ctrl.tick(t6).write_probe.expect("first recovery probe");
+        // Wrong sequence is ignored.
+        assert!(!ctrl.on_backend_alive(t6, AliveSignal::Canary(Some(p1 + 99))).clear_probe);
+        // Matching sequence advances recovery to 1/2.
+        let r1 = ctrl.on_backend_alive(t6, AliveSignal::Canary(Some(p1)));
+        assert!(r1.clear_probe && !r1.recovered);
+        assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
+        // Duplicate OS event for the SAME probe (e.g. Create + Modify) must NOT bypass successes_to_recover=2.
+        let dup = ctrl.on_backend_alive(t6 + Duration::from_millis(5), AliveSignal::Canary(Some(p1)));
+        assert!(!dup.clear_probe && !dup.recovered);
+        assert_eq!(ctrl.health(), WatcherHealth::DegradedPolling);
+
+        // Second distinct recovery probe fires after probe_interval; matching ack recovers to Healthy.
+        let t7 = t6 + Duration::from_secs(10);
+        let p2 = ctrl.tick(t7).write_probe.expect("second recovery probe");
+        assert_ne!(p1, p2);
+        let r2 = ctrl.on_backend_alive(t7, AliveSignal::Canary(Some(p2)));
         assert!(r2.clear_probe && r2.recovered);
         assert_eq!(ctrl.health(), WatcherHealth::Healthy);
 
@@ -2025,13 +2134,12 @@ mod tests {
             }
         }
 
-        // Recover back to Healthy after 2 consecutive canary observations.
-        watcher.inject_canary_observed();
-        watcher.inject_canary_observed();
+        // Recover back to Healthy across 2 distinct recovery probes (duplicate observations on one probe must not recover).
         let rec_deadline = Instant::now() + Duration::from_secs(3);
         while watcher.health() != WatcherHealth::Healthy {
             assert!(Instant::now() < rec_deadline, "watcher did not recover to Healthy");
-            easyhub_fsio::sleep(&Unlaned, Duration::from_millis(15));
+            watcher.inject_canary_observed(None);
+            easyhub_fsio::sleep(&Unlaned, Duration::from_millis(20));
         }
         // Recovery emits Overflow and restores coverage.
         let mut saw_overflow = false;
@@ -2099,5 +2207,41 @@ mod tests {
         let sub = Sub { path: dir.path().to_path_buf(), recursive: true, git_dirs: Vec::new(), window_ms: BATCH_WINDOW_MS };
         let scanned = scan_watch(&sub);
         assert!(scanned.truncated, "trees deeper than MAX_POLL_DEPTH must fail closed as truncated");
+    }
+
+    #[test]
+    fn canary_remove_events_are_ignored_and_degraded_polling_skips_held_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let canary_root = root.join("canary");
+        std::fs::create_dir_all(&canary_root).unwrap();
+        let roots = (canary_root.clone(), canary_root.clone());
+        let (tx, rx) = unbounded();
+        let pending = Arc::new(AtomicUsize::new(0));
+
+        // Remove event from clear_probe() must not produce CanaryObserved.
+        let rem = notify::Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(canary_root.join(format!("{CANARY_FILE_PREFIX}7")));
+        enqueue_event_with_canary(&tx, &pending, Some(&roots), Ok(rem));
+        assert!(rx.try_recv().is_err(), "Remove on canary file must not count as liveness");
+
+        // Create/Modify event on canary file carries parsed sequence 7.
+        let create = notify::Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(canary_root.join(format!("{CANARY_FILE_PREFIX}7")));
+        enqueue_event_with_canary(&tx, &pending, Some(&roots), Ok(create));
+        assert!(matches!(rx.try_recv(), Ok(Message::CanaryObserved(Some(7)))));
+
+        // Degraded polling skips watches covered by hold_root.
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "v1").unwrap();
+        let subs = vec![("w".to_owned(), Sub { path: work.clone(), recursive: true, git_dirs: Vec::new(), window_ms: BATCH_WINDOW_MS })];
+        let mut poll = PollState::default();
+        poll.seed_subs(&subs);
+        let hold = hold_root(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "v2-changed-while-held").unwrap();
+        assert!(poll.poll_subs(&subs).is_empty(), "held root must not be scanned by degraded polling");
+        drop(hold);
+        let after = poll.poll_subs(&subs);
+        assert_eq!(after.len(), 1);
+        assert!(after[0].modified.iter().any(|p| p.ends_with("a.txt")));
     }
 }

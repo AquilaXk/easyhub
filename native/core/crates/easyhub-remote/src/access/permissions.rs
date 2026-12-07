@@ -1288,4 +1288,29 @@ mod tests {
         easyhub_fsio::write(lane, &path, bad_keys.to_string().as_bytes()).unwrap();
         assert!(matches!(store.reload(lane), Err(AccessError::CorruptStore(_))));
     }
+
+    #[test]
+    fn authenticate_cached_service_token_fails_closed_when_unprimed_and_succeeds_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = &easyhub_fsio::Unlaned;
+        let writer = AccessPolicyStore::new(dir.path());
+        writer.create_principal(lane, Some("svc-cache".to_owned()), PrincipalKind::Service, "CacheSvc", set(&[DaemonPermission::DaemonRead]), 100).unwrap();
+        let (cred, token) = writer.issue_service_token(lane, "svc-cache", "tok-1", None, Some(500), 100).unwrap();
+
+        // Fresh store pointing at the same directory has an empty in-memory cache -> must fail closed.
+        let fresh = AccessPolicyStore::new(dir.path());
+        assert_eq!(fresh.authenticate_cached_service_token(&token, 200).unwrap_err(), AccessError::CredentialNotFound);
+
+        // Priming the cache via reload loads the persisted service token cleanly.
+        fresh.reload(lane).unwrap();
+        let grant = fresh.authenticate_cached_service_token(&token, 200).unwrap();
+        assert_eq!(grant.principal_id, "svc-cache");
+        assert_eq!(grant.credential_id, cred.id);
+        assert_eq!(grant.ceiling, set(&[DaemonPermission::DaemonRead]));
+
+        // Expiry and revocation are enforced strictly from cache.
+        assert_eq!(fresh.authenticate_cached_service_token(&token, 500).unwrap_err(), AccessError::CredentialExpired);
+        fresh.revoke_credential(lane, &cred.id).unwrap();
+        assert_eq!(fresh.authenticate_cached_service_token(&token, 200).unwrap_err(), AccessError::CredentialRevoked);
+    }
 }
