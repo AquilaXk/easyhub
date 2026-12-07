@@ -1,0 +1,50 @@
+# Self-hosted EasyHub daemon compose example.
+#
+# Local loopback-only default:
+#   docker compose -f docker/docker-compose.example.yml up -d
+#
+# Exposing beyond loopback (for example behind a reverse proxy or tunnel):
+#   1. Set EASYHUB_BIND_HOST=0.0.0.0
+#   2. Provide a high-entropy EASYHUB_AUTH_TOKEN (>= 32 chars) via environment or Docker secret
+#      (the container fails closed on startup if a non-loopback bind lacks a valid token).
+#   3. Keep host port publishing bound to 127.0.0.1 unless TLS termination is configured.
+
+services:
+  easyhubd:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: easyhub-daemon:local
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Loopback by default. Changing to 0.0.0.0 requires EASYHUB_AUTH_TOKEN (>= 32 chars).
+      EASYHUB_BIND_HOST: "${EASYHUB_BIND_HOST:-127.0.0.1}"
+      EASYHUB_AUTH_TOKEN: "${EASYHUB_AUTH_TOKEN:-}"
+      EASYHUB_DATA_DIR: /var/lib/easyhub/data
+      EASYHUB_RUNTIME_DIR: /var/lib/easyhub/runtime
+      EASYHUB_WEB_UI_DIR: /srv/easyhub/web
+    ports:
+      # Publish only on host loopback by default; place TLS reverse proxy or tunnel in front.
+      - "127.0.0.1:${EASYHUB_PORT:-8787}:8787"
+    volumes:
+      - easyhub_data:/var/lib/easyhub/data
+      # Optional: mount prebuilt static Web UI bundle read-only:
+      # - ./web-dist:/srv/easyhub/web:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /var/lib/easyhub/runtime:rw,noexec,nosuid,size=16m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/easyhubd", "ctl", "status", "--json"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  easyhub_data:

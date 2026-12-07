@@ -1,0 +1,17 @@
+{
+  "name": "@easyhub/workflows",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Clean-room durable subject-keyed workflow state machine engine with bounded IR, YAML/JSON parser, 3-color cycle validator, and safe expression evaluator.",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p ."
+  }
+}

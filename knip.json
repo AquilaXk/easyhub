@@ -31,6 +31,14 @@
         "src/**/*.ts"
       ]
     },
+    "packages/workflows": {
+      "entry": [
+        "src/index.ts"
+      ],
+      "project": [
+        "src/**/*.ts"
+      ]
+    },
     "packages/protocol-client": {
       "entry": [
         "src/index.ts",

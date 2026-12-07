@@ -1,0 +1,405 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  deserializeSnapshot,
+  evaluateExpr,
+  evaluateExprAst,
+  MAX_DURATION_MS,
+  MAX_EVAL_STEPS,
+  MAX_EXPR_BYTES,
+  MAX_EXPR_DEPTH,
+  MAX_EXPR_TOKENS,
+  MAX_STATES,
+  MAX_STEP_LOOPS,
+  MAX_TEMPLATE_OUTPUT_BYTES,
+  MAX_TRANSITIONS_PER_STATE,
+  MAX_TRANSITIONS_PER_TICK,
+  MAX_YAML_BYTES,
+  parseExpr,
+  parseWorkflow,
+  parseWorkflowJson,
+  parseWorkflowYaml,
+  renderTemplate,
+  serializeSnapshot,
+  validateWorkflow,
+  workflow,
+  WorkflowEngine,
+  WorkflowError,
+  type ExprNode,
+} from '../src/index.js';
+
+function assertWorkflowError(fn: () => unknown, expectedCode: WorkflowError['code']): void {
+  assert.throws(fn, (err: unknown) => {
+    assert.ok(err instanceof WorkflowError, `Expected WorkflowError, got ${String(err)}`);
+    assert.equal(err.code, expectedCode, `Expected code ${expectedCode}, got ${err.code}: ${err.message}`);
+    return true;
+  });
+}
+
+async function assertWorkflowRejects(fn: () => Promise<unknown>, expectedCode: WorkflowError['code']): Promise<void> {
+  await assert.rejects(fn, (err: unknown) => {
+    assert.ok(err instanceof WorkflowError, `Expected WorkflowError, got ${String(err)}`);
+    assert.equal(err.code, expectedCode, `Expected code ${expectedCode}, got ${err.code}: ${err.message}`);
+    return true;
+  });
+}
+
+test('TS DSL, declarative YAML, and JSON produce validated equivalent workflows', () => {
+  const fromDsl = workflow('review-pipeline')
+    .action('prepare', {
+      action: 'fetch_diff',
+      params: { repo: '{{ ctx.repo }}' },
+      assign: { summary: 'result.summary', retries: '0' },
+      transitions: [{ target: 'await_approval' }],
+    })
+    .waitEvent('await_approval', {
+      event: 'approval',
+      timeoutMs: 60_000,
+      timeoutTarget: 'timed_out',
+      transitions: [
+        { target: 'merge', when: 'event.payload.approved == true' },
+        { target: 'rejected', when: 'event.payload.approved == false' },
+      ],
+    })
+    .delay('merge', { durationMs: 5_000, target: 'done' })
+    .terminal('done', 'completed')
+    .terminal('rejected', 'cancelled')
+    .terminal('timed_out', 'failed')
+    .build();
+
+  const yamlSource = `
+# Review pipeline workflow
+version: 1
+id: review-pipeline
+initial: prepare
+states:
+  prepare:
+    kind: action
+    action: fetch_diff
+    params:
+      repo: "{{ ctx.repo }}"
+    assign:
+      summary: "result.summary"
+      retries: "0"
+    transitions:
+      - target: await_approval
+  await_approval:
+    kind: wait_event
+    event: approval
+    timeoutMs: 60000
+    timeoutTarget: timed_out
+    transitions:
+      - target: merge
+        when: "event.payload.approved == true"
+      - target: rejected
+        when: "event.payload.approved == false"
+  merge:
+    kind: delay
+    durationMs: 5000
+    target: done
+  done:
+    kind: terminal
+    outcome: completed
+  rejected:
+    kind: terminal
+    outcome: cancelled
+  timed_out:
+    kind: terminal
+    outcome: failed
+`;
+
+  const fromYaml = parseWorkflowYaml(yamlSource);
+  const fromJson = parseWorkflowJson(JSON.stringify(fromDsl));
+  const fromAuto = parseWorkflow(yamlSource);
+
+  assert.equal(fromYaml.id, fromDsl.id);
+  assert.equal(fromYaml.initial, fromDsl.initial);
+  assert.deepEqual(Object.keys(fromYaml.states).sort(), Object.keys(fromDsl.states).sort());
+  assert.equal(fromJson.id, fromDsl.id);
+  assert.equal(fromAuto.id, fromDsl.id);
+});
+
+test('3-color DFS enforces bounded cycles and catches unbounded shortcut cycles', () => {
+  // Valid bounded retry cycle.
+  const bounded = workflow('bounded-retry')
+    .branch('retry_gate', {
+      maxLoops: 3,
+      transitions: [
+        { target: 'done', when: 'ctx.ok == true' },
+        { target: 'retry_gate', assign: { tries: 'ctx.tries + 1' } },
+      ],
+    })
+    .terminal('done', 'completed')
+    .build();
+  assert.equal(bounded.id, 'bounded-retry');
+
+  // Unbounded self-loop rejected.
+  assertWorkflowError(() => {
+    workflow('unbounded-self')
+      .branch('spin', { transitions: [{ target: 'spin' }] })
+      .build();
+  }, 'UNBOUNDED_CYCLE');
+
+  // Tricky multi-cycle graph: A -> B(maxLoops: 2) -> C -> A is bounded,
+  // but shortcut A -> C creates an unbounded A -> C -> A cycle!
+  assertWorkflowError(() => {
+    workflow('shortcut-cycle')
+      .branch('A', {
+        transitions: [
+          { target: 'B', when: 'ctx.flag == true' },
+          { target: 'C' },
+        ],
+      })
+      .branch('B', { maxLoops: 2, transitions: [{ target: 'C' }] })
+      .branch('C', { transitions: [{ target: 'A' }] })
+      .build();
+  }, 'UNBOUNDED_CYCLE');
+
+  // maxLoops < 1 or > MAX_STEP_LOOPS rejected.
+  assertWorkflowError(() => {
+    workflow('zero-loops')
+      .branch('loop', { maxLoops: 0, transitions: [{ target: 'loop' }] })
+      .build();
+  }, 'VALIDATION_ERROR');
+
+  assertWorkflowError(() => {
+    workflow('too-many-loops')
+      .branch('loop', { maxLoops: MAX_STEP_LOOPS + 1, transitions: [{ target: 'loop' }] })
+      .build();
+  }, 'VALIDATION_ERROR');
+});
+
+test('expression evaluator defeats Billion Laughs shared DAG via MAX_EVAL_STEPS', () => {
+  // Build a shared-node DAG of depth 25 (26 unique objects, 2^25 = 33.5M virtual nodes).
+  let node: ExprNode = { kind: 'literal', value: 1 };
+  for (let i = 0; i < 25; i += 1) {
+    node = { kind: 'binary', op: '+', left: node, right: node };
+  }
+
+  const started = Date.now();
+  assertWorkflowError(() => evaluateExprAst(node, {}), 'LIMIT_EXCEEDED');
+  const elapsedMs = Date.now() - started;
+  assert.ok(elapsedMs < 500, `Billion Laughs DAG halted slowly (${elapsedMs} ms)`);
+  assert.equal(MAX_EVAL_STEPS, 1_000);
+});
+
+test('YAML anchors/aliases bomb is rejected fail-closed', () => {
+  const billionLaughsYaml = `
+version: 1
+id: bomb
+initial: done
+states:
+  done:
+    kind: terminal
+    outcome: completed
+    a: &a ["lol", "lol", "lol", "lol"]
+    b: &b [*a, *a, *a, *a]
+`;
+  assertWorkflowError(() => parseWorkflowYaml(billionLaughsYaml), 'PARSE_ERROR');
+});
+
+test('prototype pollution is blocked across expressions, JSON, YAML, and snapshots', () => {
+  const scope = { ctx: { name: 'safe', items: ['a', 'b'] } };
+
+  // Inherited Object.prototype methods return undefined (Object.hasOwn enforced).
+  assert.equal(evaluateExpr('ctx.toString', scope), undefined);
+  assert.equal(evaluateExpr('ctx.valueOf', scope), undefined);
+
+  // Direct and dynamic forbidden keys fail closed.
+  assertWorkflowError(() => parseExpr('ctx.__proto__'), 'PROTOTYPE_POLLUTION');
+  assertWorkflowError(() => parseExpr('ctx.constructor'), 'PROTOTYPE_POLLUTION');
+  assertWorkflowError(() => parseExpr('ctx.prototype'), 'PROTOTYPE_POLLUTION');
+  assertWorkflowError(() => evaluateExpr('ctx["__proto__"]', scope), 'PROTOTYPE_POLLUTION');
+  assertWorkflowError(() => evaluateExpr('ctx["constructor"]', scope), 'PROTOTYPE_POLLUTION');
+  assertWorkflowError(() => evaluateExpr('ctx["proto" + "type"]', scope), 'PROTOTYPE_POLLUTION');
+
+  // JSON with __proto__ fails closed and never pollutes Object.prototype.
+  const hostileJson =
+    '{"version":1,"id":"p","initial":"done","states":{"done":{"kind":"terminal","outcome":"completed"}},"__proto__":{"polluted":true}}';
+  assertWorkflowError(() => parseWorkflowJson(hostileJson), 'PROTOTYPE_POLLUTION');
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+  // YAML with __proto__ fails closed.
+  const hostileYaml = `
+version: 1
+id: p
+initial: done
+states:
+  done:
+    kind: terminal
+    outcome: completed
+  __proto__:
+    kind: terminal
+    outcome: completed
+`;
+  assertWorkflowError(() => parseWorkflowYaml(hostileYaml), 'PROTOTYPE_POLLUTION');
+
+  // Snapshot with __proto__ fails closed.
+  const hostileSnapshot =
+    '{"schemaVersion":1,"instances":[{"subjectKey":"s1","workflowId":"w","workflowVersion":1,"currentState":"done","status":"completed","context":{"__proto__":{"x":1}},"loopCounts":{},"wakeAtMs":null,"waitingForEvent":null,"error":null,"createdAtMs":0,"updatedAtMs":0,"history":[]}]}';
+  assertWorkflowError(() => deserializeSnapshot(hostileSnapshot), 'PROTOTYPE_POLLUTION');
+});
+
+test('enforces byte, token, depth, state, transition, duration, and template output limits', () => {
+  // MAX_EXPR_BYTES
+  assertWorkflowError(() => parseExpr(`"${'a'.repeat(MAX_EXPR_BYTES + 1)}"`), 'LIMIT_EXCEEDED');
+
+  // MAX_EXPR_TOKENS (each "1 + " is 2 tokens; 260 repetitions = 521 tokens > 512)
+  const manyTokens = Array.from({ length: 260 }, () => '1').join(' + ');
+  assertWorkflowError(() => parseExpr(manyTokens), 'LIMIT_EXCEEDED');
+  assert.equal(MAX_EXPR_TOKENS, 512);
+
+  // MAX_EXPR_DEPTH
+  const tooDeep = '('.repeat(MAX_EXPR_DEPTH + 2) + '1' + ')'.repeat(MAX_EXPR_DEPTH + 2);
+  assertWorkflowError(() => parseExpr(tooDeep), 'LIMIT_EXCEEDED');
+
+  // MAX_TEMPLATE_OUTPUT_BYTES (64 KiB)
+  const bigStr = 'x'.repeat(20_000);
+  assertWorkflowError(
+    () => renderTemplate('{{ a }}{{ a }}{{ a }}{{ a }}', { a: bigStr }),
+    'LIMIT_EXCEEDED'
+  );
+  assert.equal(MAX_TEMPLATE_OUTPUT_BYTES, 64 * 1024);
+
+  // MAX_YAML_BYTES (256 KiB)
+  assertWorkflowError(() => parseWorkflowYaml('a'.repeat(MAX_YAML_BYTES + 1)), 'LIMIT_EXCEEDED');
+
+  // MAX_STATES (128)
+  const tooManyStates: Record<string, { kind: 'terminal'; id: string; outcome: 'completed' }> = {};
+  for (let i = 0; i <= MAX_STATES; i += 1) {
+    const id = `s${i}`;
+    tooManyStates[id] = { kind: 'terminal', id, outcome: 'completed' };
+  }
+  assertWorkflowError(
+    () => validateWorkflow({ version: 1, id: 'many', initial: 's0', states: tooManyStates }),
+    'LIMIT_EXCEEDED'
+  );
+
+  // MAX_TRANSITIONS_PER_STATE (32)
+  const tooManyTransitions = Array.from({ length: MAX_TRANSITIONS_PER_STATE + 1 }, () => ({ target: 'done' }));
+  assertWorkflowError(() => {
+    workflow('fanout')
+      .branch('start', { transitions: tooManyTransitions })
+      .terminal('done', 'completed')
+      .build();
+  }, 'LIMIT_EXCEEDED');
+
+  // MAX_DURATION_MS (365 days)
+  assertWorkflowError(() => {
+    workflow('too-long')
+      .delay('wait', { durationMs: MAX_DURATION_MS + 1, target: 'done' })
+      .terminal('done', 'completed')
+      .build();
+  }, 'LIMIT_EXCEEDED');
+});
+
+test('durable engine executes subject-keyed workflows and survives snapshot serialization/restoration', async () => {
+  const ir = workflow('deploy-flow')
+    .action('build', {
+      action: 'run_build',
+      params: { tag: 'release-{{ ctx.version }}' },
+      assign: { artifact: 'result.artifact' },
+      transitions: [{ target: 'await_signoff' }],
+    })
+    .waitEvent('await_signoff', {
+      event: 'signoff',
+      timeoutMs: 30_000,
+      timeoutTarget: 'expired',
+      transitions: [
+        {
+          target: 'cooldown',
+          when: 'event.payload.ok == true',
+          assign: { approver: 'event.payload.by' },
+        },
+      ],
+    })
+    .delay('cooldown', { durationMs: 10_000, target: 'done' })
+    .terminal('done', 'completed')
+    .terminal('expired', 'failed')
+    .build();
+
+  const calls: Array<{ subject: string; tag: unknown }> = [];
+  const handler = ({ subjectKey, params }: { subjectKey: string; params: Readonly<Record<string, unknown>> }) => {
+    calls.push({ subject: subjectKey, tag: params.tag });
+    return { artifact: `pkg-${String(params.tag)}.tgz` };
+  };
+
+  const engine = new WorkflowEngine({ workflows: [ir], actionHandler: handler });
+
+  const s1 = await engine.start('deploy-flow', 'release:1', { version: '1.0' }, 1_000);
+  const s2 = await engine.start('deploy-flow', 'release:2', { version: '2.0' }, 1_000);
+
+  assert.equal(s1.status, 'waiting_event');
+  assert.equal(s1.waitingForEvent, 'signoff');
+  assert.equal(s1.context.artifact, 'pkg-release-1.0.tgz');
+  assert.equal(s2.status, 'waiting_event');
+  assert.deepEqual(calls, [
+    { subject: 'release:1', tag: 'release-1.0' },
+    { subject: 'release:2', tag: 'release-2.0' },
+  ]);
+
+  // Serialize entire engine state and restore into a brand-new WorkflowEngine instance.
+  const serialized = serializeSnapshot(engine.exportSnapshot());
+  const restored = WorkflowEngine.restore(deserializeSnapshot(serialized), {
+    workflows: [ir],
+    actionHandler: handler,
+  });
+
+  // release:1 receives approval -> enters 10s delay -> completes on tick.
+  const afterEvent = await restored.sendEvent(
+    'release:1',
+    { name: 'signoff', payload: { ok: true, by: 'qa' } },
+    5_000
+  );
+  assert.equal(afterEvent.status, 'waiting_delay');
+  assert.equal(afterEvent.wakeAtMs, 15_000);
+  assert.equal(afterEvent.context.approver, 'qa');
+
+  const beforeWake = await restored.tick('release:1', 14_999);
+  assert.equal(beforeWake.status, 'waiting_delay');
+
+  const completed = await restored.tick('release:1', 15_000);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.currentState, 'done');
+
+  // release:2 times out at 31_000 ms (1_000 + 30_000).
+  const timedOut = await restored.tick('release:2', 31_000);
+  assert.equal(timedOut.status, 'failed');
+  assert.equal(timedOut.currentState, 'expired');
+});
+
+test('runtime enforces per-state maxLoops and MAX_TRANSITIONS_PER_TICK fail-closed', async () => {
+  // Exceeding maxLoops fails closed.
+  const loopExceedIr = workflow('loop-exceed')
+    .branch('step', {
+      maxLoops: 3,
+      transitions: [
+        { target: 'done', when: 'ctx.n >= 10' },
+        { target: 'step', assign: { n: 'ctx.n + 1' } },
+      ],
+    })
+    .terminal('done', 'completed')
+    .build();
+
+  const engine1 = new WorkflowEngine({ workflows: [loopExceedIr] });
+  await assertWorkflowRejects(() => engine1.start('loop-exceed', 'sub:loop', { n: 0 }, 100), 'LIMIT_EXCEEDED');
+  assert.equal(engine1.getInstance('sub:loop')?.status, 'failed');
+
+  // Valid bounded cycle with maxLoops=80 still halts at MAX_TRANSITIONS_PER_TICK (64).
+  const tickCapIr = workflow('tick-cap')
+    .branch('hop', {
+      maxLoops: 80,
+      transitions: [
+        { target: 'done', when: 'ctx.n >= 75' },
+        { target: 'hop', assign: { n: 'ctx.n + 1' } },
+      ],
+    })
+    .terminal('done', 'completed')
+    .build();
+
+  assert.equal(MAX_TRANSITIONS_PER_TICK, 64);
+  const engine2 = new WorkflowEngine({ workflows: [tickCapIr] });
+  await assertWorkflowRejects(() => engine2.start('tick-cap', 'sub:tick', { n: 0 }, 100), 'LIMIT_EXCEEDED');
+  assert.equal(engine2.getInstance('sub:tick')?.status, 'failed');
+});

@@ -108,6 +108,7 @@ pub mod signals;
 mod ssh_origin_tests;
 pub mod stale_temps;
 pub mod startup;
+pub mod static_web_ui;
 pub mod statusline_port;
 pub mod stop_watch;
 pub mod sweep_store;
@@ -115,6 +116,7 @@ pub mod system_proxy_claim;
 pub mod takeover_port;
 pub mod telemetry;
 pub mod terminal_folder_release;
+pub mod tunnel;
 pub mod update_installer;
 pub mod verdict;
 #[cfg(test)]
