@@ -407,7 +407,8 @@ Statement of changes (Apache-2.0 section 4(b)): translated from TypeScript to a
 regex-free single-pass Rust byte state machine with fail-closed bounds
 (`MAX_KITTY_STACK_DEPTH`, `MAX_PENDING_BYTES`, `MAX_RESPONSES_PER_FEED`,
 `MAX_FEED_BYTES`), O(1) Kitty stack pop handling, lone trailing ESC retention across
-chunk boundaries, 5-bit Kitty flag masking, Kitty `CSI = flags;mode u` modes 2/3,
+chunk boundaries, RIS (`ESC c`) full-reset handling, strict zero-param `CSI ? u`
+query validation, 5-bit Kitty flag masking, Kitty `CSI = flags;mode u` modes 2/3,
 and spec-compliant `CSI > u` default `0`. No Paseo source file is distributed.
 
 ## BSD-3-Clause, BSD-2-Clause, ISC and Unicode-3.0 works

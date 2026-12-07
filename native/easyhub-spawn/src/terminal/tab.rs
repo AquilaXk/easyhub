@@ -26,10 +26,10 @@ pub(super) struct TabState {
 }
 
 impl TabState {
-    /// Returns the synthesized input-mode preamble only when the replay buffer has wrapped and earlier
-    /// mode sequences may have been trimmed away.
+    /// Returns the synthesized input-mode preamble only when the tab is still running and the replay
+    /// buffer has wrapped so earlier mode sequences may have been trimmed away.
     pub(super) fn trimmed_input_mode_preamble(&self) -> Option<String> {
-        if !self.buffer.trimmed() {
+        if self.exited || !self.buffer.trimmed() {
             return None;
         }
         let preamble = self.input_mode.preamble();
@@ -392,5 +392,48 @@ impl OutputFilter for TabFilter {
 
     fn admitted(&mut self) -> bool {
         self.admitted_with(None, Tab::dispatch_flush)
+    }
+}
+
+#[cfg(test)]
+mod input_mode_preamble_tests {
+    use super::*;
+
+    fn state_with_limit(limit: usize) -> TabState {
+        TabState {
+            buffer: ReplayBuffer::new(limit, 0),
+            input_mode: TerminalInputModeTracker::new(),
+            scanner: None,
+            decoder: Utf8Decoder::default(),
+            activity: ActivityTracker::new(false),
+            exited: false,
+            paused_by: BTreeSet::new(),
+            size: (80, 24),
+            emitted: 0,
+            order: None,
+            held_gen: 0,
+            held_timer: None,
+            flushing: false,
+        }
+    }
+
+    #[test]
+    fn trimmed_input_mode_preamble_only_emits_when_running_and_buffer_wrapped() {
+        let mut state = state_with_limit(32);
+        let setup = "\x1b[>3u\x1b[?2004h";
+        state.input_mode.feed(setup);
+        state.buffer.append(setup);
+        assert!(!state.buffer.trimmed());
+        assert_eq!(state.trimmed_input_mode_preamble(), None, "untrimmed buffer already retains mode sequences");
+
+        let filler = "x".repeat(64);
+        state.input_mode.feed(&filler);
+        state.buffer.append(&filler);
+        assert!(state.buffer.trimmed());
+        assert_eq!(state.trimmed_input_mode_preamble().as_deref(), Some("\x1b[=3;1u\x1b[?2004h"));
+
+        // Exited tab must not emit stale input-mode preamble.
+        state.exited = true;
+        assert_eq!(state.trimmed_input_mode_preamble(), None);
     }
 }

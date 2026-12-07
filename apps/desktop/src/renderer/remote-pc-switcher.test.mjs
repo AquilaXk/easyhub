@@ -500,3 +500,21 @@ test('main window: SSH servers join the PC menu with an "SSH · " detail; an ope
   );
   assert.equal(takeConnectionDialogRequest(), 'ssh');
 });
+
+test('pinPcTransport persists transportPinned case-insensitively, survives rememberPc, and ignores invalid ids', async (t) => {
+  installTestDom(t, { rootId: 'root', expose: ['localStorage'] });
+  const { isPcTransportPinned, pinPcTransport, readSavedPcs, rememberPc } = await import('./remote-saved-pcs.ts');
+  const id = 'a1b2c3d4-e5f6-4789-abcd-ef0123456789';
+  assert.equal(isPcTransportPinned(id), false);
+
+  pinPcTransport('not-a-valid-route-id');
+  assert.deepEqual(readSavedPcs(), []);
+
+  pinPcTransport(id.toUpperCase());
+  assert.equal(isPcTransportPinned(id), true);
+  assert.equal(isPcTransportPinned(id.toUpperCase()), true);
+
+  const refreshed = rememberPc(readSavedPcs(), { deviceId: id, name: 'Work PC', lastConnectedAt: 42 });
+  assert.equal(refreshed[0].name, 'Work PC');
+  assert.equal(refreshed[0].transportPinned, true);
+});

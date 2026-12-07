@@ -503,6 +503,32 @@ test('control, legacy receive, and sealed box length bounds fail closed before d
     () => legacySession.server.decryptJson(new Uint8Array(RELAY_E2EE_LEGACY_MAX_BOX_BYTES + 1)),
     /exceeds/
   );
+  // Transport text/object box also fails closed before base64 decoding when ciphertext exceeds transport bound.
+  const oversizeTransportB64 = 'A'.repeat(Math.ceil(((1024 * 1024 + 16) * 4) / 3) + 4);
+  await assert.rejects(
+    () =>
+      server.decryptJson({
+        type: 'e2ee-box',
+        version: 1,
+        sequence: 1,
+        nonce: 'AAAAAAAAAAAAAAAA',
+        ciphertext: oversizeTransportB64,
+      }),
+    /exceeds/
+  );
+  await assert.rejects(
+    () =>
+      server.decryptJson(
+        JSON.stringify({
+          type: 'e2ee-box',
+          version: 1,
+          sequence: 1,
+          nonce: 'AAAAAAAAAAAAAAAA',
+          ciphertext: oversizeTransportB64,
+        })
+      ),
+    /exceeds/
+  );
 
   const identity = await generateRelayE2EEServerIdentity();
   const claimPair = await generateRelayClaimKeyPair();

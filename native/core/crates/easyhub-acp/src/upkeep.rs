@@ -630,8 +630,8 @@ impl Agents {
         }
     }
 
-    /// The CLI and what its version run printed: the preset's command on `PATH`, else the first of its other places it is in.
-    async fn locate(&self, preset: &AgentPreset, installed_at: &[crate::preset::Location], cwd: &AbsPath) -> Result<Located, Fault> {
+    /// Candidate binary paths for a CLI preset: the bare command on `PATH`, followed by any configured `installed_at` locations.
+    fn candidate_programs(&self, preset: &AgentPreset, installed_at: &[crate::preset::Location]) -> Vec<String> {
         let installed = installed_at.iter().filter_map(|location| match &location.env {
             Some(env) => {
                 let folder = (self.parts.env)(env).filter(|folder| !folder.is_empty())?;
@@ -639,8 +639,13 @@ impl Agents {
             }
             None => Some(location.path.clone()),
         });
+        std::iter::once(preset.command.clone()).chain(installed).collect()
+    }
+
+    /// The CLI and what its version run printed: the preset's command on `PATH`, else the first of its other places it is in.
+    async fn locate(&self, preset: &AgentPreset, installed_at: &[crate::preset::Location], cwd: &AbsPath) -> Result<Located, Fault> {
         let restrict_probe = preset_restricts_usage_children(preset);
-        for program in std::iter::once(preset.command.clone()).chain(installed) {
+        for program in self.candidate_programs(preset, installed_at) {
             if !restrict_probe {
                 let launch = Launch {
                     program: program.clone(),
@@ -825,11 +830,39 @@ impl Agents {
         }
     }
 
+    /// Probes a resolved CLI binary via ACP `initialize` + `session/new` within `PROBE_LIMIT`.
+    async fn probe_cli_program(&self, preset: &AgentPreset, program: &Program, cwd: &AbsPath) -> Result<Probe, Fault> {
+        let (connection, _incoming) = Connection::start(self.parts.processes.clone(), launch(preset, program, cwd.clone())).await?;
+        let opened = tokio::select! {
+            biased;
+            () = easyhub_rt::time::sleep(PROBE_LIMIT) => Err(Fault::Start(format!("it did not open a session within {} s", PROBE_LIMIT.as_secs()))),
+            opened = open_probe(&connection, cwd, None) => opened,
+        };
+        connection.kill();
+        opened
+    }
+
     /// A CLI prints its version, and one too old is never started in ACP mode. Whether the user is signed in shows only
     /// when a session is opened, which the agent is asked to forget again.
     async fn check_cli(&self, preset: &AgentPreset, plan: Plan, check: u64, cwd: &AbsPath) -> Readiness {
-        let (program, version) = if preset.version_args.is_empty() {
-            (Program::at(preset.command.clone()), None)
+        let (opened, version) = if preset.version_args.is_empty() {
+            let installed_at = match &preset.distribution {
+                Distribution::Cli { installed_at, .. } => installed_at.as_slice(),
+                Distribution::Registry { .. } => &[],
+            };
+            let mut result = Err(Fault::NotFound);
+            for candidate in self.candidate_programs(preset, installed_at) {
+                let program = Program::at(candidate);
+                match self.probe_cli_program(preset, &program, cwd).await {
+                    Err(Fault::NotFound) => continue,
+                    other => {
+                        self.found_program(preset, program);
+                        result = other;
+                        break;
+                    }
+                }
+            }
+            (result, None)
         } else {
             let located = match self.examine_cli(preset, plan, check, cwd).await {
                 Ok(located) => located,
@@ -851,25 +884,11 @@ impl Agents {
             if found < preset.minimum_version {
                 return Readiness::VersionTooOld { version };
             }
-            (program, Some(version))
+            // In the bound the registry agent's probe has: an ACP mode that never answers fails the check, which a check again retries.
+            (self.probe_cli_program(preset, &program, cwd).await, Some(version))
         };
-        // In the bound the registry agent's probe has: an ACP mode that never answers fails the check, which a check again retries.
-        let opened = async {
-            let (connection, _incoming) = Connection::start(self.parts.processes.clone(), launch(preset, &program, cwd.clone())).await?;
-            let opened = tokio::select! {
-                biased;
-                () = easyhub_rt::time::sleep(PROBE_LIMIT) => Err(Fault::Start(format!("it did not open a session within {} s", PROBE_LIMIT.as_secs()))),
-                opened = open_probe(&connection, cwd, None) => opened,
-            };
-            connection.kill();
-            opened
-        }
-        .await;
         match opened {
             Ok(Probe::Opened { capabilities, answer }) => {
-                if version.is_none() {
-                    self.found_program(preset, program);
-                }
                 let resolved_version = version.unwrap_or_else(|| {
                     capabilities
                         .pointer("/agentInfo/version")
@@ -930,7 +949,12 @@ impl Agents {
     /// `None` once each is ready with a model it runs or does not run on this system. A check of them under way is
     /// never waited on.
     pub(crate) fn earlier_step_outstanding(&self, slots: &HashMap<String, Slot>, preset: &AgentPreset) -> Option<String> {
-        let earlier = self.parts.presets.iter().take_while(|earlier| earlier.id != preset.id).filter(|earlier| earlier.label == preset.label);
+        let earlier = self
+            .parts
+            .presets
+            .iter()
+            .take_while(|earlier| earlier.id != preset.id)
+            .filter(|earlier| earlier.label == preset.label && earlier.tool_prefix == preset.tool_prefix);
         for (at, step) in earlier.enumerate() {
             let found = slots.get(&step.id).and_then(|slot| slot.readiness.clone()).unwrap_or(Readiness::Checking);
             if !step_done(step, &found) {
@@ -1822,6 +1846,8 @@ mod tests {
         /// A program name that simulates a launcher requiring a child process: any spawn of this
         /// program with `no_child_processes = true` exits non-zero as if blocked by `ActiveProcessLimit = 1`.
         launcher_program: Option<String>,
+        /// When set, any spawn of another program returns `ProcessError::ProgramNotFound`.
+        only_program: Option<String>,
         spawns: Mutex<Vec<RecordedSpawn>>,
         events: Mutex<HashMap<String, mpsc::UnboundedReceiver<ProcessEvent>>>,
         senders: Mutex<HashMap<String, mpsc::UnboundedSender<ProcessEvent>>>,
@@ -1839,6 +1865,11 @@ mod tests {
                 env_remove: request.env.remove,
                 no_child_processes: request.no_child_processes,
             });
+            if let Some(expected) = &self.only_program
+                && program != *expected
+            {
+                return Err(ProcessError::ProgramNotFound { program });
+            }
             let (tx, rx) = mpsc::unbounded_channel();
             if self.version_hangs && args.iter().any(|arg| arg == "--version") {
                 self.senders.lock().unwrap().insert(request.handle.0.clone(), tx);
@@ -2649,5 +2680,62 @@ mod tests {
             assert_eq!(spawn.args, expected_usage_args, "{spawn:?}");
             assert!(spawn.no_child_processes, "{spawn:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn custom_cli_with_empty_version_args_falls_back_to_installed_at_and_never_waits_on_label_collision() {
+        let _ = easyhub_rt::testing::tokens();
+        let existing = crate::preset::builtin();
+        let custom_json = json!({
+            "acp": {
+                "customAgents": [{
+                    "id": "my-acp",
+                    "label": "Antigravity",
+                    "command": ["my-acp", "acp"]
+                }]
+            }
+        });
+        let mut custom = crate::preset::load_custom_presets(&custom_json, &existing);
+        assert_eq!(custom.len(), 1);
+        let mut custom_preset = custom.pop().unwrap();
+        assert!(custom_preset.version_args.is_empty());
+        let expected_bin = Path::new("/custom-home").join(".local/bin/my-acp").to_string_lossy().into_owned();
+        if let Distribution::Cli { installed_at, .. } = &mut custom_preset.distribution {
+            *installed_at = vec![crate::preset::Location { env: Some("HOME".into()), path: ".local/bin/my-acp".into() }];
+        }
+
+        let mut presets = existing;
+        presets.push(custom_preset.clone());
+        let processes = Arc::new(AgyProbeProcesses { only_program: Some(expected_bin.clone()), ..AgyProbeProcesses::default() });
+        let cwd = std::env::temp_dir();
+        let agents = Agents::new(AgentsParts {
+            refusals: Arc::new(NoRefusals),
+            presets,
+            processes: processes.clone(),
+            files: Arc::new(NoFiles),
+            fit: crate::mcp::in_process_fit(),
+            enabled: Arc::new(|| true),
+            changed: Arc::new(|| {}),
+            probe_cwd: cwd.clone(),
+            definitions: cwd.clone(),
+            data_dir: cwd,
+            env: Arc::new(|name| (name == "HOME").then(|| "/custom-home".to_owned())),
+            mcp_bridge: None,
+            registry: None,
+        });
+
+        // Antigravity is unchecked/not ready, yet the custom preset with colliding label "Antigravity" must NOT wait on it.
+        assert_eq!(agents.earlier_step_outstanding(&lock(&agents.slots), &custom_preset), None);
+
+        let mut done = agents.share_check(&mut lock(&agents.slots), &custom_preset, Plan::Look);
+        let _ = done.wait_for(|done| *done).await;
+        assert_eq!(
+            lock(&agents.slots).get(&custom_preset.id).and_then(|slot| slot.readiness.clone()),
+            Some(Readiness::Ready { version: "0.0.0".into(), models: Models::default() })
+        );
+        assert_eq!(lock(&agents.slots).get(&custom_preset.id).and_then(|slot| slot.program.clone()), Some(Program::at(&expected_bin)));
+        let spawns = processes.spawns.lock().unwrap().clone();
+        let attempted: Vec<&str> = spawns.iter().map(|s| s.program.as_str()).collect();
+        assert_eq!(attempted, ["my-acp", expected_bin.as_str()]);
     }
 }

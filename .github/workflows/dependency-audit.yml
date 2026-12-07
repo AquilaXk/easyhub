@@ -24,6 +24,9 @@ on:
       - apps/relay/package-lock.json
       - apps/mobile/package.json
       - apps/mobile/package-lock.json
+      - packages/protocol-client/package.json
+      - packages/protocol-client/package-lock.json
+      - "**/package-lock.json"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - native/core/vendor/audit-bases.lock
@@ -39,6 +42,9 @@ on:
       - apps/relay/package-lock.json
       - apps/mobile/package.json
       - apps/mobile/package-lock.json
+      - packages/protocol-client/package.json
+      - packages/protocol-client/package-lock.json
+      - "**/package-lock.json"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - native/core/vendor/audit-bases.lock
@@ -85,12 +91,18 @@ jobs:
           LOCKFILE_LINT_VERSION: "5.1.1"
         run: |
           status=0
-          for lock in package-lock.json apps/desktop/package-lock.json apps/relay/package-lock.json apps/mobile/package-lock.json; do
+          checked=0
+          while IFS= read -r lock; do
+            checked=$((checked + 1))
             echo "::group::lockfile-lint ${lock}"
             npx --yes "lockfile-lint@${LOCKFILE_LINT_VERSION}" --path "$lock" --type npm --allowed-hosts npm --validate-https --validate-integrity \
               || { echo "::error file=${lock}::lockfile-lint failed for ${lock}"; status=1; }
             echo "::endgroup::"
-          done
+          done < <(git ls-files '*package-lock.json')
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::no tracked package-lock.json files found"
+            exit 1
+          fi
           exit "$status"
 
   # Every tracked Cargo.lock, so a new crate is audited without touching this

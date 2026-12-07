@@ -469,6 +469,17 @@ async fn own_tools_off_home(
 
 // WHY: Cap the number of slash commands/prompts retained from an agent's command announcement notification.
 const MAX_AVAILABLE_COMMANDS: usize = 1024;
+// WHY: Cap individual slash command name byte length and exclude control characters from untrusted agent output.
+const MAX_COMMAND_NAME_BYTES: usize = 256;
+
+fn sanitize_command_name(raw: &str, strip_leading_slash: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    let trimmed = if strip_leading_slash { trimmed.trim_start_matches('/') } else { trimmed };
+    if trimmed.is_empty() || trimmed.len() > MAX_COMMAND_NAME_BYTES || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
 /// Parses vendor extension command notifications (such as Kiro's `_kiro.dev/commands/available`)
 /// carrying `commands` (with optional leading `/`) and `prompts` arrays.
@@ -481,13 +492,11 @@ fn parse_extension_available_commands(params: &Value) -> Vec<String> {
             if names.len() >= MAX_AVAILABLE_COMMANDS {
                 return names;
             }
-            let Some(raw) = entry.get("name").and_then(Value::as_str) else { continue };
-            let trimmed = raw.trim().trim_start_matches('/');
-            if trimmed.is_empty() {
+            let Some(name) = entry.get("name").and_then(Value::as_str).and_then(|raw| sanitize_command_name(raw, true)) else {
                 continue;
-            }
-            if seen.insert(trimmed.to_owned()) {
-                names.push(trimmed.to_owned());
+            };
+            if seen.insert(name.clone()) {
+                names.push(name);
             }
         }
     }
@@ -1430,8 +1439,11 @@ impl AgentSession {
                 Some("usage_update") => reported = ContextUse::of(update),
                 Some("available_commands_update") => {
                     let listed = update.get("availableCommands").and_then(Value::as_array).into_iter().flatten();
-                    let names =
-                        listed.filter_map(|command| command.get("name").and_then(Value::as_str)).take(MAX_AVAILABLE_COMMANDS).map(str::to_owned).collect();
+                    let names = listed
+                        .filter_map(|command| command.get("name").and_then(Value::as_str))
+                        .filter_map(|raw| sanitize_command_name(raw, false))
+                        .take(MAX_AVAILABLE_COMMANDS)
+                        .collect();
                     self.commands.send_replace(Some(names));
                 }
                 Some("config_option_update") => {
@@ -2020,6 +2032,8 @@ mod tests {
                 { "name": "///clear", "description": "Clear" },
                 { "name": "/agent", "description": "Duplicate" },
                 { "name": "   " },
+                { "name": "/bad\x1b[31mcmd" },
+                { "name": format!("/{}", "a".repeat(MAX_COMMAND_NAME_BYTES + 1)) },
                 42
             ],
             "prompts": [

@@ -5,8 +5,9 @@
 //! Copyright Mohamed Boudra, licensed under Apache-2.0.
 //! Statement of changes: translated to a regex-free single-pass Rust byte state machine with
 //! fail-closed bounds (`MAX_KITTY_STACK_DEPTH`, `MAX_PENDING_BYTES`, `MAX_RESPONSES_PER_FEED`,
-//! `MAX_FEED_BYTES`), O(1) Kitty stack pops, chunk-boundary lone ESC retention, 5-bit Kitty flag
-//! masking, Kitty `CSI = flags;mode u` modes 2/3, and spec-compliant `CSI > u` default `0`.
+//! `MAX_FEED_BYTES`), O(1) Kitty stack pops, chunk-boundary lone ESC retention, RIS (`ESC c`)
+//! full-reset handling, strict zero-param `CSI ? u` query validation, 5-bit Kitty flag masking,
+//! Kitty `CSI = flags;mode u` modes 2/3, and spec-compliant `CSI > u` default `0`.
 
 use std::collections::VecDeque;
 
@@ -151,6 +152,7 @@ impl TerminalInputModeTracker {
 
     /// Feeds raw PTY output bytes into the tracker, bounded to `MAX_FEED_BYTES` per call.
     pub fn feed_bytes(&mut self, data: &[u8]) -> TerminalInputModeFeedResult {
+        let truncated = data.len() > MAX_FEED_BYTES;
         let slice = &data[..data.len().min(MAX_FEED_BYTES)];
         let mut changed = false;
         let mut responses = Vec::new();
@@ -166,6 +168,13 @@ impl TerminalInputModeTracker {
                     b'[' => {
                         self.param_len = 0;
                         self.parse_state = ParseState::CsiStart;
+                    }
+                    b'c' => {
+                        // RIS (Reset to Initial State) clears all tracked input modes and Kitty stack.
+                        if self.kitty_keyboard_flags != 0 || self.win32_input_mode || self.application_cursor_keys || self.bracketed_paste {
+                            changed = true;
+                        }
+                        self.reset();
                     }
                     0x1b => {
                         self.parse_state = ParseState::Escape;
@@ -236,6 +245,12 @@ impl TerminalInputModeTracker {
             }
         }
 
+        if truncated {
+            // Do not splice a byte truncated at MAX_FEED_BYTES into the start of the next chunk.
+            self.parse_state = ParseState::Ground;
+            self.param_len = 0;
+        }
+
         TerminalInputModeFeedResult { changed, responses }
     }
 
@@ -264,7 +279,7 @@ impl TerminalInputModeTracker {
             }
             CsiPrefix::Lt => {
                 let count = parse_param_u64(params, 0).unwrap_or(1).max(1);
-                if count as usize >= self.kitty_keyboard_stack.len() {
+                if count >= self.kitty_keyboard_stack.len() as u64 {
                     self.kitty_keyboard_stack.clear();
                     self.kitty_keyboard_flags = 0;
                 } else {
@@ -274,7 +289,7 @@ impl TerminalInputModeTracker {
                 }
             }
             CsiPrefix::Question => {
-                if responses.len() < MAX_RESPONSES_PER_FEED {
+                if params.is_empty() && responses.len() < MAX_RESPONSES_PER_FEED {
                     responses.push(format!("\x1b[?{}u", self.kitty_keyboard_flags));
                 }
                 return false;
@@ -430,5 +445,22 @@ mod tests {
         let storm = "\x1b[?u".repeat(MAX_RESPONSES_PER_FEED * 4);
         let r = tracker.feed(&storm);
         assert_eq!(r.responses.len(), MAX_RESPONSES_PER_FEED);
+
+        // 5. Parameterized CSI ? <n> u is NOT a valid Kitty query and produces no response.
+        assert!(tracker.feed("\x1b[?123u\x1b[?1;2u").responses.is_empty());
+
+        // 6. RIS (ESC c) resets all tracked modes and stack.
+        tracker.feed("\x1b[>5u\x1b[?9001;1;2004h");
+        assert!(tracker.feed("\x1bc").changed);
+        assert_eq!(tracker.state(), TerminalInputModeState::default());
+        assert_eq!(tracker.preamble(), "");
+
+        // 7. Truncation at MAX_FEED_BYTES resets partial parse state instead of splicing into the next chunk.
+        let mut oversized = vec![b'x'; MAX_FEED_BYTES + 10];
+        oversized[MAX_FEED_BYTES - 1] = 0x1b;
+        let _ = tracker.feed_bytes(&oversized);
+        // If partial ESC had leaked across truncation, "[?2004h" would falsely enable bracketed paste.
+        assert!(!tracker.feed("[?2004h").changed);
+        assert!(!tracker.state().bracketed_paste);
     }
 }
