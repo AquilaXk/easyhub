@@ -167,8 +167,8 @@ impl ShellSource for ConfiguredShell {
 
     /// The one resolver (`shell_name::resolve_program`) over this process's directory, PATH and
     /// environment; the caller runs it in a lane job.
-    fn resolve_default(&self) -> String {
-        crate::shell_name::resolve_program(cfg!(windows), std::env::current_dir().ok().as_deref(), std::env::var_os("PATH").as_deref(), &|name| {
+    fn resolve_default(&self, lane: &easyhub_rt::InLane<easyhub_rt::SpawnIo>) -> String {
+        crate::shell_name::resolve_program(lane, cfg!(windows), std::env::current_dir().ok().as_deref(), std::env::var_os("PATH").as_deref(), &|name| {
             std::env::var(name).ok()
         })
     }

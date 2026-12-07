@@ -10,7 +10,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
-use easyhub_rt::LaneToken;
+use easyhub_fsio::IoLane;
+use easyhub_fsio::ReadProof;
 use tokio_util::sync::CancellationToken;
 
 const PWSH: &str = "pwsh.exe";
@@ -60,9 +61,8 @@ fn candidates_on_path(command: &str, windows: bool, cwd: Option<&Path>, path: Op
 }
 
 /// `firstExistingPathFromPath`: the first existing match in `cwd` / `PATH`.
-#[allow(clippy::disallowed_methods, reason = "runs only inside the lane job of `resolve_program_current_on`")]
-fn first_on_path(command: &str, windows: bool, cwd: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
-    candidates_on_path(command, windows, cwd, path).find(|candidate| candidate.exists())
+fn first_on_path<P: ReadProof>(lane: &P, command: &str, windows: bool, cwd: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
+    candidates_on_path(command, windows, cwd, path).find(|candidate| easyhub_fsio::exists(lane, candidate).unwrap_or(false))
 }
 
 /// Known unpackaged PowerShell 7 install roots (`ProgramW6432`, `ProgramFiles`, `ProgramFiles(x86)`,
@@ -119,26 +119,30 @@ fn resolve_windows_program_with(
     candidates_on_path(WINDOWS_POWERSHELL, true, cwd, path).find(|candidate| exists(candidate)).map_or_else(|| WINDOWS_POWERSHELL.to_owned(), text)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs only inside the lane job of `resolve_program_current_on`")]
-fn resolve_windows_program(cwd: Option<&Path>, path: Option<&OsStr>, env: &dyn Fn(&str) -> Option<String>, fixed_roots: &[&str]) -> String {
-    resolve_windows_program_with(cwd, path, env, fixed_roots, Path::exists)
+fn resolve_windows_program<P: ReadProof>(
+    lane: &P,
+    cwd: Option<&Path>,
+    path: Option<&OsStr>,
+    env: &dyn Fn(&str) -> Option<String>,
+    fixed_roots: &[&str],
+) -> String {
+    resolve_windows_program_with(cwd, path, env, fixed_roots, |candidate| easyhub_fsio::exists(lane, candidate).unwrap_or(false))
 }
 
 /// The shell's program: the path `resolveShell` returns. `cwd` and `path` are the working
 /// directory and `PATH` searched; `env` reads one environment variable. Probes the file system:
 /// it runs in the lane job of [`resolve_program_current_on`].
-#[allow(clippy::disallowed_methods, reason = "runs only inside the lane job of `resolve_program_current_on`")]
-pub fn resolve_program(windows: bool, cwd: Option<&Path>, path: Option<&OsStr>, env: &dyn Fn(&str) -> Option<String>) -> String {
+pub fn resolve_program<P: ReadProof>(lane: &P, windows: bool, cwd: Option<&Path>, path: Option<&OsStr>, env: &dyn Fn(&str) -> Option<String>) -> String {
     let text = |p: PathBuf| p.to_string_lossy().into_owned();
     if !windows {
         return POSIX_BASH_PATHS
             .iter()
             .map(PathBuf::from)
-            .find(|candidate| candidate.exists())
-            .or_else(|| first_on_path("bash", false, cwd, path))
+            .find(|candidate| easyhub_fsio::exists(lane, candidate).unwrap_or(false))
+            .or_else(|| first_on_path(lane, "bash", false, cwd, path))
             .map_or_else(|| "/bin/sh".to_owned(), text);
     }
-    resolve_windows_program(cwd, path, env, &WINDOWS_FIXED_PWSH_ROOTS)
+    resolve_windows_program(lane, cwd, path, env, &WINDOWS_FIXED_PWSH_ROOTS)
 }
 
 /// The program's file name (`pwsh.exe`, `powershell.exe`, `bash`).
@@ -147,10 +151,10 @@ pub fn name_of(program: &str) -> String {
 }
 
 /// The program for this process, probed as a job of `lane`.
-pub async fn resolve_program_current_on(lane: impl LaneToken) -> std::io::Result<String> {
+pub async fn resolve_program_current_on(lane: impl IoLane) -> std::io::Result<String> {
     let job = lane
-        .submit(&CancellationToken::new(), |_lane| {
-            resolve_program(cfg!(windows), std::env::current_dir().ok().as_deref(), std::env::var_os("PATH").as_deref(), &|name| std::env::var(name).ok())
+        .submit(&CancellationToken::new(), |lane| {
+            resolve_program(lane, cfg!(windows), std::env::current_dir().ok().as_deref(), std::env::var_os("PATH").as_deref(), &|name| std::env::var(name).ok())
         })
         .map_err(|_| std::io::Error::other("the lane is full"))?;
     job.await.map_err(std::io::Error::other)
@@ -159,6 +163,8 @@ pub async fn resolve_program_current_on(lane: impl LaneToken) -> std::io::Result
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "tests write their fixture files on the test thread")]
 mod tests {
+    use easyhub_fsio::Unlaned;
+
     use super::*;
 
     #[test]
@@ -166,7 +172,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(PWSH), b"").unwrap();
         let none = |_: &str| None;
-        let program = resolve_program(true, None, Some(dir.path().as_os_str()), &none);
+        let program = resolve_program(&Unlaned, true, None, Some(dir.path().as_os_str()), &none);
         assert_eq!(PathBuf::from(&program), dir.path().join(PWSH));
         assert_eq!(name_of(&program), PWSH);
     }
@@ -179,7 +185,7 @@ mod tests {
         std::fs::write(install.join(PWSH), b"").unwrap();
         let program_files = root.path().to_string_lossy().into_owned();
         let env = |name: &str| (name == "ProgramFiles").then(|| program_files.clone());
-        assert_eq!(PathBuf::from(resolve_program(true, None, None, &env)), install.join(PWSH));
+        assert_eq!(PathBuf::from(resolve_program(&Unlaned, true, None, None, &env)), install.join(PWSH));
     }
 
     #[test]
@@ -190,7 +196,7 @@ mod tests {
         std::fs::write(bundled.join(WINDOWS_POWERSHELL), b"").unwrap();
         let system_root = root.path().to_string_lossy().into_owned();
         let env = |name: &str| (name == "SystemRoot").then(|| system_root.clone());
-        let program = resolve_program(true, None, None, &env);
+        let program = resolve_program(&Unlaned, true, None, None, &env);
         // A PowerShell 7 install on the machine running the test wins over the bundled one.
         if !program.to_lowercase().ends_with("pwsh.exe") {
             assert_eq!(PathBuf::from(program), bundled.join(WINDOWS_POWERSHELL));
@@ -208,7 +214,7 @@ mod tests {
         std::fs::write(real_dir.join(PWSH), b"").unwrap();
         let path = format!("{};{}", alias_dir.display(), real_dir.display());
         let none = |_: &str| None;
-        let program = resolve_program(true, None, Some(OsStr::new(&path)), &none);
+        let program = resolve_program(&Unlaned, true, None, Some(OsStr::new(&path)), &none);
         assert_eq!(PathBuf::from(program), real_dir.join(PWSH));
     }
 
@@ -223,7 +229,7 @@ mod tests {
         std::fs::write(install.join(PWSH), b"").unwrap();
         let program_files = root.path().join("pf").to_string_lossy().into_owned();
         let env = |name: &str| (name == "ProgramW6432").then(|| program_files.clone());
-        let program = resolve_program(true, None, Some(alias_dir.as_os_str()), &env);
+        let program = resolve_program(&Unlaned, true, None, Some(alias_dir.as_os_str()), &env);
         assert_eq!(PathBuf::from(program), install.join(PWSH));
     }
 
@@ -242,7 +248,7 @@ mod tests {
 
         // Store alias on PATH, no unpackaged PowerShell 7 installed.
         let env_no_local = |name: &str| (name == "SystemRoot").then(|| sys_root.clone());
-        let from_path = resolve_windows_program(None, Some(alias_dir.as_os_str()), &env_no_local, &[]);
+        let from_path = resolve_windows_program(&Unlaned, None, Some(alias_dir.as_os_str()), &env_no_local, &[]);
         assert_eq!(PathBuf::from(from_path), alias_dir.join(PWSH));
 
         // Store alias under %LOCALAPPDATA%, not on PATH.
@@ -251,7 +257,7 @@ mod tests {
             "LOCALAPPDATA" => Some(local_str.clone()),
             _ => None,
         };
-        let from_local = resolve_windows_program(None, None, &env_with_local, &[]);
+        let from_local = resolve_windows_program(&Unlaned, None, None, &env_with_local, &[]);
         assert_eq!(PathBuf::from(from_local), alias_dir.join(PWSH));
     }
 
@@ -277,7 +283,7 @@ mod tests {
 
     #[test]
     fn posix_hosts_resolve_a_bash_or_sh() {
-        let program = resolve_program(false, None, None, &|_| None);
+        let program = resolve_program(&Unlaned, false, None, None, &|_| None);
         assert!(matches!(name_of(&program).as_str(), "bash" | "sh"));
     }
 }

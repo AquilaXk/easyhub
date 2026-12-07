@@ -1,11 +1,5 @@
 //! The real clock of the no-clients grace: one OS thread per armed grace, ended by dropping its handle.
 
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the grace must run while the async runtime is busy or stopping; a parked OS thread holds nothing else"
-)]
-
 use std::sync::mpsc;
 use std::time::Duration;
 

@@ -32,7 +32,7 @@ pub(crate) async fn default_program(
     use easyhub_rt::LaneToken;
     let probe = source.clone();
     let program =
-        lane.submit(cancel, move |_lane| probe.resolve_default()).map_err(|_| "the lane is full".to_owned())?.await.map_err(|error| error.to_string())?;
+        lane.submit(cancel, move |lane| probe.resolve_default(lane)).map_err(|_| "the lane is full".to_owned())?.await.map_err(|error| error.to_string())?;
     source.keep_default(configured, program.clone());
     Ok(program)
 }
@@ -90,7 +90,7 @@ mod tests {
         fn kept_default(&self) -> Option<String> {
             self.kept.lock().unwrap().clone()
         }
-        fn resolve_default(&self) -> String {
+        fn resolve_default(&self, _lane: &easyhub_rt::InLane<easyhub_rt::SpawnIo>) -> String {
             format!("probe-{}", self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
         }
         fn keep_default(&self, configured: &str, program: String) {

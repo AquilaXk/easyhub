@@ -218,9 +218,8 @@ pub fn process_memory() -> MemoryUsage {
 
 /// `/proc/self/statm`: resident and data pages; elsewhere neither is known.
 #[cfg(not(any(windows, target_os = "macos")))]
-#[allow(clippy::disallowed_methods, reason = "a 40-byte procfs read, the same one the crash record makes")]
 pub fn process_memory() -> MemoryUsage {
-    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else { return MemoryUsage::default() };
+    let Ok(statm) = easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, "/proc/self/statm") else { return MemoryUsage::default() };
     let pages: Vec<u64> = statm.split_whitespace().filter_map(|n| n.parse().ok()).collect();
     // SAFETY: sysconf has no preconditions.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);

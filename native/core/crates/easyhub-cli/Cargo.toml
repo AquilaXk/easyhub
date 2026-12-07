@@ -48,7 +48,7 @@ easyhub-core-domains = { workspace = true, optional = true }
 easyhub-core-review = { workspace = true, optional = true }
 easyhub-core-rooms = { workspace = true, optional = true }
 easyhub-core-run = { workspace = true, optional = true }
-easyhub-fsio = { workspace = true, optional = true }
+easyhub-fsio = { workspace = true }
 easyhub-mcp = { workspace = true, optional = true }
 easyhub-scm = { workspace = true, optional = true }
 easyhub-secrets = { workspace = true, optional = true }

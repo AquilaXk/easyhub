@@ -3,16 +3,11 @@
 //! (`pruneDaemonCrashCaptures`, `daemon-crash-capture/retention.mjs`) and a session-summary index temp older than ten minutes
 //! (`sweepStaleSummaryTempFiles`, `store-summary-index.mjs`), the latter under the index's lock. Other names are never touched.
 
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "housekeeping of a folder's leftovers: the capture reclaim runs before any runtime exists, the summary sweep is a lane job"
-)]
-
 use std::path::Path;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use easyhub_fsio::WriteProof;
 use easyhub_rt::InLane;
 use easyhub_rt::LaneToken;
 use easyhub_rt::LaneTokens;
@@ -45,21 +40,21 @@ pub fn is_summary_index_temp(name: &str) -> bool {
 /// before `now`. Answers how many.
 pub fn sweep_stale_summary_temps<L: WriteLane>(lane: &InLane<L>, dir: &Path, now: SystemTime) -> usize {
     let opts = LockOpts { timeout: Some(Duration::ZERO), ..LockOpts::default() };
-    easyhub_statefile::with_lock(lane, &dir.join("session-summaries.json"), &opts, || remove_aged_summary_temps(dir, now)).unwrap_or(0)
+    easyhub_statefile::with_lock(lane, &dir.join("session-summaries.json"), &opts, || remove_aged_summary_temps(lane, dir, now)).unwrap_or(0)
 }
 
-fn remove_aged_summary_temps(dir: &Path, now: SystemTime) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+fn remove_aged_summary_temps<P: WriteProof>(lane: &P, dir: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = easyhub_fsio::read_dir(lane, dir) else { return 0 };
     let mut removed = 0;
     for entry in entries.flatten() {
         if !entry.file_name().to_str().is_some_and(is_summary_index_temp) {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else { continue };
+        let Ok(modified) = entry.metadata(lane).and_then(|meta| meta.modified()) else { continue };
         if now.duration_since(modified).unwrap_or_default() < SUMMARY_TMP_MIN_AGE {
             continue;
         }
-        if std::fs::remove_file(entry.path()).is_ok() {
+        if easyhub_fsio::remove_file(lane, entry.path()).is_ok() {
             removed += 1;
         }
     }

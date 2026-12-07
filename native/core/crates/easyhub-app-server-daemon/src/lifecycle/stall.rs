@@ -14,12 +14,6 @@
 //! ([`StallDescription`]): the calls that overlapped the stall (the slow ones, [`SlowSpans`], as Node's
 //! `slowSpans.describe`) and the work in flight at the report (`createStallDescriber`).
 
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "diagnostics are appended by the monitor OS thread, which exists to survive a stalled runtime"
-)]
-
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -284,7 +278,11 @@ impl StallReporter {
         use std::io::Write;
         let at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let line = format!("{{{fields},\"atMs\":{at_ms}}}\n");
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(&self.diagnostics).and_then(|mut file| file.write_all(line.as_bytes()));
+        let written = easyhub_fsio::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&easyhub_fsio::Unlaned, &self.diagnostics)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
         if let Err(error) = written {
             tracing::error!(%error, "stall diagnostics were not written");
         }
@@ -409,7 +407,7 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while fx.lifecycle.stalled_ms() < 20 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            easyhub_fsio::sleep(&easyhub_fsio::Unlaned, Duration::from_millis(10));
         }
         assert!(fx.lifecycle.stalled_ms() >= 20, "the stall is reported");
         assert!(!fx.recorder.has_exited(), "the default limit is two minutes");
@@ -432,7 +430,7 @@ mod tests {
                 job();
                 let _ = posted_tx.send(());
                 if first.swap(false, Ordering::AcqRel) {
-                    std::thread::sleep(sleep_gap + interval + Duration::from_millis(40));
+                    easyhub_fsio::sleep(&easyhub_fsio::Unlaned, sleep_gap + interval + Duration::from_millis(40));
                     let _ = gap_done_tx.send(Instant::now());
                 }
             }),
@@ -468,7 +466,7 @@ mod tests {
             reporter_with(&fx, WorkCounts { active_calls: 2, queued_calls: 1, busy_sessions: 1, busy_memory_agents: 0, loaded_sessions: 1 });
         reporter.report(2500);
         reporter.report(0);
-        let text = std::fs::read_to_string(path).unwrap();
+        let text = easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, path).unwrap();
         let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!((lines[0]["event"].as_str(), lines[0]["stalledMs"].as_u64()), (Some("stalled"), Some(2500)));
@@ -482,7 +480,8 @@ mod tests {
         let now = spans.now_ms();
         spans.record("session.read#abcd1234:getTurnChanges".into(), now - 400.0, now - 5.0);
         reporter.report(1000);
-        let line: serde_json::Value = serde_json::from_str(std::fs::read_to_string(path).unwrap().lines().next().unwrap()).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, path).unwrap().lines().next().unwrap()).unwrap();
         assert_eq!(
             line["detail"],
             "spans: session.read#abcd1234:getTurnChanges 395ms | in-flight: activeCalls=0 queuedCalls=0 busySessions=0 busyMemoryAgents=0"
@@ -502,11 +501,12 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while !fx.recorder.has_exited() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            easyhub_fsio::sleep(&easyhub_fsio::Unlaned, Duration::from_millis(10));
         }
         assert_eq!(fx.recorder.exit_code(), Some(1), "a watchdog end is a failure, not a clean stop");
-        let exit: serde_json::Value = serde_json::from_slice(&std::fs::read(fx.runtime_root.path().join(super::super::LAST_EXIT_FILE)).unwrap()).unwrap();
+        let exit: serde_json::Value =
+            serde_json::from_slice(&easyhub_fsio::read(&easyhub_fsio::Unlaned, fx.runtime_root.path().join(super::super::LAST_EXIT_FILE)).unwrap()).unwrap();
         assert_eq!(exit["reason"], "watchdogTerminated", "the watchdog's end, not the user's");
-        assert!(std::fs::read_to_string(path).unwrap().contains("\"event\":\"ending\""));
+        assert!(easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, path).unwrap().contains("\"event\":\"ending\""));
     }
 }

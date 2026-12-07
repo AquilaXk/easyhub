@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,6 @@ pub async fn run_pptx_script_on(runtime: ScriptRuntime, script: &str, output: &P
     let request = json!({ "script": script, "output": output.to_string_lossy(), "cwd": cwd.to_string_lossy() }).to_string();
     let (answer, result) = tokio::sync::oneshot::channel();
     // The interpreter is waited on outside the async runtime: the thread of the call stays free and no lane job is held.
-    #[allow(clippy::disallowed_methods, reason = "one thread per script run, which blocks until the interpreter exits")]
     std::thread::Builder::new()
         .name("pptx-script".to_owned())
         .spawn(move || {
@@ -64,7 +63,6 @@ pub async fn run_pptx_script_on(runtime: ScriptRuntime, script: &str, output: &P
 }
 
 fn read_all(pipe: Option<Box<dyn Read + Send>>) -> std::thread::JoinHandle<Vec<u8>> {
-    #[allow(clippy::disallowed_methods, reason = "drains one pipe of the interpreter while the run thread waits for its exit")]
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
@@ -74,7 +72,6 @@ fn read_all(pipe: Option<Box<dyn Read + Send>>) -> std::thread::JoinHandle<Vec<u
     })
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs on the thread of the script run: starts the interpreter and blocks on its pipes")]
 fn run_blocking(runtime: &ScriptRuntime, request: &str, limit: Duration) -> Result<Value, String> {
     let mut child = spawn_interpreter(runtime)?;
     let stdin = child.stdin.take();
@@ -101,7 +98,7 @@ fn run_blocking(runtime: &ScriptRuntime, request: &str, limit: Duration) -> Resu
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs on the thread of the script run: starts the interpreter")]
 fn spawn_interpreter(runtime: &ScriptRuntime) -> Result<Child, String> {
     let entry = runtime.package_root.join(ENTRY);
-    let mut command = Command::new(&runtime.program);
+    let mut command = std::process::Command::new(&runtime.program);
     command.arg(&entry).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if runtime.electron {
         command.env("ELECTRON_RUN_AS_NODE", "1");
@@ -127,7 +124,6 @@ fn spawn_interpreter(runtime: &ScriptRuntime) -> Result<Child, String> {
 }
 
 /// The exit status, or `None` when the interpreter outlived `limit` and was killed.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs on the thread of the script run: blocks on the interpreter's exit")]
 fn wait_for_exit(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>, String> {
     let started = Instant::now();
     loop {
@@ -138,7 +134,7 @@ fn wait_for_exit(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus
                 let _ = child.wait();
                 return Ok(None);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => easyhub_fsio::sleep(&easyhub_fsio::Unlaned, Duration::from_millis(20)),
             Err(error) => return Err(format!("Waiting for the script interpreter failed: {error}")),
         }
     }

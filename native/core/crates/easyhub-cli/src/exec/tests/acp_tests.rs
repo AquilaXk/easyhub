@@ -70,7 +70,7 @@ fn exec_in(dir: &Path) {
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..").canonicalize().expect("the package root");
     let manifest = json!({ "program": "./node", "packageRoot": package }).to_string();
     std::fs::write(core.join(easyhub_app_server_daemon::js_runtime::MANIFEST_FILE), manifest).unwrap();
-    let js = easyhub_app_server_daemon::js_runtime::resolve(&core.join("easyhubd"), None).expect("the install");
+    let js = easyhub_app_server_daemon::js_runtime::resolve(&easyhub_fsio::Unlaned, &core.join("easyhubd"), None).expect("the install");
     // The host's settings: the ACP agents turned on in Providers.
     let host_data = host_settings(dir, turned_on());
     let (ws, tmp) = (dir.join("ws"), dir.join("tmp"));
@@ -360,7 +360,7 @@ fn custom_exec_in(dir: &Path) {
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..").canonicalize().expect("the package root");
     let manifest = json!({ "program": "./node", "packageRoot": package }).to_string();
     std::fs::write(core.join(easyhub_app_server_daemon::js_runtime::MANIFEST_FILE), manifest).unwrap();
-    let js = easyhub_app_server_daemon::js_runtime::resolve(&core.join("easyhubd"), None).expect("the install");
+    let js = easyhub_app_server_daemon::js_runtime::resolve(&easyhub_fsio::Unlaned, &core.join("easyhubd"), None).expect("the install");
 
     let exe = std::env::current_exe().expect("the test binary").to_string_lossy().into_owned();
     let test = test_name("the_fake_agents_process");

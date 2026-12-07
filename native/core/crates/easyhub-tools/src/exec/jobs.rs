@@ -188,7 +188,7 @@ pub trait ShellSource: Send + Sync {
     /// The kept default program, `None` after a setting change (or before the first use).
     fn kept_default(&self) -> Option<String>;
     /// `resolveShell()` without a setting: probes the file system, so it runs in a lane job.
-    fn resolve_default(&self) -> String;
+    fn resolve_default(&self, lane: &easyhub_rt::InLane<easyhub_rt::SpawnIo>) -> String;
     /// Keeps `program` unless the setting is no longer `configured` (a change during the probe
     /// leaves the cleared state; the next spawn probes again).
     fn keep_default(&self, configured: &str, program: String);
@@ -204,7 +204,7 @@ impl ShellSource for FixedShell {
     fn kept_default(&self) -> Option<String> {
         Some(self.0.clone())
     }
-    fn resolve_default(&self) -> String {
+    fn resolve_default(&self, _lane: &easyhub_rt::InLane<easyhub_rt::SpawnIo>) -> String {
         self.0.clone()
     }
     fn keep_default(&self, _: &str, _: String) {}

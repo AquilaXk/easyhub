@@ -1,9 +1,9 @@
 //! Token accounting of one exec (`createSessionStats` / `applyUsageDelta`) and the per-run usage
 //! document (`writeUsageDocument`, schema v1), rewritten after every model response.
-#![allow(clippy::disallowed_methods, reason = "the exec process owns its usage file; it writes it on its own thread, outside the core's lanes")]
 
 use std::path::Path;
 
+use easyhub_fsio::Unlaned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -90,22 +90,22 @@ pub fn write_usage_document(target: &Path, document: &Value) -> std::io::Result<
     temp.push(format!(".tmp-{}", std::process::id()));
     let temp = std::path::PathBuf::from(temp);
     if let Some(parent) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        easyhub_fsio::create_dir_all(&Unlaned, parent)?;
     }
     let mut text = serde_json::to_string_pretty(document).expect("a document serializes");
     text.push('\n');
     write_private(&temp, text.as_bytes())?;
-    std::fs::rename(&temp, target)
+    easyhub_fsio::rename(&Unlaned, &temp, target)
 }
 
 /// `writeFileSync(temp, text, { mode: 0o600 })`: the usage file is the owner's.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = easyhub_fsio::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(bytes)
+    options.mode(0o600);
+    options.open(&Unlaned, path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -118,8 +118,8 @@ mod tests {
         let target = dir.path().join("nested").join("usage.json");
         write_usage_document(&target, &json!({"a": 1})).unwrap();
         write_usage_document(&target, &json!({"a": 2})).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\n  \"a\": 2\n}\n");
-        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(easyhub_fsio::read_to_string(&Unlaned, &target).unwrap(), "{\n  \"a\": 2\n}\n");
+        assert_eq!(easyhub_fsio::read_dir(&Unlaned, target.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
@@ -129,7 +129,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("usage.json");
         write_usage_document(&target, &json!({"a": 1})).unwrap();
-        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(easyhub_fsio::metadata(&Unlaned, &target).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

@@ -7,14 +7,13 @@
 //! of these (killed from outside, an abort that runs no hook, a power loss) as `unrecorded-termination`, so no capture
 //! stays silent.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the record is written by the exiting thread, with no runtime left")]
-
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
+use easyhub_fsio::Unlaned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -55,7 +54,7 @@ fn bounded(text: &str) -> String {
 }
 
 fn read_record(file: &Path) -> Option<Map<String, Value>> {
-    match serde_json::from_slice(&std::fs::read(file).ok()?).ok()? {
+    match serde_json::from_slice(&easyhub_fsio::read(&Unlaned, file).ok()?).ok()? {
         Value::Object(record) => Some(record),
         _ => None,
     }
@@ -67,8 +66,11 @@ fn open(record: &Map<String, Value>) -> bool {
 
 /// `findCaptureRecordFor(pid)`: the newest still-open sidecar the launcher published for `pid`.
 pub fn find_capture_record_for(dir: &Path, pid: u32) -> Option<PathBuf> {
-    let mut names: Vec<String> =
-        std::fs::read_dir(dir).ok()?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).filter(|name| is_capture_record(name)).collect();
+    let mut names: Vec<String> = easyhub_fsio::read_dir(&Unlaned, dir)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| is_capture_record(name))
+        .collect();
     names.sort_unstable_by(|a, b| b.cmp(a));
     names
         .into_iter()
@@ -79,11 +81,11 @@ pub fn find_capture_record_for(dir: &Path, pid: u32) -> Option<PathBuf> {
 /// `writeJsonAtomicSync`: a reader never sees a half-written document.
 fn write_atomic(file: &Path, record: &Map<String, Value>) -> std::io::Result<()> {
     let staged = file.with_extension(format!("json.{}.tmp", std::process::id()));
-    let mut out = std::fs::File::create(&staged)?;
+    let mut out = easyhub_fsio::File::create(&Unlaned, &staged)?;
     out.write_all(&serde_json::to_vec(record).map_err(std::io::Error::other)?)?;
-    out.sync_all()?;
+    out.sync_all(&Unlaned)?;
     drop(out);
-    std::fs::rename(&staged, file)
+    easyhub_fsio::rename(&Unlaned, &staged, file)
 }
 
 fn now_ms() -> i64 {
@@ -122,7 +124,7 @@ impl ExitRecorder {
             if std::time::Instant::now() >= end {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            easyhub_fsio::sleep(&Unlaned, std::time::Duration::from_millis(20));
         }
     }
 
@@ -169,7 +171,7 @@ impl ExitRecorder {
 /// `reconcileLostDaemonCaptures`: earlier boots whose core is gone, with no exit time and no record of their own,
 /// are marked as ended without an exit hook. Only sidecars are edited; nothing is deleted. Answers how many.
 pub fn reconcile_lost(dir: &Path, self_pid: u32, alive: &dyn Fn(u32) -> bool, at_ms: i64) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let Ok(entries) = easyhub_fsio::read_dir(&Unlaned, dir) else { return 0 };
     let mut marked = 0;
     for name in entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).filter(|name| is_capture_record(name)) {
         let file = dir.join(name);

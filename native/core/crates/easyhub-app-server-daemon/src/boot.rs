@@ -503,10 +503,6 @@ impl Behind {
     /// Converts the rest on a thread of its own, taking each session into `index`; returns at once. `stop` is the core's run token.
     /// `completed` runs on that thread once the conversion has run to its completion marker, never when it ends early. The clients
     /// are told through `publisher` how far it has come (`migration` section), and once it completes what it set aside.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the migration's own thread (RL §13): it blocks on files and on the index writer for as long as the sessions take"
-    )]
     pub fn run(
         self,
         index: Arc<easyhub_store::sqlite::SqliteStore>,

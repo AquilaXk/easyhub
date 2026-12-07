@@ -86,25 +86,24 @@ impl StatuslineService {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "StatuslineService::call runs this private file reader inside its awaited InteractiveIo job.")]
-fn read_text(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+fn read_text<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Option<String> {
+    easyhub_fsio::read_to_string(lane, path).ok()
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    easyhub_js::json_parse(&read_text(path)?).ok()
+fn read_json<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Option<Value> {
+    easyhub_js::json_parse(&read_text(lane, path)?).ok()
 }
 
 /// A status file with its modification time (epoch ms).
-#[allow(clippy::disallowed_methods, reason = "StatuslineService::call runs this private metadata reader inside its awaited InteractiveIo job.")]
-fn read_aged(path: &Path) -> Option<(Value, f64)> {
-    let value = read_json(path)?;
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+fn read_aged<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Option<(Value, f64)> {
+    let value = read_json(lane, path)?;
+    let modified = easyhub_fsio::metadata(lane, path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some((value, modified.as_millis() as f64))
 }
 
 /// The catalog, the environment and Claude Code's files, as the status and the Claude route resolution read them.
-struct World<'a> {
+struct World<'a, P: easyhub_fsio::ReadProof> {
+    lane: &'a P,
     catalog: &'a CatalogService,
     settings: Option<&'a Value>,
     own: Option<AgedFile<'a>>,
@@ -112,7 +111,7 @@ struct World<'a> {
     now: f64,
 }
 
-impl StatusWorld for World<'_> {
+impl<P: easyhub_fsio::ReadProof> StatusWorld for World<'_, P> {
     fn catalog_meta(&self, model: &str, provider: &str) -> Option<Map<String, Value>> {
         self.catalog.sync_meta(model, provider)
     }
@@ -136,7 +135,7 @@ impl StatusWorld for World<'_> {
     }
 
     fn credential_text(&self, path: &Path) -> Option<String> {
-        read_text(path)
+        read_text(self.lane, path)
     }
 
     fn var(&self, name: &str) -> Option<String> {
@@ -157,7 +156,7 @@ impl DomainService for StatuslineService {
         let params: StatuslineReadParams = decode(&request)?;
         let inner = self.inner.clone();
         // A submitted read finishes as the old spawn_blocking read did; request cancellation does not abandon its cache update.
-        let answer = on_lane_wait(self.io, &CancellationToken::new(), move |_| inner.read(&params))
+        let answer = on_lane_wait(self.io, &CancellationToken::new(), move |lane| inner.read(lane, &params))
             .await
             .map_err(|error| failed("statusline", format!("statusline/read failed: {error}")))?;
         Ok(Reply::Value(json!(answer)))
@@ -171,7 +170,7 @@ impl DomainService for StatuslineService {
 fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |elapsed| elapsed.as_millis() as f64)
 }
-impl ClaudeWorld for World<'_> {
+impl<P: easyhub_fsio::ReadProof> ClaudeWorld for World<'_, P> {
     fn context_window(&self, model: &str) -> Option<f64> {
         self.catalog.sync_meta(model, "anthropic-oauth")?.get("contextWindow").and_then(Value::as_f64)
     }
@@ -186,15 +185,10 @@ impl ClaudeWorld for World<'_> {
 }
 impl Inner {
     /// The usage log's events: the file's identity is its path and creation time, so a replaced log is read from its start.
-    #[allow(
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "The incremental usage-file read and its short data lock execute inside StatuslineService's awaited InteractiveIo job."
-    )]
-    fn usage_events(&self, now: f64) -> Vec<Value> {
+    fn usage_events<P: easyhub_fsio::ReadProof>(&self, lane: &P, now: f64) -> Vec<Value> {
         let path = self.data_dir.join(USAGE_FILE);
         let mut view = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = easyhub_fsio::metadata(lane, &path) else {
             view.lost();
             return Vec::new();
         };
@@ -203,7 +197,7 @@ impl Inner {
         view.refresh(&id, meta.len(), |offset, len| {
             use std::io::Read;
             use std::io::Seek;
-            let mut file = std::fs::File::open(&path).ok()?;
+            let mut file = easyhub_fsio::File::open(lane, &path).ok()?;
             file.seek(std::io::SeekFrom::Start(offset)).ok()?;
             let mut bytes = Vec::with_capacity(len.min(1 << 20));
             file.take(len as u64).read_to_end(&mut bytes).ok()?;
@@ -212,18 +206,18 @@ impl Inner {
         view.load(now)
     }
 
-    fn read(&self, params: &StatuslineReadParams) -> StatuslineReadResult {
+    fn read<P: easyhub_fsio::ReadProof>(&self, lane: &P, params: &StatuslineReadParams) -> StatuslineReadResult {
         let now = now_ms();
-        let config = read_json(&self.data_dir.join(easyhub_core_config::user_data::CONFIG_FILE));
-        let settings = read_json(&self.claude_dir.join("settings.json"));
-        let routes = read_json(&self.data_dir.join(gateway_routes::STORE_FILE)).unwrap_or_else(|| json!({}));
-        let quota_cache = read_json(&self.data_dir.join(QUOTA_CACHE_FILE));
-        let own = read_aged(&self.data_dir.join(CLAUDE_CURRENT_FILE));
-        let last = read_aged(&self.claude_dir.join(CLAUDE_LAST_FILE));
+        let config = read_json(lane, &self.data_dir.join(easyhub_core_config::user_data::CONFIG_FILE));
+        let settings = read_json(lane, &self.claude_dir.join("settings.json"));
+        let routes = read_json(lane, &self.data_dir.join(gateway_routes::STORE_FILE)).unwrap_or_else(|| json!({}));
+        let quota_cache = read_json(lane, &self.data_dir.join(QUOTA_CACHE_FILE));
+        let own = read_aged(lane, &self.data_dir.join(CLAUDE_CURRENT_FILE));
+        let last = read_aged(lane, &self.claude_dir.join(CLAUDE_LAST_FILE));
         fn aged(file: &Option<(Value, f64)>) -> Option<AgedFile<'_>> {
             file.as_ref().map(|(value, mtime_ms)| AgedFile { value, mtime_ms: *mtime_ms })
         }
-        let world = World { catalog: &self.catalog, settings: settings.as_ref(), own: aged(&own), last: aged(&last), now };
+        let world = World { lane, catalog: &self.catalog, settings: settings.as_ref(), own: aged(&own), last: aged(&last), now };
         let host_pid = params.client_host_pid.map(Value::from);
         let input = StatusInput {
             config: config.as_ref(),
@@ -241,7 +235,7 @@ impl Inner {
         let Some(status) = load_gateway_status(&world, &input) else { return StatuslineReadResult::default() };
         let empty = json!({});
         let raw = config.as_ref().unwrap_or(&empty);
-        let events = self.usage_events(now);
+        let events = self.usage_events(lane, now);
         let limits_input = LimitsInput { gateway: raw.get("gateway").unwrap_or(&empty), agent: agent_config_section(raw), events: &events, now };
         let limits = self
             .usage
@@ -304,7 +298,7 @@ mod tests {
             current_route: Some(json!({ "provider": "anthropic-oauth", "model": "claude-x" })),
             ..Default::default()
         };
-        let windows = || service.inner.read(&params).status.expect("the route")["quotaWindows"].clone();
+        let windows = || service.inner.read(&easyhub_fsio::Unlaned, &params).status.expect("the route")["quotaWindows"].clone();
 
         std::fs::write(&credential, login("user-1").to_string()).unwrap();
         assert_eq!(windows(), json!([{ "label": "5h", "usedPct": 40 }]), "the account the reading was measured for");

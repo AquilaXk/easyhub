@@ -240,9 +240,8 @@ impl CatalogWarmup {
     }
 }
 /// The snapshot restored from disk; a missing or unparsable cache is the empty catalog.
-#[allow(clippy::disallowed_methods, reason = "runs as an interactive-io lane job")]
 async fn read_snapshot(tokens: &LaneTokens, path: PathBuf) -> CatalogSnapshot {
-    let Ok(job) = tokens.interactive_io.submit(&CancellationToken::new(), move |_lane| std::fs::read(path)) else {
+    let Ok(job) = tokens.interactive_io.submit(&CancellationToken::new(), move |lane| easyhub_fsio::read(lane, &path)) else {
         return CatalogSnapshot::default();
     };
     job.await.ok().and_then(Result::ok).and_then(|bytes| CatalogSnapshot::from_json(&bytes)).unwrap_or_default()

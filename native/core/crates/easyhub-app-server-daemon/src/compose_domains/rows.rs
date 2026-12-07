@@ -41,17 +41,15 @@ fn relay_url(env: &super::EnvReader) -> RelayUrl {
 
 /// The `version` of the installed `package.json` (`localPackageVersion`): an unreadable, malformed or version-less file
 /// reads as `0.0.0`, so a damaged file never stops the service and the update check offers the registry's release.
-#[allow(clippy::disallowed_methods, reason = "runs as an interactive-io lane job")]
 pub(crate) async fn package_version(package_root: &std::path::Path, lane: easyhub_rt::InteractiveIo) -> String {
     let path = package_root.join("package.json");
-    on_lane(lane, &CancellationToken::new(), move |_lane| installed_version(&path)).await.unwrap_or_else(|_| UNKNOWN_VERSION.to_owned())
+    on_lane(lane, &CancellationToken::new(), move |lane| installed_version(lane, &path)).await.unwrap_or_else(|_| UNKNOWN_VERSION.to_owned())
 }
 
 const UNKNOWN_VERSION: &str = "0.0.0";
 
-#[allow(clippy::disallowed_methods, reason = "runs as an interactive-io lane job")]
-fn installed_version(path: &std::path::Path) -> String {
-    std::fs::read_to_string(path)
+fn installed_version<P: easyhub_fsio::ReadProof>(lane: &P, path: &std::path::Path) -> String {
+    easyhub_fsio::read_to_string(lane, path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|package| package.get("version").and_then(Value::as_str).filter(|version| !version.is_empty()).map(str::to_owned))
@@ -182,12 +180,12 @@ mod version_tests {
     fn a_damaged_or_missing_version_file_reads_as_zero() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("package.json");
-        assert_eq!(installed_version(&path), "0.0.0");
+        assert_eq!(installed_version(&easyhub_fsio::Unlaned, &path), "0.0.0");
         for body in ["{ not json", "{}", r#"{"version":""}"#, r#"{"version":7}"#] {
             easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, body).unwrap();
-            assert_eq!(installed_version(&path), "0.0.0", "{body}");
+            assert_eq!(installed_version(&easyhub_fsio::Unlaned, &path), "0.0.0", "{body}");
         }
         easyhub_fsio::write(&easyhub_fsio::Unlaned, &path, r#"{"version":"1.5.0"}"#).unwrap();
-        assert_eq!(installed_version(&path), "1.5.0");
+        assert_eq!(installed_version(&easyhub_fsio::Unlaned, &path), "1.5.0");
     }
 }

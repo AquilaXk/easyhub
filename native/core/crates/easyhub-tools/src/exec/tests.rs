@@ -446,7 +446,7 @@ impl ShellSource for ChangingShell {
     fn kept_default(&self) -> Option<String> {
         self.state.lock().unwrap().1.clone()
     }
-    fn resolve_default(&self) -> String {
+    fn resolve_default(&self, _lane: &easyhub_rt::InLane<easyhub_rt::SpawnIo>) -> String {
         let n = self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         format!("C:\\Host\\pwsh{n}.exe")
     }

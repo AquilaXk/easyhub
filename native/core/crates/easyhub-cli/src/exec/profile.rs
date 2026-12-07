@@ -2,10 +2,10 @@
 //! `{"routes": {"<role>": route, ...}, "leadFallback": route}` with a route `{provider, model, effort?, fast?}`. The run
 //! config holds them where the app keeps them (`agents.<role>`, the default preset's `fallbacks`), so a spawned role and a
 //! Lead fallback resolve as the app resolves them. Anything the exec cannot apply is refused by name.
-#![allow(clippy::disallowed_methods, reason = "the profile is read before the core starts, as the boundary's provider config is")]
 
 use std::path::Path;
 
+use easyhub_fsio::Unlaned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -58,7 +58,11 @@ impl RouteProfile {
 
 fn read_document(raw: &str) -> Result<Value, String> {
     let raw = clean(Some(raw));
-    let text = if raw.starts_with('{') { raw.to_owned() } else { std::fs::read_to_string(raw).map_err(|err| format!("--route-profile {raw}: {err}"))? };
+    let text = if raw.starts_with('{') {
+        raw.to_owned()
+    } else {
+        easyhub_fsio::read_to_string(&Unlaned, raw).map_err(|err| format!("--route-profile {raw}: {err}"))?
+    };
     serde_json::from_str(&text).map_err(|err| format!("--route-profile is not valid JSON: {err}"))
 }
 
@@ -105,8 +109,12 @@ fn route(name: &str, value: &Value) -> Result<Value, String> {
 
 /// The names of the shipped agents: the directories of `agents_dir` that hold an `agent.json`, spelled as on disk.
 fn shipped_agents(agents_dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(agents_dir) else { return Vec::new() };
-    entries.flatten().filter(|entry| entry.path().join("agent.json").is_file()).filter_map(|entry| entry.file_name().into_string().ok()).collect()
+    let Ok(entries) = easyhub_fsio::read_dir(&Unlaned, agents_dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| easyhub_fsio::is_file(&Unlaned, entry.path().join("agent.json")))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
 }
 
 /// Reads and checks the profile: a `lead` route must be the run's own, every other role must be exactly the name of a

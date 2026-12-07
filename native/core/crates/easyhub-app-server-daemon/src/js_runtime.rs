@@ -12,7 +12,10 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
-use easyhub_rt::LaneToken;
+use easyhub_fsio::IoLane;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::Unlaned;
+use easyhub_rt::InLane;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -51,13 +54,12 @@ struct Manifest {
 }
 
 /// The manifest beside `exe`, with its path and directory.
-#[allow(clippy::disallowed_methods, reason = "runs in the callers' lane job, or before any runtime exists")]
-fn read_manifest(exe: &Path) -> Result<(PathBuf, PathBuf, Manifest), JsRuntimeError> {
+fn read_manifest<P: ReadProof>(lane: &P, exe: &Path) -> Result<(PathBuf, PathBuf, Manifest), JsRuntimeError> {
     let Some(dir) = exe.parent() else {
         return Err(JsRuntimeError::NotInstalled { manifest: PathBuf::from(MANIFEST_FILE) });
     };
     let manifest_path = dir.join(MANIFEST_FILE);
-    let text = match std::fs::read_to_string(&manifest_path) {
+    let text = match easyhub_fsio::read_to_string(lane, &manifest_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(JsRuntimeError::NotInstalled { manifest: manifest_path });
@@ -69,9 +71,9 @@ fn read_manifest(exe: &Path) -> Result<(PathBuf, PathBuf, Manifest), JsRuntimeEr
 }
 
 /// One of the resolvers above as a job of `lane`, for a caller on the async runtime.
-async fn on_lane<T: Send + 'static>(lane: impl LaneToken, resolver: fn() -> Result<T, JsRuntimeError>) -> Result<T, JsRuntimeError> {
+async fn on_lane<L: IoLane, T: Send + 'static>(lane: L, resolver: fn(&InLane<L>) -> Result<T, JsRuntimeError>) -> Result<T, JsRuntimeError> {
     let lane_failed = |source| JsRuntimeError::Read { path: PathBuf::from("<lane job>"), source };
-    let job = lane.submit(&CancellationToken::new(), move |_lane| resolver()).map_err(|_| lane_failed(std::io::Error::other("the lane is full")))?;
+    let job = lane.submit(&CancellationToken::new(), resolver).map_err(|_| lane_failed(std::io::Error::other("the lane is full")))?;
     job.await.map_err(|dropped| lane_failed(std::io::Error::other(dropped)))?
 }
 
@@ -90,19 +92,18 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs in the lane job of `resolve_current_on`, or before any runtime exists in `resolve_current`")]
-pub fn resolve(exe: &Path, path: Option<&OsStr>) -> Result<JsRuntime, JsRuntimeError> {
-    let (dir, manifest_path, manifest) = read_manifest(exe)?;
+pub fn resolve<P: ReadProof>(lane: &P, exe: &Path, path: Option<&OsStr>) -> Result<JsRuntime, JsRuntimeError> {
+    let (dir, manifest_path, manifest) = read_manifest(lane, exe)?;
     let program = if manifest.program.contains(['/', '\\']) {
         dir.join(&manifest.program)
     } else {
-        which(&manifest.program, path).unwrap_or_else(|| PathBuf::from(&manifest.program))
+        which(lane, &manifest.program, path).unwrap_or_else(|| PathBuf::from(&manifest.program))
     };
-    if !program.is_file() {
+    if !easyhub_fsio::is_file(lane, &program) {
         return Err(JsRuntimeError::MissingProgram { program, manifest: manifest_path });
     }
     let package_root = dir.join(&manifest.package_root);
-    if !package_present(&package_root) {
+    if !package_present(lane, &package_root) {
         return Err(JsRuntimeError::MissingPackage { root: package_root, manifest: manifest_path });
     }
     Ok(JsRuntime {
@@ -115,14 +116,13 @@ pub fn resolve(exe: &Path, path: Option<&OsStr>) -> Result<JsRuntime, JsRuntimeE
         ext_worker: None,
     })
 }
-#[allow(clippy::disallowed_methods, reason = "runs in the lane job of `resolve_ort_library_current_on`")]
-pub fn resolve_ort_library(exe: &Path) -> Result<Option<PathBuf>, JsRuntimeError> {
-    let (dir, manifest_path, manifest) = read_manifest(exe)?;
+pub fn resolve_ort_library<P: ReadProof>(lane: &P, exe: &Path) -> Result<Option<PathBuf>, JsRuntimeError> {
+    let (dir, manifest_path, manifest) = read_manifest(lane, exe)?;
     let Some(library) = manifest.ort_library else {
         return Ok(None);
     };
     let library = dir.join(library);
-    if !library.is_file() {
+    if !easyhub_fsio::is_file(lane, &library) {
         return Err(JsRuntimeError::MissingOrtLibrary { library, manifest: manifest_path });
     }
     Ok(Some(library))
@@ -130,35 +130,41 @@ pub fn resolve_ort_library(exe: &Path) -> Result<Option<PathBuf>, JsRuntimeError
 fn current_exe() -> Result<PathBuf, JsRuntimeError> {
     std::env::current_exe().map_err(|source| JsRuntimeError::Read { path: PathBuf::from("<current exe>"), source })
 }
+fn resolve_current_with<P: ReadProof>(lane: &P) -> Result<JsRuntime, JsRuntimeError> {
+    resolve(lane, &current_exe()?, std::env::var_os("PATH").as_deref())
+}
+fn resolve_ort_library_current_with<P: ReadProof>(lane: &P) -> Result<Option<PathBuf>, JsRuntimeError> {
+    resolve_ort_library(lane, &current_exe()?)
+}
 /// The runtime of the running binary's install, for a caller that has no runtime yet.
 pub fn resolve_current() -> Result<JsRuntime, JsRuntimeError> {
-    resolve(&current_exe()?, std::env::var_os("PATH").as_deref())
+    resolve_current_with(&Unlaned)
 }
 /// [`resolve_ort_library`] of the running binary's install.
 pub fn resolve_ort_library_current() -> Result<Option<PathBuf>, JsRuntimeError> {
-    resolve_ort_library(&current_exe()?)
+    resolve_ort_library_current_with(&Unlaned)
 }
 /// [`resolve_current`] as a job of `lane`, for a caller on the async runtime.
-pub async fn resolve_current_on(lane: impl LaneToken) -> Result<JsRuntime, JsRuntimeError> {
-    on_lane(lane, resolve_current).await
+pub async fn resolve_current_on<L: IoLane>(lane: L) -> Result<JsRuntime, JsRuntimeError> {
+    on_lane(lane, resolve_current_with::<InLane<L>>).await
 }
 /// [`resolve_ort_library_current`] as a job of `lane`, for a caller on the async runtime.
-pub async fn resolve_ort_library_current_on(lane: impl LaneToken) -> Result<Option<PathBuf>, JsRuntimeError> {
-    on_lane(lane, resolve_ort_library_current).await
+pub async fn resolve_ort_library_current_on<L: IoLane>(lane: L) -> Result<Option<PathBuf>, JsRuntimeError> {
+    on_lane(lane, resolve_ort_library_current_with::<InLane<L>>).await
 }
 /// A package root inside an `.asar` archive is readable only by Electron, so only the archive
 /// file is checked; any other root must hold the skill entry.
-#[allow(clippy::disallowed_methods, reason = "runs only inside `resolve`")]
-fn package_present(root: &Path) -> bool {
+fn package_present<P: ReadProof>(lane: &P, root: &Path) -> bool {
     match root.ancestors().find(|p| p.extension().is_some_and(|e| e == "asar")) {
-        Some(archive) => archive.is_file(),
-        None => root.join(SKILL_ENTRY).is_file(),
+        Some(archive) => easyhub_fsio::is_file(lane, archive),
+        None => easyhub_fsio::is_file(lane, root.join(SKILL_ENTRY)),
     }
 }
-#[allow(clippy::disallowed_methods, reason = "runs only inside `resolve`")]
-fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+fn which<P: ReadProof>(lane: &P, name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     let suffixes: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd"] } else { &[""] };
-    std::env::split_paths(path?).flat_map(|dir| suffixes.iter().map(move |suffix| dir.join(format!("{name}{suffix}")))).find(|candidate| candidate.is_file())
+    std::env::split_paths(path?)
+        .flat_map(|dir| suffixes.iter().map(move |suffix| dir.join(format!("{name}{suffix}"))))
+        .find(|candidate| easyhub_fsio::is_file(lane, candidate))
 }
 /// A test install under `root`: a manifest, an interpreter file and a package root holding the
 /// skill entry and `package.json`, resolved through [`resolve`] as a product install is.
@@ -179,7 +185,7 @@ pub(crate) fn fixture(root: &Path) -> JsRuntime {
         copy_dir(&shipped.join(dir), &package.join("src").join(dir));
     }
     std::fs::write(core.join(MANIFEST_FILE), r#"{"program":"./node","packageRoot":"../js"}"#).unwrap();
-    resolve(&core.join("easyhubd"), None).unwrap()
+    resolve(&Unlaned, &core.join("easyhubd"), None).unwrap()
 }
 
 #[cfg(test)]
@@ -221,7 +227,7 @@ mod tests {
     fn no_manifest_is_an_error() {
         let (root, exe) = install("{}");
         std::fs::remove_file(root.path().join("core").join(MANIFEST_FILE)).unwrap();
-        assert!(matches!(resolve(&exe, None), Err(JsRuntimeError::NotInstalled { .. })));
+        assert!(matches!(resolve(&Unlaned, &exe, None), Err(JsRuntimeError::NotInstalled { .. })));
     }
     /// Node reads `<STANDALONE_ROOT>/defaults/shipped-history.json` with `STANDALONE_ROOT` = `<package>/src`; the boot retirement
     /// (`compose_flip::real_core`) roots its pass at `package_root.join("src")`, so on a plain (dev / server) install the history is read
@@ -247,9 +253,9 @@ mod tests {
         std::fs::create_dir_all(root.path().join("app")).unwrap();
         std::fs::write(root.path().join("app/EasyHub"), "").unwrap();
         // Inside an archive only the archive file can be checked.
-        assert!(matches!(resolve(&exe, None), Err(JsRuntimeError::MissingPackage { .. })));
+        assert!(matches!(resolve(&Unlaned, &exe, None), Err(JsRuntimeError::MissingPackage { .. })));
         std::fs::write(root.path().join("runtime.asar"), "").unwrap();
-        let js = resolve(&exe, None).unwrap();
+        let js = resolve(&Unlaned, &exe, None).unwrap();
         assert!(js.electron);
         assert!(js.program.ends_with("app/EasyHub") || js.program.ends_with("app\\EasyHub"));
         assert!(js.package_root.ends_with("node_modules/easyhub") || js.package_root.ends_with("node_modules\\easyhub"));
@@ -262,29 +268,29 @@ mod tests {
         let name = if cfg!(windows) { "nodex.exe" } else { "nodex" };
         std::fs::write(bin.join(name), "").unwrap();
         let path = std::env::join_paths([&bin]).unwrap();
-        assert!(matches!(resolve(&exe, Some(&path)), Err(JsRuntimeError::MissingPackage { .. })));
+        assert!(matches!(resolve(&Unlaned, &exe, Some(&path)), Err(JsRuntimeError::MissingPackage { .. })));
         std::fs::create_dir_all(root.path().join("js/src")).unwrap();
         std::fs::write(root.path().join("js").join(SKILL_ENTRY), "").unwrap();
-        let js = resolve(&exe, Some(&path)).unwrap();
+        let js = resolve(&Unlaned, &exe, Some(&path)).unwrap();
         assert!(!js.electron);
         assert_eq!(js.program, bin.join(name));
-        assert!(matches!(resolve(&exe, None), Err(JsRuntimeError::MissingProgram { .. })));
+        assert!(matches!(resolve(&Unlaned, &exe, None), Err(JsRuntimeError::MissingProgram { .. })));
     }
     #[test]
     fn the_ort_library_is_the_manifests_file_or_an_error() {
         let (root, exe) = install(r#"{"program":"x","packageRoot":"../js"}"#);
-        assert_eq!(resolve_ort_library(&exe).unwrap(), None);
+        assert_eq!(resolve_ort_library(&Unlaned, &exe).unwrap(), None);
 
         let manifest = r#"{"program":"x","packageRoot":"../js","ortLibrary":"../ort/onnxruntime.dll"}"#;
         std::fs::write(root.path().join("core").join(MANIFEST_FILE), manifest).unwrap();
-        assert!(matches!(resolve_ort_library(&exe), Err(JsRuntimeError::MissingOrtLibrary { .. })));
+        assert!(matches!(resolve_ort_library(&Unlaned, &exe), Err(JsRuntimeError::MissingOrtLibrary { .. })));
         std::fs::create_dir_all(root.path().join("ort")).unwrap();
         std::fs::write(root.path().join("ort/onnxruntime.dll"), "").unwrap();
-        assert_eq!(resolve_ort_library(&exe).unwrap(), Some(root.path().join("core").join("../ort/onnxruntime.dll")));
+        assert_eq!(resolve_ort_library(&Unlaned, &exe).unwrap(), Some(root.path().join("core").join("../ort/onnxruntime.dll")));
     }
     #[test]
     fn a_malformed_manifest_is_an_error() {
         let (_root, exe) = install(r#"{"program":"x"}"#);
-        assert!(matches!(resolve(&exe, None), Err(JsRuntimeError::Parse { .. })));
+        assert!(matches!(resolve(&Unlaned, &exe, None), Err(JsRuntimeError::Parse { .. })));
     }
 }
