@@ -16,6 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -231,6 +232,7 @@ impl AppServer {
     /// `HostChannel`.
     pub fn new(core: Arc<dyn CoreHandle>, outgoing: Arc<Outgoing>, origin_of: OriginOf, config: ServerConfig) -> Result<Self, LimitsViolation> {
         config.limits.check()?;
+        outgoing.set_origin_of(Arc::clone(&origin_of));
         Ok(Self {
             shared: Arc::new(Shared {
                 lifecycle: core.lifecycle(),
@@ -265,7 +267,10 @@ impl AppServer {
     /// Installs the per-connection semantic permission resolver; set once before accepting connections.
     /// When installed, returning `None` fails closed and denies all non-handshake RPCs.
     pub fn set_permissions_of(&self, permissions_of: PermissionsOf) -> Result<(), PermissionsOf> {
-        self.shared.permissions_of.set(permissions_of)
+        let for_outgoing = Arc::clone(&permissions_of);
+        self.shared.permissions_of.set(permissions_of)?;
+        self.shared.outgoing.set_permissions_of(for_outgoing);
+        Ok(())
     }
 
     /// Attenuation-only narrowing of a live connection's session permissions.
@@ -311,11 +316,32 @@ impl AppServer {
 }
 
 /// A host connection's binary frames, on their way to the core's media ([`CoreHandle::host_media`]).
-struct CoreMedia(Arc<dyn CoreHandle>);
+/// Re-checks live origin and `DaemonManage` authority on every frame so attenuated or revoked
+/// connections cannot continue injecting host media.
+struct CoreMedia {
+    core: Arc<dyn CoreHandle>,
+    shared: Weak<Shared>,
+    conn: Weak<Connection>,
+}
 
 impl easyhub_core_api::HostMediaSink for CoreMedia {
     fn frame(&self, from: ConnectionId, frame: Bytes) {
-        self.0.host_media().frame(from, frame);
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let Some(conn) = self.conn.upgrade() else {
+            return;
+        };
+        if conn.id != from {
+            return;
+        }
+        let Some(origin) = (shared.origin_of)(from) else {
+            return;
+        };
+        if !crate::permissions::can_act_as_host(origin, shared.effective_permissions(&conn)) {
+            return;
+        }
+        self.core.host_media().frame(from, frame);
     }
 }
 
@@ -518,15 +544,19 @@ impl Shared {
             self.reject_core(conn, &id, &denied);
             return Inbound::Continue;
         }
-        if !request.lone_surrogates.is_empty()
-            && self.effective_permissions(conn).is_some()
-            && precheck(spec, request.params.as_ref()).is_ok()
-            && let Some(at) = free_text::refused(free_text::Kind::Request, spec.method, &request.lone_surrogates)
-        {
-            self.reject(conn, &id, &lone_refusal(&format!("{}.params", spec.method), at));
-            return Inbound::Continue;
-        }
         if !self.authorize_request(conn, spec.method, request.params.as_ref()) {
+            // Only when an otherwise op/status-authorized caller fails closed because `op/status` had an
+            // unmapped scope (`MethodPermission::Deny`) AND carries a refused lone surrogate, report the surrogate refusal.
+            if spec.method == "op/status"
+                && !request.lone_surrogates.is_empty()
+                && crate::permissions::required_method_permission(spec.method, request.params.as_ref()) == crate::permissions::MethodPermission::Deny
+                && self.effective_permissions(conn).is_some_and(|perms| crate::permissions::can_call_any_op_status(perms, request.params.as_ref()))
+                && precheck(spec, request.params.as_ref()).is_ok()
+                && let Some(at) = free_text::refused(free_text::Kind::Request, spec.method, &request.lone_surrogates)
+            {
+                self.reject(conn, &id, &lone_refusal(&format!("{}.params", spec.method), at));
+                return Inbound::Continue;
+            }
             let denied = CoreError::PermissionDenied { method: spec.method.into(), origin };
             self.reject_core(conn, &id, &denied);
             return Inbound::Continue;
@@ -661,12 +691,12 @@ impl Shared {
     }
 
     fn authorize_host_response(&self, conn: &Connection, origin: Origin, method: &str) -> bool {
-        if origin != Origin::Local {
+        let effective = self.effective_permissions(conn);
+        if !crate::permissions::can_act_as_host(origin, effective) {
             return false;
         }
         let required = crate::permissions::required_server_request_response_permission(method);
-        self.effective_permissions(conn)
-            .is_some_and(|perms| perms.contains(easyhub_protocol::DaemonPermission::DaemonManage) && crate::permissions::is_authorized(perms, required))
+        effective.is_some_and(|perms| crate::permissions::is_authorized(perms, required))
     }
 
     fn send_permission_denied_notification(&self, conn: &Connection, origin: Origin, method: &str) {
@@ -861,7 +891,7 @@ impl Shared {
 
     // ---- initialize (P §4.4)
 
-    fn initialize(&self, conn: &Arc<Connection>, id: &RequestId, origin: Origin, params: v1::InitializeParams) -> Inbound {
+    fn initialize(self: &Arc<Self>, conn: &Arc<Connection>, id: &RequestId, origin: Origin, params: v1::InitializeParams) -> Inbound {
         if conn.session().is_some() {
             self.reject(conn, id, &ErrorData::AlreadyInitialized);
             return Inbound::Continue;
@@ -918,7 +948,7 @@ impl Shared {
         }
         // Before the response: a host sends its first picture only after it read that its media was taken.
         if conn.session().and_then(|session| session.host.as_ref()).is_some_and(|host| host.media) {
-            conn.sink.accept_host_media(Arc::new(CoreMedia(Arc::clone(&self.core))));
+            conn.sink.accept_host_media(Arc::new(CoreMedia { core: Arc::clone(&self.core), shared: Arc::downgrade(self), conn: Arc::downgrade(conn) }));
         }
         if let Some(display) = capabilities.tool_output {
             conn.sink.cut_tool_output(display.chars as usize, display.lines as usize);
@@ -1004,10 +1034,21 @@ impl Shared {
                     let position = source.position();
                     feed::FeedPosition { epoch: position.epoch, seq: position.seq }
                 };
+                let effective = self.effective_permissions(conn);
+                let allowed_feed = |id: &FeedId| {
+                    let needed = crate::permissions::feed_permission(id.as_str());
+                    effective.is_some_and(|perms| perms.contains(needed))
+                };
                 let (feed_ids, positions) = match params.feed_ids {
-                    Some(ids) => (None, ids.iter().map(|id| conn.live_feed(id).map(head)).collect()),
+                    Some(ids) => {
+                        if !ids.iter().all(allowed_feed) {
+                            return Dispatch::Ready(Err(CoreError::PermissionDenied { method: spec.method.into(), origin }));
+                        }
+                        (None, ids.iter().map(|id| conn.live_feed(id).map(head)).collect())
+                    }
                     None => {
-                        let (ids, positions) = conn.live_feeds().into_iter().map(|(id, source)| (id, Some(head(source)))).unzip();
+                        let (ids, positions) =
+                            conn.live_feeds().into_iter().filter(|(id, _)| allowed_feed(id)).map(|(id, source)| (id, Some(head(source)))).unzip();
                         (Some(ids), positions)
                     }
                 };
@@ -1045,7 +1086,7 @@ impl Shared {
                 Dispatch::Later(
                     TaskClass::Work,
                     Box::pin(async move {
-                        if window {
+                        if window || !crate::permissions::can_act_as_host(origin, shared.effective_permissions(&conn)) {
                             return Err(CoreError::PermissionDenied { method: spec.method.into(), origin });
                         }
                         let declared = conn.session().is_some_and(|session| session.host.is_some());

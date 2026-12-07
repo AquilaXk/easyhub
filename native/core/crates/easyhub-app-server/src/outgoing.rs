@@ -86,6 +86,10 @@ pub struct Outgoing {
     client_hook: OnceLock<Arc<dyn ClientHook>>,
     /// Who is told of a desktop window joining the app feed's audience (see [`WindowHook`]); set once at start.
     window_hook: OnceLock<Arc<dyn WindowHook>>,
+    /// Live transport origin resolver installed by [`crate::AppServer::new`].
+    origin_of: OnceLock<crate::OriginOf>,
+    /// Live base semantic permission resolver installed by [`crate::AppServer::set_permissions_of`].
+    permissions_of: OnceLock<crate::PermissionsOf>,
     /// Changes whenever the set of model-proxy claimants does ([easyhub_core_api::ClientEpoch]).
     epoch: tokio::sync::watch::Sender<u64>,
 }
@@ -130,7 +134,7 @@ impl easyhub_core_api::DesktopPresence for Outgoing {
 impl easyhub_core_api::ApprovalPresence for Outgoing {
     fn answerable(&self, thread: &ThreadId, surface: &ThreadId) -> bool {
         let (thread, surface) = (FeedId::from(thread.as_str()), FeedId::from(surface.as_str()));
-        self.all_connections().iter().any(|conn| conn.is_eligible(&thread, &surface))
+        self.all_connections().iter().any(|conn| self.can_receive_approvals(conn) && conn.is_eligible(&thread, &surface))
     }
 }
 
@@ -194,8 +198,38 @@ impl Outgoing {
             claim_hook: OnceLock::new(),
             client_hook: OnceLock::new(),
             window_hook: OnceLock::new(),
+            origin_of: OnceLock::new(),
+            permissions_of: OnceLock::new(),
             epoch: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    pub(crate) fn set_origin_of(&self, origin_of: crate::OriginOf) {
+        let _ = self.origin_of.set(origin_of);
+    }
+
+    pub(crate) fn set_permissions_of(&self, permissions_of: crate::PermissionsOf) {
+        let _ = self.permissions_of.set(permissions_of);
+    }
+
+    fn effective_permissions(&self, conn: &Connection) -> Option<easyhub_protocol::PermissionSet> {
+        let base = match self.permissions_of.get() {
+            Some(resolver) => resolver(conn.id),
+            None => Some(easyhub_protocol::PermissionSet::ALL),
+        };
+        conn.attenuated_permissions(base)
+    }
+
+    fn is_authorized_host(&self, conn: &Connection) -> bool {
+        let origin = match self.origin_of.get() {
+            Some(resolver) => resolver(conn.id),
+            None => conn.session().map(|session| session.origin),
+        };
+        origin.is_some_and(|origin| crate::permissions::can_act_as_host(origin, self.effective_permissions(conn)))
+    }
+
+    fn can_receive_approvals(&self, conn: &Connection) -> bool {
+        crate::permissions::can_receive_approvals(self.effective_permissions(conn))
     }
 
     /// Sets the client hook; a second set is refused.
@@ -312,7 +346,7 @@ impl Outgoing {
         self.connections.shards().flat_map(|shard| shard.values().cloned().collect::<Vec<_>>()).collect()
     }
 
-    /// Sends `id` to `conn` if it is eligible and has not received it yet.
+    /// Sends `id` to `conn` if it is eligible, still authorized to receive approvals, and has not received it yet.
     fn deliver(&self, id: &ServerRequestId, conn: &Connection) {
         let mut shard = self.pending.shard(id);
         let Some(pending) = shard.get_mut(id) else {
@@ -325,7 +359,7 @@ impl Outgoing {
         {
             return;
         }
-        if pending.delivered.contains(&conn.id) || !conn.is_eligible(&pending.thread_feed, &pending.surface_feed) {
+        if pending.delivered.contains(&conn.id) || !self.can_receive_approvals(conn) || !conn.is_eligible(&pending.thread_feed, &pending.surface_feed) {
             return;
         }
         if conn.sink.send_control(pending.req.frame.clone()).is_ok() {
@@ -379,31 +413,40 @@ impl Outgoing {
         hosts.push(Claim { host, generation: self.next_claim.fetch_add(1, Ordering::Relaxed), conn: Arc::clone(conn), serves, methods, _attached: attached });
     }
 
-    /// Whether `id` is a connection that holds a host claim now (a claim ends with its connection).
+    /// Whether `id` is a connection that holds an authorized host claim now (a claim ends with its connection or privilege loss).
     pub(crate) fn is_host_claimant(&self, id: ConnectionId) -> bool {
-        lock(&self.hosts).iter().any(|claim| claim.conn.id == id)
+        lock(&self.hosts).iter().any(|claim| claim.conn.id == id && self.is_authorized_host(&claim.conn))
     }
 
-    /// Whether `id` is the connection the visualize role is served by now (the latest claim that declared it, as `claimant`
+    /// Whether `id` is the connection the visualize role is served by now (the latest authorized claim that declared it, as `claimant`
     /// picks it).
     pub(crate) fn is_visualize_claimant(&self, id: ConnectionId) -> bool {
-        lock(&self.hosts).iter().rev().find(|claim| claim.takes(HostCapability::Visualize, None)).is_some_and(|claim| claim.conn.id == id)
+        lock(&self.hosts)
+            .iter()
+            .rev()
+            .find(|claim| claim.takes(HostCapability::Visualize, None) && self.is_authorized_host(&claim.conn))
+            .is_some_and(|claim| claim.conn.id == id)
     }
 
     fn next_host_id(&self) -> RequestId {
         RequestId::String(format!("host-{}", self.next_host_request.fetch_add(1, Ordering::Relaxed)))
     }
 
-    /// The connection serving `capability`: the latest claim that declared it and, for a `method`, listed it or gave no list.
-    /// `unsupportedMethod` when a claim serves the capability but none takes the method.
+    /// The connection serving `capability`: the latest authorized claim that declared it and, for a `method`, listed it or gave no list.
+    /// `unsupportedMethod` when an authorized claim serves the capability but none takes the method.
     fn claimant(&self, capability: HostCapability, method: Option<Method>) -> Result<Arc<Connection>, CoreError> {
         if capability == HostCapability::ModelProxy {
-            return lock(&self.model_proxies).last().cloned().ok_or_else(|| desktop_host_unavailable("noClaimant"));
+            return lock(&self.model_proxies)
+                .iter()
+                .rev()
+                .find(|conn| self.is_authorized_host(conn))
+                .cloned()
+                .ok_or_else(|| desktop_host_unavailable("noClaimant"));
         }
         let hosts = lock(&self.hosts);
-        match select(&hosts, capability, method) {
+        match self.select(&hosts, capability, method) {
             Some(claim) => Ok(Arc::clone(&claim.conn)),
-            None => Err(no_claim(&hosts, capability)),
+            None => Err(self.no_claim(&hosts, capability)),
         }
     }
 
@@ -464,25 +507,29 @@ impl Outgoing {
     /// The claim now serving `capability`, with its connection.
     fn current_claim(&self, capability: HostCapability, method: Method) -> Result<(easyhub_core_api::HostClaim, Arc<Connection>), CoreError> {
         let hosts = lock(&self.hosts);
-        match select(&hosts, capability, Some(method)) {
+        match self.select(&hosts, capability, Some(method)) {
             Some(claim) => {
                 let identity = easyhub_core_api::HostClaim { host: claim.host.clone(), connection: claim.conn.id, generation: claim.generation };
                 Ok((identity, Arc::clone(&claim.conn)))
             }
-            None => Err(no_claim(&hosts, capability)),
+            None => Err(self.no_claim(&hosts, capability)),
         }
     }
-}
 
-/// The claim a request of `capability` (and, for a `method`, one that takes it) is dispatched to: the latest. Dispatch and the
-/// claim generation a request is stamped with select through this alone, so they cannot diverge.
-fn select(hosts: &[Claim], capability: HostCapability, method: Option<Method>) -> Option<&Claim> {
-    hosts.iter().rev().find(|claim| claim.takes(capability, method))
-}
+    /// The claim a request of `capability` (and, for a `method`, one that takes it) is dispatched to: the latest authorized one.
+    /// Dispatch and the claim generation a request is stamped with select through this alone, so they cannot diverge.
+    fn select<'a>(&self, hosts: &'a [Claim], capability: HostCapability, method: Option<Method>) -> Option<&'a Claim> {
+        hosts.iter().rev().find(|claim| claim.takes(capability, method) && self.is_authorized_host(&claim.conn))
+    }
 
-/// Why no claim takes a request: none serves the capability (`noClaimant`), or some do and none lists the method.
-fn no_claim(hosts: &[Claim], capability: HostCapability) -> CoreError {
-    desktop_host_unavailable(if hosts.iter().any(|claim| claim.serves.contains(&capability)) { UNSUPPORTED_METHOD } else { "noClaimant" })
+    /// Why no claim takes a request: none authorized serves the capability (`noClaimant`), or some do and none lists the method.
+    fn no_claim(&self, hosts: &[Claim], capability: HostCapability) -> CoreError {
+        desktop_host_unavailable(if hosts.iter().any(|claim| claim.serves.contains(&capability) && self.is_authorized_host(&claim.conn)) {
+            UNSUPPORTED_METHOD
+        } else {
+            "noClaimant"
+        })
+    }
 }
 
 /// The detail of a method the serving claimant did not list, or answered as JSON-RPC method-not-found.
@@ -611,7 +658,7 @@ impl HostChannel for Outgoing {
         if capability == HostCapability::ModelProxy {
             return None;
         }
-        select(&lock(&self.hosts), capability, Some(method)).map(|claim| claim.generation)
+        self.select(&lock(&self.hosts), capability, Some(method)).map(|claim| claim.generation)
     }
 
     async fn request(&self, capability: HostCapability, method: Method, params: Value) -> Result<Value, HostError> {

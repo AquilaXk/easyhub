@@ -22,6 +22,8 @@ pub enum MethodPermission {
     Require(DaemonPermission),
     /// Requires every permission bit in a non-empty [`PermissionSet`].
     RequireAll(PermissionSet),
+    /// Requires at least one permission bit in a non-empty [`PermissionSet`].
+    RequireAny(PermissionSet),
     /// Unknown or unclassified method: always refused (fail-closed), even for `PermissionSet::ALL`.
     Deny,
 }
@@ -33,8 +35,52 @@ pub const fn is_authorized(granted: PermissionSet, requirement: MethodPermission
         MethodPermission::Handshake | MethodPermission::AlwaysAllowed => true,
         MethodPermission::Require(permission) => granted.contains(permission),
         MethodPermission::RequireAll(required) => !required.is_empty() && granted.contains_all(required),
+        MethodPermission::RequireAny(allowed) => !allowed.is_empty() && !granted.intersection(allowed).is_empty(),
         MethodPermission::Deny => false,
     }
+}
+
+/// Whether `origin` and `effective` satisfy the host / model-proxy authority requirement
+/// (`Origin::Local` + `DaemonManage`).
+#[inline]
+pub const fn can_act_as_host(origin: Origin, effective: Option<PermissionSet>) -> bool {
+    if !matches!(origin, Origin::Local) {
+        return false;
+    }
+    match effective {
+        Some(perms) => perms.contains(DaemonPermission::DaemonManage),
+        None => false,
+    }
+}
+
+/// Whether `effective` holds permission to receive pending approval requests
+/// (`WorkspaceRead`, `WorkspaceWrite`, or `HubExecute`).
+#[inline]
+pub const fn can_receive_approvals(effective: Option<PermissionSet>) -> bool {
+    const APPROVAL_VISIBILITY: PermissionSet = PermissionSet::singleton(DaemonPermission::WorkspaceRead)
+        .union(PermissionSet::singleton(DaemonPermission::WorkspaceWrite))
+        .union(PermissionSet::singleton(DaemonPermission::HubExecute));
+    match effective {
+        Some(perms) => !perms.intersection(APPROVAL_VISIBILITY).is_empty(),
+        None => false,
+    }
+}
+
+/// Whether `effective` holds at least one permission able to invoke `op/status` for the requested `fence` mode.
+pub(crate) fn can_call_any_op_status(effective: PermissionSet, params: Option<&Value>) -> bool {
+    const READ_ANY: PermissionSet = PermissionSet::singleton(DaemonPermission::DaemonRead)
+        .union(PermissionSet::singleton(DaemonPermission::WorkspaceRead))
+        .union(PermissionSet::singleton(DaemonPermission::HubExecute))
+        .union(PermissionSet::singleton(DaemonPermission::AutomationManage))
+        .union(PermissionSet::singleton(DaemonPermission::AccessManage));
+    const FENCE_ANY: PermissionSet = PermissionSet::singleton(DaemonPermission::DaemonManage)
+        .union(PermissionSet::singleton(DaemonPermission::WorkspaceWrite))
+        .union(PermissionSet::singleton(DaemonPermission::HubExecute))
+        .union(PermissionSet::singleton(DaemonPermission::AutomationManage))
+        .union(PermissionSet::singleton(DaemonPermission::AccessManage));
+    let fence = !matches!(params.and_then(|p| p.get("fence")), None | Some(Value::Bool(false)));
+    let allowed = if fence { FENCE_ANY } else { READ_ANY };
+    !effective.intersection(allowed).is_empty()
 }
 
 /// Authorizes privileged `initialize` capability claims against transport origin and effective permissions.
@@ -49,42 +95,40 @@ pub fn authorize_initialize_capabilities(origin: Origin, effective: Option<Permi
         return true;
     };
     let claims_host_or_proxy = caps.host.is_some() || caps.model_proxy == Some(true);
-    if claims_host_or_proxy {
-        if origin != Origin::Local {
-            return false;
-        }
-        if !effective.is_some_and(|perms| perms.contains(DaemonPermission::DaemonManage)) {
-            return false;
-        }
+    if claims_host_or_proxy && !can_act_as_host(origin, effective) {
+        return false;
     }
-    if caps.approvals_inbox == Some(true) {
-        let can_receive_approvals = effective.is_some_and(|perms| {
-            perms.contains(DaemonPermission::WorkspaceRead) || perms.contains(DaemonPermission::WorkspaceWrite) || perms.contains(DaemonPermission::HubExecute)
-        });
-        if !can_receive_approvals {
-            return false;
-        }
+    if caps.approvals_inbox == Some(true) && !can_receive_approvals(effective) {
+        return false;
     }
     true
 }
 
 fn is_daemon_feed_id(feed_id: &str) -> bool {
-    feed_id == "app" || feed_id.starts_with("login:")
+    feed_id == "app" || feed_id == "ports" || feed_id == "connections" || feed_id.starts_with("login:")
+}
+
+/// Permission required to read or subscribe to `feed_id` (fail-closed to `WorkspaceRead`).
+pub(crate) fn feed_permission(feed_id: &str) -> DaemonPermission {
+    if is_daemon_feed_id(feed_id) { DaemonPermission::DaemonRead } else { DaemonPermission::WorkspaceRead }
 }
 
 fn feed_heads_permission(params: Option<&Value>) -> MethodPermission {
-    let Some(ids) = params.and_then(|p| p.get("feedIds")).and_then(Value::as_array) else {
-        return MethodPermission::Require(DaemonPermission::DaemonRead);
+    const BOTH: PermissionSet = PermissionSet::singleton(DaemonPermission::DaemonRead).union(PermissionSet::singleton(DaemonPermission::WorkspaceRead));
+    let Some(raw_ids) = params.and_then(|p| p.get("feedIds")).filter(|value| !value.is_null()) else {
+        return MethodPermission::RequireAny(BOTH);
+    };
+    let Some(ids) = raw_ids.as_array() else {
+        return MethodPermission::RequireAll(BOTH);
     };
     if ids.is_empty() {
-        return MethodPermission::Require(DaemonPermission::DaemonRead);
+        return MethodPermission::RequireAny(BOTH);
     }
-    const BOTH: PermissionSet = PermissionSet::singleton(DaemonPermission::DaemonRead).union(PermissionSet::singleton(DaemonPermission::WorkspaceRead));
     let mut required = PermissionSet::EMPTY;
     for entry in ids {
         match entry.as_str() {
-            Some(id) if is_daemon_feed_id(id) => required.insert(DaemonPermission::DaemonRead),
-            _ => required.insert(DaemonPermission::WorkspaceRead),
+            Some(id) => required.insert(feed_permission(id)),
+            None => required.insert(DaemonPermission::WorkspaceRead),
         }
         if required == BOTH {
             break;
@@ -194,7 +238,7 @@ fn op_status_permission(params: Option<&Value>) -> MethodPermission {
     };
     let fence = !matches!(params.and_then(|p| p.get("fence")), None | Some(Value::Bool(false)));
     if let Some(thread_id) = scope.strip_prefix("thread:") {
-        if thread_id.is_empty() {
+        if thread_id.trim().is_empty() {
             return MethodPermission::Deny;
         }
         return MethodPermission::Require(op_domain_permission(OpDomain::Thread, fence));
@@ -290,14 +334,10 @@ pub fn required_method_permission(method: &str, params: Option<&Value>) -> Metho
             "unsubscribe" => MethodPermission::AlwaysAllowed,
             "heads" => feed_heads_permission(params),
             "subscribe" => {
-                // Fail-closed: only explicit daemon feeds (`app`, `login:*`) use `daemon.read`;
+                // Fail-closed: only explicit daemon feeds (`app`, `ports`, `connections`, `login:*`) use `daemon.read`;
                 // bare thread feeds (`sess_*`) and scoped workspace/terminal/process/lsp/fs/search/git/media feeds require `workspace.read`.
                 let feed_id = params.and_then(|p| p.get("feedId")).and_then(Value::as_str).unwrap_or("");
-                if is_daemon_feed_id(feed_id) {
-                    MethodPermission::Require(DaemonPermission::DaemonRead)
-                } else {
-                    MethodPermission::Require(DaemonPermission::WorkspaceRead)
-                }
+                MethodPermission::Require(feed_permission(feed_id))
             }
             _ => MethodPermission::Deny,
         },
@@ -1191,7 +1231,7 @@ mod tests {
             MethodPermission::Require(DaemonPermission::WorkspaceWrite)
         );
         // Unknown, empty, or malformed scopes fail closed even for PermissionSet::ALL.
-        for bogus in ["", "thread:", "unknown", "workflow", "Config", "project_fs", "remote_access"] {
+        for bogus in ["", "thread:", "thread:   ", "unknown", "workflow", "Config", "project_fs", "remote_access"] {
             for fence in [false, true] {
                 let req = required_method_permission("op/status", Some(&json!({ "scope": bogus, "fence": fence })));
                 assert_eq!(req, MethodPermission::Deny, "bogus scope `{bogus}` fence={fence} must fail closed");
@@ -1206,6 +1246,7 @@ mod tests {
         let daemon_read = PermissionSet::singleton(DaemonPermission::DaemonRead);
         let ws_read = PermissionSet::singleton(DaemonPermission::WorkspaceRead);
         let both = daemon_read.union(ws_read);
+        let hub_exec = PermissionSet::singleton(DaemonPermission::HubExecute);
 
         let mixed = required_method_permission("feed/heads", Some(&json!({ "feedIds": ["app", "sess_1"] })));
         assert_eq!(mixed, MethodPermission::RequireAll(both));
@@ -1223,16 +1264,26 @@ mod tests {
         assert_eq!(mixed_empty_id, MethodPermission::RequireAll(both));
 
         assert_eq!(
-            required_method_permission("feed/heads", Some(&json!({ "feedIds": ["app", "login:flow1"] }))),
+            required_method_permission("feed/heads", Some(&json!({ "feedIds": ["app", "ports", "connections", "login:flow1"] }))),
             MethodPermission::Require(DaemonPermission::DaemonRead)
         );
         assert_eq!(
             required_method_permission("feed/heads", Some(&json!({ "feedIds": ["sess_1", "terminal:t1"] }))),
             MethodPermission::Require(DaemonPermission::WorkspaceRead)
         );
-        assert_eq!(required_method_permission("feed/heads", Some(&json!({ "feedIds": [] }))), MethodPermission::Require(DaemonPermission::DaemonRead));
-        assert_eq!(required_method_permission("feed/heads", Some(&json!({}))), MethodPermission::Require(DaemonPermission::DaemonRead));
+        // Omitted, null, or empty feedIds allows either read domain (live feeds are further filtered per connection).
+        for omitted in [json!({}), json!({ "feedIds": null }), json!({ "feedIds": [] })] {
+            let req = required_method_permission("feed/heads", Some(&omitted));
+            assert_eq!(req, MethodPermission::RequireAny(both));
+            assert!(is_authorized(daemon_read, req));
+            assert!(is_authorized(ws_read, req));
+            assert!(!is_authorized(hub_exec, req));
+            assert!(!is_authorized(PermissionSet::EMPTY, req));
+        }
+        // Malformed non-array feedIds fails closed to requiring both read permissions.
+        assert_eq!(required_method_permission("feed/heads", Some(&json!({ "feedIds": "app" }))), MethodPermission::RequireAll(both));
         assert!(!is_authorized(PermissionSet::ALL, MethodPermission::RequireAll(PermissionSet::EMPTY)));
+        assert!(!is_authorized(PermissionSet::ALL, MethodPermission::RequireAny(PermissionSet::EMPTY)));
     }
 
     #[test]

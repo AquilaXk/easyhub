@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use bytes::Bytes;
+use easyhub_core_api::ApprovalPresence;
+use easyhub_core_api::FeedSource;
 use easyhub_core_api::HostCapability;
 use easyhub_core_api::HostChannel;
 use easyhub_core_api::ServerRequestSink;
@@ -396,4 +398,173 @@ async fn op_status_and_mixed_feed_heads_enforce_fail_closed_permissions_end_to_e
     let full = rig.ready(4, json!({}));
     full.request(1, "op/status", json!({ "scope": "bogus", "opIds": [], "fence": false }));
     assert_eq!(full.response(1).await["error"]["data"]["reason"], "permissionDenied");
+}
+
+#[tokio::test]
+async fn unauthorized_lone_surrogate_requests_return_permission_denied_not_invalid_params() {
+    let rig = Rig::new();
+    let map: Arc<Mutex<HashMap<ConnectionId, Option<PermissionSet>>>> = Arc::default();
+    let lookup = Arc::clone(&map);
+    rig.server.set_permissions_of(Arc::new(move |id| lookup.lock().unwrap().get(&id).copied().flatten())).ok().unwrap();
+
+    // WorkspaceRead-only client calling DaemonManage method with a lone surrogate must get PermissionDenied.
+    map.lock().unwrap().insert(ConnectionId(1), Some(set(&[DaemonPermission::WorkspaceRead])));
+    let ws_ro = rig.ready(1, json!({}));
+    ws_ro.send_text(r#"{"id":1,"method":"config/batchWrite","params":{"opId":"a\ud800","writes":[]}}"#);
+    let resp = ws_ro.response(1).await;
+    assert_eq!(resp["error"]["data"]["reason"], "permissionDenied", "unauthorized lone surrogate must not leak invalidParams: {resp}");
+
+    // WorkspaceRead-only client calling op/status on daemon domain with lone surrogate in opIds must get PermissionDenied.
+    ws_ro.send_text(r#"{"id":2,"method":"op/status","params":{"scope":"config","opIds":["a\ud800"],"fence":false}}"#);
+    let resp = ws_ro.response(2).await;
+    assert_eq!(resp["error"]["data"]["reason"], "permissionDenied", "cross-domain op/status lone surrogate must not leak invalidParams: {resp}");
+
+    // Empty-permissions client calling op/status with lone surrogate in scope must get PermissionDenied.
+    map.lock().unwrap().insert(ConnectionId(2), Some(PermissionSet::EMPTY));
+    let empty = rig.ready(2, json!({}));
+    empty.send_text(r#"{"id":1,"method":"op/status","params":{"scope":"a\ud800","opIds":[],"fence":false}}"#);
+    let resp = empty.response(1).await;
+    assert_eq!(resp["error"]["data"]["reason"], "permissionDenied", "empty perms op/status lone surrogate must return permissionDenied: {resp}");
+
+    // DaemonRead-only client calling op/status fence:true with lone surrogate in scope lacks any fence permission -> PermissionDenied.
+    map.lock().unwrap().insert(ConnectionId(3), Some(set(&[DaemonPermission::DaemonRead])));
+    let daemon_ro = rig.ready(3, json!({}));
+    daemon_ro.send_text(r#"{"id":1,"method":"op/status","params":{"scope":"a\ud800","opIds":[],"fence":true}}"#);
+    let resp = daemon_ro.response(1).await;
+    assert_eq!(resp["error"]["data"]["reason"], "permissionDenied", "read-only op/status fence lone surrogate must return permissionDenied: {resp}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn attenuation_and_revocation_immediately_halt_approvals_media_and_host_dispatch() {
+    let rig = Rig::new();
+    let map: Arc<Mutex<HashMap<ConnectionId, Option<PermissionSet>>>> = Arc::default();
+    let lookup = Arc::clone(&map);
+    rig.server.set_permissions_of(Arc::new(move |id| lookup.lock().unwrap().get(&id).copied().flatten())).ok().unwrap();
+
+    // 1. Approvals inbox stops receiving newly published approvals after attenuation or revocation.
+    map.lock().unwrap().insert(ConnectionId(1), Some(set(&[DaemonPermission::WorkspaceRead, DaemonPermission::DaemonRead])));
+    let inbox = rig.ready(1, json!({ "approvalsInbox": true }));
+    rig.core.mock.directory().insert(ThreadId::from("t-inbox"));
+    assert!(rig.outgoing.answerable(&ThreadId::from("t-inbox"), &ThreadId::from("t-inbox")));
+
+    let publish_approval = |req_id: &str, order: u64| {
+        let frame = json!({
+            "id": req_id,
+            "method": "item/tool/requestApproval",
+            "params": { "threadId": "t-inbox" },
+        });
+        rig.outgoing.publish(PendingServerRequest {
+            id: ServerRequestId(req_id.to_owned()),
+            method: Method("item/tool/requestApproval"),
+            thread: ThreadId::from("t-inbox"),
+            surface: ThreadId::from("t-inbox"),
+            order,
+            frame: Bytes::from(frame.to_string()),
+        });
+    };
+
+    publish_approval("req-before", 1);
+    assert_eq!(inbox.drain().len(), 1, "authorized approvalsInbox receives approval before attenuation");
+
+    // Attenuate to DaemonRead only (drops WorkspaceRead) -> new approvals must NOT be delivered.
+    assert_eq!(inbox.handle.attenuate_permissions(set(&[DaemonPermission::DaemonRead])), Ok(set(&[DaemonPermission::DaemonRead])));
+    assert!(!rig.outgoing.answerable(&ThreadId::from("t-inbox"), &ThreadId::from("t-inbox")));
+    publish_approval("req-after-atten", 2);
+    assert!(inbox.drain().is_empty(), "attenuated approvalsInbox must not receive new approvals");
+
+    // 2. Host media sink drops binary frames after attenuation or revocation.
+    map.lock().unwrap().insert(ConnectionId(2), Some(PermissionSet::ALL));
+    let media_host = rig.ready(2, json!({ "host": { "media": true } }));
+    assert!(media_host.wire.binary_frame(Bytes::from_static(b"allowed-frame")));
+    assert_eq!(rig.core.mock.media().frames().len(), 1);
+
+    // Drop DaemonManage via attenuation -> binary frames are dropped before reaching core.host_media().
+    let no_manage = set(&[DaemonPermission::DaemonRead]);
+    assert_eq!(media_host.handle.attenuate_permissions(no_manage), Ok(no_manage));
+    assert!(media_host.wire.binary_frame(Bytes::from_static(b"blocked-after-atten")));
+    assert_eq!(rig.core.mock.media().frames().len(), 1, "attenuated host must not inject media frames");
+
+    // 3. ModelProxy and host/* dispatch skip attenuated/revoked claimants and fail over to authorized ones.
+    map.lock().unwrap().insert(ConnectionId(3), Some(set(&[DaemonPermission::DaemonManage])));
+    let backup = rig.ready(3, json!({ "modelProxy": true, "host": { "systemProxy": true } }));
+    backup.request(1, "host/claim", json!({ "hostId": "backup" }));
+    assert_eq!(backup.response(1).await["result"], json!({}));
+
+    map.lock().unwrap().insert(ConnectionId(4), Some(PermissionSet::ALL));
+    let latest = rig.ready(4, json!({ "modelProxy": true, "host": { "systemProxy": true } }));
+    latest.request(1, "host/claim", json!({ "hostId": "latest" }));
+    assert_eq!(latest.response(1).await["result"], json!({}));
+
+    // Attenuate latest (drops DaemonManage) -> new model/proxy/execute and host/systemProxy/resolve must route to backup, never latest.
+    assert_eq!(latest.handle.attenuate_permissions(no_manage), Ok(no_manage));
+
+    let outgoing_proxy = rig.outgoing.clone();
+    let proxy_call = tokio::spawn(async move {
+        outgoing_proxy.request_streamed(HostCapability::ModelProxy, Method("model/proxy/execute"), json!({ "prompt": "secret" }), &mut |_| {}).await
+    });
+    let forwarded_proxy = backup.frames(1).await.remove(0).body;
+    assert_eq!(forwarded_proxy["method"], "model/proxy/execute");
+    assert!(latest.drain().is_empty(), "attenuated modelProxy claimant must not receive new model/proxy/execute");
+    backup.send(json!({ "id": forwarded_proxy["id"], "result": "from-backup" }));
+    assert_eq!(proxy_call.await.unwrap(), Ok(json!("from-backup")));
+
+    let outgoing_sys = rig.outgoing.clone();
+    let sys_call = tokio::spawn(async move {
+        outgoing_sys.request(HostCapability::SystemProxy, Method("host/systemProxy/resolve"), json!({ "url": "https://example.com" })).await
+    });
+    let forwarded_sys = backup.frames(1).await.remove(0).body;
+    assert_eq!(forwarded_sys["method"], "host/systemProxy/resolve");
+    assert!(latest.drain().is_empty(), "attenuated host claimant must not receive new host/* requests");
+    backup.send(json!({ "id": forwarded_sys["id"], "result": { "rules": "DIRECT" } }));
+    assert_eq!(sys_call.await.unwrap(), Ok(json!({ "rules": "DIRECT" })));
+
+    // Revoke backup too (permissions_of -> None) -> noClaimant.
+    map.lock().unwrap().insert(ConnectionId(3), None);
+    assert!(!rig.outgoing.serves(HostCapability::ModelProxy));
+    assert!(!rig.outgoing.serves(HostCapability::SystemProxy));
+}
+
+#[tokio::test]
+async fn omitted_feed_heads_filters_live_feeds_after_attenuation_and_allows_workspace_only() {
+    let rig = Rig::new();
+    let map: Arc<Mutex<HashMap<ConnectionId, Option<PermissionSet>>>> = Arc::default();
+    let lookup = Arc::clone(&map);
+    rig.server.set_permissions_of(Arc::new(move |id| lookup.lock().unwrap().get(&id).copied().flatten())).ok().unwrap();
+
+    let thread = rig.core.mock.directory().insert(ThreadId::from("sess_1"));
+    let ws_feed: Arc<dyn FeedSource> = thread.feed().clone();
+    rig.core.hold_scoped("sess_1", ws_feed);
+
+    // Client 1 starts with DaemonRead + WorkspaceRead and subscribes to both "app" and "sess_1".
+    let both = set(&[DaemonPermission::DaemonRead, DaemonPermission::WorkspaceRead]);
+    map.lock().unwrap().insert(ConnectionId(1), Some(both));
+    let client = rig.ready(1, json!({}));
+    client.request(1, "app/subscribe", json!({}));
+    assert!(client.response(1).await.get("result").is_some());
+    client.request(2, "feed/subscribe", json!({ "feedId": "sess_1" }));
+    assert!(client.response(2).await.get("result").is_some());
+    client.drain();
+
+    // Attenuate to DaemonRead only (drops WorkspaceRead) -> feed/heads {} must NOT return "sess_1".
+    let daemon_only = set(&[DaemonPermission::DaemonRead]);
+    assert_eq!(client.handle.attenuate_permissions(daemon_only), Ok(daemon_only));
+    client.request(3, "feed/heads", json!({}));
+    let heads = client.response(3).await;
+    assert_eq!(heads["result"]["feedIds"], json!(["app"]), "attenuated feed/heads {{}} must filter out unauthorized workspace feeds: {heads}");
+
+    // Client 2 holds WorkspaceRead only -> feed/heads {} works and returns its live workspace feed.
+    map.lock().unwrap().insert(ConnectionId(2), Some(set(&[DaemonPermission::WorkspaceRead])));
+    let ws_only = rig.ready(2, json!({}));
+    ws_only.request(1, "feed/subscribe", json!({ "feedId": "sess_1" }));
+    assert!(ws_only.response(1).await.get("result").is_some());
+    ws_only.drain();
+    ws_only.request(2, "feed/heads", json!({}));
+    let ws_heads = ws_only.response(2).await;
+    assert_eq!(ws_heads["result"]["feedIds"], json!(["sess_1"]), "workspace.read-only client must read its own live feeds: {ws_heads}");
+
+    // Client 3 holds HubExecute only (neither DaemonRead nor WorkspaceRead) -> feed/heads {} is denied.
+    map.lock().unwrap().insert(ConnectionId(3), Some(set(&[DaemonPermission::HubExecute])));
+    let exec_only = rig.ready(3, json!({}));
+    exec_only.request(1, "feed/heads", json!({}));
+    assert_eq!(exec_only.response(1).await["error"]["data"]["reason"], "permissionDenied");
 }
