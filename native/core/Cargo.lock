@@ -1824,6 +1824,7 @@ dependencies = [
  "easyhub-workspace-hack",
  "fancy-regex",
  "futures",
+ "hmac 0.12.1",
  "jsonschema",
  "regex",
  "serde_json",

@@ -112,6 +112,9 @@ pub struct RunConfig {
     /// request so a choice made after a refusal applies to the very next send. They are a projection of the history that
     /// goes on the wire: the transcript itself is never rewritten by them.
     pub image_overlay: Option<ImageOverlayLoad>,
+    /// Opt-in stateless HMAC PII redaction applied to model-bound wire messages only;
+    /// `None` (default) leaves requests byte-identical and never mutates stored transcript rows.
+    pub pii_redaction: Option<crate::compact::pii::PiiRedactionConfig>,
 }
 
 /// Reads the session's image overlay; the text is why it could not be read.
@@ -147,6 +150,7 @@ impl RunConfig {
             live_cwd: None,
             history: None,
             image_overlay: None,
+            pii_redaction: None,
         }
     }
 }
@@ -585,6 +589,8 @@ pub struct Run {
     pub(crate) dropped_tools: std::collections::HashMap<String, String>,
     /// Why the request just built cannot be sent because of the session's image choices (see `with_image_choices`).
     pub(crate) image_choices_refusal: Option<String>,
+    /// Why the request just built cannot be sent because opt-in PII redaction failed closed.
+    pub(crate) pii_redaction_refusal: Option<String>,
     /// The tool surface frozen for the requests of this run (`fixedProviderToolSurface`): the first request
     /// takes the session's tools, later ones keep its eager prefix and adopt changed MCP definitions.
     pub(crate) fixed_surface: Option<Arc<[easyhub_core_api::domain::provider::ToolDefinition]>>,
@@ -763,6 +769,7 @@ impl Run {
             last_reminder: None,
             dropped_tools: std::collections::HashMap::new(),
             image_choices_refusal: None,
+            pii_redaction_refusal: None,
             fixed_surface: None,
             sent_tools: Default::default(),
             reissue: None,

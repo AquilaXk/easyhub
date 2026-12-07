@@ -73,6 +73,16 @@ dependency scheduling (`native/core/crates/easyhub-tools/src/orch/receipts.rs`, 
 `subagents/acceptance_checks.py`, and `subagents/batch_dependencies.py` designs.
 Eight bundled default skills (`src/defaults/skills/{deep-research,academic-paper-review,code-documentation,newsletter-generation,consulting-analysis,skill-reviewer,github-deep-research,systematic-literature-review}/`)
 are adapted from DeerFlow's MIT-licensed `skills/public/` collection for EasyHub's tool and validation conventions.
+The clean-room Rust opt-in HMAC PII masking (`native/core/crates/easyhub-agent/src/compact/pii.rs`),
+incremental durable-context snapshot/delta planner (`native/core/crates/easyhub-agent/src/durable_context.rs`),
+tool-less pre-approval reviewer and hardened `typesafe` transport defense (`native/core/crates/easyhub-tools/src/policy/{reviewer,typesafe}.rs`),
+multi-field `ask_user` form schema/validation (`native/core/crates/easyhub-tools/src/state/ask_user.rs`),
+deterministic run postmortem analyzer (`native/core/crates/easyhub-trace/src/postmortem.rs`),
+sandboxed HTML transcript projection/export (`native/core/crates/easyhub-core-session/src/session/transcript_export.rs`),
+and public-IP-free outbound IM channel adapters (`native/core/crates/easyhub-services/src/channels/outbound/`)
+reference DeerFlow's `pii_redaction_middleware.py`, `durable_context_middleware.py`, `approvals/reviewer.py`,
+`guardrails/typesafe.py`, `typesafe/client.py`, `clarification_middleware.py`, `postmortem.py`,
+`share_snapshot.py`, and `backend/app/channels/{base,telegram,slack,discord}.py` designs.
 Full license text: `LICENSES/MIT.txt`.
 
 ### Visual Studio Code — Copyright (c) Microsoft Corporation

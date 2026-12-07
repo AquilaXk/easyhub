@@ -380,11 +380,32 @@ impl Run {
         }
         let messages = if self.unprojected { self.messages.iter().map(AgentMessage::wire).collect() } else { crate::project::project_for_wire(&self.messages) };
         let messages = self.with_image_choices(messages);
+        let messages = self.with_pii_redaction(messages);
         // The tail reminder rides on this request only; the assistant turn it
         // produces keeps its text.
         let (request, reminder) = assemble_request(&self.model, options, messages, self.env.tail.as_deref(), self.request_tools());
         self.last_reminder = reminder;
         request
+    }
+
+    /// Applies opt-in stateless HMAC PII masking to wire messages only; `self.messages` stays untouched.
+    /// Fails closed (refusing the send) if redaction is enabled with an invalid config or oversized payload.
+    fn with_pii_redaction(&mut self, mut messages: Vec<Message>) -> Vec<Message> {
+        self.pii_redaction_refusal = None;
+        let Some(cfg) = self.config.pii_redaction.as_ref().filter(|c| c.enabled) else {
+            return messages;
+        };
+        let redactor = match crate::compact::pii::PiiRedactor::new(cfg.clone()) {
+            Ok(redactor) => redactor,
+            Err(err) => {
+                self.pii_redaction_refusal = Some(format!("Nothing was sent. Opt-in PII redaction failed closed: {err}"));
+                return messages;
+            }
+        };
+        if let Err(err) = redactor.redact_wire_messages(&mut messages) {
+            self.pii_redaction_refusal = Some(format!("Nothing was sent. Opt-in PII redaction failed closed: {err}"));
+        }
+        messages
     }
 
     /// `messages` as the session's image choices project them: an image the person chose to continue without is left out, a
@@ -512,7 +533,7 @@ impl Run {
             self.drop_eager();
             self.served_model = None;
             let request = Arc::new(self.build_request());
-            if let Some(message) = self.image_choices_refusal.take() {
+            if let Some(message) = self.image_choices_refusal.take().or_else(|| self.pii_redaction_refusal.take()) {
                 let mut error = ProviderError::new(ErrorKind::InvalidRequest, DeliveryState::NotSent);
                 error.message = message;
                 return Err(AgentError::Provider(Box::new(error)));

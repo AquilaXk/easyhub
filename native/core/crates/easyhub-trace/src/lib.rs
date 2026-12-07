@@ -14,6 +14,7 @@
 
 mod builders;
 mod config;
+pub mod postmortem;
 mod record;
 mod spool;
 mod text;

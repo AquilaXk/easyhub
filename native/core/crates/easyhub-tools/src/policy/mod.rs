@@ -21,9 +21,11 @@ pub mod gate;
 pub mod grants;
 pub mod offer;
 pub mod pipeline;
+pub mod reviewer;
 pub mod run_policy;
 pub mod session_grants;
 pub mod surface;
+pub mod typesafe;
 
 pub use action::GrantKey;
 pub use card::CardEnricher;

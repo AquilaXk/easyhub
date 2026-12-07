@@ -330,3 +330,41 @@ pub fn redact_tool_call_secrets(messages: &[AgentMessage]) -> Vec<AgentMessage> 
         })
         .collect()
 }
+
+/// Applies opt-in deterministic HMAC PII redaction to compaction-bound messages without
+/// mutating the caller's live transcript slice. Returns `Err` fail-closed on scan bound violation.
+pub fn redact_compaction_pii(messages: &[AgentMessage], redactor: &super::pii::PiiRedactor) -> Result<Vec<AgentMessage>, super::pii::PiiError> {
+    if !redactor.is_enabled() {
+        return Ok(messages.to_vec());
+    }
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut copy = m.clone();
+        match &mut copy.message.content {
+            easyhub_core_api::domain::provider::Content::Text(text) => {
+                let redacted = redactor.redact_text(text)?;
+                if redacted != text.as_ref() {
+                    *text = redacted.into();
+                }
+            }
+            easyhub_core_api::domain::provider::Content::Parts(parts) => {
+                for part in parts.iter_mut() {
+                    if let easyhub_core_api::domain::provider::ContentPart::Text(text, _) = part {
+                        let redacted = redactor.redact_text(text)?;
+                        if redacted != *text {
+                            *text = redacted;
+                        }
+                    }
+                }
+            }
+        }
+        for call in &mut copy.message.tool_calls {
+            let (next_args, changed) = redactor.redact_json(&call.arguments)?;
+            if changed {
+                call.arguments = next_args;
+            }
+        }
+        out.push(copy);
+    }
+    Ok(out)
+}

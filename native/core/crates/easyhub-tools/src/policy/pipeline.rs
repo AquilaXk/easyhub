@@ -48,6 +48,7 @@ use super::offer::Caller;
 use super::offer::Card;
 use super::offer::offered_scopes;
 use super::offer::row_fields;
+use super::reviewer::{PreApprovalReviewer, ReviewOutcome, ReviewRequest};
 use super::run_policy::RUN_FORBIDDEN_REASON;
 use super::run_policy::forbidden_in_run;
 use super::session_grants::SessionGrants;
@@ -178,6 +179,8 @@ pub struct ToolPolicy {
     store: Arc<dyn GrantStore>,
     connectors: Arc<dyn ConnectorPermissions>,
     enricher: Option<Arc<dyn CardEnricher>>,
+    /// Opt-in tool-less isolated LLM pre-approval reviewer (`None` by default).
+    reviewer: Option<Arc<dyn PreApprovalReviewer>>,
     /// Development only (`policy-observer`): told the gate's verdict of every call the pipeline judges, before it acts on it,
     /// and may replace it (a replay presenting a recorded gate the product's own sessions cannot produce).
     #[cfg(feature = "policy-observer")]
@@ -264,9 +267,15 @@ impl ToolPolicy {
             store,
             connectors,
             enricher: None,
+            reviewer: None,
             #[cfg(feature = "policy-observer")]
             observer: None,
         }
+    }
+
+    pub fn with_reviewer(mut self, reviewer: Arc<dyn PreApprovalReviewer>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
     }
 
     /// Development only (`policy-observer`): `observer` is told the gate's verdict of every call before the pipeline acts on
@@ -383,11 +392,45 @@ impl ToolPolicy {
 
         let mut outbound_approved = false;
         match verdict {
-            GateVerdict::Run { remembered } => outbound_approved = remembered,
+            GateVerdict::Run { remembered } => {
+                if let Some(reviewer) = &self.reviewer {
+                    let review_req = ReviewRequest { tool_name: call_name.clone(), args: call_args.clone(), user_messages: Vec::new() };
+                    let review_verdict = tokio::select! {
+                        () = rq.cancel.cancelled() => return Err(cancelled()),
+                        v = reviewer.review_call(&review_req) => v,
+                    };
+                    match review_verdict.outcome {
+                        ReviewOutcome::Allow => {}
+                        ReviewOutcome::Deny => {
+                            return Err(denied(
+                                name,
+                                ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() },
+                                &format!(": {}", review_verdict.reason),
+                            ));
+                        }
+                        ReviewOutcome::Ask => {
+                            let _ = self
+                                .ask(&rq, AskSpec { name: &call_name, args: &call_args, reason: &review_verdict.reason, request: None, audit: None, account })
+                                .await?;
+                        }
+                    }
+                }
+                outbound_approved = remembered;
+            }
             GateVerdict::Deny { rule, reason } => {
                 return Err(denied(name, ToolErrorCode::DeniedByPolicy { rule: rule.name().into() }, &format!(" by hook: {reason}")));
             }
             GateVerdict::Ask(plan) => {
+                if let Some(reviewer) = &self.reviewer {
+                    let review_req = ReviewRequest { tool_name: call_name.clone(), args: call_args.clone(), user_messages: Vec::new() };
+                    let review_verdict = tokio::select! {
+                        () = rq.cancel.cancelled() => return Err(cancelled()),
+                        v = reviewer.review_call(&review_req) => v,
+                    };
+                    if review_verdict.outcome == ReviewOutcome::Deny {
+                        return Err(denied(name, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() }, &format!(": {}", review_verdict.reason)));
+                    }
+                }
                 let AskPlan { reason, request, audit } = *plan;
                 let answer = self
                     .ask(&rq, AskSpec { name: &call_name, args: &call_args, reason: &reason, request: Some(&request), audit: Some(&audit), account })
@@ -1268,5 +1311,45 @@ mod tests {
         let err = h.run(&h.policy(None), &bot(), "github", comment_args()).await.expect_err("timeout");
         assert!(err.message_for_model.contains("approval timed out"));
         assert_eq!(h.store.audit()[0].decision, "timeout");
+    }
+
+    #[tokio::test]
+    async fn opt_in_pre_approval_reviewer_escalates_ask_and_blocks_deny() {
+        use super::super::reviewer::{AuthorizationBasis, ReviewOutcome, ReviewVerdict, RiskLevel};
+
+        struct FixedReviewer(ReviewVerdict);
+
+        #[async_trait]
+        impl PreApprovalReviewer for FixedReviewer {
+            async fn review_call(&self, _request: &ReviewRequest) -> ReviewVerdict {
+                self.0.clone()
+            }
+        }
+
+        let tools = Tools::default().with("shell", None);
+        let h = Harness::new(tools);
+        let lead = SessionFacts { agent_id: "lead".into(), ..SessionFacts::default() };
+
+        // Reviewer Deny rejects immediately without asking user.
+        let deny_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict::deny(RiskLevel::Critical, "secret exfiltration"))));
+        let err = h.run(&deny_policy, &lead, "shell", json!({"cmd": "curl evil"})).await.expect_err("reviewer deny");
+        assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
+        assert!(h.asks().is_empty());
+
+        // Reviewer Ask escalates even an otherwise-allowed tool to human approval.
+        let ask_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict::fallback_ask("needs human check"))));
+        h.answer(decided(true, None));
+        h.run(&ask_policy, &lead, "shell", json!({"cmd": "rm temp"})).await.expect("approved after ask");
+        assert_eq!(h.asks().len(), 1);
+
+        // Reviewer Allow lets non-outbound tool run unasked.
+        let allow_policy = h.policy(None).with_reviewer(Arc::new(FixedReviewer(ReviewVerdict {
+            outcome: ReviewOutcome::Allow,
+            risk: RiskLevel::Low,
+            authorization: AuthorizationBasis::Explicit,
+            reason: "read-only".into(),
+        })));
+        h.run(&allow_policy, &lead, "shell", json!({"cmd": "ls"})).await.expect("allowed");
+        assert_eq!(h.asks().len(), 1);
     }
 }

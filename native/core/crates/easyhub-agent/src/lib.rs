@@ -18,6 +18,7 @@ pub mod cache_scope;
 pub mod cancel;
 pub mod coerce;
 pub mod compact;
+pub mod durable_context;
 pub mod effort;
 pub mod env;
 mod execution;

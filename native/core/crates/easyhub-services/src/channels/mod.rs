@@ -6,6 +6,7 @@ pub mod admin;
 pub mod bridge;
 pub mod call;
 pub mod intent;
+pub mod outbound;
 pub mod ports;
 pub mod routines_db;
 pub mod running;
