@@ -54,8 +54,9 @@ pub struct AccessSettings {
     dir: PathBuf,
     default_name: Arc<dyn Fn() -> String + Send + Sync>,
     migrated_activation: bool,
-    /// One write at a time, and a read never sees half of one.
-    writes: Mutex<()>,
+    /// One write at a time, and a read never sees half of one; also holds the last coherent
+    /// snapshot observed under this lock so synchronous callers never overwrite or read out of order.
+    writes: Mutex<Option<SettingsSnapshot>>,
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -65,7 +66,7 @@ fn clip(text: &str, max: usize) -> String {
 impl AccessSettings {
     /// `default_name` is the OS host name; it is clipped to the name limit.
     pub fn new(dir: impl Into<PathBuf>, default_name: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
-        Self { dir: dir.into(), default_name, migrated_activation: false, writes: Mutex::new(()) }
+        Self { dir: dir.into(), default_name, migrated_activation: false, writes: Mutex::new(None) }
     }
 
     /// The profile migration puts the activation stamp in the core config, not in `dir`.
@@ -91,6 +92,13 @@ impl AccessSettings {
         }
     }
 
+    /// The last coherent snapshot observed on a lane, or [`Self::fallback_snapshot`] before any lane
+    /// read/write has run.
+    pub fn cached_snapshot(&self) -> SettingsSnapshot {
+        let cached = self.writes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        cached.unwrap_or_else(|| self.fallback_snapshot())
+    }
+
     fn load<P: ReadProof>(&self, lane: &P) -> Stored {
         let Ok(bytes) = easyhub_fsio::read(lane, self.dir.join(SETTINGS_FILE)) else { return Stored::default() };
         // Node cuts the name and the aliases by UTF-16 units, so its file can hold half an emoji (U+FFFD here).
@@ -109,37 +117,44 @@ impl AccessSettings {
         publish_file_with(&self.dir.join(SETTINGS_FILE), &serde_json::to_vec(stored).unwrap_or_default(), Access::OwnerOnly)
     }
 
-    fn view<P: WriteProof>(&self, lane: &P, stored: &Stored) -> SettingsView {
+    fn view_unlocked<P: WriteProof>(&self, lane: &P, stored: &Stored) -> SettingsView {
         SettingsView {
-            enabled: stored.enabled.unwrap_or_else(|| self.is_activated(lane)),
+            enabled: stored.enabled.unwrap_or_else(|| self.is_activated_unlocked(lane)),
             name: stored.name.clone().filter(|name| !name.is_empty()).unwrap_or_else(|| self.default_name()),
             default_name: self.default_name(),
         }
     }
 
-    fn update<P: WriteProof>(&self, lane: &P, patch: impl FnOnce(&mut Stored)) -> Result<Stored, IoError> {
-        let _write = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+    fn build_snapshot_unlocked<P: WriteProof>(&self, lane: &P, stored: Stored) -> SettingsSnapshot {
+        let view = self.view_unlocked(lane, &stored);
+        let disabled = stored.enabled == Some(false);
+        let aliases = stored.device_aliases.unwrap_or_default();
+        SettingsSnapshot { view, disabled, aliases }
+    }
+
+    fn update_snapshot<P: WriteProof>(&self, lane: &P, patch: impl FnOnce(&mut Stored)) -> Result<SettingsSnapshot, IoError> {
+        let mut cache = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = self.load(lane);
         patch(&mut next);
         if next.name.as_deref() == Some("") {
             next.name = None;
         }
         self.save(&next)?;
-        Ok(next)
+        let snap = self.build_snapshot_unlocked(lane, next);
+        *cache = Some(snap.clone());
+        Ok(snap)
     }
 
     pub fn read<P: WriteProof>(&self, lane: &P) -> SettingsView {
-        let _read = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-        self.view(lane, &self.load(lane))
+        self.snapshot(lane).view
     }
 
     pub fn snapshot<P: WriteProof>(&self, lane: &P) -> SettingsSnapshot {
-        let _read = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let stored = self.load(lane);
-        let view = self.view(lane, &stored);
-        let disabled = stored.enabled == Some(false);
-        let aliases = stored.device_aliases.unwrap_or_default();
-        SettingsSnapshot { view, disabled, aliases }
+        let snap = self.build_snapshot_unlocked(lane, stored);
+        *cache = Some(snap.clone());
+        snap
     }
 
     /// True only when the user switched access off; an install that never chose is not "off", so
@@ -149,15 +164,18 @@ impl AccessSettings {
     }
 
     pub fn set_enabled<P: WriteProof>(&self, lane: &P, enabled: bool) -> Result<SettingsView, IoError> {
-        let stored = self.update(lane, |stored| stored.enabled = Some(enabled))?;
-        Ok(self.view(lane, &stored))
+        Ok(self.update_snapshot(lane, |stored| stored.enabled = Some(enabled))?.view)
     }
 
     /// Trims to 64 characters; empty resets to the OS host name.
     pub fn set_name<P: WriteProof>(&self, lane: &P, name: &str) -> Result<SettingsView, IoError> {
+        Ok(self.set_name_snapshot(lane, name)?.view)
+    }
+
+    /// Like [`Self::set_name`], returning the full coherent snapshot captured under the write lock.
+    pub fn set_name_snapshot<P: WriteProof>(&self, lane: &P, name: &str) -> Result<SettingsSnapshot, IoError> {
         let name = clip(name, MAX_REMOTE_PC_NAME_LENGTH);
-        let stored = self.update(lane, |stored| stored.name = Some(name))?;
-        Ok(self.view(lane, &stored))
+        self.update_snapshot(lane, |stored| stored.name = Some(name))
     }
 
     /// Local nicknames of paired devices by credential id.
@@ -167,40 +185,57 @@ impl AccessSettings {
 
     /// Trims to 80 characters; empty clears the alias. Returns the full map.
     pub fn set_device_alias<P: WriteProof>(&self, lane: &P, client_id: &str, alias: &str) -> Result<BTreeMap<String, String>, IoError> {
+        Ok(self.set_device_alias_snapshot(lane, client_id, alias)?.aliases)
+    }
+
+    /// Like [`Self::set_device_alias`], returning the full coherent snapshot captured under the write lock.
+    pub fn set_device_alias_snapshot<P: WriteProof>(&self, lane: &P, client_id: &str, alias: &str) -> Result<SettingsSnapshot, IoError> {
         let alias = clip(alias, MAX_DEVICE_ALIAS_LENGTH);
-        let stored = self.update(lane, |stored| {
+        self.update_snapshot(lane, |stored| {
             let aliases = stored.device_aliases.get_or_insert_with(BTreeMap::new);
             if alias.is_empty() {
                 aliases.remove(client_id);
             } else {
                 aliases.insert(client_id.to_owned(), alias);
             }
-        })?;
-        Ok(stored.device_aliases.unwrap_or_default())
+        })
+    }
+
+    fn is_activated_unlocked<P: WriteProof>(&self, lane: &P) -> bool {
+        if self.migrated_activation || easyhub_fsio::exists(lane, self.dir.join(ACTIVATION_FILE)).unwrap_or(false) {
+            return true;
+        }
+        if LEGACY_EVIDENCE_FILES.iter().any(|name| easyhub_fsio::exists(lane, self.dir.join(name)).unwrap_or(false)) {
+            let _ = self.activate_unlocked(lane);
+            return true;
+        }
+        false
     }
 
     /// Whether this install has ever used remote access. A fresh install must not register on the
     /// relay (trust-on-first-use) until the user asks for it; an install that already holds a
     /// relay identity or the legacy client-trust file counts as activated.
     pub fn is_activated<P: WriteProof>(&self, lane: &P) -> bool {
-        if self.migrated_activation || easyhub_fsio::exists(lane, self.dir.join(ACTIVATION_FILE)).unwrap_or(false) {
-            return true;
-        }
-        if LEGACY_EVIDENCE_FILES.iter().any(|name| easyhub_fsio::exists(lane, self.dir.join(name)).unwrap_or(false)) {
-            let _ = self.activate(lane);
-            return true;
-        }
-        false
+        let _guard = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.is_activated_unlocked(lane)
     }
 
-    /// Only presence is ever read: an activated install is not rewritten.
-    pub fn activate<P: WriteProof>(&self, lane: &P) -> Result<(), IoError> {
+    fn activate_unlocked<P: WriteProof>(&self, lane: &P) -> Result<(), IoError> {
         let path = self.dir.join(ACTIVATION_FILE);
         if easyhub_fsio::exists(lane, &path).unwrap_or(false) {
             return Ok(());
         }
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         publish_file_with(&path, format!("{{\"activatedAt\":{at}}}").as_bytes(), Access::OwnerOnly)
+    }
+
+    /// Only presence is ever read: an activated install is not rewritten.
+    pub fn activate<P: WriteProof>(&self, lane: &P) -> Result<(), IoError> {
+        let mut cache = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.activate_unlocked(lane)?;
+        let stored = self.load(lane);
+        *cache = Some(self.build_snapshot_unlocked(lane, stored));
+        Ok(())
     }
 }
 
@@ -227,5 +262,34 @@ mod tests {
         assert_eq!(after.get("c2").map(String::as_str), Some("second"));
         assert_eq!(after.get("c1"), Some(&format!("{}\u{fffd}", "a".repeat(79))));
         assert!(!settings.read(lane).enabled && settings.read(lane).name.starts_with("nnn"));
+    }
+
+    #[test]
+    fn cached_snapshot_tracks_every_serialized_mutation_and_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AccessSettings::new(dir.path(), Arc::new(|| "HOST".to_owned()));
+        let lane = &easyhub_fsio::Unlaned;
+
+        // Before any lane read/write, cached_snapshot falls back cleanly.
+        let initial = settings.cached_snapshot();
+        assert!(!initial.view.enabled && !initial.disabled && initial.view.name == "HOST" && initial.aliases.is_empty());
+
+        // Activation updates the cached snapshot under the write lock without deadlocking.
+        settings.activate(lane).unwrap();
+        assert!(settings.cached_snapshot().view.enabled);
+
+        let named = settings.set_name_snapshot(lane, "Desk").unwrap();
+        assert_eq!(named.view.name, "Desk");
+        assert_eq!(settings.cached_snapshot(), named);
+
+        let aliased = settings.set_device_alias_snapshot(lane, "c1", "Phone").unwrap();
+        assert_eq!(aliased.aliases.get("c1").map(String::as_str), Some("Phone"));
+        assert_eq!(settings.cached_snapshot(), aliased);
+
+        settings.set_enabled(lane, false).unwrap();
+        let disabled = settings.cached_snapshot();
+        assert!(!disabled.view.enabled && disabled.disabled);
+        assert_eq!(disabled.view.name, "Desk");
+        assert_eq!(disabled.aliases.get("c1").map(String::as_str), Some("Phone"));
     }
 }

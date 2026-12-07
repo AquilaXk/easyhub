@@ -409,7 +409,7 @@ async fn edit_and_write_alias_syntax_guard_end_to_end_with_file_service() {
     use easyhub_core_api::domain::fs::WritePrecondition;
     use easyhub_core_api::domain::fs::WriteRequest;
 
-    let cwd = AbsPath::new(std::path::PathBuf::from("/work")).expect("abs cwd");
+    let cwd = AbsPath::new(std::env::temp_dir().join("easyhub-loop-safety-work")).expect("abs cwd");
     let files = Arc::new(MockFileService::default());
     let tokens = easyhub_rt::testing::tokens();
 

@@ -301,7 +301,6 @@ struct State {
 struct Inner {
     cfg: RuntimeConfig,
     state: Mutex<State>,
-    last_settings: Mutex<Option<SettingsSnapshot>>,
     roster: tokio::sync::OnceCell<Arc<Mutex<Roster>>>,
     /// Starts, rotations and stops run one at a time; a permit is held across the relay dial.
     gate: tokio::sync::Semaphore,
@@ -690,11 +689,8 @@ impl Inner {
     async fn settings_snapshot(&self) -> SettingsSnapshot {
         let settings = self.cfg.settings.clone();
         match self.durable(move |lane| settings.snapshot(lane)).await {
-            Ok(snap) => {
-                *lock(&self.last_settings) = Some(snap.clone());
-                snap
-            }
-            Err(_) => lock(&self.last_settings).clone().unwrap_or_else(|| self.cfg.settings.fallback_snapshot()),
+            Ok(snap) => snap,
+            Err(_) => self.cfg.settings.cached_snapshot(),
         }
     }
 
@@ -779,7 +775,7 @@ impl Inner {
 
     /// Synchronous section publish for `suspend()` using the last settings snapshot read on the lane.
     fn refresh_cached(&self) {
-        let snap = lock(&self.last_settings).clone().unwrap_or_else(|| self.cfg.settings.fallback_snapshot());
+        let snap = self.cfg.settings.cached_snapshot();
         self.publish_section(&snap);
     }
 
@@ -790,11 +786,6 @@ impl Inner {
         ids.sort();
         ids.dedup();
         ids
-    }
-
-    async fn with_aliases(&self, rows: Vec<ClientInfo>) -> Vec<Value> {
-        let aliases = self.settings_snapshot().await.aliases;
-        apply_aliases(rows, &aliases)
     }
 
     /// Today's descriptor: the relay's client URL and token plus the paired devices, `null` while
@@ -871,7 +862,6 @@ impl RemoteRuntime {
                     retry_cancel: None,
                     handshake_timeout: HANDSHAKE_TIMEOUT,
                 }),
-                last_settings: Mutex::new(None),
                 roster: tokio::sync::OnceCell::new(),
                 gate: tokio::sync::Semaphore::new(1),
                 device_drain: tokio::sync::Semaphore::new(1),
@@ -1213,17 +1203,19 @@ impl RemoteRuntime {
     pub async fn set_name(&self, name: &str) -> Result<SettingsView, RemoteError> {
         let settings = self.inner.cfg.settings.clone();
         let name = name.to_owned();
-        let view = self.inner.durable(move |lane| settings.set_name(lane, &name)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
-        self.push_name().await;
-        self.inner.refresh().await;
-        Ok(view)
+        let snap = self.inner.durable(move |lane| settings.set_name_snapshot(lane, &name)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
+        let host = easyhub_js::slice_utf16(&snap.view.name, HOST_NAME_MAX);
+        self.inner.cfg.link.send(&json!({ "type": "desktop-name", "name": host }));
+        self.inner.publish_section(&snap);
+        Ok(snap.view)
     }
 
     pub async fn set_client_alias(&self, client_id: &str, alias: &str) -> Result<(), RemoteError> {
         let settings = self.inner.cfg.settings.clone();
         let (id, alias) = (client_id.to_owned(), alias.to_owned());
-        self.inner.durable(move |lane| settings.set_device_alias(lane, &id, &alias)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
-        self.inner.refresh().await;
+        let snap =
+            self.inner.durable(move |lane| settings.set_device_alias_snapshot(lane, &id, &alias)).await?.map_err(|e| RemoteError::Failed(e.to_string()))?;
+        self.inner.publish_section(&snap);
         Ok(())
     }
 
@@ -1254,11 +1246,12 @@ impl RemoteRuntime {
         let remembered = listed.clone();
         self.inner.with_roster(move |roster, lane| roster.remember(lane, &remembered)).await??;
         // The section names the devices the relay just listed (a publish only when something changed).
-        self.inner.refresh().await;
+        let snap = self.inner.settings_snapshot().await;
+        self.inner.publish_section(&snap);
         let roster = self.inner.roster().await?;
         let pending = lock(&roster).pending();
         let marked = listed.into_iter().map(|row| ClientInfo { pending_removal: pending.contains(&row.id), ..row }).collect();
-        Ok(self.inner.with_aliases(marked).await)
+        Ok(apply_aliases(marked, &snap.aliases))
     }
 
     async fn remember_clients(&self) -> Result<(), RemoteError> {
@@ -1309,11 +1302,11 @@ impl RemoteRuntime {
         startup: impl std::future::Future<Output = Result<(), RemoteError>>,
     ) -> Result<Value, RemoteError> {
         let owner = owner.ok_or_else(|| RemoteError::Invalid("A pairing view needs a connection.".into()))?;
-        let host = self.inner.host_name().await;
         if action == "release" {
             self.inner.pair_effects_call(|code, fx| code.release(fx, owner.id));
             return Ok(Value::Null);
         }
+        let host = self.inner.host_name().await;
         let taken = self.inner.pair_effects_call(|code, fx| {
             let now = now_ms();
             if action == "renew" { code.renew(fx, &host, now, &owner) } else { code.want(fx, &host, now, &owner) }
@@ -1839,7 +1832,11 @@ impl RemoteRuntime {
     }
 
     async fn on_open(&self, live: &Arc<Live>) {
-        let name = self.inner.host_name().await;
+        let snap = self.inner.settings_snapshot().await;
+        if live.cancel.is_cancelled() {
+            return;
+        }
+        let name = easyhub_js::slice_utf16(&snap.view.name, HOST_NAME_MAX);
         {
             let mut state = self.inner.state();
             // Nothing the previous leg declared survives into this one.
@@ -1859,7 +1856,7 @@ impl RemoteRuntime {
         // A fresh leg holds no code of ours: ask for a new one if the screen is open.
         let now = now_ms();
         self.inner.pair_effects_call(|code, fx| code.on_connected(fx, &name, now));
-        self.inner.refresh().await;
+        self.inner.publish_section(&snap);
         let runtime = self.clone();
         let cancel = live.cancel.clone();
         // The receive loop must remain free to settle these requests. Draining already lists when there
@@ -2118,7 +2115,17 @@ impl RemoteRuntime {
     }
 
     async fn on_frame(&self, live: &Arc<Live>, client_id: &str, payload: Payload) {
-        let host = self.inner.host_name().await;
+        // Only a pending handshake frame embeds `hostName` in `e2ee-ready`; established frames
+        // decrypt in memory without touching the durability lane.
+        let host = if self.inner.state().table.is_pending(client_id) {
+            let host = self.inner.host_name().await;
+            if live.cancel.is_cancelled() {
+                return;
+            }
+            host
+        } else {
+            String::new()
+        };
         let routing = Map::new();
         // The open this frame is for is fixed with the frame: everything done for it below belongs to that open.
         let (received, generation) = {

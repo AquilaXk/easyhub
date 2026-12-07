@@ -508,3 +508,91 @@ async fn a_pairing_view_without_a_configured_relay_is_refused_with_the_clear_mes
     assert_eq!(refused.to_string(), crate::leg::NO_RELAY_MESSAGE);
     assert!(refused.to_string().contains("EASYHUB_RELAY_URL") && refused.to_string().contains("no default"), "{refused}");
 }
+
+/// If a leg is cancelled (by `stop()`, `suspend()`, or `rotate()`) while `on_open` is awaiting the
+/// durability-lane settings read, `on_open` must not resurrect `connected`, flip `link_up`, or send
+/// stale open envelopes onto the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_leg_on_open_does_not_resurrect_connected_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = LegLink::default();
+    let (tx, mut rx) = mpsc::channel(16);
+    link.set(Some(tx));
+    let runtime = RemoteRuntime::new(
+        RuntimeConfig {
+            dir: dir.path().to_path_buf(),
+            relay_url: Some("ws://127.0.0.1:9".into()),
+            app_version: None,
+            durability: easyhub_rt::testing::tokens().durability_io,
+            dialer: Arc::new(IdleCore),
+            registry: Arc::new(DeviceRegistry::default()),
+            section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+            settings: Arc::new(AccessSettings::new(dir.path().to_path_buf(), Arc::new(|| "PC".to_owned()))),
+            link,
+            events: Arc::new(Quiet),
+        },
+        Box::new(|_| Box::new(NoEffects)),
+    );
+    let cancel = CancellationToken::new();
+    let live = Arc::new(Live {
+        identity: Arc::new(ServerIdentity::generate()),
+        pairing_token: "stale-token".into(),
+        device: DeviceIdentity { device_id: "dev-1".into(), device_secret: "sec-1".into() },
+        controls: Arc::new(ControlRequests::default()),
+        cancel: cancel.clone(),
+        connection: Mutex::new(cancel.child_token()),
+    });
+    cancel.cancel();
+    runtime.on_open(&live).await;
+    assert!(!runtime.inner.state().connected, "cancelled leg must not mark runtime connected");
+    assert!(!*runtime.inner.link_up.borrow(), "cancelled leg must not flip link_up true");
+    assert!(rx.try_recv().is_err(), "cancelled leg must not emit open envelopes");
+}
+
+/// Only a pending handshake frame embeds `hostName`; once a client is established, encrypted
+/// frames must decrypt in memory without triggering durability-lane settings reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn established_client_frames_do_not_read_settings_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let settings_reads = Arc::new(AtomicUsize::new(0));
+    let counter = settings_reads.clone();
+    let cfg = RuntimeConfig {
+        dir: dir.path().to_path_buf(),
+        relay_url: Some(format!("ws://127.0.0.1:{}", relay.port)),
+        app_version: None,
+        durability: easyhub_rt::testing::tokens().durability_io,
+        dialer: Arc::new(IdleCore),
+        registry: Arc::new(DeviceRegistry::default()),
+        section: Arc::new(RemoteSection::new(Arc::new(Silent), RemoteSectionValue::default())),
+        settings: Arc::new(AccessSettings::new(
+            dir.path().to_path_buf(),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                "PC".to_owned()
+            }),
+        )),
+        link: LegLink::default(),
+        events: Arc::new(Quiet),
+    };
+    let runtime = RemoteRuntime::new(cfg, Box::new(|_| Box::new(NoEffects)));
+    runtime.prepare().await.unwrap();
+    runtime.start(true).await.unwrap();
+    let device = relay.leg().await;
+    let pairing = runtime.inner.live().unwrap().identity.pairing();
+    let mut channel = relay.pair(&device, &pairing, "phone-1", CRED).await;
+    // Wait for `on_open`'s background `list_clients` to settle so no background refresh runs during the check.
+    runtime.list_clients().await.unwrap();
+    assert!(!runtime.inner.state().table.is_pending("phone-1"), "paired client is no longer pending");
+
+    settings_reads.store(0, Ordering::SeqCst);
+    let live = runtime.inner.live().unwrap();
+    for i in 0..10 {
+        let Sealed::Text(sealed) = channel.seal(format!("{{\"ping\":{i}}}").as_bytes(), false).unwrap() else {
+            panic!("expected text frame");
+        };
+        runtime.on_frame(&live, "phone-1", Payload::Text(sealed)).await;
+    }
+    assert_eq!(settings_reads.load(Ordering::SeqCst), 0, "established frames must not touch AccessSettings / durability lane");
+    runtime.close().await;
+}

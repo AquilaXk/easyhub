@@ -57,9 +57,11 @@ pub fn installation_identity<P: WriteProof>(lane: &P, data_dir: &std::path::Path
     }
 }
 
-/// Runs [`installation_identity`] as a durability-lane job.
+/// Runs [`installation_identity`] as a durability-lane job, waiting for a lane slot so transient
+/// boot contention does not silently drop the installation identity.
 pub async fn load_installation_identity(io: DurabilityIo, data_dir: PathBuf) -> Option<String> {
-    on_lane(io, move |lane| installation_identity(lane, &data_dir)).await.ok().flatten()
+    let job = LaneToken::submit_wait(io, &CancellationToken::new(), move |lane| installation_identity(lane, &data_dir)).await.ok()?;
+    job.await.ok().flatten()
 }
 
 /// The revision marker: `deleted` when there is no entry, the revision, plus the tokens flag.

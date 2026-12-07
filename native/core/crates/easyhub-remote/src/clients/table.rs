@@ -297,6 +297,12 @@ impl ClientTable {
         }
     }
 
+    /// Whether `client_id` is still awaiting its E2EE client-hello handshake (the only state where
+    /// [`Self::receive`] reads [`ReadyContext::host_name`]).
+    pub fn is_pending(&self, client_id: &str) -> bool {
+        matches!(self.clients.get(client_id).map(|c| &c.link), Some(Link::Pending))
+    }
+
     pub fn receive(&mut self, identity: &ServerIdentity, client_id: &str, payload: &Payload, ready: &ReadyContext<'_>) -> Received {
         let Some(client) = self.clients.get_mut(client_id) else { return Received::Dropped };
         let channel = match &mut client.link {
