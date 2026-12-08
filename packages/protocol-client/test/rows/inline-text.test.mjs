@@ -18,8 +18,12 @@ test('stripAnsiEscapes handles malformed, unterminated, empty, and huge inputs i
   assert.equal(stripAnsiEscapes(''), '');
   assert.equal(stripAnsiEscapes(null), '');
   assert.equal(stripAnsiEscapes('ok\x1b]8;;unterminated-url'), 'ok');
+  assert.equal(stripAnsiEscapes('\x1b]0;broken\x1b[31mred\x1b[0m'), 'red');
+  assert.equal(stripAnsiEscapes('prefix \x1b]0;broken\x18recovered'), 'prefix recovered');
+  assert.equal(stripAnsiEscapes('hello \u009d world'), 'hello \u009d world');
+  assert.equal(stripAnsiEscapes('\u009d stray \x1b[31mred\x1b[0m \u009d0;title\x9ctail'), '\u009d stray red tail');
   assert.equal(stripAnsiEscapes('lone\x1b'), 'lone\x1b');
-  // Pathological repeating ESC [ / unterminated params must stay linear-time.
+  // Pathological repeating ESC [, unterminated params, and stray C1 bytes must stay linear-time.
   const huge = `${'\x1b['.repeat(50_000)}\ntail`;
   const started = performance.now();
   const stripped = stripAnsiEscapes(huge);
@@ -27,6 +31,10 @@ test('stripAnsiEscapes handles malformed, unterminated, empty, and huge inputs i
   assert.ok(stripped.endsWith('\ntail'));
   const hugeParams = `\x1b[${'0;'.repeat(50_000)}\ntail`;
   assert.ok(stripAnsiEscapes(hugeParams).endsWith('\ntail'));
+  const hugeC1Start = performance.now();
+  const hugeC1 = `${'\u009d'.repeat(50_000)}\x1b[32mok\x1b[0m`;
+  assert.ok(stripAnsiEscapes(hugeC1).endsWith('ok'));
+  assert.ok(performance.now() - hugeC1Start < 500, 'stray 8-bit C1 scan must stay linear-time');
 });
 
 test('safeInlineText and clipPlain sanitize ANSI escapes and C0 controls into single-line summaries', () => {

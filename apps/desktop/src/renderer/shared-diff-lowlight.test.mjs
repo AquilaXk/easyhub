@@ -121,4 +121,21 @@ test('clean-room Vue SFC grammar highlights template, script (js/ts), and style 
     syntaxFileObject[6].nodeList.some((entry) => entry.wrapper?.properties?.className?.includes('hljs-variable')),
     'SCSS style block should produce hljs-variable tokens'
   );
+
+  // Custom elements, self-closing tags, attribute values, and quoted `>` in Vue generics must not misfire.
+  const edgeSample = [
+    '<template>',
+    '  <script-runner>keep-xml</script-runner>',
+    '  <style-box data-hint="<script>">keep-xml</style-box>',
+    '</template>',
+    '<script src="./external.js" />',
+    '<script setup lang="ts" generic="T extends Record<string, number>">',
+    'const value: number = 42;',
+    '</script>',
+  ].join('\n');
+  const edgeAst = sharedDiffHighlighter.getAST(edgeSample, 'Edge.vue', 'vue');
+  const topClasses = (edgeAst?.children ?? [])
+    .filter((node) => node.type === 'element')
+    .map((node) => node.properties?.className?.[0]);
+  assert.deepEqual(topClasses, ['xml', 'typescript', 'xml']);
 });

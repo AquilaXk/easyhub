@@ -280,43 +280,47 @@ const EXTRA_LANGUAGE_ALIASES: Record<string, string> = {
 
 /**
  * Clean-room Vue Single-File Component grammar for highlight.js:
- * XML/HTML root with embedded `<script>` (JS/TS) and `<style>` (CSS/SCSS/Stylus) blocks.
+ * XML/HTML root with top-level `<script>` (JS/TS) and `<style>` (CSS/SCSS/Stylus) blocks.
  */
+// WHY: Bounded single-level alternation handles quoted `>` (e.g. `generic="T extends Record<string, number>"`),
+// rejects self-closing `/>`, and caps per-tag scanning on pathological unclosed tags.
+const VUE_SFC_ATTRS = '(?:"[^"]*"|\'[^\']*\'|[^>"\'/]|\\/(?!>)){0,256}';
+
 const vueSfcLanguage: LanguageFn = (hljs) => ({
   subLanguage: 'xml',
   contains: [
     hljs.COMMENT('<!--', '-->', { relevance: 10 }),
     {
-      begin: /<script[^>]*\blang\s*=\s*(["'])tsx?\1[^>]*>/i,
-      end: /<\/script>/i,
+      begin: new RegExp(`^[ \\t]*<script(?=\\s)${VUE_SFC_ATTRS}\\blang\\s*=\\s*(?:"tsx?"|'tsx?')${VUE_SFC_ATTRS}>`, 'im'),
+      end: /<\/script\s*>/i,
       subLanguage: 'typescript',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /<script(?![^>]*\blang\s*=\s*(["'])tsx?\1)[^>]*>/i,
-      end: /<\/script>/i,
+      begin: new RegExp(`^[ \\t]*<script(?=[\\s>])${VUE_SFC_ATTRS}>`, 'im'),
+      end: /<\/script\s*>/i,
       subLanguage: 'javascript',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /<style[^>]*\blang\s*=\s*(["'])s[ac]ss\1[^>]*>/i,
-      end: /<\/style>/i,
+      begin: new RegExp(`^[ \\t]*<style(?=\\s)${VUE_SFC_ATTRS}\\blang\\s*=\\s*(?:"s[ac]ss"|'s[ac]ss')${VUE_SFC_ATTRS}>`, 'im'),
+      end: /<\/style\s*>/i,
       subLanguage: 'scss',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /<style[^>]*\blang\s*=\s*(["'])stylus\1[^>]*>/i,
-      end: /<\/style>/i,
+      begin: new RegExp(`^[ \\t]*<style(?=\\s)${VUE_SFC_ATTRS}\\blang\\s*=\\s*(?:"stylus"|'stylus')${VUE_SFC_ATTRS}>`, 'im'),
+      end: /<\/style\s*>/i,
       subLanguage: 'stylus',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /<style(?![^>]*\blang\s*=\s*(["'])(?:s[ac]ss|stylus)\1)[^>]*>/i,
-      end: /<\/style>/i,
+      begin: new RegExp(`^[ \\t]*<style(?=[\\s>])${VUE_SFC_ATTRS}>`, 'im'),
+      end: /<\/style\s*>/i,
       subLanguage: 'css',
       excludeBegin: true,
       excludeEnd: true,

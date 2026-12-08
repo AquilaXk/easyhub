@@ -36,6 +36,16 @@ test('buildMonotoneXSvgPath produces overshoot-free Steffen cubic Hermite paths'
     ]),
     'M0,0C3.3,25,6.7,50,10,50C13.3,50,16.7,50,20,50C23.3,50,26.7,30,30,10'
   );
+  // Reversed (strictly decreasing X) curves mirror forward tangents exactly (used for QuotaTrend area lower edges).
+  assert.equal(
+    buildMonotoneXSvgPath([
+      [30, 10],
+      [20, 50],
+      [10, 50],
+      [0, 0],
+    ]),
+    'M30,10C26.7,30,23.3,50,20,50C16.7,50,13.3,50,10,50C6.7,50,3.3,25,0,0'
+  );
   // Consecutive duplicate points collapse without producing NaN.
   const deduped = buildMonotoneXSvgPath([
     [0, 100],

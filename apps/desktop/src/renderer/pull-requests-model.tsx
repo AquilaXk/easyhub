@@ -161,15 +161,14 @@ function buildPullRequestCategories(
   const all = source.find((category) => category.key === 'all')?.prs ?? [];
   const local = {
     key: 'local',
-    label: 'Local Pull Request Branches',
+    label: 'Local Pull Requests',
     prs: all.filter((pr) => localBranchNames.has(pr.headRefName)),
   };
   const copilotIndex = source.findIndex((category) => category.key === 'copilot');
   // Renderer HMR can temporarily talk to an older desktop main process, and
-  // older Enterprise hosts may omit the optional Copilot query altogether.
-  // Keep the current extension's visible category grammar stable in both.
+  // older Enterprise hosts may omit the optional agent PR query altogether.
   if (copilotIndex < 0) {
-    return [{ key: 'copilot', label: 'Copilot on My Behalf', prs: [] }, local, ...source];
+    return [{ key: 'copilot', label: 'Agent Pull Requests', prs: [] }, local, ...source];
   }
   return [...source.slice(0, copilotIndex + 1), local, ...source.slice(copilotIndex + 1)];
 }

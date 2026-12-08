@@ -8,6 +8,8 @@ export function stripAnsiEscapes(input) {
   let out = '';
   let chunkStart = 0;
   let i = 0;
+  let c1OscSkipUntil = 0;
+  let c1StrSkipUntil = 0;
 
   while (i < len) {
     const code = str.charCodeAt(i);
@@ -21,10 +23,10 @@ export function stripAnsiEscapes(input) {
           end = scanCsi(str, i + 2, len);
         } else if (next === 0x5d) {
           // 7-bit OSC: ESC ] payload (BEL | ESC \ | 0x9c)
-          end = scanStringSequence(str, i + 2, len, true);
+          end = scanStringSequence(str, i + 2, len, true, true);
         } else if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
           // DCS (P), SOS (X), PM (^), APC (_): ESC <intro> payload (ESC \ | 0x9c)
-          end = scanStringSequence(str, i + 2, len, false);
+          end = scanStringSequence(str, i + 2, len, false, true);
         } else if (next >= 0x20 && next <= 0x2f) {
           // nF sequence: ESC intermediate(0x20..0x2f)+ final(0x30..0x7e)
           let j = i + 2;
@@ -48,14 +50,22 @@ export function stripAnsiEscapes(input) {
       // 8-bit C1 CSI
       end = scanCsi(str, i + 1, len);
     } else if (code === 0x9d) {
-      // 8-bit C1 OSC
-      end = scanStringSequence(str, i + 1, len, true);
+      // 8-bit C1 OSC (require explicit terminator so stray U+009D does not erase trailing text)
+      if (i >= c1OscSkipUntil) {
+        const res = scanStringSequence(str, i + 1, len, true, false);
+        if (res >= 0) end = res;
+        else c1OscSkipUntil = -res - 1;
+      }
     } else if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) {
-      // 8-bit C1 DCS / SOS / PM / APC
-      end = scanStringSequence(str, i + 1, len, false);
+      // 8-bit C1 DCS / SOS / PM / APC (require explicit terminator)
+      if (i >= c1StrSkipUntil) {
+        const res = scanStringSequence(str, i + 1, len, false, false);
+        if (res >= 0) end = res;
+        else c1StrSkipUntil = -res - 1;
+      }
     }
 
-    if (end !== -1) {
+    if (end >= 0) {
       if (i > chunkStart) out += str.slice(chunkStart, i);
       i = end;
       chunkStart = end;
@@ -94,17 +104,29 @@ function scanCsi(str, start, len) {
   return -1;
 }
 
-function scanStringSequence(str, start, len, allowBel) {
+/**
+ * Scans an OSC / DCS / SOS / PM / APC payload.
+ * Returns a non-negative end offset on match, or `-(abortIndex + 1)` when an
+ * unterminated 8-bit C1 sequence aborts so callers can skip redundant rescans in O(N).
+ */
+function scanStringSequence(str, start, len, allowBel, consumeUnterminated) {
   let j = start;
   while (j < len) {
     const c = str.charCodeAt(j);
     if (allowBel && c === 0x07) return j + 1;
     if (c === 0x9c) return j + 1;
-    if (c === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+    if (c === 0x18 || c === 0x1a) {
+      // ECMA-48 CAN / SUB cancels an active control string.
+      return consumeUnterminated ? j + 1 : -(j + 1);
+    }
+    if (c === 0x1b) {
+      if (j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      // Non-ST ESC aborts an unterminated 7-bit string sequence at `j` so the next ESC sequence parses cleanly.
+      return consumeUnterminated ? j : -(j + 1);
+    }
     j += 1;
   }
-  // Consume unterminated OSC/DCS/APC to end of string so raw escape payloads never leak into UI labels.
-  return len;
+  return consumeUnterminated ? len : -(len + 1);
 }
 
 export const MIN_RESULT_LINE_CHARS = 24;
