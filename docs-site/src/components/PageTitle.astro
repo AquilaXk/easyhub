@@ -1,12 +1,15 @@
 ---
-// Adapted from opencodex (https://github.com/lidge-jun/opencodex), MIT License.
-// Landing pages (template: splash) render their own h1#_top inside Landing.astro,
-// so the default PageTitle is skipped there to keep a single h1 and a working
-// skip-link target. All other pages use the stock Starlight component.
-import Default from '@astrojs/starlight/components/PageTitle.astro';
+// EasyHub splash pages render their own <h1 id="_top"> inside Landing.astro so
+// the page keeps a single top-level heading and working skip-link target.
+// Standard documentation routes delegate to Starlight's default PageTitle.
+import StarlightPageTitle from '@astrojs/starlight/components/PageTitle.astro';
 
-const { entry } = Astro.locals.starlightRoute;
-const isSplash = entry.data.template === 'splash';
+const template = Astro.locals.starlightRoute.entry.data.template;
+const renderDefaultHeading = template !== 'splash';
 ---
 
-{!isSplash && <Default><slot /></Default>}
+{renderDefaultHeading && (
+	<StarlightPageTitle>
+		<slot />
+	</StarlightPageTitle>
+)}

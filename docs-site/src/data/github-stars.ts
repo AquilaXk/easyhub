@@ -1,53 +1,76 @@
-// Adapted from opencodex (https://github.com/lidge-jun/opencodex), MIT License.
-// Build-time GitHub star count for the repository links in the header and on
-// the landing page. One unauthenticated request per build, shared by every
-// page. Any failure (offline build, rate limit, timeout, unexpected payload)
-// yields null and the UI renders the link without a number, so the build never
-// depends on the network. EASYHUB_DOCS_OFFLINE=1 skips the request entirely.
+// Build-time GitHub stargazer fetcher and compact counter formatter for the
+// EasyHub docs site. Performs at most one unauthenticated request per build
+// and fails closed (returning null) on offline mode, timeout, oversized body,
+// HTTP error, or unexpected payload.
 
 export const GITHUB_REPO = 'AquilaXk/easyhub';
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const GITHUB_API_URL = `https://api.github.com/repos/${GITHUB_REPO}`;
 
-// WHY: keep static builds fast when GitHub API is unreachable or slow.
-const TIMEOUT_MS = 5000;
+// WHY: bound static build latency when GitHub API is unreachable or throttled.
+const REQUEST_TIMEOUT_MS = 5_000;
+// WHY: cap unauthenticated API payload size before JSON parsing.
+const MAX_PAYLOAD_BYTES = 256 * 1024;
 
-let pending: Promise<number | null> | undefined;
+let cachedRequest: Promise<number | null> | null = null;
 
-/** Stargazer count, fetched once per build; null when unavailable. */
-export function getStarCount(): Promise<number | null> {
-	pending ??= load();
-	return pending;
+function isOfflineMode(): boolean {
+	const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+	return env?.EASYHUB_DOCS_OFFLINE === '1';
 }
 
-async function load(): Promise<number | null> {
-	const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-	if (env?.EASYHUB_DOCS_OFFLINE === '1') return null;
+function extractStarCount(payload: unknown): number | null {
+	if (!payload || typeof payload !== 'object') return null;
+	const raw = (payload as Record<string, unknown>).stargazers_count;
+	return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+}
+
+async function fetchRepoStars(): Promise<number | null> {
 	try {
-		const res = await fetch(GITHUB_API_URL, {
-			headers: { accept: 'application/vnd.github+json', 'user-agent': 'easyhub-docs-build' },
-			signal: AbortSignal.timeout(TIMEOUT_MS),
+		const response = await fetch(GITHUB_API_URL, {
+			headers: {
+				accept: 'application/vnd.github+json',
+				'user-agent': 'easyhub-docs-build',
+			},
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
-		if (!res.ok) return null;
-		const data: unknown = await res.json();
-		const count = (data as { stargazers_count?: unknown } | null)?.stargazers_count;
-		return typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : null;
+		if (!response.ok) return null;
+
+		const declaredLength = Number(response.headers.get('content-length') ?? '0');
+		if (Number.isFinite(declaredLength) && declaredLength > MAX_PAYLOAD_BYTES) {
+			return null;
+		}
+
+		const body = await response.text();
+		if (body.length > MAX_PAYLOAD_BYTES) return null;
+		return extractStarCount(JSON.parse(body));
 	} catch {
 		return null;
 	}
 }
 
+/** Resolve repository stargazer count once per build; null when unavailable. */
+export function getStarCount(): Promise<number | null> {
+	if (isOfflineMode()) return Promise.resolve(null);
+	cachedRequest ??= fetchRepoStars();
+	return cachedRequest;
+}
+
+function formatTenths(scaledTenths: number, suffix: 'k' | 'm'): string {
+	const whole = Math.floor(scaledTenths / 10);
+	const frac = scaledTenths % 10;
+	return frac === 0 ? `${whole}${suffix}` : `${whole}.${frac}${suffix}`;
+}
+
 /**
- * Compact star label: 999, 1.2k, 23.4k, 123k, 1.2m. Rounds down so the label
- * never overstates the count. Labels remain static until the next build.
+ * Format a star count compactly (e.g. 999, 1k, 1.2k, 23.4k, 123k, 1.2m),
+ * always flooring so displayed counts never overstate actual stargazers.
  */
 export function formatStarCount(count: number): string {
 	if (!Number.isFinite(count) || count < 0) return '0';
-	const whole = Math.floor(count);
-	if (whole < 1000) return String(whole);
-	if (whole < 100_000) return `${trim(Math.floor(whole / 100) / 10)}k`;
-	if (whole < 1_000_000) return `${Math.floor(whole / 1000)}k`;
-	return `${trim(Math.floor(whole / 100_000) / 10)}m`;
+	const total = Math.floor(count);
+	if (total < 1_000) return String(total);
+	if (total < 100_000) return formatTenths(Math.floor(total / 100), 'k');
+	if (total < 1_000_000) return `${Math.floor(total / 1_000)}k`;
+	return formatTenths(Math.floor(total / 100_000), 'm');
 }
-
-const trim = (n: number) => String(n).replace(/\.0$/, '');

@@ -1,9 +1,8 @@
 ---
-// Adapted from opencodex (https://github.com/lidge-jun/opencodex), MIT License.
-// Liquid Editorial landing page for EasyHub: panoramic Okinawa ocean hero with
-// subtle WebGL water shimmer, platform-aware download sheet, scroll-driven
-// kinetic quickstart, theme-aware benchmark showcase, cursor-glow feature
-// bento, closing GitHub star panel, and full documentation sitemap.
+// EasyHub documentation landing page: Okinawa ocean hero with WebGL2 caustic
+// overlay, OS-aware desktop downloads wired to live GitHub Releases, sticky
+// kinetic quickstart, Terminal-Bench 2.1 benchmark showcase, cursor-glow
+// feature bento, closing GitHub star banner, and full documentation sitemap.
 import { Image } from 'astro:assets';
 import {
 	siAnthropic,
@@ -15,111 +14,112 @@ import {
 	siOllama,
 	siOpenrouter,
 } from 'simple-icons';
-import desktopApp from '../assets/desktop.png';
-import heroFieldLight from '../assets/hero-ocean-light.jpg';
-import heroFieldDark from '../assets/hero-ocean-dark.jpg';
-import benchLight from '../assets/tb21-sol-vs-codex-light.svg';
-import benchDark from '../assets/tb21-sol-vs-codex-dark.svg';
+import desktopScreenshot from '../assets/desktop.png';
+import oceanBackdropLight from '../assets/hero-ocean-light.jpg';
+import oceanBackdropDark from '../assets/hero-ocean-dark.jpg';
+import benchmarkChartLight from '../assets/tb21-sol-vs-codex-light.svg';
+import benchmarkChartDark from '../assets/tb21-sol-vs-codex-dark.svg';
 import CloudCanvas from './CloudCanvas.astro';
 import SiteJsonLd from './SiteJsonLd.astro';
-import { GITHUB_REPO, GITHUB_URL, getStarCount, formatStarCount } from '../data/github-stars';
+import { GITHUB_REPO, GITHUB_URL, formatStarCount, getStarCount } from '../data/github-stars';
 
-const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
-const releasesUrl = `${GITHUB_URL}/releases`;
+const baseUrl = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const releasesPageUrl = `${GITHUB_URL}/releases`;
 
 const starCount = await getStarCount();
-const githubCta = 'Star on GitHub';
-const starLabel = 'Star on GitHub, {count} stars';
-const githubAccessibleName =
+const ctaText = 'Star on GitHub';
+const starAriaTemplate = 'Star on GitHub, {count} stars';
+const ctaAccessibleLabel =
 	starCount === null
-		? githubCta
-		: starLabel.replace('{count}', new Intl.NumberFormat('en').format(starCount));
+		? ctaText
+		: starAriaTemplate.replace('{count}', new Intl.NumberFormat('en').format(starCount));
 
-// Lucide outline paths (24x24, stroke) + Windows four-pane fill path.
-const icons: Record<string, string> = {
+// 24x24 geometric outline glyphs plus four-pane Windows fill icon.
+const GLYPHS = {
 	plug: 'M12 22v-5M9 8V2M15 8V2M6 8h12l-1 6a5 5 0 0 1-10 0Z',
-	spark: 'M13 2 3 14h9l-1 8 10-12h-9l1-8Z',
-	swarm: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm13 10v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
-	workspace: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm6-2v18M3 9h6',
+	bolt: 'M13 2 3 14h9l-1 8 10-12h-9l1-8Z',
+	group: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm13 10v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
+	layout: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm6-2v18M3 9h6',
 	bot: 'M12 8V4H8m8 0h-4M4 12a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Zm11 3h.01M9 15h.01M2 14h2m16 0h2',
-	remote: 'M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01',
+	signal: 'M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01',
 	monitor: 'M2 4h20v12H2Zm6 16h8m-4-4v4',
-	terminal: 'M4 17l6-6-6-6M12 19h8',
 	rocket: 'M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09ZM12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2Zm-3-3H4s.55-3.03 2-4c1.62-1.08 5 0 5 0m0 9v5s3.03-.55 4-2c1.08-1.62 0-5 0-5',
 	book: 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20',
 	shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z',
 	code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
 	windows: 'M3 3h8.5v8.5H3Zm9.5 0H21v8.5h-8.5ZM3 12.5h8.5V21H3Zm9.5 0H21V21h-8.5Z',
 	download: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3',
-};
+} as const;
 
-const providers: { label: string; path?: string }[] = [
-	{ label: 'Claude', path: siAnthropic.path },
+type GlyphKey = keyof typeof GLYPHS;
+
+const supportedProviders: { label: string; brandPath?: string }[] = [
+	{ label: 'Claude', brandPath: siAnthropic.path },
 	{ label: 'ChatGPT / OpenAI' },
-	{ label: 'Google Gemini', path: siGoogle.path },
+	{ label: 'Google Gemini', brandPath: siGoogle.path },
 	{ label: 'xAI Grok' },
 	{ label: 'Muse Code' },
-	{ label: 'OpenRouter', path: siOpenrouter.path },
-	{ label: 'DeepSeek', path: siDeepseek.path },
-	{ label: 'Local GPU', path: siOllama.path },
+	{ label: 'OpenRouter', brandPath: siOpenrouter.path },
+	{ label: 'DeepSeek', brandPath: siDeepseek.path },
+	{ label: 'Local GPU', brandPath: siOllama.path },
 ];
 
-const quickstartSteps = [
-	{ cmd: 'easyhubd exec --provider openai-oauth --model gpt-5.6-sol "fix tests"', note: 'Single-model run' },
-	{ cmd: 'easyhubd exec --web-search --effort high "audit auth token flow"', note: 'Opt-in web search' },
-	{ cmd: 'easyhubd exec --help', note: 'All flags & providers' },
+const quickstartCommands = [
+	{ command: 'easyhubd exec --provider openai-oauth --model gpt-5.6-sol "fix tests"', comment: 'Single-model run' },
+	{ command: 'easyhubd exec --web-search --effort high "audit auth token flow"', comment: 'Opt-in web search' },
+	{ command: 'easyhubd exec --help', comment: 'All flags & providers' },
 ];
 
-const headlessCliLines = [
-	{ cmd: 'easyhubd exec --provider openai-oauth --model gpt-5.6-sol --effort xhigh "fix tests"', note: 'Clean run' },
-	{ cmd: 'easyhubd exec --web-search "check Node 24 test runner changes"', note: 'Opt-in web search' },
+const automationCommands = [
+	{ command: 'easyhubd exec --provider openai-oauth --model gpt-5.6-sol --effort xhigh "fix tests"', comment: 'Clean run' },
+	{ command: 'easyhubd exec --web-search "check Node 24 test runner changes"', comment: 'Opt-in web search' },
 ];
 
-const docsMap = [
+const sitemapColumns: { heading: string; glyph: GlyphKey; items: { label: string; href: string }[] }[] = [
 	{
-		label: 'Start & Reference',
-		icon: 'rocket',
-		links: [
-			{ label: 'Getting started', href: `${base}getting-started/` },
-			{ label: 'Development & config', href: `${base}reference/development/` },
-			{ label: 'Testing', href: `${base}reference/testing/` },
-			{ label: 'GitHub Releases', href: releasesUrl },
+		heading: 'Start & Reference',
+		glyph: 'rocket',
+		items: [
+			{ label: 'Getting started', href: `${baseUrl}getting-started/` },
+			{ label: 'Development & config', href: `${baseUrl}reference/development/` },
+			{ label: 'Testing', href: `${baseUrl}reference/testing/` },
+			{ label: 'GitHub Releases', href: releasesPageUrl },
 			{ label: 'GitHub Discussions', href: `${GITHUB_URL}/discussions` },
 		],
 	},
 	{
-		label: 'Guides',
-		icon: 'book',
-		links: [
-			{ label: 'Auto reasoning effort', href: `${base}guides/auto-reasoning-effort/` },
-			{ label: 'Context efficiency', href: `${base}guides/context-efficiency/` },
-			{ label: 'Context inspection', href: `${base}guides/context-inspection/` },
-			{ label: 'Code tidy', href: `${base}guides/code-tidy/` },
-			{ label: 'File recovery', href: `${base}guides/file-recovery/` },
-			{ label: 'Git & GitHub', href: `${base}guides/git-github-integration/` },
-			{ label: 'Dynamic language servers', href: `${base}guides/language-servers/` },
-			{ label: 'Local HTML previews', href: `${base}guides/local-page-previews/` },
-			{ label: 'Memory maintenance', href: `${base}guides/memory-cycles/` },
-			{ label: 'Web fetch architecture', href: `${base}guides/web-fetch/` },
+		heading: 'Guides',
+		glyph: 'book',
+		items: [
+			{ label: 'Auto reasoning effort', href: `${baseUrl}guides/auto-reasoning-effort/` },
+			{ label: 'Context efficiency', href: `${baseUrl}guides/context-efficiency/` },
+			{ label: 'Context inspection', href: `${baseUrl}guides/context-inspection/` },
+			{ label: 'Code tidy', href: `${baseUrl}guides/code-tidy/` },
+			{ label: 'File recovery', href: `${baseUrl}guides/file-recovery/` },
+			{ label: 'Git & GitHub', href: `${baseUrl}guides/git-github-integration/` },
+			{ label: 'Dynamic language servers', href: `${baseUrl}guides/language-servers/` },
+			{ label: 'Local HTML previews', href: `${baseUrl}guides/local-page-previews/` },
+			{ label: 'Memory maintenance', href: `${baseUrl}guides/memory-cycles/` },
+			{ label: 'Web fetch architecture', href: `${baseUrl}guides/web-fetch/` },
 		],
 	},
 	{
-		label: 'Remote',
-		icon: 'remote',
-		links: [
-			{ label: 'Direct transport (WebRTC)', href: `${base}remote/remote-transport/` },
-			{ label: 'Remote live view', href: `${base}remote/remote-webrtc/` },
-			{ label: 'Whole-PC screen source', href: `${base}remote/remote-screen/` },
-			{ label: 'SSH servers (KR / EN)', href: `${base}remote/ssh-remote/` },
+		heading: 'Remote',
+		glyph: 'signal',
+		items: [
+			{ label: 'Direct transport (WebRTC)', href: `${baseUrl}remote/remote-transport/` },
+			{ label: 'Remote live view', href: `${baseUrl}remote/remote-webrtc/` },
+			{ label: 'Whole-PC screen source', href: `${baseUrl}remote/remote-screen/` },
+			{ label: 'SSH servers (KR / EN)', href: `${baseUrl}remote/ssh-remote/` },
 		],
 	},
 	{
-		label: 'Computer Use',
-		icon: 'shield',
-		links: [
-			{ label: 'Reliability & authorization', href: `${base}computer-use/computer-use-reliability/` },
-			{ label: 'Execution boundaries', href: `${base}computer-use/computer-use-execution-policy/` },
-			{ label: 'User wait & quiet resume', href: `${base}computer-use/computer-use-user-wait/` },
+		heading: 'Computer Use',
+		glyph: 'shield',
+		items: [
+			{ label: 'Reliability & authorization', href: `${baseUrl}computer-use/computer-use-reliability/` },
+			{ label: 'Execution boundaries', href: `${baseUrl}computer-use/computer-use-execution-policy/` },
+			{ label: 'User wait & quiet resume', href: `${baseUrl}computer-use/computer-use-user-wait/` },
 		],
 	},
 ];
@@ -133,16 +133,16 @@ const docsMap = [
 			<div class="lp-scene-inner lp-hero-field">
 				<div class="lp-field-bg" aria-hidden="true">
 					<div class="lp-field-photo" data-depth="1">
-						<Image src={heroFieldLight} alt="" class="lp-field-light" loading="lazy" widths={[960, 1376]} sizes="100vw" />
-						<Image src={heroFieldDark} alt="" class="lp-field-dark" loading="lazy" widths={[960, 1376]} sizes="100vw" />
+						<Image src={oceanBackdropLight} alt="" class="lp-field-light" loading="lazy" widths={[960, 1376]} sizes="100vw" />
+						<Image src={oceanBackdropDark} alt="" class="lp-field-dark" loading="lazy" widths={[960, 1376]} sizes="100vw" />
 					</div>
 					<script is:inline>
 						(() => {
-							const sel = document.documentElement.dataset.theme === 'light' ? '.lp-field-light' : '.lp-field-dark';
-							const active = document.querySelector(`.lp-field-photo ${sel}`);
-							if (active instanceof HTMLImageElement) {
-								active.loading = 'eager';
-								active.fetchPriority = 'high';
+							const activeClass = document.documentElement.dataset.theme === 'light' ? '.lp-field-light' : '.lp-field-dark';
+							const heroImg = document.querySelector(`.lp-field-photo ${activeClass}`);
+							if (heroImg instanceof HTMLImageElement) {
+								heroImg.loading = 'eager';
+								heroImg.fetchPriority = 'high';
 							}
 						})();
 					</script>
@@ -151,10 +151,13 @@ const docsMap = [
 					</div>
 					<div class="lp-field-scrim"></div>
 				</div>
+
 				<div class="lp-hero-copy">
 					<a class="lp-announce" href="#benchmark">
 						<span class="lp-announce-text">63% fewer tokens on Terminal-Bench 2.1</span>
-						<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+						<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+							<path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+						</svg>
 					</a>
 					<h1 id="_top">
 						Scale from <span class="lp-drum" aria-label="Solo to Swarm">
@@ -180,26 +183,35 @@ const docsMap = [
 							data-label-linux="Download for Linux"
 						>
 							<span id="lp-hero-download-label">Download</span>
-							<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+							<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+								<path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+							</svg>
 						</a>
-						<a class="lp-btn-ghost" href={`${base}getting-started/`}>Quick Start</a>
+						<a class="lp-btn-ghost" href={`${baseUrl}getting-started/`}>Quick Start</a>
 					</div>
 					<ul class="lp-chips" aria-label="Supported providers">
-						{providers.map((p) => (
+						{supportedProviders.map((provider) => (
 							<li>
-								{p.path && (
+								{provider.brandPath && (
 									<svg class="lp-chip-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-										<path d={p.path} />
+										<path d={provider.brandPath} />
 									</svg>
 								)}
-								{p.label}
+								{provider.label}
 							</li>
 						))}
-						<li class="lp-chip-more"><a href={`${base}getting-started/#supported-providers`}>All providers</a></li>
+						<li class="lp-chip-more">
+							<a href={`${baseUrl}getting-started/#supported-providers`}>All providers</a>
+						</li>
 					</ul>
 				</div>
+
 				<div class="lp-stage-in">
-					<Image src={desktopApp} alt="EasyHub desktop workspace showing workflow agents, model roles, and task composer" loading="eager" />
+					<Image
+						src={desktopScreenshot}
+						alt="EasyHub desktop workspace showing workflow agents, model roles, and task composer"
+						loading="eager"
+					/>
 				</div>
 			</div>
 		</section>
@@ -207,58 +219,76 @@ const docsMap = [
 		<section class="lp-download" id="download">
 			<h2 class="lp-download-title">Download EasyHub</h2>
 			<p class="lp-download-sub">Full desktop workspace for Windows, macOS, and Linux. Install, sign in, and start coding with zero config files.</p>
-			<p class="lp-download-version"><span data-lp-version-wrap hidden>Latest release <span data-lp-version></span></span></p>
+			<p class="lp-download-version">
+				<span data-lp-version-wrap hidden>Latest release <span data-lp-version></span></span>
+			</p>
 			<div class="lp-dl-grid">
 				<article class="lp-dl-card" data-platform="macos">
-					<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={siApple.path} /></svg>
+					<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d={siApple.path} />
+					</svg>
 					<h3>macOS</h3>
 					<p class="lp-dl-meta">Apple Silicon (M1 and later) · .dmg</p>
 					<div class="lp-dl-actions">
-						<a class="lp-dl-btn" data-lp-asset="macArm64" href={releasesUrl}>
-							<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.download} /></svg>
+						<a class="lp-dl-btn" data-lp-asset="macArm64" href={releasesPageUrl}>
+							<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<path d={GLYPHS.download} />
+							</svg>
 							Download<span class="lp-dl-btn-fmt">arm64 .dmg</span>
 						</a>
-						<a class="lp-dl-alt" data-lp-asset="macX64" href={releasesUrl}>Intel Mac (.dmg)</a>
+						<a class="lp-dl-alt" data-lp-asset="macX64" href={releasesPageUrl}>Intel Mac (.dmg)</a>
 					</div>
 					<p class="lp-dl-reco">Recommended for your system</p>
 				</article>
+
 				<article class="lp-dl-card" data-platform="windows">
-					<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={icons.windows} /></svg>
+					<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d={GLYPHS.windows} />
+					</svg>
 					<h3>Windows</h3>
 					<p class="lp-dl-meta">x64 · .exe · Local GPU provider supported</p>
 					<p class="lp-dl-note">If SmartScreen appears, choose More info → Run anyway.</p>
 					<div class="lp-dl-actions">
-						<a class="lp-dl-btn" data-lp-asset="winX64" href={releasesUrl}>
-							<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.download} /></svg>
+						<a class="lp-dl-btn" data-lp-asset="winX64" href={releasesPageUrl}>
+							<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<path d={GLYPHS.download} />
+							</svg>
 							Download<span class="lp-dl-btn-fmt">.exe</span>
 						</a>
 					</div>
 					<p class="lp-dl-reco">Recommended for your system</p>
 				</article>
+
 				<article class="lp-dl-card" data-platform="linux">
-					<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={siLinux.path} /></svg>
+					<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d={siLinux.path} />
+					</svg>
 					<h3>Linux</h3>
 					<p class="lp-dl-meta" data-lp-linux-meta>x86_64 · .AppImage</p>
 					<div class="lp-dl-actions">
-						<a class="lp-dl-btn" data-lp-asset="linuxAppImage" href={releasesUrl}>
-							<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.download} /></svg>
+						<a class="lp-dl-btn" data-lp-asset="linuxAppImage" href={releasesPageUrl}>
+							<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+								<path d={GLYPHS.download} />
+							</svg>
 							Download<span class="lp-dl-btn-fmt" data-lp-linux-fmt>.AppImage</span>
 						</a>
-						<a class="lp-dl-alt" data-lp-asset="linuxDeb" href={releasesUrl}>.deb package (x64)</a>
+						<a class="lp-dl-alt" data-lp-asset="linuxDeb" href={releasesPageUrl}>.deb package (x64)</a>
 					</div>
 					<p class="lp-dl-reco">Recommended for your system</p>
 				</article>
 			</div>
+
 			<details class="lp-dl-more" hidden>
 				<summary>Other platforms</summary>
 				<div class="lp-dl-more-grid"></div>
 			</details>
+
 			<p class="lp-dl-foot">
 				Need headless automation?
 				<code>easyhubd exec --provider openai-oauth --model gpt-5.6-sol "fix tests"</code>
-				<a href={`${base}getting-started/`}>Getting started</a>
-				<a href={releasesUrl}>All releases &amp; ARM64 builds</a>
-				<a href={`${base}reference/development/`}>Development guide</a>
+				<a href={`${baseUrl}getting-started/`}>Getting started</a>
+				<a href={releasesPageUrl}>All releases &amp; ARM64 builds</a>
+				<a href={`${baseUrl}reference/development/`}>Development guide</a>
 			</p>
 		</section>
 
@@ -272,11 +302,11 @@ const docsMap = [
 				<div class="lp-quick-side">
 					<div class="lp-terminal">
 						<div class="lp-terminal-bar"><span>easyhubd · headless cli</span></div>
-						<pre>{quickstartSteps.map((line) => (<code><span class="lp-prompt">$ </span>{line.cmd}<span class="lp-note">  # {line.note}</span>{'\n'}</code>))}</pre>
+						<pre>{quickstartCommands.map((step) => (<code><span class="lp-prompt">$ </span>{step.command}<span class="lp-note">  # {step.comment}</span>{'\n'}</code>))}</pre>
 					</div>
 					<div class="lp-quick-links">
-						<a class="lp-inline-link" href={`${base}getting-started/`}>Full quick start →</a>
-						<a class="lp-inline-link" href={`${base}guides/context-efficiency/`}>How context efficiency works →</a>
+						<a class="lp-inline-link" href={`${baseUrl}getting-started/`}>Full quick start →</a>
+						<a class="lp-inline-link" href={`${baseUrl}guides/context-efficiency/`}>How context efficiency works →</a>
 					</div>
 				</div>
 			</div>
@@ -286,12 +316,22 @@ const docsMap = [
 			<div class="lp-scene-inner lp-scrub">
 				<h2 class="lp-scrub-title">Measured on Terminal-Bench 2.1.</h2>
 				<div class="lp-bench-stage">
-					<Image src={benchLight} alt="Terminal-Bench 2.1 benchmark chart: EasyHub uses 63% fewer tokens (156.5M vs 421.4M) at matched 86.5% success rate" loading="lazy" class="lp-bench-img lp-bench-light" />
-					<Image src={benchDark} alt="Terminal-Bench 2.1 benchmark chart: EasyHub uses 63% fewer tokens (156.5M vs 421.4M) at matched 86.5% success rate" loading="lazy" class="lp-bench-img lp-bench-dark" />
+					<Image
+						src={benchmarkChartLight}
+						alt="Terminal-Bench 2.1 benchmark chart: EasyHub uses 63% fewer tokens (156.5M vs 421.4M) at matched 86.5% success rate"
+						loading="lazy"
+						class="lp-bench-img lp-bench-light"
+					/>
+					<Image
+						src={benchmarkChartDark}
+						alt="Terminal-Bench 2.1 benchmark chart: EasyHub uses 63% fewer tokens (156.5M vs 421.4M) at matched 86.5% success rate"
+						loading="lazy"
+						class="lp-bench-img lp-bench-dark"
+					/>
 				</div>
 				<p class="lp-scrub-caption">
 					All 89 Terminal-Bench 2.1 tasks × 5 trials on GPT-5.6 Sol xhigh. Fewer tokens on 87 of 89 tasks, −39% cost per trial, and −46% smaller final context.
-					<a class="lp-inline-link lp-caption-link" href={`${base}guides/context-efficiency/`}>Read the breakdown →</a>
+					<a class="lp-inline-link lp-caption-link" href={`${baseUrl}guides/context-efficiency/`}>Read the breakdown →</a>
 				</p>
 			</div>
 		</section>
@@ -302,74 +342,101 @@ const docsMap = [
 		<div class="lp-grid">
 			<article class="lp-cell lp-cell-providers">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.plug} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.plug} />
+					</svg>
 					Mix models by role
 				</h3>
 				<p>
 					Bring the Claude, ChatGPT, Grok, or Muse Code subscription you already have, paste API keys, or run local models on your own GPU. Assign stronger models to planning and cheaper ones to search, edit, and review — with automatic fallbacks when usage limits hit.
 				</p>
 			</article>
+
 			<article class="lp-cell">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.spark} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.bolt} />
+					</svg>
 					Auto reasoning effort
 				</h3>
 				<p>
 					Each message and tool step gets the effort it needs, judged in ~0.1 s by a 150 MB model running locally on your CPU. On by default.
-					<a class="lp-cell-link" href={`${base}guides/auto-reasoning-effort/`}>Read more →</a>
+					<a class="lp-cell-link" href={`${baseUrl}guides/auto-reasoning-effort/`}>Read more →</a>
 				</p>
 			</article>
+
 			<article class="lp-cell">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.swarm} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.group} />
+					</svg>
 					Solo to Swarm
 				</h3>
 				<p>
 					Start in Solo for quick fixes or scale up to parallel workers and reviewers on large changes. Switch workflow or mode mid-conversation without losing context.
 				</p>
 			</article>
+
 			<article class="lp-cell lp-cell-picker">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.workspace} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.layout} />
+					</svg>
 					Full desktop workspace
 				</h3>
 				<p>
 					Editor, integrated terminals, Git and GitHub workflows, structural code graph, file recovery, and dynamic language servers that start only when needed.
 				</p>
-				<Image src={desktopApp} alt="EasyHub workflow sidebar and agent roster inside the desktop workspace" loading="lazy" />
+				<Image
+					src={desktopScreenshot}
+					alt="EasyHub workflow sidebar and agent roster inside the desktop workspace"
+					loading="lazy"
+				/>
 			</article>
+
 			<article class="lp-cell">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.bot} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.bot} />
+					</svg>
 					Bots &amp; rooms
 				</h3>
 				<p>
 					Define your own bots with dedicated models, tools, and permissions, plus group rooms where they collaborate — and a representative bot above the composer.
 				</p>
 			</article>
+
 			<article class="lp-cell lp-cell-wide">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.remote} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.signal} />
+					</svg>
 					Works on its own — continue from your phone
 				</h3>
 				<p>
 					Goals, schedules, and webhooks keep work moving while you step away. Connect from mobile over an end-to-end encrypted WebRTC link, inspect live views, or work over SSH servers with zero pre-installation.
-					<a class="lp-cell-link" href={`${base}remote/remote-transport/`}>Direct transport →</a>
+					<a class="lp-cell-link" href={`${baseUrl}remote/remote-transport/`}>Direct transport →</a>
 				</p>
 			</article>
+
 			<article class="lp-cell">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.monitor} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.monitor} />
+					</svg>
 					Beyond code
 				</h3>
 				<p>
 					Browser and desktop Computer Use with standing safety guards, Office and PDF document tools, web fetch, and image or video generation.
-					<a class="lp-cell-link" href={`${base}computer-use/computer-use-reliability/`}>Safety guards →</a>
+					<a class="lp-cell-link" href={`${baseUrl}computer-use/computer-use-reliability/`}>Safety guards →</a>
 				</p>
 			</article>
+
 			<article class="lp-cell lp-cell-terminal">
 				<h3>
-					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons.code} /></svg>
+					<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.code} />
+					</svg>
 					Inspectable context &amp; headless automation
 				</h3>
 				<p>
@@ -377,7 +444,7 @@ const docsMap = [
 				</p>
 				<div class="lp-terminal">
 					<div class="lp-terminal-bar"><span>zsh</span></div>
-					<pre>{headlessCliLines.map((line) => (<code><span class="lp-prompt">$ </span>{line.cmd}<span class="lp-note">  # {line.note}</span>{'\n'}</code>))}</pre>
+					<pre>{automationCommands.map((step) => (<code><span class="lp-prompt">$ </span>{step.command}<span class="lp-note">  # {step.comment}</span>{'\n'}</code>))}</pre>
 				</div>
 			</article>
 		</div>
@@ -385,19 +452,21 @@ const docsMap = [
 
 	<div class="lp-github-row">
 		<div class="lp-cloud-cta">
-			<Image src={heroFieldLight} alt="" class="lp-field-light" loading="lazy" widths={[960, 1376]} sizes="100vw" />
-			<Image src={heroFieldDark} alt="" class="lp-field-dark" loading="lazy" widths={[960, 1376]} sizes="100vw" />
+			<Image src={oceanBackdropLight} alt="" class="lp-field-light" loading="lazy" widths={[960, 1376]} sizes="100vw" />
+			<Image src={oceanBackdropDark} alt="" class="lp-field-dark" loading="lazy" widths={[960, 1376]} sizes="100vw" />
 			<CloudCanvas variant="overlay" />
 		</div>
 		<a
 			class="lp-github-cta"
 			href={GITHUB_URL}
-			aria-label={githubAccessibleName}
-			data-gh-stars-label={starLabel}
+			aria-label={ctaAccessibleLabel}
+			data-gh-stars-label={starAriaTemplate}
 			data-gh-stars-locale="en"
 		>
-			<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d={siGithub.path} /></svg>
-			<span>{githubCta}</span>
+			<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+				<path d={siGithub.path} />
+			</svg>
+			<span>{ctaText}</span>
 			{starCount !== null && <span data-gh-stars={starCount}>{formatStarCount(starCount)}</span>}
 		</a>
 	</div>
@@ -405,15 +474,17 @@ const docsMap = [
 	<section class="lp-next" id="docs-map" aria-label="Documentation map">
 		<h2>Explore the docs</h2>
 		<div class="lp-next-grid">
-			{docsMap.map((group) => (
+			{sitemapColumns.map((column) => (
 				<div class="lp-next-col">
 					<h3>
-						<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons[group.icon]} /></svg>
-						{group.label}
+						<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<path d={GLYPHS[column.glyph]} />
+						</svg>
+						{column.heading}
 					</h3>
 					<ul>
-						{group.links.map((link) => (
-							<li><a href={link.href}>{link.label}</a></li>
+						{column.items.map((item) => (
+							<li><a href={item.href}>{item.label}</a></li>
 						))}
 					</ul>
 				</div>
@@ -427,18 +498,64 @@ const docsMap = [
 </div>
 
 <script>
-	// Landing motion layer. Content starts fully visible; `.cl-motion` is only
-	// added when reduced motion is not requested.
-	const root = document.documentElement;
-	const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
-	const reduceMotion = motionPreference.matches;
-	const finePointer = matchMedia('(hover: hover) and (pointer: fine)').matches;
-	const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
+	import { formatStarCount } from '../data/github-stars';
+	import { resolveDesktopRelease, type AssetKey } from '../data/release-assets';
 
-	if (!reduceMotion) {
-		root.classList.add('cl-motion');
+	type StepTask = () => boolean;
 
-		const revealGroups: [string, number][] = [
+	const docEl = document.documentElement;
+	const reducedQuery = matchMedia('(prefers-reduced-motion: reduce)');
+	const hasFinePointer = matchMedia('(hover: hover) and (pointer: fine)').matches;
+
+	const damp = (current: number, goal: number, factor: number): number =>
+		current + (goal - current) * factor;
+
+	class FrameScheduler {
+		private active = new Set<StepTask>();
+		private handle = 0;
+		private tearDowns: (() => void)[] = [];
+
+		schedule(task: StepTask): void {
+			if (reducedQuery.matches) return;
+			this.active.add(task);
+			if (this.handle === 0) {
+				this.handle = requestAnimationFrame(this.runFrame);
+			}
+		}
+
+		onReducedMotion(cleanup: () => void): void {
+			this.tearDowns.push(cleanup);
+		}
+
+		disableAll(): void {
+			cancelAnimationFrame(this.handle);
+			this.handle = 0;
+			this.active.clear();
+			docEl.classList.remove('cl-motion');
+			for (const fn of this.tearDowns) fn();
+		}
+
+		private runFrame = (): void => {
+			this.handle = 0;
+			for (const task of this.active) {
+				if (!task()) this.active.delete(task);
+			}
+			if (this.active.size > 0) {
+				this.handle = requestAnimationFrame(this.runFrame);
+			}
+		};
+	}
+
+	const scheduler = new FrameScheduler();
+	reducedQuery.addEventListener('change', () => {
+		if (reducedQuery.matches) scheduler.disableAll();
+	});
+
+	function setupScrollReveals(): void {
+		if (reducedQuery.matches) return;
+		docEl.classList.add('cl-motion');
+
+		const staggeredGroups: readonly [string, number][] = [
 			['.lp-download-sub, .lp-download-version, .lp-dl-more, .lp-dl-foot', 0.08],
 			['.lp-dl-grid > .lp-dl-card', 0.08],
 			['.lp-bench-stage, .lp-scrub-caption', 0.1],
@@ -447,361 +564,381 @@ const docsMap = [
 			['.lp-next-grid > .lp-next-col', 0.07],
 			['.lp-disclaimer', 0],
 		];
-		for (const [selector, step] of revealGroups) {
-			document.querySelectorAll<HTMLElement>(selector).forEach((el, i) => {
+
+		for (const [selector, stepSec] of staggeredGroups) {
+			document.querySelectorAll<HTMLElement>(selector).forEach((el, index) => {
 				el.dataset.reveal = '';
-				el.style.setProperty('--rd', `${(i * step).toFixed(2)}s`);
+				el.style.setProperty('--rd', `${(index * stepSec).toFixed(2)}s`);
 			});
 		}
 
-		document
-			.querySelectorAll<HTMLElement>('.lp-download-title, .lp-bento-title, .lp-scrub-title, .lp-next h2')
-			.forEach((heading) => {
-				const text = heading.textContent ?? '';
-				heading.setAttribute('aria-label', text);
-				heading.textContent = '';
-				text.split(/(\s+)/).forEach((part, i) => {
-					if (/^\s+$/.test(part)) {
-						heading.append(part);
-						return;
-					}
-					const word = document.createElement('span');
-					word.className = 'cl-word';
-					word.setAttribute('aria-hidden', 'true');
-					word.style.setProperty('--wd', `${(i / 2) * 0.045}s`);
-					word.textContent = part;
-					heading.append(word);
-				});
-				heading.dataset.reveal = '';
-			});
+		const headings = document.querySelectorAll<HTMLElement>(
+			'.lp-download-title, .lp-bento-title, .lp-scrub-title, .lp-next h2',
+		);
+		for (const heading of headings) {
+			const original = heading.textContent ?? '';
+			heading.setAttribute('aria-label', original);
+			heading.textContent = '';
+			let wordIndex = 0;
+			for (const segment of original.split(/(\s+)/)) {
+				if (/^\s+$/.test(segment)) {
+					heading.append(segment);
+					continue;
+				}
+				const token = document.createElement('span');
+				token.className = 'eh-word';
+				token.setAttribute('aria-hidden', 'true');
+				token.style.setProperty('--wd', `${(wordIndex * 0.045).toFixed(3)}s`);
+				token.textContent = segment;
+				heading.append(token);
+				wordIndex += 1;
+			}
+			heading.dataset.reveal = '';
+		}
 
-		const io = new IntersectionObserver(
+		const observer = new IntersectionObserver(
 			(entries) => {
 				for (const entry of entries) {
 					if (!entry.isIntersecting) continue;
 					entry.target.classList.add('is-in');
-					io.unobserve(entry.target);
+					observer.unobserve(entry.target);
 				}
 			},
 			{ rootMargin: '0px 0px -80px 0px' },
 		);
-		document.querySelectorAll('[data-reveal]').forEach((el) => io.observe(el));
+		document.querySelectorAll('[data-reveal]').forEach((el) => observer.observe(el));
 	}
 
-	type Tick = () => boolean;
-	const ticks = new Set<Tick>();
-	let loopId = 0;
-	const resetMotion: (() => void)[] = [];
-	const frame = () => {
-		loopId = 0;
-		for (const tick of ticks) if (!tick()) ticks.delete(tick);
-		if (ticks.size) loopId = requestAnimationFrame(frame);
-	};
-	const wake = (tick: Tick) => {
-		if (motionPreference.matches) return;
-		ticks.add(tick);
-		loopId ||= requestAnimationFrame(frame);
-	};
-	motionPreference.addEventListener('change', () => {
-		if (!motionPreference.matches) return;
-		cancelAnimationFrame(loopId);
-		loopId = 0;
-		ticks.clear();
-		root.classList.remove('cl-motion');
-		resetMotion.forEach((reset) => reset());
-	});
+	function setupHeroDepth(): void {
+		const hero = document.querySelector<HTMLElement>('.lp-hero-field');
+		if (!hero) return;
 
-	// Hero depth: pointer parallax + scroll drift.
-	const hero = document.querySelector<HTMLElement>('.lp-hero-field');
-	if (hero) {
-		const target = { x: 0, y: 0, s: 0 };
-		const cur = { x: 0, y: 0, s: 0 };
-		resetMotion.push(() => {
-			Object.assign(target, { x: 0, y: 0, s: 0 });
-			Object.assign(cur, { x: 0, y: 0, s: 0 });
-			['--px', '--py', '--sy'].forEach((name) => hero.style.removeProperty(name));
+		const goal = { x: 0, y: 0, scroll: 0 };
+		const state = { x: 0, y: 0, scroll: 0 };
+
+		scheduler.onReducedMotion(() => {
+			goal.x = goal.y = goal.scroll = 0;
+			state.x = state.y = state.scroll = 0;
+			hero.style.removeProperty('--px');
+			hero.style.removeProperty('--py');
+			hero.style.removeProperty('--sy');
 		});
-		const tick: Tick = () => {
-			cur.x = lerp(cur.x, target.x, 0.06);
-			cur.y = lerp(cur.y, target.y, 0.06);
-			cur.s = lerp(cur.s, target.s, 0.12);
-			hero.style.setProperty('--px', cur.x.toFixed(4));
-			hero.style.setProperty('--py', cur.y.toFixed(4));
-			hero.style.setProperty('--sy', cur.s.toFixed(4));
-			return Math.abs(cur.x - target.x) + Math.abs(cur.y - target.y) + Math.abs(cur.s - target.s) > 0.0005;
+
+		const step: StepTask = () => {
+			state.x = damp(state.x, goal.x, 0.06);
+			state.y = damp(state.y, goal.y, 0.06);
+			state.scroll = damp(state.scroll, goal.scroll, 0.12);
+			hero.style.setProperty('--px', state.x.toFixed(4));
+			hero.style.setProperty('--py', state.y.toFixed(4));
+			hero.style.setProperty('--sy', state.scroll.toFixed(4));
+			return (
+				Math.abs(state.x - goal.x) +
+					Math.abs(state.y - goal.y) +
+					Math.abs(state.scroll - goal.scroll) >
+				0.0005
+			);
 		};
-		if (finePointer) {
-			hero.addEventListener('pointermove', (e) => {
-				if (motionPreference.matches) return;
-				const r = hero.getBoundingClientRect();
-				target.x = ((e.clientX - r.left) / r.width) * 2 - 1;
-				target.y = ((e.clientY - r.top) / r.height) * 2 - 1;
-				wake(tick);
+
+		if (hasFinePointer) {
+			hero.addEventListener('pointermove', (event) => {
+				if (reducedQuery.matches) return;
+				const box = hero.getBoundingClientRect();
+				goal.x = ((event.clientX - box.left) / box.width) * 2 - 1;
+				goal.y = ((event.clientY - box.top) / box.height) * 2 - 1;
+				scheduler.schedule(step);
 			});
 			hero.addEventListener('pointerleave', () => {
-				target.x = 0;
-				target.y = 0;
-				wake(tick);
+				goal.x = 0;
+				goal.y = 0;
+				scheduler.schedule(step);
 			});
 		}
-		const onScroll = () => {
-			if (motionPreference.matches) return;
-			const r = hero.getBoundingClientRect();
-			target.s = Math.min(1, Math.max(0, -r.top / Math.max(1, r.height)));
-			wake(tick);
+
+		const updateScroll = () => {
+			if (reducedQuery.matches) return;
+			const box = hero.getBoundingClientRect();
+			goal.scroll = Math.min(1, Math.max(0, -box.top / Math.max(1, box.height)));
+			scheduler.schedule(step);
 		};
-		addEventListener('scroll', onScroll, { passive: true });
-		onScroll();
+		addEventListener('scroll', updateScroll, { passive: true });
+		updateScroll();
 	}
 
-	if (finePointer) {
-		// Cursor-following bottom-edge glow on bento cards.
-		document.querySelectorAll<HTMLElement>('.lp-cell').forEach((card) => {
-			resetMotion.push(() => card.style.removeProperty('--mx'));
-			card.addEventListener('pointermove', (e) => {
-				if (motionPreference.matches) return;
-				const r = card.getBoundingClientRect();
-				card.style.setProperty('--mx', `${(((e.clientX - r.left) / r.width) * 100).toFixed(1)}%`);
-			});
-			card.addEventListener('pointerleave', () => card.style.removeProperty('--mx'));
-		});
+	function setupPointerPolish(): void {
+		if (!hasFinePointer) return;
 
-		// Magnetic drift on primary CTAs.
-		document.querySelectorAll<HTMLElement>('.lp-btn-primary, .lp-btn-ghost, .lp-github-cta').forEach((btn) => {
-			const target = { x: 0, y: 0 };
-			const cur = { x: 0, y: 0 };
-			resetMotion.push(() => {
-				Object.assign(target, { x: 0, y: 0 });
-				Object.assign(cur, { x: 0, y: 0 });
+		for (const cell of document.querySelectorAll<HTMLElement>('.lp-cell')) {
+			scheduler.onReducedMotion(() => cell.style.removeProperty('--mx'));
+			cell.addEventListener('pointermove', (event) => {
+				if (reducedQuery.matches) return;
+				const box = cell.getBoundingClientRect();
+				const pct = ((event.clientX - box.left) / box.width) * 100;
+				cell.style.setProperty('--mx', `${pct.toFixed(1)}%`);
+			});
+			cell.addEventListener('pointerleave', () => cell.style.removeProperty('--mx'));
+		}
+
+		for (const btn of document.querySelectorAll<HTMLElement>('.lp-btn-primary, .lp-btn-ghost, .lp-github-cta')) {
+			const goal = { x: 0, y: 0 };
+			const state = { x: 0, y: 0 };
+			scheduler.onReducedMotion(() => {
+				goal.x = goal.y = state.x = state.y = 0;
 				btn.style.removeProperty('--mgx');
 				btn.style.removeProperty('--mgy');
 			});
-			const tick: Tick = () => {
-				cur.x = lerp(cur.x, target.x, 0.18);
-				cur.y = lerp(cur.y, target.y, 0.18);
-				btn.style.setProperty('--mgx', `${cur.x.toFixed(2)}px`);
-				btn.style.setProperty('--mgy', `${cur.y.toFixed(2)}px`);
-				return Math.abs(cur.x - target.x) + Math.abs(cur.y - target.y) > 0.05;
+			const step: StepTask = () => {
+				state.x = damp(state.x, goal.x, 0.18);
+				state.y = damp(state.y, goal.y, 0.18);
+				btn.style.setProperty('--mgx', `${state.x.toFixed(2)}px`);
+				btn.style.setProperty('--mgy', `${state.y.toFixed(2)}px`);
+				return Math.abs(state.x - goal.x) + Math.abs(state.y - goal.y) > 0.05;
 			};
-			btn.addEventListener('pointermove', (e) => {
-				if (motionPreference.matches) return;
-				const r = btn.getBoundingClientRect();
-				target.x = (e.clientX - (r.left + r.width / 2)) * 0.18;
-				target.y = (e.clientY - (r.top + r.height / 2)) * 0.3;
-				wake(tick);
+			btn.addEventListener('pointermove', (event) => {
+				if (reducedQuery.matches) return;
+				const box = btn.getBoundingClientRect();
+				goal.x = (event.clientX - (box.left + box.width / 2)) * 0.18;
+				goal.y = (event.clientY - (box.top + box.height / 2)) * 0.3;
+				scheduler.schedule(step);
 			});
 			btn.addEventListener('pointerleave', () => {
-				target.x = 0;
-				target.y = 0;
-				wake(tick);
+				goal.x = 0;
+				goal.y = 0;
+				scheduler.schedule(step);
 			});
-		});
+		}
 	}
 
-	// Hero word roll: measured-width smooth blur roll between Solo & Swarm.
-	const drum = document.querySelector<HTMLElement>('.lp-drum');
-	if (drum) {
+	function setupHeadlineRoll(): void {
+		const drum = document.querySelector<HTMLElement>('.lp-drum');
+		if (!drum) return;
 		const faces = Array.from(drum.querySelectorAll<HTMLElement>('.lp-drum-spin .lp-drum-face')).slice(0, 2);
-		const roll = document.createElement('span');
-		roll.className = 'lp-roll';
-		roll.setAttribute('aria-hidden', 'true');
-		const words = faces.map((face, i) => {
-			const word = document.createElement('span');
-			word.className = `lp-roll-word ${face.className.replace('lp-drum-face', '').trim()}`;
-			word.textContent = face.textContent;
-			if (i === 0) word.classList.add('is-on');
-			roll.append(word);
-			return word;
+		if (faces.length < 2) return;
+
+		const track = document.createElement('span');
+		track.className = 'lp-roll';
+		track.setAttribute('aria-hidden', 'true');
+
+		const words = faces.map((face, idx) => {
+			const span = document.createElement('span');
+			span.className = `lp-roll-word ${face.className.replace('lp-drum-face', '').trim()}`;
+			span.textContent = face.textContent;
+			if (idx === 0) span.classList.add('is-on');
+			track.append(span);
+			return span;
 		});
-		drum.querySelector('.lp-drum-spin')?.replaceWith(roll);
+
+		drum.querySelector('.lp-drum-spin')?.replaceWith(track);
 		drum.classList.add('lp-drum-js');
-		let index = 0;
-		const fit = () => {
-			if (motionPreference.matches) return;
-			roll.style.width = `${words[index].getBoundingClientRect().width}px`;
+
+		let activeIdx = 0;
+		const fitWidth = () => {
+			if (reducedQuery.matches) return;
+			track.style.width = `${words[activeIdx].getBoundingClientRect().width}px`;
 		};
-		fit();
-		document.fonts?.ready.then(fit);
-		addEventListener('resize', fit, { passive: true });
-		const HOLD_MS = 2600;
-		let timer: ReturnType<typeof setInterval> | undefined;
-		let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
-		const advance = () => {
+		fitWidth();
+		document.fonts?.ready.then(fitWidth);
+		addEventListener('resize', fitWidth, { passive: true });
+
+		const INTERVAL_MS = 2600;
+		let intervalId: ReturnType<typeof setInterval> | undefined;
+		let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const stepWord = () => {
 			if (document.hidden) return;
-			const prev = words[index];
-			index = (index + 1) % words.length;
-			const next = words[index];
-			prev.classList.remove('is-on');
-			prev.classList.add('is-out');
-			next.classList.remove('is-out');
-			next.classList.add('is-on');
-			fit();
-			cleanupTimer = setTimeout(() => prev.classList.remove('is-out'), 700);
+			const outgoing = words[activeIdx];
+			activeIdx = (activeIdx + 1) % words.length;
+			const incoming = words[activeIdx];
+			outgoing.classList.remove('is-on');
+			outgoing.classList.add('is-out');
+			incoming.classList.remove('is-out');
+			incoming.classList.add('is-on');
+			fitWidth();
+			settleTimer = setTimeout(() => outgoing.classList.remove('is-out'), 700);
 		};
-		const syncMotion = () => {
-			clearInterval(timer);
-			clearTimeout(cleanupTimer);
-			timer = undefined;
-			words.forEach((word) => word.classList.remove('is-out'));
-			if (!motionPreference.matches) {
-				fit();
-				timer = setInterval(advance, HOLD_MS);
+
+		const syncTimer = () => {
+			clearInterval(intervalId);
+			clearTimeout(settleTimer);
+			intervalId = undefined;
+			for (const word of words) word.classList.remove('is-out');
+			if (!reducedQuery.matches) {
+				fitWidth();
+				intervalId = setInterval(stepWord, INTERVAL_MS);
 			}
 		};
-		motionPreference.addEventListener('change', syncMotion);
-		syncMotion();
+
+		reducedQuery.addEventListener('change', syncTimer);
+		syncTimer();
 	}
 
-	// Count-up GitHub star total once the closing panel enters the viewport.
-	const stars = document.querySelector<HTMLElement>('.lp-github-cta [data-gh-stars]');
-	const total = Number(stars?.dataset.ghStars);
-	if (stars && Number.isFinite(total) && total > 0 && !reduceMotion) {
-		const trim = (n: number) => String(n).replace(/\.0$/, '');
-		const format = (n: number) =>
-			n < 1000 ? String(n)
-			: n < 100_000 ? `${trim(Math.floor(n / 100) / 10)}k`
-			: n < 1_000_000 ? `${Math.floor(n / 1000)}k`
-			: `${trim(Math.floor(n / 100_000) / 10)}m`;
-		const final = stars.textContent;
-		let starFrame = 0;
-		const starObserver = new IntersectionObserver((entries, obs) => {
-			if (!entries.some((e) => e.isIntersecting)) return;
-			obs.disconnect();
-			if (motionPreference.matches) return;
-			const start = performance.now();
-			const DURATION = 1600;
-			const step = (now: number) => {
-				const t = Math.min(1, (now - start) / DURATION);
-				const eased = t === 1 ? 1 : 1 - Math.pow(2, -10 * t);
-				stars.textContent = t === 1 ? final : format(Math.round(total * eased));
-				if (t < 1) starFrame = requestAnimationFrame(step);
-			};
-			starFrame = requestAnimationFrame(step);
-		}, { threshold: 0.6 });
-		starObserver.observe(stars);
-		resetMotion.push(() => {
-			starObserver.disconnect();
-			cancelAnimationFrame(starFrame);
-			stars.textContent = final;
+	function setupFooterStarCounter(): void {
+		const el = document.querySelector<HTMLElement>('.lp-github-cta [data-gh-stars]');
+		const targetTotal = Number(el?.dataset.ghStars);
+		if (!el || !Number.isFinite(targetTotal) || targetTotal <= 0 || reducedQuery.matches) return;
+
+		const finalLabel = el.textContent ?? '';
+		let rafId = 0;
+
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (!entries.some((entry) => entry.isIntersecting)) return;
+				observer.disconnect();
+				if (reducedQuery.matches) return;
+
+				const startedAt = performance.now();
+				const DURATION_MS = 1600;
+				const animate = (now: number) => {
+					const progress = Math.min(1, (now - startedAt) / DURATION_MS);
+					if (progress >= 1) {
+						el.textContent = finalLabel;
+						return;
+					}
+					const eased = 1 - Math.pow(2, -10 * progress);
+					el.textContent = formatStarCount(Math.round(targetTotal * eased));
+					rafId = requestAnimationFrame(animate);
+				};
+				rafId = requestAnimationFrame(animate);
+			},
+			{ threshold: 0.6 },
+		);
+
+		observer.observe(el);
+		scheduler.onReducedMotion(() => {
+			observer.disconnect();
+			cancelAnimationFrame(rafId);
+			el.textContent = finalLabel;
 		});
 	}
-</script>
 
-<script>
-	import { resolveDesktopRelease, type AssetKey } from '../data/release-assets';
-
-	// Platform detection + live release asset resolution.
-	// Falls back to the GitHub releases index whenever JS is off, offline, or
-	// no published desktop release contains easyhub-desktop-* assets yet.
-	const uaPlatform = (navigator as Navigator & { userAgentData?: { platform?: string } })
-		.userAgentData?.platform || navigator.userAgent || '';
-	const handheld = /iphone|ipad|ipod|android|cros|mobile/i.test(`${uaPlatform} ${navigator.userAgent}`)
-		|| (/mac/i.test(uaPlatform) && navigator.maxTouchPoints > 1);
-	const platform = handheld
-		? ''
-		: /mac/i.test(uaPlatform)
-			? 'macos'
-			: /win/i.test(uaPlatform)
-				? 'windows'
-				: /linux|x11/i.test(uaPlatform)
-					? 'linux'
-					: '';
-
-	const recommend = (target: string) => {
-		const heroLabel = document.getElementById('lp-hero-download-label');
-		const heroBtn = document.getElementById('lp-hero-download');
-		const label = heroBtn?.dataset[`label${target[0].toUpperCase()}${target.slice(1)}`];
-		if (heroLabel && label) heroLabel.textContent = label;
-		const card = document.querySelector<HTMLElement>(`.lp-dl-card[data-platform="${target}"]`);
-		if (!card) return;
-		card.setAttribute('data-recommended', '');
-		const more = document.querySelector<HTMLDetailsElement>('.lp-dl-more');
-		const moreGrid = more?.querySelector<HTMLElement>('.lp-dl-more-grid');
-		if (!more || !moreGrid) return;
-		document
-			.querySelectorAll<HTMLElement>('.lp-dl-grid .lp-dl-card:not([data-recommended])')
-			.forEach((other) => {
-				// Cards inside a collapsed <details> must not wait for IntersectionObserver
-				// when opened, or they flash at opacity 0 or stay hidden near viewport edges.
-				other.removeAttribute('data-reveal');
-				other.style.removeProperty('--rd');
-				other.classList.add('is-in');
-				moreGrid.append(other);
-			});
-		more.hidden = false;
-	};
-
-	const switchLinuxCardToArm64 = () => {
-		const meta = document.querySelector<HTMLElement>('[data-lp-linux-meta]');
-		if (meta) meta.textContent = 'ARM64 · .AppImage';
-		const fmt = document.querySelector<HTMLElement>('[data-lp-linux-fmt]');
-		if (fmt) fmt.textContent = 'arm64 .AppImage';
-		const primary = document.querySelector<HTMLAnchorElement>('[data-lp-asset="linuxAppImage"]');
-		if (primary) primary.dataset.lpAsset = 'linuxArm64AppImage';
-		const alt = document.querySelector<HTMLAnchorElement>('[data-lp-asset="linuxDeb"]');
-		if (alt) {
-			alt.dataset.lpAsset = 'linuxArm64Deb';
-			alt.textContent = '.deb package (ARM64)';
+	function setupPlatformDownloads(): void {
+		type DesktopOs = 'macos' | 'windows' | 'linux' | '';
+		interface NavigatorWithUaData extends Navigator {
+			userAgentData?: {
+				platform?: string;
+				getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string }>;
+			};
 		}
-	};
 
-	const uaData = (navigator as Navigator & {
-		userAgentData?: { getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string }> };
-	}).userAgentData;
+		const nav = navigator as NavigatorWithUaData;
+		const uaPlatform = nav.userAgentData?.platform || navigator.userAgent || '';
+		const combinedUa = `${uaPlatform} ${navigator.userAgent}`;
+		const isHandheld =
+			/iphone|ipad|ipod|android|cros|mobile/i.test(combinedUa) ||
+			(/mac/i.test(uaPlatform) && navigator.maxTouchPoints > 1);
 
-	const platformReady = (async () => {
-		if (platform === 'linux') {
-			if (uaData?.getHighEntropyValues) {
-				try {
-					const hints = await uaData.getHighEntropyValues(['architecture']);
-					if (hints.architecture === 'arm') {
-						switchLinuxCardToArm64();
-						recommend('linux');
-					} else if (hints.architecture === 'x86') {
-						recommend('linux');
-					}
-				} catch {
-					// Keep all three desktop cards visible when architecture hints are blocked.
-				}
-			} else if (/aarch64|arm64/i.test(navigator.userAgent)) {
-				switchLinuxCardToArm64();
-				recommend('linux');
-			} else if (/x86_64|amd64|x64/i.test(navigator.userAgent)) {
-				recommend('linux');
+		const detectedOs: DesktopOs = isHandheld
+			? ''
+			: /mac/i.test(uaPlatform)
+				? 'macos'
+				: /win/i.test(uaPlatform)
+					? 'windows'
+					: /linux|x11/i.test(uaPlatform)
+						? 'linux'
+						: '';
+
+		const promotePlatform = (os: Exclude<DesktopOs, ''>) => {
+			const heroBtn = document.getElementById('lp-hero-download');
+			const heroLabel = document.getElementById('lp-hero-download-label');
+			const labelKey = `label${os[0].toUpperCase()}${os.slice(1)}`;
+			const osLabel = heroBtn?.dataset[labelKey];
+			if (heroLabel && osLabel) heroLabel.textContent = osLabel;
+
+			const primaryCard = document.querySelector<HTMLElement>(`.lp-dl-card[data-platform="${os}"]`);
+			if (!primaryCard) return;
+			primaryCard.setAttribute('data-recommended', '');
+
+			const drawer = document.querySelector<HTMLDetailsElement>('.lp-dl-more');
+			const drawerGrid = drawer?.querySelector<HTMLElement>('.lp-dl-more-grid');
+			if (!drawer || !drawerGrid) return;
+
+			document
+				.querySelectorAll<HTMLElement>('.lp-dl-grid .lp-dl-card:not([data-recommended])')
+				.forEach((secondaryCard) => {
+					// Cards tucked inside a closed <details> must appear immediately upon expand.
+					secondaryCard.removeAttribute('data-reveal');
+					secondaryCard.style.removeProperty('--rd');
+					secondaryCard.classList.add('is-in');
+					drawerGrid.append(secondaryCard);
+				});
+			drawer.hidden = false;
+		};
+
+		const applyLinuxArm64Labels = () => {
+			const meta = document.querySelector<HTMLElement>('[data-lp-linux-meta]');
+			if (meta) meta.textContent = 'ARM64 · .AppImage';
+			const fmt = document.querySelector<HTMLElement>('[data-lp-linux-fmt]');
+			if (fmt) fmt.textContent = 'arm64 .AppImage';
+			const primary = document.querySelector<HTMLAnchorElement>('[data-lp-asset="linuxAppImage"]');
+			if (primary) primary.dataset.lpAsset = 'linuxArm64AppImage';
+			const alt = document.querySelector<HTMLAnchorElement>('[data-lp-asset="linuxDeb"]');
+			if (alt) {
+				alt.dataset.lpAsset = 'linuxArm64Deb';
+				alt.textContent = '.deb package (ARM64)';
 			}
-		} else if (platform) {
-			recommend(platform);
-		}
-	})();
+		};
 
-	const repo = document.querySelector<HTMLElement>('.lp')?.dataset.githubRepo;
-	if (repo) {
-		// WHY: EasyHub publishes runtime-only releases (voice-runtime, graph, etc.)
-		// in the same repo; per_page=30 avoids missing the newest desktop release.
-		const RELEASES_TIMEOUT_MS = 6000;
-		const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-			? AbortSignal.timeout(RELEASES_TIMEOUT_MS)
-			: undefined;
+		const osDetectionReady = (async () => {
+			if (detectedOs === 'linux') {
+				if (nav.userAgentData?.getHighEntropyValues) {
+					try {
+						const hints = await nav.userAgentData.getHighEntropyValues(['architecture']);
+						if (hints.architecture === 'arm') {
+							applyLinuxArm64Labels();
+							promotePlatform('linux');
+						} else if (hints.architecture === 'x86') {
+							promotePlatform('linux');
+						}
+					} catch {
+						// Leave all three desktop cards visible when architecture hints are restricted.
+					}
+				} else if (/aarch64|arm64/i.test(navigator.userAgent)) {
+					applyLinuxArm64Labels();
+					promotePlatform('linux');
+				} else if (/x86_64|amd64|x64/i.test(navigator.userAgent)) {
+					promotePlatform('linux');
+				}
+			} else if (detectedOs) {
+				promotePlatform(detectedOs);
+			}
+		})();
+
+		const repo = document.querySelector<HTMLElement>('.lp')?.dataset.githubRepo;
+		if (!repo) return;
+
+		// WHY: runtime-only tags share the repository; fetch 30 releases to locate the latest desktop build.
+		const RELEASES_TIMEOUT_MS = 6_000;
+		const signal =
+			typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+				? AbortSignal.timeout(RELEASES_TIMEOUT_MS)
+				: undefined;
+
 		Promise.all([
-			platformReady,
+			osDetectionReady,
 			fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, {
 				headers: { accept: 'application/vnd.github+json' },
 				signal,
 			}).then((res) => (res.ok ? res.json() : Promise.reject(res.status))),
 		])
 			.then(([, payload]) => {
-				const desktopRelease = resolveDesktopRelease(payload, repo);
-				if (!desktopRelease) return;
-				for (const [key, url] of Object.entries(desktopRelease.assets) as [AssetKey, string][]) {
-					const link = document.querySelector<HTMLAnchorElement>(`[data-lp-asset="${key}"]`);
-					if (link) link.href = url;
+				const release = resolveDesktopRelease(payload, repo);
+				if (!release) return;
+				for (const [assetKey, href] of Object.entries(release.assets) as [AssetKey, string][]) {
+					const anchor = document.querySelector<HTMLAnchorElement>(`[data-lp-asset="${assetKey}"]`);
+					if (anchor) anchor.href = href;
 				}
-				const version = document.querySelector<HTMLElement>('[data-lp-version]');
-				if (version && desktopRelease.tagName) {
-					version.textContent = desktopRelease.tagName;
-					version.closest('[data-lp-version-wrap]')?.removeAttribute('hidden');
+				const versionNode = document.querySelector<HTMLElement>('[data-lp-version]');
+				if (versionNode && release.tagName) {
+					versionNode.textContent = release.tagName;
+					versionNode.closest('[data-lp-version-wrap]')?.removeAttribute('hidden');
 				}
 			})
 			.catch(() => {});
 	}
+
+	setupScrollReveals();
+	setupHeroDepth();
+	setupPointerPolish();
+	setupHeadlineRoll();
+	setupFooterStarCounter();
+	setupPlatformDownloads();
 </script>

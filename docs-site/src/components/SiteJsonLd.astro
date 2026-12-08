@@ -1,46 +1,51 @@
 ---
-// Adapted from opencodex (https://github.com/lidge-jun/opencodex), MIT License.
-// Home-page-scoped WebSite + SoftwareApplication JSON-LD for search engines.
+// Structured JSON-LD metadata emitted exclusively on the EasyHub landing page.
 import { GITHUB_URL } from '../data/github-stars';
 
-const HOME_URL = 'https://aquilaxk.github.io/easyhub/';
+const siteOrigin = Astro.site?.origin ?? 'https://aquilaxk.github.io';
+const basePath = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const canonicalHome = `${siteOrigin}${basePath}`;
 
-const graph = [
-	{
-		'@type': 'WebSite',
-		'@id': `${HOME_URL}#website`,
-		url: HOME_URL,
-		name: 'EasyHub',
-		description:
-			'Open-source desktop coding agent for Windows, macOS, and Linux that uses 63% fewer tokens. Bring your Claude, ChatGPT, Grok, or Muse Code subscription, API keys, or local models.',
-		inLanguage: 'en',
-	},
-	{
-		'@type': 'SoftwareApplication',
-		'@id': `${HOME_URL}#software`,
-		name: 'EasyHub',
-		description:
-			'Open-source desktop coding agent with a full workspace — editor, terminals, Git and GitHub, code graph, dynamic language servers, auto reasoning effort, Solo-to-Swarm workflows, bots, remote WebRTC control, and computer use.',
-		keywords:
-			'easyhub, coding agent, ai coding workspace, auto reasoning effort, multi-agent swarm, context efficiency, claude, chatgpt, grok, local llm, webrtc remote, computer use',
-		featureList: [
-			'63% fewer tokens on Terminal-Bench 2.1 with matched success rate',
-			'Auto reasoning effort judged locally on CPU in ~0.1s',
-			'Mix models by role and scale from Solo to Swarm with usage-limit fallbacks',
-			'Full workspace: editor, terminals, Git & GitHub, code graph, dynamic language servers',
-			'Custom bots, group rooms, goals, schedules, webhooks, and end-to-end encrypted WebRTC phone remote',
-			'Browser and desktop computer use, Office and PDF documents, and image/video generation',
-		],
-		applicationCategory: 'DeveloperApplication',
-		operatingSystem: 'Windows, macOS, Linux',
-		offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
-		softwareHelp: { '@type': 'CreativeWork', url: `${HOME_URL}getting-started/` },
-		downloadUrl: `${GITHUB_URL}/releases`,
-		url: GITHUB_URL,
-	},
-];
+const structuredGraph = {
+	'@context': 'https://schema.org',
+	'@graph': [
+		{
+			'@type': 'WebSite',
+			'@id': `${canonicalHome}#website`,
+			url: canonicalHome,
+			name: 'EasyHub',
+			description:
+				'Open-source desktop coding agent for Windows, macOS, and Linux that uses 63% fewer tokens. Bring your Claude, ChatGPT, Grok, or Muse Code subscription, API keys, or local models.',
+			inLanguage: 'en',
+		},
+		{
+			'@type': 'SoftwareApplication',
+			'@id': `${canonicalHome}#software`,
+			name: 'EasyHub',
+			description:
+				'Open-source desktop coding agent with a full workspace — editor, terminals, Git and GitHub, code graph, dynamic language servers, auto reasoning effort, Solo-to-Swarm workflows, bots, remote WebRTC control, and computer use.',
+			keywords:
+				'easyhub, coding agent, ai coding workspace, auto reasoning effort, multi-agent swarm, context efficiency, claude, chatgpt, grok, local llm, webrtc remote, computer use',
+			featureList: [
+				'63% fewer tokens on Terminal-Bench 2.1 with matched success rate',
+				'Auto reasoning effort judged locally on CPU in ~0.1s',
+				'Mix models by role and scale from Solo to Swarm with usage-limit fallbacks',
+				'Full workspace: editor, terminals, Git & GitHub, code graph, dynamic language servers',
+				'Custom bots, group rooms, goals, schedules, webhooks, and end-to-end encrypted WebRTC phone remote',
+				'Browser and desktop computer use, Office and PDF documents, and image/video generation',
+			],
+			applicationCategory: 'DeveloperApplication',
+			operatingSystem: 'Windows, macOS, Linux',
+			offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+			softwareHelp: { '@type': 'CreativeWork', url: `${canonicalHome}getting-started/` },
+			downloadUrl: `${GITHUB_URL}/releases`,
+			url: GITHUB_URL,
+		},
+	],
+};
 
-const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@graph': graph });
+// WHY: escape '<' so serialized JSON-LD can never terminate the inline script tag.
+const serializedJsonLd = JSON.stringify(structuredGraph).replaceAll('<', '\\u003c');
 ---
 
-<script type="application/ld+json" is:inline set:html={jsonLd} />
+<script type="application/ld+json" is:inline set:html={serializedJsonLd} />

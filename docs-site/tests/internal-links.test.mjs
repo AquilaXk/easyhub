@@ -94,6 +94,23 @@ describe("internal-links unit tests", () => {
     assert.equal(resolveFile(files, "/404"), "/404.html");
     assert.equal(resolveFile(files, "/missing"), null);
   });
+
+  it("ignores HTML comments and raw script/style bodies while keeping script src attributes", () => {
+    const scan = scanHtml(`
+      <!-- <a href="/comment-broken/">ignored</a> -->
+      <script src="/easyhub/app.js">const x = '<a href="/script-broken/">no</a>';</script>
+      <style>/* <a href="/style-broken/">no</a> */</style>
+      <A HREF='/easyhub/getting-started/' ID=Hero>Go</A>
+    `);
+    assert.deepEqual(scan.links, ["/easyhub/app.js", "/easyhub/getting-started/"]);
+    assert.equal(scan.ids.has("Hero"), true);
+  });
+
+  it("rejects out-of-range and surrogate entities fail-closed without throwing", () => {
+    assert.equal(decodeEntities("&#xd800;&#x110000;&#9999999;"), "&#xd800;&#x110000;&#9999999;");
+    const target = internalTarget("/easyhub/bad%ZZpath/#%ZZ", "https://aquilaxk.github.io/easyhub/", OPTIONS);
+    assert.deepEqual(target, { path: "/bad%ZZpath/", fragment: "%ZZ" });
+  });
 });
 
 describe("astro:build:done integration hook", () => {

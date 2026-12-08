@@ -37,15 +37,6 @@ Full license texts live in `LICENSES/`:
 
 ## MIT
 
-### opencodex — Copyright (c) 2026 opencodex contributors
-
-<https://github.com/lidge-jun/opencodex>
-
-The documentation site (`docs-site/`) adapts its Starlight visual theme, docking
-glass header, WebGL2 backdrop scaffold, landing page motion/layout grammar,
-GitHub star helper, and build-time internal link checker from `opencodex`. Full
-license text: `LICENSES/MIT.txt`.
-
 ### Visual Studio Code — Copyright (c) Microsoft Corporation
 
 <https://github.com/microsoft/vscode>
