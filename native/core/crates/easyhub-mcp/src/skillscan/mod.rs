@@ -440,6 +440,12 @@ mod tests {
         let mut ids = HashSet::new();
         for spec in RULES {
             assert!(ids.insert(spec.rule_id), "duplicate rule id {}", spec.rule_id);
+            assert!(!spec.message.trim().is_empty(), "empty message for {}", spec.rule_id);
+            assert_eq!(spec.message, spec.message.trim(), "untrimmed message for {}", spec.rule_id);
+            assert!(spec.message.ends_with('.'), "message should end with period for {}", spec.rule_id);
+            assert!(!spec.remediation.trim().is_empty(), "empty remediation for {}", spec.rule_id);
+            assert_eq!(spec.remediation, spec.remediation.trim(), "untrimmed remediation for {}", spec.rule_id);
+            assert!(spec.remediation.ends_with('.'), "remediation should end with period for {}", spec.rule_id);
         }
         assert_eq!(RULES.iter().filter(|r| r.rule_id.starts_with("package-")).count(), 14);
         assert_eq!(RULES.iter().filter(|r| r.rule_id.starts_with("secret-")).count(), 3);

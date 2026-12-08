@@ -87,7 +87,7 @@ pub const RULES: &[RuleSpec] = &[
         rule_id: "package-oversized-file",
         severity: FindingSeverity::Critical,
         message: "Single bundled file surpasses the maximum allowed size.",
-        remediation: "Compress, split, or drop the oversized file from the bundle.",
+        remediation: "Trim, split, or exclude the oversized file from the bundle.",
     },
     RuleSpec {
         rule_id: "package-executable-binary",
@@ -246,7 +246,7 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         rule_id: "shell-curl-pipe-shell",
         severity: FindingSeverity::High,
-        message: "Shell command streams remote HTTP content directly into a command interpreter.",
+        message: "Shell command streams downloaded remote content directly into a command interpreter.",
         remediation: "Fetch scripts to disk, verify integrity or inspect contents, and run them explicitly.",
     },
     RuleSpec {
