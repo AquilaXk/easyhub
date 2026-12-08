@@ -287,39 +287,40 @@ const EXTRA_LANGUAGE_ALIASES: Record<string, string> = {
 const VUE_SFC_ATTRS = '(?:"[^"]*"|\'[^\']*\'|[^>"\'/]|\\/(?!>)){0,256}';
 
 const vueSfcLanguage: LanguageFn = (hljs) => ({
+  case_insensitive: true,
   subLanguage: 'xml',
   contains: [
     hljs.COMMENT('<!--', '-->', { relevance: 10 }),
     {
-      begin: new RegExp(`^[ \\t]*<script(?=\\s)${VUE_SFC_ATTRS}\\blang\\s*=\\s*(?:"tsx?"|'tsx?')${VUE_SFC_ATTRS}>`, 'im'),
+      begin: new RegExp(`^[ \\t]*<script(?=\\s)${VUE_SFC_ATTRS}(?<![\\w-])lang\\s*=\\s*(?:"tsx?"|'tsx?')${VUE_SFC_ATTRS}>`, 'm'),
       end: /<\/script\s*>/i,
       subLanguage: 'typescript',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: new RegExp(`^[ \\t]*<script(?=[\\s>])${VUE_SFC_ATTRS}>`, 'im'),
+      begin: new RegExp(`^[ \\t]*<script(?=[\\s>])${VUE_SFC_ATTRS}>`, 'm'),
       end: /<\/script\s*>/i,
       subLanguage: 'javascript',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: new RegExp(`^[ \\t]*<style(?=\\s)${VUE_SFC_ATTRS}\\blang\\s*=\\s*(?:"s[ac]ss"|'s[ac]ss')${VUE_SFC_ATTRS}>`, 'im'),
+      begin: new RegExp(`^[ \\t]*<style(?=\\s)${VUE_SFC_ATTRS}(?<![\\w-])lang\\s*=\\s*(?:"s[ac]ss"|'s[ac]ss')${VUE_SFC_ATTRS}>`, 'm'),
       end: /<\/style\s*>/i,
       subLanguage: 'scss',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: new RegExp(`^[ \\t]*<style(?=\\s)${VUE_SFC_ATTRS}\\blang\\s*=\\s*(?:"stylus"|'stylus')${VUE_SFC_ATTRS}>`, 'im'),
+      begin: new RegExp(`^[ \\t]*<style(?=\\s)${VUE_SFC_ATTRS}(?<![\\w-])lang\\s*=\\s*(?:"stylus"|'stylus')${VUE_SFC_ATTRS}>`, 'm'),
       end: /<\/style\s*>/i,
       subLanguage: 'stylus',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: new RegExp(`^[ \\t]*<style(?=[\\s>])${VUE_SFC_ATTRS}>`, 'im'),
+      begin: new RegExp(`^[ \\t]*<style(?=[\\s>])${VUE_SFC_ATTRS}>`, 'm'),
       end: /<\/style\s*>/i,
       subLanguage: 'css',
       excludeBegin: true,

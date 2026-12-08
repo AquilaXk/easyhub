@@ -138,4 +138,23 @@ test('clean-room Vue SFC grammar highlights template, script (js/ts), and style 
     .filter((node) => node.type === 'element')
     .map((node) => node.properties?.className?.[0]);
   assert.deepEqual(topClasses, ['xml', 'typescript', 'xml']);
+
+  // Uppercase tags/attributes match case-insensitively without leaking case-insensitivity into subLanguages,
+  // and hyphenated custom attributes (`data-lang="ts"`) do not hijack `<script>` into TypeScript.
+  const caseAndAttrSample = [
+    '<SCRIPT LANG="TS">',
+    'const n: number = 1;',
+    '</SCRIPT>',
+    '<script data-lang="ts">',
+    'const plain = 2;',
+    '</script>',
+    '<STYLE SCOPED LANG="SCSS">',
+    '$fg: #fff;',
+    '</STYLE>',
+  ].join('\n');
+  const caseAst = sharedDiffHighlighter.getAST(caseAndAttrSample, 'Case.vue', 'vue');
+  const caseClasses = (caseAst?.children ?? [])
+    .filter((node) => node.type === 'element')
+    .map((node) => node.properties?.className?.[0]);
+  assert.deepEqual(caseClasses, ['xml', 'typescript', 'xml', 'javascript', 'xml', 'scss', 'xml']);
 });
