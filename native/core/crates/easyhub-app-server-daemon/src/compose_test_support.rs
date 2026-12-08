@@ -902,15 +902,14 @@ fn shutting_down(pgdata: &Path) -> bool {
     std::fs::read_to_string(pgdata.join("postmaster.pid")).is_ok_and(|pid_file| pid_file.lines().nth(7).is_some_and(|status| status.trim() == "stopping"))
 }
 
-/// The canonical bundled runtime directory whose entries [`stage_runtime_tree`] symlinks on Unix.
+/// The canonical bundled runtime directory whose entries [`stage_runtime_tree`] symlinks on Unix,
+/// derived from `setup.pg_ctl` (`<runtime>/bin/pg_ctl`) so tests stay isolated from ambient env vars.
 #[cfg(unix)]
 #[allow(clippy::disallowed_methods, reason = "test harness: resolves the bundled runtime root for staged symlink validation")]
 fn staged_runtime_root(setup: &Setup) -> Option<PathBuf> {
-    let raw = std::env::var_os("EASYHUB_PG_RUNTIME").map(PathBuf::from).or_else(|| {
-        let (pg_ctl, _) = setup.pg_ctl.as_ref()?;
-        let bin = pg_ctl.parent()?;
-        (bin.file_name() == Some(std::ffi::OsStr::new("bin"))).then(|| bin.parent().map(Path::to_path_buf)).flatten()
-    })?;
+    let (pg_ctl, _) = setup.pg_ctl.as_ref()?;
+    let bin = pg_ctl.parent()?;
+    let raw = (bin.file_name() == Some(std::ffi::OsStr::new("bin"))).then(|| bin.parent().map(Path::to_path_buf)).flatten()?;
     std::fs::canonicalize(raw).ok()
 }
 
@@ -931,7 +930,8 @@ fn is_staged_runtime_link(path: &Path, runtime_root: Option<&Path>) -> bool {
     if !parent_name.starts_with("runtime-") {
         return false;
     }
-    std::fs::read_link(path).is_ok_and(|target| target.parent() == Some(root))
+    std::fs::read_link(path)
+        .is_ok_and(|target| target.parent() == Some(root) && matches!(target.components().next_back(), Some(std::path::Component::Normal(_))))
 }
 
 #[cfg(not(unix))]
