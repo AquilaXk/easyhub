@@ -1,6 +1,6 @@
 [package]
 name = "easyhub-graph"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 # The resident search engine is a library so the standalone executable and
