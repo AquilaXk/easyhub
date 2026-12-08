@@ -2229,7 +2229,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    steps: &core-build-steps
+    steps:
       # The project's own machine is not thrown away after the run: its checkout keeps the build folder (an ignored path,
       # which a clean would remove), so the build compiles what changed and not the 941 third-party packages again. The
       # check below still refuses a test target git does not track.
@@ -2628,14 +2628,13 @@ jobs:
             native/core/target
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
-  # The legs. Each downloads its system's archive and runs one partition of it: `count` deals the
+  # The Linux archive test legs. Each downloads Linux's archive and runs one partition of it: `count` deals the
   # tests (in binary and name order) out one by one, so the neighbouring tests of a heavy module
-  # (a matrix of crash points, a set of real-git replays) land in different legs. N legs per system
-  # is the test count over the tests a leg takes (core-select.mjs SYSTEMS): on Linux one per 3,000 and at most six, since a
-  # leg's setup (checkout, toolchain, font, archive download, package install) is about a minute and four legs left the
-  # slowest partition at 173-199 s of the 656 s that run 45068609184 summed over 19,085 tests; macOS has at most three
-  # legs; Windows, whose tests run about twice as long, one per 3,000 tests and at most six. The listings are a job of
-  # their own (core-list-<os>), so no leg waits for them.
+  # (a matrix of crash points, a set of real-git replays) land in different legs. N legs is the test count over
+  # the tests a leg takes (core-select.mjs SYSTEMS): one per 3,000 and at most six, since a leg's setup (checkout,
+  # toolchain, font, archive download, package install) is about a minute and four legs left the slowest partition
+  # at 173-199 s of the 656 s that run 45068609184 summed over 19,085 tests. The listings are a job of their own
+  # (core-list-linux), so no leg waits for them. macOS and Windows build, list and test in one job each.
   core-tests-linux:
     name: core-tests (${{ matrix.os }} ${{ matrix.part }}/${{ matrix.of }})
     needs: [changes, core-build-linux]
@@ -2648,7 +2647,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    env: &core-tests-env
+    env:
       EASYHUB_LEG: ${{ matrix.os }}/core-tests/${{ matrix.part }}of${{ matrix.of }}
       EASYHUB_LEG_OS: ${{ matrix.os }}
       # Tests that commit to a real git repository need an identity (the local merge check sets the same).
@@ -2658,7 +2657,7 @@ jobs:
       GIT_COMMITTER_EMAIL: easyhub-test@example.invalid
       # The tests run against a throwaway data directory; no user backup is taken (what k1-lanes.mjs set for its children).
       EASYHUB_SKIP_USER_DATA_BACKUP: "1"
-    steps: &core-tests-steps
+    steps:
       # The project's own machine runs this leg in the checkout its build keeps (core-build's first step): a clean would
       # remove the build folder.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -2691,18 +2690,6 @@ jobs:
             sudo timeout -k 10 120 apt-get -o Acquire::Retries=2 update -qq || true
             sleep $((attempt * 5))
           done
-      - name: Install Calibri's metric-compatible face (macOS)
-        if: matrix.os == 'macos'
-        shell: bash
-        run: |
-          # A runner started as a service has no Homebrew on its search path.
-          export PATH="/opt/homebrew/bin:$PATH"
-          for attempt in 1 2 3; do
-            brew install --cask font-carlito && break
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
-            echo "font-carlito install failed (attempt ${attempt}/3)" >&2
-            sleep $((attempt * 10))
-          done
       - name: Read the repository Rust toolchain
         id: rust-pin
         shell: bash
@@ -2711,20 +2698,9 @@ jobs:
         with:
           toolchain: ${{ steps.rust-pin.outputs.version }}
       - uses: ./.github/actions/install-nextest
-      # The macOS archive is built on the project's own machine, whose checkout is at /Users/Shared/easyhub-ci/easyhub/easyhub
-      # (core-select.mjs SYSTEMS), and its test binaries hold that path (env!("CARGO_MANIFEST_DIR")): a hosted runner's
-      # checkout answers at it. That machine's own checkout is the path.
-      - &macos-build-path
-        name: Give the checkout the path the macOS archive was built at
-        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
-        shell: bash
-        run: |
-          mkdir -p /Users/Shared/easyhub-ci/easyhub
-          ln -s "$GITHUB_WORKSPACE" /Users/Shared/easyhub-ci/easyhub/easyhub
       # The machine that built this run's archive has it in its checkout: fetching it back took 13 minutes there (run
       # 46437014727), longer than its tests.
-      - &built-here
-        name: Find this run's archive in the kept checkout (the project's own machine)
+      - name: Find this run's archive in the kept checkout (the project's own machine)
         id: built-here
         if: runner.environment == 'self-hosted'
         # Another run's archive is about to be replaced by the download below, which names no run: its mark goes first, or
@@ -2969,7 +2945,7 @@ jobs:
             -- --no-tests=fail
       - name: Unpack the PostgreSQL runtime
         id: pg_runtime
-        if: ${{ !cancelled() && steps.ignored-audit.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ignored-audit.outcome == 'success' && needs.changes.outputs.core_pg_macos_profiles != '[]' }}
         run: |
           test "$(id -u)" != 0
           node scripts/ci/provision-pg-runtime.mjs "$RUNNER_TEMP/pg-runtime" | tee -a "$GITHUB_ENV"
@@ -3275,9 +3251,8 @@ jobs:
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
   # The listings of Linux's archive, beside its test legs rather than on the first of them, where they held the leg that
-  # ended the run (run 45068609184: 135 s of listing on top of its partition). macOS folds its listing into core-pg-macos
-  # so the freed macOS runner slot becomes a fourth test leg, and Windows lists in the job that builds (core-tests-windows).
-  # Named in plan.json `listLegs`.
+  # ended the run (run 45068609184: 135 s of listing on top of its partition). macOS and Windows each list in the single
+  # job that builds and tests (`core-tests-macos`, `core-tests-windows`). Named in plan.json `listLegs`.
   core-list-linux:
     name: core-list (${{ matrix.os }})
     needs: [changes, core-build-linux]
@@ -3299,7 +3274,6 @@ jobs:
         with:
           node-version: "22"
       - uses: ./.github/actions/install-nextest
-      - *macos-build-path
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: core-tests-${{ env.GATE_KEY }}-${{ matrix.os }}
@@ -3315,7 +3289,7 @@ jobs:
       # artifact, so no partition waits for a daemon. Its hand-off scenarios (tests/handoff.rs, and the `exec_` scenarios of
       # tests/node_free.rs, which drive the stand-in provider) are ignored because they need a built easyhubd with that feature beside
       # easyhub: every system runs them as its `handoff` profile, Linux in core-entry against that artifact, Windows in
-      # core-tests-windows and macOS in core-pg-macos against the easyhubd of their own build (the full gate's, which holds
+      # core-tests-windows and macOS in core-tests-macos against the easyhubd of their own build (the full gate's, which holds
       # easyhub-cli, built with its tests' features).
       - name: List the archive (unfiltered, and per profile that runs ignored tests)
         id: ignored-audit
@@ -3510,9 +3484,8 @@ jobs:
   # names for the runner, hash-checked (scripts/ci/provision-pg-runtime.mjs), and the tests read it through EASYHUB_PG_RUNTIME.
   # Each profile's tests share the `pg-cluster` group (one cluster of their own at a time), so a leg is serial by design: the
   # Linux legs are per profile instead. A profile runs only when its crate is in the archive (core-select.mjs); the daemon's
-  # composed tests take up to 690 s each. Linux on every run; macOS in the full gate, listing the archive and running both
-  # profiles one after the other in one job (core-pg-macos), so the three macOS test legs, this job and core-lint fit the
-  # five hosted macOS jobs an account runs at once. Windows has no leg: the postmaster refuses to start under an elevated user and a hosted Windows runner is one.
+  # composed tests take up to 690 s each. Linux runs per profile here; macOS runs both profiles in Wave-3 `core-tests-macos`
+  # directly from its in-place build (no extra macos-15 runner acquisitions). Windows has no leg: the postmaster refuses to start under an elevated user and a hosted Windows runner is one.
   core-pg:
     name: core-pg (${{ matrix.os }} ${{ matrix.profile }})
     needs: [changes, core-build-linux]

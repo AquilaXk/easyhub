@@ -1442,7 +1442,7 @@ test('release-gate.yml: every system lists its archive unfiltered for the reconc
   const plan = JSON.parse(read('scripts/ci/coverage/plan.json'));
   const handoffSet = String.raw`package\(easyhub-entry\) & \(binary\(handoff\) \| \(binary\(node_free\) & test\(\/\^exec_\/\)\)\)`;
   const handoffFilter = new RegExp(`-E '${handoffSet}' -- --run-ignored only --no-tests=fail`);
-  // Linux and macOS run them from their archive; Windows from the build its one job made, named by its two metadata files
+  // Linux runs them from its archive; macOS and Windows from the build their one job made, named by its two metadata files
   const archived = /--archive-file core-tests\.tar\.zst --workspace-remap native\/core/;
   const builtHere =
     /--binaries-metadata native\/core\/target\/nextest\/binaries-metadata\.json --cargo-metadata native\/core\/target\/nextest\/cargo-metadata\.json/;
@@ -1699,10 +1699,11 @@ test('release-gate.yml: a program of unchanged inputs is taken from a store keye
     assert.match(steps.find((step) => step.id === 'store').with.key, /-dev-controls-\$\{\{ needs\.changes/, job);
   }
   // the dependency entry is written by a build of every crate only, never by a push's selection
-  for (const step of stepsOf(gate.jobs['core-build-linux']).filter((s) =>
-    /in the cache|Save the compiled dependencies/.test(s.name ?? '')
-  ))
-    assert.match(step.if, /needs\.changes\.outputs\.core_scope == 'all'/, step.name);
+  for (const jobName of ['core-build-linux', 'core-tests-macos', 'core-tests-windows'])
+    for (const step of stepsOf(gate.jobs[jobName]).filter((s) =>
+      /in the cache|Save the compiled dependencies/.test(s.name ?? '')
+    ))
+      assert.match(step.if, /needs\.changes\.outputs\.core_scope == 'all'/, `${jobName}: ${step.name}`);
 });
 
 test('release-gate.yml: the core builds compile the workspace crates with the parallel front end, through a wrapper of their own', () => {
@@ -2077,7 +2078,7 @@ test('release-gate.yml: `changes` resolves a partial selection against the whole
   for (const name of Object.keys(gate.jobs)) assert.doesNotMatch(name, /merge|half/, name);
 });
 
-test('kept build folders survive lockfile changes, libvpx builds in parallel, macOS uploads its archive, core-lint keeps target outside checkout, and PC avoids drive D', () => {
+test('kept build folders survive lockfile changes, libvpx builds in parallel, core-lint keeps target outside checkout, and PC avoids drive D', () => {
   const easyhubdBuild = parse(read('.github/workflows/easyhubd-build.yml'));
   const linuxBuildScript = read('apps/desktop/scripts/linux-build-core-old-glibc.sh');
 
@@ -2257,6 +2258,66 @@ test('macOS arm64 waves in release-gate.yml and release.yml are paced against ho
     .map(([name]) => name)
     .sort();
   assert.deepEqual(macJobs, ['core-lint-macos', 'core-real', 'core-tests-macos', 'runtime-macos']);
+
+  // runtime-macos consolidates root, computer, and spawn into one macos/root-fast/1of1 leg and gates each slot's setup & test steps independently
+  const runtimeMac = gate.jobs['runtime-macos'];
+  const expectedRuntimeMacIf =
+    "needs.changes.outputs.runtime == 'true' || needs.changes.outputs.computer == 'true' || needs.changes.outputs.spawn == 'true'";
+  assert.equal(runtimeMac.if, expectedRuntimeMacIf);
+  assert.equal(stepsOf(gate.jobs.complete)[0].env.SEL_RUNTIME_MACOS, `\${{ ${expectedRuntimeMacIf} }}`);
+  assert.equal(runtimeMac.env.EASYHUB_LEG, 'macos/root-fast/1of1');
+  const macSteps = stepsOf(runtimeMac);
+  for (const [slot, cond] of [
+    ['root', "needs.changes.outputs.runtime == 'true'"],
+    ['computer', "needs.changes.outputs.computer == 'true'"],
+    ['spawn', "needs.changes.outputs.spawn == 'true'"],
+  ]) {
+    const step = macSteps.find((s) => s.env?.EASYHUB_SLOT === slot);
+    assert.ok(step, `runtime-macos runs slot ${slot}`);
+    assert.equal(step.if, cond, `runtime-macos slot ${slot} is gated on ${cond}`);
+  }
+  for (const name of [
+    'Install',
+    'Install @electron/asar for the runtime dependency version suite',
+    'Install the fonts the Office text-metrics suites measure in',
+    'Install the Noto faces the Office text-metrics suites measure in',
+  ])
+    assert.equal(
+      macSteps.find((s) => s.name === name)?.if,
+      "needs.changes.outputs.runtime == 'true'",
+      `runtime-macos ${name} only runs when runtime is selected`
+    );
+  for (const step of macSteps.filter(
+    (s) => s.id === 'rust-pin' || /^dtolnay\/rust-toolchain@/.test(s.uses ?? '') || s.uses === './.github/actions/install-nextest'
+  ))
+    assert.equal(
+      step.if,
+      "needs.changes.outputs.computer == 'true' || needs.changes.outputs.spawn == 'true'",
+      `runtime-macos Rust setup (${step.name ?? step.uses}) runs when computer or spawn is selected`
+    );
+
+  // core-lint-macos sets matrix.os=macos so shared *core-lint-steps cache keys and self-hosted target dirs expand cleanly
+  assert.deepEqual(gate.jobs['core-lint-macos'].strategy?.matrix?.include, [{ os: 'macos' }]);
+  assert.equal(gate.jobs['core-lint-macos']['runs-on'], '${{ needs.changes.outputs.macos_side }}');
+  assert.match(gate.jobs['core-lint-macos'].if, /core_macos == 'true'/);
+
+  // core-tests-macos clears RUSTC_WORKSPACE_WRAPPER on every test slot and guards pg_runtime on non-empty macOS Postgres profiles
+  const macCoreSteps = stepsOf(gate.jobs['core-tests-macos']);
+  for (const slot of ['ci', 'services-pg', 'pg', 'handoff']) {
+    const step = macCoreSteps.find((s) => s.env?.EASYHUB_SLOT === slot);
+    assert.ok(step, `core-tests-macos runs slot ${slot}`);
+    assert.equal(step.env.RUSTC_WORKSPACE_WRAPPER, '', `core-tests-macos slot ${slot} clears RUSTC_WORKSPACE_WRAPPER`);
+  }
+  const macPgRuntime = macCoreSteps.find((s) => s.id === 'pg_runtime');
+  assert.match(macPgRuntime.if, /needs\.changes\.outputs\.core_pg_macos_profiles != '\[\]'/);
+
+  // Linux-only archive jobs carry no dead macOS steps
+  for (const jobName of ['core-tests-linux', 'core-list-linux'])
+    assert.doesNotMatch(
+      JSON.stringify(gate.jobs[jobName]),
+      /macos-build-path|font-carlito|matrix\.os == 'macos'|runner\.os == 'macOS'/,
+      `${jobName} has no dead macOS steps`
+    );
   for (const dep of ['identity', 'easyhubd', 'server-cores', 'verify-npm-install']) {
     assert.ok(
       needsOf(release.jobs['coverage-gate']).includes(dep),

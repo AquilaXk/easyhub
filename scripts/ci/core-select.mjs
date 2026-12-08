@@ -297,10 +297,9 @@ function affectedPackages({ crates, byName, direct, propagate }) {
   return [...affected].filter((name) => byName.has(name)).sort();
 }
 
-// The #[ignore]d tests that need a Postgres runtime run from the same archive; a profile whose package is not in the archive
+// The #[ignore]d tests that need a Postgres runtime run from the core test build; a profile whose package is not in the build
 // has nothing to run, and `--no-tests=fail` would fail it. Linux always, one leg per profile; macOS in the full gate (`all`),
-// both profiles in one job
-// (core-pg-macos) so its legs fit the five macOS jobs an account runs at once.
+// both profiles inside Wave-3 `core-tests-macos` directly from its in-place build.
 function pgProfilesOf(selected) {
   return PG_PROFILES.filter((profile) => selected.some((crate) => crate.name === profile.package)).map(
     (profile) => profile.name
@@ -312,9 +311,8 @@ const DOCTEST_DIRS = JSON.parse(
   readFileSync(new URL('./coverage/plan.json', import.meta.url), 'utf8')
 ).rust.doctests.map((entry) => entry.manifestDir);
 
-// Where the macOS jobs outside the core's matrices run while the project's own Mac is on (GitHub's macOS runners are few: a
-// job waiting for one was cancelled unacquired, run 46456221656, and a release failed for it): the runner that built the
-// archive, for the job that reads it in place (core-pg-macos), and the Mac's second build runner for the remaining gate jobs.
+// Where the macOS jobs run while the project's own Mac is on (otherwise hosted `macos-15`): `macos_gate` runs the single
+// build-and-test job (`core-tests-macos`), and `macos_side` runs Wave-1 `runtime-macos` and Wave-2 `core-lint-macos`.
 // Signing and packaging run on hosted runners only (release.yml, server-cores-build.yml, mobile-ios.yml).
 const OWN_MACS = { macos_gate: 'easyhub-m4-build', macos_side: 'easyhub-m4-build2' };
 
