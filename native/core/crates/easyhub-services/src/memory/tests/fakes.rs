@@ -18,16 +18,25 @@ impl Fake {
         Self::working_in(dir, "postgres", Some(data))
     }
 
+    #[cfg(unix)]
+    fn working_in(_dir: &Path, image_name: &str, folder: Option<&Path>) -> Self {
+        use std::os::unix::process::CommandExt as _;
+        // Run `/bin/sleep` directly from its system path: copying an Apple-signed Mach-O binary into an ephemeral
+        // TempDir and deleting it on drop triggers macOS `syspolicyd` evaluation failures under parallel test runs.
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg0(image_name).arg("60").stdout(std::process::Stdio::null());
+        if let Some(folder) = folder {
+            command.current_dir(folder);
+        }
+        Self(command.spawn().expect("spawn"))
+    }
+
+    #[cfg(windows)]
     fn working_in(dir: &Path, image_name: &str, folder: Option<&Path>) -> Self {
-        let (source, name, args): (&str, String, &[&str]) = if cfg!(windows) {
-            (r"C:\Windows\System32\PING.EXE", format!("{image_name}.exe"), &["-n", "60", "127.0.0.1"])
-        } else {
-            ("/bin/sleep", image_name.to_owned(), &["60"])
-        };
-        let image = dir.join(name);
-        std::fs::copy(source, &image).expect("copy an image");
+        let image = dir.join(format!("{image_name}.exe"));
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &image).expect("copy an image");
         let mut command = std::process::Command::new(image);
-        command.args(args).stdout(std::process::Stdio::null());
+        command.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null());
         if let Some(folder) = folder {
             command.current_dir(folder);
         }
@@ -47,10 +56,7 @@ impl Drop for Fake {
 }
 
 /// A process id that was alive a moment ago and is not any more.
-pub fn dead_pid(dir: &Path) -> u32 {
-    let gone = Fake::new(dir, "postgres");
-    gone.id()
-}
+pub use easyhub_testkit::dead_pid;
 
 /// Now, in the whole seconds since the epoch PostgreSQL records a postmaster's start in (`postmaster.pid`'s third line).
 pub fn now_seconds() -> u64 {

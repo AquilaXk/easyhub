@@ -297,7 +297,7 @@ async fn a_stop_ends_the_wait_for_an_alive_postmaster() {
 async fn a_start_removes_the_pid_file_a_dead_postmaster_left() {
     let dir = tempfile::tempdir().unwrap();
     let file = pgdata(dir.path()).join("postmaster.pid");
-    pid_file_started(&pgdata(dir.path()), dead_pid(dir.path()), an_hour_ago(), 55_903);
+    pid_file_started(&pgdata(dir.path()), dead_pid(), an_hour_ago(), 55_903);
     let (probe, _seen) = Probe::new();
     let starting = start_in(dir.path(), &probe, RECOVERY_WAIT, SPAWN_LOCK_WAIT, &CancellationToken::new());
     let failed = awaiting("the start to fail at pg_ctl", starting).await.unwrap().err().expect("no runtime to start");
@@ -459,7 +459,7 @@ async fn only_a_server_that_serves_this_data_directory_is_attached() {
     let port = listener.local_addr().unwrap().port();
     let named = Arc::new(std::sync::Mutex::new(as_postgres_names(&other)));
     let server = tokio::spawn(serve_data_directory(listener, named.clone()));
-    pid_file_started(&data, dead_pid(ours.path()), an_hour_ago(), port);
+    pid_file_started(&data, dead_pid(), an_hour_ago(), port);
     let start = Start { health: None, recovery_wait: RECOVERY_WAIT, lock_wait: SPAWN_LOCK_WAIT, before_spawn: None };
     let ensure = || {
         let (profile, start) = (ours.path().to_owned(), start.clone());
@@ -477,7 +477,7 @@ async fn only_a_server_that_serves_this_data_directory_is_attached() {
     assert!(!data.join("postmaster.pid").exists(), "the file its dead writer left was removed before that start");
 
     *named.lock().unwrap() = as_postgres_names(&data);
-    pid_file_started(&data, dead_pid(ours.path()), an_hour_ago(), port);
+    pid_file_started(&data, dead_pid(), an_hour_ago(), port);
     serving(port, &data, lane).await.expect("this profile's server");
     assert_eq!(ensure().await.expect("attached").port(), port);
     server.abort();
@@ -607,7 +607,14 @@ fn runtime_with_failing_pg_ctl(dir: &Path) -> PgRuntime {
     let runtime = PgRuntime::new(dir.join("runtime"));
     let image = runtime.bin("pg_ctl");
     std::fs::create_dir_all(image.parent().unwrap()).unwrap();
-    std::fs::copy(if cfg!(windows) { r"C:\Windows\System32\PING.EXE" } else { "/bin/sleep" }, &image).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(r"C:\Windows\System32\PING.EXE", &image).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&image, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     runtime
 }
 
@@ -646,9 +653,7 @@ async fn a_pid_file_naming_the_data_folder_in_the_system_code_page_still_gives_p
     assert_eq!(attached.port(), started.port());
     assert_eq!(recorded_postmaster(lane, &data).await.unwrap().map(|postmaster| postmaster.pid), Some(pid), "the stop's record reads its writer");
 
-    let gone = dir.path().join("gone");
-    std::fs::create_dir_all(&gone).unwrap();
-    pid_file_in_code_page(&data, dead_pid(&gone), an_hour_ago(), started.port());
+    pid_file_in_code_page(&data, dead_pid(), an_hour_ago(), started.port());
     let dispatched = dispatch_fast_stop(&runtime, &Processes::for_tests(), lane, &data, None, StopDispatch::ExternalStartUnresolved).await;
     assert_eq!(dispatched, StopDispatch::AlreadyAbsent, "the stop reads the pid and finds it gone");
     assert_eq!(initiate_fast_stop(&runtime, &data, None).collect().await, StopDispatch::AlreadyAbsent, "so does a stop started late");
@@ -903,7 +908,7 @@ async fn a_second_starter_is_refused_while_the_spawn_lock_is_held() {
     });
     awaiting("the holder to take the spawn lock", held).await.unwrap().expect("the lock is taken");
     assert!(lock_file.exists(), "the lock is Node's file: <dataDir>/pg-spawn.lock");
-    pid_file_started(&pgdata(dir.path()), dead_pid(dir.path()), an_hour_ago(), 55_907);
+    pid_file_started(&pgdata(dir.path()), dead_pid(), an_hour_ago(), 55_907);
     let (probe, _seen) = Probe::new();
     let refused = awaiting("the refused start", start_in(dir.path(), &probe, RECOVERY_WAIT, Duration::ZERO, &CancellationToken::new()))
         .await

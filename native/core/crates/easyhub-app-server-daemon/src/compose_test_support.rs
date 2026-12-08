@@ -1425,7 +1425,7 @@ fn reap_all() -> Result<(), String> {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "test fixture: copies an unpacked runtime into the layout `ensure_runtime` reads")]
+#[allow(clippy::disallowed_methods, reason = "test fixture: stages an unpacked runtime into the layout `ensure_runtime` reads")]
 pub fn install(data: &Path) {
     let source = std::path::PathBuf::from(std::env::var_os("EASYHUB_PG_RUNTIME").expect("EASYHUB_PG_RUNTIME names a bundled postgres runtime dir"));
     let manifest = Manifest::bundled().expect("the bundled manifest");
@@ -1433,11 +1433,32 @@ pub fn install(data: &Path) {
     let key = install_key(&manifest.version(), &asset.sha256);
     let base = data.join("runtime");
     let target = ver_dir(&base, &key);
-    copy_tree(&source, &target);
+    stage_runtime_tree(&source, &target);
     std::fs::write(target.join(".version-sha256"), &asset.sha256).expect("the stamp");
     std::fs::write(base.join("active-version"), &key).expect("the active version");
 }
 
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, reason = "test fixture: symlinks runtime entries on Unix so Mach-O binaries stay at their permanent path")]
+fn stage_runtime_tree(from: &Path, to: &Path) {
+    let source = std::fs::canonicalize(from).expect("canonicalize runtime directory");
+    std::fs::create_dir_all(to).expect("the target directory");
+    for entry in std::fs::read_dir(&source).expect("the runtime directory") {
+        let entry = entry.expect("a runtime entry");
+        if entry.file_name() == ".version-sha256" {
+            continue;
+        }
+        std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).expect("a runtime symlink");
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::disallowed_methods, reason = "test fixture")]
+fn stage_runtime_tree(from: &Path, to: &Path) {
+    copy_tree(from, to);
+}
+
+#[cfg(not(unix))]
 #[allow(clippy::disallowed_methods, reason = "test fixture")]
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("the target directory");
