@@ -607,6 +607,7 @@ const sitemapColumns: { heading: string; glyph: GlyphKey; items: { label: string
 			{ rootMargin: '0px 0px -80px 0px' },
 		);
 		document.querySelectorAll('[data-reveal]').forEach((el) => observer.observe(el));
+		scheduler.onReducedMotion(() => observer.disconnect());
 	}
 
 	function setupHeroDepth(): void {
@@ -753,6 +754,7 @@ const sitemapColumns: { heading: string; glyph: GlyphKey; items: { label: string
 			incoming.classList.remove('is-out');
 			incoming.classList.add('is-on');
 			fitWidth();
+			clearTimeout(settleTimer);
 			settleTimer = setTimeout(() => outgoing.classList.remove('is-out'), 700);
 		};
 
@@ -776,7 +778,7 @@ const sitemapColumns: { heading: string; glyph: GlyphKey; items: { label: string
 		const targetTotal = Number(el?.dataset.ghStars);
 		if (!el || !Number.isFinite(targetTotal) || targetTotal <= 0 || reducedQuery.matches) return;
 
-		const finalLabel = el.textContent ?? '';
+		const finalLabel = (el.textContent ?? '').trim();
 		let rafId = 0;
 
 		const observer = new IntersectionObserver(

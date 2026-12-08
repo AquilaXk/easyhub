@@ -71,6 +71,41 @@ describe("github-stars helper", () => {
         await runCase("valid", new Response(JSON.stringify({ stargazers_count: 1337 }), { status: 200 })),
         1337,
       );
+
+      // Multibyte UTF-8 exceeding 256 KiB byte cap while UTF-16 length stays below 256 KiB.
+      const multibytePayload = JSON.stringify({
+        stargazers_count: 42,
+        pad: "한".repeat(100_000),
+      });
+      assert.ok(multibytePayload.length < 256 * 1024);
+      assert.ok(Buffer.byteLength(multibytePayload, "utf8") > 256 * 1024);
+      assert.equal(
+        await runCase("multibyte-over-bytes", new Response(multibytePayload, { status: 200 })),
+        null,
+      );
+
+      // Chunked stream without Content-Length must cancel early once byte cap is crossed.
+      let chunksRead = 0;
+      let cancelledEarly = false;
+      const oversizedStream = new ReadableStream({
+        pull(controller) {
+          chunksRead += 1;
+          if (chunksRead <= 20) {
+            controller.enqueue(new Uint8Array(64 * 1024).fill(97));
+          } else {
+            controller.close();
+          }
+        },
+        cancel() {
+          cancelledEarly = true;
+        },
+      });
+      assert.equal(
+        await runCase("chunked-over-bytes", new Response(oversizedStream, { status: 200 })),
+        null,
+      );
+      assert.equal(cancelledEarly, true);
+      assert.ok(chunksRead <= 6, `expected early stream abort, read ${chunksRead} chunks`);
     } finally {
       globalThis.fetch = origFetch;
       if (prevOffline === undefined) delete process.env.EASYHUB_DOCS_OFFLINE;

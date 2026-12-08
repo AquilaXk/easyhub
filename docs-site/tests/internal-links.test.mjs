@@ -111,6 +111,42 @@ describe("internal-links unit tests", () => {
     const target = internalTarget("/easyhub/bad%ZZpath/#%ZZ", "https://aquilaxk.github.io/easyhub/", OPTIONS);
     assert.deepEqual(target, { path: "/bad%ZZpath/", fragment: "%ZZ" });
   });
+
+  it("validates relative links with colons in fragments/queries while skipping real non-HTTP schemes", () => {
+    const base = "https://aquilaxk.github.io/easyhub/";
+    assert.deepEqual(internalTarget("#section:1", base, OPTIONS), {
+      path: "/",
+      fragment: "section:1",
+    });
+    assert.deepEqual(internalTarget("?filter=a:b", base, OPTIONS), {
+      path: "/",
+      fragment: "",
+    });
+    assert.deepEqual(internalTarget("getting-started.html#part:2", base, OPTIONS), {
+      path: "/getting-started.html",
+      fragment: "part:2",
+    });
+    assert.equal(internalTarget("tel:+1234567890", base, OPTIONS), null);
+    assert.equal(internalTarget("custom+scheme-1.0:payload", base, OPTIONS), null);
+
+    const files = new Set(["/index.html"]);
+    const pages = new Map([["/index.html", scanHtml('<a href="#missing:anchor">jump</a>')]]);
+    const { checked, broken } = checkInternalLinks(files, pages, OPTIONS);
+    assert.equal(checked, 1);
+    assert.deepEqual(broken, [
+      { page: "/index.html", href: "#missing:anchor", reason: "missing-fragment" },
+    ]);
+  });
+
+  it("skips mixed-case raw script/style close tags and unclosed raw tags linearly", () => {
+    const scan = scanHtml(`
+      <SCRIPT src="/easyhub/ok.js">const x = '<a href="/fake1/">no</a>';</ScRiPt >
+      <STYLE>/* <a href="/fake2/">no</a> */</StYlE>
+      <a href="/easyhub/after/">after</a>
+      <script>const unclosed = '<a href="/fake3/">no</a>';
+    `);
+    assert.deepEqual(scan.links, ["/easyhub/ok.js", "/easyhub/after/"]);
+  });
 });
 
 describe("astro:build:done integration hook", () => {

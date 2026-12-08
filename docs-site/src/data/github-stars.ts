@@ -25,6 +25,46 @@ function extractStarCount(payload: unknown): number | null {
 	return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
 }
 
+async function readBoundedUtf8(response: Response, maxBytes: number): Promise<string | null> {
+	const declaredRaw = response.headers.get('content-length');
+	if (declaredRaw !== null) {
+		const declaredLength = Number(declaredRaw);
+		if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+			await response.body?.cancel();
+			return null;
+		}
+	}
+
+	if (!response.body) {
+		const buf = await response.arrayBuffer();
+		if (buf.byteLength > maxBytes) return null;
+		return new TextDecoder('utf-8').decode(buf);
+	}
+
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder('utf-8');
+	let totalBytes = 0;
+	let out = '';
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel();
+				return null;
+			}
+			out += decoder.decode(value, { stream: true });
+		}
+		out += decoder.decode();
+		return out;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
 async function fetchRepoStars(): Promise<number | null> {
 	try {
 		const response = await fetch(GITHUB_API_URL, {
@@ -34,15 +74,13 @@ async function fetchRepoStars(): Promise<number | null> {
 			},
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
-		if (!response.ok) return null;
-
-		const declaredLength = Number(response.headers.get('content-length') ?? '0');
-		if (Number.isFinite(declaredLength) && declaredLength > MAX_PAYLOAD_BYTES) {
+		if (!response.ok) {
+			await response.body?.cancel();
 			return null;
 		}
 
-		const body = await response.text();
-		if (body.length > MAX_PAYLOAD_BYTES) return null;
+		const body = await readBoundedUtf8(response, MAX_PAYLOAD_BYTES);
+		if (body === null) return null;
 		return extractStarCount(JSON.parse(body));
 	} catch {
 		return null;

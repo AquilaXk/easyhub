@@ -203,7 +203,12 @@ void main() {
 			const vert = compile(gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
 			const frag = compile(gl.FRAGMENT_SHADER, buildFragmentShader(this.isOverlay));
 			const program = gl.createProgram();
-			if (!vert || !frag || !program) return false;
+			if (!vert || !frag || !program) {
+				if (vert) gl.deleteShader(vert);
+				if (frag) gl.deleteShader(frag);
+				if (program) gl.deleteProgram(program);
+				return false;
+			}
 
 			gl.attachShader(program, vert);
 			gl.attachShader(program, frag);
@@ -233,7 +238,7 @@ void main() {
 		}
 
 		private renderAt(timeSec: number): void {
-			if (!this.gl || !this.uniforms) return;
+			if (!this.gl || !this.uniforms || this.gl.isContextLost()) return;
 			this.gl.uniform1f(this.uniforms.elapsed, timeSec);
 			this.gl.uniform1f(this.uniforms.nightMix, this.nightCurrent);
 			this.gl.drawArrays(this.gl.TRIANGLES, 0, 3);
@@ -245,7 +250,7 @@ void main() {
 		}
 
 		syncSize(): void {
-			if (!this.gl || !this.uniforms) return;
+			if (!this.gl || !this.uniforms || this.gl.isContextLost()) return;
 			const rect = this.host.getBoundingClientRect();
 			const nextW = Math.max(1, Math.round(rect.width * PIXEL_SCALE));
 			const nextH = Math.max(1, Math.round(rect.height * PIXEL_SCALE));

@@ -1275,6 +1275,8 @@ const sparkleIndices = [0, 1, 2, 3, 4, 5, 6];
 			updateStarlightSelects(choice);
 		};
 
+		let activeVtGeneration = 0;
+
 		const runCircularReveal = (
 			trigger: HTMLButtonElement,
 			commit: () => void,
@@ -1294,26 +1296,33 @@ const sparkleIndices = [0, 1, 2, 3, 4, 5, 6];
 			const vh = window.visualViewport?.height ?? innerHeight;
 			const maxRadius = Math.hypot(Math.max(cx, vw - cx), Math.max(cy, vh - cy));
 
+			const generation = ++activeVtGeneration;
 			docEl.dataset.themeVt = '';
 			docEl.style.setProperty('--theme-vt-duration', `${REVEAL_MS}ms`);
 			const vt = document.startViewTransition(commit);
-			vt.finished.finally(() => {
-				delete docEl.dataset.themeVt;
-				docEl.style.removeProperty('--theme-vt-duration');
-			});
-			vt.ready.then(() => {
-				docEl.animate(
-					{
-						clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${maxRadius}px at ${cx}px ${cy}px)`],
-					},
-					{
-						duration: REVEAL_MS,
-						easing: 'ease-in-out',
-						fill: 'forwards',
-						pseudoElement: '::view-transition-new(root)',
-					},
-				);
-			});
+			vt.finished
+				.catch(() => {})
+				.finally(() => {
+					if (generation !== activeVtGeneration) return;
+					delete docEl.dataset.themeVt;
+					docEl.style.removeProperty('--theme-vt-duration');
+				});
+			vt.ready
+				.then(() => {
+					if (generation !== activeVtGeneration) return;
+					docEl.animate(
+						{
+							clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${maxRadius}px at ${cx}px ${cy}px)`],
+						},
+						{
+							duration: REVEAL_MS,
+							easing: 'ease-in-out',
+							fill: 'forwards',
+							pseudoElement: '::view-transition-new(root)',
+						},
+					);
+				})
+				.catch(() => {});
 		};
 
 		applyChoice(readStoredChoice());
@@ -1432,7 +1441,7 @@ const sparkleIndices = [0, 1, 2, 3, 4, 5, 6];
 			return;
 		}
 
-		const finalLabel = badge.textContent ?? '';
+		const finalLabel = (badge.textContent ?? '').trim();
 		const DURATION_MS = 1400;
 		const startedAt = performance.now();
 		let rafId = 0;

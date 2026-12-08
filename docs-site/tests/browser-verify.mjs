@@ -448,6 +448,22 @@ try {
   })()`);
   assert.deepEqual(cycleStates, ["auto:light", "light:light", "dark:dark", "auto:light"]);
 
+  // Rapid theme toggle (light -> dark -> auto within 40ms) must not leak data-theme-vt or throw AbortError
+  const rapidToggle = await client.evaluate(`(async () => {
+    const btn = document.querySelector('.right-group .theme-cycle');
+    btn.click(); // auto(light) -> light (no VT)
+    btn.click(); // light -> dark (VT 1)
+    await new Promise((r) => setTimeout(r, 40));
+    btn.click(); // dark -> auto(light) (aborts VT 1, starts VT 2)
+    await new Promise((r) => setTimeout(r, 700));
+    return {
+      btnVal: btn.dataset.themeValue,
+      theme: document.documentElement.dataset.theme,
+      hasVtAfter: document.documentElement.hasAttribute('data-theme-vt'),
+    };
+  })()`);
+  assert.deepEqual(rapidToggle, { btnVal: "auto", theme: "light", hasVtAfter: false });
+
   // 5. Short viewport (1280x360) desktop dropdown keyboard scroll + highlight tracking
   await setViewport(1280, 360, false);
   await setMedia("dark", "reduce");

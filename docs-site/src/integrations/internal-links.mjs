@@ -16,9 +16,11 @@ export const DEFAULT_BASE_PATH = "/easyhub";
 
 // WHY: Astro and Pagefind emit hashed/runtime bundles validated by their own pipelines.
 const RUNTIME_ASSET_PREFIXES = ["/_astro/", "/pagefind/"];
-// WHY: cap file count and per-file HTML bytes so adversarial inputs fail closed.
+// WHY: cap file count, directory depth, and per-file HTML bytes so adversarial inputs fail closed.
 const MAX_DIST_FILES = 50_000;
+const MAX_DIR_DEPTH = 64;
 const MAX_HTML_BYTES = 16 * 1024 * 1024;
+const EXPLICIT_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 const ENTITY_MAP = /** @type {Readonly<Record<string, string>>} */ (
   Object.freeze({
@@ -37,9 +39,8 @@ const ENTITY_MAP = /** @type {Readonly<Record<string, string>>} */ (
  */
 export function normalizeBasePath(basePath = DEFAULT_BASE_PATH) {
   if (typeof basePath !== "string") return "";
-  let end = basePath.length;
   const trimmed = basePath.trim();
-  end = trimmed.length;
+  let end = trimmed.length;
   while (end > 0 && trimmed.charCodeAt(end - 1) === 47) end -= 1;
   if (end === 0) return "";
   const clean = trimmed.slice(0, end);
@@ -124,27 +125,43 @@ function isAttrNameBreak(ch) {
 }
 
 /**
- * Find the closing raw-text tag (`</script` or `</style`) case-insensitively.
+ * Find the closing raw-text tag (`</script` or `</style`) in O(N) time with
+ * zero substring allocations by matching ASCII characters case-insensitively.
  * @param {string} html
  * @param {number} from
- * @param {string} tagName
+ * @param {string} tagName Lowercase ASCII tag name (`script` or `style`).
  */
 function findRawCloseTag(html, from, tagName) {
-  const lower = html.toLowerCase();
-  const needle = `</${tagName}`;
+  const len = html.length;
+  const tagLen = tagName.length;
   let idx = from;
-  while (idx < html.length) {
-    const found = lower.indexOf(needle, idx);
-    if (found === -1) return html.length;
-    const after = found + needle.length;
-    const ch = after < html.length ? html.charCodeAt(after) : 62;
-    if (ch === 62 || isAsciiSpace(ch) || ch === 47) {
-      const closeBracket = html.indexOf(">", after);
-      return closeBracket === -1 ? html.length : closeBracket + 1;
+
+  while (idx < len) {
+    const found = html.indexOf("</", idx);
+    if (found === -1) return len;
+    const nameStart = found + 2;
+    const after = nameStart + tagLen;
+    if (after <= len) {
+      let matched = true;
+      for (let k = 0; k < tagLen; k += 1) {
+        const ch = html.charCodeAt(nameStart + k);
+        const lowerCh = ch >= 65 && ch <= 90 ? ch + 32 : ch;
+        if (lowerCh !== tagName.charCodeAt(k)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const boundary = after < len ? html.charCodeAt(after) : 62;
+        if (boundary === 62 || isAsciiSpace(boundary) || boundary === 47) {
+          const closeBracket = html.indexOf(">", after);
+          return closeBracket === -1 ? len : closeBracket + 1;
+        }
+      }
     }
-    idx = after;
+    idx = nameStart;
   }
-  return html.length;
+  return len;
 }
 
 /**
@@ -288,9 +305,9 @@ export function internalTarget(value, baseUrl, options = {}) {
   const raw = decodeEntities(value).trim();
   if (raw === "") return null;
 
-  const schemeEnd = raw.indexOf(":");
-  if (schemeEnd > 0 && !raw.slice(0, schemeEnd).includes("/")) {
-    const scheme = raw.slice(0, schemeEnd).toLowerCase();
+  const schemeMatch = EXPLICIT_SCHEME_RE.exec(raw);
+  if (schemeMatch) {
+    const scheme = schemeMatch[0].slice(0, -1).toLowerCase();
     if (scheme !== "http" && scheme !== "https") return null;
   }
 
@@ -406,17 +423,33 @@ export function checkInternalLinks(files, pages, options = {}) {
 }
 
 /**
- * Walk a static build directory with an explicit upper bound on file count.
+ * Walk a static build directory iteratively with explicit upper bounds on file
+ * count and nesting depth, ignoring symlinks so loops cannot escape or stall.
  * @param {string} rootDir
  */
 function collectBuiltFiles(rootDir) {
   /** @type {string[]} */
   const found = [];
-  for (const entry of readdirSync(rootDir, { withFileTypes: true, recursive: true })) {
-    if (!entry.isFile()) continue;
-    found.push(join(entry.parentPath, entry.name));
-    if (found.length > MAX_DIST_FILES) {
-      throw new Error(`Built docs directory exceeds ${MAX_DIST_FILES} file safety limit`);
+  /** @type {Array<{ dir: string, depth: number }>} */
+  const stack = [{ dir: rootDir, depth: 0 }];
+
+  while (stack.length > 0) {
+    const current = /** @type {{ dir: string, depth: number }} */ (stack.pop());
+    if (current.depth > MAX_DIR_DEPTH) {
+      throw new Error(`Built docs directory exceeds ${MAX_DIR_DEPTH} nesting depth limit`);
+    }
+
+    for (const entry of readdirSync(current.dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push({ dir: fullPath, depth: current.depth + 1 });
+      } else if (entry.isFile()) {
+        found.push(fullPath);
+        if (found.length > MAX_DIST_FILES) {
+          throw new Error(`Built docs directory exceeds ${MAX_DIST_FILES} file safety limit`);
+        }
+      }
     }
   }
   return found;
