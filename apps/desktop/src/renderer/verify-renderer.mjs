@@ -15,7 +15,6 @@ await build({
     'remark-gfm',
     'remark-math',
     'rehype-katex',
-    'rehype-highlight',
     'katex',
     'katex/*',
     'lucide-react',

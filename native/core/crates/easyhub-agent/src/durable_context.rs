@@ -1,7 +1,6 @@
 //! Durable Context incremental snapshot and delta planner preserving Prompt Prefix Cache.
 //!
-//! Design reference: DeerFlow `durable_context_middleware.py` (MIT; see `NOTICE.md`).
-//! Clean-room Rust implementation:
+//! Key behaviors:
 //! - Freezes the initial `<durable_context_data>` block once per session so the leading prefix
 //!   stays byte-stable across consecutive model calls.
 //! - Appends only changed sections at the tail in `<durable_context_update>` blocks.

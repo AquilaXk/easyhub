@@ -1,153 +1,58 @@
 ---
 name: deep-research
-description: Run systematic multi-angle web research and write cited, evidence-backed reports.
-when_to_use: Multi-angle web research, market or tech comparisons, and cited reports; not quick lookups.
-license: MIT
+description: Conduct structured multi-source web research and write cited, evidence-backed reports.
+when_to_use: Multi-source web research, comparisons, and cited reports; not quick single lookups.
+license: Apache-2.0
 ---
 
 # Deep Research
 
-## Overview
+Plan, investigate, corroborate, and synthesize multi-source web research using EasyHub's search, fetch, and browser tools. Scale investigation depth to uncertainty, freshness requirements, and decision impact.
 
-Use this methodology for thorough web research when claims need external verification, source comparison, or synthesis across multiple dimensions. Rely on supplied material and established knowledge when external lookup adds no value.
+## Scope & Triggering
 
-## When to Use
+Use this workflow when a single lookup cannot settle the question:
+- Multi-dimensional technology, architecture, market, or policy comparisons
+- Evolving or contested topics requiring cross-verification across independent primary sources
+- Pre-research for technical briefs, reports, presentations, or product decisions
 
-### Research Questions
-- Deep explanations, investigations, or comparisons across multiple technologies, markets, or policies
-- Questions requiring current, multi-source evidence where a single web search is insufficient
-- Disputed or evolving topics that require independent corroboration
+Skip redundant web calls when the prompt already provides complete source material or asks for established textbook concepts.
 
-### Pre-Research for Deliverables
-- Presentations, UI/product design briefs, technical reports, documentation, or multimedia scripts that depend on current real-world facts and examples
+## Execution Stages
 
-## Core Principle
+### 1. Landscape Mapping
+- Run 2-3 broad queries with `web_search` to identify core dimensions, stakeholders, terminology, and leading primary sources.
+- Decompose the topic into concrete sub-questions (metrics, implementation reality, alternatives, constraints, and counter-arguments).
 
-Scale research effort to freshness, uncertainty, consequence, and scope. One authoritative primary source can settle a narrow factual question; broad or disputed claims require independent checks. Stop once requested claims have sufficient support and disclose remaining gaps.
+### 2. Primary Source Inspection
+- Follow search leads with targeted domain terminology and alternative phrasings.
+- Read full primary pages (specifications, release notes, papers, official docs, postmortems) via `web_fetch` rather than summarizing search snippets alone.
+- Trace secondary claims back to the underlying dataset, benchmark, or specification whenever possible.
 
-## Research Methodology
+### 3. Triangulation & Counter-Evidence
+Cross-check every major claim across distinct source categories:
+- **Quantitative evidence**: benchmarks, official telemetry, surveys, pricing tables, release dates
+- **Operational experience**: production case studies, migration reports, incident writeups
+- **Critical perspectives**: documented limitations, failure modes, competing tradeoffs
 
-### Phase 1: Broad Exploration
+### 4. Date Precision
+Align query wording to the session's current date instead of hardcoding outdated years:
+- Same-day / launch events: include exact month, day, and year
+- Recent releases: include month and year
+- Broader industry trends: include current year and version identifiers
 
-1. **Initial Survey**: Search the main topic to map the landscape.
-2. **Identify Dimensions**: Break the topic into subtopics, angles, and open questions.
-3. **Map Perspectives**: Record competing viewpoints, stakeholders, and primary sources.
+### 5. Selective Browser Escalation
+Stay on fast `web_search` and `web_fetch` for static articles, docs, and papers. Escalate to browser automation only when:
+- `web_fetch` returns an empty client-rendered shell or interactive table/chart essential to the question
+- Extracting the required view requires tab selection, filtering, or rendered visual inspection
 
-Example:
-```text
-Topic: "AI in healthcare"
-Initial searches:
-- "AI healthcare clinical adoption"
-- "artificial intelligence medical diagnosis accuracy"
-- "healthcare AI regulatory guidance"
+Prefer DOM/text inspection over screenshots unless visual layout matters. Never attempt to bypass logins, paywalls, or bot challenges — stop and ask the user when access requires authentication.
 
-Identified dimensions:
-- Diagnostic imaging (radiology, pathology)
-- Clinical decision support
-- Administrative workflow automation
-- Remote patient monitoring
-- Regulatory and compliance framework
-- Safety, bias, and clinical validation limits
-```
+## Deliverable Standards
 
-### Phase 2: Deep Dive
+Before responding, verify:
+- Every factual figure, version, and date ties to an inspected source URL
+- Both supporting evidence and opposing tradeoffs/limitations appear
+- Remaining uncertainties or inaccessible sources are explicitly disclosed
 
-For each important dimension:
-
-1. **Targeted Queries**: Search with precise domain terms.
-2. **Multiple Phrasings**: Combine official names, metrics, and alternative terms.
-3. **Read Full Sources**: Use `web_fetch` to read high-value sources in full rather than relying on snippets.
-4. **Follow Citations**: When a report cites a primary study, dataset, or standard, search and inspect that primary source.
-
-### Phase 3: Diversity and Validation
-
-Balance evidence across information types:
-
-| Information Type | Purpose | Example Query Modifiers |
-|-----------------|---------|-------------------------|
-| **Facts & Data** | Concrete evidence | "statistics", "benchmark", "dataset", "market size" |
-| **Case Studies** | Real-world outcomes | "case study", "production deployment", "postmortem" |
-| **Expert Analysis** | Domain authority | "technical analysis", "interview", "commentary" |
-| **Trends & Outlook** | Current trajectory | "trends", "roadmap", "forecast" |
-| **Comparisons** | Context and alternatives | "vs", "comparison", "tradeoffs" |
-| **Limits & Critiques** | Balanced assessment | "limitations", "criticism", "failure modes" |
-
-### Phase 4: Synthesis Check
-
-Before writing the deliverable, verify:
-
-- [ ] Core dimensions needed for the request are covered
-- [ ] Key primary sources were fetched and read beyond snippets
-- [ ] Concrete numbers, examples, and authoritative viewpoints are recorded
-- [ ] Limitations, tradeoffs, and opposing views are included
-- [ ] Dates and versions reflect current data
-
-Investigate material evidence gaps, skip irrelevant items, and state unresolved limits clearly.
-
-## Search Strategy
-
-### Effective Query Patterns
-
-```text
-# Add concrete context instead of bare keywords
-Bad:  "AI trends"
-Good: "enterprise AI adoption survey 2026"
-
-# Target authoritative formats
-"[topic] research paper"
-"[topic] benchmark report"
-"[topic] specification"
-
-# Use actual current date qualifiers rather than hardcoded past years
-"[topic] 2026"
-"[topic] latest release"
-```
-
-### Temporal Precision
-
-Match date granularity in queries to the user's timeframe using the actual current date from the session context:
-
-| User Intent | Granularity | Example Query |
-|-------------|-------------|---------------|
-| "today / just released" | **Month + Day + Year** | `"release notes March 12 2026"` |
-| "this week" | **Week range** | `"industry releases week of March 9 2026"` |
-| "recently / latest" | **Month + Year** | `"model releases March 2026"` |
-| "this year / trends" | **Year** | `"software architecture trends 2026"` |
-
-- Try numeric dates, written month names, and relative phrasing across parallel searches when freshness matters.
-- Never fall back to year-only queries when same-day or same-week precision is needed.
-
-### Escalating from `web_fetch` to Browser Tools
-
-Keep broad multi-source discovery on fast `web_search` and `web_fetch` calls. Static articles, documentation, papers, and news do not need browser automation.
-
-Escalate selectively to EasyHub's browser tools (such as `browser-use` / browser automation) only when:
-- `web_fetch` returns an empty shell, client-rendered app, or challenge page that requires JavaScript execution and the research question depends on that page's interactive tables, charts, or filters;
-- The source requires switching tabs, applying filters, or inspecting a rendered visualization;
-- The target data is truncated and no static mirror, API, or direct file download exists.
-
-When escalating:
-- Limit browser use to the specific high-value URLs that genuinely need interaction.
-- Prefer text or accessibility inspection first; capture screenshots only when visual verification of charts or layouts is necessary.
-- If a page requires sign-in or presents a CAPTCHA/bot gate, stop and ask the user to supply the source or take over rather than trying to bypass controls.
-
-## Quality Bar
-
-Research is ready to synthesize when you can answer with citations:
-- What are the verified facts, metrics, and dates?
-- What are 2-3 concrete real-world examples or deployments?
-- What do primary authors or domain experts report?
-- What are the main tradeoffs, criticisms, and open limitations?
-- Why does this matter now?
-
-## Common Mistakes to Avoid
-
-- Relying solely on search snippets without reading primary pages
-- Investigating only one angle of a multi-faceted question
-- Omitting contradictory evidence or known failure modes
-- Mixing outdated statistics with current claims without noting dates
-- Presenting unsupported inferences as verified facts
-
-## Output
-
-Deliver a structured, cited response or save the report to a workspace file using `write` when the user asks for a standalone document. Ground every factual claim in the inspected sources and note any unresolved gaps.
+Deliver a concise, cited Markdown report in chat, or write it to the workspace with `write` when the user requests a standalone document.

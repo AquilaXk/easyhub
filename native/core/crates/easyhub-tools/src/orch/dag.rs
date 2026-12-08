@@ -1,7 +1,5 @@
 //! Dependency DAG validation, cycle detection, and topological wave sorting for batched
 //! subagent delegations and structured todo plans.
-//!
-//! Clean-room Rust implementation referencing DeerFlow's MIT `subagents/batch_dependencies.py`.
 
 use std::collections::HashMap;
 use std::collections::HashSet;

@@ -1,11 +1,6 @@
 /**
- * Markdown nesting depth caps to prevent stack overflow and quadratic-time DoS
+ * CommonMark §4-5 nesting-depth caps to prevent stack overflow and quadratic-time DoS
  * in `marked` and `remark-parse` on pathological blockquote or list nesting.
- *
- * Adapted from DeerFlow (`frontend/src/core/streamdown/preprocess.ts` and
- * `fences.ts`, MIT License; see `NOTICE.md` and `LICENSES/MIT.txt`).
- * Copyright (c) 2025 Bytedance Ltd. and/or its affiliates
- * Copyright (c) 2025-2026 DeerFlow Authors
  */
 
 // WHY: `marked` and `remark-parse` recurse once per blockquote level and overflow

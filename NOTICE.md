@@ -28,8 +28,6 @@ Full license texts live in `LICENSES/`:
   and Apache-2.0 (see the Rust crates section below).
 - `LICENSES/libvpx-BSD-3-Clause.txt` — the libvpx licence and patent grant
   for the prebuilt libvpx linked into the native binaries.
-- `LICENSES/highlightjs-vue-BSD-3-Clause.txt` — BSD-3-Clause licence for the
-  Vue syntax grammar embedded in the desktop renderer.
 - Texts for the code ported or embedded in the Rust core, named in the Ported
   and embedded works section below (`pdfium-*`, `adobe-cmap-*`, `openjpeg-*`,
   `liberation-fonts-*`, `skia-*`, `highlight.js-*`, `cli-highlight-*`,
@@ -48,59 +46,16 @@ glass header, WebGL2 backdrop scaffold, landing page motion/layout grammar,
 GitHub star helper, and build-time internal link checker from `opencodex`. Full
 license text: `LICENSES/MIT.txt`.
 
-### DeerFlow — Copyright (c) 2025 Bytedance Ltd. and/or its affiliates; Copyright (c) 2025-2026 DeerFlow Authors
-
-<https://github.com/bytedance/deer-flow>
-
-The Markdown nesting-depth DoS cap (`capMarkdownNesting`, `capBlockquoteNesting`,
-`capListNesting`, and fence detection) in `apps/desktop/src/shared/markdown-nesting.ts`
-is adapted from DeerFlow's `frontend/src/core/streamdown/preprocess.ts` and `fences.ts`.
-The subprocess secret environment-variable pattern set (`*PASS*`, `*DSN*`, `*CREDENTIAL*`,
-and database/credential-helper exact names) in `native/core/crates/easyhub-js/src/env_scrub.rs`
-and `src/runtime/agent/orchestrator/tools/env-scrub.mjs`, and the URL safety screening rules
-in `native/core/crates/easyhub-js/src/ssrf_guard.rs` and `native/core/crates/easyhub-tools/src/web/ssrf.rs`,
-draw from DeerFlow's `env_policy.py` and `url_safety.py`.
-The clean-room Rust tool-output synopsis extractor (`native/core/crates/easyhub-agent/src/offload_synopsis.rs`),
-cumulative token budget soft-warning/hard-stop policy (`native/core/crates/easyhub-agent/src/limits.rs`, `run.rs`),
-user-interaction sibling call barrier (`native/core/crates/easyhub-agent/src/barriers.rs`, `batch.rs`),
-static skill security scanner (`native/core/crates/easyhub-mcp/src/skillscan/`, wired into
-`easyhub-mcp/src/skills.rs` and `easyhub-skill-scripts/src/validate_skill.rs`), and
-tool execution receipts, `[rN]` citation verification, deterministic acceptance criteria, and DAG
-dependency scheduling (`native/core/crates/easyhub-tools/src/orch/receipts.rs`, `acceptance.rs`, `dag.rs`,
-`state/todo.rs`, and `easyhub-agent/src/agent_tool/flow/result.rs`) reference DeerFlow's
-`tool_output_synopsis.py`, `token_budget_middleware.py`, `clarification_middleware.py`,
-`skills/skillscan/`, `tool_receipt.py`, `receipt_verification.py`, `delegation_ledger.py`,
-`subagents/acceptance_checks.py`, and `subagents/batch_dependencies.py` designs.
-Eight bundled default skills (`src/defaults/skills/{deep-research,academic-paper-review,code-documentation,newsletter-generation,consulting-analysis,skill-reviewer,github-deep-research,systematic-literature-review}/`)
-are adapted from DeerFlow's MIT-licensed `skills/public/` collection for EasyHub's tool and validation conventions.
-The clean-room Rust opt-in HMAC PII masking (`native/core/crates/easyhub-agent/src/compact/pii.rs`),
-incremental durable-context snapshot/delta planner (`native/core/crates/easyhub-agent/src/durable_context.rs`),
-tool-less pre-approval reviewer and hardened `typesafe` transport defense (`native/core/crates/easyhub-tools/src/policy/{reviewer,typesafe}.rs`),
-multi-field `ask_user` form schema/validation (`native/core/crates/easyhub-tools/src/state/ask_user.rs`),
-deterministic run postmortem analyzer (`native/core/crates/easyhub-trace/src/postmortem.rs`),
-sandboxed HTML transcript projection/export (`native/core/crates/easyhub-core-session/src/session/transcript_export.rs`),
-and public-IP-free outbound IM channel adapters (`native/core/crates/easyhub-services/src/channels/outbound/`)
-reference DeerFlow's `pii_redaction_middleware.py`, `durable_context_middleware.py`, `approvals/reviewer.py`,
-`guardrails/typesafe.py`, `typesafe/client.py`, `clarification_middleware.py`, `postmortem.py`,
-`share_snapshot.py`, and `backend/app/channels/{base,telegram,slack,discord}.py` designs.
-The clean-room desktop renderer enhancements — multi-field `ask_user` form inputs
-(`apps/desktop/src/renderer/QuestionCard.tsx`, `question-card-logic.ts`), the 24-tick conversation
-outline minimap (`apps/desktop/src/renderer/ConversationOutline.tsx`, `conversation-outline-model.ts`),
-and static `skillscan` diagnostics UI (`apps/desktop/src/renderer/settings/SkillDiagnostics.tsx`,
-`skill-diagnostics-model.ts`) — reference DeerFlow's `human-input-card.tsx`,
-`conversation-outline.tsx`, and `skill-diagnostics.tsx` designs.
-Full license text: `LICENSES/MIT.txt`.
-
 ### Visual Studio Code — Copyright (c) Microsoft Corporation
 
 <https://github.com/microsoft/vscode>
 
-Explorer name-validation and sort grammar, editor/terminal defaults, the Seti
-icon-theme resolution rules, shell-profile detection, and the built-in
-language contributions used to generate the Monaco pane languages.
+Explorer name-validation messages, editor/terminal defaults, the Seti
+icon-theme resolution rules, and the built-in language contributions used to
+generate the Monaco pane languages.
 
-- `apps/desktop/src/renderer/explorer-logic.ts`, `ExplorerTree.tsx`,
-  `editor-ansi.ts`, `seti-icons.ts`
+- `apps/desktop/src/renderer/explorer-logic.ts`, `editor-ansi.ts`,
+  `seti-icons.ts`
 - `apps/desktop/src/shared/editor-languages.ts`
 - `apps/desktop/scripts/generate-seti-icons.mjs`,
   `apps/desktop/scripts/generate-editor-languages.mjs`
@@ -126,25 +81,10 @@ The five changed-file status glyphs in
 unmodified: `diffAdded`, `diffModified`, `diffRemoved`, `diffRenamed` and
 `alert`.
 
-### GitHub Pull Requests extension — Copyright (c) Microsoft Corporation
-
-<https://github.com/microsoft/vscode-pull-request-github>
-
-The default pull-request query set and its category labels in
-`native/core/crates/easyhub-scm/src/gh/pr.rs`.
-
 ### Seti UI — Copyright (c) 2014 Jesse Weed
 
 Bundled glyphs and colour tables. Full license text in
 `apps/desktop/THIRD-PARTY-NOTICES.txt`.
-
-### @git-diff-view/lowlight 0.1.8 — Copyright (c) 2022 MrWangJustToDo
-
-<https://github.com/MrWangJustToDo/git-diff-view> (`packages/lowlight`)
-
-The `processAST` line-token walker and diff syntax highlighter adapter in
-`apps/desktop/src/renderer/shared-diff-lowlight.ts` are adapted from
-`@git-diff-view/lowlight`. Full license text: `LICENSES/MIT.txt`.
 
 ### ripgrep — Copyright (c) 2015 Andrew Gallant
 
@@ -223,11 +163,6 @@ one (`src/ops.rs`); the crate's tests are not vendored.
 The Markdown lexer and block/inline rules of `native/core/crates/easyhub-markdown-ansi/`
 are a Rust translation of marked 14.1.4. Full license text:
 `LICENSES/marked-MIT.txt`.
-
-### Ink — Copyright (c) Vadim Demedes
-
-Installed from EasyHub's patched Ink runtime release asset. The package retains
-the upstream MIT license.
 
 ### webrtc and rtc 0.21.1 — Copyright (c) 2021 WebRTC.rs
 
@@ -371,20 +306,6 @@ beside the crates; the Apache-2.0 text is `LICENSES/Apache-2.0.txt`.
 Statement of changes (Apache-2.0 section 4(b)): translated from JavaScript to
 Rust; no pdf.js source file is distributed.
 
-### frontend-design skill (DeerFlow `skills/public/frontend-design`) — Apache License 2.0
-
-<https://github.com/bytedance/deer-flow>
-
-`src/defaults/skills/frontend-design/SKILL.md` is adapted from the Apache-2.0
-`frontend-design` skill distributed with DeerFlow. The unmodified Apache License 2.0
-text is kept beside it in `src/defaults/skills/frontend-design/LICENSE.txt` and in
-`LICENSES/Apache-2.0.txt`.
-
-Statement of changes (Apache-2.0 section 4(b)): removed third-party branding/link
-requirements and model-specific closing text, shortened frontmatter `description` and
-added `when_to_use` to fit EasyHub's skill listing budget, and adapted output guidance
-for EasyHub workspaces.
-
 ### shiguredo_libvpx 2026.2.0-canary.3 — Shiguredo (libvpx-rs authors)
 
 <https://github.com/shiguredo/libvpx-rs>
@@ -401,31 +322,7 @@ no license text. libvpx is BSD-3-Clause, Copyright (c) 2010, The WebM Project
 authors, with the WebM patent license grant (PATENTS); both are in
 `LICENSES/libvpx-BSD-3-Clause.txt`, taken from the libvpx v1.17.0 tree.
 
-### Paseo (`getpaseo/paseo` v0.19.3) — Copyright Mohamed Boudra
-
-<https://github.com/getpaseo/paseo>
-
-The terminal input mode tracker in `native/easyhub-spawn/src/terminal/input_mode.rs`
-is derived from `packages/protocol/src/terminal-input-mode.ts` of Paseo v0.19.3.
-Full license text: `LICENSES/Apache-2.0.txt`.
-
-Statement of changes (Apache-2.0 section 4(b)): translated from TypeScript to a
-regex-free single-pass Rust byte state machine with fail-closed bounds
-(`MAX_KITTY_STACK_DEPTH`, `MAX_PENDING_BYTES`, `MAX_RESPONSES_PER_FEED`,
-`MAX_FEED_BYTES`), O(1) Kitty stack pop handling, lone trailing ESC retention across
-chunk boundaries, RIS (`ESC c`) full-reset handling, strict zero-param `CSI ? u`
-query validation, 5-bit Kitty flag masking, Kitty `CSI = flags;mode u` modes 2/3,
-and spec-compliant `CSI > u` default `0`. No Paseo source file is distributed.
-
 ## BSD-3-Clause, BSD-2-Clause, ISC and Unicode-3.0 works
-
-### Desktop renderer
-
-- **highlightjs-vue** (Copyright (c) 2019, Sara Lissette Luis Ibáñez,
-  BSD-3-Clause; <https://github.com/highlightjs/highlightjs-vue>): the
-  `hljsDefineVue` Vue SFC syntax grammar embedded in
-  `apps/desktop/src/renderer/shared-lowlight-extra.ts`. Full license text:
-  `LICENSES/highlightjs-vue-BSD-3-Clause.txt`.
 
 ### Ported and embedded works in the Rust core
 
@@ -588,10 +485,9 @@ font binary is not part of this repository and no font is loaded at runtime.
 
 The connector brand marks in
 `apps/desktop/src/renderer/connectors-brand-icons.ts` carry Simple Icons path
-data and brand colours unmodified (Airtable, Blender, Confluence,
-Dropbox, Figma, GitHub, Gmail, Google Calendar, Google Drive, Hugging Face,
-Jira, Linear, Notion, PostgreSQL, Sentry, Stripe, Supabase, Trello,
-Unity, Vercel); Unity's mark is drawn in black, as its listed colour is white.
+data and brand colours unmodified (Airtable, Confluence, Dropbox, GitHub,
+Gmail, Google Calendar, Google Drive, Hugging Face, Jira, Linear, Notion,
+PostgreSQL, Sentry, Stripe, Supabase, Trello, Vercel).
 Simple Icons is dedicated to the public domain under CC0 1.0; each
 mark remains the trademark of its owner and is shown only to name that
 service. Slack is not in Simple Icons and its mark is not openly licensed, so
@@ -720,9 +616,3 @@ classification and thinking rendering, tool schema normalization and
 tool-argument repair.
 
 Full license text: `LICENSES/oh-my-pi-MIT.txt`
-
-## Cairo pen geometry (LGPL-2.1 or MPL-1.1)
-
-`native/core/crates/easyhub-raster/src/svg/cairo_pen.rs` translates the stroke pen-collapse and major-axis calculations from Cairo 1.18.6 (`cairo-compositor.c`, `cairo-pen.c`, `cairo-matrix.c`). Copyright 2002 University of Southern California, 2008 Chris Wilson, and 2011 Intel Corporation. The original notices and the choice of LGPL version 2.1 or MPL version 1.1 are retained in that file. Full license texts are distributed in `LICENSES/cairo/` and beside the crate.
-
-EasyHub modifications, 2026-11-16: translated the relevant calculations into Rust and connected them to SVG stroke rendering. The covered source, its notices, and modifications are included in EasyHub's source distribution at the same release tag, under the path above: <https://github.com/AquilaXk/easyhub>. This file retains its stated license terms; the surrounding EasyHub code remains under its own licenses.

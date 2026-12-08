@@ -28,70 +28,96 @@ interface DiffSyntaxLine {
   nodeList: Array<{ node: DiffSyntaxNode; wrapper?: DiffSyntaxNode }>;
 }
 
+// WHY: bounds explicit AST traversal depth against pathological syntax trees.
+const MAX_AST_DEPTH = 256;
+
+interface LineEntry {
+  value: string;
+  lineNumber: number;
+  valueLength: number;
+  nodeList: Array<{ node: DiffSyntaxNode; wrapper?: DiffSyntaxNode }>;
+}
+
+/**
+ * Indexes a lowlight HAST tree into 1-based line records for `@git-diff-view/react`.
+ * Traverses iteratively with a bounded depth stack and splits multi-line text leaves
+ * across line boundaries without mutating input wrapper nodes unnecessarily.
+ */
 export function processAST(ast: { children?: DiffAstNode[] }): {
   syntaxFileObject: Record<number, DiffSyntaxLine>;
   syntaxFileLineNumber: number;
 } {
-  let lineNumber = 1;
-  const syntaxObj: Record<number, DiffSyntaxLine> = {};
-  const appendSegment = (line: number, segment: DiffAstNode, wrapper?: DiffAstNode) => {
-    const value = segment.value ?? '';
-    const length = value.length;
-    const existing = syntaxObj[line];
-    segment.lineNumber = line;
-    const syntaxNode = segment as DiffSyntaxNode;
-    const syntaxWrapper = wrapper as DiffSyntaxNode | undefined;
-    if (!existing) {
-      syntaxNode.startIndex = 0;
-      syntaxNode.endIndex = length - 1;
-      syntaxObj[line] = {
-        value,
+  const lines: Record<number, LineEntry> = {};
+  let currentLine = 1;
+
+  const pushToken = (line: number, text: string, wrapper?: DiffSyntaxNode) => {
+    const entry = lines[line];
+    const startIndex = entry ? entry.valueLength : 0;
+    const endIndex = startIndex + text.length - 1;
+    const token: DiffSyntaxNode = {
+      type: 'text',
+      value: text,
+      startIndex,
+      endIndex,
+      lineNumber: line,
+    };
+    if (!entry) {
+      lines[line] = {
+        value: text,
         lineNumber: line,
-        valueLength: length,
-        nodeList: [{ node: syntaxNode, wrapper: syntaxWrapper }],
+        valueLength: text.length,
+        nodeList: [{ node: token, wrapper }],
       };
-    } else {
-      syntaxNode.startIndex = existing.valueLength;
-      syntaxNode.endIndex = syntaxNode.startIndex + length - 1;
-      existing.value += value;
-      existing.valueLength += length;
-      existing.nodeList.push({ node: syntaxNode, wrapper: syntaxWrapper });
+      return;
     }
+    entry.value += text;
+    entry.valueLength += text.length;
+    entry.nodeList.push({ node: token, wrapper });
   };
-  const walk = (nodes: DiffAstNode[], wrapper?: DiffAstNode) => {
-    for (const node of nodes) {
-      if (node.type === 'text') {
-        const text = node.value ?? '';
-        if (!text.includes('\n')) {
-          appendSegment(lineNumber, node, wrapper);
-          continue;
-        }
-        const parts = text.split('\n');
-        node.children = node.children || [];
-        for (let index = 0; index < parts.length; index += 1) {
-          const segmentText = index === parts.length - 1 ? parts[index] : `${parts[index]}\n`;
-          const targetLine = index === 0 ? lineNumber : ++lineNumber;
-          const segmentNode: DiffAstNode = {
-            type: 'text',
-            value: segmentText,
-            startIndex: Number.POSITIVE_INFINITY,
-            endIndex: Number.POSITIVE_INFINITY,
-            lineNumber: targetLine,
-          };
-          appendSegment(targetLine, segmentNode, wrapper);
-          node.children.push(segmentNode);
-        }
-        node.lineNumber = lineNumber;
+
+  if (Array.isArray(ast?.children) && ast.children.length > 0) {
+    const stack: Array<{ nodes: DiffAstNode[]; index: number; wrapper?: DiffSyntaxNode; depth: number }> = [
+      { nodes: ast.children, index: 0, wrapper: undefined, depth: 0 },
+    ];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.index >= frame.nodes.length) {
+        stack.pop();
         continue;
       }
-      if (Array.isArray(node.children)) {
-        walk(node.children, node);
-        node.lineNumber = lineNumber;
+      const node = frame.nodes[frame.index]!;
+      frame.index += 1;
+
+      if (node.type === 'text') {
+        const raw = node.value ?? '';
+        let cursor = 0;
+        let nl = raw.indexOf('\n', cursor);
+        while (nl !== -1) {
+          pushToken(currentLine, raw.slice(cursor, nl + 1), frame.wrapper);
+          currentLine += 1;
+          cursor = nl + 1;
+          nl = raw.indexOf('\n', cursor);
+        }
+        if (cursor < raw.length || raw.length === 0) {
+          pushToken(currentLine, raw.slice(cursor), frame.wrapper);
+        } else if (cursor === raw.length && raw.endsWith('\n')) {
+          pushToken(currentLine, '', frame.wrapper);
+        }
+        continue;
+      }
+
+      if (Array.isArray(node.children) && node.children.length > 0 && frame.depth < MAX_AST_DEPTH) {
+        stack.push({
+          nodes: node.children,
+          index: 0,
+          wrapper: node as DiffSyntaxNode,
+          depth: frame.depth + 1,
+        });
       }
     }
-  };
-  if (Array.isArray(ast?.children)) walk(ast.children);
-  return { syntaxFileObject: syntaxObj, syntaxFileLineNumber: lineNumber };
+  }
+
+  return { syntaxFileObject: lines, syntaxFileLineNumber: currentLine };
 }
 
 export function _getAST(): Record<string, never> {

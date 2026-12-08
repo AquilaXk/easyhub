@@ -1,7 +1,6 @@
 //! Deterministic run postmortem analyzer over bounded trace evidence.
 //!
-//! Design reference: DeerFlow `deerflow_extension_run_postmortem/postmortem.py` (MIT; see `NOTICE.md`).
-//! Clean-room Rust implementation producing bounded timelines (`SUMMARY_CAP = 240`), tool-failure
+//! Produces bounded timelines (`SUMMARY_CAP = 240`), tool-failure
 //! tallies, subagent start/end mismatch detection, structured [`Anomaly`] findings, a deterministic
 //! [`Postmortem::verdict`], JSON projections, and shareable Markdown reports.
 

@@ -47,7 +47,7 @@ export function listThemes() {
  * Paintable Box background.
  *
  * Keep this disabled by default: applying a full-screen Box background makes
- * every descendant Text inherit that background through Ink's BackgroundContext,
+ * every descendant Text inherit that background through background context,
  * which is fragile with nested/ANSI-heavy output and can destabilize theme
  * switching on some terminals. Themes may still set `background` for terminal
  * OSC 11 (`emitTerminalBackground`) and for future opt-in surfaces, but the TUI

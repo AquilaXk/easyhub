@@ -1,43 +1,19 @@
-# Report Rendering
+# Skill Review Report Format
 
-The canonical review contract is `review-report.v1`. Markdown output is a human-readable view of that contract.
+Keep machine enums (`blocked`, `revise`, `publish_candidate`, `static_only`, `trigger_checked`, `behavior_verified`, `regression_verified`, `not_assessed`) untranslated in structured fields. Write prose explanations in the user's language.
 
-## Full Review Sections
+## Canonical Sections (Full Audit)
+1. **Executive Summary** — 2-3 sentence verdict and top takeaway
+2. **Readiness** — enum + one-line justification
+3. **Assurance** — enum + evidence basis
+4. **Scope and Completeness** — inspected files, skipped checks, and limitations
+5. **Findings** — list ordered by severity (`blocker` -> `nit`), each with:
+   - `severity`, `confidence`, `location` (`file:line`), `evidence`, `impact`, `remediation`
+6. **Dimension Review** — 7-dimension summary table
+7. **Trigger Analysis** — positive fit and sibling collision assessment
+8. **Resource and Script Review** — layout, references, and `skillscan` results
+9. **Evidence** — retained validator/eval artifacts reviewed
+10. **Suggested Rewrites** — paste-ready diffs/snippets (read-only; never edit files)
+11. **Recommended Actions** — prioritized next steps
 
-1. Executive Summary
-2. Readiness
-3. Assurance
-4. Scope and Completeness
-5. Findings
-6. Dimension Review
-7. Trigger Analysis
-8. Resource and Script Review
-9. Evidence
-10. Suggested Rewrites
-11. Recommended Actions
-
-Focused reviews may omit unrelated analytical sections, but must retain scope, readiness, assurance, evidence, and recommended actions.
-
-## Machine Enums
-
-Keep enum values untranslated in structured fields:
-
-- Readiness: `blocked`, `revise`, `publish_candidate`
-- Assurance: `static_only`, `trigger_checked`, `behavior_verified`, `regression_verified`
-- Dimension status: `pass`, `concern`, `blocker`, `not_assessed`
-
-Localized explanatory labels may appear beside enum tokens in prose.
-
-## Finding Format
-
-Each finding should include:
-
-- severity: `blocker`, `major`, or `minor`;
-- confidence: `high`, `medium`, or `low`;
-- location: path and line when available;
-- observed evidence;
-- user impact;
-- remediation;
-- suggested replacement when there is a small paste-ready fix.
-
-Avoid large verbatim quotes. Never quote suspected secrets.
+For focused audits, keep sections 2, 3, 4, 5, 9, and 11 and omit unrelated sections.

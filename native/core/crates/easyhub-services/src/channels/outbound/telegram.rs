@@ -1,6 +1,4 @@
 //! Telegram outbound IM channel via Bot API long-polling (no public IP required).
-//!
-//! Design reference: DeerFlow `backend/app/channels/telegram.py` (MIT; see `NOTICE.md`).
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -278,42 +278,46 @@ const EXTRA_LANGUAGE_ALIASES: Record<string, string> = {
   zep: 'zephir',
 };
 
-const hljsDefineVue: LanguageFn = (hljs) => ({
+/**
+ * Clean-room Vue Single-File Component grammar for highlight.js:
+ * XML/HTML root with embedded `<script>` (JS/TS) and `<style>` (CSS/SCSS/Stylus) blocks.
+ */
+const vueSfcLanguage: LanguageFn = (hljs) => ({
   subLanguage: 'xml',
   contains: [
     hljs.COMMENT('<!--', '-->', { relevance: 10 }),
     {
-      begin: /^(\s*)(<script>)/gm,
-      end: /^(\s*)(<\/script>)/gm,
-      subLanguage: 'javascript',
-      excludeBegin: true,
-      excludeEnd: true,
-    },
-    {
-      begin: /^(?:\s*)(?:<script\s+lang=(["'])ts\1>)/gm,
-      end: /^(\s*)(<\/script>)/gm,
+      begin: /<script[^>]*\blang\s*=\s*(["'])tsx?\1[^>]*>/i,
+      end: /<\/script>/i,
       subLanguage: 'typescript',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /^(\s*)(<style(\s+scoped)?>)/gm,
-      end: /^(\s*)(<\/style>)/gm,
-      subLanguage: 'css',
+      begin: /<script(?![^>]*\blang\s*=\s*(["'])tsx?\1)[^>]*>/i,
+      end: /<\/script>/i,
+      subLanguage: 'javascript',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /^(?:\s*)(?:<style(?:\s+scoped)?\s+lang=(["'])(?:s[ca]ss)\1(?:\s+scoped)?>)/gm,
-      end: /^(\s*)(<\/style>)/gm,
+      begin: /<style[^>]*\blang\s*=\s*(["'])s[ac]ss\1[^>]*>/i,
+      end: /<\/style>/i,
       subLanguage: 'scss',
       excludeBegin: true,
       excludeEnd: true,
     },
     {
-      begin: /^(?:\s*)(?:<style(?:\s+scoped)?\s+lang=(["'])stylus\1(?:\s+scoped)?>)/gm,
-      end: /^(\s*)(<\/style>)/gm,
+      begin: /<style[^>]*\blang\s*=\s*(["'])stylus\1[^>]*>/i,
+      end: /<\/style>/i,
       subLanguage: 'stylus',
+      excludeBegin: true,
+      excludeEnd: true,
+    },
+    {
+      begin: /<style(?![^>]*\blang\s*=\s*(["'])(?:s[ac]ss|stylus)\1)[^>]*>/i,
+      end: /<\/style>/i,
+      subLanguage: 'css',
       excludeBegin: true,
       excludeEnd: true,
     },
@@ -380,7 +384,7 @@ export function ensureSharedLowlightLanguage(lang?: string | null, fileName?: st
   const pending = (async () => {
     if (canonical === 'vue') {
       await ensureSharedLowlightLanguage('stylus').catch(() => false);
-      if (!lowlight.registered('vue')) lowlight.register('vue', hljsDefineVue);
+      if (!lowlight.registered('vue')) lowlight.register('vue', vueSfcLanguage);
       return true;
     }
     const loader = EXTRA_LANGUAGE_LOADERS[canonical];

@@ -97,7 +97,7 @@ const readRepo = (name) => JSON.parse(readFileSync(new URL(`../../${name}`, impo
 test("@napi-rs/canvas is optional in the desktop-computer subset (unpdf's optional peer) and required where it is named", () => {
   const subset = (names) =>
     lockSubset({ lock: readRepo('package-lock.json'), manifest: readRepo('package.json'), names }).lock.packages;
-  const boot = subset(['onnxruntime-node', 'pptxgenjs', 'jszip', 'strip-ansi', 'unpdf']);
+  const boot = subset(['onnxruntime-node', 'pptxgenjs', 'jszip', 'unpdf']);
   const core = subset(['pptxgenjs', 'jszip', '@napi-rs/canvas']);
   assert.equal(boot['node_modules/@napi-rs/canvas'].optional, true);
   assert.equal(boot['node_modules/@napi-rs/canvas-android-arm64'].optional, true);

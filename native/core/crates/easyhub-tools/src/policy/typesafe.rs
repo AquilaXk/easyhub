@@ -1,7 +1,6 @@
 //! TypeSafe transport defense and pre-execution risk guardrail.
 //!
-//! Design reference: DeerFlow `typesafe/client.py` and `guardrails/typesafe.py` (MIT; see `NOTICE.md`).
-//! Clean-room Rust implementation enforcing:
+//! Enforces:
 //! - `Accept-Encoding: identity` with explicit rejection of any non-identity `Content-Encoding`
 //!   (auto-decompression disabled on the HTTP client).
 //! - Incremental 64 KiB response body ceiling (`MAX_RESPONSE_BYTES`) blocking compression/body bombs.

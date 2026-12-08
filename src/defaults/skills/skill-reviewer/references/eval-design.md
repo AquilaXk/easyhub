@@ -1,39 +1,15 @@
-# Eval Design for Skills
+# Skill Evaluation Design Standards
 
-Use evals to prove routing and behavior claims. Static review can recommend evals, but it must never claim runtime verification without retained runs.
+When evaluating or proposing runtime checks for a skill, separate three complementary test layers:
 
-## Trigger Evals
+## 1. Trigger Routing Suite
+- Include realistic positive prompts (phrased naturally, without mentioning the skill name) and near-miss negative prompts that belong to sibling skills or general chat.
+- Record precision and false-positive collision notes.
 
-A trigger eval set should include:
+## 2. Behavior Assertions
+- Define observable, objective checks on produced outputs (required sections, tool invocation discipline, fail-closed handling on missing data, valid schemas/citations).
+- Avoid brittle substring checks on stylistic prose where semantic structure is what matters.
 
-- positive cases that should invoke the skill;
-- negative cases that should route elsewhere;
-- sibling collision cases when another skill owns an adjacent boundary;
-- short rationales for each case.
-
-Example trigger-eval list shape:
-
-```json
-[
-  {
-    "query": "Review this skill for publication readiness",
-    "should_trigger": true,
-    "rationale": "Explicit skill review request"
-  }
-]
-```
-
-## Behavior Evals
-
-Behavior evals should retain:
-
-- reviewed package digest;
-- model and runtime identity;
-- prompt and expected behavior;
-- tool trace;
-- output artifact;
-- assertion or grading result.
-
-## Baseline Comparisons
-
-To claim improvement, retain both the frozen baseline and candidate package digests. Use `regression_verified` only when comparison artifacts and grading evidence are present.
+## 3. Baseline Regression Comparison
+- Freeze a baseline snapshot of the skill or pre-skill behavior and run identical prompts against both candidate and baseline.
+- Retain inputs, outputs, and grading notes tied to the reviewed package digest so regressions are auditable.

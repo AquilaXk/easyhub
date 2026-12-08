@@ -98,15 +98,12 @@
     "arm64"
   ],
   "dependencies": {
-    "@huggingface/transformers": "^4.3.1",
     "@img/sharp-wasm32": "0.35.5",
     "@napi-rs/canvas": "^1.0.8",
     "jszip": "^3.10.1",
     "onnxruntime-node": "1.30.0",
-    "pdfjs-dist": "^6.2.108",
     "pptxgenjs": "^4.0.1",
     "sharp": "^0.35.5",
-    "strip-ansi": "^7.2.0",
     "unpdf": "^1.8.0",
     "ws": "^8.21.0",
     "yaml": "^2.9.0"

@@ -1,5 +1,5 @@
 //! Static rule catalog for SkillScan (40 package/secret/declaration/python/shell/network/resource rules
-//! adapted from DeerFlow's MIT rule catalog plus 4 EasyHub `.mjs` rules).
+//! plus 4 EasyHub `.mjs` rules).
 
 use serde::Deserialize;
 use serde::Serialize;

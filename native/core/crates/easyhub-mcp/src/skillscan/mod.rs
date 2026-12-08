@@ -1,8 +1,7 @@
 //! Deterministic static security scanner for EasyHub skills (`skillscan`).
 //!
-//! Clean-room Rust implementation adapted from DeerFlow's MIT SkillScan rule catalog
-//! (`backend/packages/harness/deerflow/skills/skillscan/orchestrator.py` and `models.py`),
-//! extended with EasyHub `.mjs` rules (`eval`, `new Function`, `child_process`, `process.env`+`fetch`).
+//! Pure Rust implementation covering package boundary checks, secret detection,
+//! declaration consistency, Python/shell/JS analysis, and resource safety rules.
 //!
 //! Policy: [`FindingSeverity::Critical`] findings block skill loading/validation; all other
 //! severities are surfaced as warnings. Every filesystem and archive read is strictly bounded.
@@ -436,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_catalog_has_40_deerflow_rules_plus_4_mjs_rules() {
+    fn rule_catalog_has_40_core_rules_plus_4_mjs_rules() {
         assert_eq!(RULES.len(), 44);
         let mut ids = HashSet::new();
         for spec in RULES {

@@ -59,22 +59,22 @@ export function embeddingRuntimeTarget(options = {}) {
 
 async function locateEmbeddingRuntime(root, target) {
   const nodeModules = join(root, 'node_modules');
-  const transformerRoot = join(nodeModules, '@huggingface', 'transformers');
-  const transformerPackage = join(transformerRoot, 'package.json');
-  if (!(await exists(transformerPackage))) {
-    throw new Error(`Embedding runtime is incomplete: missing ${transformerPackage}`);
-  }
+  const transformerCandidate = join(nodeModules, '@huggingface', 'transformers');
+  const hasTransformers = await exists(join(transformerCandidate, 'package.json'));
+  const transformerRoot = hasTransformers ? transformerCandidate : null;
 
-  const transformerEntry = join(transformerRoot, 'dist', 'transformers.node.cjs');
-  const transformerImport = join(transformerRoot, 'dist', 'transformers.node.mjs');
-  for (const required of [transformerEntry, transformerImport]) {
-    if (!(await exists(required))) {
-      throw new Error(`Embedding runtime is incomplete: missing ${required}`);
+  if (transformerRoot) {
+    const transformerEntry = join(transformerRoot, 'dist', 'transformers.node.cjs');
+    const transformerImport = join(transformerRoot, 'dist', 'transformers.node.mjs');
+    for (const required of [transformerEntry, transformerImport]) {
+      if (!(await exists(required))) {
+        throw new Error(`Embedding runtime is incomplete: missing ${required}`);
+      }
     }
   }
 
   const ortCandidates = [
-    join(transformerRoot, 'node_modules', 'onnxruntime-node'),
+    ...(transformerRoot ? [join(transformerRoot, 'node_modules', 'onnxruntime-node')] : []),
     join(nodeModules, 'onnxruntime-node'),
   ];
   const ortRoot = (
@@ -99,13 +99,15 @@ export async function pruneEmbeddingRuntime(packageRoot, options = {}) {
     target
   );
 
-  // Transformers' Node conditional export bundles all JS implementation code.
-  // Browser bundles, WASM, maps, source and types are not runtime inputs.
-  await removeChildrenExcept(transformerRoot, new Set(['package.json', 'LICENSE', 'dist', 'node_modules']));
-  await removeChildrenExcept(
-    join(transformerRoot, 'dist'),
-    new Set(['transformers.node.cjs', 'transformers.node.mjs'])
-  );
+  if (transformerRoot) {
+    // Transformers' Node conditional export bundles all JS implementation code.
+    // Browser bundles, WASM, maps, source and types are not runtime inputs.
+    await removeChildrenExcept(transformerRoot, new Set(['package.json', 'LICENSE', 'dist', 'node_modules']));
+    await removeChildrenExcept(
+      join(transformerRoot, 'dist'),
+      new Set(['transformers.node.cjs', 'transformers.node.mjs'])
+    );
+  }
 
   // onnxruntime-node resolves exactly:
   // bin/napi-v6/${process.platform}/${process.arch}/onnxruntime_binding.node.
@@ -131,12 +133,12 @@ export async function pruneEmbeddingRuntime(packageRoot, options = {}) {
   // concurrently with ours, so its script/ helpers must survive the prune.
   await removeChildrenExcept(ortRoot, new Set(['package.json', 'dist', 'bin', 'node_modules', 'script']));
 
-  // The Node bundle marks onnxruntime-web as an ignored webpack external. Keep
-  // only its manifest so npm's dependency inventory remains coherent.
-  for (const webRoot of [
+  // Prune onnxruntime-web payloads if present in node_modules.
+  const webRoots = [
     join(nodeModules, 'onnxruntime-web'),
-    join(transformerRoot, 'node_modules', 'onnxruntime-web'),
-  ]) {
+    ...(transformerRoot ? [join(transformerRoot, 'node_modules', 'onnxruntime-web')] : []),
+  ];
+  for (const webRoot of webRoots) {
     if (await exists(join(webRoot, 'package.json'))) {
       await removeChildrenExcept(webRoot, new Set(['package.json', 'LICENSE']));
     }

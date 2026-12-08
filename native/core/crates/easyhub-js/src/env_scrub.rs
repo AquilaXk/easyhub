@@ -1,7 +1,5 @@
 //! Subprocess environment-variable scrubbing shared across shell runs and skill scripts.
 //! Patterns stay synchronized with `src/runtime/agent/orchestrator/tools/env-scrub.mjs`.
-//! Secret-name patterns (`*PASS*`, `*DSN*`, `*CREDENTIAL*`, database connection/auth names)
-//! follow DeerFlow's `env_policy.py` (MIT; see `NOTICE.md`).
 
 // COUPLING: mirrored in `src/runtime/agent/orchestrator/tools/env-scrub.mjs`.
 const LOADER_VARS: [&str; 20] = [

@@ -391,7 +391,7 @@ test('release-gate.yml: desktop-computer installs and stages the root packages b
   const { desktop, suite } = computerSteps();
   const install = desktop.steps.find((step) => step.name === 'Install dependencies');
   const stage = desktop.steps.find((step) => step.name?.startsWith('Stage the root packages'));
-  assert.match(install.run, /lock-subset\.mjs ci-boot-subset onnxruntime-node pptxgenjs jszip strip-ansi unpdf tsx/);
+  assert.match(install.run, /lock-subset\.mjs ci-boot-subset onnxruntime-node pptxgenjs jszip unpdf tsx/);
   // scripts/test.mjs always loads tsx (scripts/test-tsx.mjs): the root-tree invocation fails without it
   assert.match(stage.run, /test -f node_modules\/tsx\/package\.json/);
   assert.match(stage.run, /copyPptxgenjsData/);

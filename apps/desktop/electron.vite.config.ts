@@ -414,7 +414,6 @@ export default defineConfig({
         'remark-gfm',
         'remark-math',
         'rehype-katex',
-        'rehype-highlight',
       ],
     },
     worker: {

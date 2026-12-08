@@ -1,36 +1,14 @@
-# Effect Verification
+# Assurance Ladder & Evidence Verification
 
-Readiness and assurance are separate.
+Keep **Assurance** (what has been empirically proven) strictly separate from **Readiness** (whether defects were found in static review).
 
-## Assurance Levels
+| Level | Required Retained Evidence |
+|-------|----------------------------|
+| `static_only` | `validate-skill` + `skillscan` output and static file inspection only |
+| `trigger_checked` | Positive and negative trigger-routing cases executed with retained pass/fail artifacts |
+| `behavior_verified` | Objective output/workflow assertions executed against the current package digest with retained outputs |
+| `regression_verified` | Side-by-side comparison against a frozen baseline with retained grading records |
 
-- `static_only`: The package was inspected statically with `validate-skill`, `skillscan`, and rubric review. No runtime evidence was retained.
-- `trigger_checked`: Positive and negative routing cases were executed against a stated model/runtime and retained.
-- `behavior_verified`: Behavior assertions passed for the reviewed package digest.
-- `regression_verified`: A frozen baseline and reviewed package were compared with retained outputs and grading evidence.
-
-## Evidence That Raises Assurance
-
-To move beyond `static_only`, retained evidence must include:
-
-- subject package digest;
-- model ID;
-- EasyHub runtime version;
-- prompt inputs;
-- tool trace;
-- outputs;
-- assertions or grading result;
-- timestamp.
-
-If any item is missing, stale, contradictory, or attached to a different package digest, document the limitation and keep the lower assurance level.
-
-## Risk-Based Evidence
-
-Missing evals become a material concern when a skill:
-
-- performs destructive or externally visible actions;
-- handles secrets or sensitive data;
-- carries sibling-routing collision risk;
-- claims measurable improvement over a baseline;
-- produces high-stakes output;
-- has a history of regressions.
+Rules:
+- If the skill changed after an eval run (digest mismatch), downgrade assurance to the highest level proven for the current version.
+- Never infer runtime quality from clean prose alone; mark unverified runtime claims explicitly.

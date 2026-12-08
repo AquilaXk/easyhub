@@ -1,6 +1,4 @@
 //! Slack outbound IM channel via Socket Mode + Web API (no public IP required).
-//!
-//! Design reference: DeerFlow `backend/app/channels/slack.py` (MIT; see `NOTICE.md`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

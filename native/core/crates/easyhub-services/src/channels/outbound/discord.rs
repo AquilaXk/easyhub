@@ -1,6 +1,4 @@
 //! Discord outbound IM channel via Gateway + REST API (no public IP required).
-//!
-//! Design reference: DeerFlow `backend/app/channels/discord.py` (MIT; see `NOTICE.md`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

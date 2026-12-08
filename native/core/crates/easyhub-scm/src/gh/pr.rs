@@ -15,13 +15,12 @@ use crate::error::ScmFailure;
 const LIST_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,url,updatedAt,reviewDecision,statusCheckRollup";
 const DETAIL_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,url,updatedAt,reviewDecision,statusCheckRollup,body,additions,deletions,changedFiles,files,mergeable,mergeStateStatus,createdAt,labels,comments,reviews,reviewRequests";
 
-/// The default PR tree categories; "Local Pull Request Branches" is assembled renderer-side
-/// from "All Open".
+/// Default PR query buckets; local-branch pull requests are derived renderer-side from `all`.
 const CATEGORIES: [(&str, &str, &str, &str); 4] = [
-    ("copilot", "Copilot on My Behalf", "is:open author:copilot assignee:@me", "25"),
-    ("review-requested", "Waiting For My Review", "is:open review-requested:@me", "25"),
-    ("created", "Created By Me", "is:open author:@me", "25"),
-    ("all", "All Open", "is:open", "50"),
+    ("copilot", "Agent Pull Requests", "is:open author:copilot assignee:@me", "25"),
+    ("review-requested", "Review Requested", "is:open review-requested:@me", "25"),
+    ("created", "Authored By Me", "is:open author:@me", "25"),
+    ("all", "Open Pull Requests", "is:open", "50"),
 ];
 
 fn text(record: &Value, key: &str) -> String {

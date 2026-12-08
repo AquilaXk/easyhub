@@ -1,5 +1,4 @@
 // COUPLING: mirrored in `native/core/crates/easyhub-js/src/env_scrub.rs`.
-// Secret-name patterns (`*PASS*`, `*DSN*`, `*CREDENTIAL*`, DB/auth exact names) follow DeerFlow's `env_policy.py` (MIT; see `NOTICE.md`).
 const LOADER_VARS = new Set([
   'NODE_OPTIONS',
   'NODE_PATH',

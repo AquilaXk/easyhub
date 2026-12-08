@@ -450,7 +450,7 @@ mod classify {
     /// Bounded linear scan for generalized shell fork bombs (`fn(){ ... | fn & }`,
     /// `fn () { ... | fn & }`, and bash `function fn { ... | fn & }`).
     fn is_generalized_fork_bomb(text: &str) -> bool {
-        // WHY: matches DeerFlow's `sandbox_audit_middleware.py` limits (64-byte name, 2048-byte body) without regex backtracking.
+        // WHY: bounds function-name (64 B) and body (2048 B) scan windows without regex backtracking.
         const MAX_FN_BYTES: usize = 64;
         const MAX_BODY_BYTES: usize = 2048;
         let bytes = text.as_bytes();

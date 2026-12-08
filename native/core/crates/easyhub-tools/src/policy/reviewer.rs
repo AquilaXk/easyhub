@@ -1,7 +1,6 @@
 //! Opt-in tool-less isolated LLM pre-approval reviewer for proposed tool operations.
 //!
-//! Design reference: DeerFlow `approvals/reviewer.py` and `guardrails/typesafe.py` (MIT; see `NOTICE.md`).
-//! Clean-room Rust implementation enforcing:
+//! Enforces:
 //! - Isolated tool-free model invocation (`ReviewerModel` receives only static rubric + canonical JSON).
 //! - Fixed risk rubric (`REVIEW_POLICY_VERSION = "tool-approval-v1"`) enforced both in the prompt
 //!   and on the caller side (`Critical` -> `Deny`, `High` or `Unknown` authorization -> never `Allow`).

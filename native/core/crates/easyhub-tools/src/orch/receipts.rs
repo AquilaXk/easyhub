@@ -1,7 +1,6 @@
 //! Deterministic tool-call receipts (`[r1]`..`[rN]`) and parent-side citation verification.
 //!
-//! Clean-room Rust implementation referencing DeerFlow's MIT `tool_receipt.py` and
-//! `receipt_verification.py`. Uses neutral advisory vocabulary (`citation_resolved`) and
+//! Uses neutral advisory vocabulary (`citation_resolved`) and
 //! explicit anti-automation-bias notices so execution provenance is never conflated with
 //! semantic correctness or hard-gate task acceptance.
 

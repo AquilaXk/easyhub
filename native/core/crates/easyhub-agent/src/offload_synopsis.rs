@@ -1,8 +1,7 @@
 //! Deterministic single-pass structural synopsis for oversized tool outputs
 //! (zero LLM calls).
 //!
-//! Design reference: DeerFlow `tool_output_synopsis.py` (MIT), reimplemented
-//! clean-room in pure Rust with explicit byte, depth, column, and element caps
+//! Pure Rust implementation with explicit byte, depth, column, and element caps
 //! so pathological inputs (giant dumps, XML entity-expansion payloads, YAML
 //! alias bombs, malformed CSV) always fail closed in linear time.
 

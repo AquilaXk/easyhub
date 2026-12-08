@@ -10,7 +10,7 @@ use crate::skillscan::SecurityFinding;
 use crate::skillscan::make_finding;
 use crate::skillscan::make_finding_with_severity;
 
-// WHY: Matches DeerFlow `package_files.py` filler-skip window (63 filler bytes + 4-byte magic).
+// WHY: Bounds leading whitespace/BOM/NUL filler skipping before 4-byte executable magic check.
 pub const EXEC_SNIFF_LIMIT: usize = 64;
 // WHY: 63 leading filler bytes + 4-byte longest executable magic = 67 bytes.
 pub const EXEC_SNIFF_BYTES: usize = (EXEC_SNIFF_LIMIT - 1) + 4;

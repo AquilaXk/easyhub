@@ -1,6 +1,5 @@
 //! Deterministic acceptance-criteria checks for delegated subagent tasks.
 //!
-//! Clean-room Rust implementation referencing DeerFlow's MIT `acceptance_checks.py`.
 //! Supported decidable leaf families:
 //! - `file:<path> exists` / `file:<path> non-empty`
 //! - `file:<path> json-valid` / `file:<path> json-keys:[...]`

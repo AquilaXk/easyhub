@@ -1,7 +1,6 @@
 //! Opt-in deterministic HMAC PII masking for model-bound wire messages and compaction boundaries.
 //!
-//! Design reference: DeerFlow `pii_redaction_middleware.py` (MIT; see `NOTICE.md`).
-//! Clean-room Rust implementation preserving EasyHub's live transcript immutability invariant:
+//! Preserves EasyHub's live transcript immutability invariant:
 //! raw past turns stay untouched in storage while wire projections and compaction inputs
 //! receive stateless, value-derived 128-bit HMAC-SHA256 base-26 placeholders so consecutive
 //! requests share identical prompt prefixes (Prefix Cache preservation).

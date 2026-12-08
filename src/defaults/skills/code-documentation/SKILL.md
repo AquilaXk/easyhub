@@ -1,141 +1,64 @@
 ---
 name: code-documentation
-description: Analyze codebases and write READMEs, architecture guides, and API documentation.
-when_to_use: Writing or refreshing READMEs, architecture docs, or API references from source code.
-license: MIT
+description: Inspect source repositories and author accurate READMEs, architecture docs, and API references.
+when_to_use: Writing or updating READMEs, architecture guides, or API references from source.
+license: Apache-2.0
 ---
 
 # Code Documentation
 
-## Overview
+Author concise, source-verified documentation for repositories, packages, CLIs, and services. Always read the real implementation first so every path, flag, type, default, and command matches the codebase.
 
-Generate accurate, well-structured documentation for repositories, libraries, services, and APIs. Always inspect the real codebase first so signatures, defaults, paths, and examples match the actual implementation.
+## Step 1: Grounding Pass
 
-## Core Capabilities
+Inspect the workspace with `glob`, `grep`, and `read` before drafting:
+- **Stack & manifests**: `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, build/CI scripts
+- **Entry points & exports**: library roots, binaries, route handlers, configuration loaders
+- **Existing conventions**: existing `README.md`, `docs/`, changelog style, and inline doc comment format
 
-- Write or update `README.md` with setup, quick start, configuration, and usage examples
-- Document public APIs (functions, classes, CLI flags, HTTP/RPC endpoints) from source
-- Produce architecture overviews, component maps, and data-flow diagrams
-- Write inline documentation in ecosystem-native style (TSDoc/JSDoc, Google docstrings, GoDoc, Rustdoc, Javadoc)
-- Create onboarding guides, migration notes, and Keep a Changelog entries
+Match deliverable depth to repository scope:
+- Single script -> usage header + inline comments
+- Small package -> `README.md` with quick start and concise API section
+- Multi-module repo -> `README.md`, architecture overview, API/CLI reference, and development workflow
 
-## Documentation Workflow
+## Step 2: Document Structure
 
-### Phase 1: Codebase Analysis
+### README
+1. **Title & one-sentence value proposition**
+2. **Key capabilities** (concrete, verified behaviors)
+3. **Quick start** (exact prerequisites, install steps, and a minimal working example)
+4. **Configuration** (table of env vars, config keys, types, and actual defaults)
+5. **API / CLI overview** (inline or linked)
+6. **Development** (verified test, lint, and build commands from manifests)
+7. **License** (matching repository `LICENSE`)
 
-Inspect the workspace before writing a single line of prose.
+### API & Symbol Reference
+For each public function, method, or endpoint, document:
+- Exact signature and one-line purpose
+- Structured parameter table (`Name | Type | Required | Default | Notes`)
+- Return contract and error/exception cases
+- Minimal runnable snippet verified against exported names
 
-#### Step 1.1: Project Discovery
+### Architecture Guide
+For larger systems, include:
+- A focused Mermaid diagram (`graph TD` or `sequenceDiagram`) showing module boundaries
+- Component inventory table (`Module | Path | Responsibility | Interface`)
+- Primary request/data flow walkthrough
+- Key invariants and tradeoffs
 
-Use `glob`, `read`, and `grep` to verify:
+### Inline Doc Conventions
+Follow the language's idiomatic format:
+- TypeScript/JS: TSDoc/JSDoc (`@param`, `@returns`, `@throws`)
+- Rust: Rustdoc (`///`) with `# Errors` and `# Panics` where relevant
+- Python: Google-style docstrings (`Args`, `Returns`, `Raises`)
+- Go: GoDoc leading with the exported identifier
+- Java: Javadoc (`@param`, `@return`, `@throws`)
 
-| Field | Where to Look |
-|-------|---------------|
-| **Language(s)** | File extensions, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod` |
-| **Framework & Dependencies** | Manifests and lockfiles |
-| **Build & Test Commands** | `scripts`, `Makefile`, `justfile`, CI workflows |
-| **Directory Layout** | Top-level folders and module boundaries |
-| **Public Entry Points** | `exports`, `bin`, `lib.rs`, `__init__.py`, CLI routers |
-| **Existing Docs** | Existing `README.md`, `docs/`, inline comments, ADRs |
+## Step 3: Accuracy Audit
 
-#### Step 1.2: Extract Public API Surface
+Before finishing, verify against the source tree:
+- Every file path, symbol name, CLI flag, and default value exists as written
+- Install, build, and test commands match project scripts verbatim
+- Links resolve cleanly and prose uses direct, present-tense active voice
 
-Search for exported symbols, config schemas, environment variables, and error types with `grep` and `read` so every documented parameter, type, default value, and error matches the code.
-
-#### Step 1.3: Match Scope to Project Size
-
-| Project Size | Recommended Deliverables |
-|--------------|--------------------------|
-| **Single file / script** | Usage header + inline comments |
-| **Small library** | `README.md` with quick start and inline API reference |
-| **Medium project** | `README.md` + API docs + runnable examples |
-| **Large project** | `README.md` + Architecture + API reference + Contributing + Changelog |
-
-### Phase 2: Authoring Templates
-
-#### Step 2.1: README Structure
-
-```markdown
-# Project Name
-
-[One-line summary: what it does and why it exists]
-
-## Features
-- [Concrete capability 1]
-- [Concrete capability 2]
-
-## Quick Start
-
-### Prerequisites
-- [Runtime and exact version constraint]
-
-### Installation
-[Copy-paste-ready install commands]
-
-### Basic Usage
-[Minimal working example verified against real exports]
-
-## Configuration
-[Table of environment variables, config files, and defaults]
-
-## API Reference
-[Inline reference or link to dedicated API docs]
-
-## Development
-- Setup, test, lint, and build commands verified from project scripts
-
-## License
-[Actual project license]
-```
-
-#### Step 2.2: Function and Class API Reference
-
-Document every public function or method with:
-- Exact signature and brief summary
-- Parameter table (`Parameter | Type | Required | Default | Description`)
-- Return type and semantics
-- Error / exception conditions
-- Minimal working example
-
-For classes or structs, include constructor/factory usage, configuration fields, methods, and read-only versus mutable properties.
-
-#### Step 2.3: Architecture Overview
-
-Include for medium-to-large systems:
-- High-level Mermaid diagram (`graph TD` or `sequenceDiagram`)
-- Component table (purpose, file path, dependencies, public interface)
-- End-to-end data flow for primary operations
-- Key design decisions (context, decision, rationale, tradeoffs)
-
-#### Step 2.4: Language-Specific Inline Conventions
-
-| Language | Format | Reference Style |
-|----------|--------|-----------------|
-| **Python** | Google-style docstrings (`Args`, `Returns`, `Raises`) | PEP 257 |
-| **TypeScript / JS** | TSDoc / JSDoc (`@param`, `@returns`, `@throws`) | TypeDoc |
-| **Go** | GoDoc comments starting with symbol name | Effective Go |
-| **Rust** | Rustdoc (`///`) with `# Errors`, `# Panics`, `# Examples` | Rust API Guidelines |
-| **Java** | Javadoc (`@param`, `@return`, `@throws`) | Oracle Javadoc Guide |
-
-### Phase 3: Verification
-
-Before finalizing, check every item against the source tree:
-
-- [ ] Every documented file path exists in the repository
-- [ ] Every symbol name, parameter, type, and default matches actual code
-- [ ] Install, build, and test commands match project manifests
-- [ ] Configuration variables and defaults are verified from code
-- [ ] Internal and external links are valid
-- [ ] Existing documentation conventions and language are respected
-
-## Style Principles
-
-1. **Lead with purpose**: Explain what problem the code solves before diving into mechanics.
-2. **Progressive disclosure**: Quick start first, advanced configuration and internals later.
-3. **Show working examples**: Prefer concise, accurate examples over long prose.
-4. **Active voice and present tense**: "The server listens on port 8080" rather than passive or future phrasing.
-5. **Use tables for structured specs**: Parameters, flags, env vars, and error codes belong in tables.
-
-## Output
-
-Write or update documentation files directly in the target workspace paths (such as `README.md` or `docs/...`) using `write` or `edit`, preserving existing repository structure unless the user requests a standalone copy. Summarize what was verified from source and note any areas that still need runtime validation.
+Write or edit target documentation files directly with `write`/`edit` unless asked for a draft in chat, and report what was verified from source versus what requires runtime confirmation.

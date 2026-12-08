@@ -5,8 +5,10 @@ import {
   createVersionedDiffHighlighter,
   DEFAULT_MAX_BYTES_TO_IGNORE_SYNTAX,
   exceedsSyntaxHighlightByteCap,
+  processAST,
   sharedDiffHighlighter,
 } from './shared-diff-lowlight.ts';
+import { ensureSharedLowlightLanguage } from './shared-lowlight-extra.ts';
 
 test('exceedsSyntaxHighlightByteCap enforces exact UTF-8 byte bounds across ASCII, BMP, and astral characters', () => {
   assert.equal(exceedsSyntaxHighlightByteCap('', 0), false);
@@ -72,4 +74,51 @@ test('sharedDiffHighlighter skips syntax highlighting for single-line minified d
   } finally {
     sharedDiffHighlighter.setMaxBytesToIgnoreSyntax(previousCap);
   }
+});
+
+test('processAST indexes multi-line highlighted tokens and bounds deep AST nesting', () => {
+  const ast = sharedDiffHighlighter.getAST('const a = 1;\n// line two\nreturn a;\n', 'demo.js', 'js');
+  const { syntaxFileObject, syntaxFileLineNumber } = processAST(ast);
+  assert.equal(syntaxFileLineNumber, 4);
+  assert.equal(syntaxFileObject[1].value, 'const a = 1;\n');
+  assert.equal(syntaxFileObject[2].value, '// line two\n');
+  assert.equal(syntaxFileObject[3].value, 'return a;\n');
+  assert.equal(syntaxFileObject[4].value, '');
+  assert.equal(syntaxFileObject[1].nodeList[0].node.startIndex, 0);
+  assert.ok(syntaxFileObject[1].nodeList.some((entry) => entry.wrapper?.properties?.className?.includes('hljs-keyword')));
+
+  // Deeply nested untrusted AST must terminate without overflowing the call stack.
+  let deep = { type: 'text', value: 'leaf' };
+  for (let i = 0; i < 600; i += 1) {
+    deep = { type: 'element', properties: { className: ['hljs-meta'] }, children: [deep] };
+  }
+  const bounded = processAST({ children: [deep] });
+  assert.equal(bounded.syntaxFileLineNumber, 1);
+  assert.deepEqual(bounded.syntaxFileObject, {});
+});
+
+test('clean-room Vue SFC grammar highlights template, script (js/ts), and style (css/scss/stylus)', async () => {
+  await ensureSharedLowlightLanguage('vue', 'App.vue');
+  const sample = [
+    '<template><div class="app">{{ count }}</div></template>',
+    '<script setup lang="ts">',
+    'const count: number = 1;',
+    '</script>',
+    '<style scoped lang="scss">',
+    '$accent: #3b82f6;',
+    '.app { color: $accent; }',
+    '</style>',
+  ].join('\n');
+  const ast = sharedDiffHighlighter.getAST(sample, 'App.vue', 'vue');
+  assert.ok(ast && Array.isArray(ast.children) && ast.children.length > 0);
+  const { syntaxFileObject, syntaxFileLineNumber } = processAST(ast);
+  assert.equal(syntaxFileLineNumber, 8);
+  assert.ok(
+    syntaxFileObject[3].nodeList.some((entry) => entry.wrapper?.properties?.className?.includes('hljs-keyword')),
+    'TypeScript script block should produce hljs-keyword tokens'
+  );
+  assert.ok(
+    syntaxFileObject[6].nodeList.some((entry) => entry.wrapper?.properties?.className?.includes('hljs-variable')),
+    'SCSS style block should produce hljs-variable tokens'
+  );
 });

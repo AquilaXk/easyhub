@@ -109,3 +109,25 @@ test('pruning an incomplete embedding runtime fails before removing anything', a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('pruning onnxruntime-node succeeds without @huggingface/transformers and fails closed when binding is missing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'easyhub-prune-ort-only-'));
+  try {
+    const ortRoot = join(root, 'node_modules', 'onnxruntime-node');
+    await put(join(ortRoot, 'package.json'), JSON.stringify({ name: 'onnxruntime-node' }));
+    await put(join(ortRoot, 'bin', 'napi-v6', 'darwin', 'arm64', 'onnxruntime_binding.node'));
+    await put(join(ortRoot, 'bin', 'napi-v6', 'linux', 'x64', 'onnxruntime_binding.node'));
+
+    await assert.rejects(
+      pruneEmbeddingRuntime(root, { platform: 'win32', arch: 'x64' }),
+      /Embedding runtime is incomplete: missing win32-x64 ONNX binding/
+    );
+
+    const result = await pruneEmbeddingRuntime(root, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(result.transformerRoot, null);
+    await access(join(ortRoot, 'bin', 'napi-v6', 'darwin', 'arm64', 'onnxruntime_binding.node'));
+    await assert.rejects(access(join(ortRoot, 'bin', 'napi-v6', 'linux')), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

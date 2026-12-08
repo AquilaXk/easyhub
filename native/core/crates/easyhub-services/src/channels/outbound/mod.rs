@@ -1,7 +1,6 @@
 //! Public-IP-free outbound IM channel trait, outbox parking semantics, and Telegram/Slack/Discord adapters.
 //!
-//! Design reference: DeerFlow `backend/app/channels/{base,telegram,slack,discord}.py` (MIT; see `NOTICE.md`).
-//! Clean-room Rust implementation providing:
+//! Pure Rust implementation providing:
 //! - [`OutboundChannel`] async lifecycle & delivery contract with bounded graceful shutdown.
 //! - [`ChannelUnavailable`] error class distinguishing transient local connectivity failures
 //!   (which park outbox rows without consuming retry budget) from platform rejections.

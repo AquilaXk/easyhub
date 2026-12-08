@@ -1,131 +1,59 @@
-# Consulting Analysis Templates and Illustrative Example
+# Consulting Analysis Templates
 
-Read this reference when formatting a Phase 1 Analysis Framework or Phase 2 Final Report. The illustrative example below demonstrates structure only; never reuse its fictional numbers or hypotheses in a real report.
-
-## Phase 1: Analysis Framework Template
+## Stage 1: Analytical Blueprint Skeleton
 
 ```markdown
-# [Research Subject] Analysis Framework
+# Analytical Blueprint: [Subject]
 
-## Research Overview
-- **Research Subject**: [Topic]
-- **Scope**: [Geography, time range, industry segment]
-- **Analysis Domain**: [Market / Finance / Industry / Brand / Consumer]
-- **Core Research Questions**:
-  1. [Question 1]
-  2. [Question 2]
+## 1. Mandate & Scope
+- **Entity / Market**: [Target]
+- **Geography & Window**: [Region, date range]
+- **Decision Question**: [Core question to answer]
+- **Selected Frameworks**: [2-4 complementary models and chapter mapping]
 
-## Framework Selection
+## 2. Chapter Plan
 
-| Chapter | Selected Framework(s) | Application |
-|---------|-----------------------|-------------|
-| 1. Market Size & Growth Trends | TAM-SAM-SOM + PLC | Quantify market space and maturity stage |
-| 2. Competitive Landscape | Porter's Five Forces + Strategic Group Mapping | Assess rivalry and positioning gaps |
-| 3. Consumer Profiling | RFM + Consumer Decision Journey | Segment value and conversion friction |
-| 4. Strategic Recommendations | SWOT + Blue Ocean Value Curve | Identify differentiated positioning |
+### 2.1 [Subject Title]
+- **Objective**: [Question answered]
+- **Framework**: [Assigned lens]
+- **Hypotheses**:
+  - H1: [Falsifiable claim]
+  - H2: [Competing explanation]
+- **Data Requirements**:
+  | Metric | Type | Suggested Sources | Search Terms | Priority | Window |
+  |--------|------|-------------------|--------------|----------|--------|
+  | [Metric] | Quantitative / Qualitative | [Primary filing / survey] | `[query]` | P0 | [Years] |
+- **Visual Plan**: [Chart type or comparison table + Observation -> Cause -> Implication notes]
 
-## Chapter Skeleton
-
-### 1. [Chapter Title]
-- **Analysis Objective**: [What this chapter reveals]
-- **Analysis Logic**: [Framework and reasoning sequence]
-- **Competing Hypotheses**: [Falsifiable hypotheses to test]
-
-#### Data Requirements
-| # | Data Metric | Data Type | Suggested Sources | Search Keywords | Priority | Time Range |
-|---|-------------|-----------|-------------------|-----------------|----------|------------|
-| 1 | Market size | Quantitative | Industry reports, filings | "[topic] market size [year]" | P0 | Last 5 years |
-| 2 | Growth rate (CAGR) | Quantitative | Industry reports | "[topic] CAGR growth rate" | P0 | Last 5 years |
-
-#### Visualization & Content Plan
-- **Chart 1**: [Chart type] — [Title] (X: [Dimension], Y: [Metric], Source: Req #1, #2)
-- **Comparison Table**: `| Dimension | Peer A | Peer B | Peer C |`
-- **Argument Structure**:
-  1. **Observation (What)**: Observed trend in verified data
-  2. **Attribution (Why)**: Drivers tested against competing explanations
-  3. **Implication (So What)**: Conditional strategic action
-
-## Data Collection Task List
-[Deduplicated list of P0 and P1 data tasks for downstream collection]
+## 3. Consolidated Data Collection Checklist (P0 / P1)
+- [ ] [P0] [Metric] — [Source / query]
+- [ ] [P1] [Metric] — [Source / query]
 ```
 
-## Phase 2: Report Structure Template
+## Stage 2: Final Report Skeleton
 
 ```markdown
-# [Report Title]
+# [Analytical Report Title]
 
 ## Abstract
-[Executive summary with 3-5 core evidence-backed takeaways]
+[Concise 1-paragraph summary of scope, verified headline findings, and core strategic implication.]
 
 ## 1. Introduction
-[Background, scope, data sources, and methodology]
+[Context, scope boundaries, methodology, and disclosed data gaps.]
 
 ## 2. [Body Chapter Title]
+### 2.1 [Sub-section Title]
+![Chart title](./chart-path.png)
 
-### 2.1 [Sub-chapter Title]
-![Chart Description](charts/chapter_2_1.png)
+| Segment / Peer | Metric A | Metric B | Source |
+|----------------|----------|----------|--------|
+| Peer 1 | 1,250 | 18.4% | [Source](URL) |
 
-| Metric | Peer A | Peer B | Peer C |
-|--------|--------|--------|--------|
-| ... | ... | ... | ... |
+[Observation -> Cause -> Implication narrative grounded in verified metrics.]
 
-[Integrated narrative analysis following What -> Why -> So What, explicitly distinguishing observed facts from hypotheses and noting data limits.]
+## 3. Conclusion
+[Neutral, cohesive synthesis paragraph(s) without bullets or ungrounded new claims.]
 
-> [Optional concise strategic synthesis anchored in the evidence above]
-
-## N+1. Conclusion
-[Neutral, objective synthesis in flowing prose without bullet points or new recommendations. Paragraph 1 captures the structural state of the market; paragraph 2 synthesizes the central tension; the closing sentence states the evidence-backed takeaway.]
-
-## N+2. References
-[1] Author. Title[EB/OL]. URL, Date.
-[2] ...
+## 4. References
+1. Author / Organization. *Title*. Year. [Link](URL)
 ```
-
-## Illustrative End-to-End Example (Structure Only)
-
-### Phase 1 Example: Gen-Z Skincare Market Analysis Framework
-
-```markdown
-# Gen-Z Skincare Market Analysis Framework
-
-## Research Overview
-- **Research Subject**: Gen-Z Skincare Market Analysis
-- **Scope**: Domestic market, 2020-2025, consumers aged 18-27
-- **Analysis Domain**: Market Analysis + Consumer Insights
-- **Core Research Questions**:
-  1. What are the size and growth trajectory of the Gen-Z skincare segment?
-  2. Which product categories and channels show verified demand shifts?
-  3. What competitive positioning is supported by margin and retention data?
-
-## Chapter Skeleton
-
-### 1. Market Size and Growth Trends
-- **Analysis Objective**: Quantify total market scale and segment growth drivers
-- **Analysis Logic**: Total market -> Age segmentation -> Growth decomposition (volume vs. price)
-- **Competing Hypotheses**: Segment growth may outpace, match, or lag the broader skincare market; compare unit volume, pricing, and cohort size before attributing growth.
-
-#### Data Requirements
-| # | Data Metric | Data Type | Suggested Sources | Search Keywords | Priority | Time Range |
-|---|-------------|-----------|-------------------|-----------------|----------|------------|
-| 1 | Total skincare market size | Quantitative | Industry reports, filings | "skincare market size 2024 2025" | P0 | 2020-2025 |
-| 2 | Gen-Z skincare spending share | Quantitative | Consumer surveys, platform reports | "Gen-Z skincare spending share" | P0 | Latest |
-
-#### Visualization & Content Plan
-- **Chart 1**: Line chart — Skincare Market Size Trend 2020-2025
-- **Argument Structure**:
-  1. What: Verified market size and cohort share
-  2. Why: Evaluate competing drivers (price mix, penetration, cohort demographics)
-  3. So What: Recommend segment investment only where demand, margin, and acquisition metrics support it
-```
-
-### Phase 2 Flow Summary
-
-1. `# Gen-Z Skincare Market Analysis Report`
-2. `## Abstract` — 3-5 evidence-backed takeaways
-3. `## 1. Introduction` — Scope, sources, methodology, disclosed data gaps
-4. `## 2. Market Size and Growth Trends` — Trend chart, comparison table, synthesis
-5. `## 3. Consumer Profiling and Purchase Behavior` — Verified cohort metrics and channel data
-6. `## 4. Competitive Landscape Assessment` — Peer table, positioning, margin tradeoffs
-7. `## 5. Strategic Implications` — Evidence-conditioned recommendations
-8. `## 6. Conclusion` — Flowing objective prose (no bullets)
-9. `## 7. References` — Complete formatted source list

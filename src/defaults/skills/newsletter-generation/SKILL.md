@@ -1,151 +1,44 @@
 ---
 name: newsletter-generation
-description: Research recent news and write a scannable, curated newsletter issue.
-when_to_use: Creating a weekly digest, industry roundup, or curated news briefing.
-license: MIT
+description: Research timely developments and compose a scannable, well-sourced newsletter issue.
+when_to_use: Writing a weekly digest, curated industry roundup, or recurring news briefing.
+license: Apache-2.0
 ---
 
 # Newsletter Generation
 
-## Overview
+Research, filter, and draft publication-ready Markdown newsletters that pair verified reporting with crisp editorial takeaways.
 
-Research, curate, and write a publication-ready newsletter combining verified news items with concise original synthesis. Output clean Markdown ready for email tools, web publishing, or HTML export.
+## 1. Issue Brief
 
-## When to Use
+Determine or infer the issue parameters before searching:
+- **Domain / topic**: primary focus area and any user-supplied links
+- **Cadence & format**: daily brief, weekly roundup (default), topic deep-dive, or executive briefing
+- **Audience & voice**: technical (tradeoffs and metrics), executive (strategic impact), or general (clear, jargon-light)
+- **Reading length**: short (~5 min), medium (~10 min, default), or extended (~15 min)
 
-- User asks for a newsletter, email digest, weekly roundup, monthly digest, or morning briefing
-- User wants recent industry or technical developments curated into a scannable issue
-- User wants a recurring newsletter format with consistent sections and tone
+## 2. Gathering & Curation
 
-## Workflow
+1. Run targeted `web_search` queries anchored to the session's actual current date (never hardcode stale years). Combine release announcements, quantitative reports, and notable open-source or product launches.
+2. Fetch primary sources with `web_fetch` for every lead item so dates, quotes, and statistics are verified directly rather than copied from search snippets. Skip unverifiable paywalled summaries unless the user supplies the text.
+3. Filter candidates by five tests: recency (typically 7-30 days unless writing a retrospective), primary-source authority, concrete signal over PR fluff, relevance to the target audience, and variety across news, data, and tools.
 
-### Phase 1: Planning
+## 3. Issue Blueprint
 
-#### Step 1.1: Confirm Parameters
+Adapt the layout to the selected format (weekly roundup baseline):
+1. **Masthead**: title, one-line positioning tagline, and issue date
+2. **Opening hook**: 2-3 sentences framing the single most important theme
+3. **Lead Stories (2-3)**: informative headline, short context hook, 2-3 tight paragraphs of verified facts, a bold **Why it matters** takeaway, and a direct source link
+4. **Signal & Analysis (1-2)**: cross-story synthesis linking observed data to practical consequences, ending with a one-sentence **Bottom line**
+5. **Quick Hits (4-6)**: bold headline + 2-sentence self-contained summary + source link
+6. **Tools & Reads (2-3)**: useful releases, papers, or guides with a one-line reason to care
+7. **Closing note**: brief forward-looking wrap-up
 
-| Parameter | Options | Default |
-|-----------|---------|---------|
-| **Topic(s)** | Primary subject area(s) | Required |
-| **Format** | Daily digest, weekly roundup, deep-dive, industry briefing | Weekly roundup |
-| **Audience** | Technical, executive, general, niche community | General |
-| **Tone** | Professional, conversational, analytical | Conversational-professional |
-| **Length** | Short (5 min), medium (10 min), long (15+ min) | Medium |
-| **Frequency** | One-off or recurring issue | One-off |
+## 4. Editorial Quality Check
 
-#### Step 1.2: Select Structure
+- Every metric, quote, and factual claim includes an inline Markdown link to a verified source
+- No story is duplicated across sections
+- Summaries remain valuable on their own without forcing clicks
+- Headings, punctuation, and voice stay consistent from top to bottom
 
-- **Daily Digest**: Top Story (1) -> Quick Hits (3-5) -> Stat/Quote of the Day -> What to Watch
-- **Weekly Roundup**: Intro -> Top Stories (2-3) -> Trends & Analysis (1-2) -> Quick Bites (4-6) -> Tools & Resources (2-3) -> Closing
-- **Deep-Dive**: Context -> Why It Matters -> Key Developments -> Expert Views -> Implications -> Further Reading
-- **Industry Briefing**: Executive Summary -> Market Moves -> Company News -> Product/Tech -> Policy/Regulation -> Metrics -> Outlook
-
-### Phase 2: Research and Curation
-
-#### Step 2.1: Multi-Source Search
-
-Use `web_search` with the actual current date from the session context. Never hardcode stale years.
-
-```text
-# Current developments
-"[topic] news [current month] [current year]"
-"[topic] announcement this week"
-
-# Analysis and data
-"[topic] industry report [current year]"
-"[topic] metrics statistics latest"
-
-# Practical tools and releases
-"[topic] open source release [current year]"
-```
-
-#### Step 2.2: Curation Criteria
-
-| Criterion | Guidance |
-|-----------|----------|
-| **Recency** | Prefer developments from the past 7-30 days |
-| **Authority** | Favor primary announcements, papers, and established reporting |
-| **Uniqueness** | Highlight fresh angles or underreported signal over recycled press releases |
-| **Relevance** | Every item must directly serve the target reader |
-| **Diversity** | Mix breaking news, data points, commentary, and actionable resources |
-
-#### Step 2.3: Full-Article Extraction
-
-Use `web_fetch` on primary stories to verify facts, numbers, dates, direct quotes, and implications before writing. Avoid summarizing paywalled articles the reader cannot verify.
-
-### Phase 3: Writing
-
-#### Section Guidelines
-
-- **Top Stories**: Clear benefit-oriented headline, 1-2 sentence hook, 2-4 concise paragraphs of verified facts and context, one "Why it matters" takeaway, and an inline source link.
-- **Quick Bites**: Bold headline + 2-3 sentence standalone takeaway + source link.
-- **Trends & Analysis**: Observation -> Context -> Implication -> Actionable takeaway, backed by cited figures.
-
-#### Tone Calibration
-
-| Audience | Voice |
-|----------|-------|
-| **Technical** | Precise terminology, architectural tradeoffs, concrete numbers |
-| **Executive** | Strategic impact, market dynamics, bottom-line implications |
-| **General** | Accessible explanations, plain analogies, minimal jargon |
-
-### Phase 4: Template and Quality Check
-
-```markdown
-# [Newsletter Name]
-
-*[Tagline] — [Current Date]*
-
----
-
-[One-sentence preview of the issue.]
-
-## Top Stories
-
-### [Headline 1]
-
-[1-2 sentence hook.]
-
-[2-4 concise paragraphs covering facts, context, and evidence.]
-
-**Why it matters:** [Reader impact.]
-
-[Source: Publication Name](URL)
-
-## Trends & Analysis
-
-### [Trend Title]
-
-[Original synthesis backed by cited metrics.]
-
-**Bottom line:** [One-sentence takeaway.]
-
-## Quick Bites
-
-- **[Headline]** — [2-3 sentence summary.] [Source](URL)
-- **[Headline]** — [2-3 sentence summary.] [Source](URL)
-
-## Tools & Resources
-
-- **[Resource Name]** — [What it does and why it is useful.] [Link](URL)
-
-## Closing Note
-
-[Forward-looking thought or curated quote.]
-
----
-
-*[Newsletter Name] curates [topic] news and analysis. All factual claims link directly to primary sources.*
-```
-
-#### Quality Checklist
-
-- [ ] Every factual claim and metric links to a verified source URL
-- [ ] Dates match the actual current date and requested window
-- [ ] No duplicate stories across sections
-- [ ] Consistent headings, link format, and tone throughout
-- [ ] Summaries deliver value even without clicking every link
-- [ ] User-supplied URLs or topics are incorporated
-
-## Output
-
-Return the finished Markdown issue directly or save it to a workspace file (such as `newsletter-<topic>-<date>.md`) using `write` when requested. Combine with `deep-research` when an issue requires deeper investigative sourcing.
+Return the Markdown issue in chat, or save it with `write` (e.g., `newsletter-<slug>-<YYYYMMDD>.md`) when requested. Pair with `deep-research` when lead stories require deep multi-source investigation.

@@ -1,5 +1,5 @@
-import { curveMonotoneX, line as pathLine } from 'd3-shape';
 import { useId, type CSSProperties } from 'react';
+import { buildLinearSvgPath, buildMonotoneXSvgPath } from './svg-monotone-path';
 import { t, uiFormatLocale } from './i18n';
 import { UsageModelName, usageModelTitle } from './UsageStatsSurface';
 import { usageModelKey } from './usage-model-tier';
@@ -88,8 +88,8 @@ function smoothMeter(points: Point[]): Point[] {
 type Vertex = [number, number, number];
 type Run = { kind: number; curve: boolean; coords: Array<[number, number]> };
 
-const curved = pathLine().curve(curveMonotoneX).digits(1);
-const straight = pathLine().digits(1);
+const curved = (coords: ReadonlyArray<readonly [number, number]>) => buildMonotoneXSvgPath(coords, 1);
+const straight = (coords: ReadonlyArray<readonly [number, number]>) => buildLinearSvgPath(coords, 1);
 
 /** A pen-down stretch as runs sharing their ends: measured stretches curve
  *  through their vertices without overshooting them; gaps and same-instant

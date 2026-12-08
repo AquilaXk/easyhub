@@ -1,4 +1,111 @@
-import stripAnsi from 'strip-ansi';
+/**
+ * Single-pass O(N) ECMA-48 / VT escape sequence stripper (CSI, OSC, DCS/SOS/PM/APC,
+ * nF, Fe/Fp/Fs, and 8-bit C1 equivalents). Avoids regex backtracking on untrusted tool output.
+ */
+export function stripAnsiEscapes(input) {
+  const str = String(input ?? '');
+  const len = str.length;
+  let out = '';
+  let chunkStart = 0;
+  let i = 0;
+
+  while (i < len) {
+    const code = str.charCodeAt(i);
+    let end = -1;
+
+    if (code === 0x1b) {
+      if (i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next === 0x5b) {
+          // 7-bit CSI: ESC [ params(0x30..0x3f)* intermediates(0x20..0x2f)* final(0x40..0x7e)
+          end = scanCsi(str, i + 2, len);
+        } else if (next === 0x5d) {
+          // 7-bit OSC: ESC ] payload (BEL | ESC \ | 0x9c)
+          end = scanStringSequence(str, i + 2, len, true);
+        } else if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+          // DCS (P), SOS (X), PM (^), APC (_): ESC <intro> payload (ESC \ | 0x9c)
+          end = scanStringSequence(str, i + 2, len, false);
+        } else if (next >= 0x20 && next <= 0x2f) {
+          // nF sequence: ESC intermediate(0x20..0x2f)+ final(0x30..0x7e)
+          let j = i + 2;
+          while (j < len) {
+            const c = str.charCodeAt(j);
+            if (c >= 0x20 && c <= 0x2f) {
+              j += 1;
+            } else {
+              break;
+            }
+          }
+          if (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x7e) {
+            end = j + 1;
+          }
+        } else if (next >= 0x30 && next <= 0x7e) {
+          // 2-byte Fe / Fp / Fs sequence (e.g. ESC c, ESC 7, ESC 8, ESC M)
+          end = i + 2;
+        }
+      }
+    } else if (code === 0x9b) {
+      // 8-bit C1 CSI
+      end = scanCsi(str, i + 1, len);
+    } else if (code === 0x9d) {
+      // 8-bit C1 OSC
+      end = scanStringSequence(str, i + 1, len, true);
+    } else if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) {
+      // 8-bit C1 DCS / SOS / PM / APC
+      end = scanStringSequence(str, i + 1, len, false);
+    }
+
+    if (end !== -1) {
+      if (i > chunkStart) out += str.slice(chunkStart, i);
+      i = end;
+      chunkStart = end;
+    } else {
+      i += 1;
+    }
+  }
+
+  if (chunkStart === 0) return str;
+  if (chunkStart < len) out += str.slice(chunkStart);
+  return out;
+}
+
+function scanCsi(str, start, len) {
+  let j = start;
+  while (j < len) {
+    const c = str.charCodeAt(j);
+    if (c >= 0x30 && c <= 0x3f) {
+      j += 1;
+    } else {
+      break;
+    }
+  }
+  while (j < len) {
+    const c = str.charCodeAt(j);
+    if (c >= 0x20 && c <= 0x2f) {
+      j += 1;
+    } else {
+      break;
+    }
+  }
+  if (j < len) {
+    const c = str.charCodeAt(j);
+    if (c >= 0x40 && c <= 0x7e) return j + 1;
+  }
+  return -1;
+}
+
+function scanStringSequence(str, start, len, allowBel) {
+  let j = start;
+  while (j < len) {
+    const c = str.charCodeAt(j);
+    if (allowBel && c === 0x07) return j + 1;
+    if (c === 0x9c) return j + 1;
+    if (c === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+    j += 1;
+  }
+  // Consume unterminated OSC/DCS/APC to end of string so raw escape payloads never leak into UI labels.
+  return len;
+}
 
 export const MIN_RESULT_LINE_CHARS = 24;
 export const RESULT_LINE_HARD_MAX = 80;
@@ -13,7 +120,7 @@ export const HEADER_FAILURE_STATUS_MAX = 32;
 const INLINE_CONTROL_RE = /[\u0000-\u001F\u007F]/g;
 
 export function safeInlineText(value) {
-  return stripAnsi(String(value ?? ''))
+  return stripAnsiEscapes(String(value ?? ''))
     .replace(/\r\n?/g, '\n')
     .replace(/\t/g, ' ')
     .replace(/\n+/g, ' ')

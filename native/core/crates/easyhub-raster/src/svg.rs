@@ -46,7 +46,7 @@ use crate::RasterError;
 use crate::ops::Kernel;
 use crate::ops::resize_exact;
 
-mod cairo_pen;
+mod stroke_visibility;
 
 /// sharp's default SVG density.
 pub const DEFAULT_DENSITY: f64 = 72.0;
@@ -1089,9 +1089,9 @@ fn cairo_path(path: &usvg::Path, transform: tiny_skia::Transform, out: &mut [[u8
         let Some((stroke, Some(paint))) = &stroke else { return };
         let styled = stroke.to_tiny_skia();
         let resolution = device_scale.max(f64::EPSILON) as f32;
-        // Cairo's compositor drops a one-vertex transformed pen before stroking.
-        // Thin strokes which survive that test still participate in scan conversion.
-        if cairo_pen::stroke_is_empty(f64::from(styled.width), [transform.sx, transform.ky, transform.kx, transform.sy].map(f64::from)) {
+        // Drop sub-tolerance transformed strokes before flattening/stroking.
+        // Thin strokes that survive the threshold still participate in scan conversion.
+        if stroke_visibility::stroke_is_empty(f64::from(styled.width), [transform.sx, transform.ky, transform.kx, transform.sy].map(f64::from)) {
             return;
         }
         // The stroker is given the curve already cut into lines (at 0.1 pixel), dashed, and offsets those.
