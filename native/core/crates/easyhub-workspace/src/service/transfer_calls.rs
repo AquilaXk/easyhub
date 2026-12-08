@@ -35,8 +35,8 @@ impl WorkspaceService {
             }
             Some(kind) => match self.sources.iter().find(|x| x.kind() == kind) {
                 Some(found) => {
-                    let file = found.open(source, &cancel).await?;
-                    run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_source(lane, &owner, file)).await?
+                    let file = crate::transfer::GuardedSource::from(found.open(source, &cancel).await?);
+                    run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_guarded_source(lane, &owner, file)).await?
                 }
                 None => return Err(WsError::new(Reason::Unsupported, "This transfer source is served by another domain.")),
             },
@@ -136,7 +136,9 @@ impl WorkspaceService {
                     .ok_or_else(|| WsError::new(Reason::Unsupported, "Visualize exports are not available."))?;
                 // The catalog-validated conversation, not any session named inside the render input, owns the grant.
                 input.insert("sessionId".into(), json!(&session));
-                let file = render.open(&json!({ "kind": "export", "input": input }), &cancel).await.map_err(crate::transfer::source_refusal)?;
+                let file = crate::transfer::GuardedSource::from(
+                    render.open(&json!({ "kind": "export", "input": input }), &cancel).await.map_err(crate::transfer::source_refusal)?,
+                );
                 // Once the host has rendered a file, authorization takes cleanup ownership even on refusal.
                 return value(json!(
                     run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.authorize_source(lane, &owner, &session, mark, file)).await?

@@ -2773,7 +2773,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_cancelled_create_names_the_placeholder_it_could_not_remove() {
-        use std::os::windows::fs::OpenOptionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let created = dir.path().join("new.txt");
         let cancel = CancellationToken::new();
@@ -2783,7 +2782,7 @@ mod tests {
             publish_barrier::set(move |at, target, _| {
                 if at == publish_barrier::Stage::BeforeRename {
                     cancel.cancel();
-                    *held.borrow_mut() = Some(OpenOptions::new().read(true).share_mode(0).open(target).unwrap());
+                    *held.borrow_mut() = Some(OpenOptions::new().read(true).share_mode(0).open(LANE, target).unwrap());
                 }
             })
         };

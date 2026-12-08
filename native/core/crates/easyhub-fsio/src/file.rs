@@ -83,8 +83,8 @@ impl File {
         self.0.try_clone().map(Self)
     }
 
-    /// Positional read without moving the file cursor (`FileExt::read_at` on Unix,
-    /// `FileExt::seek_read` on Windows).
+    /// Positional read at `offset` (`FileExt::read_at` on Unix, which leaves the cursor unchanged;
+    /// `FileExt::seek_read` on Windows, which updates the file cursor).
     pub fn read_at<P: ReadProof>(&self, _proof: &P, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         #[cfg(unix)]
         {

@@ -450,6 +450,22 @@ pub struct SourceFile {
     pub cleanup: Option<PathBuf>,
 }
 
+/// Owns a [`SourceFile`]'s cleanup path from the moment the source returns it, so a cancelled or
+/// rejected lane job (or a failed registration) drops `file` first and then removes the staged
+/// folder.
+pub(crate) struct GuardedSource {
+    file: File,
+    name: String,
+    mime_type: String,
+    cleanup: Option<Cleanup>,
+}
+
+impl From<SourceFile> for GuardedSource {
+    fn from(source: SourceFile) -> Self {
+        Self { file: source.file, name: source.name, mime_type: source.mime_type, cleanup: source.cleanup.map(Cleanup) }
+    }
+}
+
 /// One `transfer/beginRead` source kind served by another domain: `mediaAsset` (media),
 /// `attachment` (blob) and `export` (session). `open` runs on the caller's task; it authorizes
 /// the request itself and returns the open file.
@@ -933,15 +949,21 @@ impl Transfers {
     }
 
     /// Grant a host-rendered file without copying it or publishing a separate connection-owned read.
-    pub(crate) fn authorize_source<P: ReadProof>(&self, lane: &P, owner: &str, session: &str, mark: u64, source: SourceFile) -> WsResult<Authorized> {
-        let cleanup = source.cleanup.map(Cleanup);
-        let file = source.file;
+    pub(crate) fn authorize_source<P: ReadProof>(
+        &self,
+        lane: &P,
+        owner: &str,
+        session: &str,
+        mark: u64,
+        source: impl Into<GuardedSource>,
+    ) -> WsResult<Authorized> {
+        let GuardedSource { cleanup, file, name, mime_type } = source.into();
         let location = crate::ident::handle_path(lane, &file)?;
         if cleanup.as_ref().is_none_or(|folder| location.parent().is_none_or(|parent| comparable(parent) != comparable(&folder.0))) {
             return Err(download_changed());
         }
         prove_opened(lane, &file, &location)?;
-        self.authorize_with_cleanup(lane, owner, session, mark, DownloadFile { file, location, name: source.name, mime_type: source.mime_type }, cleanup)
+        self.authorize_with_cleanup(lane, owner, session, mark, DownloadFile { file, location, name, mime_type }, cleanup)
     }
 
     fn authorize_with_cleanup<P: ReadProof>(
@@ -1128,16 +1150,30 @@ impl Transfers {
         }
     }
 
-    fn register<P: ReadProof>(&self, lane: &P, owner: &str, file: File, name: String, mime: &str, cleanup: Option<PathBuf>) -> WsResult<Opened> {
-        let version = version_string(&file_version(lane, &file)?);
-        let size = file.metadata(lane)?.len();
+    fn register<P: ReadProof>(&self, lane: &P, owner: &str, file: File, name: String, mime: &str, cleanup: Option<Cleanup>) -> WsResult<Opened> {
+        let version = match file_version(lane, &file) {
+            Ok(version) => version_string(&version),
+            Err(error) => {
+                drop(file);
+                return Err(error.into());
+            }
+        };
+        let size = match file.metadata(lane) {
+            Ok(meta) => meta.len(),
+            Err(error) => {
+                drop(file);
+                return Err(error.into());
+            }
+        };
         self.register_measured(owner, file, version, size, name, mime, cleanup)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn register_measured(&self, owner: &str, file: File, version: String, size: u64, name: String, mime: &str, cleanup: Option<PathBuf>) -> WsResult<Opened> {
+    fn register_measured(&self, owner: &str, file: File, version: String, size: u64, name: String, mime: &str, cleanup: Option<Cleanup>) -> WsResult<Opened> {
         let mut reads = self.reads.lock().expect("transfer reads");
         if reads.len() >= MAX_OPEN_READS {
+            drop(reads);
+            drop(file);
             return Err(WsError::new(Reason::Busy, "Too many downloads are open."));
         }
         let id = new_id();
@@ -1156,7 +1192,7 @@ impl Transfers {
                 media_id: None,
                 lease: None,
                 ends: EndOnDrop::new(),
-                _cleanup: cleanup.map(Cleanup),
+                _cleanup: cleanup,
             },
         );
         Ok(Opened { transfer_id: id, size, mime_type: mime.to_owned(), name, version, range_max_bytes: RANGE_MAX_BYTES })
@@ -1189,7 +1225,12 @@ impl Transfers {
 
     /// A file another domain produced (`TransferSource`), read like any file.
     pub fn begin_source<P: ReadProof>(&self, lane: &P, owner: &str, file: SourceFile) -> WsResult<Opened> {
-        self.register(lane, owner, file.file, file.name, &file.mime_type, file.cleanup)
+        self.begin_guarded_source(lane, owner, GuardedSource::from(file))
+    }
+
+    pub(crate) fn begin_guarded_source<P: ReadProof>(&self, lane: &P, owner: &str, source: GuardedSource) -> WsResult<Opened> {
+        let GuardedSource { cleanup, file, name, mime_type } = source;
+        self.register(lane, owner, file, name, &mime_type, cleanup)
     }
 
     /// A folder as a zip staged in a temp file, then read like any file. Both the walk and
@@ -1229,7 +1270,7 @@ impl Transfers {
         .await?;
         let mut name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
         name.push_str(".zip");
-        self.register_measured(owner, file, version, size, name, "application/zip", Some(temp))
+        self.register_measured(owner, file, version, size, name, "application/zip", Some(Cleanup(temp)))
     }
     /// `expected`: the version the phone leased (a phone's read names it; a mismatch is `changed`). A phone's transfer also ends
     /// when its file changed, and its idle time starts over with each read.
@@ -3193,5 +3234,27 @@ mod tests {
         let refused = Transfers::default().begin_project_read(LANE, "o", &root, "../x").err().unwrap();
         assert_eq!(refused.reason, Reason::PermissionDenied);
         assert_eq!(refused.message, "The file is outside the conversation's project.");
+    }
+
+    #[test]
+    fn begin_source_cleans_up_staged_folder_when_open_read_limit_is_full() {
+        let (_d, root) = project();
+        std::fs::write(root.join("fill.bin"), b"x").unwrap();
+        let t = Transfers::default();
+        for _ in 0..MAX_OPEN_READS {
+            t.begin_project_read(LANE, "o", &root, "fill.bin").unwrap();
+        }
+        let staged = tempfile::tempdir().unwrap().keep();
+        let payload = staged.join("payload.bin");
+        std::fs::write(&payload, b"secret").unwrap();
+        let source = SourceFile {
+            file: File::open(LANE, &payload).unwrap(),
+            name: "payload.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            cleanup: Some(staged.clone()),
+        };
+        let err = t.begin_source(LANE, "o", source).unwrap_err();
+        assert_eq!(err.reason, Reason::Busy);
+        assert!(!staged.exists(), "staged folder must be removed when registration is refused");
     }
 }

@@ -930,6 +930,68 @@ async fn a_source_domains_file_is_read_through_the_transfer_methods() {
     assert!(matches!(missing, Err(CoreError::DomainError { .. })), "{missing:?}");
 }
 
+/// A `TransferSource` that stages a private directory and cancels the request before the
+/// interactive lane registers the returned `SourceFile`.
+struct CancellingSource(PathBuf);
+
+#[async_trait::async_trait]
+impl easyhub_workspace::transfer::TransferSource for CancellingSource {
+    fn kind(&self) -> &'static str {
+        "export"
+    }
+    async fn open(&self, _: &Value, cancel: &CancellationToken) -> Result<easyhub_workspace::transfer::SourceFile, easyhub_workspace::error::WsError> {
+        std::fs::create_dir_all(&self.0).unwrap();
+        let payload = self.0.join("export.md");
+        std::fs::write(&payload, b"exported").unwrap();
+        let file = easyhub_fsio::File::open(&easyhub_fsio::Unlaned, &payload).unwrap();
+        cancel.cancel();
+        Ok(easyhub_workspace::transfer::SourceFile { file, name: "session.md".into(), mime_type: "text/markdown".into(), cleanup: Some(self.0.clone()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_after_source_open_still_cleans_up_the_staged_folder() {
+    let tokens = easyhub_rt::testing::tokens();
+    let dir = tempfile::tempdir().unwrap();
+    let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
+    let staged = base.join("staged-export");
+    let limits = MockLimits::default();
+    let (state, _) = CoreState::open(tokens.sqlite_writer_thread, tokens.interactive_io, &base.join("core.sqlite")).unwrap();
+    let service = WorkspaceService::with_backup_clock(
+        Deps {
+            lanes: Lanes {
+                interactive: tokens.interactive_io,
+                durability: tokens.durability_io,
+                maintenance: tokens.maintenance_io,
+                cpu_bulk: tokens.cpu_bulk,
+            },
+            feeds: Arc::new(MockScopedFeeds::new(limits)),
+            processes: Arc::new(MockProcessManager::default()),
+            tracked: Arc::new(GitCli),
+            state,
+            recovery_dir: base.join("recovery"),
+            user_data_dir: base.join("userData"),
+            sources: vec![Arc::new(CancellingSource(staged.clone()))],
+            code_graph: None,
+            turn_review: None,
+            releases: easyhub_workspace::release::FolderReleases::new(),
+            upload_chunk_bytes: easyhub_app_protocol::limits::Limits::default().max_blob_put_chunk_bytes,
+            secret_folders: vec![base.join("userData")],
+        },
+        easyhub_workspace::editorcfg::now_ms,
+    )
+    .unwrap();
+    let req = CoreRequest {
+        method: Method("transfer/beginRead"),
+        params: json!({ "source": { "kind": "export", "id": "s1" } }),
+        op: None,
+        ctx: CallContext::connection(ConnectionId(2), Origin::Local, CancellationToken::new()),
+    };
+    let err = service.call(req).await.unwrap_err();
+    assert!(matches!(err, CoreError::Cancelled { .. }), "{err:?}");
+    assert!(!staged.exists(), "staged export folder must be removed even when cancelled before lane registration");
+}
+
 /// A turn review that only records the `note_change` boundaries it is told of.
 #[derive(Default)]
 struct NoteLog(std::sync::Mutex<Vec<Option<Vec<String>>>>);

@@ -2555,7 +2555,7 @@ async fn every_spelling_of_a_folder_resolves_to_its_one_canonical_path() {
     let cancel = CancellationToken::new();
     for input in same_repo {
         let spelled = std::path::PathBuf::from(&input);
-        assert_eq!(canonical_path(&spelled).to_string_lossy(), repo_text, "{input}: canonical path");
+        assert_eq!(canonical_path(&easyhub_fsio::Unlaned, &spelled).to_string_lossy(), repo_text, "{input}: canonical path");
         let got = worktrees.inspect_repo(&spelled, &cancel).await.unwrap();
         assert_eq!(
             (got.project_path.to_string_lossy().into_owned(), got.top_level.to_string_lossy().into_owned()),
