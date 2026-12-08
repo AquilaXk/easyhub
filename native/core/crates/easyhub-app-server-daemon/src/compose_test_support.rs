@@ -1,7 +1,8 @@
 //! What the tests that compose the real core share. Composing runs `ensure_runtime` for the bundled PostgreSQL runtime and starts the memory stack on it; with no runtime
 //! installed in the data directory that DOWNLOADS it, so these tests never start from an empty one. They are the integration tests of the memory crate's kind
-//! (`#[ignore]`, `EASYHUB_PG_RUNTIME` names an unpacked runtime directory, as in `easyhub-services`' `memory/tests/boot.rs`): the runtime is copied once into the layout
-//! `ensure_runtime` reads as installed (`<data>/runtime/runtime-<key>`, the `.version-sha256` stamp, `active-version`), so no network is touched.
+//! (`#[ignore]`, `EASYHUB_PG_RUNTIME` names an unpacked runtime directory, as in `easyhub-services`' `memory/tests/boot.rs`): the runtime is staged into the layout
+//! `ensure_runtime` reads as installed (`<data>/runtime/runtime-<key>`, the `.version-sha256` stamp, `active-version`), so no network is touched. On Unix its
+//! top-level entries are symlinked so Mach-O binaries stay at their permanent path; on Windows they are copied.
 //!
 //! # The runner ([`in_child`])
 //!
@@ -38,8 +39,8 @@
 //!    `PG_VERSION`, at any depth; the walk does not descend into a data directory it found, whose contents belong to that cluster) is examined with
 //!    `pg_ctl status`, by that directory; a running one is stopped (`pg_ctl stop -m fast`), and is a failure unless its `postmaster.pid` said it was
 //!    already in its shutdown (`stopping`) before the status, so the stop only waits for its end; one whose state cannot be decided, whose
-//!    stop failed or that the step's time left unexamined is "not proven stopped". An entry the walk cannot read and a link or junction (never followed)
-//!    are each listed as unexamined, which keeps the directory, and the walk goes on with their siblings.
+//!    stop failed or that the step's time left unexamined is "not proven stopped". An entry the walk cannot read and any link or junction (never followed,
+//!    other than the read-only runtime links [`stage_runtime_tree`] placed under `runtime-*`) are each listed as unexamined, which keeps the directory, and the walk goes on with their siblings.
 //! 5. descendants (Linux), only when the tree was proven ended: every process descended from the test has ended (see below).
 //! 6. removal, only when every earlier step proved its part.
 //!
@@ -809,7 +810,8 @@ fn drain(output: Option<impl std::io::Read + Send + 'static>) -> Receiver<Vec<u8
 fn examine_clusters(dir: &Path, setup: &Setup, deadline: Instant, trust_not_running: bool, report: &mut Report) -> bool {
     let mut pgdatas = Vec::new();
     let mut unexamined = Vec::new();
-    find_pgdata(dir, &mut pgdatas, &mut unexamined);
+    let runtime_root = staged_runtime_root(setup);
+    find_pgdata(dir, runtime_root.as_deref(), &mut pgdatas, &mut unexamined);
     let mut proven = unexamined.is_empty();
     for entry in unexamined {
         report.failures.push(format!("the clusters step: not examined: {entry}"));
@@ -900,10 +902,47 @@ fn shutting_down(pgdata: &Path) -> bool {
     std::fs::read_to_string(pgdata.join("postmaster.pid")).is_ok_and(|pid_file| pid_file.lines().nth(7).is_some_and(|status| status.trim() == "stopping"))
 }
 
+/// The canonical bundled runtime directory whose entries [`stage_runtime_tree`] symlinks on Unix.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, reason = "test harness: resolves the bundled runtime root for staged symlink validation")]
+fn staged_runtime_root(setup: &Setup) -> Option<PathBuf> {
+    let raw = std::env::var_os("EASYHUB_PG_RUNTIME").map(PathBuf::from).or_else(|| {
+        let (pg_ctl, _) = setup.pg_ctl.as_ref()?;
+        let bin = pg_ctl.parent()?;
+        (bin.file_name() == Some(std::ffi::OsStr::new("bin"))).then(|| bin.parent().map(Path::to_path_buf)).flatten()
+    })?;
+    std::fs::canonicalize(raw).ok()
+}
+
+#[cfg(not(unix))]
+fn staged_runtime_root(_setup: &Setup) -> Option<PathBuf> {
+    None
+}
+
+/// Whether `path` is a read-only symlink staged by [`stage_runtime_tree`] under a `runtime-*` directory,
+/// pointing directly to a top-level entry of the canonical bundled runtime directory.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods, reason = "test harness: distinguishes staged runtime links from unexpected links")]
+fn is_staged_runtime_link(path: &Path, runtime_root: Option<&Path>) -> bool {
+    let Some(root) = runtime_root else { return false };
+    let Some(parent_name) = path.parent().and_then(Path::file_name).and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    if !parent_name.starts_with("runtime-") {
+        return false;
+    }
+    std::fs::read_link(path).is_ok_and(|target| target.parent() == Some(root))
+}
+
+#[cfg(not(unix))]
+fn is_staged_runtime_link(_path: &Path, _runtime_root: Option<&Path>) -> bool {
+    false
+}
+
 /// The data directories under `dir`: every directory holding `PG_VERSION`, at any depth, not descending into one it found. An entry that cannot be
-/// read and a link or junction (never followed) go to `unexamined`, and the walk goes on with their siblings.
+/// read and any link or junction (never followed, other than staged runtime links) go to `unexamined`, and the walk goes on with their siblings.
 #[allow(clippy::disallowed_methods, reason = "test harness: searches the test's own directory")]
-fn find_pgdata(dir: &Path, found: &mut Vec<PathBuf>, unexamined: &mut Vec<String>) {
+fn find_pgdata(dir: &Path, runtime_root: Option<&Path>, found: &mut Vec<PathBuf>, unexamined: &mut Vec<String>) {
     if dir.join("PG_VERSION").is_file() {
         found.push(dir.to_owned());
         return;
@@ -926,8 +965,12 @@ fn find_pgdata(dir: &Path, found: &mut Vec<PathBuf>, unexamined: &mut Vec<String
         let path = entry.path();
         match entry.file_type() {
             Err(error) => unexamined.push(format!("{}: its type could not be read: {error}", path.display())),
-            Ok(kind) if kind.is_symlink() => unexamined.push(format!("{} is a link or junction (not followed)", path.display())),
-            Ok(kind) if kind.is_dir() => find_pgdata(&path, found, unexamined),
+            Ok(kind) if kind.is_symlink() => {
+                if !is_staged_runtime_link(&path, runtime_root) {
+                    unexamined.push(format!("{} is a link or junction (not followed)", path.display()));
+                }
+            }
+            Ok(kind) if kind.is_dir() => find_pgdata(&path, runtime_root, found, unexamined),
             Ok(_) => {}
         }
     }
@@ -1448,7 +1491,15 @@ fn stage_runtime_tree(from: &Path, to: &Path) {
         if entry.file_name() == ".version-sha256" {
             continue;
         }
-        std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).expect("a runtime symlink");
+        let dest = to.join(entry.file_name());
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&dest).expect("replace existing runtime directory");
+            } else {
+                std::fs::remove_file(&dest).expect("replace existing runtime entry");
+            }
+        }
+        std::os::unix::fs::symlink(entry.path(), &dest).expect("a runtime symlink");
     }
 }
 

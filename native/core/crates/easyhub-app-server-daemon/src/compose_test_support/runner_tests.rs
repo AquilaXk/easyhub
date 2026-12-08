@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use super::{Budget, CHILD_DIR, Contain, Fault, KILL_GRACE, Report, SINK, SPAWN, Setup, child_side, run, run_bounded, test_path};
+use super::{Budget, CHILD_DIR, Contain, Fault, KILL_GRACE, Report, SINK, SPAWN, Setup, child_side, run, run_bounded, stage_runtime_tree, test_path};
 
 /// Shares no case here comes near, except those a case sets.
 const AMPLE: Budget = Budget { start: 30, child: 120, ending: 30, clusters: 60, descendants: 30 };
@@ -681,4 +681,130 @@ fn a_cluster_left_running_by_a_killed_child_is_ended_before_its_directory_is_rem
         assert!(report.failures[1].contains("a cluster was still running in") && report.failures[1].contains("it is stopped by its data directory"), "{shown}");
     }
     assert!(report.removed && report.left.is_empty(), "{shown}");
+}
+
+/// `stage_runtime_tree` keeps Mach-O binaries at their permanent path on Unix via top-level symlinks,
+/// skips `.version-sha256` so per-test stamps stay isolated, succeeds when called twice on the same
+/// target, and leaves the source runtime intact when the staged TempDir is dropped.
+#[test]
+fn stage_runtime_tree_symlinks_entries_idempotently_and_isolates_stamp() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(source.path().join("bin")).unwrap();
+    std::fs::create_dir_all(source.path().join("lib")).unwrap();
+    std::fs::create_dir_all(source.path().join("share").join("postgresql")).unwrap();
+    let postgres = source.path().join("bin").join(if cfg!(windows) { "postgres.exe" } else { "postgres" });
+    std::fs::write(&postgres, b"postgres-binary-placeholder").unwrap();
+    std::fs::write(source.path().join("lib").join("libpq.so"), b"libpq").unwrap();
+    std::fs::write(source.path().join("share").join("postgresql").join("postgres.bki"), b"bki").unwrap();
+    std::fs::write(source.path().join(".version-sha256"), "source-stamp").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let pg_ctl = source.path().join("bin").join("pg_ctl");
+        std::fs::write(&pg_ctl, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&pg_ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let staged_root = tempfile::tempdir().unwrap();
+    let target = staged_root.path().join("runtime").join("runtime-17-test");
+    stage_runtime_tree(source.path(), &target);
+    std::fs::write(target.join(".version-sha256"), "staged-stamp").unwrap();
+
+    // Idempotent second call must not panic with EEXIST.
+    stage_runtime_tree(source.path(), &target);
+    std::fs::write(target.join(".version-sha256"), "staged-stamp-2").unwrap();
+
+    assert_eq!(std::fs::read_to_string(source.path().join(".version-sha256")).unwrap(), "source-stamp");
+    assert_eq!(std::fs::read_to_string(target.join(".version-sha256")).unwrap(), "staged-stamp-2");
+    assert_eq!(std::fs::read(target.join("bin").join(if cfg!(windows) { "postgres.exe" } else { "postgres" })).unwrap(), b"postgres-binary-placeholder");
+
+    #[cfg(unix)]
+    {
+        let canonical = std::fs::canonicalize(source.path()).unwrap();
+        for name in ["bin", "lib", "share"] {
+            let entry = target.join(name);
+            assert!(std::fs::symlink_metadata(&entry).unwrap().file_type().is_symlink(), "{name} should be a symlink");
+            assert_eq!(std::fs::read_link(&entry).unwrap(), canonical.join(name));
+        }
+        assert!(!std::fs::symlink_metadata(target.join(".version-sha256")).unwrap().file_type().is_symlink());
+        let output = std::process::Command::new(target.join("bin").join("pg_ctl")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+
+        // `find_pgdata` skips staged runtime links pointing into `canonical`, but fails closed on any rogue link.
+        let (mut found, mut unexamined) = (Vec::new(), Vec::new());
+        super::find_pgdata(staged_root.path(), Some(&canonical), &mut found, &mut unexamined);
+        assert!(found.is_empty() && unexamined.is_empty(), "staged links should pass: {unexamined:?}");
+
+        let outside = tempfile::tempdir().unwrap();
+        let rogue = target.join("rogue");
+        std::os::unix::fs::symlink(outside.path(), &rogue).unwrap();
+        super::find_pgdata(staged_root.path(), Some(&canonical), &mut found, &mut unexamined);
+        assert_eq!(unexamined.len(), 1, "rogue link must fail closed: {unexamined:?}");
+        assert!(unexamined[0].contains(&rogue.display().to_string()), "{unexamined:?}");
+    }
+
+    drop(staged_root);
+    assert_eq!(std::fs::read(&postgres).unwrap(), b"postgres-binary-placeholder", "dropping staged dir keeps source intact");
+    assert_eq!(std::fs::read_to_string(source.path().join(".version-sha256")).unwrap(), "source-stamp");
+}
+
+/// A composed child that stages a runtime tree under `<dir>/data/runtime/runtime-<key>` passes Step 4
+/// (`examine_clusters`) and Step 6 (`remove`) cleanly without treating the staged runtime symlinks as
+/// unexamined links or deleting the source runtime, while arbitrary links still fail closed.
+#[test]
+fn a_child_with_a_staged_runtime_passes_the_clusters_step_and_removes_its_dir() {
+    const NAME: &str = "a_child_with_a_staged_runtime_passes_the_clusters_step_and_removes_its_dir";
+    const RUNTIME_ENV: &str = "EASYHUB_RUNNER_TEST_STAGED_RUNTIME";
+    if child_side(current_thread(), |dir| async move {
+        let source = PathBuf::from(std::env::var_os(RUNTIME_ENV).expect("staged runtime source env"));
+        let target = dir.join("data").join("runtime").join("runtime-17-abcdef012345");
+        stage_runtime_tree(&source, &target);
+        std::fs::write(target.join(".version-sha256"), "abcdef012345").unwrap();
+        std::fs::write(dir.join("data").join("runtime").join("active-version"), "17-abcdef012345").unwrap();
+    }) {
+        return;
+    }
+    let runtime = tempfile::tempdir().unwrap();
+    let bin = runtime.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(runtime.path().join("lib")).unwrap();
+    std::fs::create_dir_all(runtime.path().join("share")).unwrap();
+    let pg_ctl = fake_pg_ctl(&bin, Status::Exit(3)).map(|(exe, _)| (exe, runtime.path().join("lib")));
+    // Pass the runtime root via `Setup::pg_ctl` (`<runtime>/bin/pg_ctl`) and an isolated env var for the child.
+    let report = {
+        let _guard = EnvGuard::set(RUNTIME_ENV, runtime.path());
+        run(&this(NAME), &setup(AMPLE, pg_ctl, None))
+    };
+    let shown = report.to_string();
+    assert!(report.failures.is_empty(), "{shown}");
+    assert!(report.removed && report.left.is_empty(), "{shown}");
+    assert!(runtime.path().join("bin").is_dir() && runtime.path().join("share").is_dir(), "source runtime stayed intact");
+}
+
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: runner tests execute one test per process under nextest (`run` asserts `NEXTEST`).
+        unsafe { std::env::set_var(key, value) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: runner tests execute one test per process under nextest.
+        unsafe {
+            match &self.prev {
+                Some(prev) => std::env::set_var(self.key, prev),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 }
