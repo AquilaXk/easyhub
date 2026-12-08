@@ -327,7 +327,7 @@ fn store(processes: Arc<dyn easyhub_core_api::domain::process::ProcessManager>, 
 }
 /// A temporary folder at its real path: the store keeps the real path of a checkout, and a test names it through its own.
 pub fn real_tempdir() -> tempfile::TempDir {
-    tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap()).unwrap()
+    tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &std::env::temp_dir()).unwrap()).unwrap()
 }
 pub fn rig() -> Rig {
     rig_over(|worktrees| worktrees)

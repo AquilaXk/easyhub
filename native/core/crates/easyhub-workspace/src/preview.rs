@@ -1,15 +1,10 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
-
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
 
 use base64::Engine;
+use easyhub_fsio::ReadProof;
 use serde_json::Value;
 use serde_json::json;
 
@@ -107,29 +102,29 @@ fn page_asset_type(root: &Path, file: &Path) -> Option<&'static str> {
 }
 
 /// `previewProjectFile`: what the file is for a preview, its size and time.
-pub fn preview_file(root: &Path, rel: &str) -> WsResult<Value> {
-    let absolute = project_entry_path(root, rel)?;
+pub fn preview_file<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<Value> {
+    let absolute = project_entry_path(lane, root, rel)?;
     let (kind, mime) = file_preview_type(&absolute).ok_or_else(|| WsError::plain(UNSUPPORTED))?;
-    let opened = open_authorized_ro(&absolute, root)?;
-    let meta = opened.file.metadata().at("fstat", &absolute)?;
+    let opened = open_authorized_ro(lane, &absolute, root)?;
+    let meta = opened.file.metadata(lane).at("fstat", &absolute)?;
     Ok(json!({ "kind": kind, "mime": mime, "mtimeMs": mtime_ms(&meta), "size": meta.len() }))
 }
 
 /// `readPreviewRange`: up to `length` bytes of the file from `offset`, base64, with the file's size and time.
-pub fn preview_range(root: &Path, rel: &str, offset: u64, length: u64) -> WsResult<Value> {
-    let absolute = project_entry_path(root, rel)?;
+pub fn preview_range<P: ReadProof>(lane: &P, root: &Path, rel: &str, offset: u64, length: u64) -> WsResult<Value> {
+    let absolute = project_entry_path(lane, root, rel)?;
     let mime = match file_preview_type(&absolute) {
         Some((_, mime)) => mime,
         None => page_asset_type(root, &absolute).ok_or_else(|| WsError::plain(UNSUPPORTED))?,
     };
-    let mut opened = open_authorized_ro(&absolute, root)?;
-    read_window(&mut opened.file, &absolute, mime, offset, length)
+    let mut opened = open_authorized_ro(lane, &absolute, root)?;
+    read_window(lane, &mut opened.file, &absolute, mime, offset, length)
 }
 
 /// The window of an opened (and authorized) file that [`preview_range`] answers; a visualize pane's read is the same answer
 /// (`visualize_pane::range`).
-pub(crate) fn read_window(file: &mut std::fs::File, absolute: &Path, mime: &str, offset: u64, length: u64) -> WsResult<Value> {
-    let meta = file.metadata().at("fstat", absolute)?;
+pub(crate) fn read_window<P: ReadProof>(lane: &P, file: &mut easyhub_fsio::File, absolute: &Path, mime: &str, offset: u64, length: u64) -> WsResult<Value> {
+    let meta = file.metadata(lane).at("fstat", absolute)?;
     let wanted = length.min(meta.len().saturating_sub(offset)) as usize;
     let mut bytes = vec![0u8; wanted];
     let mut filled = 0;

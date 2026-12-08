@@ -120,7 +120,7 @@ fn denied_hidden(segment: &str) -> WsError {
 /// `pageLocation`: the real root and the real page for `rel` under `root`. The page must be a visible HTML file that stays inside the
 /// root after links are resolved.
 pub fn page_location<P: ReadProof>(proof: &P, root: &Path, rel: &str) -> WsResult<(PathBuf, PathBuf)> {
-    let real_root = canonical(root)?;
+    let real_root = canonical(proof, root)?;
     let requested = resolve(&real_root.join(rel.replace('\\', "/")));
     if page_asset_type(&real_root, &requested, None).is_none() {
         if is_within(&real_root, &requested)
@@ -130,7 +130,7 @@ pub fn page_location<P: ReadProof>(proof: &P, root: &Path, rel: &str) -> WsResul
         }
         return Err(denied());
     }
-    let page = canonical(&requested)?;
+    let page = canonical(proof, &requested)?;
     let html = matches!(file_extension(&page).as_str(), "html" | "htm");
     if page_asset_type(&real_root, &page, None).is_none() {
         if is_within(&real_root, &page)
@@ -206,8 +206,8 @@ mod tests {
         easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join("sub/app.js"), "1").unwrap();
         easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join(".hidden.html"), "<p>").unwrap();
         let (real_root, page) = page_location(&easyhub_fsio::Unlaned, root, "sub\\index.html").unwrap();
-        assert_eq!(real_root, canonical(root).unwrap());
-        assert_eq!(page, canonical(&root.join("sub/index.html")).unwrap());
+        assert_eq!(real_root, canonical(&easyhub_fsio::Unlaned, root).unwrap());
+        assert_eq!(page, canonical(&easyhub_fsio::Unlaned, &root.join("sub/index.html")).unwrap());
         for rel in ["sub/app.js", "../x.html", "sub"] {
             let error = page_location(&easyhub_fsio::Unlaned, root, rel).unwrap_err();
             assert_eq!(error.reason.code(), DENIED_CODE, "{rel}");

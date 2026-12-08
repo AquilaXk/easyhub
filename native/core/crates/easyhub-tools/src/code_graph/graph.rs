@@ -364,7 +364,7 @@ impl WordTable {
 
 impl Origin {
     fn new(root: &Path, invalid: Option<Arc<Ledger>>) -> Arc<Self> {
-        let canonical_root = easyhub_workspace::pathguard::canonical(root).unwrap_or_else(|_| root.to_path_buf());
+        let canonical_root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, root).unwrap_or_else(|_| root.to_path_buf());
         Arc::new(Self {
             root: root.to_path_buf(),
             canonical_root,
@@ -1399,8 +1399,8 @@ fn open_source_raw(canonical_root: &Path, rel: &Path) -> Option<(easyhub_fsio::F
 
 fn source_here(file: &easyhub_fsio::File, path: &Path) -> bool {
     use easyhub_workspace::ident::{handle_path, is_current_regular_leaf, names_equal};
-    let file = file.as_std();
-    handle_path(file).is_ok_and(|p| names_equal(p.as_os_str(), path.as_os_str())) && is_current_regular_leaf(file, path)
+    handle_path(&easyhub_fsio::Unlaned, file).is_ok_and(|p| names_equal(p.as_os_str(), path.as_os_str()))
+        && is_current_regular_leaf(&easyhub_fsio::Unlaned, file, path)
 }
 
 impl Node {

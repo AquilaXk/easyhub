@@ -147,23 +147,23 @@ fn has_run(segments: &[String], run: &[&str]) -> bool {
 }
 
 /// `realOrSelf`: the canonical path, or the canonical parent with the missing tail put back.
-fn real_or_self(path: &Path) -> PathBuf {
-    if let Ok(real) = crate::pathguard::canonical(path) {
+fn real_or_self<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> PathBuf {
+    if let Ok(real) = crate::pathguard::canonical(lane, path) {
         return real;
     }
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if parent != path => real_or_self(parent).join(name),
+        (Some(parent), Some(name)) if parent != path => real_or_self(lane, parent).join(name),
         _ => path.to_path_buf(),
     }
 }
 
 /// `easyhubSensitiveScopes`: the `within` of [`matches_sensitive_path`] for these folders (home, data, extra), each as written and
 /// as its links resolve.
-pub fn scopes(folders: &[PathBuf]) -> Vec<Vec<String>> {
+pub fn scopes<P: easyhub_fsio::ReadProof>(lane: &P, folders: &[PathBuf]) -> Vec<Vec<String>> {
     let mut scopes = Vec::new();
     for folder in folders.iter().filter(|folder| !folder.as_os_str().is_empty()) {
         let written = crate::pathguard::resolve(folder);
-        let real = real_or_self(&written);
+        let real = real_or_self(lane, &written);
         scopes.push(segments_of(&written.to_string_lossy()));
         if real != written {
             scopes.push(segments_of(&real.to_string_lossy()));
@@ -173,7 +173,7 @@ pub fn scopes(folders: &[PathBuf]) -> Vec<Vec<String>> {
 }
 
 /// `isSensitiveLocalPath(path)`: the path as written, or what its links lead to, is a secret file.
-pub fn is_sensitive(path: &Path, scopes: &[Vec<String>]) -> bool {
+pub fn is_sensitive<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path, scopes: &[Vec<String>]) -> bool {
     let written = crate::pathguard::resolve(path);
-    matches_sensitive_path(&written.to_string_lossy(), scopes) || matches_sensitive_path(&real_or_self(&written).to_string_lossy(), scopes)
+    matches_sensitive_path(&written.to_string_lossy(), scopes) || matches_sensitive_path(&real_or_self(lane, &written).to_string_lossy(), scopes)
 }

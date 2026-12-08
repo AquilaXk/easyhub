@@ -100,7 +100,7 @@ fn alive(lease: &Lease) -> bool {
 }
 
 fn canonical_text(path: &Path) -> String {
-    canonical_through_existing(path).unwrap_or_else(|_| path.to_owned()).to_string_lossy().into_owned()
+    canonical_through_existing(&easyhub_fsio::Unlaned, path).unwrap_or_else(|_| path.to_owned()).to_string_lossy().into_owned()
 }
 
 fn overlaps(a: &str, b: &str) -> bool {

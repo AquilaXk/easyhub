@@ -426,10 +426,10 @@ impl BridgeFiles {
             held.watcher.clone()
         };
         let dir = self.dir.clone();
-        let job = self.io.submit(&CancellationToken::new(), move |_lane| {
+        let job = self.io.submit(&CancellationToken::new(), move |lane| {
             watcher.unwatch(WATCH_ID);
             std::iter::successors(Some(dir.as_path()), |dir| dir.parent())
-                .find(|dir| easyhub_workspace::pathguard::canonical(dir).is_ok_and(|real| watcher.watch(WATCH_ID, &real, false).is_ok()))
+                .find(|dir| easyhub_workspace::pathguard::canonical(lane, dir).is_ok_and(|real| watcher.watch(WATCH_ID, &real, false).is_ok()))
                 .map(Path::to_path_buf)
         });
         let Ok(job) = job else { return };

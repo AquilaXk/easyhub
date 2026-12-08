@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn unreported_writes_are_the_edited_files_the_report_does_not_name() {
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let (named, unnamed) = (root.join("named.txt"), root.join("unnamed.txt"));
         let (a, b) = (named.clone(), unnamed.clone());
         on_lane(move |lane| {
@@ -509,20 +509,23 @@ mod tests {
     #[test]
     fn session_roots_are_real_distinct_non_root_folders() {
         let dir = tempfile::tempdir().unwrap();
-        let real = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let real = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let inner = real.join("inner");
         let made = inner.clone();
         on_lane(move |lane| easyhub_statefile::create_private_dir_all(lane, &made).unwrap());
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let roots = session_roots(&[
-            String::new(),
-            "  ".into(),
-            text(&real),
-            text(&real.join("inner").join("..")),
-            text(&inner),
-            text(&real.join("missing")),
-            text(real.ancestors().last().unwrap()),
-        ]);
+        let roots = session_roots(
+            &easyhub_fsio::Unlaned,
+            &[
+                String::new(),
+                "  ".into(),
+                text(&real),
+                text(&real.join("inner").join("..")),
+                text(&inner),
+                text(&real.join("missing")),
+                text(real.ancestors().last().unwrap()),
+            ],
+        );
         assert_eq!(roots, [real, inner]);
     }
 }
@@ -542,14 +545,14 @@ fn base_dir(cwd: &str) -> PathBuf {
 /// `sessionRoots(session)`: the session's folders (its cwd, project and worktree, as the caller
 /// lists them), each resolved to its real path; an empty, missing or filesystem-root one is left
 /// out, and a folder listed twice counts once. Reads the file system: run it in a lane job.
-pub fn session_roots(candidates: &[String]) -> Vec<PathBuf> {
+pub fn session_roots<P: easyhub_fsio::ReadProof>(lane: &P, candidates: &[String]) -> Vec<PathBuf> {
     let base = base_dir("");
     let mut roots: Vec<PathBuf> = Vec::new();
     for candidate in candidates {
         if js_trim(candidate).is_empty() {
             continue;
         }
-        let Ok(real) = easyhub_workspace::pathguard::canonical(&resolve(&base, candidate)) else { continue };
+        let Ok(real) = easyhub_workspace::pathguard::canonical(lane, &resolve(&base, candidate)) else { continue };
         if real.parent().is_none() {
             continue;
         }
@@ -605,11 +608,11 @@ fn read_contained<L: IoLane>(lane: &InLane<L>, raw: &str, options: &Options) -> 
         return Err(format!("attachment \"{value}\" is not a file"));
     }
     let opened = identity(&info);
-    let real = easyhub_workspace::pathguard::canonical(&absolute).map_err(|_| missing())?;
+    let real = easyhub_workspace::pathguard::canonical(lane, &absolute).map_err(|_| missing())?;
     if !options.roots.iter().any(|root| within(root, &real)) {
         return Err(format!("attachment \"{value}\" is outside this session's folders"));
     }
-    if sensitive::is_sensitive(&absolute, &options.scopes) || sensitive::is_sensitive(&real, &options.scopes) {
+    if sensitive::is_sensitive(lane, &absolute, &options.scopes) || sensitive::is_sensitive(lane, &real, &options.scopes) {
         return Err(format!("attachment \"{value}\" can hold credentials or secrets and is never attached"));
     }
     if !same_path_and_handle(lane, &real, &opened) {

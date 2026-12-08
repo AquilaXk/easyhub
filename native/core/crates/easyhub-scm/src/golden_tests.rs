@@ -94,7 +94,7 @@ pub(crate) fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
 
 /// A temporary folder at its real path: the stores and the registry keep the real path of a folder, and a test names it through its own.
 pub(crate) fn real_tempdir() -> tempfile::TempDir {
-    tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap()).unwrap()
+    tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &std::env::temp_dir()).unwrap()).unwrap()
 }
 
 fn copy_fixture_from(template: &std::path::Path) -> (tempfile::TempDir, std::path::PathBuf, String) {

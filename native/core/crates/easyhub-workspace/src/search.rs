@@ -385,7 +385,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         for d in ["a", "b", "c", "d"] {
             std::fs::create_dir_all(root.join(d).join("deep")).unwrap();
             for i in 0..5 {
@@ -428,7 +428,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         for d in ["a", "b", "c", "d"] {
             std::fs::create_dir_all(root.join(d).join("deep")).unwrap();
             for i in 0..5 {
@@ -468,7 +468,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::write(root.join("a\u{fffd}.txt"), "").unwrap();
         let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
         let sessions = SearchSessions::new(lanes, feeds, Arc::new(FolderWatcher::new(Arc::new(Null)).unwrap()));
@@ -494,7 +494,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::write(root.join("before.txt"), "").unwrap();
         let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
         let sessions = SearchSessions::new(lanes, feeds, Arc::new(FolderWatcher::without_backend(Arc::new(Null))));
@@ -587,7 +587,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "").unwrap();
         std::fs::write(root.join("readme.md"), "").unwrap();
@@ -658,7 +658,7 @@ mod tests {
 
         // A consumer starting a new search on a different root frees the superseded root's index.
         let other_dir = tempfile::tempdir().unwrap();
-        let other_root = crate::pathguard::canonical(other_dir.path()).unwrap();
+        let other_root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, other_dir.path()).unwrap();
         std::fs::write(other_root.join("other.txt"), "").unwrap();
         let mut first_cfg = config.clone();
         first_cfg.consumer = Some("picker".into());
@@ -680,7 +680,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::write(root.join("before.txt"), "").unwrap();
         let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
         let sessions = SearchSessions::new(lanes, feeds, Arc::new(FolderWatcher::new(Arc::new(Null)).unwrap()));
@@ -717,7 +717,7 @@ mod tests {
         let lanes =
             Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::write(root.join("alpha.txt"), "").unwrap();
         let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
         let sessions = SearchSessions::new(lanes, feeds, Arc::new(FolderWatcher::new(Arc::new(Null)).unwrap()));

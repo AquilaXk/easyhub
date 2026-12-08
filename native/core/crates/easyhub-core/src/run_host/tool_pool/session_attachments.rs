@@ -63,7 +63,7 @@ impl HandoffAttachments {
         let found = self
             .lane
             .submit(&CancellationToken::new(), move |lane| {
-                let roots = session_roots(&candidates);
+                let roots = session_roots(lane, &candidates);
                 let allowed_note = if roots.is_empty() {
                     String::new()
                 } else {
@@ -131,7 +131,7 @@ mod tests {
     /// A project folder with two files and a folder beside it, written on the lane; the paths are the real ones.
     async fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let base = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let base = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let (root, other) = (base.join("proj"), base.join("other"));
         let (a, b) = (root.clone(), other.clone());
         let lane = easyhub_rt::testing::tokens().durability_io;

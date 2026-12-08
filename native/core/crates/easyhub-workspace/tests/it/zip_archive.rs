@@ -112,7 +112,7 @@ async fn archive_of(root: &Path, git: &dyn TrackedFiles) -> (Vec<Entry>, u64) {
 #[tokio::test(flavor = "multi_thread")]
 async fn outside_a_repository_generated_folders_are_left_out_and_every_other_file_is_stored_exactly() {
     let dir = tempfile::tempdir().unwrap();
-    let root = canonical(dir.path()).unwrap();
+    let root = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     let repetitive = "abc".repeat(1000);
     put(&root, "b.txt", repetitive.as_bytes());
     put(&root, "a/inner.txt", "héllo wörld".as_bytes());
@@ -142,7 +142,7 @@ async fn outside_a_repository_generated_folders_are_left_out_and_every_other_fil
 #[tokio::test(flavor = "multi_thread")]
 async fn inside_a_repository_the_repositorys_list_is_the_archive_and_its_ignored_count_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let root = canonical(dir.path()).unwrap();
+    let root = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     put(&root, "tracked.txt", b"t");
     put(&root, "sub/also.txt", b"a");
     put(&root, "dist/built.js", b"b");
@@ -156,7 +156,7 @@ async fn inside_a_repository_the_repositorys_list_is_the_archive_and_its_ignored
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_past_the_file_or_byte_cap_is_too_large_to_zip() {
     let dir = tempfile::tempdir().unwrap();
-    let root = canonical(dir.path()).unwrap();
+    let root = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     put(&root, "a.txt", b"12345");
     put(&root, "b.txt", b"12345");
     let by_files = scan_folder(&NoRepository, lanes(), &CancellationToken::new(), &root, 1 << 20, 1, None).await.unwrap_err();

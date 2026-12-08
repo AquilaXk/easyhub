@@ -154,18 +154,18 @@ fn an_interrupted_save_of_the_old_app_is_found_by_the_core_after_the_move() {
     use easyhub_workspace::recovery::PreparedFile;
     use easyhub_workspace::recovery::RecoveryStore;
     let project = TempDir::new().unwrap();
-    let root = easyhub_workspace::pathguard::canonical(project.path()).unwrap();
-    let scratch = tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap()).unwrap();
+    let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, project.path()).unwrap();
+    let scratch = tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &std::env::temp_dir()).unwrap()).unwrap();
     let old = RecoveryStore::new(scratch.path().join("editor-recovery"));
     let file = PreparedFile {
         rel_path: "a.txt".to_owned(),
         destination: root.join("a.txt"),
-        parent: easyhub_workspace::recovery::identity_of(&root).unwrap(),
+        parent: easyhub_workspace::recovery::identity_of(&easyhub_fsio::Unlaned, &root).unwrap(),
         mode: 0o644,
         before: b"before".to_vec(),
         after: b"after".to_vec(),
     };
-    let journal = old.begin(&root, vec![file]).unwrap();
+    let journal = old.begin(&easyhub_fsio::Unlaned, &root, vec![file]).unwrap();
     // The app that began it is gone: its journal carries the plain id.
     let store_dir = old.store_path(&root);
     let plain = store_dir.join(&journal.id);
@@ -179,8 +179,8 @@ fn an_interrupted_save_of_the_old_app_is_found_by_the_core_after_the_move() {
     let report = run.migrate_all();
     assert!(report.quarantined.is_empty(), "{:?}", report.quarantined);
     // The store refuses a folder reached through a link or a short name, as the system temp folder may be.
-    let data = easyhub_workspace::pathguard::canonical(run.data.path()).unwrap();
-    let found = RecoveryStore::new(data.join(easyhub_workspace::recovery::JOURNALS_DIR)).list(&root).unwrap();
+    let data = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, run.data.path()).unwrap();
+    let found = RecoveryStore::new(data.join(easyhub_workspace::recovery::JOURNALS_DIR)).list(&easyhub_fsio::Unlaned, &root).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, journal.id);
     assert_eq!(serde_json::to_value(&found[0]).unwrap()["phase"], "interrupted");

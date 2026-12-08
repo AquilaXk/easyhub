@@ -100,8 +100,9 @@ impl TrustedRootCleanup {
     ) -> Result<Self, String> {
         let store = data_dir.join(easyhub_scm::worktree::registry::STORE_DIR);
         let named = easyhub_scm::locks::path_key(&store);
-        let real =
-            easyhub_workspace::lanes::run(lane, cancel, move || easyhub_workspace::pathguard::resolved(&store)).await.map_err(|error| error.to_string())?;
+        let real = easyhub_workspace::lanes::run_in(lane, cancel, move |lane| easyhub_workspace::pathguard::resolved(lane, &store))
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(Self { registry, store: named, real_store: easyhub_scm::locks::path_key(&real) })
     }
 
@@ -214,7 +215,7 @@ mod tests {
         }
         let mut listed: Vec<String> = registry.list().await.expect("list").into_iter().map(|row| easyhub_scm::locks::path_key(Path::new(&row.path))).collect();
         listed.sort();
-        let real_kept = easyhub_workspace::pathguard::canonical(&kept).unwrap();
+        let real_kept = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &kept).unwrap();
         let mut expected = vec![easyhub_scm::locks::path_key(&real_kept), easyhub_scm::locks::path_key(&real_kept.join("app"))];
         expected.sort();
         assert_eq!(listed, expected, "the kept project's two rows stay, under their real paths");

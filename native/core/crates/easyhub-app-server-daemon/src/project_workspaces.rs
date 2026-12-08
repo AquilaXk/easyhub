@@ -16,7 +16,6 @@ use easyhub_mcp::skills_service::ProjectWorkspaces;
 use easyhub_rt::CancellationToken;
 use easyhub_scm::locks::path_key;
 use easyhub_scm::repo::in_lane;
-use easyhub_scm::repo::on_lane;
 use easyhub_scm::worktree::manager::Worktrees;
 
 /// `key` is `base` or below it (keys are separator-normalised, case-folded on Windows).
@@ -60,14 +59,14 @@ const RECOVERY_STATES: [&str; 3] = ["ready", "deleting", "recovery"];
 /// The folder `requested` names inside the checkout `entry_path` (Node's `projectRecoveryDirectory` worktree branch, after the
 /// registry lookup): spelled from the checkout's real parent (the checkout itself is not resolved, it may be a replacement link),
 /// then its real path if that stays in the checkout. A lane job.
-fn recovery_folder(entry_path: &Path, requested: &Path) -> Option<PathBuf> {
+fn recovery_folder<P: easyhub_fsio::ReadProof>(lane: &P, entry_path: &Path, requested: &Path) -> Option<PathBuf> {
     use easyhub_workspace::pathguard::{canonical, canonical_path, is_within, resolve};
-    let stable = canonical_path(entry_path.parent()?).join(entry_path.file_name()?);
+    let stable = canonical_path(lane, entry_path.parent()?).join(entry_path.file_name()?);
     let lexical_within = |base: &Path| is_within(&resolve(base), requested);
     let spelling = [resolve(entry_path), stable.clone()].into_iter().find(|base| lexical_within(base))?;
     // `relative(spelling, requested)`: the components of `requested` past the checkout (compared case-folded on Windows).
     let target = stable.join(requested.components().skip(spelling.components().count()).collect::<PathBuf>());
-    match canonical(&target) {
+    match canonical(lane, &target) {
         Ok(real) => Some(if is_within(&stable, &real) { real } else { target }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(target),
         Err(_) => None,
@@ -89,8 +88,8 @@ impl easyhub_workspace::service::ManagedProjects for SessionProjectWorkspaces {
         let probe = requested.clone();
         let entry = in_lane(self.worktrees.scm().lane, &CancellationToken::new(), move |lane| {
             use easyhub_workspace::pathguard::{canonical_path, is_within};
-            let wanted = canonical_path(&probe);
-            registry.read(lane).ok().and_then(|records| records.into_values().find(|record| is_within(&canonical_path(Path::new(&record.path)), &wanted)))
+            let wanted = canonical_path(lane, &probe);
+            registry.read(lane).ok().and_then(|records| records.into_values().find(|record| is_within(&canonical_path(lane, Path::new(&record.path)), &wanted)))
         })
         .await
         .ok()??;
@@ -99,7 +98,7 @@ impl easyhub_workspace::service::ManagedProjects for SessionProjectWorkspaces {
         }
         self.projects.registered(&entry.project_path).await.ok()?;
         let entry_path = PathBuf::from(&entry.path);
-        on_lane(self.worktrees.scm().lane, &CancellationToken::new(), move || recovery_folder(&entry_path, &requested)).await.ok()?
+        in_lane(self.worktrees.scm().lane, &CancellationToken::new(), move |lane| recovery_folder(lane, &entry_path, &requested)).await.ok()?
     }
 
     async fn recovery_store(

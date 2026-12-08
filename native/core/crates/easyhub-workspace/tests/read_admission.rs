@@ -30,7 +30,7 @@ fn a_read_waits_its_turn_on_a_lane_that_holds_its_far_bound() {
     let lane = tokens.interactive_io;
     let never = CancellationToken::new();
     let dir = tempfile::tempdir().unwrap();
-    let file = canonical(dir.path()).unwrap().join("a.txt");
+    let file = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap().join("a.txt");
     std::fs::write(&file, "x").unwrap();
     let file = AbsPath::new(file).unwrap();
 

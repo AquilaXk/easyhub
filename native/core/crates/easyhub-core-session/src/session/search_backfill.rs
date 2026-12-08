@@ -127,7 +127,7 @@ impl StoredSessions for StoredSearchSessions {
         let version = self
             .lanes
             .io
-            .submit_wait(&CancellationToken::new(), move |_| easyhub_workspace::ident::stat_version(&first))
+            .submit_wait(&CancellationToken::new(), move |lane| easyhub_workspace::ident::stat_version(lane, &first))
             .await
             .map_err(|e| failed("schedule session stamp", e))?
             .await

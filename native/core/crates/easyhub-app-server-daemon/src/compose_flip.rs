@@ -4720,15 +4720,20 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         worktrees.clone(),
         worktree_stop.clone(),
     ));
+    let sensitive_scopes = {
+        let folders = [home.clone(), easyhub_home.clone(), b.data_dir.clone()];
+        easyhub_workspace::lanes::run_in(b.tokens.interactive_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+            easyhub_services::task_reports::collect::sensitive_scopes(lane, &folders)
+        })
+        .await
+        .map_err(|error| ComposeError::Config(error.to_string()))?
+    };
     let session_turns = Arc::new(
         easyhub_core_session::session::agent_registry::flow::SessionTurns::new(directory.clone(), runtime_release)
             .with_shells(b.shell_control.clone())
             .with_admission(agent_registry.clone())
             .with_mcp(mcp.glue.clone())
-            .with_files(
-                b.tokens.durability_io,
-                easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
-            ),
+            .with_files(b.tokens.durability_io, sensitive_scopes.clone()),
     ); // flip-agent-worlds-8: without it a turn is not admission-checked (agent-turns.mjs:96,108,116)
     let session_close =
         Arc::new(easyhub_core_session::session::close::SessionClose::new(directory.clone(), registry.clone(), owned_shells.clone(), read_state.clone()));
@@ -5247,7 +5252,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 directory.clone(),
                 b.tokens.durability_io,
                 b.data_dir.clone(),
-                easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+                sensitive_scopes.clone(),
                 documents.clone(),
                 room_log.clone(),
             )),
@@ -5756,7 +5761,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 completions: session_completions.clone(),
                 lane: b.tokens.durability_io,
                 data_dir: b.data_dir.clone(),
-                scopes: easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+                scopes: sensitive_scopes.clone(),
             }),
             Arc::new(easyhub_core::run_host::task_report_store::DaemonReportAgents {
                 directory: directory.clone(),
@@ -5781,7 +5786,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 messages: directory.clone(),
                 lane: b.tokens.durability_io,
                 data_dir: b.data_dir.clone(),
-                scopes: easyhub_services::task_reports::collect::sensitive_scopes(&[home.clone(), easyhub_home.clone(), b.data_dir.clone()]),
+                scopes: sensitive_scopes.clone(),
             }))
             .map_err(ComposeError::AlreadyBound)?;
         let (records, turns) = (agent_registry.clone(), directory.clone());

@@ -467,7 +467,7 @@ impl<P: WriteProof> MediaStoreLane<'_, P> {
 
     /// `indexSignature`: only an absent file is missing; any other failure to look propagates.
     fn index_signature(&self) -> Result<IndexSignature, MediaError> {
-        match easyhub_workspace::ident::stat_version(&self.index_path()) {
+        match easyhub_workspace::ident::stat_version(self.lane, &self.index_path()) {
             Ok(version) => Ok(IndexSignature::File {
                 mtime_ms: easyhub_workspace::ident::ms_from_ns(version.mtime_ns),
                 ctime_ms: easyhub_workspace::ident::ms_from_ns(version.ctime_ns),
@@ -1183,7 +1183,7 @@ mod tests {
         let a = save(&s, "image");
         assert_eq!(s.list_assets(None, None, None, "").unwrap()["assets"][0]["prompt"], "p");
         let path = s.index_path();
-        let before = easyhub_workspace::ident::stat_version(&path).unwrap();
+        let before = easyhub_workspace::ident::stat_version(&easyhub_fsio::Unlaned, &path).unwrap();
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
         let edited = String::from_utf8(fs::read(&path).unwrap()).unwrap().replace("\"prompt\":\"p\"", "\"prompt\":\"q\"");
         // File times tick (every 15.6 ms on an idle Windows clock, which a fast disk rewrites the file
@@ -1193,7 +1193,7 @@ mod tests {
         let moved = loop {
             fs::write(&path, &edited).unwrap();
             fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
-            let after = easyhub_workspace::ident::stat_version(&path).unwrap();
+            let after = easyhub_workspace::ident::stat_version(&easyhub_fsio::Unlaned, &path).unwrap();
             assert_eq!((after.size, after.mtime_ns), (before.size, before.mtime_ns), "same size, mtime restored");
             if after.ctime_ns != before.ctime_ns {
                 break true;

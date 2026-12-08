@@ -42,12 +42,12 @@ pub(super) fn lock_directory() -> PathBuf {
 
 /// Node `canonicalLockTarget`: the deepest existing component (the target itself when present, so
 /// a leaf symlink shares its referent's lock) resolved, the components not created yet as given.
-pub(super) fn canonical_lock_target(path: &Path) -> PathBuf {
+pub(super) fn canonical_lock_target<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> PathBuf {
     let resolved = lexical(path);
     let mut tail: Vec<OsString> = Vec::new();
     let mut dir = resolved.clone();
     loop {
-        if let Ok(real) = canonical(&dir) {
+        if let Ok(real) = canonical(lane, &dir) {
             return tail.iter().rev().fold(real, |acc, part| acc.join(part));
         }
         let (Some(parent), Some(name)) = (dir.parent().map(Path::to_path_buf), dir.file_name().map(OsString::from)) else {
@@ -58,8 +58,8 @@ pub(super) fn canonical_lock_target(path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn lock_file_for(dir: &Path, target: &Path) -> PathBuf {
-    let real = canonical_lock_target(target).to_string_lossy().into_owned();
+pub(super) fn lock_file_for<P: easyhub_fsio::ReadProof>(lane: &P, dir: &Path, target: &Path) -> PathBuf {
+    let real = canonical_lock_target(lane, target).to_string_lossy().into_owned();
     let key = if cfg!(windows) { real.to_lowercase() } else { real };
     let hash: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     dir.join(format!("{hash}.easyhub-lock"))
@@ -248,7 +248,7 @@ pub(super) async fn lock_in(ctx: &ToolContext, dir: &Path, paths: &[&Path], time
     let mut guard = Advisory { held: Vec::new() };
     for (_, target) in ordered {
         let (root, owned) = (dir.to_path_buf(), target.to_path_buf());
-        let prepared = on_lane(ctx, move |lane| ensure_private_dir(lane, &root).map(|()| lock_file_for(&root, &owned))).await?;
+        let prepared = on_lane(ctx, move |lane| ensure_private_dir(lane, &root).map(|()| lock_file_for(lane, &root, &owned))).await?;
         let lock_file = prepared.map_err(|e| failure(&e, "mkdir", dir))?;
         if guard.held.iter().any(|(file, _)| *file == lock_file) {
             continue;

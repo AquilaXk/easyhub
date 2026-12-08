@@ -9,10 +9,9 @@
 //! never returns (a file on a dead mount, in uninterruptible sleep) cannot be ended from outside and is given up
 //! instead (localfs `Producers::give_up`).
 //!
-//! Only `std` and `libc`: the module compiles on its own for a Unix target (`rustc --crate-type lib`), which is how it
-//! is compiled from a Windows machine.
+//! Dedicated search producer threads run outside the pooled lane executors, so the `easyhub_fsio`
+//! calls here use [`easyhub_fsio::Unlaned`].
 
-use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -23,6 +22,9 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use easyhub_fsio::File;
+use easyhub_fsio::Unlaned;
 
 /// A reading thread's cancel: a pipe whose reading end becomes readable once [`Cancel::fire`] wrote to it, and stays
 /// so (the byte is never read back), so a cancel that comes before the wait it ends is not lost.
@@ -118,7 +120,7 @@ pub fn open(path: &Path, cancel: Option<Arc<Cancel>>) -> io::Result<Opened> {
     };
     // SAFETY: `fd` was just opened and nothing else owns it.
     let file = unsafe { File::from_raw_fd(fd) };
-    let kind = file.metadata()?.file_type();
+    let kind = file.metadata(&Unlaned)?.file_type();
     let pollable = kind.is_fifo() || kind.is_socket() || kind.is_char_device();
     let opened = Opened {
         file,
@@ -315,7 +317,7 @@ impl MountTable {
 
 #[cfg(target_os = "linux")]
 fn mounts() -> Option<Vec<(PathBuf, String)>> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let table = easyhub_fsio::read_to_string(&Unlaned, "/proc/self/mountinfo").ok()?;
     // `id parent major:minor root mount-point …`.
     Some(
         table
@@ -381,7 +383,7 @@ pub struct Told {
 /// `root` resolved as the filesystem resolves it (`realpath`, which reads on the volumes it passes), told by the mount
 /// table `table` ([`mount_table`]).
 pub fn tell(root: &Path, table: Option<Vec<(PathBuf, String)>>) -> io::Result<Told> {
-    let canonical = std::fs::canonicalize(root)?;
+    let canonical = easyhub_fsio::canonicalize(&Unlaned, root)?;
     let table = table.map(|mounts| MountTable { mounts });
     let volume = table.as_ref().map(|table| table.volume_of(&canonical)).unwrap_or_default();
     let mounts = table.map(|table| {

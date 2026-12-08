@@ -65,7 +65,7 @@ fn validated_path(value: &str) -> WsResult<String> {
 /// not one: `Dirent.isDirectory()`).
 fn directory_names<P: easyhub_fsio::ReadProof>(proof: &P, raw: &str, include_hidden: bool) -> WsResult<(String, Vec<String>)> {
     let given = validated_path(raw)?;
-    let canonical_dir = canonical(Path::new(&given)).at("realpath", Path::new(&given))?;
+    let canonical_dir = canonical(proof, Path::new(&given)).at("realpath", Path::new(&given))?;
     if !easyhub_fsio::metadata(proof, &canonical_dir).at("stat", &canonical_dir)?.is_dir() {
         return Err(WsError::plain("path is not a directory."));
     }

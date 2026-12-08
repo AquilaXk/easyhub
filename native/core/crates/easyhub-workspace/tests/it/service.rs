@@ -55,7 +55,7 @@ fn env_with(turn_review: Option<Arc<dyn easyhub_core_api::turn_review::TurnRevie
 fn env_on(turn_review: Option<Arc<dyn easyhub_core_api::turn_review::TurnReviewApi>>, backup_clock: fn() -> i64) -> Env {
     let tokens = easyhub_rt::testing::tokens();
     let dir = tempfile::tempdir().unwrap();
-    let base = canonical(dir.path()).unwrap();
+    let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     let root = base.join("project");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("a.txt"), "one\n").unwrap();
@@ -723,11 +723,12 @@ async fn interrupted_batch_is_listed_inspected_and_restored_to_the_pre_image() {
     let file = env.root.join("a.txt");
     let journal = store
         .begin(
+            &easyhub_fsio::Unlaned,
             &env.root,
             vec![PreparedFile {
                 rel_path: "a.txt".into(),
-                destination: canonical(&file).unwrap(),
-                parent: easyhub_workspace::recovery::identity_of(&env.root).unwrap(),
+                destination: canonical(&easyhub_fsio::Unlaned, &file).unwrap(),
+                parent: easyhub_workspace::recovery::identity_of(&easyhub_fsio::Unlaned, &env.root).unwrap(),
                 mode: 0,
                 before: b"one\n".to_vec(),
                 after: b"two\n".to_vec(),
@@ -735,15 +736,15 @@ async fn interrupted_batch_is_listed_inspected_and_restored_to_the_pre_image() {
         )
         .unwrap();
     std::fs::write(&file, "two\n").unwrap(); // the write that was in flight when the core died
-    store.release(&journal.directory).unwrap();
+    store.release(&easyhub_fsio::Unlaned, &journal.directory).unwrap();
     drop(store);
 
     let restarted = RecoveryStore::new(base);
-    let listed = restarted.list(&env.root).unwrap();
+    let listed = restarted.list(&easyhub_fsio::Unlaned, &env.root).unwrap();
     assert_eq!(serde_json::to_value(&listed[0]).unwrap()["phase"], "interrupted");
-    let detail = restarted.execute(&env.root, Action::Inspect { id: listed[0].id.clone() }).unwrap().detail.unwrap();
+    let detail = restarted.execute(&easyhub_fsio::Unlaned, &env.root, Action::Inspect { id: listed[0].id.clone() }).unwrap().detail.unwrap();
     assert_eq!(serde_json::to_value(&detail.files[0]).unwrap()["status"], "written");
-    restarted.execute(&env.root, Action::Restore { id: listed[0].id.clone(), revision: detail.revision }).unwrap();
+    restarted.execute(&easyhub_fsio::Unlaned, &env.root, Action::Restore { id: listed[0].id.clone(), revision: detail.revision }).unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
 }
 
@@ -906,7 +907,7 @@ impl easyhub_workspace::transfer::TransferSource for FixedSource {
     async fn open(&self, _: &Value, _: &CancellationToken) -> Result<easyhub_workspace::transfer::SourceFile, easyhub_workspace::error::WsError> {
         std::fs::write(&self.0, b"exported").unwrap();
         Ok(easyhub_workspace::transfer::SourceFile {
-            file: std::fs::File::open(&self.0).unwrap(),
+            file: easyhub_fsio::File::open(&easyhub_fsio::Unlaned, &self.0).unwrap(),
             name: "session.md".into(),
             mime_type: "text/markdown".into(),
             cleanup: None,
@@ -1113,11 +1114,12 @@ async fn a_recovery_restore_names_no_file_and_listing_or_inspecting_tells_no_one
     let file = env.root.join("a.txt");
     let journal = store
         .begin(
+            &easyhub_fsio::Unlaned,
             &env.root,
             vec![PreparedFile {
                 rel_path: "a.txt".into(),
-                destination: canonical(&file).unwrap(),
-                parent: easyhub_workspace::recovery::identity_of(&env.root).unwrap(),
+                destination: canonical(&easyhub_fsio::Unlaned, &file).unwrap(),
+                parent: easyhub_workspace::recovery::identity_of(&easyhub_fsio::Unlaned, &env.root).unwrap(),
                 mode: 0,
                 before: b"one\n".to_vec(),
                 after: b"two\n".to_vec(),
@@ -1125,7 +1127,7 @@ async fn a_recovery_restore_names_no_file_and_listing_or_inspecting_tells_no_one
         )
         .unwrap();
     std::fs::write(&file, "two\n").unwrap();
-    store.release(&journal.directory).unwrap();
+    store.release(&easyhub_fsio::Unlaned, &journal.directory).unwrap();
 
     let listed = call(&env, "projectFs/recovery", json!({ "root": root, "action": "list" })).await.unwrap();
     let id = listed["records"][0]["id"].as_str().unwrap_or_else(|| panic!("{listed}")).to_owned();
@@ -1184,7 +1186,7 @@ async fn project_create_and_touch_leave_the_project_id_marker() {
             if phase == "create" {
                 call(&env, "project/create", json!({ "path": path })).await.unwrap();
             } else {
-                let real = canonical(std::path::Path::new(&path)).unwrap().to_string_lossy().into_owned();
+                let real = canonical(&easyhub_fsio::Unlaned, std::path::Path::new(&path)).unwrap().to_string_lossy().into_owned();
                 let row = easyhub_store::state::ProjectRow { path: real, alias: None, hidden: false, hidden_rank: None, last_used_at: None, name: None };
                 env.state.write(move |tx| tx.put_project(&row)).await.unwrap();
                 call(&env, "project/touch", json!({ "path": path })).await.unwrap();
@@ -1205,7 +1207,7 @@ fn registry() -> (Env, PathBuf) {
 }
 
 fn registry_path(base: &Path, name: &str) -> String {
-    canonical(&base.join(name)).unwrap().to_string_lossy().into_owned()
+    canonical(&easyhub_fsio::Unlaned, &base.join(name)).unwrap().to_string_lossy().into_owned()
 }
 
 async fn registered_names(env: &Env, base: &Path) -> Vec<String> {

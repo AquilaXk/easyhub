@@ -264,7 +264,7 @@ impl ProjectFolders for WorkspaceFolders {
     async fn canonical_directory(&self, path: &str) -> Result<String, String> {
         let path = std::path::PathBuf::from(path);
         let job = move |lane: &easyhub_rt::InLane<easyhub_rt::InteractiveIo>| {
-            let real = easyhub_workspace::pathguard::canonical(&path).map_err(|error| error.to_string())?;
+            let real = easyhub_workspace::pathguard::canonical(lane, &path).map_err(|error| error.to_string())?;
             match easyhub_statefile::metadata(lane, &real) {
                 Ok(meta) if meta.is_dir() => Ok(text_of(&real)),
                 Ok(_) => Err("Session workspace is not a directory.".to_owned()),

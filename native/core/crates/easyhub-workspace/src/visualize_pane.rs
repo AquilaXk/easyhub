@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! A paired phone's reads of a visualize pane's files (Node `remote-visualize.ts`: `servedFile`, `visualizePaneFile`,
 //! `visualizePaneRange`). Main hands the core each tab's panes with their resolved files (`easyhub_exthost::VisualizePanes`); a
 //! phone only ever names a tab, a pane and a path relative to a pane's root. Containment is re-resolved on every call (a folder
@@ -11,6 +6,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
@@ -64,10 +61,10 @@ struct Served {
 /// `servedFile`: the file a read of `rel` may serve for the tab, or the refusal. A tab's own file panes are always servable, an
 /// HTML pane also serves the page assets the local page server would (hidden folders refused below the page's own folder chain),
 /// and nothing else is part of the tab. Inline panes have no file, so never a page whose folder could serve project assets.
-fn served(scope: &PaneScope, rel: &str) -> WsResult<Served> {
-    let root = canonical(&scope.root)?;
+fn served<P: ReadProof>(lane: &P, scope: &PaneScope, rel: &str) -> WsResult<Served> {
+    let root = canonical(lane, &scope.root)?;
     let rel = rel.replace('\\', "/");
-    let absolute = project_entry_path(&root, &rel)?;
+    let absolute = project_entry_path(lane, &root, &rel)?;
     let roots = [comparable(&scope.root), comparable(&root)];
     let group: Vec<&TabPane> = scope.panes.iter().filter(|pane| !pane.inline && roots.contains(&comparable(&pane.root))).collect();
     let own = group.iter().find(|pane| comparable(&resolve(&pane.path)) == comparable(&absolute));
@@ -121,7 +118,8 @@ impl Drop for PrivateCopy {
             if let Some(map) = held.as_mut() {
                 map.remove(&self.dir);
             }
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // Drop cannot await a lane job; remove the process-private temp folder synchronously.
+            let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &self.dir);
         }
     }
 }
@@ -129,28 +127,28 @@ impl Drop for PrivateCopy {
 /// Copies `rel` (within `root`) to a [`PrivateCopy`], keeping its name (the format is told by the extension) and its modification
 /// time. The folder is named after the content, the time and the name, so a conversion cache keyed by path and time keeps hitting
 /// and a folder belongs to exactly one copy.
-pub fn private_copy(root: &Path, rel: &str) -> WsResult<PrivateCopy> {
-    let root = canonical(root)?;
-    let absolute = project_entry_path(&root, &rel.replace('\\', "/"))?;
-    let mut opened = open_authorized_ro(&absolute, &root)?;
-    let meta = opened.file.metadata().at("fstat", &absolute)?;
+pub fn private_copy<P: WriteProof>(lane: &P, root: &Path, rel: &str) -> WsResult<PrivateCopy> {
+    let root = canonical(lane, root)?;
+    let absolute = project_entry_path(lane, &root, &rel.replace('\\', "/"))?;
+    let mut opened = open_authorized_ro(lane, &absolute, &root)?;
+    let meta = opened.file.metadata(lane).at("fstat", &absolute)?;
     if meta.len() > COPY_MAX_BYTES {
         return Err(WsError::plain("This file is too large to preview remotely."));
     }
     let name = absolute.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or_else(|| WsError::plain(NOT_IN_TAB))?;
     let base = COPIES_ROOT.get_or_init(|| std::env::temp_dir().join(format!("easyhub-authorized-copies-{}", uuid::Uuid::new_v4()))).clone();
-    std::fs::create_dir_all(&base).at("mkdir", &base)?;
+    easyhub_fsio::create_dir_all(lane, &base).at("mkdir", &base)?;
     let staging = base.join(format!("{}.part", uuid::Uuid::new_v4()));
-    let mut hash = stream_to_staging(&mut opened.file, &absolute, &staging, &meta)?;
+    let mut hash = stream_to_staging(lane, &mut opened.file, &absolute, &staging, &meta)?;
     let mtime = mtime_ms(&meta);
     hash.update(format!("\0{mtime}\0{name}").as_bytes());
     let key: String = hex(&hash.finalize()).chars().take(32).collect();
-    publish_copy(&staging, base.join(key), name)
+    publish_copy(lane, &staging, base.join(key), name)
 }
 
-fn stream_to_staging(source: &mut std::fs::File, absolute: &Path, staging: &Path, meta: &std::fs::Metadata) -> WsResult<Sha256> {
+fn stream_to_staging<P: WriteProof>(lane: &P, source: &mut easyhub_fsio::File, absolute: &Path, staging: &Path, meta: &std::fs::Metadata) -> WsResult<Sha256> {
     let mut hash = Sha256::new();
-    let mut out = std::fs::File::create_new(staging).at("open", staging)?;
+    let mut out = easyhub_fsio::File::create_new(lane, staging).at("open", staging)?;
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
@@ -160,34 +158,35 @@ fn stream_to_staging(source: &mut std::fs::File, absolute: &Path, staging: &Path
         }
         total += read as u64;
         if total > COPY_MAX_BYTES {
-            let _ = std::fs::remove_file(staging);
+            let _ = easyhub_fsio::remove_file(lane, staging);
             return Err(WsError::plain("This file is too large to preview remotely."));
         }
         hash.update(&buffer[..read]);
         std::io::Write::write_all(&mut out, &buffer[..read]).at("write", staging)?;
     }
     if let Ok(modified) = meta.modified() {
-        let _ = out.set_modified(modified);
+        let _ = out.set_modified(lane, modified);
     }
     Ok(hash)
 }
 
-fn publish_copy(staging: &Path, dir: PathBuf, name: String) -> WsResult<PrivateCopy> {
+fn publish_copy<P: WriteProof>(lane: &P, staging: &Path, dir: PathBuf, name: String) -> WsResult<PrivateCopy> {
     let mut held = copies();
     let users = held.get_or_insert_with(Default::default).entry(dir.clone()).or_insert(0);
     if *users == 0 {
         // No one holds a folder of this name: it is made fresh, so nothing left behind can stand in for the copy.
-        let _ = std::fs::remove_dir_all(&dir);
-        let made = std::fs::create_dir(&dir).at("mkdir", &dir).and_then(|()| std::fs::rename(staging, dir.join(&name)).at("rename", &dir));
+        let _ = easyhub_fsio::remove_dir_all(lane, &dir);
+        let made =
+            easyhub_fsio::create_dir(lane, &dir).at("mkdir", &dir).and_then(|()| easyhub_fsio::rename(lane, staging, dir.join(&name)).at("rename", &dir));
         if let Err(error) = made {
-            let _ = std::fs::remove_file(staging);
+            let _ = easyhub_fsio::remove_file(lane, staging);
             if let Some(map) = held.as_mut() {
                 map.remove(&dir);
             }
             return Err(error);
         }
     } else {
-        let _ = std::fs::remove_file(staging);
+        let _ = easyhub_fsio::remove_file(lane, staging);
     }
     if let Some(users) = held.as_mut().and_then(|map| map.get_mut(&dir)) {
         *users += 1;
@@ -197,10 +196,10 @@ fn publish_copy(staging: &Path, dir: PathBuf, name: String) -> WsResult<PrivateC
 }
 
 /// `visualizePaneRange`: up to `length` bytes of `rel` from `offset` (base64), as a project file preview's range answers.
-pub fn range(scope: &PaneScope, rel: &str, offset: u64, length: u64) -> WsResult<Value> {
-    let served = served(scope, rel)?;
-    let mut opened = open_authorized_ro(&served.absolute, &served.root)?;
-    read_window(&mut opened.file, &served.absolute, served.mime, offset, length)
+pub fn range<P: ReadProof>(lane: &P, scope: &PaneScope, rel: &str, offset: u64, length: u64) -> WsResult<Value> {
+    let served = served(lane, scope, rel)?;
+    let mut opened = open_authorized_ro(lane, &served.absolute, &served.root)?;
+    read_window(lane, &mut opened.file, &served.absolute, served.mime, offset, length)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -211,14 +210,14 @@ fn hex(bytes: &[u8]) -> String {
 /// content identity its page cache is keyed on (`live` or `v<version>`, and the sha-256 of the bytes) when it is within
 /// [`PAGE_MAX_BYTES`]. (The media-lane lease Node added for image, audio and video panes is not issued: the encrypted media lane is
 /// not served, and a phone without it reads ranges.)
-pub fn file(scope: &PaneScope, index: usize) -> WsResult<Value> {
+pub fn file<P: ReadProof>(lane: &P, scope: &PaneScope, index: usize) -> WsResult<Value> {
     let pane = scope.panes.get(index).ok_or_else(|| WsError::plain("This visualize pane is closed."))?;
-    let root = canonical(&pane.root)?;
+    let root = canonical(lane, &pane.root)?;
     let rel = relative(&root, &pane.path)?;
     let pane_scope = PaneScope { root: pane.root.clone(), panes: scope.panes.clone() };
-    let served = served(&pane_scope, &rel)?;
-    let mut opened = open_authorized_ro(&served.absolute, &served.root)?;
-    let meta = opened.file.metadata().at("fstat", &served.absolute)?;
+    let served = served(lane, &pane_scope, &rel)?;
+    let mut opened = open_authorized_ro(lane, &served.absolute, &served.root)?;
+    let meta = opened.file.metadata(lane).at("fstat", &served.absolute)?;
     let mut answer = json!({ "kind": pane.kind, "mime": served.mime, "size": meta.len(), "mtimeMs": mtime_ms(&meta), "rel": rel });
     if pane.kind == "html" && meta.len() <= PAGE_MAX_BYTES {
         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -255,7 +254,8 @@ mod tests {
     #[test]
     fn a_tab_serves_its_own_panes_and_its_pages_assets_only() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let lane = &easyhub_fsio::Unlaned;
+        let root = canonical(lane, dir.path()).unwrap();
         std::fs::create_dir_all(root.join("site/.git")).unwrap();
         std::fs::write(root.join("site/index.html"), "<p>hi</p>").unwrap();
         std::fs::write(root.join("site/app.css"), "p{}").unwrap();
@@ -264,28 +264,28 @@ mod tests {
         std::fs::write(root.join("pic.png"), [1, 2, 3]).unwrap();
         let scope =
             PaneScope { root: root.clone(), panes: vec![pane("html", &root.join("site/index.html"), &root), pane("image", &root.join("pic.png"), &root)] };
-        let page = file(&scope, 0).unwrap();
+        let page = file(lane, &scope, 0).unwrap();
         assert_eq!((page["kind"].clone(), page["rel"].clone(), page["size"].clone()), (json!("html"), json!("site/index.html"), json!(9)));
         let expected = hex(&Sha256::digest(b"<p>hi</p>"));
         assert_eq!(page["contentId"], json!(format!("live:{expected}")));
-        assert_eq!(file(&scope, 1).unwrap()["mime"], json!("image/png"));
-        assert!(file(&scope, 1).unwrap().get("contentId").is_none());
-        let css = range(&scope, "site/app.css", 0, 100).unwrap();
+        assert_eq!(file(lane, &scope, 1).unwrap()["mime"], json!("image/png"));
+        assert!(file(lane, &scope, 1).unwrap().get("contentId").is_none());
+        let css = range(lane, &scope, "site/app.css", 0, 100).unwrap();
         assert_eq!((css["mime"].clone(), css["size"].clone()), (json!("text/css; charset=utf-8"), json!(3)));
-        assert_eq!(range(&scope, "pic.png", 1, 100).unwrap()["offset"], json!(1));
+        assert_eq!(range(lane, &scope, "pic.png", 1, 100).unwrap()["offset"], json!(1));
         for refused in ["notes.txt", "site/.git/x.css", "../outside.css"] {
-            assert!(range(&scope, refused, 0, 10).is_err(), "{refused}");
+            assert!(range(lane, &scope, refused, 0, 10).is_err(), "{refused}");
         }
-        assert_eq!(file(&scope, 9).unwrap_err().message, "This visualize pane is closed.");
+        assert_eq!(file(lane, &scope, 9).unwrap_err().message, "This visualize pane is closed.");
         // Without an HTML pane no folder serves assets: only the pane's own file.
         let images = PaneScope { root: root.clone(), panes: vec![pane("image", &root.join("pic.png"), &root)] };
-        assert_eq!(range(&images, "site/app.css", 0, 10).unwrap_err().message, NOT_IN_TAB);
-        assert!(range(&images, "pic.png", 0, 10).is_ok());
+        assert_eq!(range(lane, &images, "site/app.css", 0, 10).unwrap_err().message, NOT_IN_TAB);
+        assert!(range(lane, &images, "pic.png", 0, 10).is_ok());
         // An inline pane has no file to serve.
         let mut inline = pane("html", &root.join("site/index.html"), &root);
         inline.inline = true;
         let inline = PaneScope { root: root.clone(), panes: vec![inline] };
-        assert_eq!(range(&inline, "site/index.html", 0, 10).unwrap_err().message, NOT_IN_TAB);
+        assert_eq!(range(lane, &inline, "site/index.html", 0, 10).unwrap_err().message, NOT_IN_TAB);
     }
 
     /// What another process renders is the bytes that were authorized: a private copy made through the opened handle holds them
@@ -294,11 +294,12 @@ mod tests {
     #[test]
     fn a_private_copy_holds_the_authorized_bytes_whatever_the_path_becomes() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let lane = &easyhub_fsio::Unlaned;
+        let root = canonical(lane, dir.path()).unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.pdf"), "OUTSIDE").unwrap();
         std::fs::write(root.join("deck.pdf"), "INSIDE").unwrap();
-        let copy = private_copy(&root, "deck.pdf").unwrap();
+        let copy = private_copy(lane, &root, "deck.pdf").unwrap();
         let read = |copy: &PrivateCopy| std::fs::read_to_string(copy.root.join(&copy.rel)).unwrap();
         assert_eq!(read(&copy), "INSIDE");
         // Between the check and a later open the path is replaced by a link to a file outside the root.
@@ -309,7 +310,7 @@ mod tests {
         std::fs::write(root.join("deck.pdf"), "SWAPPED").unwrap();
         assert_eq!(read(&copy), "INSIDE", "the copy is not the path");
         #[cfg(unix)]
-        assert!(private_copy(&root, "deck.pdf").is_err(), "a link out of the root is refused, not copied");
+        assert!(private_copy(lane, &root, "deck.pdf").is_err(), "a link out of the root is refused, not copied");
         let folder = copy.root.clone();
         drop(copy);
         assert!(!folder.exists(), "the copy is removed with its last user");

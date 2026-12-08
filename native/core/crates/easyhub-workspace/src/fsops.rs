@@ -1,21 +1,18 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! Project file operations (port of `project-files.ts`): traversal-guarded
 //! listing, editor read/stat, in-place compare-and-set saves with recovery
 //! journals, and tree mutations. Everything here blocks; the service runs each
 //! call on its lane with the path claims already held.
 
 use std::collections::HashSet;
-use std::fs;
-use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
+use easyhub_fsio::File;
+use easyhub_fsio::OpenOptions;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use serde::Serialize;
 
 use crate::claims::IdentityLocks;
@@ -113,13 +110,13 @@ fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     easyhub_js::locale_compare(a, b)
 }
 
-pub fn list_dir(root: &Path, rel: &str) -> WsResult<Vec<DirItem>> {
-    let target = project_entry_path(root, rel)?;
-    let mut items: Vec<DirItem> = fs::read_dir(&target)
+pub fn list_dir<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<Vec<DirItem>> {
+    let target = project_entry_path(lane, root, rel)?;
+    let mut items: Vec<DirItem> = easyhub_fsio::read_dir(lane, &target)
         .at("scandir", &target)?
         .filter_map(Result::ok)
         .filter_map(|e| {
-            let kind = e.file_type().ok()?;
+            let kind = e.file_type(lane).ok()?;
             Some(DirItem { name: e.file_name().to_string_lossy().into_owned(), dir: kind.is_dir() })
         })
         .collect();
@@ -141,9 +138,9 @@ pub fn text_reply(bytes: &[u8], mtime: f64) -> TextFile {
     }
 }
 
-pub fn read_text(root: &Path, rel: &str) -> WsResult<TextFile> {
-    let file = project_entry_path(root, rel)?;
-    let meta = fs::metadata(&file).at("stat", &file)?;
+pub fn read_text<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<TextFile> {
+    let file = project_entry_path(lane, root, rel)?;
+    let meta = easyhub_fsio::metadata(lane, &file).at("stat", &file)?;
     if !meta.is_file() {
         return Err(WsError::new(Reason::NotAFile, "Not a file."));
     }
@@ -159,15 +156,15 @@ pub fn read_text(root: &Path, rel: &str) -> WsResult<TextFile> {
             encoding: "utf8",
         });
     }
-    Ok(text_reply(&fs::read(&file).at("open", &file)?, mtime))
+    Ok(text_reply(&easyhub_fsio::read(lane, &file).at("open", &file)?, mtime))
 }
 
 /// The paired device's read (Node's `readProjectTextFileAuthorized`): the file is opened first and the open file is checked to be a regular
 /// file inside `root`; the bytes come through that handle.
-pub fn read_text_authorized(root: &Path, rel: &str) -> WsResult<TextFile> {
-    let file = project_entry_path(root, rel)?;
-    let mut opened = open_authorized_ro(&file, root)?;
-    let meta = opened.file.metadata().at("fstat", &file)?;
+pub fn read_text_authorized<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<TextFile> {
+    let file = project_entry_path(lane, root, rel)?;
+    let mut opened = open_authorized_ro(lane, &file, root)?;
+    let meta = opened.file.metadata(lane).at("fstat", &file)?;
     let mtime = mtime_ms(&meta);
     if meta.len() > VIEW_MAX {
         return Ok(TextFile {
@@ -183,9 +180,9 @@ pub fn read_text_authorized(root: &Path, rel: &str) -> WsResult<TextFile> {
     Ok(text_reply(&read_all(&mut opened.file).at("read", &file)?, mtime))
 }
 
-pub fn stat(root: &Path, rel: &str) -> WsResult<StatInfo> {
-    let path = project_entry_path(root, rel)?;
-    let meta = fs::metadata(&path).at("stat", &path)?;
+pub fn stat<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<StatInfo> {
+    let path = project_entry_path(lane, root, rel)?;
+    let meta = easyhub_fsio::metadata(lane, &path).at("stat", &path)?;
     Ok(StatInfo { mtime_ms: mtime_ms(&meta), size: meta.len(), directory: meta.is_dir() })
 }
 
@@ -203,8 +200,8 @@ fn check_content(content: &str, expected: &str) -> WsResult<()> {
 /// text equal to `expected`.
 /// `expected_lone`: `expected` held an unpaired surrogate on the wire (now U+FFFD); it matches nothing, so a real U+FFFD on
 /// disk is no match (Node: project-files.ts:320, the lone unit never equals decoded text).
-fn expected_text(file: &mut File, expected: &str, expected_lone: bool, label: &str) -> WsResult<(Vec<u8>, Decoded)> {
-    let meta = file.metadata()?;
+fn expected_text<P: ReadProof>(lane: &P, file: &mut File, expected: &str, expected_lone: bool, label: &str) -> WsResult<(Vec<u8>, Decoded)> {
+    let meta = file.metadata(lane)?;
     if !meta.is_file() {
         return Err(WsError::new(Reason::NotAFile, "Not a file."));
     }
@@ -222,8 +219,8 @@ fn expected_text(file: &mut File, expected: &str, expected_lone: bool, label: &s
     Ok((bytes, decoded))
 }
 
-fn path_names_file(root: &Path, rel: &str, opened: &Opened) -> WsResult<()> {
-    let still = project_entry_path(root, rel).ok().and_then(|p| path_id(&p).ok());
+fn path_names_file<P: ReadProof>(lane: &P, root: &Path, rel: &str, opened: &Opened) -> WsResult<()> {
+    let still = project_entry_path(lane, root, rel).ok().and_then(|p| path_id(lane, &p).ok());
     if still != Some(opened.id) {
         return Err(WsError::new(Reason::Changed, "Project path changed while waiting. Retry the operation."));
     }
@@ -253,13 +250,13 @@ fn checked_batch(writes: &[BatchFile]) -> WsResult<Vec<(String, &BatchFile)>> {
 
 /// Rewrites the staged files in order. A failure puts back the bytes of every file already attempted, the failing one
 /// included; the answer is that failure and the paths restored.
-fn rewrite_all_or_restore(opened: &mut [Opened], staged: &[Staged]) -> (Option<WsError>, HashSet<String>) {
+fn rewrite_all_or_restore<P: WriteProof>(lane: &P, opened: &mut [Opened], staged: &[Staged]) -> (Option<WsError>, HashSet<String>) {
     let mut attempted: Vec<usize> = Vec::new();
     let mut restored: HashSet<String> = HashSet::new();
     let mut failure: Option<WsError> = None;
     for (index, file) in staged.iter().enumerate() {
         attempted.push(index);
-        if let Err(error) = rewrite(&mut opened[index].file, &file.after) {
+        if let Err(error) = rewrite(lane, &mut opened[index].file, &file.after) {
             failure = Some(error.into());
             break;
         }
@@ -268,7 +265,7 @@ fn rewrite_all_or_restore(opened: &mut [Opened], staged: &[Staged]) -> (Option<W
     let Some(error) = failure else { return (None, restored) };
     let mut unrestored = Vec::new();
     for &index in attempted.iter().rev() {
-        match rewrite(&mut opened[index].file, &staged[index].before) {
+        match rewrite(lane, &mut opened[index].file, &staged[index].before) {
             Ok(()) => {
                 restored.insert(staged[index].rel.clone());
             }
@@ -283,6 +280,16 @@ fn rewrite_all_or_restore(opened: &mut [Opened], staged: &[Staged]) -> (Option<W
     (Some(error), restored)
 }
 
+/// Inputs to [`ProjectFs::write_text`].
+pub struct TextWrite<'a> {
+    pub rel: &'a str,
+    pub content: &'a str,
+    pub expected: &'a str,
+    pub encoding: Option<Encoding>,
+    pub content_lone: bool,
+    pub expected_lone: bool,
+}
+
 pub struct ProjectFs {
     pub recovery: Arc<RecoveryStore>,
     pub identities: IdentityLocks,
@@ -295,35 +302,27 @@ impl ProjectFs {
 
     /// In-place compare-and-set save of one file. Keeps the file's identity (hard
     /// links, ACLs) and writes through a leaf symlink.
-    pub fn write_text(
-        &self,
-        root: &Path,
-        rel: &str,
-        content: &str,
-        expected: &str,
-        encoding: Option<Encoding>,
-        (content_lone, expected_lone): (bool, bool),
-    ) -> WsResult<f64> {
-        check_content(content, expected)?;
-        let file = project_entry_path(root, rel)?;
-        let mut opened = open_authorized_rw(&file, root)?;
+    pub fn write_text<P: WriteProof>(&self, lane: &P, root: &Path, write: &TextWrite<'_>) -> WsResult<f64> {
+        check_content(write.content, write.expected)?;
+        let file = project_entry_path(lane, root, write.rel)?;
+        let mut opened = open_authorized_rw(lane, &file, root)?;
         let _claim = self.identities.lock(vec![opened.id.key()]);
-        path_names_file(root, rel, &opened)?;
-        let (original, decoded) = expected_text(&mut opened.file, expected, expected_lone, rel)?;
-        check_paired(content_lone)?;
-        let bytes = text::encode(content, encoding.unwrap_or(decoded.encoding), if encoding.is_none() { decoded.has_bom } else { true });
-        rewrite_or_restore(&mut opened.file, &bytes, &original)?;
-        Ok(mtime_ms(&opened.file.metadata()?))
+        path_names_file(lane, root, write.rel, &opened)?;
+        let (original, decoded) = expected_text(lane, &mut opened.file, write.expected, write.expected_lone, write.rel)?;
+        check_paired(write.content_lone)?;
+        let bytes = text::encode(write.content, write.encoding.unwrap_or(decoded.encoding), if write.encoding.is_none() { decoded.has_bom } else { true });
+        rewrite_or_restore(lane, &mut opened.file, &bytes, &original)?;
+        Ok(mtime_ms(&opened.file.metadata(lane)?))
     }
 
     /// All files or none: every file is opened, checked, journaled, then
     /// rewritten in place through its own handle; a failure puts back the bytes
     /// of every file already written.
-    pub fn write_batch(&self, root: &Path, writes: &[BatchFile], journaled: bool) -> WsResult<()> {
+    pub fn write_batch<P: WriteProof>(&self, lane: &P, root: &Path, writes: &[BatchFile], journaled: bool) -> WsResult<()> {
         let normalized = checked_batch(writes)?;
         let mut opened = Vec::with_capacity(normalized.len());
         for (rel, _) in &normalized {
-            opened.push(open_authorized_rw(&project_entry_path(root, rel)?, root)?);
+            opened.push(open_authorized_rw(lane, &project_entry_path(lane, root, rel)?, root)?);
         }
         let keys: Vec<String> = opened.iter().map(|o| o.id.key()).collect();
         if keys.iter().collect::<HashSet<_>>().len() != keys.len() {
@@ -332,28 +331,28 @@ impl ProjectFs {
         let _claim = self.identities.lock(keys);
         let mut staged = Vec::new();
         for (index, (rel, write)) in normalized.iter().enumerate() {
-            path_names_file(root, rel, &opened[index])?;
-            let (before, decoded) = expected_text(&mut opened[index].file, &write.expected_content, write.expected_lone, rel)?;
+            path_names_file(lane, root, rel, &opened[index])?;
+            let (before, decoded) = expected_text(lane, &mut opened[index].file, &write.expected_content, write.expected_lone, rel)?;
             check_paired(write.content_lone)?;
             let after = text::encode(&write.content, decoded.encoding, decoded.has_bom);
             staged.push(Staged { rel: rel.clone(), before, after });
         }
-        let mut journal =
-            if journaled {
-                Some(self.recovery.begin(
-                    root,
-                    self.prepared(root, &opened, &staged.iter().map(|s| (s.rel.clone(), s.before.clone(), s.after.clone())).collect::<Vec<_>>())?,
-                )?)
-            } else {
-                None
-            };
-        let (failure, restored) = rewrite_all_or_restore(&mut opened, &staged);
+        let mut journal = if journaled {
+            Some(self.recovery.begin(
+                lane,
+                root,
+                self.prepared(lane, root, &opened, &staged.iter().map(|s| (s.rel.clone(), s.before.clone(), s.after.clone())).collect::<Vec<_>>())?,
+            )?)
+        } else {
+            None
+        };
+        let (failure, restored) = rewrite_all_or_restore(lane, &mut opened, &staged);
         let mut bookkeeping = Vec::new();
         let mut journal_id = None;
         if let Some(journal) = journal.as_mut() {
             journal_id = Some(journal.id.clone());
             let message = failure.as_ref().map(|f| f.message.clone()).unwrap_or_default();
-            bookkeeping = self.recovery.settle(journal, failure.is_some(), &message, &restored);
+            bookkeeping = self.recovery.settle(lane, journal, failure.is_some(), &message, &restored);
         }
         let tag = |mut error: WsError| {
             if let Some(id) = &journal_id {
@@ -373,7 +372,7 @@ impl ProjectFs {
         Ok(())
     }
 
-    fn prepared(&self, root: &Path, opened: &[Opened], staged: &[(String, Vec<u8>, Vec<u8>)]) -> WsResult<Vec<PreparedFile>> {
+    fn prepared<P: ReadProof>(&self, lane: &P, root: &Path, opened: &[Opened], staged: &[(String, Vec<u8>, Vec<u8>)]) -> WsResult<Vec<PreparedFile>> {
         let mut bytes = 0u64;
         let mut out = Vec::new();
         for (file, (rel, before, after)) in opened.iter().zip(staged) {
@@ -381,15 +380,15 @@ impl ProjectFs {
             if bytes > RECOVERY_MAX_BYTES {
                 return Err(recovery_err("RECOVERY_BATCH_LIMIT", "Workspace edit exceeds the 16 MiB recovery budget. Split the edit."));
             }
-            let destination = canonical(&project_entry_path(root, rel)?)?;
-            if path_id(&destination)? != file.id {
+            let destination = canonical(lane, &project_entry_path(lane, root, rel)?)?;
+            if path_id(lane, &destination)? != file.id {
                 return Err(WsError::new(Reason::Changed, format!("Project path changed before saving: {rel}")));
             }
-            let parent: Identity = identity_of(destination.parent().unwrap_or(&destination))?;
+            let parent: Identity = identity_of(lane, destination.parent().unwrap_or(&destination))?;
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::MetadataExt;
-                file.file.metadata()?.mode()
+                file.file.metadata(lane)?.mode()
             };
             #[cfg(not(unix))]
             let mode = 0;
@@ -412,24 +411,24 @@ pub fn entry_segments(name: &str) -> WsResult<Vec<String>> {
     Ok(segments)
 }
 
-pub fn create_entry(root: &Path, rel_dir: &str, name: &str, dir: bool) -> WsResult<()> {
+pub fn create_entry<P: WriteProof>(lane: &P, root: &Path, rel_dir: &str, name: &str, dir: bool) -> WsResult<()> {
     let segments = entry_segments(name)?;
     let mut rel = PathBuf::from(rel_dir);
     rel.extend(&segments);
-    let target = project_entry_path(root, &rel.to_string_lossy())?;
+    let target = project_entry_path(lane, root, &rel.to_string_lossy())?;
     if dir {
-        fs::create_dir_all(&target).at("mkdir", &target)?;
+        easyhub_fsio::create_dir_all(lane, &target).at("mkdir", &target)?;
         return Ok(());
     }
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).at("mkdir", parent)?;
+        easyhub_fsio::create_dir_all(lane, parent).at("mkdir", parent)?;
     }
-    fs::OpenOptions::new().write(true).create_new(true).open(&target).at("open", &target)?;
+    OpenOptions::new().write(true).create_new(true).open(lane, &target).at("open", &target)?;
     Ok(())
 }
 
-fn entry_exists(path: &Path) -> WsResult<bool> {
-    match fs::symlink_metadata(path) {
+fn entry_exists<P: ReadProof>(lane: &P, path: &Path) -> WsResult<bool> {
+    match easyhub_fsio::symlink_metadata(lane, path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(crate::nodeerr::io_error(&e, "lstat", path)),
@@ -449,38 +448,38 @@ pub fn rename_destination_rel(rel: &str, new_name: &str) -> WsResult<String> {
     Ok(if dir.is_empty() { trimmed.to_owned() } else { format!("{dir}/{trimmed}") })
 }
 
-pub fn rename_entry(root: &Path, rel: &str, new_name: &str) -> WsResult<()> {
+pub fn rename_entry<P: WriteProof>(lane: &P, root: &Path, rel: &str, new_name: &str) -> WsResult<()> {
     let destination_rel = rename_destination_rel(rel, new_name)?;
     let trimmed = new_name.trim();
-    let from = project_entry_path(root, rel)?;
+    let from = project_entry_path(lane, root, rel)?;
     if from == lexical(root) {
         return Err(WsError::invalid("Cannot rename the project root."));
     }
-    let destination = project_entry_path(root, &destination_rel)?;
-    fs::symlink_metadata(&from).at("lstat", &from)?;
+    let destination = project_entry_path(lane, root, &destination_rel)?;
+    easyhub_fsio::symlink_metadata(lane, &from).at("lstat", &from)?;
     if from == destination {
         return Ok(());
     }
-    if entry_exists(&destination)? {
+    if entry_exists(lane, &destination)? {
         let parent = from.parent().unwrap_or(&from);
         let names: Vec<String> =
-            fs::read_dir(parent).at("scandir", parent)?.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            easyhub_fsio::read_dir(lane, parent).at("scandir", parent)?.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         let base = from.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let case_only = base.to_lowercase() == trimmed.to_lowercase() && names.contains(&base) && !names.iter().any(|n| n == trimmed);
         if !case_only {
             return Err(WsError::new(Reason::AlreadyExists, EXISTS));
         }
     }
-    fs::rename(&from, &destination).map_err(|e| io_error2(&e, "rename", &from, &destination))?;
+    easyhub_fsio::rename(lane, &from, &destination).map_err(|e| io_error2(&e, "rename", &from, &destination))?;
     Ok(())
 }
 
-fn target_dir(root: &Path, source: &Path, target_rel: &str, verb: &str, noun: &str) -> WsResult<PathBuf> {
+fn target_dir<P: ReadProof>(lane: &P, root: &Path, source: &Path, target_rel: &str, verb: &str, noun: &str) -> WsResult<PathBuf> {
     if source == lexical(root) {
         return Err(WsError::invalid(format!("Cannot {verb} the project root.")));
     }
-    let dir = project_entry_path(root, target_rel)?;
-    if !fs::metadata(&dir).at("stat", &dir)?.is_dir() {
+    let dir = project_entry_path(lane, root, target_rel)?;
+    if !easyhub_fsio::metadata(lane, &dir).at("stat", &dir)?.is_dir() {
         return Err(WsError::invalid(format!("{noun} target is not a folder.")));
     }
     if crate::pathguard::is_within(source, &dir) {
@@ -489,64 +488,59 @@ fn target_dir(root: &Path, source: &Path, target_rel: &str, verb: &str, noun: &s
     Ok(dir)
 }
 
-pub fn move_entry(root: &Path, rel: &str, target_dir_rel: &str) -> WsResult<()> {
-    let source = project_entry_path(root, rel)?;
-    let dir = target_dir(root, &source, target_dir_rel, "move", "Move")?;
+pub fn move_entry<P: WriteProof>(lane: &P, root: &Path, rel: &str, target_dir_rel: &str) -> WsResult<()> {
+    let source = project_entry_path(lane, root, rel)?;
+    let dir = target_dir(lane, root, &source, target_dir_rel, "move", "Move")?;
     let destination = dir.join(source.file_name().unwrap_or_default());
     if destination == source {
         return Ok(());
     }
-    if entry_exists(&destination)? {
+    if entry_exists(lane, &destination)? {
         return Err(WsError::new(Reason::AlreadyExists, EXISTS));
     }
-    fs::rename(&source, &destination).map_err(|e| io_error2(&e, "rename", &source, &destination))?;
+    easyhub_fsio::rename(lane, &source, &destination).map_err(|e| io_error2(&e, "rename", &source, &destination))?;
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> WsResult<()> {
-    let meta = fs::symlink_metadata(from)?;
+fn copy_tree<P: WriteProof>(lane: &P, from: &Path, to: &Path) -> WsResult<()> {
+    let meta = easyhub_fsio::symlink_metadata(lane, from)?;
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(from)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, to)?;
-        #[cfg(windows)]
-        {
-            if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
-                std::os::windows::fs::symlink_dir(target, to)?;
-            } else {
-                std::os::windows::fs::symlink_file(target, to)?;
-            }
+        let target = easyhub_fsio::read_link(lane, from)?;
+        if cfg!(windows) && easyhub_fsio::metadata(lane, from).is_ok_and(|m| m.is_dir()) {
+            easyhub_fsio::symlink_dir(lane, target, to)?;
+        } else {
+            easyhub_fsio::symlink_file(lane, target, to)?;
         }
     } else if meta.is_dir() {
-        fs::create_dir(to)?;
-        for entry in fs::read_dir(from)? {
+        easyhub_fsio::create_dir(lane, to)?;
+        for entry in easyhub_fsio::read_dir(lane, from)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            copy_tree(lane, &entry.path(), &to.join(entry.file_name()))?;
         }
     } else {
-        fs::copy(from, to)?;
+        easyhub_fsio::copy(lane, from, to)?;
     }
     Ok(())
 }
 
-pub fn copy_entry(root: &Path, rel: &str, target_dir_rel: &str) -> WsResult<String> {
-    let source = project_entry_path(root, rel)?;
-    let dir = target_dir(root, &source, target_dir_rel, "copy", "Copy")?;
-    let source_is_dir = fs::metadata(&source).at("stat", &source)?.is_dir();
+pub fn copy_entry<P: WriteProof>(lane: &P, root: &Path, rel: &str, target_dir_rel: &str) -> WsResult<String> {
+    let source = project_entry_path(lane, root, rel)?;
+    let dir = target_dir(lane, root, &source, target_dir_rel, "copy", "Copy")?;
+    let source_is_dir = easyhub_fsio::metadata(lane, &source).at("stat", &source)?.is_dir();
     let mut name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if entry_exists(&dir.join(&name))? {
+    if entry_exists(lane, &dir.join(&name))? {
         let dot = if source_is_dir { None } else { name.rfind('.') };
         let (stem, extension) = match dot {
             Some(d) if d > 0 => (name[..d].to_owned(), name[d..].to_owned()),
             _ => (name.clone(), String::new()),
         };
         let mut counter = 0;
-        while entry_exists(&dir.join(&name))? {
+        while entry_exists(lane, &dir.join(&name))? {
             counter += 1;
             name = if counter == 1 { format!("{stem} copy{extension}") } else { format!("{stem} copy {counter}{extension}") };
         }
     }
-    copy_tree(&source, &dir.join(&name))?;
+    copy_tree(lane, &source, &dir.join(&name))?;
     Ok(name)
 }
 
@@ -606,9 +600,9 @@ pub struct LocalEntry {
     pub size: u64,
 }
 
-pub fn stat_local(path: &str) -> WsResult<LocalEntry> {
+pub fn stat_local<P: ReadProof>(lane: &P, path: &str) -> WsResult<LocalEntry> {
     let absolute = crate::pathguard::absolute_local_path(path)?;
-    let meta = fs::metadata(&absolute).at("stat", &absolute)?;
+    let meta = easyhub_fsio::metadata(lane, &absolute).at("stat", &absolute)?;
     Ok(LocalEntry { name: display_name(&absolute), absolute_path: absolute.to_string_lossy().into_owned(), dir: meta.is_dir(), size: meta.len() })
 }
 
@@ -621,15 +615,15 @@ pub struct LocalFile {
     pub data: String,
 }
 
-pub fn read_local(path: &str) -> WsResult<LocalFile> {
-    let (file, name, size) = local_file(path)?;
-    Ok(LocalFile { name, size, mime_type: mime_type(&file), data: base64::engine::general_purpose::STANDARD.encode(fs::read(&file)?) })
+pub fn read_local<P: ReadProof>(lane: &P, path: &str) -> WsResult<LocalFile> {
+    let (file, name, size) = local_file(lane, path)?;
+    Ok(LocalFile { name, size, mime_type: mime_type(&file), data: base64::engine::general_purpose::STANDARD.encode(easyhub_fsio::read(lane, &file)?) })
 }
 
 /// The checks of `readLocalFileAbs` before the read (an absolute path to a file of at most 20 MB): the file, its display name and size.
-pub fn local_file(path: &str) -> WsResult<(PathBuf, String, u64)> {
+pub fn local_file<P: ReadProof>(lane: &P, path: &str) -> WsResult<(PathBuf, String, u64)> {
     let file = crate::pathguard::absolute_local_path(path)?;
-    let meta = fs::metadata(&file).at("stat", &file)?;
+    let meta = easyhub_fsio::metadata(lane, &file).at("stat", &file)?;
     let name = display_name(&file);
     if !meta.is_file() {
         return Err(WsError::new(Reason::NotAFile, "Only files can be attached."));
@@ -642,11 +636,15 @@ pub fn local_file(path: &str) -> WsResult<(PathBuf, String, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    const LANE: &easyhub_fsio::Unlaned = &easyhub_fsio::Unlaned;
 
     fn fixture() -> (tempfile::TempDir, PathBuf, ProjectFs) {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(LANE, dir.path()).unwrap();
         fs::write(root.join("utf8.txt"), "héllo\nworld\n").unwrap();
         fs::write(root.join("crlf.txt"), "a\r\nb\r\n").unwrap();
         fs::write(root.join("bom8.txt"), b"\xef\xbb\xbfbom\n").unwrap();
@@ -661,11 +659,11 @@ mod tests {
     #[test]
     fn listing_orders_names_as_node_locale_compare_does() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(LANE, dir.path()).unwrap();
         for name in ["c.txt", "B.txt", "a.txt", "é.txt", "e2.txt", "e10.txt"] {
             fs::write(root.join(name), "").unwrap();
         }
-        let names: Vec<String> = list_dir(&root, ".").unwrap().into_iter().map(|i| i.name).collect();
+        let names: Vec<String> = list_dir(LANE, &root, ".").unwrap().into_iter().map(|i| i.name).collect();
         // ICU: case and accents are secondary to the letters, and "." sorts before digits, so "é.txt" precedes "e10.txt".
         assert_eq!(names, ["a.txt", "B.txt", "c.txt", "é.txt", "e10.txt", "e2.txt"]);
     }
@@ -674,40 +672,52 @@ mod tests {
     #[test]
     fn a_missing_file_fails_with_nodes_system_error_text() {
         let (_d, root, _fs) = fixture();
-        let error = stat(&root, "missing.txt").unwrap_err();
+        let error = stat(LANE, &root, "missing.txt").unwrap_err();
         assert!(error.message.starts_with("ENOENT: no such file or directory, stat '"), "{}", error.message);
     }
 
     #[test]
     fn list_read_stat_match_the_recorded_cases() {
         let (_d, root, _fs) = fixture();
-        let top = list_dir(&root, ".").unwrap();
+        let top = list_dir(LANE, &root, ".").unwrap();
         assert_eq!(top[0], DirItem { name: "dir".into(), dir: true });
         assert_eq!(top[1].name, "bin.dat");
-        let bom = read_text(&root, "bom8.txt").unwrap();
+        let bom = read_text(LANE, &root, "bom8.txt").unwrap();
         assert_eq!((bom.encoding, bom.content.as_str()), ("utf8bom", "bom\n"));
-        assert!(read_text(&root, "bin.dat").unwrap().binary);
-        assert_eq!(read_text(&root, "missing.txt").unwrap_err().reason, Reason::Coded("ENOENT".into()));
-        assert_eq!(read_text(&root, "../escape.txt").unwrap_err().message, "Path is outside the project.");
-        assert_eq!(stat(&root, "utf8.txt").unwrap().size, 13);
+        assert!(read_text(LANE, &root, "bin.dat").unwrap().binary);
+        assert_eq!(read_text(LANE, &root, "missing.txt").unwrap_err().reason, Reason::Coded("ENOENT".into()));
+        assert_eq!(read_text(LANE, &root, "../escape.txt").unwrap_err().message, "Path is outside the project.");
+        assert_eq!(stat(LANE, &root, "utf8.txt").unwrap().size, 13);
     }
 
     #[test]
     fn cas_write_keeps_identity_and_refuses_stale_content() {
         let (_d, root, fs_) = fixture();
-        let before = path_id(&root.join("utf8.txt")).unwrap();
-        let stale = fs_.write_text(&root, "utf8.txt", "x", "other", None, (false, false)).unwrap_err();
+        let before = path_id(LANE, &root.join("utf8.txt")).unwrap();
+        let stale = fs_
+            .write_text(LANE, &root, &TextWrite { rel: "utf8.txt", content: "x", expected: "other", encoding: None, content_lone: false, expected_lone: false })
+            .unwrap_err();
         assert_eq!(stale.message, "File changed on disk. Reload or keep your edits before saving.");
-        fs_.write_text(&root, "utf8.txt", "rewritten\n", "héllo\nworld\n", None, (false, false)).unwrap();
+        fs_.write_text(
+            LANE,
+            &root,
+            &TextWrite { rel: "utf8.txt", content: "rewritten\n", expected: "héllo\nworld\n", encoding: None, content_lone: false, expected_lone: false },
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(root.join("utf8.txt")).unwrap(), "rewritten\n");
-        assert_eq!(path_id(&root.join("utf8.txt")).unwrap(), before);
+        assert_eq!(path_id(LANE, &root.join("utf8.txt")).unwrap(), before);
     }
 
     #[test]
     fn hard_link_sees_the_in_place_write() {
         let (_d, root, fs_) = fixture();
         fs::hard_link(root.join("utf8.txt"), root.join("link.txt")).unwrap();
-        fs_.write_text(&root, "utf8.txt", "new", "héllo\nworld\n", None, (false, false)).unwrap();
+        fs_.write_text(
+            LANE,
+            &root,
+            &TextWrite { rel: "utf8.txt", content: "new", expected: "héllo\nworld\n", encoding: None, content_lone: false, expected_lone: false },
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(root.join("link.txt")).unwrap(), "new");
     }
 
@@ -716,7 +726,13 @@ mod tests {
     #[test]
     fn a_save_of_content_that_held_a_lone_surrogate_is_refused_and_the_file_kept() {
         let (_d, root, fs_) = fixture();
-        let refused = fs_.write_text(&root, "utf8.txt", "x\u{fffd}", "héllo\nworld\n", None, (true, false)).unwrap_err();
+        let refused = fs_
+            .write_text(
+                LANE,
+                &root,
+                &TextWrite { rel: "utf8.txt", content: "x\u{fffd}", expected: "héllo\nworld\n", encoding: None, content_lone: true, expected_lone: false },
+            )
+            .unwrap_err();
         assert_eq!(refused.message, "File content contains unpaired Unicode surrogates.");
         assert_eq!(fs::read_to_string(root.join("utf8.txt")).unwrap(), "héllo\nworld\n");
         let batch = |content_lone| {
@@ -737,13 +753,18 @@ mod tests {
                 },
             ]
         };
-        let refused = fs_.write_batch(&root, &batch(true), true).unwrap_err();
+        let refused = fs_.write_batch(LANE, &root, &batch(true), true).unwrap_err();
         assert_eq!(refused.message, "File content contains unpaired Unicode surrogates.");
         assert_eq!(fs::read_to_string(root.join("utf8.txt")).unwrap(), "héllo\nworld\n");
         assert_eq!(fs::read_to_string(root.join("crlf.txt")).unwrap(), "a\r\nb\r\n");
-        fs_.write_batch(&root, &batch(false), true).unwrap();
+        fs_.write_batch(LANE, &root, &batch(false), true).unwrap();
         assert_eq!(fs::read_to_string(root.join("crlf.txt")).unwrap(), "B\u{fffd}");
-        fs_.write_text(&root, "utf8.txt", "x\u{fffd}", "A", None, (false, false)).unwrap();
+        fs_.write_text(
+            LANE,
+            &root,
+            &TextWrite { rel: "utf8.txt", content: "x\u{fffd}", expected: "A", encoding: None, content_lone: false, expected_lone: false },
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(root.join("utf8.txt")).unwrap(), "x\u{fffd}");
     }
 
@@ -754,24 +775,30 @@ mod tests {
     fn an_expected_content_that_held_a_lone_surrogate_matches_no_file() {
         let (_d, root, fs_) = fixture();
         fs::write(root.join("r.txt"), "a\u{fffd}b\n").unwrap();
-        let stale = fs_.write_text(&root, "r.txt", "new", "a\u{fffd}b\n", None, (false, true)).unwrap_err();
+        let stale = fs_
+            .write_text(
+                LANE,
+                &root,
+                &TextWrite { rel: "r.txt", content: "new", expected: "a\u{fffd}b\n", encoding: None, content_lone: false, expected_lone: true },
+            )
+            .unwrap_err();
         assert_eq!(stale.message, "File changed on disk. Reload or keep your edits before saving.");
         let batch =
             [BatchFile { rel_path: "r.txt".into(), content: "new".into(), expected_content: "a\u{fffd}b\n".into(), content_lone: false, expected_lone: true }];
-        assert_eq!(fs_.write_batch(&root, &batch, true).unwrap_err().reason.code(), "preconditionFailed");
+        assert_eq!(fs_.write_batch(LANE, &root, &batch, true).unwrap_err().reason.code(), "preconditionFailed");
         assert_eq!(fs::read_to_string(root.join("r.txt")).unwrap(), "a\u{fffd}b\n");
     }
 
     #[test]
     fn tree_mutations() {
         let (_d, root, _fs) = fixture();
-        create_entry(&root, "dir", "sub", true).unwrap();
-        assert_eq!(create_entry(&root, "dir", "a/../b", false).unwrap_err().message, "Entry name is invalid.");
-        rename_entry(&root, "dir/inner.txt", "renamed.txt").unwrap();
-        move_entry(&root, "dir/renamed.txt", "dir/sub").unwrap();
-        assert_eq!(copy_entry(&root, "crlf.txt", "dir").unwrap(), "crlf.txt");
-        assert_eq!(copy_entry(&root, "crlf.txt", "dir").unwrap(), "crlf copy.txt");
-        let names: Vec<_> = list_dir(&root, "dir").unwrap().into_iter().map(|i| i.name).collect();
+        create_entry(LANE, &root, "dir", "sub", true).unwrap();
+        assert_eq!(create_entry(LANE, &root, "dir", "a/../b", false).unwrap_err().message, "Entry name is invalid.");
+        rename_entry(LANE, &root, "dir/inner.txt", "renamed.txt").unwrap();
+        move_entry(LANE, &root, "dir/renamed.txt", "dir/sub").unwrap();
+        assert_eq!(copy_entry(LANE, &root, "crlf.txt", "dir").unwrap(), "crlf.txt");
+        assert_eq!(copy_entry(LANE, &root, "crlf.txt", "dir").unwrap(), "crlf copy.txt");
+        let names: Vec<_> = list_dir(LANE, &root, "dir").unwrap().into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["sub", "crlf copy.txt", "crlf.txt"]);
     }
 
@@ -790,11 +817,11 @@ mod tests {
                 BatchFile { rel_path: "crlf.txt".into(), content: "B".into(), expected_content: second.into(), content_lone: false, expected_lone: false },
             ]
         };
-        let bad = fs_.write_batch(&root, &files("wrong"), true).unwrap_err();
+        let bad = fs_.write_batch(LANE, &root, &files("wrong"), true).unwrap_err();
         assert_eq!(bad.reason.code(), "preconditionFailed");
         assert_eq!(fs::read_to_string(root.join("utf8.txt")).unwrap(), "héllo\nworld\n");
-        fs_.write_batch(&root, &files("a\r\nb\r\n"), true).unwrap();
+        fs_.write_batch(LANE, &root, &files("a\r\nb\r\n"), true).unwrap();
         assert_eq!(fs::read_to_string(root.join("crlf.txt")).unwrap(), "B");
-        assert!(fs_.recovery.list(&root).unwrap().is_empty());
+        assert!(fs_.recovery.list(LANE, &root).unwrap().is_empty());
     }
 }

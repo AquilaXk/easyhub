@@ -343,7 +343,7 @@ mod tests {
 
     /// A temporary folder at its real path: a read of a path through a symlink or a short name is never cached.
     fn tempdir() -> tempfile::TempDir {
-        tempfile::Builder::new().tempdir_in(pathguard::canonical(&std::env::temp_dir()).unwrap()).unwrap()
+        tempfile::Builder::new().tempdir_in(pathguard::canonical(&easyhub_fsio::Unlaned, &std::env::temp_dir()).unwrap()).unwrap()
     }
 
     fn call(name: &str, args: JsonValue) -> ToolCall {
@@ -621,7 +621,7 @@ mod tests {
     async fn external_glob_coverage_is_required_and_its_loss_rejects_hits_and_pending_fills() {
         let cwd = tempdir();
         let external = tempdir();
-        let root = pathguard::canonical(external.path()).unwrap();
+        let root = pathguard::canonical(&easyhub_fsio::Unlaned, external.path()).unwrap();
         let live = LiveReuses::default();
         let revision = Arc::new(Mutex::new(None));
         let state = revision.clone();
@@ -792,7 +792,7 @@ fn stat_tuple(lane: &InLane<InteractiveIo>, abs: &str) -> Option<Stat> {
     }
     // The tool can refuse symlinks even when their target has unchanged bytes.
     let requested = Path::new(abs);
-    let real = pathguard::canonical(requested).ok()?;
+    let real = pathguard::canonical(lane, requested).ok()?;
     if pathguard::comparable(&real) != pathguard::comparable(requested) {
         return None;
     }
@@ -950,7 +950,7 @@ impl ToolResultReuse {
                         {
                             return None;
                         }
-                        let real = pathguard::canonical(&root).ok()?;
+                        let real = pathguard::canonical(lane, &root).ok()?;
                         if pathguard::comparable(&real) != pathguard::comparable(&root) {
                             return None;
                         }
@@ -1086,7 +1086,7 @@ impl ToolResultReuse {
 
     /// `paths` resolved under `base`, each with its canonical form; `None` when one is unresolvable or a device path.
     async fn resolve_touched(&self, paths: Vec<String>, base: PathBuf) -> Option<Vec<PathBuf>> {
-        let job = self.io.interactive.submit(&CancellationToken::new(), move |_| {
+        let job = self.io.interactive.submit(&CancellationToken::new(), move |lane| {
             let mut touched = Vec::new();
             for path in paths {
                 let lexical = easyhub_tools::fs::result_root(&base, &path)?;
@@ -1098,7 +1098,7 @@ impl ToolResultReuse {
                 {
                     return None;
                 }
-                touched.push(pathguard::canonical_through_existing(&lexical).ok()?);
+                touched.push(pathguard::canonical_through_existing(lane, &lexical).ok()?);
                 touched.push(lexical);
             }
             Some(touched)

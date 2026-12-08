@@ -71,9 +71,9 @@ pub(crate) fn prune_registration<P: WriteProof>(proof: &P, common_dir: &Path, wo
     }
     let mut pruned = false;
     // `samePath`: git records the real path, the record may spell it through a link or junction.
-    let wanted = path_key(&canonical_path(worktree_path));
+    let wanted = path_key(&canonical_path(proof, worktree_path));
     for registration in admin_registrations(proof, common_dir) {
-        if path_key(&canonical_path(&registration.worktree_path)) != wanted {
+        if path_key(&canonical_path(proof, &registration.worktree_path)) != wanted {
             continue;
         }
         if !allow_locked && !is_gone(proof, &registration.admin.join("locked")) {
@@ -162,7 +162,7 @@ fn store_is_empty<P: ReadProof>(proof: &P, scope: &Scope) -> bool {
     for directory in chain.into_iter().flatten() {
         match easyhub_fsio::symlink_metadata(proof, directory) {
             Ok(info) => {
-                let real = easyhub_workspace::pathguard::canonical(directory).ok();
+                let real = easyhub_workspace::pathguard::canonical(proof, directory).ok();
                 if !info.is_dir() || info.file_type().is_symlink() || real.as_deref().map(resolved_text) != Some(resolved_text(directory)) {
                     return false;
                 }
@@ -402,8 +402,8 @@ impl Worktrees {
         let contained = self.all_records(cancel).await?.into_iter().find(|r| easyhub_workspace::pathguard::is_within(Path::new(&r.path), root));
         let Some(entry) = contained else {
             let (store, wanted) = (self.data_dir().join(crate::worktree::registry::STORE_DIR), root.to_path_buf());
-            let inside = in_lane(self.scm().lane, cancel, move |_lane| {
-                let canonical = easyhub_workspace::pathguard::canonical(&store).ok();
+            let inside = in_lane(self.scm().lane, cancel, move |lane| {
+                let canonical = easyhub_workspace::pathguard::canonical(lane, &store).ok();
                 [Some(store), canonical].into_iter().flatten().any(|s| easyhub_workspace::pathguard::is_within(&s, &wanted))
             })
             .await?;

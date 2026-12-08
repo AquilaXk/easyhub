@@ -415,7 +415,7 @@ mod tests {
         assert!(clone_destination(&easyhub_fsio::Unlaned, "relative/dir").is_err());
         assert!(clone_destination(&easyhub_fsio::Unlaned, "/tmp/$HOME/x").is_err());
         // The real path: a Windows temp folder may be spelled with short (8.3) names, whose `~` the check refuses.
-        let temp = easyhub_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap();
+        let temp = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &std::env::temp_dir()).unwrap();
         let dir = temp.join(format!("easyhub-clone-{}", std::process::id()));
         assert!(clone_destination(&easyhub_fsio::Unlaned, &dir.to_string_lossy()).is_ok());
     }
@@ -570,7 +570,7 @@ mod tests {
     #[tokio::test]
     async fn repo_clone_validates_and_reserves_destination_on_lane() {
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let target = root.join("cloned-repo");
         let client = stub_client(|cmd| {
             assert_eq!(cmd.args.first().map(String::as_str), Some("repo"));

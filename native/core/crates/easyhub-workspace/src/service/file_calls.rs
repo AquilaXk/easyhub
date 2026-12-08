@@ -18,9 +18,9 @@ impl WorkspaceService {
             return Ok(());
         }
         let folders = self.secret_folders();
-        run_fallible(self.lanes.interactive, &req.ctx.cancel, move || {
-            let scopes = crate::sensitive::scopes(&folders);
-            paths.iter().find(|path| crate::sensitive::is_sensitive(path, &scopes)).map_or(Ok(()), |path| Err(Self::not_there(path)))
+        run_fallible_in(self.lanes.interactive, &req.ctx.cancel, move |lane| {
+            let scopes = crate::sensitive::scopes(lane, &folders);
+            paths.iter().find(|path| crate::sensitive::is_sensitive(lane, path, &scopes)).map_or(Ok(()), |path| Err(Self::not_there(path)))
         })
         .await
     }
@@ -30,7 +30,7 @@ impl WorkspaceService {
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
         let (root, rel) = (self.root(req.ctx.origin, params).await?, s(params, "rel")?.to_owned());
-        let items = run_fallible(self.lanes.interactive, &cancel, move || fsops::list_dir(&root, &rel)).await?;
+        let items = run_fallible_in(self.lanes.interactive, &cancel, move |lane| fsops::list_dir(lane, &root, &rel)).await?;
         value(json!(items))
     }
 
@@ -50,15 +50,10 @@ impl WorkspaceService {
         let first_window = self.read_windows.first_window(&Self::owner(req));
         let (root, rel) = self.file_target(req, params).await?;
         let authorized = opt_bool(params, "authorized");
-        let file =
-            run_fallible(
-                self.lanes.interactive,
-                &cancel,
-                move || {
-                    if authorized { fsops::read_text_authorized(&root, &rel) } else { fsops::read_text(&root, &rel) }
-                },
-            )
-            .await?;
+        let file = run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+            if authorized { fsops::read_text_authorized(lane, &root, &rel) } else { fsops::read_text(lane, &root, &rel) }
+        })
+        .await?;
         let answer = json!(file);
         value(match max {
             Some(max) => self.read_windows.begin(&first_window, answer, max),
@@ -71,14 +66,15 @@ impl WorkspaceService {
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
         let (root, rel) = self.file_target(req, params).await?;
-        value(json!(run_fallible(self.lanes.interactive, &cancel, move || fsops::stat(&root, &rel)).await?))
+        value(json!(run_fallible_in(self.lanes.interactive, &cancel, move |lane| fsops::stat(lane, &root, &rel)).await?))
     }
 
     pub(super) async fn handle_project_fs_entry_path(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
         let params = &req.params;
         let value = |v: Value| Ok(Reply::Value(v));
         let (root, rel) = self.file_target(req, params).await?;
-        value(json!({ "path": project_entry_path(&root, &rel)?.to_string_lossy() }))
+        let path = self.resolve_entry_path(&req.ctx.cancel, root, rel).await?;
+        value(json!({ "path": path.to_string_lossy() }))
     }
 
     pub(super) async fn handle_project_fs_browse_dirs(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -107,13 +103,13 @@ impl WorkspaceService {
             })
             .flatten();
         value(
-            run_fallible(self.lanes.interactive, &cancel, move || {
-                let mut preview = crate::preview::preview_file(&root, &rel)?;
+            run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                let mut preview = crate::preview::preview_file(lane, &root, &rel)?;
                 if let Some((leases, device, authorize)) = lease
                     && preview["kind"] != "pdf"
                 {
                     let mime = preview["mime"].as_str().unwrap_or_default().to_owned();
-                    preview["mediaAssetId"] = Value::String(leases.mint_with_authority(&root, &rel, &mime, &device, Some(authorize))?);
+                    preview["mediaAssetId"] = Value::String(leases.mint_with_authority(lane, &root, &rel, &mime, &device, Some(authorize))?);
                 }
                 Ok(preview)
             })
@@ -132,7 +128,7 @@ impl WorkspaceService {
             .and_then(Value::as_u64)
             .filter(|n| (1..=crate::preview::RANGE_MAX).contains(n))
             .ok_or_else(|| WsError::invalid("length is invalid."))?;
-        value(run_fallible(self.lanes.interactive, &cancel, move || crate::preview::preview_range(&root, &rel, offset, length)).await?)
+        value(run_fallible_in(self.lanes.interactive, &cancel, move |lane| crate::preview::preview_range(lane, &root, &rel, offset, length)).await?)
     }
 
     pub(super) async fn handle_project_fs_read_local(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -149,15 +145,15 @@ impl WorkspaceService {
             // The checks of the whole read, then the file held open as a transfer of this connection to page through.
             let (owner, t) = (Self::owner(req), self.transfers.clone());
             return value(
-                run_fallible(self.lanes.interactive, &cancel, move || {
-                    let (file, name, _) = fsops::local_file(&path)?;
-                    let opened = t.begin_local_read(&owner, &file.to_string_lossy())?;
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                    let (file, name, _) = fsops::local_file(lane, &path)?;
+                    let opened = t.begin_local_read(lane, &owner, &file.to_string_lossy())?;
                     Ok(json!({ "name": name, "size": opened.size, "mimeType": opened.mime_type, "transferId": opened.transfer_id, "version": opened.version }))
                 })
                 .await?,
             );
         }
-        value(json!(run_fallible(self.lanes.interactive, &cancel, move || fsops::read_local(&path)).await?))
+        value(json!(run_fallible_in(self.lanes.interactive, &cancel, move |lane| fsops::read_local(lane, &path)).await?))
     }
 
     pub(super) async fn handle_project_fs_stat_local(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -172,17 +168,17 @@ impl WorkspaceService {
             .filter_map(|p| p.as_str().map(str::to_owned))
             .collect();
         let folders = (req.ctx.origin == easyhub_protocol::Origin::Relay).then(|| self.secret_folders());
-        let entries = run_fallible(self.lanes.interactive, &cancel, move || {
-            let scopes = folders.as_deref().map(crate::sensitive::scopes);
+        let entries = run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+            let scopes = folders.as_deref().map(|folders| crate::sensitive::scopes(lane, folders));
             let hidden = |path: &str| {
                 let scopes = scopes.as_ref()?;
-                crate::pathguard::absolute_local_path(path).ok().filter(|absolute| crate::sensitive::is_sensitive(absolute, scopes))
+                crate::pathguard::absolute_local_path(path).ok().filter(|absolute| crate::sensitive::is_sensitive(lane, absolute, scopes))
             };
             Ok(paths
                 .iter()
                 .map(|p| match hidden(p) {
                     Some(absolute) => json!({ "error": Self::not_there(&absolute).message }),
-                    None => fsops::stat_local(p).map(|e| json!(e)).unwrap_or_else(|e| json!({ "error": e.message })),
+                    None => fsops::stat_local(lane, p).map(|e| json!(e)).unwrap_or_else(|e| json!({ "error": e.message })),
                 })
                 .collect::<Vec<_>>())
         })
@@ -197,11 +193,14 @@ impl WorkspaceService {
         let (root, rel) = self.file_target(req, params).await?;
         let (content, expected) = (s(params, "content")?.to_owned(), s(params, "expectedContent")?.to_owned());
         let encoding = params.get("encoding").and_then(Value::as_str).map(fsops::parse_encoding).transpose()?;
-        let lone = (Self::held_lone(req, "/content"), Self::held_lone(req, "/expectedContent"));
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel])?).await;
+        let (content_lone, expected_lone) = (Self::held_lone(req, "/content"), Self::held_lone(req, "/expectedContent"));
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[&rel]).await?).await;
         let fs = self.fs.clone();
         let (note_root, note_rel) = (root.clone(), rel.clone());
-        let mtime = run_fallible(self.lanes.durability, &cancel, move || fs.write_text(&root, &rel, &content, &expected, encoding, lone)).await?;
+        let mtime = run_fallible_in(self.lanes.durability, &cancel, move |lane| {
+            fs.write_text(lane, &root, &fsops::TextWrite { rel: &rel, content: &content, expected: &expected, encoding, content_lone, expected_lone })
+        })
+        .await?;
         self.note_written(&note_root, &[&note_rel]);
         value(json!({ "mtimeMs": mtime }))
     }
@@ -214,10 +213,10 @@ impl WorkspaceService {
         let files = Self::batch_files(req, params)?;
         self.hide_from_device(req, files.iter().map(|f| root.join(&f.rel_path)).collect()).await?;
         let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &rels)?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &rels).await?).await;
         let fs = self.fs.clone();
         let (note_root, note_rels) = (root.clone(), files.iter().map(|f| f.rel_path.clone()).collect::<Vec<_>>());
-        run_fallible(self.lanes.durability, &cancel, move || fs.write_batch(&root, &files, true)).await?;
+        run_fallible_in(self.lanes.durability, &cancel, move |lane| fs.write_batch(lane, &root, &files, true)).await?;
         self.note_written(&note_root, &note_rels);
         value(json!({}))
     }
@@ -232,9 +231,9 @@ impl WorkspaceService {
         fsops::entry_segments(&name)?;
         let target = PathBuf::from(&dir).join(name.replace('\\', "/"));
         self.hide_from_device(req, vec![root.join(&target)]).await?;
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&target.to_string_lossy()])?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[&target.to_string_lossy()]).await?).await;
         let note_root = root.clone();
-        run_fallible(self.lanes.durability, &cancel, move || fsops::create_entry(&root, &dir, &name, directory)).await?;
+        run_fallible_in(self.lanes.durability, &cancel, move |lane| fsops::create_entry(lane, &root, &dir, &name, directory)).await?;
         self.note_written(&note_root, &[&target.to_string_lossy()]);
         value(json!({}))
     }
@@ -247,9 +246,9 @@ impl WorkspaceService {
         let (rel, new_name) = (s(params, "rel")?.to_owned(), s(params, "newName")?.to_owned());
         let destination = fsops::rename_destination_rel(&rel, &new_name)?;
         self.hide_from_device(req, vec![root.join(&rel), root.join(&destination)]).await?;
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel, &destination])?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[&rel, &destination]).await?).await;
         let (note_root, note_rel) = (root.clone(), rel.clone());
-        run_fallible(self.lanes.durability, &cancel, move || fsops::rename_entry(&root, &rel, &new_name)).await?;
+        run_fallible_in(self.lanes.durability, &cancel, move |lane| fsops::rename_entry(lane, &root, &rel, &new_name)).await?;
         self.note_written(&note_root, &[&note_rel, &destination]);
         value(json!({}))
     }
@@ -262,16 +261,16 @@ impl WorkspaceService {
         let (rel, target) = (s(params, "rel")?.to_owned(), s(params, "targetDirRel")?.to_owned());
         let leaf = |rel: &str| rel.rsplit('/').next().unwrap_or_default().to_owned();
         self.hide_from_device(req, vec![root.join(&rel), root.join(&target).join(leaf(&rel))]).await?;
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel, &target])?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[&rel, &target]).await?).await;
         let note_root = root.clone();
         if req.method.as_str() == "projectFs/move" {
             let (from, to) = (rel.clone(), format!("{}/{}", target, leaf(&rel)));
-            run_fallible(self.lanes.durability, &cancel, move || fsops::move_entry(&root, &rel, &target)).await?;
+            run_fallible_in(self.lanes.durability, &cancel, move |lane| fsops::move_entry(lane, &root, &rel, &target)).await?;
             self.note_written(&note_root, &[&from, &to]);
             value(json!({}))
         } else {
             let dir = target.clone();
-            let name = run_fallible(self.lanes.durability, &cancel, move || fsops::copy_entry(&root, &rel, &target)).await?;
+            let name = run_fallible_in(self.lanes.durability, &cancel, move |lane| fsops::copy_entry(lane, &root, &rel, &target)).await?;
             self.note_written(&note_root, &[&format!("{dir}/{name}")]);
             value(json!({ "name": name }))
         }
@@ -283,12 +282,12 @@ impl WorkspaceService {
         let value = |v: Value| Ok(Reply::Value(v));
         let root = self.root(req.ctx.origin, params).await?;
         let rel = s(params, "rel")?;
-        let target = project_entry_path(&root, rel)?;
+        let target = self.resolve_entry_path(&cancel, root.clone(), rel.to_owned()).await?;
         if target == crate::pathguard::lexical(&root) {
             return Err(WsError::invalid("Cannot trash the project root."));
         }
         self.hide_from_device(req, vec![target.clone()]).await?;
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[rel])?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[rel]).await?).await;
         let moved = target.clone();
         run_fallible(self.lanes.durability, &cancel, move || trash::delete(&moved).map_err(|e| WsError::new(Reason::Io, e.to_string()))).await?;
         self.note_written(&root, &[rel]);
@@ -306,9 +305,9 @@ impl WorkspaceService {
         let found = run_fallible_in(self.lanes.maintenance, &cancel, move |lane| {
             let mut found = crate::textsearch::search(lane, &root, &query, &|| token.is_cancelled())?;
             if let Some(folders) = folders {
-                let scopes = crate::sensitive::scopes(&folders);
+                let scopes = crate::sensitive::scopes(lane, &folders);
                 let (secret, open): (Vec<_>, Vec<_>) =
-                    found.files.into_iter().partition(|file| crate::sensitive::is_sensitive(&root.join(&file.rel_path), &scopes));
+                    found.files.into_iter().partition(|file| crate::sensitive::is_sensitive(lane, &root.join(&file.rel_path), &scopes));
                 found.match_count -= secret.iter().map(|file| file.matches.len()).sum::<usize>();
                 found.files = open;
             }
@@ -343,12 +342,12 @@ impl WorkspaceService {
             let rel_paths = match folders {
                 None => rel_paths,
                 Some(folders) => {
-                    let scopes = crate::sensitive::scopes(&folders);
+                    let scopes = crate::sensitive::scopes(lane, &folders);
                     let named = match rel_paths {
                         Some(paths) => paths,
                         None => crate::textsearch::search(lane, &plan_root, &query, &stop)?.files.into_iter().map(|file| file.rel_path).collect(),
                     };
-                    let open: Vec<String> = named.into_iter().filter(|rel| !crate::sensitive::is_sensitive(&plan_root.join(rel), &scopes)).collect();
+                    let open: Vec<String> = named.into_iter().filter(|rel| !crate::sensitive::is_sensitive(lane, &plan_root.join(rel), &scopes)).collect();
                     if open.is_empty() {
                         return Ok(None);
                     }
@@ -373,11 +372,11 @@ impl WorkspaceService {
             })
             .collect();
         let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &rels)?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &rels).await?).await;
         let paths: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
         let fs = self.fs.clone();
         let note_root = root.clone();
-        run_fallible(self.lanes.durability, &cancel, move || fs.write_batch(&root, &files, true)).await?;
+        run_fallible_in(self.lanes.durability, &cancel, move |lane| fs.write_batch(lane, &root, &files, true)).await?;
         self.note_written(&note_root, &paths);
         value(json!({ "filesChanged": paths.len(), "replacements": plan.replacements, "paths": paths }))
     }
@@ -396,11 +395,10 @@ impl WorkspaceService {
         let _claim = if mutating { Some(self.paths.acquire(vec![root.clone()]).await) } else { None };
         let this2 = self.clone();
         let lane_root = root.clone();
-        let (durability, interactive) = (self.lanes.durability, self.lanes.interactive);
+        let durability = self.lanes.durability;
         let task_cancel = cancel.clone();
         let run: std::pin::Pin<Box<dyn std::future::Future<Output = WsResult<Value>> + Send>> = Box::pin(async move {
-            let job = move || this2.fs.recovery.execute(&lane_root, action);
-            let response = if mutating { run_fallible(durability, &task_cancel, job).await? } else { run_fallible(interactive, &task_cancel, job).await? };
+            let response = run_fallible_in(durability, &task_cancel, move |lane| this2.fs.recovery.execute(lane, &lane_root, action)).await?;
             Ok(json!(response))
         });
         let response = match self.managed.get() {

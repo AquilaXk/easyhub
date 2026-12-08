@@ -76,7 +76,7 @@ pub fn text_files<P: ReadProof>(proof: &P, root: &Path, stop: &dyn Fn() -> bool)
 /// A link is listed only when its canonical target lies inside the project (and
 /// is not the project itself) and is not excluded as its own path would be.
 fn link_allowed<P: ReadProof>(proof: &P, root_real: &Path, root: &Path, path: &str, directory: bool, include_ignored: bool) -> bool {
-    let Ok(target) = canonical(&root.join(path)) else { return false };
+    let Ok(target) = canonical(proof, &root.join(path)) else { return false };
     let Ok(inside) = target.strip_prefix(root_real) else { return false };
     let segments: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     if segments.is_empty() || segments.iter().any(|s| INDEX_PRUNED.contains(&s.as_str())) {
@@ -179,7 +179,7 @@ pub fn walk_directories<P: ReadProof>(
 /// Every listed path of the project plus the folders the cap left unvisited.
 pub fn index_paths<P: ReadProof>(proof: &P, root: &Path, include_ignored: bool, max_entries: usize, stop: &dyn Fn() -> bool) -> (Vec<String>, Vec<Pending>) {
     let mut paths = Vec::new();
-    let Ok(root_real) = canonical(root) else { return (paths, Vec::new()) };
+    let Ok(root_real) = canonical(proof, root) else { return (paths, Vec::new()) };
     let start = VecDeque::from([Pending { relative: String::new(), rules: Vec::new() }]);
     let spec = WalkSpec { root, root_real: &root_real, include_ignored, max_entries };
     let pending = walk_directories(proof, spec, start, stop, &mut |p| paths.push(p));
@@ -197,7 +197,7 @@ pub fn matches_beyond<P: ReadProof>(
     stop: &dyn Fn() -> bool,
     keep: &dyn Fn(&str) -> bool,
 ) -> (Vec<String>, bool) {
-    let Ok(root_real) = canonical(root) else { return (Vec::new(), false) };
+    let Ok(root_real) = canonical(proof, root) else { return (Vec::new(), false) };
     let mut found = Vec::new();
     let spec = WalkSpec { root, root_real: &root_real, include_ignored, max_entries: usize::MAX };
     let left = walk_directories(proof, spec, pending.iter().cloned().collect(), stop, &mut |p| {
@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn a_walk_stopped_midway_returns_what_it_found_before_and_is_not_finished() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         for d in ["a", "b", "c"] {
             easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, root.join(d)).unwrap();
             easyhub_fsio::write(&easyhub_fsio::Unlaned, root.join(d).join("hit.txt"), "").unwrap();

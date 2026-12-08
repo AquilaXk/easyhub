@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run); the service never calls them on an async thread"
-)]
 //! Media leases of a paired device's project-file previews: an unguessable id for a file that is no gallery asset, so a phone
 //! streams a preview's image, audio or video by ranged requests.
 //!
@@ -10,7 +5,6 @@
 //! [`open_authorized_ro`] and serves only that file, still inside the folder. A lease lasts [`LEASE_TTL_MS`], the oldest of more
 //! than [`MAX_LEASES`] is dropped, and it answers only the paired device it was minted for.
 
-use std::fs::File;
 use std::future::Future;
 use std::io::Read;
 use std::io::Seek;
@@ -22,6 +16,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use easyhub_fsio::File;
+use easyhub_fsio::ReadProof;
+use easyhub_rt::InLane;
+use easyhub_rt::InteractiveIo;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -71,7 +69,7 @@ pub struct ProjectFileLeases {
 }
 
 /// Whether what authorized a stream still holds: asked before every read of it.
-type Valid = Arc<dyn Fn() -> bool + Send + Sync>;
+type Valid = Arc<dyn Fn(&InLane<InteractiveIo>) -> bool + Send + Sync>;
 /// Re-resolve the permission that minted this preview against the current project or file-grant state.
 pub(crate) type Authorize = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
@@ -137,8 +135,8 @@ impl LeasedFile {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let (file, valid) = (Arc::clone(&self.file), Arc::clone(&self.valid));
-        let read = crate::lanes::run(self.lanes.interactive, &CancellationToken::new(), move || -> std::io::Result<Vec<u8>> {
-            if !valid() {
+        let read = crate::lanes::run_in(self.lanes.interactive, &CancellationToken::new(), move |lane| -> std::io::Result<Vec<u8>> {
+            if !valid(lane) {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
             }
             let mut file = &*file;
@@ -153,7 +151,7 @@ impl LeasedFile {
                 filled += read;
             }
             bytes.truncate(filled);
-            if !valid() {
+            if !valid(lane) {
                 return Err(std::io::ErrorKind::NotFound.into());
             }
             Ok(bytes)
@@ -200,7 +198,9 @@ impl DownloadFile {
     /// Up to `length` bytes from `offset`; a lease that ended or a file that changed is `NotFound` or a short read.
     pub async fn read(&self, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
         let (transfers, lease) = (Arc::clone(&self.transfers), self.lease.clone());
-        let read = crate::lanes::run(self.lanes.interactive, &CancellationToken::new(), move || transfers.read_media(&lease, offset, length as u64)).await;
+        let read =
+            crate::lanes::run_in(self.lanes.interactive, &CancellationToken::new(), move |lane| transfers.read_media(lane, &lease, offset, length as u64))
+                .await;
         use crate::error::Reason;
         match read.and_then(|inner| inner) {
             Ok(bytes) => Ok(bytes),
@@ -226,15 +226,15 @@ pub fn download_file(transfers: &Arc<crate::transfer::Transfers>, lanes: Lanes, 
 /// must still be the very file that was opened, inside `within` (a deleted asset or a replaced file ends the stream).
 pub async fn open_within(lanes: Lanes, path: PathBuf, within: PathBuf, mime: String) -> Option<LeasedFile> {
     let (check_path, check_within) = (path.clone(), within.clone());
-    let opened = crate::lanes::run(lanes.interactive, &CancellationToken::new(), move || {
-        let opened = open_authorized_ro(&path, &within).ok()?;
-        let meta = opened.file.metadata().ok()?;
+    let opened = crate::lanes::run_in(lanes.interactive, &CancellationToken::new(), move |lane| {
+        let opened = open_authorized_ro(lane, &path, &within).ok()?;
+        let meta = opened.file.metadata(lane).ok()?;
         Some((opened.file, opened.id, meta.len(), format!("{}:{}", mtime_ms(&meta), meta.len())))
     })
     .await
     .ok()??;
     let id = opened.1;
-    let valid: Valid = Arc::new(move || open_authorized_ro(&check_path, &check_within).is_ok_and(|now| now.id == id));
+    let valid: Valid = Arc::new(move |lane| open_authorized_ro(lane, &check_path, &check_within).is_ok_and(|now| now.id == id));
     // A gallery file is leased to no one: its deliveries are permitted by the requesting credential alone.
     Some(LeasedFile { file: Arc::new(opened.0), lanes, size: opened.2, mime, version: opened.3, valid, authorize: None, lease: None })
 }
@@ -327,13 +327,21 @@ impl ProjectFileLeases {
 
     /// `leaseMediaFile` over `openAuthorizedFile`: opens `rel` of `root` for `device` (a path outside the folder, through a link
     /// out of it, or that is no regular file is refused) and leases it. Blocking: a lane job.
-    pub fn mint(&self, root: &Path, rel: &str, mime: &str, device: &str) -> WsResult<String> {
-        self.mint_with_authority(root, rel, mime, device, None)
+    pub fn mint<P: ReadProof>(&self, lane: &P, root: &Path, rel: &str, mime: &str, device: &str) -> WsResult<String> {
+        self.mint_with_authority(lane, root, rel, mime, device, None)
     }
 
-    pub(crate) fn mint_with_authority(&self, root: &Path, rel: &str, mime: &str, device: &str, authorize: Option<Authorize>) -> WsResult<String> {
-        let path = project_entry_path(root, rel)?;
-        let opened = open_authorized_ro(&path, root)?;
+    pub(crate) fn mint_with_authority<P: ReadProof>(
+        &self,
+        lane: &P,
+        root: &Path,
+        rel: &str,
+        mime: &str,
+        device: &str,
+        authorize: Option<Authorize>,
+    ) -> WsResult<String> {
+        let path = project_entry_path(lane, root, rel)?;
+        let opened = open_authorized_ro(lane, &path, root)?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut leases = self.leases();
         let now = (self.now)();
@@ -382,12 +390,12 @@ impl ProjectFileLeases {
         }
         let lanes = self.lanes;
         let (check_root, check_path) = (root.clone(), path.clone());
-        let opened = crate::lanes::run(lanes.interactive, &CancellationToken::new(), move || {
-            let opened = open_authorized_ro(&path, &root).ok()?;
+        let opened = crate::lanes::run_in(lanes.interactive, &CancellationToken::new(), move |lane| {
+            let opened = open_authorized_ro(lane, &path, &root).ok()?;
             if opened.id != id {
                 return None;
             }
-            let version = file_version(&opened.file).ok()?;
+            let version = file_version(lane, &opened.file).ok()?;
             Some((opened.file, version))
         })
         .await
@@ -396,9 +404,10 @@ impl ProjectFileLeases {
         // Reopen and prove the path again around every read; holding a descriptor is not proof that its path is still authorized.
         let valid: Valid = {
             let (leases, asset, device) = (Arc::clone(self), asset_id.to_owned(), device.to_owned());
-            Arc::new(move || {
+            Arc::new(move |lane| {
                 leases.holds(&asset, &device)
-                    && open_authorized_ro(&check_path, &check_root).is_ok_and(|current| file_version(&current.file).is_ok_and(|current| current == version))
+                    && open_authorized_ro(lane, &check_path, &check_root)
+                        .is_ok_and(|current| file_version(lane, &current.file).is_ok_and(|current| current == version))
             })
         };
         let commit: Commit = {
@@ -472,7 +481,7 @@ mod tests {
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap().join("project");
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap().join("project");
         std::fs::create_dir_all(&root).unwrap();
         (dir, root)
     }
@@ -488,7 +497,7 @@ mod tests {
         video.write_all(b"SEEKED-HERE").unwrap();
         drop(video);
         let leases = ProjectFileLeases::new(lanes());
-        let id = leases.mint(&root, "clip.mp4", "video/mp4", "phone-1").unwrap();
+        let id = leases.mint(&easyhub_fsio::Unlaned, &root, "clip.mp4", "video/mp4", "phone-1").unwrap();
         let served = leases.open(&id, "phone-1").await.expect("lease opens");
         assert_eq!((served.size(), served.mime()), (100 * 1024 * 1024, "video/mp4"));
         assert_eq!(served.read(60 * 1024 * 1024, 11).await.unwrap(), b"SEEKED-HERE");
@@ -510,10 +519,10 @@ mod tests {
             Arc::new(move || clock.load(Ordering::SeqCst))
         });
         // A path outside the project is never leased, by `..` or by an absolute name.
-        assert!(leases.mint(&root, "../outside.mp4", "video/mp4", "phone-1").is_err());
-        assert!(leases.mint(&root, &outside.to_string_lossy(), "video/mp4", "phone-1").is_err());
+        assert!(leases.mint(&easyhub_fsio::Unlaned, &root, "../outside.mp4", "video/mp4", "phone-1").is_err());
+        assert!(leases.mint(&easyhub_fsio::Unlaned, &root, &outside.to_string_lossy(), "video/mp4", "phone-1").is_err());
         assert!(leases.is_empty());
-        let id = leases.mint(&root, "in.mp3", "audio/mpeg", "phone-1").unwrap();
+        let id = leases.mint(&easyhub_fsio::Unlaned, &root, "in.mp3", "audio/mpeg", "phone-1").unwrap();
         assert!(leases.open(&id, "phone-1").await.is_some());
         assert!(leases.open(&id, "phone-2").await.is_none(), "another client");
         assert!(leases.open("not-a-lease", "phone-1").await.is_none());
@@ -538,7 +547,10 @@ mod tests {
         });
         let not_found = |result: std::io::Result<Vec<u8>>| result.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         // Unpair: the device's open stream reads no more; another device's goes on.
-        let (mine, theirs) = (leases.mint(&root, "a.mp4", "video/mp4", "phone-1").unwrap(), leases.mint(&root, "a.mp4", "video/mp4", "phone-2").unwrap());
+        let (mine, theirs) = (
+            leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-1").unwrap(),
+            leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-2").unwrap(),
+        );
         let (open_mine, open_theirs) = (leases.open(&mine, "phone-1").await.unwrap(), leases.open(&theirs, "phone-2").await.unwrap());
         assert_eq!(open_mine.read(0, 4).await.unwrap(), b"0123");
         leases.revoke_device("phone-1");
@@ -550,10 +562,10 @@ mod tests {
         clock.store(1_000 + LEASE_TTL_MS, Ordering::SeqCst);
         assert!(not_found(open_theirs.read(2, 2).await), "an expired lease");
         // The cap drops the oldest lease, and with it the stream.
-        let first = leases.mint(&root, "a.mp4", "video/mp4", "phone-3").unwrap();
+        let first = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-3").unwrap();
         let open_first = leases.open(&first, "phone-3").await.unwrap();
         for _ in 0..MAX_LEASES {
-            leases.mint(&root, "a.mp4", "video/mp4", "phone-4").unwrap();
+            leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-4").unwrap();
         }
         assert!(not_found(open_first.read(0, 2).await), "a lease dropped for the cap");
     }
@@ -587,7 +599,7 @@ mod tests {
     async fn a_commit_is_refused_once_the_lease_expires() {
         let f = commit_fixture();
         let mut ran = 0;
-        let expiring = f.leases.mint(&f.root, "a.mp4", "video/mp4", "phone-1").unwrap();
+        let expiring = f.leases.mint(&easyhub_fsio::Unlaned, &f.root, "a.mp4", "video/mp4", "phone-1").unwrap();
         let commit = f.commit_of(&expiring, "phone-1").await;
         assert!(commit(&mut || ran += 1));
         f.clock.store(1_000 + LEASE_TTL_MS, Ordering::SeqCst);
@@ -599,10 +611,10 @@ mod tests {
     async fn a_commit_is_refused_once_the_cap_evicts_the_lease() {
         let f = commit_fixture();
         let mut ran = 0;
-        let evicted = f.leases.mint(&f.root, "a.mp4", "video/mp4", "phone-3").unwrap();
+        let evicted = f.leases.mint(&easyhub_fsio::Unlaned, &f.root, "a.mp4", "video/mp4", "phone-3").unwrap();
         let commit = f.commit_of(&evicted, "phone-3").await;
         for _ in 0..MAX_LEASES {
-            f.leases.mint(&f.root, "a.mp4", "video/mp4", "phone-4").unwrap();
+            f.leases.mint(&easyhub_fsio::Unlaned, &f.root, "a.mp4", "video/mp4", "phone-4").unwrap();
         }
         assert!(!commit(&mut || ran += 1), "evicted for the cap");
         assert_eq!(ran, 0, "a refused commit runs nothing");
@@ -614,7 +626,7 @@ mod tests {
         let f = commit_fixture();
         let leases = f.leases.clone();
         let mut ran = 0;
-        let mine = leases.mint(&f.root, "a.mp4", "video/mp4", "phone-1").unwrap();
+        let mine = leases.mint(&easyhub_fsio::Unlaned, &f.root, "a.mp4", "video/mp4", "phone-1").unwrap();
         let commit = f.commit_of(&mine, "phone-1").await;
         let (entered, inside) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
@@ -770,7 +782,7 @@ mod tests {
         std::fs::write(root.join("a.mp4"), b"0123456789").unwrap();
         let manual = Manual::new(1_000);
         let leases = ProjectFileLeases::with_clock_and_sleeper(lanes(), manual.clock(), manual.clone());
-        let id = leases.mint(&root, "a.mp4", "video/mp4", "phone-1").unwrap();
+        let id = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-1").unwrap();
         let commit = leases.open(&id, "phone-1").await.unwrap().lease().unwrap().commit;
         let held = leases.leases();
         let waits = leases.lock_waits();
@@ -801,7 +813,7 @@ mod tests {
         let manual = Manual::new(1_000);
         let clock = manual.clock();
         let leases = ProjectFileLeases::with_clock_and_sleeper(lanes(), clock.clone(), manual.clone());
-        let id = leases.mint(&root, "a.mp4", "video/mp4", "phone-1").unwrap();
+        let id = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-1").unwrap();
         let ended = leases.open(&id, "phone-1").await.unwrap().lease().unwrap().ended;
         let mut scheduler = Box::pin(leases.run_expiry());
         assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked on the deadline");
@@ -829,12 +841,12 @@ mod tests {
             let leases = leases.clone();
             async move { leases.run_expiry().await }
         });
-        let first = leases.mint(&root, "a.mp4", "video/mp4", "phone-1").unwrap();
+        let first = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-1").unwrap();
         let ended = leases.open(&first, "phone-1").await.unwrap().lease().unwrap().ended;
         manual.asleep(1).await;
         // A second lease, minted half an hour later, has a later deadline of its own.
         manual.advance(LEASE_TTL_MS / 2);
-        let second = leases.mint(&root, "a.mp4", "video/mp4", "phone-2").unwrap();
+        let second = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-2").unwrap();
         let later = leases.open(&second, "phone-2").await.unwrap().lease().unwrap().ended;
         manual.asleep(2).await;
         manual.advance(LEASE_TTL_MS / 2 - 1);
@@ -849,11 +861,11 @@ mod tests {
         // An unpair removes its device's lease and ends its event; an eviction for the cap ends the oldest one's.
         leases.revoke_device("phone-2");
         assert!(ended_within(&later).await && leases.is_empty());
-        let evicted = leases.mint(&root, "a.mp4", "video/mp4", "phone-3").unwrap();
+        let evicted = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-3").unwrap();
         let evicted = leases.open(&evicted, "phone-3").await.unwrap().lease().unwrap().ended;
-        let kept = leases.mint(&root, "a.mp4", "video/mp4", "phone-4").unwrap();
+        let kept = leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-4").unwrap();
         for _ in 1..MAX_LEASES {
-            leases.mint(&root, "a.mp4", "video/mp4", "phone-4").unwrap();
+            leases.mint(&easyhub_fsio::Unlaned, &root, "a.mp4", "video/mp4", "phone-4").unwrap();
         }
         assert_eq!(leases.len(), MAX_LEASES);
         assert!(ended_within(&evicted).await, "the cap evicted the oldest and ended its event");
@@ -887,7 +899,7 @@ mod tests {
         let (_dir, root) = project();
         std::fs::write(root.join("a.webm"), b"first").unwrap();
         let leases = ProjectFileLeases::new(lanes());
-        let id = leases.mint(&root, "a.webm", "video/webm", "phone-1").unwrap();
+        let id = leases.mint(&easyhub_fsio::Unlaned, &root, "a.webm", "video/webm", "phone-1").unwrap();
         let opened = leases.open(&id, "phone-1").await.unwrap();
         assert_eq!(opened.read(0, 2).await.unwrap(), b"fi");
         std::fs::write(root.join("b.webm"), b"swapped in").unwrap();
@@ -911,7 +923,7 @@ mod tests {
                 Box::pin(async move { permission.load(Ordering::Acquire) })
             })
         };
-        let asset = leases.mint_with_authority(&root, "a.webm", "video/webm", "phone-1", Some(check)).unwrap();
+        let asset = leases.mint_with_authority(&easyhub_fsio::Unlaned, &root, "a.webm", "video/webm", "phone-1", Some(check)).unwrap();
         let opened = leases.open(&asset, "phone-1").await.unwrap();
         assert_eq!(opened.read(0, 3).await.unwrap(), b"abc");
         permission.store(false, Ordering::Release);
@@ -942,9 +954,9 @@ mod tests {
         let (_dir, root) = project();
         std::fs::write(root.join("a.png"), b"x").unwrap();
         let leases = ProjectFileLeases::new(lanes());
-        let first = leases.mint(&root, "a.png", "image/png", "phone-1").unwrap();
+        let first = leases.mint(&easyhub_fsio::Unlaned, &root, "a.png", "image/png", "phone-1").unwrap();
         for _ in 0..MAX_LEASES {
-            leases.mint(&root, "a.png", "image/png", "phone-2").unwrap();
+            leases.mint(&easyhub_fsio::Unlaned, &root, "a.png", "image/png", "phone-2").unwrap();
         }
         assert_eq!(leases.len(), MAX_LEASES);
         assert!(leases.leases().iter().all(|(id, _)| *id != first));

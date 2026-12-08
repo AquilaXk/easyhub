@@ -489,7 +489,8 @@ impl DomainService for WorkspaceService {
         if req.method.as_str() == "projectFs/trash" && opt_bool(&req.params, "viaHost") {
             let confined = async {
                 let root = this.root(req.ctx.origin, &req.params).await?;
-                let target = project_entry_path(&root, s(&req.params, "rel")?)?;
+                let rel = s(&req.params, "rel")?.to_owned();
+                let target = this.resolve_entry_path(&req.ctx.cancel, root.clone(), rel).await?;
                 if target == crate::pathguard::lexical(&root) {
                     return Err(WsError::invalid("Cannot trash the project root."));
                 }
@@ -510,7 +511,7 @@ impl DomainService for WorkspaceService {
             // The path is confined here; the window only renders it. A one-file grant names the granted file alone.
             let confined = async {
                 let (root, rel) = this.file_target(&req, &req.params).await?;
-                project_entry_path(&root, &rel)?;
+                this.resolve_entry_path(&req.ctx.cancel, root.clone(), rel.clone()).await?;
                 let granted = req.params.get("accessToken").is_some();
                 Ok::<_, WsError>(json!({ "root": root.to_string_lossy(), "rel": rel, "grant": granted }))
             };
@@ -1079,8 +1080,8 @@ impl WorkspaceService {
             loop {
                 transfers.wait_idle_due(&crate::transfer::TokioTimer).await;
                 let sweeping = transfers.clone();
-                let _ = run_fallible(lanes.durability, &cancel, move || {
-                    sweeping.sweep_idle();
+                let _ = run_fallible_in(lanes.durability, &cancel, move |lane| {
+                    sweeping.sweep_idle(lane);
                     Ok(())
                 })
                 .await;
@@ -1196,7 +1197,7 @@ impl WorkspaceService {
     async fn local_page_url(&self, req: &CoreRequest, server: &Arc<crate::pageserver::PageServer>) -> WsResult<Value> {
         let params = &req.params;
         let (root, rel) = self.file_target(req, params).await?;
-        project_entry_path(&root, &rel)?;
+        self.resolve_entry_path(&req.ctx.cancel, root.clone(), rel.clone()).await?;
         // A paired device's token was redeemed from the phone table above: its lease is the one file, with no desktop grant to ask.
         let scope = match params.get("accessToken").and_then(Value::as_str) {
             Some(_) if req.ctx.origin == easyhub_protocol::Origin::Relay => crate::pageserver::lease::PageScope::File { grant_token: None },
@@ -1401,16 +1402,25 @@ impl WorkspaceService {
         }
     }
 
+    async fn resolve_entry_path(&self, cancel: &CancellationToken, root: PathBuf, rel: String) -> WsResult<PathBuf> {
+        run_fallible_in(self.lanes.interactive, cancel, move |lane| project_entry_path(lane, &root, &rel)).await
+    }
+
     /// Lexical paths and their resolved aliases: a queued operation must not be
     /// redirected by a link changed while it waited.
-    fn claim_keys(root: &Path, rels: &[&str]) -> WsResult<Vec<PathBuf>> {
-        let mut keys = Vec::new();
-        for rel in rels {
-            let path = project_entry_path(root, rel)?;
-            keys.push(canonical_through_existing(&path)?);
-            keys.push(path);
-        }
-        Ok(keys)
+    async fn claim_keys(&self, cancel: &CancellationToken, root: &Path, rels: &[&str]) -> WsResult<Vec<PathBuf>> {
+        let root = root.to_path_buf();
+        let rels: Vec<String> = rels.iter().map(|rel| (*rel).to_owned()).collect();
+        run_fallible_in(self.lanes.interactive, cancel, move |lane| {
+            let mut keys = Vec::new();
+            for rel in &rels {
+                let path = project_entry_path(lane, &root, rel)?;
+                keys.push(canonical_through_existing(lane, &path)?);
+                keys.push(path);
+            }
+            Ok(keys)
+        })
+        .await
     }
 
     /// The folder and name an editor call works on. With an `accessToken` (a paired device's one-file grant, which reads the
@@ -1483,21 +1493,21 @@ impl WorkspaceService {
     ) -> Result<Value, CoreError> {
         let length =
             if (1..=crate::preview::RANGE_MAX).contains(&length) { length } else { return Err(self.map_error(req, WsError::invalid("length is invalid."))) };
-        run_fallible(self.lanes.interactive, &req.ctx.cancel, move || crate::visualize_pane::range(&scope, &rel, offset, length))
+        run_fallible_in(self.lanes.interactive, &req.ctx.cancel, move |lane| crate::visualize_pane::range(lane, &scope, &rel, offset, length))
             .await
             .map_err(|error| self.map_error(req, error))
     }
 
     /// A private copy of an admitted file's bytes, made through its authorized handle (`visualize_pane::private_copy`).
     pub async fn relay_private_copy(&self, req: &CoreRequest, root: String, rel: String) -> Result<crate::visualize_pane::PrivateCopy, CoreError> {
-        run_fallible(self.lanes.interactive, &req.ctx.cancel, move || crate::visualize_pane::private_copy(Path::new(&root), &rel))
+        run_fallible_in(self.lanes.durability, &req.ctx.cancel, move |lane| crate::visualize_pane::private_copy(lane, Path::new(&root), &rel))
             .await
             .map_err(|error| self.map_error(req, error))
     }
 
     /// A paired phone's metadata read of pane `index` (`visualize_pane::file`).
     pub async fn visualize_pane_file(&self, req: &CoreRequest, scope: crate::visualize_pane::PaneScope, index: usize) -> Result<Value, CoreError> {
-        run_fallible(self.lanes.interactive, &req.ctx.cancel, move || crate::visualize_pane::file(&scope, index))
+        run_fallible_in(self.lanes.interactive, &req.ctx.cancel, move |lane| crate::visualize_pane::file(lane, &scope, index))
             .await
             .map_err(|error| self.map_error(req, error))
     }
@@ -1513,12 +1523,12 @@ impl WorkspaceService {
                 // swapped for a link out of that folder is refused.
                 let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
                 let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                let absolute = project_entry_path(&folder, &name).map_err(beyond_plain)?;
+                let absolute = self.resolve_entry_path(&req.ctx.cancel, folder.clone(), name.clone()).await.map_err(beyond_plain)?;
                 return Ok(RelayTarget { root: folder, rel: name, absolute });
             }
         }
         let project = self.catalog.resolve(root).await?;
-        let absolute = project_entry_path(&project, rel).map_err(beyond_plain)?;
+        let absolute = self.resolve_entry_path(&req.ctx.cancel, project.clone(), rel.to_owned()).await.map_err(beyond_plain)?;
         self.hide_from_device(req, vec![absolute.clone()]).await?;
         Ok(RelayTarget { root: project, rel: rel.to_owned(), absolute })
     }

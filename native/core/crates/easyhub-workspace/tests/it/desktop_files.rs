@@ -52,7 +52,7 @@ struct Env {
 fn env(enabled: bool) -> Env {
     let tokens = easyhub_rt::testing::tokens();
     let dir = tempfile::tempdir().unwrap();
-    let base = canonical(dir.path()).unwrap();
+    let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     let root = base.join("project");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("page.html"), "<p>project page</p>").unwrap();

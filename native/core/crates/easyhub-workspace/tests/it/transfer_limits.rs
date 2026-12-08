@@ -41,7 +41,7 @@ fn remove_link(link: &Path) {
 #[test]
 fn a_directory_swapped_for_a_link_after_resolving_is_refused_at_open() {
     let dir = tempfile::tempdir().unwrap();
-    let base = canonical(dir.path()).unwrap();
+    let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     let (root, outside) = (base.join("project"), base.join("outside"));
     std::fs::create_dir_all(root.join("docs")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
@@ -49,18 +49,18 @@ fn a_directory_swapped_for_a_link_after_resolving_is_refused_at_open() {
     std::fs::write(outside.join("report.txt"), "SECRET").unwrap();
 
     // Resolved while `docs` is a real folder: the path passes the project check.
-    let resolved = project_entry_path(&root, "docs/report.txt").unwrap();
+    let resolved = project_entry_path(&easyhub_fsio::Unlaned, &root, "docs/report.txt").unwrap();
     // The race: `docs` becomes a link to the outside folder before the open.
     std::fs::remove_dir_all(root.join("docs")).unwrap();
     if !link_dir(&outside, &root.join("docs")) {
         eprintln!("SKIPPED: this account cannot create directory links");
         return;
     }
-    let err = open_authorized_ro(&resolved, &root).err().expect("the swapped path must be refused");
+    let err = open_authorized_ro(&easyhub_fsio::Unlaned, &resolved, &root).err().expect("the swapped path must be refused");
     assert_eq!(err.message, "The file resolves outside the project.");
     // Through the transfer service it never opens either (the check repeats on the real path).
     let transfers = Transfers::default();
-    assert!(transfers.begin_project_read("o", &root, "docs/report.txt").is_err());
+    assert!(transfers.begin_project_read(&easyhub_fsio::Unlaned, "o", &root, "docs/report.txt").is_err());
     assert_eq!(transfers.open_reads(), 0);
     remove_link(&root.join("docs"));
 }
@@ -113,16 +113,16 @@ static HEAP: CountingHeap = CountingHeap;
 fn a_2_gib_file_streams_with_memory_independent_of_its_size() {
     const SIZE: u64 = 2 * 1024 * 1024 * 1024;
     let dir = tempfile::tempdir().unwrap();
-    let root = canonical(dir.path()).unwrap();
+    let root = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     {
         let file = std::fs::File::create(root.join("big.bin")).unwrap();
         file.set_len(SIZE).unwrap();
     }
     let transfers = Transfers::default();
-    let opened = transfers.begin_project_read("dev", &root, "big.bin").unwrap();
+    let opened = transfers.begin_project_read(&easyhub_fsio::Unlaned, "dev", &root, "big.bin").unwrap();
     assert_eq!(opened.size, SIZE);
     // Warm the reader with a first page, then measure the rest.
-    let first = transfers.read_range(&["dev"], &opened.transfer_id, 0, RANGE_MAX_BYTES, None).unwrap();
+    let first = transfers.read_range(&easyhub_fsio::Unlaned, &["dev"], &opened.transfer_id, 0, RANGE_MAX_BYTES, None).unwrap();
     assert_eq!(first.length, RANGE_MAX_BYTES);
     drop(first);
     let held = HEAP_LIVE.load(Ordering::SeqCst);
@@ -131,7 +131,7 @@ fn a_2_gib_file_streams_with_memory_independent_of_its_size() {
     const SETTLING: u64 = 16;
     let (mut offset, mut pages, mut settled) = (RANGE_MAX_BYTES, 1u64, held);
     loop {
-        let page = transfers.read_range(&["dev"], &opened.transfer_id, offset, RANGE_MAX_BYTES, None).unwrap();
+        let page = transfers.read_range(&easyhub_fsio::Unlaned, &["dev"], &opened.transfer_id, offset, RANGE_MAX_BYTES, None).unwrap();
         offset += page.length;
         pages += 1;
         if pages == SETTLING {

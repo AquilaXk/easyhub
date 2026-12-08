@@ -537,7 +537,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let root = crate::pathguard::canonical(dir.path()).unwrap();
+            let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
             let files = ["a.txt", "b.txt"].map(|name| root.join(name)).to_vec();
             for file in &files {
                 std::fs::write(file, "fixture").unwrap();

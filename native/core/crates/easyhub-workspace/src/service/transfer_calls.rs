@@ -13,13 +13,13 @@ impl WorkspaceService {
                 let root = self.root(req.ctx.origin, source).await?;
                 let rel = s(source, "rel")?.to_owned();
                 self.hide_from_device(req, vec![root.join(&rel)]).await?;
-                run_fallible(self.lanes.interactive, &cancel, move || t.begin_project_read(&owner, &root, &rel)).await?
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_project_read(lane, &owner, &root, &rel)).await?
             }
             Some("granted") => {
                 let (grants, credential, connection) = self.phone_grants_for(req)?;
                 let granted = grants.redeem(&credential, connection, s(source, "accessToken")?, s(source, "projectPath")?, s(source, "relPath")?).await?;
                 let (root, rel) = (granted.root, granted.rel);
-                run_fallible(self.lanes.interactive, &cancel, move || t.begin_project_read(&owner, &root, &rel)).await?
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_project_read(lane, &owner, &root, &rel)).await?
             }
             Some("localFile") => {
                 // An absolute path is the desktop's and an SSH window's; a paired device reads outside its
@@ -28,7 +28,7 @@ impl WorkspaceService {
                     return Err(WsError::denied("A paired device reads local files through a granted-file permission."));
                 }
                 let path = s(source, "path")?.to_owned();
-                run_fallible(self.lanes.interactive, &cancel, move || t.begin_local_read(&owner, &path)).await?
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_local_read(lane, &owner, &path)).await?
             }
             Some("export") if req.ctx.origin == easyhub_protocol::Origin::Relay => {
                 return Err(WsError::denied("A paired device downloads exports through a download grant."));
@@ -36,7 +36,7 @@ impl WorkspaceService {
             Some(kind) => match self.sources.iter().find(|x| x.kind() == kind) {
                 Some(found) => {
                     let file = found.open(source, &cancel).await?;
-                    self.transfers.begin_source(&owner, file)?
+                    run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_source(lane, &owner, file)).await?
                 }
                 None => return Err(WsError::new(Reason::Unsupported, "This transfer source is served by another domain.")),
             },
@@ -70,15 +70,17 @@ impl WorkspaceService {
             }
             let (root, rel) = (self.root(req.ctx.origin, params).await?, s(params, "rel")?.to_owned());
             self.hide_from_device(req, vec![root.join(&rel)]).await?;
-            return value(run_fallible(self.lanes.interactive, &cancel, move || crate::transfer::read_path_range(&root, &rel, offset, length)).await?);
+            return value(
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| crate::transfer::read_path_range(lane, &root, &rel, offset, length)).await?,
+            );
         }
         let id = s(params, "transferId")?.to_owned();
         let (owner, connection, t) = (self.download_owner(req), Self::owner(req), self.transfers.clone());
         let owners = [owner.as_str(), connection.as_str()];
         let version = params.get("version").and_then(Value::as_str).map(str::to_owned);
-        let range = run_fallible(self.lanes.interactive, &cancel, {
+        let range = run_fallible_in(self.lanes.interactive, &cancel, {
             let (owners, id) = (owners.map(str::to_owned), id.clone());
-            move || t.read_range(&[owners[0].as_str(), owners[1].as_str()], &id, offset, length, version.as_deref())
+            move |lane| t.read_range(lane, &[owners[0].as_str(), owners[1].as_str()], &id, offset, length, version.as_deref())
         })
         .await?;
         // The lane answered some time after the range took its last look: a revoke that landed since is never followed by bytes.
@@ -136,37 +138,42 @@ impl WorkspaceService {
                 input.insert("sessionId".into(), json!(&session));
                 let file = render.open(&json!({ "kind": "export", "input": input }), &cancel).await.map_err(crate::transfer::source_refusal)?;
                 // Once the host has rendered a file, authorization takes cleanup ownership even on refusal.
-                return value(json!(t.authorize_source(&owner, &session, mark, file)?));
+                return value(json!(
+                    run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.authorize_source(lane, &owner, &session, mark, file)).await?
+                ));
             }
             crate::transfer::DownloadRequest::Project(rel) => {
                 let root = project
                     .ok_or_else(|| WsError::new(Reason::Download("file-download:outside-project"), "The file is outside the conversation's project."))?;
-                run_fallible(self.lanes.interactive, &cancel, move || {
-                    not_secret(crate::transfer::open_project_download(&root, &rel, &|point| t.point(point))?, folders.as_deref())
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                    not_secret(lane, crate::transfer::open_project_download(lane, &root, &rel, &|point| t.point(point))?, folders.as_deref())
                 })
                 .await?
             }
             crate::transfer::DownloadRequest::Session(path) => {
                 let cwd = row.cwd.clone();
-                run_fallible(self.lanes.interactive, &cancel, move || {
-                    let file = crate::transfer::open_session_download(&path, &cwd, project.as_deref(), given.as_deref(), &|point| t.point(point))?;
-                    not_secret(file, folders.as_deref())
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                    let file = crate::transfer::open_session_download(lane, &path, &cwd, project.as_deref(), given.as_deref(), &|point| t.point(point))?;
+                    not_secret(lane, file, folders.as_deref())
                 })
                 .await?
             }
             crate::transfer::DownloadRequest::Media(asset) => {
                 // Node's `authorizeMediaAsset`: the conversation is in the catalog (above), the asset is the media store's.
                 let entry = grants.store.media(&asset).await?;
-                run_fallible(self.lanes.interactive, &cancel, move || crate::transfer::open_media_download(entry.as_ref(), &|point| t.point(point))).await?
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                    crate::transfer::open_media_download(lane, entry.as_ref(), &|point| t.point(point))
+                })
+                .await?
             }
             crate::transfer::DownloadRequest::Link(href) => {
                 // Node's `authorizeLinkedFile`: the link decoded as the desktop decodes it, then opened as a path the conversation names.
                 let path = crate::transfer::link_path(&href)
                     .ok_or_else(|| WsError::new(Reason::Download("file-download:not-a-file"), "Only files on this PC can be downloaded."))?;
                 let cwd = row.cwd.clone();
-                run_fallible(self.lanes.interactive, &cancel, move || {
-                    let file = crate::transfer::open_session_download(&path, &cwd, project.as_deref(), given.as_deref(), &|point| t.point(point))?;
-                    not_secret(file, folders.as_deref())
+                run_fallible_in(self.lanes.interactive, &cancel, move |lane| {
+                    let file = crate::transfer::open_session_download(lane, &path, &cwd, project.as_deref(), given.as_deref(), &|point| t.point(point))?;
+                    not_secret(lane, file, folders.as_deref())
                 })
                 .await?
             }
@@ -179,16 +186,16 @@ impl WorkspaceService {
                     .ok_or_else(|| WsError::new(Reason::Unsupported, "Attachments are not available."))?;
                 let read = source.bytes(&json!({ "sessionId": session, "attachmentId": id }), &cancel).await.map_err(crate::transfer::source_refusal)?;
                 let (owner, session) = (owner.clone(), session.clone());
-                run_fallible(self.lanes.interactive, &cancel, move || t.stage(&owner, &session, &read.bytes, read.name, read.mime_type)).await?
+                run_fallible_in(self.lanes.durability, &cancel, move |lane| t.stage(lane, &owner, &session, &read.bytes, read.name, read.mime_type)).await?
             }
             crate::transfer::DownloadRequest::Folder(path) => {
                 // Node's `authorizeFolderZip`: the folder as the conversation names it, zipped as `zipFolder` zips it, staged.
                 let cwd = row.cwd.clone();
                 let (root, given, kept) = (project.clone(), given.clone(), folders.clone());
-                let folder = run_fallible(self.lanes.maintenance, &cancel, move || {
-                    let folder = crate::transfer::phone_folder(&path, &cwd, root.as_deref(), given.as_deref())?;
+                let folder = run_fallible_in(self.lanes.maintenance, &cancel, move |lane| {
+                    let folder = crate::transfer::phone_folder(lane, &path, &cwd, root.as_deref(), given.as_deref())?;
                     match &kept {
-                        Some(kept) if crate::sensitive::is_sensitive(&folder, &crate::sensitive::scopes(kept)) => Err(download_gone()),
+                        Some(kept) if crate::sensitive::is_sensitive(lane, &folder, &crate::sensitive::scopes(lane, kept)) => Err(download_gone()),
                         _ => Ok(folder),
                     }
                 })
@@ -208,11 +215,13 @@ impl WorkspaceService {
                 let (t, owner, session) = (self.transfers.clone(), owner.clone(), session.clone());
                 let (opened, secret) = run_fallible_in(self.lanes.maintenance, &cancel, move |lane| {
                     // A paired device's archive leaves the secret files out and says how many.
-                    let scopes = folders.as_deref().map(crate::sensitive::scopes);
-                    let (secret, files): (Vec<_>, Vec<_>) =
-                        scan.files.into_iter().partition(|file| scopes.as_ref().is_some_and(|scopes| crate::sensitive::is_sensitive(&file.absolute, scopes)));
+                    let scopes = folders.as_deref().map(|folders| crate::sensitive::scopes(lane, folders));
+                    let (secret, files): (Vec<_>, Vec<_>) = scan
+                        .files
+                        .into_iter()
+                        .partition(|file| scopes.as_ref().is_some_and(|scopes| crate::sensitive::is_sensitive(lane, &file.absolute, scopes)));
                     let (archive, name) = crate::transfer::folder_zip(lane, &folder, &files, &|point| t.point(point))?;
-                    Ok((t.stage(&owner, &session, &archive, name, "application/zip".into())?, secret.len() as u64))
+                    Ok((t.stage(lane, &owner, &session, &archive, name, "application/zip".into())?, secret.len() as u64))
                 })
                 .await?;
                 left_out = Some(crate::transfer::LeftOut { ignored, secret });
@@ -220,7 +229,7 @@ impl WorkspaceService {
             }
         };
         let t = self.transfers.clone();
-        let mut authorized = t.authorize(&owner, &session, mark, opened)?;
+        let mut authorized = run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.authorize(lane, &owner, &session, mark, opened)).await?;
         authorized.left_out = left_out;
         value(json!(authorized))
     }
@@ -230,7 +239,7 @@ impl WorkspaceService {
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
         let (owner, t, id) = (self.download_owner(req), self.transfers.clone(), crate::transfer::required_download_id(params.get("grantId"), "grant id")?);
-        value(json!(run_fallible(self.lanes.interactive, &cancel, move || t.begin_grant(&owner, &id)).await?))
+        value(json!(run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.begin_grant(lane, &owner, &id)).await?))
     }
 
     pub(super) async fn handle_transfer_finish_read(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -239,7 +248,7 @@ impl WorkspaceService {
         let value = |v: Value| Ok(Reply::Value(v));
         let (owner, t, id) =
             (self.download_owner(req), self.transfers.clone(), crate::transfer::required_download_id(params.get("transferId"), "transfer id")?);
-        value(json!(run_fallible(self.lanes.interactive, &cancel, move || t.finish_read(&owner, &id)).await?))
+        value(json!(run_fallible_in(self.lanes.interactive, &cancel, move |lane| t.finish_read(lane, &owner, &id)).await?))
     }
 
     pub(super) async fn handle_transfer_end_read(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -270,7 +279,7 @@ impl WorkspaceService {
             .ok_or_else(|| WsError::invalid("size is invalid."))?;
         let dir = self.user_data.join("attachments").join(scope);
         let (owner, name, t) = (Self::owner(req), s(params, "name")?.to_owned(), self.transfers.clone());
-        let id = run_fallible(self.lanes.durability, &cancel, move || t.begin_staged(&owner, &dir, &name, size)).await?;
+        let id = run_fallible_in(self.lanes.durability, &cancel, move |lane| t.begin_staged(lane, &owner, &dir, &name, size)).await?;
         value(json!({ "transferId": id, "uploadId": id, "chunkBytes": self.upload_chunk_bytes, "maxBytes": UPLOAD_MAX_BYTES }))
     }
 
@@ -282,8 +291,8 @@ impl WorkspaceService {
         let rel = s(params, "rel")?.to_owned();
         let size = params.get("size").and_then(Value::as_u64).ok_or_else(|| WsError::invalid("size is invalid."))?;
         let (owner, t) = (Self::owner(req), self.transfers.clone());
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel])?).await;
-        let id = run_fallible(self.lanes.durability, &cancel, move || t.begin_write(&owner, &root, &rel, size)).await?;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[&rel]).await?).await;
+        let id = run_fallible_in(self.lanes.durability, &cancel, move |lane| t.begin_write(lane, &owner, &root, &rel, size)).await?;
         value(json!({ "transferId": id }))
     }
 
@@ -296,7 +305,7 @@ impl WorkspaceService {
         let offset = params.get("offset").and_then(Value::as_u64);
         let encoded = params.get("bytesB64").and_then(Value::as_str).unwrap_or_default().to_owned();
         let (owner, t) = (Self::owner(req), self.transfers.clone());
-        let received = run_fallible(self.lanes.durability, &cancel, move || t.write_chunk(&owner, &id, offset, &encoded)).await?;
+        let received = run_fallible_in(self.lanes.durability, &cancel, move |lane| t.write_chunk(lane, &owner, &id, offset, &encoded)).await?;
         value(json!({ "received": received }))
     }
 
@@ -306,7 +315,7 @@ impl WorkspaceService {
         let value = |v: Value| Ok(Reply::Value(v));
         let id = s(params, "transferId")?.to_owned();
         let (owner, t) = (Self::owner(req), self.transfers.clone());
-        let (size, path) = run_fallible(self.lanes.durability, &cancel, move || t.commit(&owner, &id)).await?;
+        let (size, path) = run_fallible_in(self.lanes.durability, &cancel, move |lane| t.commit(lane, &owner, &id)).await?;
         self.note_anything();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         value(json!({ "size": size, "absolutePath": path.to_string_lossy(), "name": name, "dir": false }))
@@ -314,8 +323,11 @@ impl WorkspaceService {
 
     pub(super) async fn handle_transfer_abort(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
         let params = &req.params;
+        let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
-        value(json!({ "aborted": self.transfers.abort(&Self::owner(req), s(params, "transferId")?) }))
+        let (owner, id, t) = (Self::owner(req), s(params, "transferId")?.to_owned(), self.transfers.clone());
+        let aborted = crate::lanes::run_in(self.lanes.durability, &cancel, move |lane| t.abort(lane, &owner, &id)).await?;
+        value(json!({ "aborted": aborted }))
     }
 
     pub(super) async fn handle_transfer_server_download_begin(self: &Arc<Self>, req: &CoreRequest) -> WsResult<Reply> {
@@ -382,7 +394,7 @@ impl WorkspaceService {
             let id = s(params, "attachmentId")?.to_owned();
             let (bytes, name) = (read.bytes, read.name);
             let size = bytes.len();
-            let path = run_fallible(self.lanes.durability, &cancel, move || crate::transfer::stage_attachment(&id, &name, &bytes)).await?;
+            let path = run_fallible_in(self.lanes.durability, &cancel, move |lane| crate::transfer::stage_attachment(lane, &id, &name, &bytes)).await?;
             let token = grants.mint(&credential, connection, &path, &session).await?;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let folder = path.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
@@ -392,7 +404,7 @@ impl WorkspaceService {
         let path = s(params, "path")?.to_owned();
         let session = params.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
         self.hide_from_device(req, vec![crate::pathguard::absolute_local_path(&path)?]).await?;
-        let entry = run_fallible(self.lanes.interactive, &cancel, move || fsops::stat_local(&path)).await?;
+        let entry = run_fallible_in(self.lanes.interactive, &cancel, move |lane| fsops::stat_local(lane, &path)).await?;
         let mut row = json!(entry);
         if !entry.dir {
             let absolute = PathBuf::from(&entry.absolute_path);
@@ -421,7 +433,7 @@ impl WorkspaceService {
         let root = self.catalog.resolve(s(params, "path")?).await?;
         let rel = params.get("rel").and_then(Value::as_str).unwrap_or_default().to_owned();
         let permanent = opt_bool(params, "permanent");
-        let _claim = self.paths.acquire(Self::claim_keys(&root, &[&rel])?).await;
+        let _claim = self.paths.acquire(self.claim_keys(&cancel, &root, &[&rel]).await?).await;
         let (note_root, note_rel) = (root.clone(), rel.clone());
         let outcome = run_fallible_in(self.lanes.durability, &cancel, move |lane| crate::servertrash::entry(lane, &root, &rel, permanent)).await?;
         self.note_written(&note_root, &[&note_rel]);
@@ -436,9 +448,13 @@ fn download_gone() -> WsError {
 
 /// A paired device's download of a secret file ([`crate::sensitive`], judged where the open file really is) finds no file; `folders`
 /// is `None` for a caller that is not judged.
-fn not_secret(file: crate::transfer::DownloadFile, folders: Option<&[PathBuf]>) -> WsResult<crate::transfer::DownloadFile> {
+fn not_secret<P: easyhub_fsio::ReadProof>(
+    lane: &P,
+    file: crate::transfer::DownloadFile,
+    folders: Option<&[PathBuf]>,
+) -> WsResult<crate::transfer::DownloadFile> {
     match folders {
-        Some(folders) if crate::sensitive::is_sensitive(&file.location, &crate::sensitive::scopes(folders)) => Err(download_gone()),
+        Some(folders) if crate::sensitive::is_sensitive(lane, &file.location, &crate::sensitive::scopes(lane, folders)) => Err(download_gone()),
         _ => Ok(file),
     }
 }

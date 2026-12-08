@@ -927,7 +927,7 @@ pub(crate) mod blocking {
         let shims: &[&str] = if cfg!(windows) { &["npm", "npm.cmd"] } else { &["npm"] };
         for dir in path_dirs(env) {
             for shim in shims {
-                let Ok(real) = easyhub_workspace::pathguard::canonical(&dir.join(shim)) else { continue };
+                let Ok(real) = easyhub_workspace::pathguard::canonical(lane, &dir.join(shim)) else { continue };
                 let Some(bin) = real.parent() else { continue };
                 let npm = bin.parent();
                 let modules = npm.and_then(Path::parent);
@@ -952,7 +952,7 @@ pub(crate) mod blocking {
         if let Some(dir) = node.parent() {
             exec_dirs.push(dir.to_path_buf());
         }
-        if let Some(dir) = easyhub_workspace::pathguard::canonical(node).ok().and_then(|real| real.parent().map(Path::to_path_buf))
+        if let Some(dir) = easyhub_workspace::pathguard::canonical(lane, node).ok().and_then(|real| real.parent().map(Path::to_path_buf))
             && !exec_dirs.contains(&dir)
         {
             exec_dirs.push(dir);

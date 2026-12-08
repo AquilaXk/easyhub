@@ -64,9 +64,9 @@ fn resolve_from(base: &Path, target: &str) -> String {
 /// `canonicalPath` (`paths.mjs`): `path.resolve` (`..` folded), then the real path of the nearest
 /// existing ancestor with the rest appended, so a link and a short name lead to the same folder
 /// whether or not the folder exists. A real path that cannot be read leaves the resolved one.
-fn canonical_path(_lane: &InLane<MaintenanceIo>, value: &str) -> String {
+fn canonical_path(lane: &InLane<MaintenanceIo>, value: &str) -> String {
     let full = node_resolve(value);
-    canonical_through_existing(Path::new(&full)).map_or(full, |real| real.to_string_lossy().into_owned())
+    canonical_through_existing(lane, Path::new(&full)).map_or(full, |real| real.to_string_lossy().into_owned())
 }
 
 /// `pathKey`: the canonical path without trailing separators, folded to lower case on Windows.
@@ -192,7 +192,7 @@ mod tests {
     #[tokio::test]
     async fn spellings_of_a_folder_are_judged_on_canonical_paths_as_node_does() {
         let temp = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(temp.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, temp.path()).unwrap();
         let sight = GitSight::new(easyhub_rt::testing::tokens().maintenance_io);
         let main = checkout(&root, "main").await;
         checkout(&root, "other").await;

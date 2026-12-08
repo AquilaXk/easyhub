@@ -138,7 +138,7 @@ fn preview(line: &str) -> String {
 
 /// A candidate's text; `None` when it is no searchable text file.
 pub fn readable_text<P: ReadProof>(proof: &P, root: &Path, rel: &str) -> Option<String> {
-    let path = project_entry_path(root, rel).ok()?;
+    let path = project_entry_path(proof, root, rel).ok()?;
     let meta = easyhub_fsio::metadata(proof, &path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn matches_the_recorded_node_results() {
         let dir = project();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let found = search(&easyhub_fsio::Unlaned, &root, &q("hello"), &|| false).unwrap();
         assert_eq!(found.match_count, 6);
         assert_eq!(found.files[1].matches[0].column, 7);
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn invalid_pattern_message_is_the_node_text() {
         let dir = project();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let error = search(&easyhub_fsio::Unlaned, &root, &TextQuery { regex: true, ..q("(") }, &|| false).unwrap_err();
         assert_eq!(error.message, "Invalid search pattern: Invalid regular expression: /(/giu: Unterminated group");
     }
@@ -378,7 +378,7 @@ mod tests {
         easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join("one.txt"), "😀 Needle\r\nneedles\r\nNEEDLE\n").unwrap();
         easyhub_fsio::create_dir(&easyhub_fsio::Unlaned, dir.path().join("docs")).unwrap();
         easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join("docs/two.md"), "a needle\n").unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let find = |query: TextQuery| search(&easyhub_fsio::Unlaned, &root, &query, &|| false).unwrap();
         let hits = find(q("needle"));
         assert_eq!(hits.match_count, 4);
@@ -400,7 +400,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join("a.txt"), "key=1\nkey=2\n").unwrap();
         easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join("b.txt"), "key=3\n").unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let regex = TextQuery { regex: true, match_case: true, ..q("key=(\\d)") };
         let plan = plan_replace(&easyhub_fsio::Unlaned, &root, &regex, "v$1[$&]$$", None, &|| false).unwrap();
         assert_eq!((plan.replacements, plan.writes.len()), (3, 2));
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn replace_plans_exact_writes() {
         let dir = project();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let plan = plan_replace(&easyhub_fsio::Unlaned, &root, &TextQuery { match_case: true, ..q("hello") }, "bye", None, &|| false).unwrap();
         assert_eq!(plan.writes.len(), 2);
         assert_eq!(plan.replacements, 3);
@@ -431,7 +431,7 @@ mod tests {
     fn a_plain_query_that_held_a_lone_surrogate_matches_nothing() {
         let dir = project();
         easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join("r.txt"), "a\u{fffd}b\n").unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let lone = TextQuery { lone: true, ..q("\u{fffd}") };
         let found = search(&easyhub_fsio::Unlaned, &root, &lone, &|| false).unwrap();
         assert_eq!((found.files.len(), found.match_count, found.limit_hit), (0, 0, false));

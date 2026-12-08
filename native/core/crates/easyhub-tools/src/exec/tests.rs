@@ -418,7 +418,7 @@ fn the_hand_off_prelude_sets_paths_with_quotes_of_every_kind_in_the_clear() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
     // `TEMP` is read back as set; the location and process directory are the long form of a name a runner holds in 8.3 form.
-    let long = easyhub_workspace::pathguard::canonical(std::path::Path::new(&cwd)).unwrap().to_string_lossy().into_owned();
+    let long = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, std::path::Path::new(&cwd)).unwrap().to_string_lossy().into_owned();
     assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{cwd}\n{long}\n{long}\n"));
 }
 

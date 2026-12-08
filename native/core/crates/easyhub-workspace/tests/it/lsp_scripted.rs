@@ -184,7 +184,7 @@ fn manager(pm: &Arc<Scripted>, sink: &Arc<Sink>) -> Arc<LspManager> {
 /// A project that configures `scriptlang` to be served by `command`.
 fn project(command: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+    let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     std::fs::create_dir_all(root.join(".easyhub")).unwrap();
     let config = json!({ "servers": { "scripted": { "command": command, "languages": ["scriptlang"], "name": "Scripted" } } });
     std::fs::write(root.join(".easyhub").join("lsp.json"), config.to_string()).unwrap();

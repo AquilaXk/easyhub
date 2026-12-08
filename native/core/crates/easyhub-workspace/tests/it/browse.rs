@@ -12,7 +12,7 @@ fn fixture() -> (tempfile::TempDir, String) {
         std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
     }
     std::fs::write(dir.path().join("f.txt"), "x").expect("write");
-    let canonical = easyhub_workspace::pathguard::canonical(dir.path()).expect("canonical").to_string_lossy().into_owned();
+    let canonical = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).expect("canonical").to_string_lossy().into_owned();
     (dir, canonical)
 }
 

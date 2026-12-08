@@ -960,7 +960,7 @@ async fn glob_refuses_a_sort_that_is_not_natural_or_mtime_as_node_does() {
 #[tokio::test]
 async fn list_meta_reports_the_modes_node_reports() {
     let dir = tempfile::tempdir().unwrap();
-    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(dir.path()).unwrap()).unwrap();
+    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap()).unwrap();
     std::fs::write(root.join("f.txt").as_path(), "x\n").unwrap();
     std::fs::create_dir(root.join("d").as_path()).unwrap();
     std::fs::write(root.join("z.txt").as_path(), "x\n").unwrap();
@@ -990,7 +990,7 @@ async fn list_meta_reports_the_modes_node_reports() {
 #[tokio::test]
 async fn a_single_root_grep_honours_dash_i() {
     let dir = tempfile::tempdir().unwrap();
-    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(dir.path()).unwrap()).unwrap();
+    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap()).unwrap();
     std::fs::write(root.join("a.txt").as_path(), "Foo\n").unwrap();
     let ctx = context_seeded(&root, Arc::new(easyhub_workspace::localfs::LocalFileService::new()), Vec::new()).await;
     let (_, plain) = text_of(GrepTool::new().call(&ctx, serde_json::json!({ "pattern": "foo", "mode": "files" })).await);
@@ -1004,7 +1004,7 @@ async fn a_single_root_grep_honours_dash_i() {
 #[tokio::test]
 async fn a_grep_scan_ends_at_its_window_and_before_the_call_returns() {
     let dir = tempfile::tempdir().unwrap();
-    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(dir.path()).unwrap()).unwrap();
+    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap()).unwrap();
     let body: String = (0..200).map(|i| format!("needle {i}\n")).collect();
     for f in 0..100 {
         std::fs::write(root.join(&format!("f{f:03}.txt")).as_path(), &body).unwrap();
@@ -1341,7 +1341,7 @@ async fn writes_to_one_path_wait_for_its_path_lock() {
     // The folder as the system names it: an edit also locks where its target really is, and under another name (macOS's
     // temporary folder is reached through a link) the two edits would wait on that lock, not on the one held here.
     let dir = tempfile::tempdir().unwrap();
-    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(dir.path()).unwrap().join("ws")).unwrap();
+    let root = AbsPath::new(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap().join("ws")).unwrap();
     let ctx = Arc::new(context(&root).await);
     let readme = AbsPath::new(root.as_path().join("README.md")).unwrap();
 
@@ -1515,7 +1515,7 @@ async fn apply_patch_through_a_junction_waits_for_the_referents_lock() {
         return;
     }
     let ctx = Arc::new(context_seeded(&root, local_ctx_files(), Vec::new()).await);
-    let referent = super::advisory::canonical_lock_target(&root.as_path().join("alias").join("a.txt"));
+    let referent = super::advisory::canonical_lock_target(&easyhub_fsio::Unlaned, &root.as_path().join("alias").join("a.txt"));
     let held = crate::git::path_locks::lock_paths(&[referent.as_path()], &ctx.cancel).await.unwrap();
     let task = {
         let ctx = ctx.clone();
@@ -1543,7 +1543,7 @@ async fn the_advisory_lock_waits_for_a_live_holder_reclaims_a_dead_one_and_relea
 
     let first = super::advisory::lock_in(&ctx, &locks, &[target.as_path()], short, poll).await.unwrap();
     let blocked = super::advisory::lock_in(&ctx, &locks, &[target.as_path()], short, poll).await.err().expect("a held lock is not shared");
-    let file = super::advisory::lock_file_for(&locks, &target);
+    let file = super::advisory::lock_file_for(&easyhub_fsio::Unlaned, &locks, &target);
     assert_eq!(
         blocked.message_for_model,
         format!("Error: advisory lock timeout: {} ({}) held by pid {}", target.display(), file.display(), std::process::id())
@@ -1583,7 +1583,7 @@ async fn edit_and_apply_patch_wait_for_the_advisory_lock_of_their_file() {
     std::fs::write(root.as_path().join("b.txt"), "two\n").unwrap();
     let ctx = Arc::new(context_seeded(&root, local_ctx_files(), Vec::new()).await);
     for (name, is_edit) in [("a.txt", true), ("b.txt", false)] {
-        let lock_file = super::advisory::lock_file_for(&super::advisory::lock_directory(), &root.as_path().join(name));
+        let lock_file = super::advisory::lock_file_for(&easyhub_fsio::Unlaned, &super::advisory::lock_directory(), &root.as_path().join(name));
         std::fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
         std::fs::write(&lock_file, format!("{}.foreign", std::process::id())).unwrap();
         let contended = super::advisory::contended().notified();

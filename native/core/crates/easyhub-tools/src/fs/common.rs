@@ -243,7 +243,7 @@ fn nearest_existing<'a, P: easyhub_fsio::ReadProof>(proof: &P, full: &'a Path) -
     let probe = existing_probe(proof, full)?;
     // Node's `realpathSync` has no `\\?\` prefix, and the lock key must read like the other tools'. A folder that cannot
     // be opened (a protected system folder) still resolves through Node's component walk, which only lstats.
-    let real = easyhub_workspace::pathguard::canonical(probe).ok().or_else(|| easyhub_workspace::pathguard::node_realpath(probe).ok())?;
+    let real = easyhub_workspace::pathguard::canonical(proof, probe).ok().or_else(|| easyhub_workspace::pathguard::node_realpath(proof, probe).ok())?;
     Some((probe, real))
 }
 
@@ -258,7 +258,7 @@ fn real_target<P: easyhub_fsio::ReadProof>(proof: &P, full: &Path) -> Option<Pat
 /// its own real path (a link lies on the way), the real path meets `guardWritePath`; a special file is refused.
 fn guard_real_target<P: easyhub_fsio::ReadProof>(proof: &P, roots: &[String], full: &Path) -> Option<String> {
     if let Some(probe) = existing_probe(proof, full)
-        && let Ok(real) = easyhub_workspace::pathguard::node_realpath(probe)
+        && let Ok(real) = easyhub_workspace::pathguard::node_realpath(proof, probe)
         && real != probe
         && let Some(refusal) = super::path_admit::string_refusal(roots, &real.to_string_lossy(), Access::Write)
     {
@@ -311,8 +311,8 @@ impl FollowCache {
         }
     }
 
-    fn lane_roots(&self, root: &Path) -> &[String] {
-        self.lane_roots.get_or_init(|| super::path_admit::lane_roots(root)).as_slice()
+    fn lane_roots<P: easyhub_fsio::ReadProof>(&self, proof: &P, root: &Path) -> &[String] {
+        self.lane_roots.get_or_init(|| super::path_admit::lane_roots(proof, root)).as_slice()
     }
 }
 
@@ -349,8 +349,8 @@ pub(super) async fn admit_with_cache(
     }
     let (full, root, shown) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf(), raw.to_owned());
     let linked = on_interactive(ctx, move |lane| match cache.as_deref() {
-        Some(cache) => symlink_target_refusal_cached(lane, cache.lane_roots(&root), &full, &shown, Some(cache)),
-        None => symlink_target_refusal(lane, &super::path_admit::lane_roots(&root), &full, &shown),
+        Some(cache) => symlink_target_refusal_cached(lane, cache.lane_roots(lane, &root), &full, &shown, Some(cache)),
+        None => symlink_target_refusal(lane, &super::path_admit::lane_roots(lane, &root), &full, &shown),
     })
     .await?;
     if let Some(text) = linked {
@@ -359,7 +359,7 @@ pub(super) async fn admit_with_cache(
     if access == Access::Write {
         assert_reachable(ctx, &abs).await?;
         let (full, root) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf());
-        if let Some(text) = on_interactive(ctx, move |lane| guard_real_target(lane, &super::path_admit::lane_roots(&root), &full)).await? {
+        if let Some(text) = on_interactive(ctx, move |lane| guard_real_target(lane, &super::path_admit::lane_roots(lane, &root), &full)).await? {
             return Ok(Err(text));
         }
     }
@@ -548,7 +548,7 @@ fn symlink_target_refusal_with<P: easyhub_fsio::ReadProof>(
                     return refused_link_target(proof, roots, &full, reason, shown);
                 }
                 // Native canonicalization also identifies a mapped share when the path was reached through a link.
-                if followed && let Ok(real) = easyhub_workspace::pathguard::canonical(&full) {
+                if followed && let Ok(real) = easyhub_workspace::pathguard::canonical(proof, &full) {
                     return target_refusal(proof, roots, &real, shown);
                 }
                 return None;
@@ -963,7 +963,7 @@ mod tests {
     #[test]
     fn follow_cache_stats_each_verified_ancestor_directory_once_across_walked_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let nested_a = root.join("a/b/c");
         let nested_b = root.join("a/b/d");
         std::fs::create_dir_all(&nested_a).unwrap();
@@ -975,7 +975,7 @@ mod tests {
 
         let base = AbsPath::new(root.clone()).unwrap();
         let cache = FollowCache::new(&base);
-        let roots = cache.lane_roots(&root).to_vec();
+        let roots = cache.lane_roots(&easyhub_fsio::Unlaned, &root).to_vec();
         let mut counts: HashMap<PathBuf, usize> = HashMap::new();
         let mut stat = |path: &Path| {
             *counts.entry(path.to_path_buf()).or_default() += 1;
@@ -1003,10 +1003,10 @@ mod tests {
     #[test]
     fn follow_cache_short_circuits_missing_ancestor_trees_without_caching_non_not_found_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let base = AbsPath::new(root.clone()).unwrap();
         let cache = FollowCache::new(&base);
-        let roots = cache.lane_roots(&root).to_vec();
+        let roots = cache.lane_roots(&easyhub_fsio::Unlaned, &root).to_vec();
         let missing_parent = root.join("absent/deep/dir");
 
         let total_stats = std::cell::Cell::new(0usize);
@@ -1047,7 +1047,7 @@ mod tests {
     #[test]
     fn follow_cache_respects_ancestor_entry_bound() {
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let base = AbsPath::new(root.clone()).unwrap();
         let cache = FollowCache::new(&base);
         for i in 0..(MAX_CACHED_ANCESTORS + 32) {
@@ -1061,7 +1061,7 @@ mod tests {
     #[test]
     fn follow_cache_still_refuses_symlink_leaf_in_cached_parent_and_symlink_ancestor_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let clean_dir = root.join("clean");
         std::fs::create_dir_all(&clean_dir).unwrap();
         std::fs::write(clean_dir.join("safe.txt"), b"ok").unwrap();
@@ -1072,7 +1072,7 @@ mod tests {
 
         let base = AbsPath::new(root.clone()).unwrap();
         let cache = FollowCache::new(&base);
-        let roots = cache.lane_roots(&root).to_vec();
+        let roots = cache.lane_roots(&easyhub_fsio::Unlaned, &root).to_vec();
 
         // Warm the cache on clean_dir via safe.txt.
         assert_eq!(symlink_target_refusal_cached(&easyhub_fsio::Unlaned, &roots, &clean_dir.join("safe.txt"), "clean/safe.txt", Some(&cache)), None);

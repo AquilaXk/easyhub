@@ -72,7 +72,7 @@ fn open_entry<P: ReadProof>(lane: &P, entry: Option<&Value>) -> WsResult<SourceF
     if is_network(&path) {
         return Err(not_local());
     }
-    let real = canonical(&path).map_err(missing)?;
+    let real = canonical(lane, &path).map_err(missing)?;
     if is_network(&real) {
         return Err(not_local());
     }
@@ -85,7 +85,7 @@ fn open_entry<P: ReadProof>(lane: &P, entry: Option<&Value>) -> WsResult<SourceF
         return Err(not_local());
     }
     // The open handle must be the file at that path: a link swapped in between reaches nothing.
-    if path_id(&real).ok() != Some(file_id(file.as_std())?) {
+    if path_id(lane, &real).ok() != Some(file_id(lane, &file)?) {
         return Err(WsError::changed());
     }
     if meta.len() > MAX_BYTES {
@@ -94,7 +94,7 @@ fn open_entry<P: ReadProof>(lane: &P, entry: Option<&Value>) -> WsResult<SourceF
     // The transfer layer sanitizes the name and owns the extension rule; this is the stored name and type.
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mime = entry.get("mime").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or_else(|| mime_type(&real)).to_owned();
-    Ok(SourceFile { file: file.into_std(), name, mime_type: mime, cleanup: None })
+    Ok(SourceFile { file, name, mime_type: mime, cleanup: None })
 }
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ mod tests {
         let opened = source.open(&serde_json::json!({"kind": "mediaAsset", "assetId": id}), &cancel).await.unwrap();
         assert_eq!(opened.mime_type, "image/png");
         assert_eq!(opened.name, format!("{id}.png"));
-        assert_eq!(opened.file.metadata().unwrap().len(), 9);
+        assert_eq!(opened.file.metadata(&easyhub_fsio::Unlaned).unwrap().len(), 9);
         assert!(opened.cleanup.is_none());
 
         let unknown = source.open(&serde_json::json!({"assetId": "nope"}), &cancel).await.err().unwrap();

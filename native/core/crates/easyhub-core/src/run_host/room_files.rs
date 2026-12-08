@@ -115,7 +115,7 @@ async fn collect_from(
     let (data_dir, scopes) = (data_dir.to_path_buf(), scopes.to_vec());
     let (cwd, candidates) = (folders.cwd.clone(), folders.candidates.clone());
     on_durability(lane, move |lane| {
-        let options = Options { cwd, roots: session_roots(&candidates), scopes };
+        let options = Options { cwd, roots: session_roots(lane, &candidates), scopes };
         let blobs = BlobStore::new(&data_dir);
         collect_turn_artifacts(lane, &slice, &options, &|bytes| store_attachment(&blobs, lane, bytes)).to_json()
     })

@@ -153,7 +153,7 @@ fn watch_file<P: easyhub_fsio::ReadProof>(proof: &P, watches: &mut Watches, file
         };
         (dir, name) = (parent, child);
     }
-    let dir = easyhub_workspace::pathguard::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = easyhub_workspace::pathguard::canonical(proof, dir).unwrap_or_else(|_| dir.to_path_buf());
     watches.entry(dir).or_default().insert(name.to_owned());
 }
 
@@ -405,7 +405,7 @@ mod tests {
 
     /// The follower's watch id on `dir`.
     fn watch_of(follow: &HeadFollow, dir: &Path) -> String {
-        let dir = easyhub_workspace::pathguard::canonical(dir).unwrap();
+        let dir = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir).unwrap();
         follow.core.inner.lock().unwrap().watches.get(&dir).cloned().unwrap_or_else(|| panic!("{} is watched", dir.display()))
     }
 
@@ -541,7 +541,7 @@ mod tests {
         }
 
         fn emit(&self, file: &Path) {
-            let parent = easyhub_workspace::pathguard::canonical(file.parent().unwrap()).unwrap();
+            let parent = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, file.parent().unwrap()).unwrap();
             let ids: Vec<String> = self.watches.lock().unwrap().iter().filter_map(|(id, dir)| (*dir == parent).then(|| id.clone())).collect();
             let sink = HeadSink(self.heads.clone());
             for id in ids {
@@ -619,7 +619,7 @@ fn resolve<P: easyhub_fsio::ReadProof>(proof: &P, cwd: &Path, last: Option<&Answ
     let mut below: Option<&Path> = None;
     for folder in cwd.ancestors() {
         if easyhub_fsio::is_dir(proof, folder) {
-            let key = easyhub_workspace::pathguard::canonical(folder).unwrap_or_else(|_| folder.to_path_buf());
+            let key = easyhub_workspace::pathguard::canonical(proof, folder).unwrap_or_else(|_| folder.to_path_buf());
             let names = watches.entry(key).or_default();
             names.insert(".git".into());
             names.extend(below.and_then(Path::file_name).map(ToOwned::to_owned));

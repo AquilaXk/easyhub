@@ -58,7 +58,7 @@ struct EditorRig {
 async fn setup_editor() -> EditorRig {
     let tokens = easyhub_rt::testing::tokens();
     let dir = tempfile::tempdir().unwrap();
-    let base = canonical(dir.path()).unwrap();
+    let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     let root = base.join("project");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();

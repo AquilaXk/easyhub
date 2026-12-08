@@ -1,13 +1,7 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "file reads run only as lane jobs (lanes::run_fallible); the server never touches the disk on an async thread"
-)]
 //! The page server (`local-page-server.ts`): leases name pages, a loopback listener answers GET/HEAD for them, and every response is read from
 //! the one handle opened first, authorized again for the lease it is served under.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -17,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use easyhub_fsio::File;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Body, Frame};
@@ -306,7 +301,7 @@ mod tests {
 
         async fn build(ttl: Duration, manual: Option<Arc<ManualClock>>) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let root = crate::pathguard::canonical(dir.path()).unwrap().join("site");
+            let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap().join("site");
             std::fs::create_dir_all(root.join("assets")).unwrap();
             std::fs::create_dir_all(root.join(".git")).unwrap();
             for (name, body) in [
@@ -524,7 +519,7 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body, big);
         // The task that feeds a body ends, and drops the file, when the body is dropped.
-        let file = Arc::new(File::open(fx.root.join("big.css")).unwrap());
+        let file = Arc::new(File::open(&easyhub_fsio::Unlaned, fx.root.join("big.css")).unwrap());
         let (send, receive) = mpsc::channel(2);
         let task = tokio::spawn(pump(lanes(), file.clone(), big.len() as u64, send));
         drop(receive);
@@ -537,7 +532,7 @@ mod tests {
         let path = dir.path().join("short.css");
         std::fs::write(&path, "abc").unwrap();
         let (send, mut receive) = mpsc::channel(4);
-        tokio::spawn(pump(lanes(), Arc::new(File::open(&path).unwrap()), 10, send));
+        tokio::spawn(pump(lanes(), Arc::new(File::open(&easyhub_fsio::Unlaned, &path).unwrap()), 10, send));
         assert_eq!(receive.recv().await.unwrap().unwrap(), Bytes::from("abc"));
         assert_eq!(receive.recv().await.unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert!(receive.recv().await.is_none());
@@ -1139,8 +1134,7 @@ impl PageServer {
         // Successful GET/HEAD makes this lease most recently used. A bad path or a failed authorization never reaches this line.
         self.leases.touch(token);
         // Only a sandboxed lease's page document is rewritten; assets stream.
-        let page = if is_file_scope && mime == HTML_TYPE {
-            let file = file.try_clone().map_err(|_| StatusCode::NOT_FOUND)?;
+        let (body, length): (PageBody, u64) = if is_file_scope && mime == HTML_TYPE {
             let bytes = lanes::run_fallible(self.lanes.interactive, &CancellationToken::new(), move || {
                 let mut bytes = Vec::new();
                 (&file).read_to_end(&mut bytes)?;
@@ -1152,15 +1146,13 @@ impl PageServer {
             if !self.is_active(token) {
                 return Err(StatusCode::NOT_FOUND);
             }
-            Some(Bytes::from(with_sandbox_storage_shim(&bytes)))
+            let page = Bytes::from(with_sandbox_storage_shim(&bytes));
+            let length = page.len() as u64;
+            let body = if head { Empty::new().map_err(|never| match never {}).boxed() } else { Full::new(page).map_err(|never| match never {}).boxed() };
+            (body, length)
         } else {
-            None
-        };
-        let length = page.as_ref().map_or(size, |page| page.len() as u64);
-        let body: PageBody = match page {
-            _ if head => Empty::new().map_err(|never| match never {}).boxed(),
-            Some(page) => Full::new(page).map_err(|never| match never {}).boxed(),
-            None => ChunkBody::stream(self.lanes, file, length),
+            let body = if head { Empty::new().map_err(|never| match never {}).boxed() } else { ChunkBody::stream(self.lanes, file, size) };
+            (body, size)
         };
         Ok(page_response(body, HeaderValue::from_static(mime), length, is_file_scope))
     }
@@ -1175,11 +1167,11 @@ impl PageServer {
         }
         let (file, location, size) = {
             let root = lease.root.clone();
-            lanes::run_fallible(self.lanes.interactive, &CancellationToken::new(), move || {
-                let opened = open_page_file(&target, &root)?;
+            lanes::run_fallible_in(self.lanes.interactive, &CancellationToken::new(), move |lane| {
+                let opened = open_page_file(lane, &target, &root)?;
                 // A platform that cannot name an open file's location has only the path the open was made on.
-                let location = opened_location(&opened.file).unwrap_or_else(|_| opened.path.clone());
-                let size = opened.file.metadata()?.len();
+                let location = opened_location(lane, &opened.file).unwrap_or_else(|_| opened.path.clone());
+                let size = opened.file.metadata(lane)?.len();
                 Ok((opened.file, location, size))
             })
             .await

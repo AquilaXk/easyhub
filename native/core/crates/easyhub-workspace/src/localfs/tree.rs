@@ -78,13 +78,13 @@ pub struct RealDirs;
 
 impl Dirs for RealDirs {
     fn root(&self, root: &Asked<'_>) -> io::Result<(EntryKind, bool)> {
-        let kind = std::fs::symlink_metadata(root.path())?.file_type();
-        let dir = if kind.is_symlink() { std::fs::metadata(root.path())?.is_dir() } else { kind.is_dir() };
+        let kind = easyhub_fsio::symlink_metadata(&easyhub_fsio::Unlaned, root.path())?.file_type();
+        let dir = if kind.is_symlink() { easyhub_fsio::metadata(&easyhub_fsio::Unlaned, root.path())?.is_dir() } else { kind.is_dir() };
         Ok((super::entry_kind(kind), dir))
     }
 
     fn list(&self, dir: &Asked<'_>) -> io::Result<Vec<io::Result<Listed>>> {
-        Ok(std::fs::read_dir(dir.path())?.map(|entry| entry.map(Listed::of)).collect())
+        Ok(easyhub_fsio::read_dir(&easyhub_fsio::Unlaned, dir.path())?.map(|entry| entry.map(Listed::of)).collect())
     }
 
     fn kind(&self, entry: &Asked<'_>) -> io::Result<EntryKind> {
@@ -120,18 +120,18 @@ pub mod gate {
         kind: Option<EntryKind>,
         /// Unix: the listing's entry, which `std` is asked its type of ([`Asked::stat`]).
         #[cfg(unix)]
-        entry: std::fs::DirEntry,
+        entry: easyhub_fsio::DirEntry,
     }
 
     impl Listed {
-        pub(super) fn of(entry: std::fs::DirEntry) -> Self {
+        pub(super) fn of(entry: easyhub_fsio::DirEntry) -> Self {
             let path = entry.path();
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt as _;
                 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
                 // On Windows `DirEntry::metadata` is the listing's find data, read without a call.
-                let (hidden, kind) = match entry.metadata() {
+                let (hidden, kind) = match entry.metadata(&easyhub_fsio::Unlaned) {
                     Ok(m) => (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0, Some(entry_kind(m.file_type()))),
                     Err(_) => (false, None),
                 };
@@ -161,7 +161,7 @@ pub mod gate {
     pub struct Asked<'a> {
         path: &'a Path,
         #[cfg(unix)]
-        entry: Option<&'a std::fs::DirEntry>,
+        entry: Option<&'a easyhub_fsio::DirEntry>,
     }
 
     impl<'a> Asked<'a> {
@@ -190,9 +190,9 @@ pub mod gate {
         pub fn stat(&self) -> io::Result<EntryKind> {
             #[cfg(unix)]
             if let Some(entry) = self.entry {
-                return Ok(entry_kind(entry.file_type()?));
+                return Ok(entry_kind(entry.file_type(&easyhub_fsio::Unlaned)?));
             }
-            Ok(entry_kind(std::fs::symlink_metadata(self.path)?.file_type()))
+            Ok(entry_kind(easyhub_fsio::symlink_metadata(&easyhub_fsio::Unlaned, self.path)?.file_type()))
         }
     }
 

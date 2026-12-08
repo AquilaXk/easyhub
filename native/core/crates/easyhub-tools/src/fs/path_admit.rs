@@ -36,9 +36,9 @@ pub(crate) fn roots_of(root: &Path) -> Vec<String> {
 }
 
 /// The root's spellings for comparison, with its real path too (a mapped drive's real path is its share).
-pub(crate) fn lane_roots(root: &Path) -> Vec<String> {
+pub(crate) fn lane_roots<P: easyhub_fsio::ReadProof>(proof: &P, root: &Path) -> Vec<String> {
     let mut roots = roots_of(root);
-    if let Ok(real) = easyhub_workspace::pathguard::canonical(root) {
+    if let Ok(real) = easyhub_workspace::pathguard::canonical(proof, root) {
         let real = form(&real.to_string_lossy());
         if !roots.contains(&real) {
             roots.push(real);

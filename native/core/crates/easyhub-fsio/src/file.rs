@@ -36,6 +36,28 @@ impl File {
         options.open(path).map(Self)
     }
 
+    /// Opens an existing path read-only (`read(true)`) with Windows `dwFlagsAndAttributes`
+    /// `custom_flags` (such as `FILE_FLAG_BACKUP_SEMANTICS`).
+    #[cfg(windows)]
+    pub fn open_with_flags<P: ReadProof>(_proof: &P, path: impl AsRef<Path>, custom_flags: u32) -> io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, custom_flags);
+        options.open(path).map(Self)
+    }
+
+    /// Opens an existing path for attribute reads only (`FILE_READ_ATTRIBUTES`) with Windows
+    /// `dwFlagsAndAttributes` `custom_flags` (such as `FILE_FLAG_BACKUP_SEMANTICS`).
+    #[cfg(windows)]
+    pub fn open_read_attributes<P: ReadProof>(_proof: &P, path: impl AsRef<Path>, custom_flags: u32) -> io::Result<Self> {
+        // WHY: Win32 FILE_READ_ATTRIBUTES (winnt.h) avoids pulling windows-sys into easyhub-fsio.
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        let mut options = std::fs::OpenOptions::new();
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, FILE_READ_ATTRIBUTES);
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, custom_flags);
+        options.open(path).map(Self)
+    }
+
     /// [`std::fs::File::create`].
     pub fn create<P: WriteProof>(_proof: &P, path: impl AsRef<Path>) -> io::Result<Self> {
         std::fs::File::create(path).map(Self)
@@ -59,6 +81,19 @@ impl File {
     /// [`std::fs::File::try_clone`].
     pub fn try_clone<P: ReadProof>(&self, _proof: &P) -> io::Result<Self> {
         self.0.try_clone().map(Self)
+    }
+
+    /// Positional read without moving the file cursor (`FileExt::read_at` on Unix,
+    /// `FileExt::seek_read` on Windows).
+    pub fn read_at<P: ReadProof>(&self, _proof: &P, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_at(&self.0, buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::FileExt::seek_read(&self.0, buf, offset)
+        }
     }
 
     /// [`std::fs::File::sync_all`].
@@ -195,6 +230,14 @@ impl std::os::windows::io::FromRawHandle for File {
 impl std::os::fd::AsRawFd for File {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::FromRawFd for File {
+    unsafe fn from_raw_fd(fd: std::os::fd::RawFd) -> Self {
+        // SAFETY: the caller passes ownership of a valid file descriptor, as `std` requires.
+        Self(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) })
     }
 }
 

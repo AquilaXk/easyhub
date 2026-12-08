@@ -31,7 +31,7 @@ fn a_file_larger_than_one_frame_uploads_in_frames_the_inbound_limit_admits() {
     let file: Vec<u8> = (0..chunk * 3 + 1234).map(|i| (i * 31 % 251) as u8).collect();
     let dir = tempfile::tempdir().unwrap();
     let transfers = Transfers::default();
-    let id = transfers.begin_staged("owner", dir.path(), "big.bin", file.len() as u64).unwrap();
+    let id = transfers.begin_staged(&easyhub_fsio::Unlaned, "owner", dir.path(), "big.bin", file.len() as u64).unwrap();
 
     let mut sent = 0usize;
     let mut largest = 0usize;
@@ -49,12 +49,12 @@ fn a_file_larger_than_one_frame_uploads_in_frames_the_inbound_limit_admits() {
             panic!("a frame of {} bytes was refused at offset {sent} (limit {})", request.len(), limits.max_inbound_frame_bytes);
         };
         let params = decoded.params.unwrap();
-        let received = transfers.write_chunk("owner", &id, params["offset"].as_u64(), params["bytesB64"].as_str().unwrap()).unwrap();
+        let received = transfers.write_chunk(&easyhub_fsio::Unlaned, "owner", &id, params["offset"].as_u64(), params["bytesB64"].as_str().unwrap()).unwrap();
         sent = end;
         assert_eq!(received as usize, sent);
     }
     assert!(largest > chunk, "the frames carried the chunks");
-    let (size, path) = transfers.commit("owner", &id).unwrap();
+    let (size, path) = transfers.commit(&easyhub_fsio::Unlaned, "owner", &id).unwrap();
     assert_eq!(size as usize, file.len());
     assert_eq!(std::fs::read(path).unwrap(), file);
 }

@@ -1,14 +1,11 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! Traversal- and symlink-guarded project paths (port of `projectEntryPathIn`).
 
 use std::io;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+
+use easyhub_fsio::ReadProof;
 
 use crate::error::WsError;
 use crate::error::WsResult;
@@ -42,10 +39,10 @@ pub fn lexical(path: &Path) -> PathBuf {
 
 /// `path` with its nearest existing ancestor resolved ([`canonical`]) and the rest appended; `path` itself when nothing resolves.
 /// macOS' file events name resolved paths (`/private/var/…` for a watch on `/var/…`).
-pub fn resolved(path: &Path) -> PathBuf {
+pub fn resolved<P: ReadProof>(lane: &P, path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|ancestor| {
-            let real = canonical(ancestor).ok()?;
+            let real = canonical(lane, ancestor).ok()?;
             let rest = path.strip_prefix(ancestor).ok()?;
             Some(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
         })
@@ -63,11 +60,11 @@ pub fn resolved(path: &Path) -> PathBuf {
 /// (`fsevent::path_to_cfstring_ref`, in every watch and unwatch), and CoreFoundation answers the parent of `..` or `.` by
 /// appending `../`: once the folder before them is gone no longer spelling is reachable either, and the walk never ends while
 /// its URL grows. Without them it ends at the root.
-pub fn dotless(path: &Path) -> io::Result<PathBuf> {
+pub fn dotless<P: ReadProof>(lane: &P, path: &Path) -> io::Result<PathBuf> {
     let plain: PathBuf = path.components().collect();
-    match canonical(&plain) {
+    match canonical(lane, &plain) {
         // A Windows volume whose driver does not name the final path of a folder that is there: the text, as Windows reads it.
-        Err(_) if cfg!(windows) && std::fs::metadata(&plain).is_ok() => std::path::absolute(&plain),
+        Err(_) if cfg!(windows) && easyhub_fsio::metadata(lane, &plain).is_ok() => std::path::absolute(&plain),
         answer => answer,
     }
 }
@@ -79,13 +76,13 @@ pub fn has_dot_step(path: &Path) -> bool {
 
 /// `path` as a file watcher's backend is given it, to open a watch and again to close it: itself when it has no `.` or `..` step,
 /// else as the OS resolves it ([`dotless`]).
-pub fn without_dot_steps(path: &Path) -> io::Result<PathBuf> {
-    if has_dot_step(path) { dotless(path) } else { Ok(path.to_path_buf()) }
+pub fn without_dot_steps<P: ReadProof>(lane: &P, path: &Path) -> io::Result<PathBuf> {
+    if has_dot_step(path) { dotless(lane, path) } else { Ok(path.to_path_buf()) }
 }
 
 /// `fs::canonicalize` without the Windows verbatim prefix.
-pub fn canonical(path: &Path) -> io::Result<PathBuf> {
-    let real = std::fs::canonicalize(path)?;
+pub fn canonical<P: ReadProof>(lane: &P, path: &Path) -> io::Result<PathBuf> {
+    let real = easyhub_fsio::canonicalize(lane, path)?;
     Ok(strip_verbatim(real))
 }
 
@@ -103,16 +100,16 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 }
 
 /// The canonical form of `path` through its nearest existing ancestor.
-pub fn canonical_through_existing(path: &Path) -> io::Result<PathBuf> {
+pub fn canonical_through_existing<P: ReadProof>(lane: &P, path: &Path) -> io::Result<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
+    while !easyhub_fsio::exists(lane, &existing).unwrap_or(false) {
         let Some(parent) = existing.parent().map(Path::to_path_buf) else { break };
         let Some(name) = existing.file_name().map(|n| n.to_os_string()) else { break };
         missing.push(name);
         existing = parent;
     }
-    let mut real = canonical(&existing)?;
+    let mut real = canonical(lane, &existing)?;
     for name in missing.into_iter().rev() {
         real.push(name);
     }
@@ -140,16 +137,16 @@ pub fn resolve(path: &Path) -> PathBuf {
 /// Node's `canonicalPath` (`src/runtime/shared/worktrees/paths.mjs`): `resolve`, then the real path of
 /// the nearest existing ancestor with the missing tail kept; the resolved path itself when no ancestor
 /// can be read.
-pub fn canonical_path(path: &Path) -> PathBuf {
+pub fn canonical_path<P: ReadProof>(lane: &P, path: &Path) -> PathBuf {
     let full = resolve(path);
     let mut head = full.as_path();
-    while !head.exists() {
+    while !easyhub_fsio::exists(lane, head).unwrap_or(false) {
         match head.parent() {
             Some(parent) => head = parent,
             None => return full,
         }
     }
-    let Ok(real) = canonical(head) else { return full };
+    let Ok(real) = canonical(lane, head) else { return full };
     match full.strip_prefix(head) {
         Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
         _ => real,
@@ -158,7 +155,7 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 
 /// Absolute path of a project-relative entry; neither `..` nor a link may
 /// leave the project.
-pub fn project_entry_path(root: &Path, rel: &str) -> WsResult<PathBuf> {
+pub fn project_entry_path<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<PathBuf> {
     if !root.is_absolute() {
         return Err(WsError::invalid("Project root must be absolute."));
     }
@@ -168,8 +165,8 @@ pub fn project_entry_path(root: &Path, rel: &str) -> WsResult<PathBuf> {
     if !is_within(&root, &target) {
         return Err(WsError::denied(OUTSIDE_PROJECT));
     }
-    let canonical_root = node_realpath(&root).map_err(|error| error.node())?;
-    let canonical_target = node_realpath_through_existing(&target).map_err(|error| error.node())?;
+    let canonical_root = node_realpath(lane, &root).map_err(|error| error.node())?;
+    let canonical_target = node_realpath_through_existing(lane, &target).map_err(|error| error.node())?;
     if !is_within(&canonical_root, &canonical_target) {
         return Err(WsError::denied(RESOLVES_OUTSIDE_PROJECT));
     }
@@ -195,7 +192,7 @@ impl RealpathError {
 /// Node's `fs.realpathSync` (the JS walk, not `.native`): the path's components are taken one by one and a link is replaced by its target;
 /// nothing else is rewritten, so a mapped drive letter stays a drive letter and an 8.3 name stays as given (the OS's canonical form names
 /// the share, and spells the long name).
-pub fn node_realpath(path: &Path) -> Result<PathBuf, RealpathError> {
+pub fn node_realpath<P: ReadProof>(lane: &P, path: &Path) -> Result<PathBuf, RealpathError> {
     const MAX_LINKS: usize = 40;
     let fail = |cause: io::Error, syscall: &'static str, at: &Path| RealpathError { cause, syscall, at: at.to_path_buf() };
     let split = |full: &Path| {
@@ -211,12 +208,12 @@ pub fn node_realpath(path: &Path) -> Result<PathBuf, RealpathError> {
     };
     let (mut resolved, mut names) = split(&resolve(path));
     if cfg!(windows) {
-        std::fs::symlink_metadata(&resolved).map_err(|cause| fail(cause, "lstat", &resolved))?;
+        easyhub_fsio::symlink_metadata(lane, &resolved).map_err(|cause| fail(cause, "lstat", &resolved))?;
     }
     let mut links = 0;
     while let Some(name) = names.pop_front() {
         let next = resolved.join(&name);
-        let meta = std::fs::symlink_metadata(&next).map_err(|cause| fail(cause, "lstat", &next))?;
+        let meta = easyhub_fsio::symlink_metadata(lane, &next).map_err(|cause| fail(cause, "lstat", &next))?;
         if !meta.file_type().is_symlink() {
             resolved = next;
             continue;
@@ -226,8 +223,8 @@ pub fn node_realpath(path: &Path) -> Result<PathBuf, RealpathError> {
             return Err(fail(io::Error::other("too many symbolic links"), "lstat", &next));
         }
         // Node `stat`s the link (following it) before it reads it, so a dangling link fails as that `stat`.
-        std::fs::metadata(&next).map_err(|cause| fail(cause, "stat", &next))?;
-        let target = strip_verbatim(std::fs::read_link(&next).map_err(|cause| fail(cause, "readlink", &next))?);
+        easyhub_fsio::metadata(lane, &next).map_err(|cause| fail(cause, "stat", &next))?;
+        let target = strip_verbatim(easyhub_fsio::read_link(lane, &next).map_err(|cause| fail(cause, "readlink", &next))?);
         let (root, mut head) = split(&resolve(&resolved.join(target)));
         head.extend(names);
         (resolved, names) = (root, head);
@@ -237,15 +234,15 @@ pub fn node_realpath(path: &Path) -> Result<PathBuf, RealpathError> {
 
 /// The real path of `path` through its nearest existing ancestor, as the guard reads it: `existsSync` of each ancestor, then
 /// `resolve(realpathSync(existing), ...missing)`.
-fn node_realpath_through_existing(path: &Path) -> Result<PathBuf, RealpathError> {
+fn node_realpath_through_existing<P: ReadProof>(lane: &P, path: &Path) -> Result<PathBuf, RealpathError> {
     let mut existing = path;
     let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
-    while !existing.exists() {
+    while !easyhub_fsio::exists(lane, existing).unwrap_or(false) {
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { break };
         missing.push(name);
         existing = parent;
     }
-    let mut real = node_realpath(existing)?;
+    let mut real = node_realpath(lane, existing)?;
     real.extend(missing.into_iter().rev());
     Ok(real)
 }
@@ -263,7 +260,8 @@ mod tests {
     #[test]
     fn node_realpath_replaces_a_link_by_its_target_and_names_the_missing_component() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let lane = &easyhub_fsio::Unlaned;
+        let root = canonical(lane, dir.path()).unwrap();
         std::fs::create_dir_all(root.join("a").join("real")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("real", root.join("a").join("link")).unwrap();
@@ -271,24 +269,25 @@ mod tests {
         if std::os::windows::fs::symlink_dir("real", root.join("a").join("link")).is_err() {
             return;
         }
-        assert_eq!(node_realpath(&root.join("a").join("link")).unwrap(), root.join("a").join("real"));
-        let err = node_realpath(&root.join("a").join("link").join("gone")).unwrap_err();
+        assert_eq!(node_realpath(lane, &root.join("a").join("link")).unwrap(), root.join("a").join("real"));
+        let err = node_realpath(lane, &root.join("a").join("link").join("gone")).unwrap_err();
         assert_eq!((err.syscall, err.at), ("lstat", root.join("a").join("real").join("gone")));
         #[cfg(unix)]
         std::os::unix::fs::symlink("nowhere", root.join("a").join("dangling")).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_dir("nowhere", root.join("a").join("dangling")).unwrap();
-        let err = node_realpath(&root.join("a").join("dangling")).unwrap_err();
+        let err = node_realpath(lane, &root.join("a").join("dangling")).unwrap_err();
         assert_eq!((err.syscall, err.at), ("stat", root.join("a").join("dangling")));
     }
 
     #[test]
     fn outside_and_symlink_escape_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let lane = &easyhub_fsio::Unlaned;
+        let root = canonical(lane, dir.path()).unwrap();
         std::fs::create_dir(root.join("in")).unwrap();
-        assert_eq!(project_entry_path(&root, "in/new.txt").unwrap(), root.join("in").join("new.txt"));
-        let err = project_entry_path(&root, "../escape.txt").unwrap_err();
+        assert_eq!(project_entry_path(lane, &root, "in/new.txt").unwrap(), root.join("in").join("new.txt"));
+        let err = project_entry_path(lane, &root, "../escape.txt").unwrap_err();
         assert_eq!((err.reason.clone(), err.message.as_str()), (crate::error::Reason::PermissionDenied, "Path is outside the project."));
         let outside = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -297,15 +296,16 @@ mod tests {
         if std::os::windows::fs::symlink_dir(outside.path(), root.join("link")).is_err() {
             return;
         }
-        let err = project_entry_path(&root, "link/x.txt").unwrap_err();
+        let err = project_entry_path(lane, &root, "link/x.txt").unwrap_err();
         assert_eq!(err.message, "Path resolves outside the project.");
     }
     /// A root that is gone fails as Node's `realpathSync` did: `lstat` of its first missing component.
     #[test]
     fn missing_root_fails_with_node_realpath_sync_text() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
-        let err = project_entry_path(&root.join("gone").join("deeper"), "a.ts").unwrap_err();
+        let lane = &easyhub_fsio::Unlaned;
+        let root = canonical(lane, dir.path()).unwrap();
+        let err = project_entry_path(lane, &root.join("gone").join("deeper"), "a.ts").unwrap_err();
         assert_eq!(err.reason, crate::error::Reason::Coded("ENOENT"));
         assert_eq!(err.message, format!("ENOENT: no such file or directory, lstat '{}'", root.join("gone").display()));
     }

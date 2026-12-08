@@ -57,12 +57,12 @@ fn lock_directory() -> PathBuf {
 }
 
 /// `canonicalLockTarget`: the deepest existing component resolved, the components not created yet as given.
-fn canonical_lock_target(path: &Path) -> PathBuf {
+fn canonical_lock_target<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> PathBuf {
     let resolved = lexical(path);
     let mut tail: Vec<OsString> = Vec::new();
     let mut dir = resolved.clone();
     loop {
-        if let Ok(real) = canonical(&dir) {
+        if let Ok(real) = canonical(lane, &dir) {
             return tail.iter().rev().fold(real, |acc, part| acc.join(part));
         }
         let (Some(parent), Some(name)) = (dir.parent().map(Path::to_path_buf), dir.file_name().map(OsString::from)) else {
@@ -73,8 +73,8 @@ fn canonical_lock_target(path: &Path) -> PathBuf {
     }
 }
 
-fn lock_file_for(dir: &Path, target: &Path) -> PathBuf {
-    let real = canonical_lock_target(target).to_string_lossy().into_owned();
+fn lock_file_for<P: easyhub_fsio::ReadProof>(lane: &P, dir: &Path, target: &Path) -> PathBuf {
+    let real = canonical_lock_target(lane, target).to_string_lossy().into_owned();
     let key = if cfg!(windows) { real.to_lowercase() } else { real };
     let hash: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     dir.join(format!("{hash}.easyhub-lock"))
@@ -129,7 +129,7 @@ async fn try_create(lane: MaintenanceIo, dir: &Path, target: &Path, token: &str,
     let (root, owned, mine) = (dir.to_path_buf(), target.to_path_buf(), token.to_owned());
     in_lane(lane, cancel, move |lane| -> std::io::Result<Attempt> {
         ensure_private_dir(lane, &root)?;
-        let file = lock_file_for(&root, &owned);
+        let file = lock_file_for(lane, &root, &owned);
         match easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(lane, &file) {
             Ok(mut created) => {
                 use std::io::Write;
@@ -280,7 +280,7 @@ mod tests {
         easyhub_testkit::create_dir_all(&target);
         let cancel = CancellationToken::new();
         let held = PathLock::acquire_in(lane(), &locks, &target, Duration::from_millis(100), &cancel).await.unwrap();
-        let file = lock_file_for(&locks, &target);
+        let file = lock_file_for(&easyhub_fsio::Unlaned, &locks, &target);
         assert!(easyhub_testkit::exists(&file));
         let refused = PathLock::acquire_in(lane(), &locks, &target, Duration::from_millis(30), &cancel).await.err().expect("a held path is not shared");
         assert!(refused.to_string().contains("advisory lock timeout"), "{refused}");

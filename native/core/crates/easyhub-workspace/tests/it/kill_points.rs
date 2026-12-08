@@ -29,12 +29,12 @@ fn kill_child() {
             expected_lone: false,
         })
         .collect();
-    fs.write_batch(Path::new(&root), &writes, true).expect("the batch completes unless killed");
+    fs.write_batch(&easyhub_fsio::Unlaned, Path::new(&root), &writes, true).expect("the batch completes unless killed");
 }
 
 fn run_killed_at(point: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let base = canonical(dir.path()).unwrap();
+    let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
     let (root, store) = (base.join("project"), base.join("store"));
     std::fs::create_dir_all(&root).unwrap();
     for (rel, before, _) in FILES {
@@ -65,11 +65,11 @@ fn statuses(detail: &easyhub_workspace::recovery::Detail) -> Vec<Value> {
 
 /// Inspect the single record, restore it, and check the pre-image is back.
 fn restore_and_verify(root: &Path, store: &RecoveryStore, expect_statuses: Vec<Value>) {
-    let record = store.list(root).unwrap().into_iter().next().expect("a record survives the crash");
+    let record = store.list(&easyhub_fsio::Unlaned, root).unwrap().into_iter().next().expect("a record survives the crash");
     assert_eq!(serde_json::to_value(&record).unwrap()["phase"], "interrupted");
-    let detail = store.execute(root, Action::Inspect { id: record.id.clone() }).unwrap().detail.unwrap();
+    let detail = store.execute(&easyhub_fsio::Unlaned, root, Action::Inspect { id: record.id.clone() }).unwrap().detail.unwrap();
     assert_eq!(statuses(&detail), expect_statuses);
-    store.execute(root, Action::Restore { id: record.id, revision: detail.revision }).unwrap();
+    store.execute(&easyhub_fsio::Unlaned, root, Action::Restore { id: record.id, revision: detail.revision }).unwrap();
     assert_eq!(contents(root), originals(), "the pre-image is back");
 }
 
@@ -79,11 +79,11 @@ fn before_the_manifest_is_published_nothing_is_restorable_and_nothing_changed() 
         let (_dir, root, store_path) = run_killed_at(point);
         assert_eq!(contents(&root), originals(), "{point}: targets untouched");
         let store = RecoveryStore::new(store_path);
-        let records = store.list(&root).unwrap();
+        let records = store.list(&easyhub_fsio::Unlaned, &root).unwrap();
         // A half-built journal (no manifest) is listed invalid, never restorable.
         for record in &records {
             assert_eq!(serde_json::to_value(record).unwrap()["phase"], "invalid", "{point}");
-            let err = store.execute(&root, Action::Restore { id: record.id.clone(), revision: "0".repeat(64) }).unwrap_err();
+            let err = store.execute(&easyhub_fsio::Unlaned, &root, Action::Restore { id: record.id.clone(), revision: "0".repeat(64) }).unwrap_err();
             assert!(err.message.starts_with("RECOVERY_") || err.message.contains("revision") || !err.message.is_empty(), "{point}: {err}");
         }
         assert_eq!(contents(&root), originals(), "{point}: still untouched");
@@ -118,10 +118,10 @@ fn a_completed_batch_killed_before_retirement_is_never_restored_over_its_result(
     let (_dir, root, store_path) = run_killed_at("state-written");
     assert_eq!(contents(&root), FILES.iter().map(|f| f.2.to_owned()).collect::<Vec<_>>());
     let store = RecoveryStore::new(store_path);
-    let record = store.list(&root).unwrap().into_iter().next().expect("record");
+    let record = store.list(&easyhub_fsio::Unlaned, &root).unwrap().into_iter().next().expect("record");
     assert_eq!(serde_json::to_value(&record).unwrap()["phase"], "completed");
-    let detail = store.execute(&root, Action::Inspect { id: record.id.clone() }).unwrap().detail.unwrap();
-    let err = store.execute(&root, Action::Restore { id: record.id, revision: detail.revision }).unwrap_err();
+    let detail = store.execute(&easyhub_fsio::Unlaned, &root, Action::Inspect { id: record.id.clone() }).unwrap().detail.unwrap();
+    let err = store.execute(&easyhub_fsio::Unlaned, &root, Action::Restore { id: record.id, revision: detail.revision }).unwrap_err();
     assert!(err.message.starts_with("RECOVERY_NOT_RESTORABLE"), "{err}");
     assert_eq!(contents(&root), FILES.iter().map(|f| f.2.to_owned()).collect::<Vec<_>>());
 }
@@ -130,14 +130,14 @@ fn a_completed_batch_killed_before_retirement_is_never_restored_over_its_result(
 fn a_kill_after_retirement_leaves_a_retired_record_that_cannot_restore() {
     let (_dir, root, store_path) = run_killed_at("retired");
     let store = RecoveryStore::new(store_path.clone());
-    let record = store.list(&root).unwrap().into_iter().next().expect("retired record");
+    let record = store.list(&easyhub_fsio::Unlaned, &root).unwrap().into_iter().next().expect("retired record");
     assert_eq!(serde_json::to_value(&record).unwrap()["phase"], "retired");
-    let detail = store.execute(&root, Action::Inspect { id: record.id.clone() }).unwrap().detail.unwrap();
-    let err = store.execute(&root, Action::Restore { id: record.id.clone(), revision: detail.revision.clone() }).unwrap_err();
+    let detail = store.execute(&easyhub_fsio::Unlaned, &root, Action::Inspect { id: record.id.clone() }).unwrap().detail.unwrap();
+    let err = store.execute(&easyhub_fsio::Unlaned, &root, Action::Restore { id: record.id.clone(), revision: detail.revision.clone() }).unwrap_err();
     assert!(err.message.starts_with("RECOVERY_NOT_RESTORABLE"), "{err}");
     // It can be discarded explicitly, and then nothing is left.
-    store.execute(&root, Action::Discard { id: record.id, revision: detail.revision }).unwrap();
-    assert!(store.list(&root).unwrap().is_empty());
+    store.execute(&easyhub_fsio::Unlaned, &root, Action::Discard { id: record.id, revision: detail.revision }).unwrap();
+    assert!(store.list(&easyhub_fsio::Unlaned, &root).unwrap().is_empty());
     let (_dir2, root2, store2) = run_killed_at("removed");
-    assert!(RecoveryStore::new(store2).list(&root2).unwrap().is_empty());
+    assert!(RecoveryStore::new(store2).list(&easyhub_fsio::Unlaned, &root2).unwrap().is_empty());
 }

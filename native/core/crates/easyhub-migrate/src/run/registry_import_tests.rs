@@ -195,7 +195,7 @@ fn a_damaged_registry_is_left_byte_for_byte_and_imported_once_it_reads() {
 
 /// A temporary folder at its real path: the registry keeps the real path of a project it adds.
 fn tempdir() -> tempfile::TempDir {
-    tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&std::env::temp_dir()).unwrap()).unwrap()
+    tempfile::Builder::new().tempdir_in(easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &std::env::temp_dir()).unwrap()).unwrap()
 }
 
 #[test]

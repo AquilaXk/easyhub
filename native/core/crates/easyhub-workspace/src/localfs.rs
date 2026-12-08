@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (`on`) or on a stream's own producer thread (`streamed`); the service never calls them on an async thread"
-)]
 //! The real [`FileService`] (DS §4.2) for the agent tools and the tidy write host, over absolute
 //! paths on the local disk.
 //!
@@ -23,9 +18,8 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs;
-use std::fs::File;
-use std::fs::OpenOptions;
+use std::fs::FileType;
+use std::fs::Metadata;
 use std::io;
 use std::io::Read;
 use std::io::Seek;
@@ -70,7 +64,12 @@ use easyhub_core_api::domain::fs::SearchRequest;
 use easyhub_core_api::domain::fs::WalkRequest;
 use easyhub_core_api::domain::fs::WritePrecondition;
 use easyhub_core_api::domain::fs::WriteRequest;
+use easyhub_fsio::File;
+use easyhub_fsio::OpenOptions;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::DurabilityIo;
+use easyhub_rt::InLane;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneToken;
 use easyhub_rt::MaintenanceIo;
@@ -253,8 +252,8 @@ struct Resolved {
 /// leaf symlink is written through) and `..`, names in the case the file system stores. A parent
 /// that does not exist is kept as given, so the write fails with `NotFound` before it touches
 /// anything.
-fn resolve_write(path: &Path) -> Result<Resolved, FsError> {
-    let full = canonical_lock_target(path);
+fn resolve_write<P: ReadProof>(lane: &P, path: &Path) -> Result<Resolved, FsError> {
+    let full = canonical_lock_target(lane, path);
     let (Some(dir), Some(leaf)) = (full.parent(), full.file_name()) else {
         return Ok(Resolved { path: full.clone(), key: LockKey { dir: full, leaf: OsString::new() } });
     };
@@ -265,12 +264,12 @@ fn resolve_write(path: &Path) -> Result<Resolved, FsError> {
 /// Node `canonicalLockTarget` (`advisory-lock.mjs:17`): the deepest existing component (the target
 /// itself when present, so a leaf symlink shares its referent's lock) is resolved, and components
 /// not created yet are appended as given.
-fn canonical_lock_target(path: &Path) -> PathBuf {
+fn canonical_lock_target<P: ReadProof>(lane: &P, path: &Path) -> PathBuf {
     let resolved = lexical(path);
     let mut tail: Vec<OsString> = Vec::new();
     let mut dir = resolved.clone();
     loop {
-        if let Ok(real) = canonical(&dir) {
+        if let Ok(real) = canonical(lane, &dir) {
             return tail.iter().rev().fold(real, |acc, part| acc.join(part));
         }
         let (Some(parent), Some(name)) = (dir.parent().map(Path::to_path_buf), dir.file_name().map(OsString::from)) else {
@@ -297,7 +296,7 @@ fn plain(kind: FsErrorKind, path: &Path) -> FsError {
     FsError::new(kind, AbsPath::new(path))
 }
 
-fn entry_kind(file_type: fs::FileType) -> EntryKind {
+fn entry_kind(file_type: FileType) -> EntryKind {
     if file_type.is_symlink() {
         EntryKind::Symlink
     } else if file_type.is_dir() {
@@ -314,12 +313,11 @@ async fn on<L, R, F>(lane: L, job: F) -> Result<R, FsError>
 where
     L: LaneToken,
     R: Send + 'static,
-    F: FnOnce() -> R + Send + 'static,
+    F: FnOnce(&InLane<L>) -> R + Send + 'static,
 {
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
-    let job = counted(job);
-    let handle = lane.submit(&cancel, move |_| job()).map_err(|_| FsError::new(FsErrorKind::Io { os_code: None }, None))?;
+    let handle = lane.submit(&cancel, move |in_lane| counted(|| job(in_lane))()).map_err(|_| FsError::new(FsErrorKind::Io { os_code: None }, None))?;
     handle.await.map_err(|_| FsError::new(FsErrorKind::Io { os_code: None }, None))
 }
 
@@ -327,12 +325,12 @@ where
 async fn on_read<R, F>(lane: InteractiveIo, job: F) -> Result<R, FsError>
 where
     R: Send + 'static,
-    F: FnOnce() -> R + Send + 'static,
+    F: FnOnce(&InLane<InteractiveIo>) -> R + Send + 'static,
 {
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
-    let job = counted(job);
-    let handle = lane.submit_wait(&cancel, move |_| job()).await.map_err(|_| FsError::new(FsErrorKind::Io { os_code: None }, None))?;
+    let handle =
+        lane.submit_wait(&cancel, move |in_lane| counted(|| job(in_lane))()).await.map_err(|_| FsError::new(FsErrorKind::Io { os_code: None }, None))?;
     handle.await.map_err(|_| FsError::new(FsErrorKind::Io { os_code: None }, None))
 }
 
@@ -349,16 +347,16 @@ enum Expect {
     },
 }
 
-fn current_content(path: &Path) -> Result<Option<Vec<u8>>, FsError> {
-    match fs::read(path) {
+fn current_content<P: ReadProof>(lane: &P, path: &Path) -> Result<Option<Vec<u8>>, FsError> {
+    match easyhub_fsio::read(lane, path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(&e, path)),
     }
 }
 
-fn precondition_failed(path: &Path) -> FsError {
-    match current_content(path) {
+fn precondition_failed<P: ReadProof>(lane: &P, path: &Path) -> FsError {
+    match current_content(lane, path) {
         Ok(actual) => plain(FsErrorKind::PreconditionFailed { actual }, path),
         Err(e) => e,
     }
@@ -368,44 +366,40 @@ fn changed_edit(path: &Path) -> FsError {
     plain(FsErrorKind::PreconditionFailed { actual: None }, path)
 }
 
-fn checked_name(target: &Path, version: StatVersion) -> bool {
-    target.parent().is_some_and(|parent| canonical(parent).is_ok_and(|real| names_equal(real.as_os_str(), parent.as_os_str())))
-        && stat_leaf_with_version(target).is_ok_and(|(meta, seen)| regular_leaf(&meta) && seen == version)
+fn checked_name<P: ReadProof>(lane: &P, target: &Path, version: StatVersion) -> bool {
+    target.parent().is_some_and(|parent| canonical(lane, parent).is_ok_and(|real| names_equal(real.as_os_str(), parent.as_os_str())))
+        && stat_leaf_with_version(lane, target).is_ok_and(|(meta, seen)| regular_leaf(&meta) && seen == version)
 }
 
-fn checked_handle(target: &Path, file: &File, expected: StatVersion) -> bool {
+fn checked_handle<P: ReadProof>(lane: &P, target: &Path, file: &File, expected: StatVersion) -> bool {
     // Only supported hosts can prove the location of the held handle.
-    crate::ident::handle_path(file).is_ok_and(|path| names_equal(path.as_os_str(), target.as_os_str()))
-        && handle_stat_with_version(file).is_ok_and(|(meta, seen)| regular_leaf(&meta) && seen == expected)
-        && checked_name(target, expected)
+    crate::ident::handle_path(lane, file).is_ok_and(|path| names_equal(path.as_os_str(), target.as_os_str()))
+        && handle_stat_with_version(lane, file).is_ok_and(|(meta, seen)| regular_leaf(&meta) && seen == expected)
+        && checked_name(lane, target, expected)
 }
 
-fn evaluate_edit(target: &Path, stat: &FileStat, expected: &[u8]) -> Result<Expect, FsError> {
+fn evaluate_edit<P: ReadProof>(lane: &P, target: &Path, stat: &FileStat, expected: &[u8]) -> Result<Expect, FsError> {
     let (meta, version) =
-        stat_leaf_with_version(target).map_err(|e| if e.kind() == io::ErrorKind::NotFound { changed_edit(target) } else { io_error(&e, target) })?;
-    if !regular_leaf(&meta) || stat_from_version(&meta, &version) != *stat || !checked_name(target, version) {
+        stat_leaf_with_version(lane, target).map_err(|e| if e.kind() == io::ErrorKind::NotFound { changed_edit(target) } else { io_error(&e, target) })?;
+    if !regular_leaf(&meta) || stat_from_version(&meta, &version) != *stat || !checked_name(lane, target, version) {
         return Err(changed_edit(target));
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
+    let open = File::open_with_flags(lane, target, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
+    let open = {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut original = options.open(target).map_err(|e| if checked_name(target, version) { io_error(&e, target) } else { changed_edit(target) })?;
-    if !checked_handle(target, &original, version) {
+        File::open_with_flags(lane, target, FILE_FLAG_OPEN_REPARSE_POINT)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let open = File::open(lane, target);
+    let mut original = open.map_err(|e| if checked_name(lane, target, version) { io_error(&e, target) } else { changed_edit(target) })?;
+    if !checked_handle(lane, target, &original, version) {
         return Err(changed_edit(target));
     }
     let mut actual = Vec::new();
     (&mut original).take(version.size.saturating_add(1)).read_to_end(&mut actual).map_err(|e| io_error(&e, target))?;
-    if !checked_handle(target, &original, version) {
+    if !checked_handle(lane, target, &original, version) {
         return Err(changed_edit(target));
     }
     if actual.as_slice() != expected {
@@ -415,11 +409,11 @@ fn evaluate_edit(target: &Path, stat: &FileStat, expected: &[u8]) -> Result<Expe
 }
 
 /// Checks the caller's compare-and-set condition and returns what must still hold at the rename.
-fn evaluate(target: &Path, precondition: &WritePrecondition) -> Result<Expect, FsError> {
+fn evaluate<P: ReadProof>(lane: &P, target: &Path, precondition: &WritePrecondition) -> Result<Expect, FsError> {
     if let WritePrecondition::FileEquals { stat, bytes } = precondition {
-        return evaluate_edit(target, stat, bytes);
+        return evaluate_edit(lane, target, stat, bytes);
     }
-    let existing = match fs::metadata(target) {
+    let existing = match easyhub_fsio::metadata(lane, target) {
         Ok(meta) => Some(meta),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_error(&e, target)),
@@ -435,15 +429,15 @@ fn evaluate(target: &Path, precondition: &WritePrecondition) -> Result<Expect, F
     match (precondition, existing) {
         (WritePrecondition::Unconditional, _) => Ok(Expect::Nothing),
         (WritePrecondition::Absent, None) => Ok(Expect::Absent),
-        (WritePrecondition::Absent, Some(_)) => Err(precondition_failed(target)),
+        (WritePrecondition::Absent, Some(_)) => Err(precondition_failed(lane, target)),
         (WritePrecondition::ContentEquals(_), None) => Err(plain(FsErrorKind::PreconditionFailed { actual: None }, target)),
         (WritePrecondition::ContentEquals(expected), Some(_)) => {
             // Version first, content second: a change in between fails the check at the rename.
-            let (meta, version) = stat_with_version(target).map_err(|e| io_error(&e, target))?;
+            let (meta, version) = stat_with_version(lane, target).map_err(|e| io_error(&e, target))?;
             if !meta.is_file() {
                 return Err(plain(FsErrorKind::PreconditionFailed { actual: None }, target));
             }
-            let actual = fs::read(target).map_err(|e| io_error(&e, target))?;
+            let actual = easyhub_fsio::read(lane, target).map_err(|e| io_error(&e, target))?;
             if &actual == expected { Ok(Expect::Version(version)) } else { Err(plain(FsErrorKind::PreconditionFailed { actual: Some(actual) }, target)) }
         }
         (WritePrecondition::FileEquals { .. }, _) => unreachable!("checked on the opened file above"),
@@ -455,8 +449,8 @@ fn sync_tolerated(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
 }
 
-fn sync(file: &File) -> io::Result<()> {
-    match file.sync_all() {
+fn sync<P: WriteProof>(lane: &P, file: &File) -> io::Result<()> {
+    match file.sync_all(lane) {
         Err(e) if sync_tolerated(&e) => Ok(()),
         other => other,
     }
@@ -470,25 +464,24 @@ fn temp_name(target: &Path) -> PathBuf {
 }
 
 /// Mode of the temp file: the existing target's, else 0o644 (Node).
-fn create_temp(tmp: &Path, existing: Option<&fs::Metadata>) -> io::Result<File> {
+fn create_temp<P: WriteProof>(lane: &P, tmp: &Path, existing: Option<&Metadata>) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        use std::os::unix::fs::OpenOptionsExt;
         options.mode(existing.map_or(0o644, |m| m.mode() & 0o777));
     }
     #[cfg(not(unix))]
     let _ = existing;
-    options.open(tmp)
+    options.open(lane, tmp)
 }
 
 /// Removes an empty `wx` placeholder; another writer's content is never deleted (Node). An error means an empty
 /// file may still sit at `target`.
-fn cleanup_empty_placeholder(target: &Path) -> io::Result<()> {
-    match fs::metadata(target) {
-        Ok(meta) if meta.len() == 0 => match fs::remove_file(target) {
+fn cleanup_empty_placeholder<P: WriteProof>(lane: &P, target: &Path) -> io::Result<()> {
+    match easyhub_fsio::metadata(lane, target) {
+        Ok(meta) if meta.len() == 0 => match easyhub_fsio::remove_file(lane, target) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         },
@@ -499,14 +492,14 @@ fn cleanup_empty_placeholder(target: &Path) -> io::Result<()> {
 
 /// The cleanup of a write cancelled before its rename: the temp file and a create's placeholder are removed, and
 /// whatever could not be removed is named in the answer, since it is still on disk.
-fn cancelled_write(target: &Path, tmp: &Path, placeholder: bool) -> FsError {
+fn cancelled_write<P: WriteProof>(lane: &P, target: &Path, tmp: &Path, placeholder: bool) -> FsError {
     let mut left = Vec::new();
-    if let Err(e) = fs::remove_file(tmp)
+    if let Err(e) = easyhub_fsio::remove_file(lane, tmp)
         && e.kind() != io::ErrorKind::NotFound
     {
         left.push(AbsPath::new(tmp).expect("a resolved target is absolute"));
     }
-    if placeholder && cleanup_empty_placeholder(target).is_err() {
+    if placeholder && cleanup_empty_placeholder(lane, target).is_err() {
         left.push(AbsPath::new(target).expect("a resolved target is absolute"));
     }
     plain(FsErrorKind::Cancelled { left }, target)
@@ -560,46 +553,45 @@ mod publish_barrier {
 }
 
 /// Makes the rename itself durable across power loss; unsupported on Windows (Node: best effort).
-fn sync_directory(target: &Path) {
+fn sync_directory<P: WriteProof>(lane: &P, target: &Path) {
     if let Some(dir) = target.parent()
-        && let Ok(handle) = File::open(dir)
+        && let Ok(handle) = File::open(lane, dir)
     {
-        let _ = handle.sync_all();
+        let _ = handle.sync_all(lane);
     }
 }
 
 /// Node: `writeRestoredFile` + chmod. The restore is published by rename, as the batch replaced the file: a read-only
 /// file cannot be opened for writing, and a truncating open leaves a torn file when the write fails.
-fn restore_in_place(path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<()> {
+fn restore_in_place<P: WriteProof>(lane: &P, path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<()> {
     let tmp = temp_name(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     // Private from the first byte: the staging file has the file's own permissions, never the default ones.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode.map_or(0o600, |mode| mode & 0o7777));
     }
     #[cfg(not(unix))]
     let _ = mode;
     // A name that exists is not ours: the failed open returns before anything is removed.
-    let mut file = options.open(&tmp)?;
+    let mut file = options.open(lane, &tmp)?;
     let staged = (|| -> io::Result<()> {
         file.write_all(content)?;
-        sync(&file)?;
+        sync(lane, &file)?;
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode & 0o7777))?;
+            easyhub_fsio::set_permissions(lane, &tmp, std::fs::Permissions::from_mode(mode & 0o7777))?;
         }
         Ok(())
     })()
     .and_then(|()| {
         drop(file);
-        fs::rename(&tmp, path)
+        easyhub_fsio::rename(lane, &tmp, path)
     });
     if staged.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = easyhub_fsio::remove_file(lane, &tmp);
     }
     staged
 }
@@ -611,8 +603,8 @@ struct PreImage {
     mode: Option<u32>,
 }
 
-fn pre_image(target: &Path) -> Result<PreImage, FsError> {
-    match fs::metadata(target) {
+fn pre_image<P: ReadProof>(lane: &P, target: &Path) -> Result<PreImage, FsError> {
+    match easyhub_fsio::metadata(lane, target) {
         Ok(meta) if meta.is_file() => {
             #[cfg(unix)]
             let mode = {
@@ -621,7 +613,7 @@ fn pre_image(target: &Path) -> Result<PreImage, FsError> {
             };
             #[cfg(not(unix))]
             let mode = None;
-            let content = fs::read(target).map_err(|e| io_error(&e, target))?;
+            let content = easyhub_fsio::read(lane, target).map_err(|e| io_error(&e, target))?;
             Ok(PreImage { target: target.to_path_buf(), content: Some(content), mode })
         }
         Ok(meta) if meta.is_dir() => Err(plain(FsErrorKind::IsADirectory, target)),
@@ -631,32 +623,29 @@ fn pre_image(target: &Path) -> Result<PreImage, FsError> {
     }
 }
 
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(from)?;
+fn copy_tree<P: WriteProof>(lane: &P, from: &Path, to: &Path) -> io::Result<()> {
+    let meta = easyhub_fsio::symlink_metadata(lane, from)?;
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(from)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, to)?;
-        #[cfg(windows)]
-        if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
-            std::os::windows::fs::symlink_dir(target, to)?;
+        let target = easyhub_fsio::read_link(lane, from)?;
+        if easyhub_fsio::metadata(lane, from).is_ok_and(|m| m.is_dir()) {
+            easyhub_fsio::symlink_dir(lane, target, to)?;
         } else {
-            std::os::windows::fs::symlink_file(target, to)?;
+            easyhub_fsio::symlink_file(lane, target, to)?;
         }
     } else if meta.is_dir() {
-        fs::create_dir_all(to)?;
-        for entry in fs::read_dir(from)? {
+        easyhub_fsio::create_dir_all(lane, to)?;
+        for entry in easyhub_fsio::read_dir(lane, from)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            copy_tree(lane, &entry.path(), &to.join(entry.file_name()))?;
         }
     } else {
-        fs::copy(from, to)?;
+        easyhub_fsio::copy(lane, from, to)?;
     }
     Ok(())
 }
 
-fn exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
+fn exists<P: ReadProof>(lane: &P, path: &Path) -> bool {
+    easyhub_fsio::symlink_metadata(lane, path).is_ok()
 }
 
 /// `EXDEV` / `ERROR_NOT_SAME_DEVICE`.
@@ -664,15 +653,15 @@ fn crosses_devices(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(18) if cfg!(unix)) || matches!(error.raw_os_error(), Some(17) if cfg!(windows))
 }
 
-fn remove_any(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+fn remove_any<P: WriteProof>(lane: &P, path: &Path) -> io::Result<()> {
+    let meta = easyhub_fsio::symlink_metadata(lane, path)?;
     if meta.is_dir() {
-        fs::remove_dir_all(path)
-    } else if meta.file_type().is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        easyhub_fsio::remove_dir_all(lane, path)
+    } else if meta.file_type().is_symlink() && easyhub_fsio::metadata(lane, path).is_ok_and(|m| m.is_dir()) {
         // A directory symlink or junction is removed as a directory entry, never followed.
-        fs::remove_dir(path)
+        easyhub_fsio::remove_dir(lane, path)
     } else {
-        fs::remove_file(path)
+        easyhub_fsio::remove_file(lane, path)
     }
 }
 
@@ -684,7 +673,7 @@ fn open_to_search(path: &Path) -> io::Result<Box<dyn Read + Send>> {
     #[cfg(unix)]
     return Ok(Box::new(unix_io::open(path, cancel_io::current())?));
     #[cfg(not(unix))]
-    Ok(Box::new(File::open(path)?))
+    Ok(Box::new(File::open(&easyhub_fsio::Unlaned, path)?))
 }
 
 /// Node's name for a content search's request (`requestKind`, native-search-client.mjs:57-62), which a refusal for a
@@ -1315,11 +1304,11 @@ impl Control {
             }
             tokio::select! {
                 () = &mut told => {}
-                () = tokio::time::sleep_until(at.into()) => {}
+                () = easyhub_rt::time::sleep_until(at.into()) => {}
             }
         }
         #[cfg(not(test))]
-        tokio::time::sleep_until(at.into()).await;
+        easyhub_rt::time::sleep_until(at.into()).await;
     }
 
     fn stopped(&self) -> bool {
@@ -2166,7 +2155,7 @@ pub mod deadline_script {
     impl super::Produce<easyhub_core_api::domain::fs::SearchMatch> for Silent {
         fn run(self: Box<Self>, out: super::Out<easyhub_core_api::domain::fs::SearchMatch>, _hold: super::Hold) {
             while !out.ctl.stopped() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                easyhub_fsio::sleep(&easyhub_fsio::Unlaned, std::time::Duration::from_millis(1));
             }
             // The search it stands for ends before the hold `close` waits for (parameters drop in reverse order, the
             // hold first).
@@ -2180,14 +2169,18 @@ mod tests {
     use easyhub_core_api::domain::conformance::FsLanes;
     use easyhub_core_api::domain::conformance::check_file_service;
 
+    use std::fs;
+
     use super::*;
+
+    const LANE: &easyhub_fsio::Unlaned = &easyhub_fsio::Unlaned;
 
     /// grep-printer 0.2.2's mark after a long line's preview when no match is coloured (standard.rs:1373-1374).
     const LONG_LINE_MARK: &str = " [... omitted end of long line]";
 
     fn root() -> (tempfile::TempDir, AbsPath) {
         let dir = tempfile::tempdir().unwrap();
-        let root = AbsPath::new(crate::pathguard::canonical(dir.path()).unwrap()).unwrap();
+        let root = AbsPath::new(crate::pathguard::canonical(LANE, dir.path()).unwrap()).unwrap();
         (dir, root)
     }
 
@@ -2204,11 +2197,11 @@ mod tests {
         let target = root.as_path().join("ro.txt");
         fs::write(&target, b"replaced").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
-        restore_in_place(&target, b"original", Some(0o100444)).unwrap();
+        restore_in_place(LANE, &target, b"original", Some(0o100444)).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o444);
         // A private file is staged private: the staging file never has the default permissions.
-        restore_in_place(&target, b"private", Some(0o100600)).unwrap();
+        restore_in_place(LANE, &target, b"private", Some(0o100600)).unwrap();
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o600);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -2241,18 +2234,18 @@ mod tests {
     #[test]
     fn a_missing_intermediate_directory_under_an_alias_has_the_canonical_key() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(LANE, dir.path()).unwrap();
         let real = root.join("Real");
         fs::create_dir(real.as_path()).unwrap();
         let link = root.join("link");
         make_dir_link(link.as_path(), real.as_path());
-        let canonical_spelling = resolve_write(&real.join("new1").join("new2").join("f.txt")).unwrap();
-        let aliased = resolve_write(&link.join("new1").join("new2").join("f.txt")).unwrap();
+        let canonical_spelling = resolve_write(LANE, &real.join("new1").join("new2").join("f.txt")).unwrap();
+        let aliased = resolve_write(LANE, &link.join("new1").join("new2").join("f.txt")).unwrap();
         assert!(aliased.key.same(&canonical_spelling.key));
         assert_eq!(aliased.path, canonical_spelling.path);
         if cfg!(windows) {
             // A case alias of the existing ancestor resolves to its stored case.
-            let cased = resolve_write(&root.join("REAL").join("new1").join("new2").join("f.txt")).unwrap();
+            let cased = resolve_write(LANE, &root.join("REAL").join("new1").join("new2").join("f.txt")).unwrap();
             assert_eq!(cased.path, canonical_spelling.path);
         }
     }
@@ -2260,8 +2253,8 @@ mod tests {
     #[test]
     fn names_that_differ_only_in_case_are_one_key_when_the_directory_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
-        let (lower, upper) = (resolve_write(&root.join("foo.txt")).unwrap(), resolve_write(&root.join("FOO.TXT")).unwrap());
+        let root = canonical(LANE, dir.path()).unwrap();
+        let (lower, upper) = (resolve_write(LANE, &root.join("foo.txt")).unwrap(), resolve_write(LANE, &root.join("FOO.TXT")).unwrap());
         fs::write(root.join("probe.tmp"), b"").unwrap();
         let insensitive = root.join("PROBE.TMP").exists();
         fs::remove_file(root.join("probe.tmp")).unwrap();
@@ -2269,11 +2262,11 @@ mod tests {
         assert_eq!(lower.key.same(&upper.key), cfg!(windows));
         // The key does not change once the file exists (and is found under the other spelling).
         fs::write(root.join("foo.txt"), b"x").unwrap();
-        let created = resolve_write(&root.join("FOO.TXT")).unwrap();
+        let created = resolve_write(LANE, &root.join("FOO.TXT")).unwrap();
         // Windows lowercases both spellings in the lock key whatever the directory's own case rule; elsewhere the existing file is found
         // under the other spelling only where the directory is insensitive.
         assert_eq!(created.key.same(&lower.key), cfg!(windows) || insensitive);
-        assert!(resolve_write(&root.join("foo.txt")).unwrap().key.same(&lower.key));
+        assert!(resolve_write(LANE, &root.join("foo.txt")).unwrap().key.same(&lower.key));
     }
 
     fn needle_request(root: &AbsPath, deadline: Option<Instant>) -> SearchRequest {
@@ -2366,7 +2359,7 @@ mod tests {
     /// A listing of `file` alone, read with `File::open`.
     fn one_file(file: &Path) -> (Listing, Opener) {
         let listing: Listing = Box::new(std::iter::once(Ok(Some(file.to_path_buf()))));
-        let open: Opener = Box::new(|path| Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>));
+        let open: Opener = Box::new(|path| Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>));
         (listing, open)
     }
 
@@ -2625,7 +2618,7 @@ mod tests {
         let service = LocalFileService::new();
         let stat = service.stat(lanes().interactive, file.clone()).await.unwrap();
         let ctime_ns = stat.ctime.unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i128;
-        let version = stat_version(file.as_path()).unwrap();
+        let version = stat_version(LANE, file.as_path()).unwrap();
         assert_eq!((ctime_ns, stat.inode, stat.device), (version.ctime_ns, version.ino, version.dev));
         assert!(stat.inode != 0);
         #[cfg(unix)]
@@ -2652,7 +2645,7 @@ mod tests {
         // The temp name is the target's plus 20 characters: past the 255-character name limit.
         let name = "n".repeat(250);
         let target = dir.path().join(&name);
-        let error = atomic_write(&target, b"x", &Expect::Nothing, None).unwrap_err();
+        let error = atomic_write(LANE, &target, b"x", &Expect::Nothing, None).unwrap_err();
         let Some(FsStep::Open { path }) = error.step.as_deref() else { panic!("{error:?}") };
         let tmp_name = path.as_path().file_name().unwrap().to_string_lossy().into_owned();
         assert!(tmp_suffix_is_eight_hex(&tmp_name, &name), "{tmp_name}");
@@ -2665,7 +2658,7 @@ mod tests {
         let target = dir.path().join("occupied");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("inner"), b"x").unwrap();
-        let error = atomic_write(&target, b"x", &Expect::Nothing, None).unwrap_err();
+        let error = atomic_write(LANE, &target, b"x", &Expect::Nothing, None).unwrap_err();
         let Some(FsStep::Rename { from, to }) = error.step.as_deref() else { panic!("{error:?}") };
         assert_eq!(to.as_path(), target);
         assert!(tmp_suffix_is_eight_hex(&from.as_path().file_name().unwrap().to_string_lossy(), "occupied"));
@@ -2689,7 +2682,7 @@ mod tests {
         assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), marks) }, 0);
         let locks = Arc::new(PathLocks::default());
         let request = WriteRequest { path: AbsPath::new(&target).unwrap(), content: b"new".to_vec(), precondition: WritePrecondition::Unconditional };
-        write_resolved(&locks, &resolve_write(&target).unwrap(), &request, None).unwrap();
+        write_resolved(LANE, &locks, &resolve_write(LANE, &target).unwrap(), &request, None).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(fs::metadata(&target).unwrap().file_attributes() & marks, marks);
     }
@@ -2718,7 +2711,7 @@ mod tests {
         fs::write(&target, b"old").unwrap();
         let cancel = CancellationToken::new();
         let _barrier = cancel_at(publish_barrier::Stage::BeforeRename, &cancel);
-        let error = atomic_write(&target, b"new", &Expect::Nothing, Some(&cancel)).unwrap_err();
+        let error = atomic_write(LANE, &target, b"new", &Expect::Nothing, Some(&cancel)).unwrap_err();
         assert_eq!(error.kind, FsErrorKind::Cancelled { left: Vec::new() });
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert_eq!(names_in(dir.path()), ["f.txt"]);
@@ -2726,7 +2719,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let _barrier = cancel_at(publish_barrier::Stage::BeforeRename, &cancel);
         let created = dir.path().join("new.txt");
-        let error = atomic_write(&created, b"x", &Expect::Absent, Some(&cancel)).unwrap_err();
+        let error = atomic_write(LANE, &created, b"x", &Expect::Absent, Some(&cancel)).unwrap_err();
         assert_eq!(error.kind, FsErrorKind::Cancelled { left: Vec::new() });
         assert_eq!(names_in(dir.path()), ["f.txt"]);
     }
@@ -2740,7 +2733,7 @@ mod tests {
         fs::write(&target, b"old").unwrap();
         let cancel = CancellationToken::new();
         let _barrier = cancel_at(publish_barrier::Stage::Renamed, &cancel);
-        atomic_write(&target, b"new", &Expect::Nothing, Some(&cancel)).unwrap();
+        atomic_write(LANE, &target, b"new", &Expect::Nothing, Some(&cancel)).unwrap();
         assert!(cancel.is_cancelled());
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(names_in(dir.path()), ["f.txt"]);
@@ -2767,7 +2760,7 @@ mod tests {
                 }
             })
         };
-        let error = atomic_write(&target, b"new", &Expect::Nothing, Some(&cancel)).unwrap_err();
+        let error = atomic_write(LANE, &target, b"new", &Expect::Nothing, Some(&cancel)).unwrap_err();
         let tmp = seen.borrow().clone().unwrap();
         assert_eq!(error.kind, FsErrorKind::Cancelled { left: vec![AbsPath::new(&tmp).unwrap()] });
         assert_eq!(fs::read(&target).unwrap(), b"old");
@@ -2794,7 +2787,7 @@ mod tests {
                 }
             })
         };
-        let error = atomic_write(&created, b"x", &Expect::Absent, Some(&cancel)).unwrap_err();
+        let error = atomic_write(LANE, &created, b"x", &Expect::Absent, Some(&cancel)).unwrap_err();
         assert_eq!(error.kind, FsErrorKind::Cancelled { left: vec![AbsPath::new(&created).unwrap()] });
         drop(held.borrow_mut().take());
         assert_eq!(fs::read(&created).unwrap(), b"", "the named placeholder is the empty file left at the target");
@@ -2806,7 +2799,7 @@ mod tests {
     fn a_batch_cancelled_after_its_first_file_publishes_no_further_file() {
         let dir = tempfile::tempdir().unwrap();
         // The barrier names the target as published, at its real path (no `/var` link, no short name).
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(LANE, dir.path()).unwrap();
         let (a, b) = (root.join("a.txt"), root.join("b.txt"));
         fs::write(&a, b"a0").unwrap();
         fs::write(&b, b"b0").unwrap();
@@ -2825,7 +2818,7 @@ mod tests {
             precondition: WritePrecondition::Unconditional,
         };
         let requests = [request(&a, b"a1"), request(&b, b"b1")];
-        let error = write_batch_resolved(&Arc::new(PathLocks::default()), &requests, Some(&cancel)).unwrap_err();
+        let error = write_batch_resolved(LANE, &Arc::new(PathLocks::default()), &requests, Some(&cancel)).unwrap_err();
         assert!(matches!(error.kind, FsErrorKind::Cancelled { .. }), "{error:?}");
         assert_eq!(fs::read(&a).unwrap(), b"a0");
         assert_eq!(fs::read(&b).unwrap(), b"b0");
@@ -2835,7 +2828,7 @@ mod tests {
     fn a_successful_write_and_other_failures_carry_no_step() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("f.txt");
-        atomic_write(&target, b"x", &Expect::Nothing, None).unwrap();
+        atomic_write(LANE, &target, b"x", &Expect::Nothing, None).unwrap();
         assert!(plain(FsErrorKind::NotFound, &target).step.is_none());
     }
     #[test]
@@ -2843,20 +2836,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("f.txt");
         fs::write(&target, b"one").unwrap();
-        let before = stat_version(&target).unwrap();
+        let before = stat_version(LANE, &target).unwrap();
         // A different file of the same size, given the same mtime, moved over the target: only the
         // inode and the change time tell the two apart (length and mtime alone cannot).
         let other = dir.path().join("other.txt");
         fs::write(&other, b"two").unwrap();
-        OpenOptions::new().write(true).open(&other).unwrap().set_modified(fs::metadata(&target).unwrap().modified().unwrap()).unwrap();
+        OpenOptions::new().write(true).open(LANE, &other).unwrap().set_modified(LANE, fs::metadata(&target).unwrap().modified().unwrap()).unwrap();
         fs::rename(&other, &target).unwrap();
-        let after = stat_version(&target).unwrap();
+        let after = stat_version(LANE, &target).unwrap();
         assert_eq!((after.size, after.mtime_ns), (before.size, before.mtime_ns));
         assert_ne!(after, before);
-        let err = atomic_write(&target, b"new", &Expect::Version(before), None).unwrap_err();
+        let err = atomic_write(LANE, &target, b"new", &Expect::Version(before), None).unwrap_err();
         assert!(matches!(err.kind, FsErrorKind::PreconditionFailed { actual: Some(ref a) } if a == b"two"), "{err:?}");
         assert_eq!(fs::read(&target).unwrap(), b"two");
-        atomic_write(&target, b"new", &Expect::Version(after), None).unwrap();
+        atomic_write(LANE, &target, b"new", &Expect::Version(after), None).unwrap();
     }
 
     #[test]
@@ -2866,7 +2859,7 @@ mod tests {
         let next = dir.path().join("replacement.txt");
         for bytes in [b"same".as_slice(), b"".as_slice()] {
             fs::write(&path, bytes).unwrap();
-            let stat = stat_path(&path).unwrap();
+            let stat = stat_path(LANE, &path).unwrap();
             fs::write(&next, bytes).unwrap();
             fs::rename(&next, &path).unwrap();
             let request = WriteRequest {
@@ -2874,7 +2867,7 @@ mod tests {
                 content: b"must not be written".to_vec(),
                 precondition: WritePrecondition::FileEquals { stat, bytes: bytes.to_vec() },
             };
-            let error = write_resolved(&Arc::new(PathLocks::default()), &resolve_write(&path).unwrap(), &request, None).unwrap_err();
+            let error = write_resolved(LANE, &Arc::new(PathLocks::default()), &resolve_write(LANE, &path).unwrap(), &request, None).unwrap_err();
             assert!(matches!(error.kind, FsErrorKind::PreconditionFailed { .. }), "{error:?}");
             assert_eq!(fs::read(&path).unwrap().as_slice(), bytes);
         }
@@ -2886,13 +2879,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let given = dir.path().join("target.txt");
         fs::write(&given, b"").unwrap();
-        let path = canonical(&given).unwrap();
-        let stat = stat_path(&path).unwrap();
-        let expect = evaluate(&path, &WritePrecondition::FileEquals { stat, bytes: Vec::new() }).unwrap();
+        let path = canonical(LANE, &given).unwrap();
+        let stat = stat_path(LANE, &path).unwrap();
+        let expect = evaluate(LANE, &path, &WritePrecondition::FileEquals { stat, bytes: Vec::new() }).unwrap();
         let original = path.with_file_name("original.txt");
         fs::rename(&path, &original).unwrap();
         std::os::unix::fs::symlink(&original, &path).unwrap();
-        let error = atomic_write(&path, b"must not be written", &expect, None).unwrap_err();
+        let error = atomic_write(LANE, &path, b"must not be written", &expect, None).unwrap_err();
         assert!(matches!(error.kind, FsErrorKind::PreconditionFailed { actual: None }), "{error:?}");
         assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
         assert!(fs::read(original).unwrap().is_empty());
@@ -2905,7 +2898,7 @@ mod tests {
         std::fs::create_dir(root.join("sub").as_path()).unwrap();
         let plain = root.join("f.txt");
         let dotted = AbsPath::new(root.as_path().join("sub").join("..").join("f.txt")).unwrap();
-        assert!(resolve_write(plain.as_path()).unwrap().key.same(&resolve_write(dotted.as_path()).unwrap().key));
+        assert!(resolve_write(LANE, plain.as_path()).unwrap().key.same(&resolve_write(LANE, dotted.as_path()).unwrap().key));
         fs.write(l.durability, put(&plain, b"base", WritePrecondition::Absent)).await.unwrap();
         #[cfg(unix)]
         let mut spellings = vec![plain.clone(), dotted.clone()];
@@ -2940,12 +2933,12 @@ mod tests {
         let link = root.join("link");
         make_dir_link(link.as_path(), a.as_path());
         let request = put(&AbsPath::new(link.as_path().join("f.txt")).unwrap(), b"payload", WritePrecondition::Absent);
-        let resolved = resolve_write(request.path.as_path()).unwrap();
+        let resolved = resolve_write(LANE, request.path.as_path()).unwrap();
         // The link now points at B, as an attacker (or a racing process) would leave it.
         remove_dir_link(link.as_path());
         make_dir_link(link.as_path(), b.as_path());
         let locks = Arc::new(PathLocks::default());
-        write_resolved(&locks, &resolved, &request, None).unwrap();
+        write_resolved(LANE, &locks, &resolved, &request, None).unwrap();
         assert_eq!(fs::read(a.join("f.txt").as_path()).unwrap(), b"payload", "the write must land where the path resolved");
         assert!(!b.join("f.txt").as_path().exists(), "the retargeted link redirected the write");
         assert!(fs::read_dir(b.as_path()).unwrap().next().is_none());
@@ -2979,7 +2972,7 @@ mod tests {
         let fs = LocalFileService::new();
         let l = lanes();
         let busy = root.join("busy.txt");
-        let held = fs.locks.acquire([resolve_write(busy.as_path()).unwrap().key]);
+        let held = fs.locks.acquire([resolve_write(LANE, busy.as_path()).unwrap().key]);
         for i in 0..80 {
             let file = root.join(&format!("other{i}.txt"));
             easyhub_rt::time::timeout(Duration::from_secs(5), fs.write(l.durability, put(&file, b"x", WritePrecondition::Unconditional)))
@@ -2990,7 +2983,7 @@ mod tests {
         assert_eq!(fs.locks.len(), 1, "only the held file keeps a lock");
         let waiting = {
             let locks = fs.locks.clone();
-            let key = resolve_write(busy.as_path()).unwrap().key;
+            let key = resolve_write(LANE, busy.as_path()).unwrap().key;
             tokio::task::spawn_blocking(move || drop(locks.acquire([key])))
         };
         let locks = fs.locks.clone();
@@ -3319,7 +3312,7 @@ mod tests {
             if name.contains("broken") {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "broken"));
             }
-            let file = File::open(path)?;
+            let file = File::open(LANE, path)?;
             let torn = name.contains("torn") || (name.contains("flaky") && times == 1);
             Ok(if torn { Box::new(Torn { file, read: false }) as Box<dyn Read + Send> } else { Box::new(file) })
         })
@@ -3327,7 +3320,7 @@ mod tests {
 
     /// Opens files as they are.
     fn as_is() -> SharedOpener {
-        Arc::new(|path: &Path| Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>))
+        Arc::new(|path: &Path| Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>))
     }
 
     /// `request`'s search of its real tree through `open`, on several threads too when `parallel`.
@@ -3543,7 +3536,7 @@ mod tests {
         let producers = Arc::new(Producers::new(scheduler(4, NODE_QUEUE, CLOSE_GRACE)));
         let first = first_parallel();
         let slow: SharedOpener = Arc::new(move |path: &Path| {
-            let file = File::open(path)?;
+            let file = File::open(LANE, path)?;
             let late = path.file_name().unwrap().to_string_lossy().into_owned() >= first;
             Ok(if late { Box::new(Slow(file)) as Box<dyn Read + Send> } else { Box::new(file) })
         });
@@ -3610,7 +3603,7 @@ mod tests {
         let producers = Arc::new(Producers::new(scheduler(2, NODE_QUEUE, CLOSE_GRACE)));
         let first = first_parallel();
         let slow: SharedOpener = Arc::new(move |path: &Path| {
-            let file = File::open(path)?;
+            let file = File::open(LANE, path)?;
             let late = path.file_name().unwrap().to_string_lossy().into_owned() >= first;
             Ok(if late { Box::new(Slow(file)) as Box<dyn Read + Send> } else { Box::new(file) })
         });
@@ -3641,7 +3634,7 @@ mod tests {
             let writers = Mutex::new(Vec::new());
             Arc::new(move |path: &Path| {
                 if path.file_name().unwrap().to_string_lossy().into_owned() < from {
-                    return Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>);
+                    return Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>);
                 }
                 let (reader, writer) = io::pipe()?;
                 writers.lock().unwrap().push(writer);
@@ -3922,7 +3915,7 @@ mod tests {
             Box::new(move |path| {
                 reading.open();
                 newcomer.hold();
-                Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>)
+                Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>)
             })
         };
         let listing: Listing = Box::new(std::iter::once(Ok(Some(other.join("a.txt").as_path().to_path_buf()))));
@@ -4084,7 +4077,7 @@ mod tests {
             let open: SharedOpener = {
                 let (reading, release, held) = (reading.clone(), release.clone(), first_parallel());
                 Arc::new(move |path: &Path| {
-                    let file = File::open(path)?;
+                    let file = File::open(LANE, path)?;
                     Ok(if path.file_name().is_some_and(|name| name == held.as_str()) {
                         Box::new(HeldRead { file, reading: reading.clone(), release: release.clone(), first: true }) as Box<dyn Read + Send>
                     } else {
@@ -4137,7 +4130,7 @@ mod tests {
         let open: SharedOpener = {
             let (errored, torn) = (errored.clone(), torn.clone());
             Arc::new(move |path: &Path| {
-                let file = File::open(path)?;
+                let file = File::open(LANE, path)?;
                 Ok(if path.file_name().is_some_and(|name| name == torn.as_str()) {
                     Box::new(TornSignal { file, read: false, errored: errored.clone() }) as Box<dyn Read + Send>
                 } else {
@@ -4692,7 +4685,7 @@ mod tests {
             eprintln!("skipped: no second fixed volume");
             return;
         };
-        let target = AbsPath::new(crate::pathguard::canonical(other.path()).unwrap()).unwrap();
+        let target = AbsPath::new(crate::pathguard::canonical(LANE, other.path()).unwrap()).unwrap();
         let junction = root.join("j");
         let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(junction.as_path()).arg(target.as_path()).output().unwrap();
         assert!(made.status.success(), "{made:?}");
@@ -4874,7 +4867,7 @@ mod tests {
             if excluded.iter().any(|gated| path.starts_with(gated)) {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
-            Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>)
+            Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>)
         });
         let walked = text_listing(&request, gate()).unwrap();
         locked(&walked.volumes).table = table();
@@ -4985,7 +4978,7 @@ mod tests {
         let mut blocked = search_over(&producers, &needle_request(&root, None), listing, open);
         within("the producer in its pipe read", in_read).await.unwrap();
         let listing: Listing = Box::new(std::iter::once(Ok(Some(file.clone()))));
-        let open: Opener = Box::new(|path| Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>));
+        let open: Opener = Box::new(|path| Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>));
         let mut next = search_over(&producers, &needle_request(&root, None), listing, open);
         assert_eq!(producers.counts(), ProducerCounts { live: 1, waiting: 1, ..Default::default() }, "the next search has no slot");
         blocked.close().await;
@@ -5012,7 +5005,7 @@ mod tests {
         within("the producer in its pipe read", in_read).await.unwrap();
         let one_file = |class| {
             let listing: Listing = Box::new(std::iter::once(Ok(Some(file.clone()))));
-            let open: Opener = Box::new(|path| Ok(Box::new(File::open(path)?) as Box<dyn Read + Send>));
+            let open: Opener = Box::new(|path| Ok(Box::new(File::open(LANE, path)?) as Box<dyn Read + Send>));
             search_over(&producers, &SearchRequest { class, ..needle_request(&root, None) }, listing, open)
         };
         let saturated = |item: Option<Result<SearchMatch, FsError>>| matches!(item, Some(Err(FsError { kind: FsErrorKind::Saturated, .. })));
@@ -5155,12 +5148,12 @@ mod tests {
 
 /// `fs.stat` of `path` (links followed). The change time, inode and device are `fileVersion`'s own
 /// reading (`stat_version`), so the two never disagree.
-fn stat_path(path: &Path) -> Result<FileStat, FsError> {
-    let (meta, version) = stat_with_version(path).map_err(|e| io_error(&e, path))?;
+fn stat_path<P: ReadProof>(lane: &P, path: &Path) -> Result<FileStat, FsError> {
+    let (meta, version) = stat_with_version(lane, path).map_err(|e| io_error(&e, path))?;
     Ok(stat_from_version(&meta, &version))
 }
 
-fn stat_from_version(meta: &fs::Metadata, version: &StatVersion) -> FileStat {
+fn stat_from_version(meta: &Metadata, version: &StatVersion) -> FileStat {
     let ns = version.ctime_ns;
     let magnitude = std::time::Duration::from_nanos(u64::try_from(ns.unsigned_abs()).unwrap_or(u64::MAX));
     let ctime = if ns >= 0 { std::time::UNIX_EPOCH.checked_add(magnitude) } else { std::time::UNIX_EPOCH.checked_sub(magnitude) };
@@ -5175,14 +5168,14 @@ fn stat_from_version(meta: &fs::Metadata, version: &StatVersion) -> FileStat {
     }
 }
 
-fn list_entries(path: &Path) -> Result<Vec<DirEntry>, FsError> {
-    if fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+fn list_entries<P: ReadProof>(lane: &P, path: &Path) -> Result<Vec<DirEntry>, FsError> {
+    if easyhub_fsio::metadata(lane, path).is_ok_and(|m| !m.is_dir()) {
         return Err(plain(FsErrorKind::NotADirectory, path));
     }
     let mut out = Vec::new();
-    for entry in fs::read_dir(path).map_err(|e| io_error(&e, path))? {
+    for entry in easyhub_fsio::read_dir(lane, path).map_err(|e| io_error(&e, path))? {
         let entry = entry.map_err(|e| io_error(&e, path))?;
-        let kind = entry.file_type().map(entry_kind).map_err(|e| io_error(&e, &entry.path()))?;
+        let kind = entry.file_type(lane).map(entry_kind).map_err(|e| io_error(&e, &entry.path()))?;
         if let Some(path) = AbsPath::new(entry.path()) {
             out.push(DirEntry { path, kind });
         }
@@ -5194,15 +5187,15 @@ fn order_entries(entries: &mut [DirEntry]) {
     entries.sort_unstable_by(|a, b| a.path.as_path().cmp(b.path.as_path()));
 }
 
-fn open_read(path: &Path) -> Result<File, FsError> {
-    let meta = fs::metadata(path).map_err(|e| io_error(&e, path))?;
+fn open_read<P: ReadProof>(lane: &P, path: &Path) -> Result<File, FsError> {
+    let meta = easyhub_fsio::metadata(lane, path).map_err(|e| io_error(&e, path))?;
     if meta.is_dir() {
         return Err(plain(FsErrorKind::IsADirectory, path));
     }
     if !meta.is_file() {
         return Err(plain(FsErrorKind::Special, path));
     }
-    File::open(path).map_err(|e| io_error(&e, path))
+    File::open(lane, path).map_err(|e| io_error(&e, path))
 }
 
 fn read_at(file: &mut File, offset: u64, max_len: Option<u64>, total_len: u64) -> io::Result<FileBytes> {
@@ -5221,25 +5214,36 @@ fn fsync_wanted() -> bool {
     !matches!(std::env::var("EASYHUB_ATOMIC_FSYNC").map(|v| v.to_lowercase()).as_deref(), Ok("0" | "false" | "no" | "off"))
 }
 /// One single-file write at its resolved path.
-fn write_resolved(locks: &Arc<PathLocks>, resolved: &Resolved, request: &WriteRequest, cancel: Option<&CancellationToken>) -> Result<FileStat, FsError> {
+fn write_resolved<P: WriteProof>(
+    lane: &P,
+    locks: &Arc<PathLocks>,
+    resolved: &Resolved,
+    request: &WriteRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<FileStat, FsError> {
     let _held = locks.acquire([resolved.key.clone()]);
     let target = resolved.path.as_path();
-    let expect = evaluate(target, &request.precondition)?;
-    atomic_write(target, &request.content, &expect, cancel)?;
-    stat_path(target)
+    let expect = evaluate(lane, target, &request.precondition)?;
+    atomic_write(lane, target, &request.content, &expect, cancel)?;
+    stat_path(lane, target)
 }
 /// The multi-file write: every precondition first, then the files one by one; a failure, or a cancel seen before a
 /// file is published, restores the files already replaced.
-fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cancel: Option<&CancellationToken>) -> Result<Vec<FileStat>, FsError> {
-    let resolved = requests.iter().map(|r| resolve_write(r.path.as_path())).collect::<Result<Vec<Resolved>, FsError>>()?;
+fn write_batch_resolved<P: WriteProof>(
+    lane: &P,
+    locks: &Arc<PathLocks>,
+    requests: &[WriteRequest],
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<FileStat>, FsError> {
+    let resolved = requests.iter().map(|r| resolve_write(lane, r.path.as_path())).collect::<Result<Vec<Resolved>, FsError>>()?;
     let targets: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
     let _held = locks.acquire(resolved.iter().map(|r| r.key.clone()));
     // Every precondition and pre-image first: a failed condition writes nothing.
     let mut images = Vec::with_capacity(requests.len());
     let mut expects = Vec::with_capacity(requests.len());
     for (request, target) in requests.iter().zip(&targets) {
-        expects.push(evaluate(target, &request.precondition)?);
-        images.push(pre_image(target)?);
+        expects.push(evaluate(lane, target, &request.precondition)?);
+        images.push(pre_image(lane, target)?);
     }
     let mut written = 0;
     let mut failure = None;
@@ -5249,7 +5253,7 @@ fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cance
             failure = Some(plain(FsErrorKind::Cancelled { left: Vec::new() }, target));
             break;
         }
-        if let Err(e) = atomic_write(target, &request.content, &expects[index], cancel) {
+        if let Err(e) = atomic_write(lane, target, &request.content, &expects[index], cancel) {
             failure = Some(e);
             break;
         }
@@ -5260,8 +5264,8 @@ fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cance
         let mut unrestored = None;
         for image in images[..written].iter().rev() {
             let outcome = match &image.content {
-                Some(content) => restore_in_place(&image.target, content, image.mode),
-                None => match fs::remove_file(&image.target) {
+                Some(content) => restore_in_place(lane, &image.target, content, image.mode),
+                None => match easyhub_fsio::remove_file(lane, &image.target) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                     _ => Ok(()),
                 },
@@ -5275,65 +5279,67 @@ fn write_batch_resolved(locks: &Arc<PathLocks>, requests: &[WriteRequest], cance
             None => error,
         });
     }
-    targets.iter().map(|t| stat_path(t)).collect()
+    targets.iter().map(|t| stat_path(lane, t)).collect()
 }
 /// Node: `atomicWrite`. The caller holds the write lock of `target`.
-fn atomic_write(target: &Path, content: &[u8], expect: &Expect, cancel: Option<&CancellationToken>) -> Result<(), FsError> {
+fn atomic_write<P: WriteProof>(lane: &P, target: &Path, content: &[u8], expect: &Expect, cancel: Option<&CancellationToken>) -> Result<(), FsError> {
     let existing = match expect {
         Expect::EditVersion { version, original } => {
-            if !checked_handle(target, original, *version) {
+            if !checked_handle(lane, target, original, *version) {
                 return Err(changed_edit(target));
             }
-            Some(original.metadata().map_err(|e| io_error(&e, target))?)
+            Some(original.metadata(lane).map_err(|e| io_error(&e, target))?)
         }
-        _ => fs::metadata(target).ok(),
+        _ => easyhub_fsio::metadata(lane, target).ok(),
     };
     let tmp = temp_name(target);
     let fsync = fsync_wanted();
-    write_temp(target, &tmp, content, existing.as_ref(), fsync)?;
+    write_temp(lane, target, &tmp, content, existing.as_ref(), fsync)?;
     #[cfg(windows)]
     if let Some(meta) = &existing {
         // The target's attributes (hidden, system, read-only) go to the temp file, as the patch
         // engine's `atomic_write_replace` keeps them; a read-only target then fails the rename
         // below exactly as it does for Node.
-        let _ = fs::set_permissions(&tmp, meta.permissions());
+        let _ = easyhub_fsio::set_permissions(lane, &tmp, meta.permissions());
     }
     if matches!(expect, Expect::Absent) {
         // assertExclusiveCreate: the placeholder claims the name.
-        if let Err(e) = OpenOptions::new().write(true).create_new(true).open(target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(if e.kind() == io::ErrorKind::AlreadyExists { precondition_failed(target) } else { io_error(&e, target) });
+        if let Err(e) = OpenOptions::new().write(true).create_new(true).open(lane, target) {
+            let _ = easyhub_fsio::remove_file(lane, &tmp);
+            return Err(if e.kind() == io::ErrorKind::AlreadyExists { precondition_failed(lane, target) } else { io_error(&e, target) });
         }
     }
-    publish_temp(target, &tmp, expect, cancel, fsync)
+    publish_temp(lane, target, &tmp, expect, cancel, fsync)
 }
-fn write_temp(target: &Path, tmp: &Path, content: &[u8], existing: Option<&fs::Metadata>, fsync: bool) -> Result<(), FsError> {
+fn write_temp<P: WriteProof>(lane: &P, target: &Path, tmp: &Path, content: &[u8], existing: Option<&Metadata>, fsync: bool) -> Result<(), FsError> {
     let written = (|| -> Result<(), (FsStep, io::Error)> {
         let open_step = || FsStep::Open { path: AbsPath::new(tmp).expect("a resolved target is absolute") };
-        let mut file = create_temp(tmp, existing).map_err(|e| (open_step(), e))?;
-        let result =
-            file.write_all(content).map_err(|e| (FsStep::Write, e)).and_then(|()| if fsync { sync(&file).map_err(|e| (FsStep::Fsync, e)) } else { Ok(()) });
+        let mut file = create_temp(lane, tmp, existing).map_err(|e| (open_step(), e))?;
+        let result = file
+            .write_all(content)
+            .map_err(|e| (FsStep::Write, e))
+            .and_then(|()| if fsync { sync(lane, &file).map_err(|e| (FsStep::Fsync, e)) } else { Ok(()) });
         drop(file);
         if result.is_err() {
-            let _ = fs::remove_file(tmp);
+            let _ = easyhub_fsio::remove_file(lane, tmp);
         }
         result
     })();
     written.map_err(|(step, e)| io_error(&e, target).at(step))
 }
-fn publish_temp(target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&CancellationToken>, fsync: bool) -> Result<(), FsError> {
+fn publish_temp<P: WriteProof>(lane: &P, target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&CancellationToken>, fsync: bool) -> Result<(), FsError> {
     let attempts = if cfg!(windows) { RENAME_BACKOFFS_MS.len() + 1 } else { 1 };
     // The final attempt has no backoff; Unix takes only that first, non-retried attempt.
     for (attempt, backoff) in RENAME_BACKOFFS_MS.iter().copied().map(Some).chain(std::iter::once(None)).take(attempts).enumerate() {
         // The lock serializes our own writes. This last check and the OS rename are
         // separate operations; portable rename has no compare-by-file-identity form.
         let conflict = match expect {
-            Expect::EditVersion { version, original } if !checked_handle(target, original, *version) => Some(changed_edit(target)),
-            Expect::Version(version) if !stat_version(target).is_ok_and(|seen| seen == *version) => Some(precondition_failed(target)),
+            Expect::EditVersion { version, original } if !checked_handle(lane, target, original, *version) => Some(changed_edit(target)),
+            Expect::Version(version) if !stat_version(lane, target).is_ok_and(|seen| seen == *version) => Some(precondition_failed(lane, target)),
             _ => None,
         };
         if let Some(conflict) = conflict {
-            let _ = fs::remove_file(tmp);
+            let _ = easyhub_fsio::remove_file(lane, tmp);
             return Err(conflict);
         }
         #[cfg(test)]
@@ -5341,12 +5347,12 @@ fn publish_temp(target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&Canc
         // Immediately before publishing (Node rechecks its signal here): a cancelled write never replaces the target.
         // A cancel that lands after this check finds the rename done, and the write answers as done.
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(cancelled_write(target, tmp, matches!(expect, Expect::Absent)));
+            return Err(cancelled_write(lane, target, tmp, matches!(expect, Expect::Absent)));
         }
-        match fs::rename(tmp, target) {
+        match easyhub_fsio::rename(lane, tmp, target) {
             Ok(()) => {
                 if fsync {
-                    sync_directory(target);
+                    sync_directory(lane, target);
                 }
                 #[cfg(test)]
                 publish_barrier::reach(publish_barrier::Stage::Renamed, target, tmp);
@@ -5356,12 +5362,12 @@ fn publish_temp(target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&Canc
                 let transient = cfg!(windows) && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(SHARING_VIOLATION));
                 if transient && attempt + 1 < attempts {
                     let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 40;
-                    std::thread::sleep(Duration::from_millis(backoff.expect("a retried attempt has a backoff") + jitter));
+                    easyhub_fsio::sleep(lane, Duration::from_millis(backoff.expect("a retried attempt has a backoff") + jitter));
                     continue;
                 }
-                let _ = fs::remove_file(tmp);
+                let _ = easyhub_fsio::remove_file(lane, tmp);
                 if matches!(expect, Expect::Absent) {
-                    let _ = cleanup_empty_placeholder(target);
+                    let _ = cleanup_empty_placeholder(lane, target);
                 }
                 let step = FsStep::Rename {
                     from: AbsPath::new(tmp).expect("a resolved target is absolute"),
@@ -5376,20 +5382,20 @@ fn publish_temp(target: &Path, tmp: &Path, expect: &Expect, cancel: Option<&Canc
 #[async_trait]
 impl FileService for LocalFileService {
     async fn stat(&self, lane: InteractiveIo, path: AbsPath) -> Result<FileStat, FsError> {
-        on_read(lane, move || {
+        on_read(lane, move |in_lane| {
             let p = path.as_path();
-            stat_path(p)
+            stat_path(in_lane, p)
         })
         .await?
     }
 
     async fn stat_for_locator(&self, lane: InteractiveIo, path: AbsPath) -> Result<LocatorStat, FsError> {
-        on_read(lane, move || {
+        on_read(lane, move |in_lane| {
             let p = path.as_path();
             #[cfg(windows)]
-            let meta = crate::ident::open_attributes(p, 0).and_then(|file| file.metadata());
+            let meta = crate::ident::open_attributes(in_lane, p, 0).and_then(|file| file.metadata(in_lane));
             #[cfg(not(windows))]
-            let meta = fs::metadata(p);
+            let meta = easyhub_fsio::metadata(in_lane, p);
             let meta = meta.map_err(|e| io_error(&e, p))?;
             Ok(LocatorStat { kind: entry_kind(meta.file_type()), len: meta.len(), modified: meta.modified().ok(), readonly: meta.permissions().readonly() })
         })
@@ -5397,31 +5403,31 @@ impl FileService for LocalFileService {
     }
 
     async fn lstat_for_locator(&self, lane: InteractiveIo, path: AbsPath) -> Result<LocatorStat, FsError> {
-        on_read(lane, move || {
+        on_read(lane, move |in_lane| {
             let p = path.as_path();
-            let meta = fs::symlink_metadata(p).map_err(|e| io_error(&e, p))?;
+            let meta = easyhub_fsio::symlink_metadata(in_lane, p).map_err(|e| io_error(&e, p))?;
             Ok(LocatorStat { kind: entry_kind(meta.file_type()), len: meta.len(), modified: meta.modified().ok(), readonly: meta.permissions().readonly() })
         })
         .await?
     }
 
     async fn read(&self, lane: InteractiveIo, path: AbsPath, range: ReadRange) -> Result<FileBytes, FsError> {
-        on_read(lane, move || {
+        on_read(lane, move |in_lane| {
             let p = path.as_path();
-            let mut file = open_read(p)?;
-            let total = file.metadata().map_err(|e| io_error(&e, p))?.len();
+            let mut file = open_read(in_lane, p)?;
+            let total = file.metadata(in_lane).map_err(|e| io_error(&e, p))?.len();
             read_at(&mut file, range.offset.min(total), range.max_len, total).map_err(|e| io_error(&e, p))
         })
         .await?
     }
 
     async fn read_versioned(&self, lane: InteractiveIo, path: AbsPath, offset: u64, max_len: u64) -> Result<(FileStat, FileBytes), FsError> {
-        on_read(lane, move || {
+        on_read(lane, move |in_lane| {
             let p = path.as_path();
-            let mut file = open_read(p)?;
-            let (meta, before) = handle_stat_with_version(&file).map_err(|e| io_error(&e, p))?;
+            let mut file = open_read(in_lane, p)?;
+            let (meta, before) = handle_stat_with_version(in_lane, &file).map_err(|e| io_error(&e, p))?;
             let bytes = read_at(&mut file, offset, Some(max_len), meta.len()).map_err(|e| io_error(&e, p))?;
-            let (_, after) = handle_stat_with_version(&file).map_err(|e| io_error(&e, p))?;
+            let (_, after) = handle_stat_with_version(in_lane, &file).map_err(|e| io_error(&e, p))?;
             if before != after {
                 return Err(FsError::new(FsErrorKind::OutcomeUnknown, Some(path)));
             }
@@ -5431,8 +5437,8 @@ impl FileService for LocalFileService {
     }
 
     async fn list_dir(&self, lane: InteractiveIo, path: AbsPath) -> Result<Vec<DirEntry>, FsError> {
-        on_read(lane, move || {
-            let mut entries = list_entries(path.as_path())?;
+        on_read(lane, move |in_lane| {
+            let mut entries = list_entries(in_lane, path.as_path())?;
             order_entries(&mut entries);
             Ok(entries)
         })
@@ -5440,8 +5446,8 @@ impl FileService for LocalFileService {
     }
 
     async fn list_dir_for_ranking(&self, lane: InteractiveIo, path: AbsPath, cap: usize) -> Result<(Vec<DirEntry>, bool), FsError> {
-        on_read(lane, move || {
-            let mut entries = list_entries(path.as_path())?;
+        on_read(lane, move |in_lane| {
+            let mut entries = list_entries(in_lane, path.as_path())?;
             let unsorted = entries.len() < cap;
             if !unsorted {
                 order_entries(&mut entries);
@@ -5453,45 +5459,45 @@ impl FileService for LocalFileService {
 
     async fn write(&self, lane: DurabilityIo, request: WriteRequest) -> Result<FileStat, FsError> {
         let locks = self.locks.clone();
-        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, None)).await?
+        on(lane, move |in_lane| write_resolved(in_lane, &locks, &resolve_write(in_lane, request.path.as_path())?, &request, None)).await?
     }
 
     async fn write_cancellable(&self, lane: DurabilityIo, request: WriteRequest, cancel: CancellationToken) -> Result<FileStat, FsError> {
         let locks = self.locks.clone();
-        on(lane, move || write_resolved(&locks, &resolve_write(request.path.as_path())?, &request, Some(&cancel))).await?
+        on(lane, move |in_lane| write_resolved(in_lane, &locks, &resolve_write(in_lane, request.path.as_path())?, &request, Some(&cancel))).await?
     }
 
     async fn write_batch(&self, lane: DurabilityIo, requests: Vec<WriteRequest>) -> Result<Vec<FileStat>, FsError> {
         let locks = self.locks.clone();
-        on(lane, move || write_batch_resolved(&locks, &requests, None)).await?
+        on(lane, move |in_lane| write_batch_resolved(in_lane, &locks, &requests, None)).await?
     }
 
     async fn write_batch_cancellable(&self, lane: DurabilityIo, requests: Vec<WriteRequest>, cancel: CancellationToken) -> Result<Vec<FileStat>, FsError> {
         let locks = self.locks.clone();
-        on(lane, move || write_batch_resolved(&locks, &requests, Some(&cancel))).await?
+        on(lane, move |in_lane| write_batch_resolved(in_lane, &locks, &requests, Some(&cancel))).await?
     }
 
     async fn create_dir(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
-        on(lane, move || {
+        on(lane, move |in_lane| {
             let p = path.as_path();
-            let made = if recursive { fs::create_dir_all(p) } else { fs::create_dir(p) };
+            let made = if recursive { easyhub_fsio::create_dir_all(in_lane, p) } else { easyhub_fsio::create_dir(in_lane, p) };
             made.map_err(|e| io_error(&e, p))
         })
         .await?
     }
 
     async fn rename(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
-        on(lane, move || {
+        on(lane, move |in_lane| {
             let (f, t) = (from.as_path(), to.as_path());
-            if !exists(f) {
+            if !exists(in_lane, f) {
                 return Err(plain(FsErrorKind::NotFound, f));
             }
-            if !overwrite && exists(t) {
+            if !overwrite && exists(in_lane, t) {
                 return Err(plain(FsErrorKind::AlreadyExists, t));
             }
-            match fs::rename(f, t) {
+            match easyhub_fsio::rename(in_lane, f, t) {
                 Ok(()) => Ok(()),
-                Err(e) if crosses_devices(&e) => copy_tree(f, t).and_then(|()| remove_any(f)).map_err(|e| io_error(&e, f)),
+                Err(e) if crosses_devices(&e) => copy_tree(in_lane, f, t).and_then(|()| remove_any(in_lane, f)).map_err(|e| io_error(&e, f)),
                 Err(e) => Err(io_error(&e, f)),
             }
         })
@@ -5499,24 +5505,24 @@ impl FileService for LocalFileService {
     }
 
     async fn copy(&self, lane: DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
-        on(lane, move || {
+        on(lane, move |in_lane| {
             let (f, t) = (from.as_path(), to.as_path());
-            if !exists(f) {
+            if !exists(in_lane, f) {
                 return Err(plain(FsErrorKind::NotFound, f));
             }
-            if !overwrite && exists(t) {
+            if !overwrite && exists(in_lane, t) {
                 return Err(plain(FsErrorKind::AlreadyExists, t));
             }
-            copy_tree(f, t).map_err(|e| io_error(&e, t))
+            copy_tree(in_lane, f, t).map_err(|e| io_error(&e, t))
         })
         .await?
     }
 
     async fn remove(&self, lane: DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
-        on(lane, move || {
+        on(lane, move |in_lane| {
             let p = path.as_path();
-            let meta = fs::symlink_metadata(p).map_err(|e| io_error(&e, p))?;
-            let removed = if meta.is_dir() && !recursive { fs::remove_dir(p) } else { remove_any(p) };
+            let meta = easyhub_fsio::symlink_metadata(in_lane, p).map_err(|e| io_error(&e, p))?;
+            let removed = if meta.is_dir() && !recursive { easyhub_fsio::remove_dir(in_lane, p) } else { remove_any(in_lane, p) };
             removed.map_err(|e| io_error(&e, p))
         })
         .await?
@@ -7774,7 +7780,7 @@ impl<T: Weigh + Send + 'static> EventSource<Result<T, FsError>> for Streamed<T> 
         // Counted before the wait, so a caller that drops this `close` leaves the count right.
         self.producers.release(&self.ticket, self.thread.take(), self.interrupt.take());
         if let Some(finished) = self.finished.take()
-            && tokio::time::timeout(self.producers.config.grace, finished).await.is_err()
+            && easyhub_rt::time::timeout(self.producers.config.grace, finished).await.is_err()
         {
             self.producers.give_up(&self.ticket);
         }

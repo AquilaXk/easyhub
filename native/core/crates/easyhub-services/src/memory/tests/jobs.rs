@@ -265,14 +265,15 @@ async fn the_watcher_ingests_appended_transcripts_and_stops() {
     easyhub_rt::testing::tokens();
     let pg = TestPg::start().await;
     let db = memory_db(&pg).await;
-    let root: PathBuf = easyhub_workspace::pathguard::canonical(&pg.dir.path().join("projects")).unwrap_or_else(|_| pg.dir.path().join("projects"));
+    let root: PathBuf =
+        easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &pg.dir.path().join("projects")).unwrap_or_else(|_| pg.dir.path().join("projects"));
     let project_dir = root.join("proj");
     std::fs::create_dir_all(&project_dir).unwrap();
     let file = project_dir.join("sess-w.jsonl");
     let user = |text: &str| json!({"type": "user", "message": {"content": text}, "ts": 1_700_000_000}).to_string();
     std::fs::write(&file, format!("{}\n", user("before the watcher"))).unwrap();
     std::fs::write(project_dir.join("agent-sub.jsonl"), format!("{}\n", user("a sub-agent transcript"))).unwrap();
-    let root = easyhub_workspace::pathguard::canonical(&root).unwrap();
+    let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &root).unwrap();
 
     let ingest = TranscriptIngest::new(db.clone(), io(), Arc::new(now_ms));
     let sink = TranscriptSink::default();
@@ -359,13 +360,14 @@ async fn shutdown_joins_the_ingestion_a_fired_timer_started() {
     easyhub_rt::testing::tokens();
     let pg = TestPg::start().await;
     let db = memory_db(&pg).await;
-    let root = easyhub_workspace::pathguard::canonical(&pg.dir.path().join("projects")).unwrap_or_else(|_| pg.dir.path().join("projects"));
+    let root =
+        easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &pg.dir.path().join("projects")).unwrap_or_else(|_| pg.dir.path().join("projects"));
     let project_dir = root.join("proj");
     std::fs::create_dir_all(&project_dir).unwrap();
     let file = project_dir.join("sess-j.jsonl");
     let user = |text: &str| json!({"type": "user", "message": {"content": text}, "ts": 1_700_000_000}).to_string();
     std::fs::write(&file, format!("{}\n", user("before the watcher"))).unwrap();
-    let root = easyhub_workspace::pathguard::canonical(&root).unwrap();
+    let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &root).unwrap();
 
     let ingest = TranscriptIngest::new(db.clone(), io(), Arc::new(now_ms));
     let sink = TranscriptSink::default();
@@ -406,13 +408,14 @@ async fn completed_debounces_retire_their_bookkeeping_while_the_watcher_lives() 
     easyhub_rt::testing::tokens();
     let pg = TestPg::start().await;
     let db = memory_db(&pg).await;
-    let root = easyhub_workspace::pathguard::canonical(&pg.dir.path().join("projects")).unwrap_or_else(|_| pg.dir.path().join("projects"));
+    let root =
+        easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &pg.dir.path().join("projects")).unwrap_or_else(|_| pg.dir.path().join("projects"));
     let project_dir = root.join("proj");
     std::fs::create_dir_all(&project_dir).unwrap();
     let file = project_dir.join("sess-r.jsonl");
     let user = |text: &str| json!({"type": "user", "message": {"content": text}, "ts": 1_700_000_000}).to_string();
     std::fs::write(&file, format!("{}\n", user("before the watcher"))).unwrap();
-    let root = easyhub_workspace::pathguard::canonical(&root).unwrap();
+    let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, &root).unwrap();
     let ingest = TranscriptIngest::new(db.clone(), io(), Arc::new(now_ms));
     let sink = TranscriptSink::default();
     let folders = Arc::new(FolderWatcher::new(sink.change_sink()).unwrap());

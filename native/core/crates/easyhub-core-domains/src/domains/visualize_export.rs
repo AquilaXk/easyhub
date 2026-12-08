@@ -68,8 +68,7 @@ fn missing(error: std::io::Error) -> WsError {
 
 /// `registerExport` and `openRegularFile` on the rendered file: its canonical path, inside an
 /// export folder, a regular file, opened.
-#[allow(clippy::disallowed_types, reason = "TransferSource yields std::fs::File")]
-fn open_export(lane: &InLane<InteractiveIo>, path: &Path) -> WsResult<(std::fs::File, PathBuf)> {
+fn open_export(lane: &InLane<InteractiveIo>, path: &Path) -> WsResult<(easyhub_fsio::File, PathBuf)> {
     let canonical = easyhub_fsio::canonicalize(lane, path).map_err(missing)?;
     let folder = canonical.parent().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or_default();
     if !export_folder(folder) {
@@ -78,7 +77,7 @@ fn open_export(lane: &InLane<InteractiveIo>, path: &Path) -> WsResult<(std::fs::
     if !easyhub_fsio::metadata(lane, &canonical).map_err(missing)?.is_file() {
         return Err(WsError::new(Reason::NotAFile, "Only files on this PC can be downloaded."));
     }
-    let file = easyhub_fsio::File::open(lane, &canonical).map_err(missing)?.into_std();
+    let file = easyhub_fsio::File::open(lane, &canonical).map_err(missing)?;
     Ok((file, canonical))
 }
 

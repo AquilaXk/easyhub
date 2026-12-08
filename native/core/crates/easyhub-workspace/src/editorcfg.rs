@@ -446,7 +446,7 @@ pub struct Backups {
 /// The app's internal "no project" working folder, created on demand.
 pub fn task_workspace<P: WriteProof>(lane: &P, folder: &Path) -> WsResult<PathBuf> {
     easyhub_fsio::create_dir_all(lane, folder)?;
-    canonical(folder).map_err(Into::into)
+    canonical(lane, folder).map_err(Into::into)
 }
 
 /// Where tasks run when no folder is recorded: `<userData>/workspace/unclassified`.
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn workspace_file_round_trips_relative_folders_and_keeps_other_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let base = canonical(dir.path()).unwrap();
+        let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let file = base.join("w");
         std::fs::write(base.join("w.code-workspace"), r#"{ "settings": { "a": 1 } }"#).unwrap();
         let folders = json!([{ "path": base.join("one").to_string_lossy() }, { "path": base.join("two").to_string_lossy(), "name": "Two" }]);
@@ -601,7 +601,7 @@ mod tests {
     #[test]
     fn a_workspace_file_is_named_after_its_file_and_lists_each_folder_once() {
         let dir = tempfile::tempdir().unwrap();
-        let base = canonical(dir.path()).unwrap();
+        let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let folder = |rel: &str| {
             let mut path = base.clone();
             path.extend(rel.split('/'));
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn a_commented_workspace_file_is_read_and_its_folders_resolved() {
         let dir = tempfile::tempdir().unwrap();
-        let base = canonical(dir.path()).unwrap();
+        let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(base.join("proj")).unwrap();
         std::fs::write(
             base.join("proj/commented.code-workspace"),
@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn editor_settings_are_the_defaults_then_user_workspace_and_folder_in_that_order() {
         let dir = tempfile::tempdir().unwrap();
-        let base = canonical(dir.path()).unwrap();
+        let base = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let (user_data, folder) = (base.join("userData"), base.join("folder"));
         std::fs::create_dir_all(user_data.join("User")).unwrap();
         std::fs::create_dir_all(folder.join(".vscode")).unwrap();
@@ -776,9 +776,9 @@ impl Backups {
         Self { dir: user_data.join("editor-backups"), clock }
     }
 
-    fn adopt(&self) -> WsResult<()> {
+    fn adopt<P: WriteProof>(&self, lane: &P) -> WsResult<()> {
         if let Some(data) = self.dir.parent().and_then(Path::parent) {
-            crate::recovery::adopt_missing(&data.join(MIGRATED_BACKUPS), &self.dir)?;
+            crate::recovery::adopt_missing(lane, &data.join(MIGRATED_BACKUPS), &self.dir)?;
         }
         Ok(())
     }
@@ -801,7 +801,7 @@ impl Backups {
 
     pub fn read<P: WriteProof>(&self, lane: &P, source: &str) -> WsResult<Value> {
         let path = self.path_of(source)?;
-        self.adopt()?;
+        self.adopt(lane)?;
         let bytes = match easyhub_fsio::read(lane, &path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
@@ -842,7 +842,7 @@ impl Backups {
             return Err(WsError::invalid("Editor backup content is invalid."));
         }
         let path = self.path_of(source)?;
-        self.adopt()?;
+        self.adopt(lane)?;
         let backup = json!({ "content": content, "expectedContent": expected, "updatedAt": (self.clock)() });
         easyhub_fsio::create_dir_all(lane, &self.dir)?;
         self.prune(lane);
@@ -862,7 +862,7 @@ impl Backups {
 
     pub fn delete<P: WriteProof>(&self, lane: &P, source: &str) -> WsResult<()> {
         let path = self.path_of(source)?;
-        self.adopt()?;
+        self.adopt(lane)?;
         match easyhub_fsio::remove_file(lane, path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

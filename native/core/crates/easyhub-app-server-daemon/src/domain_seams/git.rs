@@ -80,7 +80,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Git names the repository it made by its real path: macOS' temp folder is a link into `/private`, and Windows' may be named
         // with short (8.3) names.
-        let base = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let base = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let tokens = easyhub_rt::testing::tokens();
         let manager = Arc::new(easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default()));
         let runner = ProcessGit::new(Processes::new(manager, tokens.durability_io), Handle::current(), base.clone());

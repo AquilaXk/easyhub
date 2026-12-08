@@ -21,7 +21,6 @@ use crate::git::RunOptions;
 use crate::inspect::status::path_text;
 use crate::locks::path_key;
 use crate::repo::in_lane;
-use crate::repo::on_lane;
 use crate::repo::operation_in_progress_on_lane;
 use crate::repo::operation_verb;
 use crate::worktree::errors;
@@ -471,7 +470,7 @@ impl Worktrees {
     /// Node's `canonicalPath` for each path (git reports `C:/…`, short names and links; callers
     /// compare and key by these).
     pub async fn canonical_paths(&self, paths: Vec<PathBuf>, cancel: &CancellationToken) -> Result<Vec<PathBuf>, ScmFailure> {
-        on_lane(self.scm.lane, cancel, move || paths.iter().map(|p| canonical_path(p)).collect()).await
+        in_lane(self.scm.lane, cancel, move |lane| paths.iter().map(|p| canonical_path(lane, p)).collect()).await
     }
 
     pub async fn list_git_worktrees(&self, cwd: &Path, cancel: &CancellationToken) -> Result<Vec<GitWorktree>, ScmFailure> {

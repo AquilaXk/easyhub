@@ -50,7 +50,7 @@ fn store(error: easyhub_store::sqlite::DbError) -> WsError {
 /// Node's `canonicalDirectory`: the real path of `requested`, which must be a folder. `given` is the path as the caller
 /// wrote it, which is what Node's `ENOENT: ... realpath '<path>'` names.
 pub fn canonical_directory<P: ReadProof>(proof: &P, requested: &Path, given: &str) -> WsResult<PathBuf> {
-    let real = canonical(requested)
+    let real = canonical(proof, requested)
         .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound { WsError::new(Reason::PathMissing, given) } else { error.into() })?;
     if easyhub_fsio::is_dir(proof, &real) { Ok(real) } else { Err(WsError::new(Reason::NotADirectory, "Session workspace is not a directory.")) }
 }

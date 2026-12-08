@@ -1637,7 +1637,11 @@ impl LspManager {
         if call.call.is_cancelled() {
             return Ok(public_state(Some(&spec), "stopped", None, None));
         }
-        let uri = file_uri(&project_entry_path(root, &input.rel_path)?);
+        let uri = {
+            let root_path = root.to_path_buf();
+            let rel_path = input.rel_path.clone();
+            file_uri(&crate::lanes::run_fallible_in(self.lane, &call.call.cancel, move |lane| project_entry_path(lane, &root_path, &rel_path)).await?)
+        };
         let key = session_key(root, &spec);
         // A late cleanup must never start a server merely to close a document.
         if input.kind == "close" {
@@ -1726,7 +1730,11 @@ impl LspManager {
             return Ok(stopped_reply());
         }
         let mut reply = async {
-            let uri = file_uri(&project_entry_path(root, rel_path)?);
+            let uri = {
+                let root_path = root.to_path_buf();
+                let rel_path = rel_path.to_owned();
+                file_uri(&crate::lanes::run_fallible_in(self.lane, &call.call.cancel, move |lane| project_entry_path(lane, &root_path, &rel_path)).await?)
+            };
             if !session.is_active() || call.call.is_cancelled() {
                 return Ok(stopped_reply());
             }
@@ -2099,7 +2107,7 @@ mod tests {
 
     fn write_project(command: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".easyhub")).unwrap();
         let cfg = json!({ "servers": { "scripted": { "command": command, "languages": ["scriptlang"], "name": "Scripted" } } });
         std::fs::write(root.join(".easyhub").join("lsp.json"), cfg.to_string()).unwrap();
@@ -2839,7 +2847,7 @@ mod tests {
         let program = bin_dir.path().join("fake-lsp.bin");
         std::fs::write(&program, b"").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".easyhub")).unwrap();
         let cfg = json!({
             "servers": {
@@ -3082,7 +3090,7 @@ mod tests {
         let program = bin_dir.path().join("fake-lsp.bin");
         std::fs::write(&program, b"").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".easyhub")).unwrap();
         let cfg = json!({
             "servers": {
@@ -3575,7 +3583,7 @@ mod tests {
         let program = bin_dir.path().join("fake-lsp.bin");
         std::fs::write(&program, b"").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".easyhub")).unwrap();
         let cfg = json!({
             "servers": {

@@ -399,7 +399,11 @@ async fn same_physical_file(ctx: &ToolContext, src: &AbsPath, dest: &AbsPath) ->
         return Ok(false);
     }
     let (a, b) = (src.as_path().to_path_buf(), dest.as_path().to_path_buf());
-    on_lane(ctx, move |_| matches!((easyhub_workspace::pathguard::canonical(&a), easyhub_workspace::pathguard::canonical(&b)), (Ok(x), Ok(y)) if x == y)).await
+    on_lane(
+        ctx,
+        move |lane| matches!((easyhub_workspace::pathguard::canonical(lane, &a), easyhub_workspace::pathguard::canonical(lane, &b)), (Ok(x), Ok(y)) if x == y),
+    )
+    .await
 }
 
 async fn validate_rename(ctx: &ToolContext, base: &AbsPath, section: &Section, seen_dest: &mut HashSet<String>) -> R<()> {

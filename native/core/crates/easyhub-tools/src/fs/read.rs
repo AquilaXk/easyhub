@@ -739,7 +739,10 @@ impl ReadTool {
     }
     async fn pieces_inside_cwd(ctx: &ToolContext, pieces: &[String]) -> bool {
         let real = |path: std::path::PathBuf| async move {
-            easyhub_workspace::lanes::run(ctx.io.interactive, &ctx.cancel, move || easyhub_workspace::pathguard::canonical(&path).ok()).await.ok().flatten()
+            easyhub_workspace::lanes::run_in(ctx.io.interactive, &ctx.cancel, move |lane| easyhub_workspace::pathguard::canonical(lane, &path).ok())
+                .await
+                .ok()
+                .flatten()
         };
         let root = real(ctx.cwd.as_path().to_path_buf()).await;
         let mut inside = true;

@@ -204,7 +204,7 @@ fn signal_watch_event(root: &Path, events: &std::sync::mpsc::Sender<WatchSignal>
         Ok(event) => {
             event.need_rescan()
                 || (!matches!(event.kind, notify::EventKind::Access(_))
-                    && (names_root(root, &event) || names_root(&easyhub_workspace::pathguard::resolved(root), &event)))
+                    && (names_root(root, &event) || names_root(&easyhub_workspace::pathguard::resolved(&easyhub_fsio::Unlaned, root), &event)))
         }
         Err(error) => {
             tracing::warn!(%error, "discovery watch lost; waiting for an ancestor event");
@@ -251,7 +251,7 @@ fn refresh_watch(watcher: Option<&mut notify::RecommendedWatcher>, watching: &mu
     }
     for directory in candidates {
         // No `.` or `..` reaches the backend: the watch is closed under this path too, after the directory may have gone.
-        let opened = easyhub_workspace::pathguard::without_dot_steps(&directory).map_err(notify::Error::io);
+        let opened = easyhub_workspace::pathguard::without_dot_steps(&easyhub_fsio::Unlaned, &directory).map_err(notify::Error::io);
         if opened.as_ref().is_ok_and(|opened| watching.contains(opened)) {
             continue;
         }

@@ -31,7 +31,6 @@ use crate::error::WsResult;
 use crate::ident::FileId;
 use crate::ident::file_id;
 use crate::lanes::Lanes;
-use crate::lanes::run;
 use crate::lanes::run_in;
 use crate::nodeerr::AtPath;
 use crate::pathguard::canonical;
@@ -223,7 +222,7 @@ struct Location {
 fn entry_location<P: ReadProof>(lane: &P, root: &Path, child: &Path) -> WsResult<Option<Location>> {
     let meta = easyhub_fsio::symlink_metadata(lane, child).at("lstat", child)?;
     let (at, meta) = if meta.file_type().is_symlink() {
-        let Ok(target) = canonical(child) else { return Ok(None) };
+        let Ok(target) = canonical(lane, child) else { return Ok(None) };
         if !is_within(root, &target) {
             return Ok(None);
         }
@@ -245,8 +244,8 @@ fn entry_location<P: ReadProof>(lane: &P, root: &Path, child: &Path) -> WsResult
     Ok(Some(Location { at, is_dir: meta.is_dir(), is_file: meta.is_file(), size: meta.len(), id }))
 }
 
-fn is_canonical(path: &Path) -> bool {
-    canonical(path).is_ok_and(|real| comparable(&real) == comparable(path))
+fn is_canonical<P: ReadProof>(lane: &P, path: &Path) -> bool {
+    canonical(lane, path).is_ok_and(|real| comparable(&real) == comparable(path))
 }
 
 fn count_files<P: ReadProof>(lane: &P, dir: &Path) -> u64 {
@@ -301,7 +300,7 @@ fn walk<'b, 'a: 'b>(
         let entries = run_in(w.lanes.maintenance, w.cancel, move |lane| sorted_entries(lane, &dir)).await??;
         // Checked after the listing: entries read through a redirected directory are never kept.
         let check = absolute.clone();
-        if !run(w.lanes.maintenance, w.cancel, move || is_canonical(&check)).await? {
+        if !run_in(w.lanes.maintenance, w.cancel, move |lane| is_canonical(lane, &check)).await? {
             return Ok(());
         }
         for (name, is_dir) in entries {
@@ -369,7 +368,7 @@ async fn record_file(w: &mut Walk<'_>, location: Location, rel: String) -> WsRes
         Some(id) => id,
         None => {
             let at = location.at.clone();
-            run_in(w.lanes.maintenance, w.cancel, move |lane| open_listed(lane, &at).and_then(|f| file_id(f.as_std())).at("open", &at)).await??
+            run_in(w.lanes.maintenance, w.cancel, move |lane| open_listed(lane, &at).and_then(|f| file_id(lane, &f)).at("open", &at)).await??
         }
     };
     w.count += 1;
@@ -404,7 +403,7 @@ pub async fn scan_folder(
     before_descend: Option<&(dyn Fn(&Path) + Send + Sync)>,
 ) -> WsResult<Scan> {
     let probe = root.to_path_buf();
-    if !run(lanes.maintenance, cancel, move || is_canonical(&probe)).await? {
+    if !run_in(lanes.maintenance, cancel, move |lane| is_canonical(lane, &probe)).await? {
         return Err(WsError::new(Reason::Changed, "The folder moved while it was being zipped."));
     }
     let rule = exclusion_for(git, cancel, root).await.map(Arc::new);
@@ -456,7 +455,7 @@ fn read_listed_file<P: ReadProof>(lane: &P, file: &FolderFile, max_bytes: u64, r
         Err(error) => return Err(crate::nodeerr::io_error(&error, "open", &file.absolute)),
     };
     let meta = handle.metadata(lane).at("fstat", &file.absolute)?;
-    if !meta.is_file() || file_id(handle.as_std()).at("fstat", &file.absolute)? != file.id || !is_canonical(&file.absolute) {
+    if !meta.is_file() || file_id(lane, &handle).at("fstat", &file.absolute)? != file.id || !is_canonical(lane, &file.absolute) {
         return Ok(None);
     }
     let mut raw = Vec::new();
@@ -550,7 +549,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let (a, b, other) = (root.join("a.txt"), root.join("b.txt"), root.join("other.txt"));
         std::fs::write(&a, "alpha").unwrap();
         std::fs::write(&b, "bravo").unwrap();

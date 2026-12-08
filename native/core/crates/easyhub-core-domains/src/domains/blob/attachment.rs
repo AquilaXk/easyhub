@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use easyhub_core_api::CoreError;
+use easyhub_fsio::IoLane;
 use easyhub_protocol::BlobDigest;
+use easyhub_rt::DurabilityIo;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneTokens;
 use easyhub_store::blobs::BlobError;
@@ -34,11 +36,12 @@ pub struct AttachmentSource {
     store: BlobStore,
     sessions: Arc<dyn SessionAttachments>,
     interactive: InteractiveIo,
+    durability: DurabilityIo,
 }
 
 impl AttachmentSource {
     pub fn new(store: BlobStore, sessions: Arc<dyn SessionAttachments>, tokens: &LaneTokens) -> Arc<Self> {
-        Arc::new(Self { store, sessions, interactive: tokens.interactive_io })
+        Arc::new(Self { store, sessions, interactive: tokens.interactive_io, durability: tokens.durability_io })
     }
 }
 
@@ -117,27 +120,24 @@ pub(crate) fn lane_failure(error: CoreError) -> WsError {
 }
 
 /// The bytes of attachment `digest`, checked, in a new temp file opened for reading.
-#[allow(clippy::disallowed_types, clippy::disallowed_methods, reason = "staged_payload and TransferSource hand over std::fs::File")]
-fn stage(store: &BlobStore, lane: &easyhub_rt::InLane<InteractiveIo>, digest: &BlobDigest, id: &str) -> WsResult<(std::fs::File, PathBuf)> {
+fn stage(store: &BlobStore, lane: &easyhub_rt::InLane<DurabilityIo>, digest: &BlobDigest, id: &str) -> WsResult<(easyhub_fsio::File, PathBuf)> {
     let bytes = checked(store, lane, digest, id)?;
     // `stageTemporaryDownload`: a private folder of its own (0700) holding the payload (0600); the folder is what goes.
-    let (folder, mut out) = easyhub_workspace::transfer::staged_payload()?;
-    let written = out.write_all(&bytes).and_then(|()| out.sync_all());
+    let (folder, mut out) = easyhub_workspace::transfer::staged_payload(lane)?;
+    let written = out.write_all(&bytes).and_then(|()| out.sync_all(lane));
     drop(out);
-    let opened =
-        written.and_then(|()| easyhub_fsio::File::open(lane, folder.join(easyhub_workspace::transfer::STAGED_PAYLOAD)).map(easyhub_fsio::File::into_std));
+    let opened = written.and_then(|()| easyhub_fsio::File::open(lane, folder.join(easyhub_workspace::transfer::STAGED_PAYLOAD)));
     match opened {
         Ok(file) => Ok((file, folder)),
         Err(error) => {
-            // `staged_payload` creates a temp directory outside write lanes; only cleanup runs on `InteractiveIo` failure.
-            let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &folder);
+            let _ = easyhub_fsio::remove_dir_all(lane, &folder);
             Err(error.into())
         }
     }
 }
 
 /// The bytes of attachment `digest`, read from the store and checked against its id and the size limit (`readSessionAttachment`).
-fn checked(store: &BlobStore, lane: &easyhub_rt::InLane<InteractiveIo>, digest: &BlobDigest, id: &str) -> WsResult<Vec<u8>> {
+fn checked<L: IoLane>(store: &BlobStore, lane: &easyhub_rt::InLane<L>, digest: &BlobDigest, id: &str) -> WsResult<Vec<u8>> {
     let bytes = store.read(lane, digest).map_err(|error| match error {
         BlobError::Missing { .. } => refused(Reason::NotFound, "This attachment is no longer stored on the PC."),
         BlobError::Corrupt { .. } => refused(Reason::Changed, "The stored attachment failed its integrity check."),
@@ -172,7 +172,7 @@ impl TransferSource for AttachmentSource {
     async fn open(&self, source: &Value, cancel: &CancellationToken) -> WsResult<SourceFile> {
         let Named { name, mime_type, digest, id } = self.named_in(source).await?;
         let store = self.store.clone();
-        let (file, path) = on_lane(self.interactive, cancel, move |lane| stage(&store, lane, &digest, &id)).await.map_err(lane_failure)??;
+        let (file, path) = on_lane(self.durability, cancel, move |lane| stage(&store, lane, &digest, &id)).await.map_err(lane_failure)??;
         Ok(SourceFile { file, name, mime_type, cleanup: Some(path) })
     }
 

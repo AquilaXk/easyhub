@@ -1,16 +1,13 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! File identity (volume + file index): the same through every hard link.
 //! One definition for claims, recovery journals and transfer versions.
 
-use std::fs::File;
 use std::fs::Metadata;
 use std::io;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
+
+use easyhub_fsio::File;
+use easyhub_fsio::ReadProof;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId {
@@ -56,14 +53,14 @@ pub fn ms_from_ns(ns: i128) -> f64 {
 }
 
 #[cfg(unix)]
-pub fn file_id(file: &File) -> io::Result<FileId> {
+pub fn file_id<P: ReadProof>(lane: &P, file: &File) -> io::Result<FileId> {
     use std::os::unix::fs::MetadataExt;
-    let m = file.metadata()?;
+    let m = file.metadata(lane)?;
     Ok(FileId { volume: m.dev(), index: m.ino() as u128 })
 }
 
 #[cfg(windows)]
-pub fn file_id(file: &File) -> io::Result<FileId> {
+pub fn file_id<P: ReadProof>(_lane: &P, file: &File) -> io::Result<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
     use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
@@ -112,13 +109,13 @@ mod tests {
         let path = dir.path().join("held.txt");
         std::fs::write(&path, b"body").unwrap();
         let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        assert_eq!(stat_with_version(&path).unwrap().1.size, 4);
+        assert_eq!(stat_with_version(&easyhub_fsio::Unlaned, &path).unwrap().1.size, 4);
     }
 }
 
-pub fn file_version(file: &File) -> io::Result<FileVersion> {
-    let meta = file.metadata()?;
-    Ok(FileVersion { id: file_id(file)?, size: meta.len(), mtime_ns: mtime_ns(&meta) })
+pub fn file_version<P: ReadProof>(lane: &P, file: &File) -> io::Result<FileVersion> {
+    let meta = file.metadata(lane)?;
+    Ok(FileVersion { id: file_id(lane, file)?, size: meta.len(), mtime_ns: mtime_ns(&meta) })
 }
 
 /// Node's `fileVersion` (`file-version.mjs`): mtime, ctime, size, inode and device of the path
@@ -134,8 +131,8 @@ pub struct StatVersion {
     pub dev: u64,
 }
 
-pub fn stat_version(path: &Path) -> io::Result<StatVersion> {
-    stat_with_version(path).map(|(_, version)| version)
+pub fn stat_version<P: ReadProof>(lane: &P, path: &Path) -> io::Result<StatVersion> {
+    stat_with_version(lane, path).map(|(_, version)| version)
 }
 
 pub(crate) fn regular_leaf(meta: &Metadata) -> bool {
@@ -151,26 +148,27 @@ pub(crate) fn regular_leaf(meta: &Metadata) -> bool {
 }
 
 /// Match an open file to the current leaf without following a replacement link or opening its data.
-pub fn is_current_regular_leaf(file: &File, path: &Path) -> bool {
-    handle_stat_with_version(file)
-        .is_ok_and(|(meta, version)| regular_leaf(&meta) && stat_leaf_with_version(path).is_ok_and(|(named, seen)| regular_leaf(&named) && version == seen))
+pub fn is_current_regular_leaf<P: ReadProof>(lane: &P, file: &File, path: &Path) -> bool {
+    handle_stat_with_version(lane, file).is_ok_and(|(meta, version)| {
+        regular_leaf(&meta) && stat_leaf_with_version(lane, path).is_ok_and(|(named, seen)| regular_leaf(&named) && version == seen)
+    })
 }
 
 /// `fs.stat` and `fileVersion` of `path` from one call: the one `metadata` on Unix, the one handle
 /// open on Windows.
 #[cfg(unix)]
-pub fn stat_with_version(path: &Path) -> io::Result<(Metadata, StatVersion)> {
-    Ok(unix_stat(std::fs::metadata(path)?))
+pub fn stat_with_version<P: ReadProof>(lane: &P, path: &Path) -> io::Result<(Metadata, StatVersion)> {
+    Ok(unix_stat(easyhub_fsio::metadata(lane, path)?))
 }
 
 #[cfg(unix)]
-pub(crate) fn stat_leaf_with_version(path: &Path) -> io::Result<(Metadata, StatVersion)> {
-    Ok(unix_stat(std::fs::symlink_metadata(path)?))
+pub(crate) fn stat_leaf_with_version<P: ReadProof>(lane: &P, path: &Path) -> io::Result<(Metadata, StatVersion)> {
+    Ok(unix_stat(easyhub_fsio::symlink_metadata(lane, path)?))
 }
 
 #[cfg(unix)]
-pub(crate) fn handle_stat_with_version(file: &File) -> io::Result<(Metadata, StatVersion)> {
-    Ok(unix_stat(file.metadata()?))
+pub(crate) fn handle_stat_with_version<P: ReadProof>(lane: &P, file: &File) -> io::Result<(Metadata, StatVersion)> {
+    Ok(unix_stat(file.metadata(lane)?))
 }
 
 #[cfg(unix)]
@@ -187,37 +185,35 @@ fn unix_stat(m: Metadata) -> (Metadata, StatVersion) {
 }
 
 #[cfg(windows)]
-pub fn stat_with_version(path: &Path) -> io::Result<(Metadata, StatVersion)> {
-    stat_path_with_flags(path, 0)
+pub fn stat_with_version<P: ReadProof>(lane: &P, path: &Path) -> io::Result<(Metadata, StatVersion)> {
+    stat_path_with_flags(lane, path, 0)
 }
 
 #[cfg(windows)]
-pub(crate) fn stat_leaf_with_version(path: &Path) -> io::Result<(Metadata, StatVersion)> {
+pub(crate) fn stat_leaf_with_version<P: ReadProof>(lane: &P, path: &Path) -> io::Result<(Metadata, StatVersion)> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    stat_path_with_flags(path, FILE_FLAG_OPEN_REPARSE_POINT)
+    stat_path_with_flags(lane, path, FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
 #[cfg(windows)]
-fn stat_path_with_flags(path: &Path, flags: u32) -> io::Result<(Metadata, StatVersion)> {
-    handle_stat_with_version(&open_attributes(path, flags)?)
+fn stat_path_with_flags<P: ReadProof>(lane: &P, path: &Path, flags: u32) -> io::Result<(Metadata, StatVersion)> {
+    handle_stat_with_version(lane, &open_attributes(lane, path, flags)?)
 }
 
 #[cfg(windows)]
-pub(crate) fn open_attributes(path: &Path, flags: u32) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
+pub(crate) fn open_attributes<P: ReadProof>(lane: &P, path: &Path, flags: u32) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
     // Attributes only, like libuv's fs.stat; a no-share data handle does not refuse this.
-    std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags).open(path)
+    File::open_read_attributes(lane, path, FILE_FLAG_BACKUP_SEMANTICS | flags)
 }
 
 #[cfg(windows)]
-pub(crate) fn handle_stat_with_version(file: &File) -> io::Result<(Metadata, StatVersion)> {
+pub(crate) fn handle_stat_with_version<P: ReadProof>(lane: &P, file: &File) -> io::Result<(Metadata, StatVersion)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
     use windows_sys::Win32::Storage::FileSystem::FileBasicInfo;
     use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
-    let id = file_id(file)?;
+    let id = file_id(lane, file)?;
     // SAFETY: the handle is open for the call and `info` is a plain out struct of the stated size.
     let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     let ok = unsafe {
@@ -233,7 +229,7 @@ pub(crate) fn handle_stat_with_version(file: &File) -> io::Result<(Metadata, Sta
     }
     // 100 ns ticks since 1601-01-01 to ns since the Unix epoch.
     let ticks = |t: i64| (i128::from(t) - 116_444_736_000_000_000) * 100;
-    let meta = file.metadata()?;
+    let meta = file.metadata(lane)?;
     let version = StatVersion { mtime_ns: ticks(info.LastWriteTime), ctime_ns: ticks(info.ChangeTime), size: meta.len(), ino: id.index, dev: id.volume };
     Ok((meta, version))
 }
@@ -251,7 +247,7 @@ pub fn names_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 /// `GetFinalPathNameByHandleW` in the form `realpath` returns; Linux: the kernel's own name for the descriptor; macOS: `F_GETPATH`;
 /// any other platform locates nothing, and Node authorizes nothing there either.
 #[cfg(windows)]
-pub fn handle_path(file: &File) -> io::Result<std::path::PathBuf> {
+pub fn handle_path<P: ReadProof>(_lane: &P, file: &File) -> io::Result<std::path::PathBuf> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     const MAX_PATH_CHARS: usize = 32_768;
@@ -271,13 +267,13 @@ pub fn handle_path(file: &File) -> io::Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn handle_path(file: &File) -> io::Result<std::path::PathBuf> {
+pub fn handle_path<P: ReadProof>(lane: &P, file: &File) -> io::Result<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    easyhub_fsio::read_link(lane, format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(target_os = "macos")]
-pub fn handle_path(file: &File) -> io::Result<std::path::PathBuf> {
+pub fn handle_path<P: ReadProof>(_lane: &P, file: &File) -> io::Result<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
     let mut path = vec![0u8; libc::PATH_MAX as usize];
@@ -291,19 +287,15 @@ pub fn handle_path(file: &File) -> io::Result<std::path::PathBuf> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub fn handle_path(_: &File) -> io::Result<std::path::PathBuf> {
+pub fn handle_path<P: ReadProof>(_lane: &P, _: &File) -> io::Result<std::path::PathBuf> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "An open file cannot be located on this platform."))
 }
 
 /// Opens `path` (file or directory) only to read its identity.
-pub fn path_id(path: &Path) -> io::Result<FileId> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+pub fn path_id<P: ReadProof>(lane: &P, path: &Path) -> io::Result<FileId> {
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_BACKUP_SEMANTICS: lets a directory be opened.
-        options.custom_flags(0x0200_0000);
-    }
-    file_id(&options.open(path)?)
+    let file = File::open_with_flags(lane, path, 0x0200_0000)?;
+    #[cfg(not(windows))]
+    let file = File::open(lane, path)?;
+    file_id(lane, &file)
 }

@@ -768,7 +768,7 @@ mod tests {
     async fn the_terminal_hook_hears_the_report_with_the_files_produced() {
         use easyhub_core_api::ThreadDirectory as _;
         let dir = tempfile::tempdir().unwrap();
-        let root = easyhub_workspace::pathguard::canonical(dir.path()).unwrap();
+        let root = easyhub_workspace::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
         let file = root.join("made.txt");
         std::fs::write(&file, "x").unwrap();
         let rig = crate::session::testing::Rig::new();
@@ -1868,7 +1868,7 @@ impl SessionTurns {
         let messages = Value::Array(self.messages_from(handle.id.as_str(), message_start).await);
         let (scopes, report) = (scopes.clone(), report.to_owned());
         let Ok(found) = easyhub_rt::LaneToken::submit(*lane, &easyhub_rt::CancellationToken::new(), move |lane| {
-            let options = Options { cwd, roots: session_roots(&candidates), scopes };
+            let options = Options { cwd, roots: session_roots(lane, &candidates), scopes };
             collect_unreported_writes(lane, &messages, &options, &report)
         }) else {
             return Vec::new();

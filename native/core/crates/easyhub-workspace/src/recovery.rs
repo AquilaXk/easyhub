@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! Host-private byte journals for multi-file edits, stored outside the project tree.
 //!
 //! Layout:`<base>/<sha256(root)>/<record>/{manifest.json,state.json,N.before,N.after}`
@@ -10,8 +5,7 @@
 //! by a running operation, and `retired-` prefixed once removal began.
 
 use std::collections::HashSet;
-use std::fs;
-use std::fs::File;
+use std::fs::Metadata;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -21,6 +15,11 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use easyhub_fsio::File;
+use easyhub_fsio::OpenOptions;
+use easyhub_fsio::ReadDir;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteProof;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -64,8 +63,8 @@ impl From<FileId> for Identity {
     }
 }
 
-pub fn identity_of(path: &Path) -> io::Result<Identity> {
-    Ok(path_id(path)?.into())
+pub fn identity_of<P: ReadProof>(lane: &P, path: &Path) -> io::Result<Identity> {
+    Ok(path_id(lane, path)?.into())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,79 +201,76 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-fn stamp(meta: &fs::Metadata) -> (u64, Option<SystemTime>) {
+fn stamp(meta: &Metadata) -> (u64, Option<SystemTime>) {
     (meta.len(), meta.modified().ok())
 }
 
 pub struct ReadLimit;
 
 /// Reads a record file that must stay a regular file of unchanged stamp while read.
-pub fn read_checked(file: &Path, max: u64) -> WsResult<Result<Vec<u8>, ReadLimit>> {
-    let first = fs::symlink_metadata(file)?;
+pub fn read_checked<P: ReadProof>(lane: &P, file: &Path, max: u64) -> WsResult<Result<Vec<u8>, ReadLimit>> {
+    let first = easyhub_fsio::symlink_metadata(lane, file)?;
     if !first.is_file() {
         return Err(WsError::new(Reason::Io, "Recovery file is invalid."));
     }
     if first.len() > max {
         return Ok(Err(ReadLimit));
     }
-    let mut handle = File::open(file)?;
-    if stamp(&handle.metadata()?) != stamp(&first) {
+    let mut handle = File::open(lane, file)?;
+    if stamp(&handle.metadata(lane)?) != stamp(&first) {
         return Err(WsError::new(Reason::Changed, "Recovery file changed while opening."));
     }
     let mut bytes = Vec::with_capacity(first.len() as usize + 1);
     (&mut handle).take(first.len() + 1).read_to_end(&mut bytes)?;
-    let last = fs::symlink_metadata(file)?;
+    let last = easyhub_fsio::symlink_metadata(lane, file)?;
     if bytes.len() as u64 != first.len() || !last.is_file() || stamp(&last) != stamp(&first) {
         return Err(WsError::new(Reason::Changed, "Recovery file changed while reading."));
     }
     Ok(Ok(bytes))
 }
 
-fn read_limited(file: &Path, max: u64) -> WsResult<Vec<u8>> {
-    read_checked(file, max)?.map_err(|_| WsError::new(Reason::TooLarge, "Recovery file is oversized."))
+fn read_limited<P: ReadProof>(lane: &P, file: &Path, max: u64) -> WsResult<Vec<u8>> {
+    read_checked(lane, file, max)?.map_err(|_| WsError::new(Reason::TooLarge, "Recovery file is oversized."))
 }
 
-fn private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
+fn private_file<P: WriteProof>(lane: &P, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    options.mode(0o600);
+    let mut file = options.open(lane, path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    file.sync_all(lane)
 }
 
 /// Process-crash durability of a rename; not a power-loss guarantee on Windows.
-fn sync_directory(path: &Path) -> io::Result<()> {
+fn sync_directory<P: WriteProof>(lane: &P, path: &Path) -> io::Result<()> {
     if cfg!(windows) {
         return Ok(());
     }
-    File::open(path)?.sync_all()
+    File::open(lane, path)?.sync_all(lane)
 }
 
-fn require_directory(path: &Path) -> WsResult<()> {
-    let meta = fs::symlink_metadata(path)?;
+fn require_directory<P: ReadProof>(lane: &P, path: &Path) -> WsResult<()> {
+    let meta = easyhub_fsio::symlink_metadata(lane, path)?;
     let regular = meta.is_dir() && !meta.file_type().is_symlink();
     // The folder itself must be its parent's real child (no link or junction planted in its place); a link above the
     // data folder (a redirected home, another volume) is the user's own layout.
     let real_child = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canonical(parent)?.join(name),
+        (Some(parent), Some(name)) => canonical(lane, parent)?.join(name),
         _ => lexical(path),
     };
-    if !regular || comparable(&canonical(path)?) != comparable(&real_child) {
+    if !regular || comparable(&canonical(lane, path)?) != comparable(&real_child) {
         return Err(recovery_err("RECOVERY_STORAGE", "Recovery storage is not a regular private directory."));
     }
     Ok(())
 }
 
-fn validate_directory(directory: &Path) -> WsResult<()> {
+fn validate_directory<P: ReadProof>(lane: &P, directory: &Path) -> WsResult<()> {
     let parent = directory.parent().unwrap_or(directory);
-    require_directory(parent.parent().unwrap_or(parent))?;
-    require_directory(parent)?;
-    require_directory(directory)
+    require_directory(lane, parent.parent().unwrap_or(parent))?;
+    require_directory(lane, parent)?;
+    require_directory(lane, directory)
 }
 
 fn storage_error(error: WsError) -> WsError {
@@ -322,13 +318,13 @@ fn archive_path(from: &Path) -> PathBuf {
     from.with_file_name(name)
 }
 
-pub(crate) fn adopt_missing(from: &Path, to: &Path) -> WsResult<()> {
+pub(crate) fn adopt_missing<P: WriteProof>(lane: &P, from: &Path, to: &Path) -> WsResult<()> {
     let _lock = ADOPTION.lock().expect("adoption lock");
-    adopt_units(from, to, &archive_path(from), false, &|_, _| Ok(()))
+    adopt_units(lane, from, to, &archive_path(from), false, &|_, _| Ok(()))
 }
 
-fn optional_entries(path: &Path) -> io::Result<Option<fs::ReadDir>> {
-    match fs::read_dir(path) {
+fn optional_entries<P: ReadProof>(lane: &P, path: &Path) -> io::Result<Option<ReadDir>> {
+    match easyhub_fsio::read_dir(lane, path) {
         Ok(entries) => Ok(Some(entries)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -338,17 +334,24 @@ fn optional_entries(path: &Path) -> io::Result<Option<fs::ReadDir>> {
 /// A backup file or a complete journal directory is the indivisible adoption unit.
 /// Never merge payloads or state from two journals, including owned/retired names
 /// that refer to the same logical record ID.
-fn adopt_units(from: &Path, to: &Path, archive: &Path, records: bool, before_move: &dyn Fn(&Path, &Path) -> io::Result<()>) -> WsResult<()> {
-    let Some(entries) = optional_entries(from)? else { return Ok(()) };
+fn adopt_units<P: WriteProof>(
+    lane: &P,
+    from: &Path,
+    to: &Path,
+    archive: &Path,
+    records: bool,
+    before_move: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> WsResult<()> {
+    let Some(entries) = optional_entries(lane, from)? else { return Ok(()) };
     for entry in entries {
         let entry = entry?;
         let source = entry.path();
-        let kind = entry.file_type()?;
+        let kind = entry.file_type(lane)?;
         if !(if records { kind.is_dir() } else { kind.is_file() }) || kind.is_symlink() {
             return Err(recovery_err("RECOVERY_STORAGE", "Migrated storage contains an unexpected entry."));
         }
         let target = to.join(entry.file_name());
-        let mut conflict = match fs::symlink_metadata(&target) {
+        let mut conflict = match easyhub_fsio::symlink_metadata(lane, &target) {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
@@ -356,7 +359,7 @@ fn adopt_units(from: &Path, to: &Path, archive: &Path, records: bool, before_mov
         if records {
             let location =
                 location_name(&entry.file_name().to_string_lossy()).ok_or_else(|| recovery_err("RECOVERY_STORAGE", "Migrated journal has an invalid name."))?;
-            if let Some(existing) = optional_entries(to)? {
+            if let Some(existing) = optional_entries(lane, to)? {
                 for other in existing {
                     let other = other?;
                     if location_name(&other.file_name().to_string_lossy()).is_some_and(|other| other.id == location.id) {
@@ -366,38 +369,38 @@ fn adopt_units(from: &Path, to: &Path, archive: &Path, records: bool, before_mov
             }
         }
         let destination = if conflict {
-            fs::create_dir_all(archive)?;
+            easyhub_fsio::create_dir_all(lane, archive)?;
             let slot = archive.join(uuid::Uuid::new_v4().to_string());
-            fs::create_dir(&slot)?;
-            sync_directory(archive)?;
+            easyhub_fsio::create_dir(lane, &slot)?;
+            sync_directory(lane, archive)?;
             slot.join(entry.file_name())
         } else {
-            fs::create_dir_all(to)?;
+            easyhub_fsio::create_dir_all(lane, to)?;
             target
         };
         before_move(&source, &destination)?;
-        fs::rename(&source, &destination)?;
-        sync_directory(destination.parent().expect("destination parent"))?;
-        sync_directory(from)?;
+        easyhub_fsio::rename(lane, &source, &destination)?;
+        sync_directory(lane, destination.parent().expect("destination parent"))?;
+        sync_directory(lane, from)?;
     }
-    fs::remove_dir(from)?;
-    sync_directory(from.parent().unwrap_or(from))?;
+    easyhub_fsio::remove_dir(lane, from)?;
+    sync_directory(lane, from.parent().unwrap_or(from))?;
     Ok(())
 }
 
-fn adopt_journals(from: &Path, to: &Path) -> WsResult<()> {
+fn adopt_journals<P: WriteProof>(lane: &P, from: &Path, to: &Path) -> WsResult<()> {
     let _lock = ADOPTION.lock().expect("adoption lock");
-    let Some(projects) = optional_entries(from)? else { return Ok(()) };
+    let Some(projects) = optional_entries(lane, from)? else { return Ok(()) };
     let archive = archive_path(from);
     for project in projects {
         let project = project?;
-        if !project.file_type()?.is_dir() {
+        if !project.file_type(lane)?.is_dir() {
             return Err(recovery_err("RECOVERY_STORAGE", "Migrated recovery root contains an unexpected entry."));
         }
-        adopt_units(&project.path(), &to.join(project.file_name()), &archive.join(project.file_name()), true, &|_, _| Ok(()))?;
+        adopt_units(lane, &project.path(), &to.join(project.file_name()), &archive.join(project.file_name()), true, &|_, _| Ok(()))?;
     }
-    fs::remove_dir(from)?;
-    sync_directory(from.parent().unwrap_or(from))?;
+    easyhub_fsio::remove_dir(lane, from)?;
+    sync_directory(lane, from.parent().unwrap_or(from))?;
     Ok(())
 }
 
@@ -408,9 +411,9 @@ impl RecoveryStore {
         Self { base, instance: uuid::Uuid::new_v4().to_string(), active: Mutex::new(HashSet::new()) }
     }
 
-    fn adopt(&self) -> WsResult<()> {
+    fn adopt<P: WriteProof>(&self, lane: &P) -> WsResult<()> {
         if let Some(data) = self.base.parent() {
-            adopt_journals(&data.join(MIGRATED_JOURNALS), &self.base)?;
+            adopt_journals(lane, &data.join(MIGRATED_JOURNALS), &self.base)?;
         }
         Ok(())
     }
@@ -442,21 +445,21 @@ impl RecoveryStore {
         location_name(&base_name(directory)).is_some_and(|l| l.retired)
     }
 
-    fn locations(&self, root: &Path) -> WsResult<Vec<PathBuf>> {
-        self.adopt()?;
+    fn locations<P: WriteProof>(&self, lane: &P, root: &Path) -> WsResult<Vec<PathBuf>> {
+        self.adopt(lane)?;
         let parent = self.store_path(root);
-        match require_directory(parent.parent().unwrap_or(&parent)).and_then(|_| require_directory(&parent)) {
+        match require_directory(lane, parent.parent().unwrap_or(&parent)).and_then(|_| require_directory(lane, &parent)) {
             Ok(()) => {}
             Err(e) if e.reason == Reason::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         }
         let mut result = Vec::new();
-        for (seen, entry) in fs::read_dir(&parent)?.enumerate() {
+        for (seen, entry) in easyhub_fsio::read_dir(lane, &parent)?.enumerate() {
             let entry = entry?;
             if seen + 1 > RECOVERY_MAX_RECORDS * 3 {
                 return Err(recovery_err("RECOVERY_STORAGE", "Recovery storage needs manual inspection: too many entries."));
             }
-            let kind = entry.file_type()?;
+            let kind = entry.file_type(lane)?;
             if location_name(&entry.file_name().to_string_lossy()).is_none() || !kind.is_dir() || kind.is_symlink() {
                 return Err(recovery_err(
                     "RECOVERY_MANUAL_INSPECTION",
@@ -468,11 +471,11 @@ impl RecoveryStore {
         Ok(result)
     }
 
-    pub fn location(&self, root: &Path, id: &str) -> WsResult<PathBuf> {
+    pub fn location<P: WriteProof>(&self, lane: &P, root: &Path, id: &str) -> WsResult<PathBuf> {
         if !is_record_id(id) {
             return Err(WsError::invalid("Invalid recovery ID."));
         }
-        let mut matches: Vec<PathBuf> = self.locations(root)?.into_iter().filter(|p| location_name(&base_name(p)).is_some_and(|l| l.id == id)).collect();
+        let mut matches: Vec<PathBuf> = self.locations(lane, root)?.into_iter().filter(|p| location_name(&base_name(p)).is_some_and(|l| l.id == id)).collect();
         if matches.len() != 1 {
             return Err(recovery_err("RECOVERY_UNAVAILABLE", "Recovery record moved or is unavailable. Refresh the list."));
         }
@@ -481,47 +484,47 @@ impl RecoveryStore {
 
     /// Retirement lives in the directory name, outside the files being removed: a
     /// partial recursive deletion can never make a finished batch restorable again.
-    pub fn retire(&self, directory: &Path) -> WsResult<PathBuf> {
-        self.adopt()?;
-        validate_directory(directory)?;
+    pub fn retire<P: WriteProof>(&self, lane: &P, directory: &Path) -> WsResult<PathBuf> {
+        self.adopt(lane)?;
+        validate_directory(lane, directory)?;
         if Self::is_retired(directory) {
             return Ok(directory.to_path_buf());
         }
         let retired = directory.with_file_name(format!("retired-{}", base_name(directory)));
-        fs::rename(directory, &retired)?;
+        easyhub_fsio::rename(lane, directory, &retired)?;
         let mut active = self.active_set();
         active.remove(directory);
         active.insert(retired.clone());
         Ok(retired)
     }
 
-    pub fn remove(&self, directory: &Path) -> WsResult<()> {
-        self.adopt()?;
+    pub fn remove<P: WriteProof>(&self, lane: &P, directory: &Path) -> WsResult<()> {
+        self.adopt(lane)?;
         if !Self::is_retired(directory) {
             return Err(WsError::new(Reason::InvalidParams, "Recovery record must be retired before removal."));
         }
-        validate_directory(directory)?;
-        sync_directory(directory.parent().unwrap_or(directory))?;
-        fs::remove_dir_all(directory)?;
+        validate_directory(lane, directory)?;
+        sync_directory(lane, directory.parent().unwrap_or(directory))?;
+        easyhub_fsio::remove_dir_all(lane, directory)?;
         Ok(())
     }
 
-    fn file_stamp(meta: &fs::Metadata) -> String {
+    fn file_stamp(meta: &Metadata) -> String {
         let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         format!("{}:{modified}", meta.len())
     }
 
     /// Bounded inventory of a record's flat store: regular files only.
-    pub fn storage_inventory(&self, directory: &Path) -> WsResult<Vec<(String, String, String)>> {
-        self.adopt()?;
-        validate_directory(directory)?;
+    pub fn storage_inventory<P: WriteProof>(&self, lane: &P, directory: &Path) -> WsResult<Vec<(String, String, String)>> {
+        self.adopt(lane)?;
+        validate_directory(lane, directory)?;
         let mut entries = Vec::new();
-        for entry in fs::read_dir(directory)? {
+        for entry in easyhub_fsio::read_dir(lane, directory)? {
             let entry = entry?;
             if entries.len() >= 300 {
                 return Err(recovery_err("RECOVERY_STORAGE", "Recovery record has too many entries for automatic removal."));
             }
-            let meta = fs::symlink_metadata(entry.path())?;
+            let meta = easyhub_fsio::symlink_metadata(lane, entry.path())?;
             if meta.is_dir() {
                 return Err(recovery_err("RECOVERY_STORAGE", "Recovery record contains an unexpected directory."));
             }
@@ -530,47 +533,47 @@ impl RecoveryStore {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let digest = if meta.len() <= 131_072 && (name == "manifest.json" || name == "state.json") {
-                hex_digest(&read_limited(&entry.path(), 131_072)?)
+                hex_digest(&read_limited(lane, &entry.path(), 131_072)?)
             } else {
                 String::new()
             };
             entries.push((name, Self::file_stamp(&meta), digest));
         }
-        validate_directory(directory)?;
+        validate_directory(lane, directory)?;
         entries.sort();
         Ok(entries)
     }
 
-    pub fn write_state(&self, directory: &Path, state: &State) -> WsResult<()> {
-        self.adopt()?;
-        validate_directory(directory)?;
+    pub fn write_state<P: WriteProof>(&self, lane: &P, directory: &Path, state: &State) -> WsResult<()> {
+        self.adopt(lane)?;
+        validate_directory(lane, directory)?;
         let mut clipped = state.clone();
         clipped.message = clipped.message.chars().take(8000).collect();
         let temp = directory.join(format!("state-{}.tmp", uuid::Uuid::new_v4()));
         let outcome = (|| -> WsResult<()> {
-            private_file(&temp, &serde_json::to_vec(&clipped).expect("state json"))?;
-            validate_directory(directory)?;
-            fs::rename(&temp, directory.join("state.json"))?;
-            sync_directory(directory)?;
+            private_file(lane, &temp, &serde_json::to_vec(&clipped).expect("state json"))?;
+            validate_directory(lane, directory)?;
+            easyhub_fsio::rename(lane, &temp, directory.join("state.json"))?;
+            sync_directory(lane, directory)?;
             Ok(())
         })();
         if outcome.is_err() {
-            let _ = fs::remove_file(&temp);
+            let _ = easyhub_fsio::remove_file(lane, &temp);
         }
         outcome
     }
 
-    pub fn read_record(&self, directory: &Path) -> WsResult<Record> {
-        self.adopt()?;
-        validate_directory(directory)?;
+    pub fn read_record<P: WriteProof>(&self, lane: &P, directory: &Path) -> WsResult<Record> {
+        self.adopt(lane)?;
+        validate_directory(lane, directory)?;
         let id = location_name(&base_name(directory)).map(|l| l.id).ok_or_else(|| WsError::new(Reason::InvalidParams, "Recovery location is invalid."))?;
-        let raw = read_limited(&directory.join("manifest.json"), MANIFEST_MAX)?;
+        let raw = read_limited(lane, &directory.join("manifest.json"), MANIFEST_MAX)?;
         let manifest: Manifest =
             serde_json::from_slice(&raw).map_err(|_| WsError::new(Reason::InvalidParams, "Recovery manifest is invalid. No file will be restored."))?;
         if !valid_manifest(&manifest, &id) {
             return Err(WsError::new(Reason::InvalidParams, "Recovery manifest is invalid. No file will be restored."));
         }
-        let state_bytes = match read_limited(&directory.join("state.json"), STATE_MAX) {
+        let state_bytes = match read_limited(lane, &directory.join("state.json"), STATE_MAX) {
             Ok(b) => b,
             Err(e) if e.reason == Reason::NotFound => Vec::new(),
             Err(e) => return Err(e),
@@ -595,30 +598,30 @@ impl RecoveryStore {
         Ok(Record { manifest, state, fingerprint })
     }
 
-    pub fn read_payload(&self, directory: &Path, file: &RecoveryFile, index: usize, side: Side) -> WsResult<Vec<u8>> {
-        self.adopt()?;
-        validate_directory(directory)?;
+    pub fn read_payload<P: WriteProof>(&self, lane: &P, directory: &Path, file: &RecoveryFile, index: usize, side: Side) -> WsResult<Vec<u8>> {
+        self.adopt(lane)?;
+        validate_directory(lane, directory)?;
         let (name, expected) = match side {
             Side::Before => (format!("{index}.before"), &file.before),
             Side::After => (format!("{index}.after"), &file.after),
         };
-        let bytes = read_limited(&directory.join(name), expected.size)?;
+        let bytes = read_limited(lane, &directory.join(name), expected.size)?;
         if bytes.len() as u64 != expected.size || hex_digest(&bytes) != expected.sha256 {
             return Err(WsError::new(Reason::Changed, "Recovery backup failed its integrity check."));
         }
         Ok(bytes)
     }
 
-    pub fn list(&self, root: &Path) -> WsResult<Vec<Summary>> {
+    pub fn list<P: WriteProof>(&self, lane: &P, root: &Path) -> WsResult<Vec<Summary>> {
         let mut records = Vec::new();
-        for directory in self.locations(root)? {
+        for directory in self.locations(lane, root)? {
             let id = location_name(&base_name(&directory)).expect("validated location").id;
             let busy = self.is_active(&directory);
             if Self::is_retired(&directory) {
                 records.push(Summary::new(id, 0, 0, None, if busy { Phase::Active } else { Phase::Retired }));
                 continue;
             }
-            match self.read_record(&directory) {
+            match self.read_record(lane, &directory) {
                 Ok(Record { manifest, state, .. }) => {
                     let payload = manifest.files.iter().map(|f| f.before.size + f.after.size).sum();
                     let phase = if busy { Phase::Active } else { settled_phase(state.as_ref()) };
@@ -632,62 +635,62 @@ impl RecoveryStore {
     }
 
     /// Leases an at-rest record to this operation (renamed to an owned name).
-    pub fn claim(&self, directory: &Path) -> WsResult<PathBuf> {
-        validate_directory(directory)?;
+    pub fn claim<P: WriteProof>(&self, lane: &P, directory: &Path) -> WsResult<PathBuf> {
+        validate_directory(lane, directory)?;
         if self.is_active(directory) {
             return Err(recovery_err("RECOVERY_BUSY", "Recovery record is still owned by a running operation."));
         }
         let owner = location_name(&base_name(directory)).expect("validated location");
         let prefix = if owner.retired { "retired-" } else { "" };
         let owned = directory.with_file_name(format!("{prefix}{}", self.owned_name(&owner.id)));
-        fs::rename(directory, &owned)?;
+        easyhub_fsio::rename(lane, directory, &owned)?;
         self.active_set().insert(owned.clone());
         Ok(owned)
     }
 
-    pub fn release(&self, directory: &Path) -> WsResult<()> {
+    pub fn release<P: WriteProof>(&self, lane: &P, directory: &Path) -> WsResult<()> {
         self.active_set().remove(directory);
         let Some(owner) = location_name(&base_name(directory)) else { return Ok(()) };
         let prefix = if owner.retired { "retired-" } else { "" };
         let target = directory.with_file_name(format!("{prefix}{}", owner.id));
-        match fs::rename(directory, &target) {
-            Ok(()) => sync_directory(target.parent().unwrap_or(&target)).map_err(Into::into),
+        match easyhub_fsio::rename(lane, directory, &target) {
+            Ok(()) => sync_directory(lane, target.parent().unwrap_or(&target)).map_err(Into::into),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(WsError::new(Reason::Io, "Recovery data was retained but could not be published.")),
         }
     }
 
     /// Publishes a journal before the first target mutation.
-    pub fn begin(&self, root: &Path, files: Vec<PreparedFile>) -> WsResult<Journal> {
-        self.adopt()?;
-        self.prepare(root, files).map_err(storage_error)
+    pub fn begin<P: WriteProof>(&self, lane: &P, root: &Path, files: Vec<PreparedFile>) -> WsResult<Journal> {
+        self.adopt(lane)?;
+        self.prepare(lane, root, files).map_err(storage_error)
     }
 
-    fn prepare(&self, root: &Path, files: Vec<PreparedFile>) -> WsResult<Journal> {
+    fn prepare<P: WriteProof>(&self, lane: &P, root: &Path, files: Vec<PreparedFile>) -> WsResult<Journal> {
         let total: u64 = files.iter().map(|f| (f.before.len() + f.after.len()) as u64).sum();
         if files.is_empty() || files.len() > 100 || total > RECOVERY_MAX_BYTES {
             return Err(recovery_err("RECOVERY_BATCH_LIMIT", "Workspace edit exceeds the recovery budget. Split the edit into smaller batches."));
         }
         let parent = self.store_path(root);
         let grand = parent.parent().expect("store has a parent").to_path_buf();
-        fs::create_dir_all(&grand)?;
-        require_directory(&grand)?;
-        fs::create_dir_all(&parent)?;
-        require_directory(&parent)?;
-        if self.locations(root)?.len() >= RECOVERY_MAX_RECORDS {
+        easyhub_fsio::create_dir_all(lane, &grand)?;
+        require_directory(lane, &grand)?;
+        easyhub_fsio::create_dir_all(lane, &parent)?;
+        require_directory(lane, &parent)?;
+        if self.locations(lane, root)?.len() >= RECOVERY_MAX_RECORDS {
             return Err(recovery_err("RECOVERY_CAPACITY", "Recovery storage is full. Inspect and explicitly discard records before another workspace edit."));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let directory = parent.join(self.owned_name(&id));
-        fs::create_dir(&directory)?;
+        easyhub_fsio::create_dir(lane, &directory)?;
         crate::killpoint::hit("journal-dir");
         self.active_set().insert(directory.clone());
-        let written = manifest_for(root, &id, &files).and_then(|manifest| publish_journal(&directory, &parent, &files, &manifest));
+        let written = manifest_for(lane, root, &id, &files).and_then(|manifest| publish_journal(lane, &directory, &parent, &files, &manifest));
         match written {
             Ok(()) => Ok(Journal { id, directory }),
             Err(error) => {
                 self.active_set().remove(&directory);
-                let _ = fs::remove_dir_all(&directory);
+                let _ = easyhub_fsio::remove_dir_all(lane, &directory);
                 Err(error)
             }
         }
@@ -696,7 +699,7 @@ impl RecoveryStore {
     /// Settles a batch's record once its writes ran: a completed batch retires and
     /// removes it, a failed one keeps it, marked with what was restored. Returns
     /// the bookkeeping errors, if any.
-    pub fn settle(&self, journal: &mut Journal, failed: bool, failure: &str, restored: &HashSet<String>) -> Vec<WsError> {
+    pub fn settle<P: WriteProof>(&self, lane: &P, journal: &mut Journal, failed: bool, failure: &str, restored: &HashSet<String>) -> Vec<WsError> {
         let mut errors = Vec::new();
         let state = State {
             phase: if failed { StatePhase::Failed } else { StatePhase::Complete },
@@ -704,12 +707,12 @@ impl RecoveryStore {
             restored: restored.iter().cloned().collect(),
         };
         let result = (|| -> WsResult<()> {
-            self.write_state(&journal.directory, &state)?;
+            self.write_state(lane, &journal.directory, &state)?;
             crate::killpoint::hit("state-written");
             if !failed {
-                journal.directory = self.retire(&journal.directory)?;
+                journal.directory = self.retire(lane, &journal.directory)?;
                 crate::killpoint::hit("retired");
-                let _ = self.remove(&journal.directory);
+                let _ = self.remove(lane, &journal.directory);
                 crate::killpoint::hit("removed");
             }
             Ok(())
@@ -717,7 +720,7 @@ impl RecoveryStore {
         if let Err(e) = result {
             errors.push(e);
         }
-        if let Err(e) = self.release(&journal.directory) {
+        if let Err(e) = self.release(lane, &journal.directory) {
             errors.push(e);
         }
         errors
@@ -730,13 +733,13 @@ pub enum Side {
     After,
 }
 
-fn manifest_for(root: &Path, id: &str, files: &[PreparedFile]) -> WsResult<Manifest> {
+fn manifest_for<P: ReadProof>(lane: &P, root: &Path, id: &str, files: &[PreparedFile]) -> WsResult<Manifest> {
     let manifest = Manifest {
         version: 1,
         id: id.to_owned(),
         created_at: now_ms(),
-        root: canonical(root)?,
-        root_identity: identity_of(root)?,
+        root: canonical(lane, root)?,
+        root_identity: identity_of(lane, root)?,
         files: files
             .iter()
             .map(|f| RecoveryFile {
@@ -755,21 +758,21 @@ fn manifest_for(root: &Path, id: &str, files: &[PreparedFile]) -> WsResult<Manif
     Ok(manifest)
 }
 
-fn publish_journal(directory: &Path, parent: &Path, files: &[PreparedFile], manifest: &Manifest) -> WsResult<()> {
+fn publish_journal<P: WriteProof>(lane: &P, directory: &Path, parent: &Path, files: &[PreparedFile], manifest: &Manifest) -> WsResult<()> {
     let bytes = serde_json::to_vec(manifest).expect("manifest json");
     if bytes.len() as u64 > MANIFEST_MAX {
         return Err(WsError::invalid("Recovery manifest exceeds its size limit."));
     }
     for (index, file) in files.iter().enumerate() {
-        validate_directory(directory)?;
-        private_file(&directory.join(format!("{index}.before")), &file.before)?;
-        private_file(&directory.join(format!("{index}.after")), &file.after)?;
+        validate_directory(lane, directory)?;
+        private_file(lane, &directory.join(format!("{index}.before")), &file.before)?;
+        private_file(lane, &directory.join(format!("{index}.after")), &file.after)?;
     }
     crate::killpoint::hit("payloads");
-    private_file(&directory.join("manifest.json"), &bytes)?;
+    private_file(lane, &directory.join("manifest.json"), &bytes)?;
     crate::killpoint::hit("manifest");
-    sync_directory(directory)?;
-    sync_directory(parent)?;
+    sync_directory(lane, directory)?;
+    sync_directory(lane, parent)?;
     crate::killpoint::hit("published");
     Ok(())
 }
@@ -914,31 +917,31 @@ impl Action {
     }
 }
 
-fn validate_target(root: &Path, manifest: &Manifest, entry: &RecoveryFile) -> WsResult<PathBuf> {
-    if comparable(&canonical(root)?) != comparable(&manifest.root) || identity_of(root)? != manifest.root_identity {
+fn validate_target<P: ReadProof>(lane: &P, root: &Path, manifest: &Manifest, entry: &RecoveryFile) -> WsResult<PathBuf> {
+    if comparable(&canonical(lane, root)?) != comparable(&manifest.root) || identity_of(lane, root)? != manifest.root_identity {
         return Err(WsError::new(Reason::Changed, "Project root changed."));
     }
-    let file = project_entry_path(root, &entry.rel_path)?;
-    let parent = canonical(file.parent().unwrap_or(&file))?;
+    let file = project_entry_path(lane, root, &entry.rel_path)?;
+    let parent = canonical(lane, file.parent().unwrap_or(&file))?;
     let destination = parent.join(file.file_name().unwrap_or_default());
     // Node's `join(realpath(parent), basename(file)) !== entry.destination` (project-recovery.ts:45): the strings, case and all.
-    if destination.as_os_str() != entry.destination.as_os_str() || identity_of(&parent)? != entry.parent {
+    if destination.as_os_str() != entry.destination.as_os_str() || identity_of(lane, &parent)? != entry.parent {
         return Err(WsError::new(Reason::Changed, "Project directory changed."));
     }
     Ok(file)
 }
 
-fn belongs_to(root: &Path, manifest: &Manifest) -> bool {
-    comparable(&manifest.root) == comparable(&lexical(root)) || canonical(root).is_ok_and(|r| comparable(&r) == comparable(&manifest.root))
+fn belongs_to<P: ReadProof>(lane: &P, root: &Path, manifest: &Manifest) -> bool {
+    comparable(&manifest.root) == comparable(&lexical(root)) || canonical(lane, root).is_ok_and(|r| comparable(&r) == comparable(&manifest.root))
 }
 
 impl RecoveryStore {
-    fn inspect_storage(&self, directory: &Path, leased: bool) -> WsResult<Detail> {
-        validate_directory(directory)?;
+    fn inspect_storage<P: WriteProof>(&self, lane: &P, directory: &Path, leased: bool) -> WsResult<Detail> {
+        validate_directory(lane, directory)?;
         let owner = location_name(&base_name(directory)).expect("validated location");
-        let before = identity_of(directory)?;
-        let entries = self.storage_inventory(directory)?;
-        if identity_of(directory)? != before {
+        let before = identity_of(lane, directory)?;
+        let entries = self.storage_inventory(lane, directory)?;
+        if identity_of(lane, directory)? != before {
             return Err(WsError::new(Reason::Changed, "Recovery record changed."));
         }
         let busy = !leased && self.is_active(directory);
@@ -953,17 +956,25 @@ impl RecoveryStore {
         Ok(Detail { summary: Summary::new(owner.id, 0, 0, None, phase), revision, active: busy, files: Vec::new(), message: None })
     }
 
-    fn observe_file(&self, root: &Path, directory: &Path, manifest: &Manifest, state: Option<&State>, index: usize) -> WsResult<(FileStatus, String)> {
+    fn observe_file<P: WriteProof>(
+        &self,
+        lane: &P,
+        root: &Path,
+        directory: &Path,
+        manifest: &Manifest,
+        state: Option<&State>,
+        index: usize,
+    ) -> WsResult<(FileStatus, String)> {
         let entry = &manifest.files[index];
-        let file = validate_target(root, manifest, entry)?;
-        self.read_payload(directory, entry, index, Side::Before)?;
-        self.read_payload(directory, entry, index, Side::After)?;
-        let meta = fs::symlink_metadata(&file)?;
+        let file = validate_target(lane, root, manifest, entry)?;
+        self.read_payload(lane, directory, entry, index, Side::Before)?;
+        self.read_payload(lane, directory, entry, index, Side::After)?;
+        let meta = easyhub_fsio::symlink_metadata(lane, &file)?;
         if !meta.is_file() {
             return Err(WsError::new(Reason::NotAFile, "Target is not a regular file."));
         }
-        let bytes = read_limited(&file, entry.before.size.max(entry.after.size))?;
-        validate_target(root, manifest, entry)?;
+        let bytes = read_limited(lane, &file, entry.before.size.max(entry.after.size))?;
+        validate_target(lane, root, manifest, entry)?;
         let digest = hex_digest(&bytes);
         let observed = format!("{:?}", (&entry.rel_path, &digest, crate::ident::mtime_ns(&meta)));
         let size = bytes.len() as u64;
@@ -977,17 +988,17 @@ impl RecoveryStore {
         Ok((status, observed))
     }
 
-    fn inspect_directory(&self, root: &Path, directory: &Path, leased: bool) -> WsResult<Detail> {
+    fn inspect_directory<P: WriteProof>(&self, lane: &P, root: &Path, directory: &Path, leased: bool) -> WsResult<Detail> {
         if Self::is_retired(directory) {
-            return self.inspect_storage(directory, leased);
+            return self.inspect_storage(lane, directory, leased);
         }
-        let Ok(record) = self.read_record(directory) else { return self.inspect_storage(directory, leased) };
+        let Ok(record) = self.read_record(lane, directory) else { return self.inspect_storage(lane, directory, leased) };
         let Record { manifest, state, fingerprint } = record;
         let busy = !leased && self.is_active(directory);
-        let mut observations = vec![fingerprint.clone(), format!("{:?}", (identity_of(directory)?, self.storage_inventory(directory)?))];
+        let mut observations = vec![fingerprint.clone(), format!("{:?}", (identity_of(lane, directory)?, self.storage_inventory(lane, directory)?))];
         let mut files = Vec::new();
         for (index, entry) in manifest.files.iter().enumerate() {
-            match self.observe_file(root, directory, &manifest, state.as_ref(), index) {
+            match self.observe_file(lane, root, directory, &manifest, state.as_ref(), index) {
                 Ok((status, observed)) => {
                     observations.push(observed);
                     files.push(FileDetail { rel_path: entry.rel_path.clone(), status, reason: None });
@@ -999,7 +1010,7 @@ impl RecoveryStore {
                 }
             }
         }
-        if self.read_record(directory)?.fingerprint != fingerprint {
+        if self.read_record(lane, directory)?.fingerprint != fingerprint {
             return Err(recovery_err("RECOVERY_CHANGED", "Recovery record changed while inspecting. Refresh it."));
         }
         let phase = if busy { Phase::Active } else { settled_phase(state.as_ref()) };
@@ -1012,9 +1023,10 @@ impl RecoveryStore {
         })
     }
 
-    fn overview(&self, root: &Path) -> WsResult<Response> {
-        let records = self.list(root)?;
-        let root_available = fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) && canonical(root).is_ok_and(|r| comparable(&r) == comparable(root));
+    fn overview<P: WriteProof>(&self, lane: &P, root: &Path) -> WsResult<Response> {
+        let records = self.list(lane, root)?;
+        let root_available =
+            easyhub_fsio::symlink_metadata(lane, root).is_ok_and(|m| m.is_dir()) && canonical(lane, root).is_ok_and(|r| comparable(&r) == comparable(root));
         let resolved = records.iter().filter(|r| matches!(r.phase, Phase::Completed | Phase::Recovered | Phase::Retired)).count();
         Ok(Response {
             storage: Some(Storage {
@@ -1036,93 +1048,93 @@ impl RecoveryStore {
     /// The project root must be resolved through the registry on every request. No client
     /// path or backup body is ever accepted as restoration authority. The caller holds the
     /// project mutation claim for a restore.
-    pub fn execute(&self, root: &Path, action: Action) -> WsResult<Response> {
+    pub fn execute<P: WriteProof>(&self, lane: &P, root: &Path, action: Action) -> WsResult<Response> {
         let (id, revision, discard) = match &action {
-            Action::List => return self.overview(root),
+            Action::List => return self.overview(lane, root),
             Action::Inspect { id } => {
-                let directory = self.location(root, id)?;
-                let detail = self.inspect_directory(root, &directory, false)?;
-                return Ok(Response { detail: Some(detail), ..self.overview(root)? });
+                let directory = self.location(lane, root, id)?;
+                let detail = self.inspect_directory(lane, root, &directory, false)?;
+                return Ok(Response { detail: Some(detail), ..self.overview(lane, root)? });
             }
             Action::Restore { id, revision } => (id.clone(), revision.clone(), false),
             Action::Discard { id, revision } => (id.clone(), revision.clone(), true),
         };
-        let directory = self.location(root, &id)?;
-        let mut owned = self.claim(&directory)?;
+        let directory = self.location(lane, root, &id)?;
+        let mut owned = self.claim(lane, &directory)?;
         let mut removed = false;
         let outcome = (|| -> WsResult<()> {
             if discard {
-                let approved = self.inspect_directory(root, &owned, true)?;
+                let approved = self.inspect_directory(lane, root, &owned, true)?;
                 require_revision(&approved, &revision)?;
                 if !Self::is_retired(&owned)
-                    && let Ok(record) = self.read_record(&owned)
-                    && !belongs_to(root, &record.manifest)
+                    && let Ok(record) = self.read_record(lane, &owned)
+                    && !belongs_to(lane, root, &record.manifest)
                 {
                     return Err(recovery_err(
                         "RECOVERY_MANUAL_INSPECTION",
                         "Recovery record belongs to another project root. Inspect the host recovery folder manually.",
                     ));
                 }
-                owned = self.retire(&owned)?;
-                self.remove(&owned)?;
+                owned = self.retire(lane, &owned)?;
+                self.remove(lane, &owned)?;
                 removed = true;
                 Ok(())
             } else {
-                self.restore(root, &owned, &revision)
+                self.restore(lane, root, &owned, &revision)
             }
         })();
-        let released = if removed { Ok(()) } else { self.release(&owned) };
+        let released = if removed { Ok(()) } else { self.release(lane, &owned) };
         outcome?;
         released?;
-        let overview = self.overview(root)?;
+        let overview = self.overview(lane, root)?;
         if removed {
             return Ok(overview);
         }
-        let again = self.location(root, &id)?;
-        Ok(Response { detail: Some(self.inspect_directory(root, &again, false)?), ..overview })
+        let again = self.location(lane, root, &id)?;
+        Ok(Response { detail: Some(self.inspect_directory(lane, root, &again, false)?), ..overview })
     }
 
-    fn restore_file(&self, root: &Path, owned: &Path, manifest: &Manifest, index: usize) -> WsResult<()> {
+    fn restore_file<P: WriteProof>(&self, lane: &P, root: &Path, owned: &Path, manifest: &Manifest, index: usize) -> WsResult<()> {
         let entry = &manifest.files[index];
-        let file = validate_target(root, manifest, entry)?;
-        let before = self.read_payload(owned, entry, index, Side::Before)?;
-        let after = self.read_payload(owned, entry, index, Side::After)?;
-        if !fs::symlink_metadata(&file)?.is_file() {
+        let file = validate_target(lane, root, manifest, entry)?;
+        let before = self.read_payload(lane, owned, entry, index, Side::Before)?;
+        let after = self.read_payload(lane, owned, entry, index, Side::After)?;
+        if !easyhub_fsio::symlink_metadata(lane, &file)?.is_file() {
             return Err(WsError::new(Reason::NotAFile, "Target is not a regular file."));
         }
-        let mut opened = open_authorized_rw(&file, root)?;
+        let mut opened = open_authorized_rw(lane, &file, root)?;
         if read_all(&mut opened.file)? != after {
             return Err(WsError::precondition("", ""));
         }
-        if validate_target(root, manifest, entry)? != file {
+        if validate_target(lane, root, manifest, entry)? != file {
             return Err(WsError::new(Reason::Changed, "Recovery destination changed."));
         }
-        rewrite_or_restore(&mut opened.file, &before, &after)
+        rewrite_or_restore(lane, &mut opened.file, &before, &after)
     }
 
-    fn restore(&self, root: &Path, owned: &Path, revision: &str) -> WsResult<()> {
+    fn restore<P: WriteProof>(&self, lane: &P, root: &Path, owned: &Path, revision: &str) -> WsResult<()> {
         let not_restorable = || recovery_err("RECOVERY_NOT_RESTORABLE", "This record cannot restore files; recovery is not an undo command.");
         if Self::is_retired(owned) {
             return Err(not_restorable());
         }
-        let Record { manifest, state, .. } = self.read_record(owned).map_err(|_| not_restorable())?;
+        let Record { manifest, state, .. } = self.read_record(lane, owned).map_err(|_| not_restorable())?;
         if state.as_ref().is_some_and(|s| s.phase == StatePhase::Complete) {
             return Err(recovery_err("RECOVERY_NOT_RESTORABLE", "This batch completed successfully; recovery is not an undo command."));
         }
-        let approved = self.inspect_directory(root, owned, true)?;
+        let approved = self.inspect_directory(lane, root, owned, true)?;
         require_revision(&approved, revision)?;
         if matches!(approved.summary.phase, Phase::Invalid | Phase::Retired | Phase::Completed) {
             return Err(recovery_err("RECOVERY_NOT_RESTORABLE", "Recovery record is no longer restorable."));
         }
         let mut restored: HashSet<String> = approved.files.iter().filter(|f| f.status == FileStatus::Restored).map(|f| f.rel_path.clone()).collect();
         let mut failures = Vec::new();
-        self.write_state(owned, &State { phase: StatePhase::Restoring, message: String::new(), restored: restored.iter().cloned().collect() })?;
+        self.write_state(lane, owned, &State { phase: StatePhase::Restoring, message: String::new(), restored: restored.iter().cloned().collect() })?;
         for index in (0..manifest.files.len()).rev() {
             let entry = &manifest.files[index];
             if approved.files[index].status != FileStatus::Written {
                 continue;
             }
-            let attempt = self.restore_file(root, owned, &manifest, index).map(|()| {
+            let attempt = self.restore_file(lane, root, owned, &manifest, index).map(|()| {
                 restored.insert(entry.rel_path.clone());
             });
             if let Err(error) = attempt {
@@ -1137,6 +1149,7 @@ impl RecoveryStore {
         let skipped = approved.files.iter().filter(|f| matches!(f.status, FileStatus::External | FileStatus::Missing | FileStatus::Unavailable)).count();
         let incomplete = !failures.is_empty() || skipped > 0;
         self.write_state(
+            lane,
             owned,
             &State {
                 phase: if incomplete { StatePhase::Failed } else { StatePhase::Recovered },
@@ -1160,12 +1173,16 @@ fn require_revision(approved: &Detail, revision: &str) -> WsResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use serde_json::Value;
 
+    const LANE: &easyhub_fsio::Unlaned = &easyhub_fsio::Unlaned;
+
     /// A temporary folder at its real path: the store refuses a folder it reaches through a link or a short name.
     fn tempdir() -> tempfile::TempDir {
-        tempfile::Builder::new().tempdir_in(canonical(&std::env::temp_dir()).unwrap()).unwrap()
+        tempfile::Builder::new().tempdir_in(canonical(LANE, &std::env::temp_dir()).unwrap()).unwrap()
     }
 
     /// A data folder reached through a linked ancestor works; a link planted as the recovery folder itself is refused.
@@ -1174,11 +1191,11 @@ mod tests {
     fn a_linked_ancestor_of_the_data_folder_is_allowed_but_a_linked_store_is_not() {
         let real = tempdir();
         let project = tempdir();
-        let root = canonical(project.path()).unwrap();
+        let root = canonical(LANE, project.path()).unwrap();
         let file = || PreparedFile {
             rel_path: "a.txt".to_owned(),
             destination: root.join("a.txt"),
-            parent: identity_of(&root).unwrap(),
+            parent: identity_of(LANE, &root).unwrap(),
             mode: 0o644,
             before: b"before".to_vec(),
             after: b"after".to_vec(),
@@ -1187,12 +1204,12 @@ mod tests {
         std::os::unix::fs::symlink(real.path(), &through).unwrap();
         let store = RecoveryStore::new(through.join("data").join(JOURNALS_DIR));
         fs::create_dir_all(through.join("data")).unwrap();
-        store.begin(&root, vec![file()]).unwrap();
+        store.begin(LANE, &root, vec![file()]).unwrap();
 
         let planted = tempdir();
         let elsewhere = tempdir();
         std::os::unix::fs::symlink(elsewhere.path(), planted.path().join(JOURNALS_DIR)).unwrap();
-        let refused = RecoveryStore::new(planted.path().join(JOURNALS_DIR)).begin(&root, vec![file()]);
+        let refused = RecoveryStore::new(planted.path().join(JOURNALS_DIR)).begin(LANE, &root, vec![file()]);
         assert!(refused.is_err());
     }
 
@@ -1202,17 +1219,17 @@ mod tests {
     fn journals_an_earlier_migration_left_under_desktop_are_found_by_the_core_store() {
         let data = tempdir();
         let project = tempdir();
-        let root = canonical(project.path()).unwrap();
+        let root = canonical(LANE, project.path()).unwrap();
         let file = PreparedFile {
             rel_path: "a.txt".to_owned(),
             destination: root.join("a.txt"),
-            parent: identity_of(&root).unwrap(),
+            parent: identity_of(LANE, &root).unwrap(),
             mode: 0o644,
             before: b"before".to_vec(),
             after: b"after".to_vec(),
         };
         let old = RecoveryStore::new(data.path().join("old-store"));
-        let journal = old.begin(&root, vec![file]).unwrap();
+        let journal = old.begin(LANE, &root, vec![file]).unwrap();
         // The process that began it is gone: its journal carries the plain id.
         let plain = journal.directory.with_file_name(&journal.id);
         fs::rename(&journal.directory, &plain).unwrap();
@@ -1221,7 +1238,7 @@ mod tests {
         fs::rename(&plain, left.join(&journal.id)).unwrap();
 
         let store = RecoveryStore::new(data.path().join(JOURNALS_DIR));
-        let listed = store.list(&root).unwrap();
+        let listed = store.list(LANE, &root).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, journal.id);
         assert_eq!(serde_json::to_value(&listed[0]).unwrap()["phase"], "interrupted");
@@ -1249,10 +1266,10 @@ mod tests {
             fs::write(target.join("obstruction"), "keep")?;
             Ok(())
         };
-        assert!(adopt_units(&from, &to, &archive, true, &failure).is_err());
+        assert!(adopt_units(LANE, &from, &to, &archive, true, &failure).is_err());
         assert_eq!(fs::read_to_string(from.join(id).join("0.before")).unwrap(), "old payload");
         assert!(!to.join(id).join("0.before").exists());
-        adopt_units(&from, &to, &archive, true, &|_, _| Ok(())).unwrap();
+        adopt_units(LANE, &from, &to, &archive, true, &|_, _| Ok(())).unwrap();
         assert!(!from.exists());
         assert_eq!(fs::read_to_string(to.join(id).join("manifest.json")).unwrap(), "current manifest");
         assert!(!to.join(id).join("0.before").exists());
@@ -1260,7 +1277,7 @@ mod tests {
         assert_eq!(fs::read_to_string(preserved.join("manifest.json")).unwrap(), "old manifest");
         assert_eq!(fs::read_to_string(preserved.join("0.before")).unwrap(), "old payload");
         fs::remove_dir_all(to.join(id)).unwrap();
-        adopt_units(&from, &to, &archive, true, &|_, _| Ok(())).unwrap();
+        adopt_units(LANE, &from, &to, &archive, true, &|_, _| Ok(())).unwrap();
         assert!(!to.join(id).exists());
     }
 
@@ -1268,9 +1285,9 @@ mod tests {
     fn a_journal_whose_paths_held_a_lone_surrogate_restores_nothing() {
         for edit in [(|raw: String| raw) as fn(String) -> String, |raw: String| raw.replacen(r"\ud83d", r"\ud800", 1).replacen(r"\ud83d", r"\udc00", 1)] {
             let (_project, _base, root, store, id, _case) = node_record("project-recovery-lone-path", "b\u{fffd}.txt", edit);
-            let inspected = store.execute(&root, Action::Inspect { id: id.clone() }).unwrap().detail.unwrap();
+            let inspected = store.execute(LANE, &root, Action::Inspect { id: id.clone() }).unwrap().detail.unwrap();
             assert_eq!(serde_json::to_value(&inspected).unwrap()["phase"], "invalid");
-            let restored = store.execute(&root, Action::Restore { id, revision: inspected.revision.clone() });
+            let restored = store.execute(LANE, &root, Action::Restore { id, revision: inspected.revision.clone() });
             assert!(restored.as_ref().map_or(true, |done| serde_json::to_value(&done.detail).unwrap()["phase"] != "recovered"), "{restored:?}");
             assert_eq!(fs::read_to_string(root.join("src").join("b\u{fffd}.txt")).unwrap(), "after\n");
         }
@@ -1282,8 +1299,8 @@ mod tests {
     fn a_destination_in_another_case_than_its_relpath_is_refused() {
         let (_project, _base, root, store, id, _case) =
             node_record("project-recovery", "a.txt", |raw| raw.replacen(r#""relPath":"src/a.txt""#, r#""relPath":"src/A.txt""#, 1));
-        let inspected = store.execute(&root, Action::Inspect { id: id.clone() }).unwrap().detail.unwrap();
-        let restored = store.execute(&root, Action::Restore { id, revision: inspected.revision.clone() });
+        let inspected = store.execute(LANE, &root, Action::Inspect { id: id.clone() }).unwrap().detail.unwrap();
+        let restored = store.execute(LANE, &root, Action::Restore { id, revision: inspected.revision.clone() });
         assert!(restored.as_ref().map_or(true, |done| serde_json::to_value(&done.detail).unwrap()["phase"] != "recovered"), "{restored:?}");
         assert_eq!(fs::read_to_string(root.join("src").join("a.txt")).unwrap(), "after\n");
     }
@@ -1293,12 +1310,12 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn node_record(name: &str, file: &str, edit: impl Fn(String) -> String) -> (tempfile::TempDir, tempfile::TempDir, PathBuf, RecoveryStore, String, Value) {
         let project = tempdir();
-        let root = canonical(project.path()).unwrap();
+        let root = canonical(LANE, project.path()).unwrap();
         fs::create_dir(root.join("src")).unwrap();
         fs::write(root.join("src").join(file), "after\n").unwrap();
         let escaped = |path: &Path| serde_json::to_string(&path.to_string_lossy()).unwrap().trim_matches('"').to_owned();
         let rel = if name == "project-recovery-lone-path" { r"b\ud83d.txt" } else { "a.txt" };
-        let identity = |path: &Path| serde_json::to_string(&identity_of(path).unwrap()).unwrap();
+        let identity = |path: &Path| serde_json::to_string(&identity_of(LANE, path).unwrap()).unwrap();
         let id = "3c16294e-ac3c-4dc6-85e0-c7ad1c979ec7";
         let manifest = format!(
             r#"{{"version":1,"id":"{id}","createdAt":1794355203000,"root":"{root}","rootIdentity":{root_identity},"files":[{{"relPath":"src/{rel}","destination":"{root}\\src\\{rel}","parent":{parent},"mode":420,"before":{{"size":7,"sha256":"9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb"}},"after":{{"size":6,"sha256":"7b9a72466d3960eb2aacccfc848939453490db0678bd4725def3f789b891c919"}}}}]}}"#,
@@ -1324,12 +1341,12 @@ mod tests {
         let directory = store.store_path(&root).join(&id);
         let cut = format!(r#"{{"phase":"failed","message":"{}\ud83d","restored":[]}}"#, "m".repeat(7999));
         fs::write(directory.join("state.json"), cut).unwrap();
-        let record = store.read_record(&directory).unwrap();
+        let record = store.read_record(LANE, &directory).unwrap();
         let expected = format!("{}\u{fffd}", "m".repeat(7999));
         let state = serde_json::to_value(&record.state).unwrap();
         assert_eq!((state["phase"].as_str(), state["message"].as_str()), (Some("failed"), Some(expected.as_str())));
         let state = record.state.unwrap();
-        store.write_state(&directory, &state).unwrap();
+        store.write_state(LANE, &directory, &state).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(directory.join("state.json")).unwrap()).unwrap();
         assert_eq!(written["message"], expected.as_str());
     }
@@ -1348,10 +1365,10 @@ mod tests {
             fs::copy(entry.path(), current.join(entry.file_name())).unwrap();
         }
         let store = RecoveryStore::new(data.path().join(JOURNALS_DIR));
-        assert_eq!(store.list(&root).unwrap().len(), 1);
-        let retired = store.retire(&current).unwrap();
-        store.remove(&retired).unwrap();
-        assert!(RecoveryStore::new(data.path().join(JOURNALS_DIR)).list(&root).unwrap().is_empty());
+        assert_eq!(store.list(LANE, &root).unwrap().len(), 1);
+        let retired = store.retire(LANE, &current).unwrap();
+        store.remove(LANE, &retired).unwrap();
+        assert!(RecoveryStore::new(data.path().join(JOURNALS_DIR)).list(LANE, &root).unwrap().is_empty());
         assert!(!legacy.exists());
         let archive = data.path().join("desktop/editor-recovery-superseded").join(&digest);
         let mut preserved = Vec::new();
@@ -1386,16 +1403,16 @@ mod tests {
         let archive = data.path().join("desktop/editor-recovery-superseded");
         fs::write(&archive, "obstruction").unwrap();
         let store = RecoveryStore::new(data.path().join(JOURNALS_DIR));
-        assert!(store.list(&root).is_err());
-        assert!(store.retire(&current).is_err());
+        assert!(store.list(LANE, &root).is_err());
+        assert!(store.retire(LANE, &current).is_err());
         assert!(current.exists());
         assert!(legacy.exists());
         fs::remove_file(&archive).unwrap();
-        assert_eq!(store.list(&root).unwrap().len(), 1);
+        assert_eq!(store.list(LANE, &root).unwrap().len(), 1);
         assert_eq!(fs::read(current.join("manifest.json")).unwrap(), current_bytes);
-        let retired = store.retire(&current).unwrap();
-        store.remove(&retired).unwrap();
-        assert!(RecoveryStore::new(data.path().join(JOURNALS_DIR)).list(&root).unwrap().is_empty());
+        let retired = store.retire(LANE, &current).unwrap();
+        store.remove(LANE, &retired).unwrap();
+        assert!(RecoveryStore::new(data.path().join(JOURNALS_DIR)).list(LANE, &root).unwrap().is_empty());
         let slot = fs::read_dir(archive.join(digest)).unwrap().next().unwrap().unwrap().path();
         assert_eq!(fs::read(slot.join(&id).join("manifest.json")).unwrap(), old_manifest);
         assert!(slot.join(&id).join("0.before").exists());

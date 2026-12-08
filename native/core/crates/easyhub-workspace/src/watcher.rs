@@ -561,11 +561,11 @@ impl State {
         }
         let dotted = crate::pathguard::has_dot_step(&path);
         // Where a path with a step does not resolve, its watch fails as the backend's own open of it would.
-        let given = crate::pathguard::without_dot_steps(&path).map_err(|error| crate::nodeerr::io_error(&error, "watch", &path))?;
+        let given = crate::pathguard::without_dot_steps(&Unlaned, &path).map_err(|error| crate::nodeerr::io_error(&error, "watch", &path))?;
         let open = self.open(&given, recursive).map_err(|error| watch_failure(&error, &path))?;
         if let Some(entry) = self.os.get_mut(&key) {
             // Resolved at each open: a hold's end may reopen the watch on a folder that replaced the old one.
-            entry.real = if dotted { given.clone() } else { crate::pathguard::resolved(&path) };
+            entry.real = if dotted { given.clone() } else { crate::pathguard::resolved(&Unlaned, &path) };
             entry.given = Some((given, open));
             entry.coverage = Some(Arc::new(()));
         }
@@ -1032,7 +1032,7 @@ impl CanaryDir {
     fn create() -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!("easyhub-watch-canary-{}", uuid::Uuid::new_v4().simple()));
         easyhub_fsio::create_dir_all(&Unlaned, &path)?;
-        let resolved = crate::pathguard::resolved(&path);
+        let resolved = crate::pathguard::resolved(&Unlaned, &path);
         Ok(Self { path, resolved, active_file: None })
     }
 
@@ -1593,7 +1593,7 @@ mod tests {
     #[test]
     fn burst_is_batched_covers_all_paths_and_shares_one_os_watch() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let (watcher, rx) = watcher();
         watcher.watch("w1", &root, true).unwrap();
         watcher.watch("w2", &root, true).unwrap();
@@ -1629,7 +1629,7 @@ mod tests {
     #[test]
     fn a_watch_with_its_own_window_is_pushed_on_it_and_others_keep_theirs() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let (watcher, _rx) = watcher();
         watcher.watch_windowed("fast", &root, false, 40).unwrap();
         watcher.watch("slow", &root, false).unwrap();
@@ -1651,7 +1651,7 @@ mod tests {
     #[test]
     fn an_enqueued_change_blocks_coverage_before_the_worker_applies_it() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let (watcher, _rx) = watcher();
         watcher.watch("root", &root, true).unwrap();
         let before = watcher.recursive_revision(&root).unwrap();
@@ -1687,7 +1687,7 @@ mod tests {
     /// Answers `(the tempdir, base, src, the spelling through core)`.
     fn install() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let base = crate::pathguard::canonical(dir.path()).unwrap();
+        let base = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let src = base.join("js").join("src");
         std::fs::create_dir_all(src.join("agents")).unwrap();
         std::fs::create_dir_all(base.join("core")).unwrap();
@@ -1804,7 +1804,7 @@ mod tests {
     #[test]
     fn a_held_root_has_no_handle_until_the_hold_ends_and_other_watches_keep_theirs() {
         let dir = tempfile::tempdir().unwrap();
-        let base = crate::pathguard::canonical(dir.path()).unwrap();
+        let base = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let (root, other) = (base.join("plugin"), base.join("other"));
         std::fs::create_dir_all(root.join("skills")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
@@ -1849,7 +1849,7 @@ mod tests {
     #[test]
     fn one_event_reaches_the_watches_of_both_spellings_of_a_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let real = crate::pathguard::canonical(dir.path()).unwrap().join("project");
+        let real = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap().join("project");
         std::fs::create_dir_all(&real).unwrap();
         let link = real.with_file_name("link-to-project");
         let shown = |path: &Path| BTreeSet::from([path.join("a.txt").to_string_lossy().into_owned()]);
@@ -1878,7 +1878,7 @@ mod tests {
     #[test]
     fn a_pathless_rescan_revokes_coverage_and_reaches_every_watch() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         // Synthetic `Rescan` into a local `Batcher`: use the recording backend so macOS FSEvents
         // cannot enqueue a creation event for `tempdir()` before `coverage("one")` is read.
         let watcher = recording();
@@ -1901,7 +1901,7 @@ mod tests {
     #[test]
     fn git_dir_events_are_tagged_and_objects_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".git/objects")).unwrap();
         let (watcher, rx) = watcher();
         watcher.watch("w", &root, true).unwrap();
@@ -1942,7 +1942,7 @@ mod tests {
     #[test]
     fn a_folder_below_its_repository_root_sees_a_commit_and_a_branch_change_outside_it() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = crate::pathguard::canonical(dir.path()).unwrap();
+        let repo = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
         std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(repo.join("app/src")).unwrap();
@@ -1964,7 +1964,7 @@ mod tests {
     #[test]
     fn a_folder_below_a_linked_worktree_follows_its_git_dir_and_common_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let base = crate::pathguard::canonical(dir.path()).unwrap();
+        let base = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let common = base.join("main/.git");
         let git_dir = common.join("worktrees/wt");
         std::fs::create_dir_all(&git_dir).unwrap();
@@ -1979,7 +1979,7 @@ mod tests {
     #[test]
     fn a_root_level_folder_keeps_its_own_git_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = crate::pathguard::canonical(dir.path()).unwrap();
+        let repo = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
         assert_eq!(git_dirs_of(&repo), vec![repo.join(".git")]);
         let (watcher, rx) = watcher();
@@ -1993,7 +1993,7 @@ mod tests {
     #[test]
     fn external_write_is_pushed_by_the_os_event() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         std::fs::write(root.join("a.txt"), "1").unwrap();
         let (watcher, rx) = watcher();
         watcher.watch("w", &root, false).unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
     #[test]
     fn dropped_os_events_trigger_degraded_polling_detect_edits_and_recover_without_canary_leaks() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let file = root.join("work.txt");
         std::fs::write(&file, "v1").unwrap();
 
@@ -2166,7 +2166,7 @@ mod tests {
     #[test]
     fn live_os_canary_stays_healthy_never_leaks_to_subscribers_and_cleans_up_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
         let cfg = LivenessConfig {
             probe_interval: Duration::from_millis(40),
@@ -2212,7 +2212,7 @@ mod tests {
     #[test]
     fn canary_remove_events_are_ignored_and_degraded_polling_skips_held_roots() {
         let dir = tempfile::tempdir().unwrap();
-        let root = crate::pathguard::canonical(dir.path()).unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
         let canary_root = root.join("canary");
         std::fs::create_dir_all(&canary_root).unwrap();
         let roots = (canary_root.clone(), canary_root.clone());

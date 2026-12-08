@@ -171,7 +171,7 @@ pub fn entry<P: WriteProof>(lane: &P, root: &Path, rel: &str, permanent: bool) -
 
 /// [`entry`] with the trash at `home` and `now_ms` as the time of the deletion.
 pub fn entry_in<P: WriteProof>(lane: &P, home: &Path, root: &Path, rel: &str, permanent: bool, now_ms: i64) -> WsResult<Value> {
-    let target = project_entry_path(root, rel)?;
+    let target = project_entry_path(lane, root, rel)?;
     if target == lexical(root) {
         return Err(WsError::new(Reason::Plain, "The project folder itself cannot be deleted here."));
     }

@@ -1,8 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "blocking file bodies run only as lane jobs (lanes::run_fallible); the service never calls them on an async thread"
-)]
 //! Transfers (DS §4.4): ranged reads of a project file, an absolute local file
 //! or a zipped folder; chunked uploads staged beside the target and committed by
 //! rename. A transfer belongs to its owner (a connection or a paired device) and
@@ -11,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -22,6 +16,11 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use easyhub_fsio::DirBuilder;
+use easyhub_fsio::File;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::Unlaned;
+use easyhub_fsio::WriteProof;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -46,16 +45,6 @@ pub const UPLOAD_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub const ZIP_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const ZIP_MAX_FILES: usize = 2_000;
 const MAX_OPEN_READS: usize = 64;
-
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
-}
 
 /// The opaque version string of a file's identity, size and modification time.
 pub fn version_string(version: &FileVersion) -> String {
@@ -320,6 +309,10 @@ struct Read {
 struct Cleanup(PathBuf);
 
 impl Drop for Cleanup {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "synchronous Drop of Cleanup may run on a multi-thread runtime worker and must finish removing the staged folder before returning"
+    )]
     fn drop(&mut self) {
         // A removal can wait on a handle still closing (up to 1.5 s). Every table drops its records where it stands, some
         // on a runtime worker: there the wait is declared to the runtime, which hands the worker's other tasks on. The
@@ -331,19 +324,19 @@ impl Drop for Cleanup {
 
 impl Cleanup {
     fn remove(&self) {
-        if self.0.is_dir() {
+        if easyhub_fsio::is_dir(&Unlaned, &self.0) {
             // A handle still closing on
             // Windows is retried, each wait `retryDelay` (100 ms) longer than the one before.
             for attempt in 0..=5u64 {
-                if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                if easyhub_fsio::remove_dir_all(&Unlaned, &self.0).is_ok() || !easyhub_fsio::exists(&Unlaned, &self.0).unwrap_or(false) {
                     return;
                 }
                 if attempt < 5 {
-                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                    easyhub_fsio::sleep(&Unlaned, std::time::Duration::from_millis(100 * (attempt + 1)));
                 }
             }
         } else {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = easyhub_fsio::remove_file(&Unlaned, &self.0);
         }
     }
 }
@@ -643,7 +636,7 @@ impl Transfers {
     /// The staged downloads whose file is on disk (what Node's staging folder holds).
     #[cfg(any(test, feature = "replay-controls"))]
     pub(crate) fn staged_files(&self) -> usize {
-        self.staged.lock().expect("staged downloads").iter().filter(|staged| staged._file.0.exists()).count()
+        self.staged.lock().expect("staged downloads").iter().filter(|staged| easyhub_fsio::exists(&Unlaned, &staged._file.0).unwrap_or(false)).count()
     }
 
     /// Adds a staged download of `owner` in its `staging` state, its folder made and its payload not yet written (Node's `addRecord` in
@@ -691,15 +684,15 @@ impl Transfers {
     /// folder of their own, the record added before the payload is written, then opened as the download. A revocation meanwhile removes
     /// the record and its folder, and the write or open then fails the call as Node's does; any failure drops the record (`dropExport`),
     /// and the record leaves its `staging` state whatever the outcome.
-    pub fn stage(&self, owner: &str, session: &str, bytes: &[u8], name: String, mime_type: String) -> WsResult<DownloadFile> {
-        let folder = staged_folder()?;
+    pub fn stage<P: WriteProof>(&self, lane: &P, owner: &str, session: &str, bytes: &[u8], name: String, mime_type: String) -> WsResult<DownloadFile> {
+        let folder = staged_folder(lane)?;
         self.add_staged(owner, session, &folder);
         self.point("stage.write");
         let payload = folder.join(STAGED_PAYLOAD);
-        let opened = staged_file(&folder)
+        let opened = staged_file(lane, &folder)
             .map_err(|error| crate::nodeerr::io_error(&error, "open", &payload))
             .and_then(|mut out| Ok(out.write_all(bytes)?))
-            .and_then(|()| open_regular(&payload, &|_| {}));
+            .and_then(|()| open_regular(lane, &payload, &|_| {}));
         let gone: Vec<Staged> = {
             let mut staged = self.staged.lock().expect("staged downloads");
             let at = staged.iter().position(|held| held._file.0 == folder);
@@ -935,29 +928,37 @@ impl Transfers {
 
     /// Opens the download a phone asked for as a grant: the file stays open, so what was authorized is what is read. `mark` is
     /// [`Self::mark`] taken before the file work.
-    pub fn authorize(&self, owner: &str, session: &str, mark: u64, opened: DownloadFile) -> WsResult<Authorized> {
-        self.authorize_with_cleanup(owner, session, mark, opened, None)
+    pub fn authorize<P: ReadProof>(&self, lane: &P, owner: &str, session: &str, mark: u64, opened: DownloadFile) -> WsResult<Authorized> {
+        self.authorize_with_cleanup(lane, owner, session, mark, opened, None)
     }
 
     /// Grant a host-rendered file without copying it or publishing a separate connection-owned read.
-    pub(crate) fn authorize_source(&self, owner: &str, session: &str, mark: u64, source: SourceFile) -> WsResult<Authorized> {
+    pub(crate) fn authorize_source<P: ReadProof>(&self, lane: &P, owner: &str, session: &str, mark: u64, source: SourceFile) -> WsResult<Authorized> {
         let cleanup = source.cleanup.map(Cleanup);
         let file = source.file;
-        let location = crate::ident::handle_path(&file)?;
+        let location = crate::ident::handle_path(lane, &file)?;
         if cleanup.as_ref().is_none_or(|folder| location.parent().is_none_or(|parent| comparable(parent) != comparable(&folder.0))) {
             return Err(download_changed());
         }
-        prove_opened(&file, &location)?;
-        self.authorize_with_cleanup(owner, session, mark, DownloadFile { file, location, name: source.name, mime_type: source.mime_type }, cleanup)
+        prove_opened(lane, &file, &location)?;
+        self.authorize_with_cleanup(lane, owner, session, mark, DownloadFile { file, location, name: source.name, mime_type: source.mime_type }, cleanup)
     }
 
-    fn authorize_with_cleanup(&self, owner: &str, session: &str, mark: u64, opened: DownloadFile, cleanup: Option<Cleanup>) -> WsResult<Authorized> {
+    fn authorize_with_cleanup<P: ReadProof>(
+        &self,
+        lane: &P,
+        owner: &str,
+        session: &str,
+        mark: u64,
+        opened: DownloadFile,
+        cleanup: Option<Cleanup>,
+    ) -> WsResult<Authorized> {
         let _reporting = Reporting(self);
         self.sweep_downloads();
         // A staged download's record was added by [`Self::stage`] before the marks are checked: a revoked authorize leaves it to its time.
         let DownloadFile { file, location, name, mime_type } = opened;
         self.point("authorize.opened");
-        let metadata = file_version(&file)?;
+        let metadata = file_version(lane, &file)?;
         let size = metadata.size;
         if size > DOWNLOAD_MAX_BYTES {
             return Err(download("file-download:too-large", "Files larger than 256 MB cannot be downloaded."));
@@ -1002,7 +1003,7 @@ impl Transfers {
     }
 
     /// Consumes the grant (once) into one transfer.
-    pub fn begin_grant(&self, owner: &str, grant_id: &str) -> WsResult<Leased> {
+    pub fn begin_grant<P: ReadProof>(&self, lane: &P, owner: &str, grant_id: &str) -> WsResult<Leased> {
         let _reporting = Reporting(self);
         self.sweep_downloads();
         // Consuming the grant and reading the marks are one step for a revoke: it either ends the grant first or finds it consumed
@@ -1016,7 +1017,7 @@ impl Transfers {
             (grant, mark)
         };
         self.point("begin.taken");
-        verify_unchanged(&grant.file, &grant.version, &grant.location)?;
+        verify_unchanged(lane, &grant.file, &grant.version, &grant.location)?;
         self.point("begin.verify");
         // The check and the publication of the transfer are one step for a revoke.
         let gate = self.generations.lock().expect("generations");
@@ -1065,7 +1066,7 @@ impl Transfers {
     }
 
     /// The phone is done: the file must still be the version that was leased, and the transfer ends either way.
-    pub fn finish_read(&self, owner: &str, id: &str) -> WsResult<Finished> {
+    pub fn finish_read<P: ReadProof>(&self, lane: &P, owner: &str, id: &str) -> WsResult<Finished> {
         let _reporting = Reporting(self);
         self.sweep_downloads();
         let read = {
@@ -1075,7 +1076,7 @@ impl Transfers {
             }
             reads.remove(id).expect("checked")
         };
-        verify_unchanged(&read.file, &read.version, read.location.as_deref().expect("a phone's transfer has its location"))?;
+        verify_unchanged(lane, &read.file, &read.version, read.location.as_deref().expect("a phone's transfer has its location"))?;
         Ok(Finished { transfer_id: id.to_owned(), size: read.size, version: read.version.clone() })
     }
 
@@ -1114,7 +1115,7 @@ impl Transfers {
     /// Discards every upload not fed for the idle time and removes its partial file, as Node's
     /// per-upload idle timer does. Run before each upload call; a daemon with nothing calling may
     /// run it itself, since no timer here fires on its own.
-    pub fn sweep_idle(&self) {
+    pub fn sweep_idle<P: WriteProof>(&self, lane: &P) {
         let now = self.clock.now();
         let abandoned: Vec<Upload> = {
             let mut writes = self.writes.lock().expect("transfer writes");
@@ -1123,14 +1124,18 @@ impl Transfers {
             stale.into_iter().filter_map(|id| writes.remove(&id)).collect()
         };
         for upload in abandoned {
-            let _ = std::fs::remove_file(upload.temp);
+            let _ = easyhub_fsio::remove_file(lane, upload.temp);
         }
     }
 
-    fn register(&self, owner: &str, file: File, name: String, mime: &str, cleanup: Option<PathBuf>) -> WsResult<Opened> {
-        let version = file_version(&file)?;
-        let version = version_string(&version);
-        let size = file.metadata()?.len();
+    fn register<P: ReadProof>(&self, lane: &P, owner: &str, file: File, name: String, mime: &str, cleanup: Option<PathBuf>) -> WsResult<Opened> {
+        let version = version_string(&file_version(lane, &file)?);
+        let size = file.metadata(lane)?.len();
+        self.register_measured(owner, file, version, size, name, mime, cleanup)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_measured(&self, owner: &str, file: File, version: String, size: u64, name: String, mime: &str, cleanup: Option<PathBuf>) -> WsResult<Opened> {
         let mut reads = self.reads.lock().expect("transfer reads");
         if reads.len() >= MAX_OPEN_READS {
             return Err(WsError::new(Reason::Busy, "Too many downloads are open."));
@@ -1158,32 +1163,33 @@ impl Transfers {
     }
 
     /// A project file. The real path is verified from the open handle.
-    pub fn begin_project_read(&self, owner: &str, root: &Path, rel: &str) -> WsResult<Opened> {
+    pub fn begin_project_read<P: ReadProof>(&self, lane: &P, owner: &str, root: &Path, rel: &str) -> WsResult<Opened> {
         // Node's `authorizeProjectFile` (file-downloads.ts:319-340): a path `projectEntryPathIn` refuses, or a file whose real place is outside
         // the root, is one `FileDownloadError('outside-project', ...)`.
         let outside = || WsError::denied("The file is outside the conversation's project.");
-        let path = project_entry_path(root, rel).map_err(|_| outside())?;
-        let opened = open_authorized_ro(&path, root).map_err(|error| if error.reason.code() == "EASYHUB_LOCAL_ACCESS_DENIED" { outside() } else { error })?;
+        let path = project_entry_path(lane, root, rel).map_err(|_| outside())?;
+        let opened =
+            open_authorized_ro(lane, &path, root).map_err(|error| if error.reason.code() == "EASYHUB_LOCAL_ACCESS_DENIED" { outside() } else { error })?;
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.register(owner, opened.file, name, mime_type(&path), None)
+        self.register(lane, owner, opened.file, name, mime_type(&path), None)
     }
 
     /// An absolute path the connection may read (the caller's origin rules apply). The path rule is Node's `absoluteLocalPath`, which
     /// `readLocalFileAbs` (local-files.ts:44) and `describe` (selected-file-access.ts:94) run first; Node has no streamed download of
     /// a local path, so the read after it (a file, not a folder; ranges instead of a 20 MB cap) has no Node output to compare.
-    pub fn begin_local_read(&self, owner: &str, path: &str) -> WsResult<Opened> {
+    pub fn begin_local_read<P: ReadProof>(&self, lane: &P, owner: &str, path: &str) -> WsResult<Opened> {
         let absolute = absolute_local_path(path)?;
-        let file = File::open(&absolute)?;
-        if !file.metadata()?.is_file() {
+        let file = File::open(lane, &absolute)?;
+        if !file.metadata(lane)?.is_file() {
             return Err(WsError::new(Reason::NotAFile, "Only files can be downloaded."));
         }
         let name = absolute.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.register(owner, file, name, mime_type(&absolute), None)
+        self.register(lane, owner, file, name, mime_type(&absolute), None)
     }
 
     /// A file another domain produced (`TransferSource`), read like any file.
-    pub fn begin_source(&self, owner: &str, file: SourceFile) -> WsResult<Opened> {
-        self.register(owner, file.file, file.name, &file.mime_type, file.cleanup)
+    pub fn begin_source<P: ReadProof>(&self, lane: &P, owner: &str, file: SourceFile) -> WsResult<Opened> {
+        self.register(lane, owner, file.file, file.name, &file.mime_type, file.cleanup)
     }
 
     /// A folder as a zip staged in a temp file, then read like any file. Both the walk and
@@ -1197,36 +1203,39 @@ impl Transfers {
         root: &Path,
         rel: &str,
     ) -> WsResult<Opened> {
-        let probe = project_entry_path(root, rel)?;
-        let folder = crate::lanes::run_fallible(lanes.maintenance, cancel, move || {
-            let folder = canonical(&probe)?;
-            if folder.is_dir() { Ok(folder) } else { Err(WsError::new(Reason::NotAFile, "Not a folder.")) }
+        let (root_owned, rel_owned) = (root.to_path_buf(), rel.to_owned());
+        let folder = crate::lanes::run_fallible_in(lanes.maintenance, cancel, move |lane| {
+            let probe = project_entry_path(lane, &root_owned, &rel_owned)?;
+            let folder = canonical(lane, &probe)?;
+            if easyhub_fsio::is_dir(lane, &folder) { Ok(folder) } else { Err(WsError::new(Reason::NotAFile, "Not a folder.")) }
         })
         .await?;
         let scan = crate::zip::scan_folder(git, lanes, cancel, &folder, ZIP_MAX_BYTES, ZIP_MAX_FILES, None).await?;
         let temp = std::env::temp_dir().join(format!("easyhub-zip-{}.zip", new_id()));
         let (out_path, files) = (temp.clone(), scan.files);
-        let file = crate::lanes::run_fallible_in(lanes.maintenance, cancel, move |lane| {
-            let build = (|| -> WsResult<File> {
-                let mut out = File::options().read(true).write(true).create_new(true).open(&out_path)?;
+        let (file, version, size) = crate::lanes::run_fallible_in(lanes.maintenance, cancel, move |lane| {
+            let build = (|| -> WsResult<(File, String, u64)> {
+                let mut out = File::options().read(true).write(true).create_new(true).open(lane, &out_path)?;
                 crate::zip::write_archive(lane, &mut out, &files, ZIP_MAX_BYTES, &|_| {})?;
                 out.flush()?;
-                Ok(out)
+                let version = version_string(&file_version(lane, &out)?);
+                let size = out.metadata(lane)?.len();
+                Ok((out, version, size))
             })();
             build.inspect_err(|_| {
-                let _ = std::fs::remove_file(&out_path);
+                let _ = easyhub_fsio::remove_file(lane, &out_path);
             })
         })
         .await?;
         let mut name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
         name.push_str(".zip");
-        self.register(owner, file, name, "application/zip", Some(temp))
+        self.register_measured(owner, file, version, size, name, "application/zip", Some(temp))
     }
     /// `expected`: the version the phone leased (a phone's read names it; a mismatch is `changed`). A phone's transfer also ends
     /// when its file changed, and its idle time starts over with each read.
-    pub fn read_range(&self, owners: &[&str], id: &str, offset: u64, length: u64, expected: Option<&str>) -> WsResult<Range> {
+    pub fn read_range<P: ReadProof>(&self, lane: &P, owners: &[&str], id: &str, offset: u64, length: u64, expected: Option<&str>) -> WsResult<Range> {
         let _reporting = Reporting(self);
-        let (data, length, version, size) = self.read_window(owners, id, offset, length, expected)?;
+        let (data, length, version, size) = self.read_window(lane, owners, id, offset, length, expected)?;
         let range = Range { transfer_id: id.to_owned(), offset, length, eof: offset + length >= size, version, data: STANDARD.encode(&data) };
         self.point("read.checked");
         Ok(range)
@@ -1310,30 +1319,38 @@ impl Transfers {
 
     /// Up to `length` bytes of a phone's download lease from `offset`, for the media lane: the same read, checks and idle renewal as
     /// [`Self::read_range`], as bytes.
-    pub fn read_media(&self, lease: &MediaLease, offset: u64, length: u64) -> WsResult<Vec<u8>> {
+    pub fn read_media<P: ReadProof>(&self, lane: &P, lease: &MediaLease, offset: u64, length: u64) -> WsResult<Vec<u8>> {
         let _reporting = Reporting(self);
-        self.read_window(&[lease.owner.as_str()], &lease.transfer_id, offset, length, Some(&lease.version)).map(|(data, ..)| data)
+        self.read_window(lane, &[lease.owner.as_str()], &lease.transfer_id, offset, length, Some(&lease.version)).map(|(data, ..)| data)
     }
 
     /// The bytes, their count, the version and the size of one window of a transfer.
-    fn read_window(&self, owners: &[&str], id: &str, offset: u64, length: u64, expected: Option<&str>) -> WsResult<(Vec<u8>, u64, String, u64)> {
+    fn read_window<P: ReadProof>(
+        &self,
+        lane: &P,
+        owners: &[&str],
+        id: &str,
+        offset: u64,
+        length: u64,
+        expected: Option<&str>,
+    ) -> WsResult<(Vec<u8>, u64, String, u64)> {
         self.sweep_downloads();
         let (file, location, size, version) = {
             let reads = self.reads.lock().expect("transfer reads");
             // An ended lease (its deadline published by the scheduler before the sweep removed it) is terminal: it serves nothing.
             let read = reads.get(id).filter(|r| owners.contains(&r.owner.as_str()) && !r.ends.is_ended()).ok_or_else(WsError::expired)?;
-            (read.file.try_clone()?, read.location.clone(), read.size, read.version.clone())
+            (read.file.try_clone(lane)?, read.location.clone(), read.size, read.version.clone())
         };
         if expected.is_some_and(|expected| expected != version) {
             return Err(download_changed());
         }
         // A phone's transfer ends when its file changed or moved (Node's `readLease` drops the lease on `changed`).
         if let Some(location) = &location {
-            if let Err(changed) = verify_unchanged(&file, &version, location) {
+            if let Err(changed) = verify_unchanged(lane, &file, &version, location) {
                 self.reads.lock().expect("transfer reads").remove(id);
                 return Err(changed);
             }
-        } else if version_string(&file_version(&file)?) != version {
+        } else if version_string(&file_version(lane, &file)?) != version {
             return Err(WsError::changed());
         }
         if offset > size {
@@ -1345,7 +1362,7 @@ impl Transfers {
         let mut data = vec![0u8; length as usize];
         let mut filled = 0usize;
         while filled < data.len() {
-            let n = read_at(&file, &mut data[filled..], offset + filled as u64)?;
+            let n = file.read_at(lane, &mut data[filled..], offset + filled as u64)?;
             if n == 0 {
                 // The file ended before the window did (truncated after it was checked): Node's `readExact` rejects `changed`, and
                 // `readLease` drops the lease on it.
@@ -1392,17 +1409,17 @@ impl Transfers {
         ended
     }
 
-    pub fn begin_write(&self, owner: &str, root: &Path, rel: &str, size: u64) -> WsResult<String> {
-        self.sweep_idle();
-        let target = project_entry_path(root, rel)?;
-        if target.exists() {
+    pub fn begin_write<P: WriteProof>(&self, lane: &P, owner: &str, root: &Path, rel: &str, size: u64) -> WsResult<String> {
+        self.sweep_idle(lane);
+        let target = project_entry_path(lane, root, rel)?;
+        if easyhub_fsio::exists(lane, &target).unwrap_or(false) {
             return Err(WsError::new(Reason::AlreadyExists, "An entry with that name already exists in the target folder."));
         }
         let parent = target.parent().ok_or_else(|| WsError::invalid("Path is invalid."))?;
-        std::fs::create_dir_all(parent)?;
+        easyhub_fsio::create_dir_all(lane, parent)?;
         let id = new_id();
         let temp = parent.join(format!(".{id}.part"));
-        let file = File::options().write(true).create_new(true).open(&temp)?;
+        let file = File::options().write(true).create_new(true).open(lane, &temp)?;
         self.writes
             .lock()
             .expect("transfer writes")
@@ -1413,12 +1430,12 @@ impl Transfers {
 
     /// `serverUploadBegin(name, size, scope)`: an upload into the staging folder `dir`, published at
     /// commit under `name`, or `name (2).ext`... when that is taken.
-    pub fn begin_staged(&self, owner: &str, dir: &Path, name: &str, size: u64) -> WsResult<String> {
-        self.sweep_idle();
-        std::fs::create_dir_all(dir)?;
+    pub fn begin_staged<P: WriteProof>(&self, lane: &P, owner: &str, dir: &Path, name: &str, size: u64) -> WsResult<String> {
+        self.sweep_idle(lane);
+        easyhub_fsio::create_dir_all(lane, dir)?;
         let id = new_id();
         let temp = dir.join(format!(".{id}.part"));
-        let file = File::options().write(true).create_new(true).open(&temp)?;
+        let file = File::options().write(true).create_new(true).open(lane, &temp)?;
         self.writes.lock().expect("transfer writes").insert(
             id.clone(),
             Upload {
@@ -1443,8 +1460,8 @@ impl Transfers {
     /// one is acknowledged, not rewritten; one that does not start at the received bytes is out
     /// of order; one that arrives while another is being written is refused; one that would pass
     /// the declared size discards the upload. Answers the bytes received.
-    pub fn write_chunk(&self, owner: &str, id: &str, offset: Option<u64>, encoded: &str) -> WsResult<u64> {
-        self.sweep_idle();
+    pub fn write_chunk<P: WriteProof>(&self, lane: &P, owner: &str, id: &str, offset: Option<u64>, encoded: &str) -> WsResult<u64> {
+        self.sweep_idle(lane);
         let (file, bytes) = {
             let mut writes = self.writes.lock().expect("transfer writes");
             let (size, written, writing) = {
@@ -1465,12 +1482,12 @@ impl Transfers {
             }
             if written + length > size {
                 if let Some(discarded) = writes.remove(id) {
-                    let _ = std::fs::remove_file(discarded.temp);
+                    let _ = easyhub_fsio::remove_file(lane, discarded.temp);
                 }
                 return Err(WsError::new(Reason::TooLarge, "The upload is larger than it declared."));
             }
             let write = writes.get_mut(id).expect("checked above");
-            let file = write.file.try_clone()?;
+            let file = write.file.try_clone(lane)?;
             write.writing = true;
             (file, bytes)
         };
@@ -1488,14 +1505,14 @@ impl Transfers {
             }
             Err(error) => {
                 if let Some(discarded) = writes.remove(id) {
-                    let _ = std::fs::remove_file(discarded.temp);
+                    let _ = easyhub_fsio::remove_file(lane, discarded.temp);
                 }
                 Err(error.into())
             }
         }
     }
-    pub fn commit(&self, owner: &str, id: &str) -> WsResult<(u64, PathBuf)> {
-        self.sweep_idle();
+    pub fn commit<P: WriteProof>(&self, lane: &P, owner: &str, id: &str) -> WsResult<(u64, PathBuf)> {
+        self.sweep_idle(lane);
         let write = {
             let mut writes = self.writes.lock().expect("transfer writes");
             if !writes.get(id).is_some_and(|w| w.owner == owner) {
@@ -1508,30 +1525,30 @@ impl Transfers {
             if written != size {
                 return Err(WsError::invalid("Upload is incomplete."));
             }
-            file.sync_all()?;
+            file.sync_all(lane)?;
             drop(file);
             if unique {
-                return publish_unique(&temp, &target);
+                return publish_unique(lane, &temp, &target);
             }
-            if target.exists() {
+            if easyhub_fsio::exists(lane, &target).unwrap_or(false) {
                 return Err(WsError::new(Reason::AlreadyExists, "An entry with that name already exists in the target folder."));
             }
-            std::fs::rename(&temp, &target)?;
+            easyhub_fsio::rename(lane, &temp, &target)?;
             Ok(target.clone())
         })();
         // A published staged upload keeps its hard link only; the temp name always goes.
-        let _ = std::fs::remove_file(&temp);
+        let _ = easyhub_fsio::remove_file(lane, &temp);
         outcome.map(|path| (size, path))
     }
 
-    pub fn abort(&self, owner: &str, id: &str) -> bool {
-        self.sweep_idle();
+    pub fn abort<P: WriteProof>(&self, lane: &P, owner: &str, id: &str) -> bool {
+        self.sweep_idle(lane);
         let removed = {
             let mut writes = self.writes.lock().expect("transfer writes");
             if writes.get(id).is_some_and(|w| w.owner == owner) { writes.remove(id) } else { None }
         };
         if let Some(write) = removed {
-            let _ = std::fs::remove_file(write.temp);
+            let _ = easyhub_fsio::remove_file(lane, write.temp);
             return true;
         }
         self.end_read(&[owner], id)
@@ -1550,7 +1567,7 @@ impl Transfers {
             ids.into_iter().filter_map(|id| writes.remove(&id)).collect()
         };
         for write in stale {
-            let _ = std::fs::remove_file(write.temp);
+            let _ = easyhub_fsio::remove_file(&Unlaned, write.temp);
         }
         self.stop_sweeper_when_idle();
     }
@@ -1759,12 +1776,12 @@ pub(crate) fn is_absolute_path(text: &str) -> bool {
 
 /// What `openRegularFile` proves of an open file after opening it, from the handle alone: a regular file, living where it was resolved
 /// to, no larger than a download may be. A file that is none of these is closed (dropped) by the caller.
-fn prove_opened(file: &File, location: &Path) -> WsResult<()> {
-    if !file.metadata()?.is_file() {
+fn prove_opened<P: ReadProof>(lane: &P, file: &File, location: &Path) -> WsResult<()> {
+    if !file.metadata(lane)?.is_file() {
         return Err(not_local());
     }
-    verify_location(file, location)?;
-    if file.metadata()?.len() > DOWNLOAD_MAX_BYTES {
+    verify_location(lane, file, location)?;
+    if file.metadata(lane)?.len() > DOWNLOAD_MAX_BYTES {
         return Err(download("file-download:too-large", "Files larger than 256 MB cannot be downloaded."));
     }
     Ok(())
@@ -1773,13 +1790,13 @@ fn prove_opened(file: &File, location: &Path) -> WsResult<()> {
 /// Node's `verifyLocation`: `changed` unless the open file itself lives at `location`. `location` must also still open as that very file
 /// (Node's locator opens it by that path and compares the file index), which a file deleted while open no longer does: the name a
 /// handle reports (macOS `F_GETPATH`) can outlive an unlink, so it alone does not prove the file is still there.
-fn verify_location(file: &File, location: &Path) -> WsResult<()> {
-    let named = crate::ident::stat_with_version(location).map_err(|_| download_changed())?.1;
-    let held = crate::ident::file_id(file).map_err(|_| download_changed())?;
+fn verify_location<P: ReadProof>(lane: &P, file: &File, location: &Path) -> WsResult<()> {
+    let named = crate::ident::stat_with_version(lane, location).map_err(|_| download_changed())?.1;
+    let held = crate::ident::file_id(lane, file).map_err(|_| download_changed())?;
     if (named.dev, named.ino) != (held.volume, held.index) {
         return Err(download_changed());
     }
-    match crate::ident::handle_path(file) {
+    match crate::ident::handle_path(lane, file) {
         Ok(at) if comparable(&at) == comparable(location) => Ok(()),
         _ => Err(download_changed()),
     }
@@ -1787,31 +1804,30 @@ fn verify_location(file: &File, location: &Path) -> WsResult<()> {
 
 /// The open file is still the version authorized (identity, size, modification time) and still lives where it
 /// was authorized.
-fn verify_unchanged(file: &File, version: &str, location: &Path) -> WsResult<()> {
-    if version_string(&file_version(file)?) != version {
+fn verify_unchanged<P: ReadProof>(lane: &P, file: &File, version: &str, location: &Path) -> WsResult<()> {
+    if version_string(&file_version(lane, file)?) != version {
         return Err(download_changed());
     }
-    verify_location(file, location)
+    verify_location(lane, file, location)
 }
 
 /// The file opened the way Node opens it: never following a final link and never blocking on a swapped-in pipe where the platform has
 /// those flags; Windows shares the file with every other opener, as libuv does, so the user can rename or delete it during a download.
-fn open_read_only(path: &Path) -> std::io::Result<File> {
+fn open_read_only<P: ReadProof>(lane: &P, path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+        File::open_with_flags(lane, path, libc::O_NOFOLLOW | libc::O_NONBLOCK)
     }
     #[cfg(not(unix))]
     {
-        File::open(path)
+        File::open(lane, path)
     }
 }
 
 /// A regular file by its real path, never a network path, a folder or a device, and proved from the open handle
 /// to be the file at that path (an ancestor swapped for a link between resolving and opening opens another file and is `changed`).
 /// `between` is called after the path is resolved and before it is opened.
-fn open_regular(path: &Path, between: &dyn Fn(&str)) -> WsResult<(PathBuf, File)> {
+fn open_regular<P: ReadProof>(lane: &P, path: &Path, between: &dyn Fn(&str)) -> WsResult<(PathBuf, File)> {
     let missing = |error: std::io::Error| match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => download("file-download:not-found", "The file no longer exists."),
         _ => WsError::from(error),
@@ -1819,13 +1835,13 @@ fn open_regular(path: &Path, between: &dyn Fn(&str)) -> WsResult<(PathBuf, File)
     if is_network_path(&path.to_string_lossy()) {
         return Err(not_local());
     }
-    let real = canonical(path).map_err(missing)?;
-    if is_network_path(&real.to_string_lossy()) || !std::fs::metadata(&real).map_err(missing)?.is_file() {
+    let real = canonical(lane, path).map_err(missing)?;
+    if is_network_path(&real.to_string_lossy()) || !easyhub_fsio::metadata(lane, &real).map_err(missing)?.is_file() {
         return Err(not_local());
     }
     between("authorize.resolved");
-    let file = open_read_only(&real).map_err(missing)?;
-    prove_opened(&file, &real)?;
+    let file = open_read_only(lane, &real).map_err(missing)?;
+    prove_opened(lane, &file, &real)?;
     Ok((real, file))
 }
 
@@ -1836,10 +1852,10 @@ fn offered(path: &Path, real: PathBuf, file: File) -> DownloadFile {
 }
 
 /// A project file of a conversation (`authorizeProjectFile`): the relative path may not leave `root`, and neither may its real place.
-pub fn open_project_download(root: &Path, rel: &str, between: &dyn Fn(&str)) -> WsResult<DownloadFile> {
+pub fn open_project_download<P: ReadProof>(lane: &P, root: &Path, rel: &str, between: &dyn Fn(&str)) -> WsResult<DownloadFile> {
     let outside = || download("file-download:outside-project", "The file is outside the conversation's project.");
-    let lexical_path = project_entry_path(root, rel).map_err(|_| outside())?;
-    let (real, file) = open_regular(&lexical_path, between)?;
+    let lexical_path = project_entry_path(lane, root, rel).map_err(|_| outside())?;
+    let (real, file) = open_regular(lane, &lexical_path, between)?;
     if !crate::pathguard::is_within(root, &real) {
         return Err(outside());
     }
@@ -1865,14 +1881,21 @@ fn refuse_windows_name(path: &str) -> WsResult<()> {
 /// A file a conversation names (`authorizeSessionFile` / `openSessionPath`): absolute, or relative to the conversation's folder `cwd`
 /// (`resolveLinkedPath`); anywhere on this PC, but a path inside the conversation's project may not leave it through a link. `project` is
 /// the registered project's real folder and `project_given` the folder as the conversation states it.
-pub fn open_session_download(path: &str, cwd: &str, project: Option<&Path>, project_given: Option<&Path>, between: &dyn Fn(&str)) -> WsResult<DownloadFile> {
+pub fn open_session_download<P: ReadProof>(
+    lane: &P,
+    path: &str,
+    cwd: &str,
+    project: Option<&Path>,
+    project_given: Option<&Path>,
+    between: &dyn Fn(&str),
+) -> WsResult<DownloadFile> {
     if is_network_path(path) {
         return Err(not_local());
     }
     refuse_windows_name(path)?;
     let requested = requested_session_path(path, cwd)?;
     let in_project = lexically_in_project(&requested, project, project_given);
-    let (real, file) = open_regular(&requested, between)?;
+    let (real, file) = open_regular(lane, &requested, between)?;
     left_project(in_project, project, &real)?;
     Ok(offered(&requested, real, file))
 }
@@ -1909,16 +1932,16 @@ fn left_project(in_project: bool, project: Option<&Path>, real: &Path) -> WsResu
 
 /// A folder a conversation names (`authorizeFolderZip`, before the zip): absolute, or relative to its folder; it must be a folder, its
 /// real place on this PC, and inside the project it may not leave it. The real folder is what is zipped.
-pub fn phone_folder(path: &str, cwd: &str, project: Option<&Path>, project_given: Option<&Path>) -> WsResult<PathBuf> {
+pub fn phone_folder<P: ReadProof>(lane: &P, path: &str, cwd: &str, project: Option<&Path>, project_given: Option<&Path>) -> WsResult<PathBuf> {
     let missing = |error: std::io::Error| match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => download("file-download:not-found", "The file no longer exists."),
         _ => WsError::from(error),
     };
     let requested = requested_session_path(path, cwd)?;
-    if !std::fs::metadata(&requested).map_err(missing)?.is_dir() {
+    if !easyhub_fsio::metadata(lane, &requested).map_err(missing)?.is_dir() {
         return Err(download("file-download:not-a-file", "Only a folder can be downloaded as a zip."));
     }
-    let real = canonical(&requested).map_err(missing)?;
+    let real = canonical(lane, &requested).map_err(missing)?;
     if is_network_path(&real.to_string_lossy()) {
         return Err(download("file-download:not-a-file", "Only folders on this PC can be downloaded."));
     }
@@ -1974,12 +1997,12 @@ pub const STAGED_PAYLOAD: &str = "payload";
 /// mode 0700 on Unix), and its payload file created new for writing with mode 0600 (`writeFile(path, bytes, { mode: 0o600 })`). On
 /// Windows both inherit the ACL of the user's temp folder, as Node's do (its modes do not apply there). The folder is the cleanup: it
 /// goes whole. A failure removes what was made.
-pub fn staged_payload() -> std::io::Result<(PathBuf, File)> {
-    let folder = staged_folder()?;
-    match staged_file(&folder) {
+pub fn staged_payload<P: WriteProof>(lane: &P) -> std::io::Result<(PathBuf, File)> {
+    let folder = staged_folder(lane)?;
+    match staged_file(lane, &folder) {
         Ok(file) => Ok((folder, file)),
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&folder);
+            let _ = easyhub_fsio::remove_dir_all(lane, &folder);
             Err(error)
         }
     }
@@ -1987,36 +2010,36 @@ pub fn staged_payload() -> std::io::Result<(PathBuf, File)> {
 
 /// An opened attachment as `stageSessionAttachment` (session-attachments.ts) writes it: `<temp>/easyhub-attachments/<first 16 of the
 /// id>-<view name>`, written over (0600 on Unix), so it previews through the ordinary file calls.
-pub fn stage_attachment(id: &str, name: &str, bytes: &[u8]) -> WsResult<PathBuf> {
+pub fn stage_attachment<P: WriteProof>(lane: &P, id: &str, name: &str, bytes: &[u8]) -> WsResult<PathBuf> {
     let directory = std::env::temp_dir().join("easyhub-attachments");
-    std::fs::create_dir_all(&directory)?;
+    easyhub_fsio::create_dir_all(lane, &directory)?;
     let file = directory.join(format!("{}-{name}", id.get(..16).unwrap_or(id)));
     let mut options = File::options();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&file)?.write_all(bytes)?;
+    options.mode(0o600);
+    options.open(lane, &file)?.write_all(bytes)?;
     Ok(file)
 }
 
 /// The private folder of one staged download (`mkdtemp`, 0700 on Unix).
-fn staged_folder() -> std::io::Result<PathBuf> {
+fn staged_folder<P: WriteProof>(lane: &P) -> std::io::Result<PathBuf> {
     let folder = std::env::temp_dir().join(format!("easyhub-download-{}", new_id().replace('-', "")));
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut dir = std::fs::DirBuilder::new();
+    let mut dir = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    dir.create(&folder)?;
+    dir.mode(0o700);
+    dir.create(lane, &folder)?;
     Ok(folder)
 }
 
 /// The payload of a staged download's folder, created new for writing (0600 on Unix).
-fn staged_file(folder: &Path) -> std::io::Result<File> {
+fn staged_file<P: WriteProof>(lane: &P, folder: &Path) -> std::io::Result<File> {
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(folder.join(STAGED_PAYLOAD))
+    options.mode(0o600);
+    options.open(lane, folder.join(STAGED_PAYLOAD))
 }
 
 /// The zip of a phone's folder, whole in memory as Node's `zipFolder` builds it before it is staged, and the name it is offered by:
@@ -2035,14 +2058,14 @@ pub fn folder_zip<P: easyhub_fsio::ReadProof>(
 
 /// A media asset, by the file the host resolved its id to (`authorizeMediaAsset`): an absolute path, opened and proved like any file. The
 /// offered name is the entry's, and the type is the entry's own when it states one, else the real path's.
-pub fn open_media_download(entry: Option<&crate::grants::MediaEntry>, between: &dyn Fn(&str)) -> WsResult<DownloadFile> {
+pub fn open_media_download<P: ReadProof>(lane: &P, entry: Option<&crate::grants::MediaEntry>, between: &dyn Fn(&str)) -> WsResult<DownloadFile> {
     let gone = || download("file-download:not-found", "This media file is not available.");
     let entry = entry.ok_or_else(gone)?;
     if !is_absolute_path(&entry.path) {
         return Err(gone());
     }
     let path = Path::new(&entry.path);
-    let (real, file) = open_regular(path, between)?;
+    let (real, file) = open_regular(lane, path, between)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mime_type = entry.mime.as_deref().filter(|mime| !mime.is_empty()).map_or_else(|| mime_type(&real).to_owned(), str::to_owned);
     Ok(DownloadFile { file, location: real, name, mime_type })
@@ -2077,9 +2100,9 @@ fn decode_chunk(encoded: &str) -> WsResult<Vec<u8>> {
 }
 /// `serverFileReadRange(root, rel, offset, length)`: one stateless read of up to
 /// [`RANGE_MAX_BYTES`] at `offset`, as `{data, offset, size, mtimeMs}` (`data` base64).
-pub fn read_path_range(root: &Path, rel: &str, offset: u64, length: u64) -> WsResult<serde_json::Value> {
-    let file = File::open(project_entry_path(root, rel)?)?;
-    let meta = file.metadata()?;
+pub fn read_path_range<P: ReadProof>(lane: &P, root: &Path, rel: &str, offset: u64, length: u64) -> WsResult<serde_json::Value> {
+    let file = File::open(lane, project_entry_path(lane, root, rel)?)?;
+    let meta = file.metadata(lane)?;
     if !meta.is_file() {
         return Err(WsError::invalid("Not a file."));
     }
@@ -2088,7 +2111,7 @@ pub fn read_path_range(root: &Path, rel: &str, offset: u64, length: u64) -> WsRe
     let mut data = vec![0u8; wanted as usize];
     let mut filled = 0usize;
     while filled < data.len() {
-        let n = read_at(&file, &mut data[filled..], offset + filled as u64)?;
+        let n = file.read_at(lane, &mut data[filled..], offset + filled as u64)?;
         if n == 0 {
             break;
         }
@@ -2117,7 +2140,7 @@ fn upload_file_name(raw: &str) -> String {
 
 /// `name`, then `name (2).ext`, `name (3).ext`...: each candidate is reserved with a hard link, so
 /// two uploads of one name never overwrite each other.
-fn publish_unique(temp: &Path, target: &Path) -> WsResult<PathBuf> {
+fn publish_unique<P: WriteProof>(lane: &P, temp: &Path, target: &Path) -> WsResult<PathBuf> {
     let dir = target.parent().ok_or_else(|| WsError::invalid("Path is invalid."))?;
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, extension) = match Path::new(&name).extension() {
@@ -2126,7 +2149,7 @@ fn publish_unique(temp: &Path, target: &Path) -> WsResult<PathBuf> {
     };
     for attempt in 1..1000 {
         let candidate = if attempt == 1 { dir.join(&name) } else { dir.join(format!("{stem} ({attempt}){extension}")) };
-        match std::fs::hard_link(temp, &candidate) {
+        match easyhub_fsio::hard_link(lane, temp, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
@@ -2138,9 +2161,11 @@ fn publish_unique(temp: &Path, target: &Path) -> WsResult<PathBuf> {
 mod tests {
     use super::*;
 
+    const LANE: &Unlaned = &Unlaned;
+
     fn project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = canonical(dir.path()).unwrap();
+        let root = canonical(LANE, dir.path()).unwrap();
         std::fs::write(root.join("report.bin"), b"0123456789abcdef".repeat(8)).unwrap();
         (dir, root)
     }
@@ -2149,15 +2174,15 @@ mod tests {
     fn ranged_read_checks_owner_version_and_bounds() {
         let (_d, root) = project();
         let t = Transfers::default();
-        let opened = t.begin_project_read("dev-a", &root, "report.bin").unwrap();
+        let opened = t.begin_project_read(LANE, "dev-a", &root, "report.bin").unwrap();
         assert_eq!((opened.size, opened.range_max_bytes), (128, 4_194_304));
-        let range = t.read_range(&["dev-a"], &opened.transfer_id, 0, 64, None).unwrap();
+        let range = t.read_range(LANE, &["dev-a"], &opened.transfer_id, 0, 64, None).unwrap();
         assert_eq!((range.length, range.eof), (64, false));
         assert_eq!(STANDARD.decode(&range.data).unwrap(), b"0123456789abcdef".repeat(4));
-        assert_eq!(t.read_range(&["dev-b"], &opened.transfer_id, 0, 8, None).unwrap_err().reason, Reason::DownloadExpired);
-        assert_eq!(t.read_range(&["dev-a"], &opened.transfer_id, 1000, 8, None).unwrap_err().message, "offset is past the end of the file.");
+        assert_eq!(t.read_range(LANE, &["dev-b"], &opened.transfer_id, 0, 8, None).unwrap_err().reason, Reason::DownloadExpired);
+        assert_eq!(t.read_range(LANE, &["dev-a"], &opened.transfer_id, 1000, 8, None).unwrap_err().message, "offset is past the end of the file.");
         std::fs::OpenOptions::new().append(true).open(root.join("report.bin")).unwrap().write_all(b"x").unwrap();
-        assert_eq!(t.read_range(&["dev-a"], &opened.transfer_id, 0, 8, None).unwrap_err().message, "The file changed on the host.");
+        assert_eq!(t.read_range(LANE, &["dev-a"], &opened.transfer_id, 0, 8, None).unwrap_err().message, "The file changed on the host.");
         t.end_owner("dev-a");
         assert_eq!(t.open_reads(), 0);
     }
@@ -2171,19 +2196,19 @@ mod tests {
         std::fs::write(folder.join("chart.png"), b"png").unwrap();
         std::fs::write(folder.join("nested").join("sidecar"), b"x").unwrap();
         let source = |cleanup: PathBuf, file: &Path| SourceFile {
-            file: File::open(file).unwrap(),
+            file: File::open(LANE, file).unwrap(),
             name: "chart.png".into(),
             mime_type: "image/png".into(),
             cleanup: Some(cleanup),
         };
-        let opened = t.begin_source("dev", source(folder.clone(), &folder.join("chart.png"))).unwrap();
+        let opened = t.begin_source(LANE, "dev", source(folder.clone(), &folder.join("chart.png"))).unwrap();
         assert!(folder.exists(), "the folder lives while the transfer is open");
         assert!(t.end_read(&["dev"], &opened.transfer_id));
         assert!(!folder.exists(), "the whole folder goes with the transfer, open handle included");
 
         let staged = base.path().join("staged.bin");
         std::fs::write(&staged, b"abc").unwrap();
-        let opened = t.begin_source("dev", source(staged.clone(), &staged)).unwrap();
+        let opened = t.begin_source(LANE, "dev", source(staged.clone(), &staged)).unwrap();
         t.end_owner("dev");
         assert!(!staged.exists());
         assert!(base.path().exists() && opened.size == 3);
@@ -2204,24 +2229,24 @@ mod tests {
         };
         let t = Transfers::with_clock(clock.clone(), UPLOAD_IDLE);
         let dir = tempfile::tempdir().unwrap();
-        let id = t.begin_staged("o", dir.path(), "a.txt", 4).unwrap();
+        let id = t.begin_staged(LANE, "o", dir.path(), "a.txt", 4).unwrap();
         let part = dir.path().join(format!(".{id}.part"));
         // Each chunk written re-arms the idle time, as Node's `arm` does.
         advance(119_999);
-        assert_eq!(t.write_chunk("o", &id, Some(0), "aGk=").unwrap(), 2);
+        assert_eq!(t.write_chunk(LANE, "o", &id, Some(0), "aGk=").unwrap(), 2);
         advance(119_999);
         assert!(part.exists());
-        assert_eq!(t.write_chunk("o", &id, Some(2), "aGk=").unwrap(), 4);
+        assert_eq!(t.write_chunk(LANE, "o", &id, Some(2), "aGk=").unwrap(), 4);
         // Past the idle time the upload is gone and its partial file removed, without any call of its own.
         advance(120_000);
-        t.sweep_idle();
+        t.sweep_idle(LANE);
         assert!(!part.exists());
-        let gone = t.commit("o", &id).unwrap_err();
+        let gone = t.commit(LANE, "o", &id).unwrap_err();
         assert_eq!(gone.message, "The upload is gone: it was cancelled or sat idle too long.");
         // A call on another upload sweeps too: the stale one is gone before the new one starts.
-        let stale = t.begin_staged("o", dir.path(), "b.txt", 2).unwrap();
+        let stale = t.begin_staged(LANE, "o", dir.path(), "b.txt", 2).unwrap();
         advance(120_000);
-        t.begin_staged("o", dir.path(), "c.txt", 2).unwrap();
+        t.begin_staged(LANE, "o", dir.path(), "c.txt", 2).unwrap();
         assert!(!dir.path().join(format!(".{stale}.part")).exists());
     }
 
@@ -2343,26 +2368,26 @@ mod tests {
         // Nothing open: the wait has nothing to end at.
         let mut waiting = Box::pin(t.wait_idle_due(&*manual));
         assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut waiting).await.is_err());
-        let id = t.begin_staged("o", dir.path(), "a.txt", 4).unwrap();
+        let id = t.begin_staged(LANE, "o", dir.path(), "a.txt", 4).unwrap();
         let part = dir.path().join(format!(".{id}.part"));
         // Begun at 0: due at 120 000 ms, not before.
         manual.advance(119_999);
         assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut waiting).await.is_err());
         // A chunk written at 119 999 ms moves the deadline to 239 999 ms.
-        assert_eq!(t.write_chunk("o", &id, Some(0), "aGk=").unwrap(), 2);
+        assert_eq!(t.write_chunk(LANE, "o", &id, Some(0), "aGk=").unwrap(), 2);
         manual.advance(120_000 - 1);
         assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut waiting).await.is_err());
         manual.advance(1);
         waiting.await;
-        t.sweep_idle();
+        t.sweep_idle(LANE);
         assert!(!part.exists(), "the abandoned upload's partial file is removed by the timer's sweep alone");
     }
     /// A grant of `owner` on `session` for a file of `dir`, made as the service makes one.
     fn grant_of(t: &Transfers, dir: &Path, owner: &str, session: &str) -> Authorized {
         let path = dir.join("a.bin");
         std::fs::write(&path, b"0123456789abcdef").unwrap();
-        let opened = open_session_download(&path.to_string_lossy(), "", None, None, &|_| {}).unwrap();
-        t.authorize(owner, session, t.mark(owner, session), opened).unwrap()
+        let opened = open_session_download(LANE, &path.to_string_lossy(), "", None, None, &|_| {}).unwrap();
+        t.authorize(LANE, owner, session, t.mark(owner, session), opened).unwrap()
     }
 
     /// Runs `revoke` when the call under test reaches `point`.
@@ -2376,7 +2401,7 @@ mod tests {
     }
 
     fn range_of(t: &Transfers, owner: &str, leased: &Leased) -> WsResult<Range> {
-        t.read_range(&[owner], &leased.transfer_id, 0, 4, Some(&leased.version))
+        t.read_range(LANE, &[owner], &leased.transfer_id, 0, 4, Some(&leased.version))
     }
 
     /// The refusal is the one Node's phone got: its code and its sentence.
@@ -2391,30 +2416,30 @@ mod tests {
     fn the_media_id_of_a_lease_is_read_by_its_device_alone_until_it_ends() {
         let dir = tempfile::tempdir().unwrap();
         let t = Arc::new(Transfers::default());
-        let leased = t.begin_grant("device:phone-1", &grant_of(&t, dir.path(), "device:phone-1", "s1").grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "device:phone-1", &grant_of(&t, dir.path(), "device:phone-1", "s1").grant_id).unwrap();
         let media = leased.media.asset_id.clone();
         assert_ne!(media, leased.transfer_id, "the lane never names the transfer itself");
         let lease = t.media_lease("phone-1", &media).expect("the device's lease");
         assert_eq!((lease.size, lease.version.as_str()), (16, leased.version.as_str()));
-        assert_eq!(t.read_media(&lease, 4, 4).unwrap(), b"4567");
+        assert_eq!(t.read_media(LANE, &lease, 4, 4).unwrap(), b"4567");
         assert!(t.media_lease("phone-2", &media).is_none(), "another device");
         assert!(t.media_lease("phone-1", "not-a-lease").is_none());
         assert!(t.media_lease("phone-1", &leased.transfer_id).is_none(), "the transfer id is no media id");
         // An unpair ends the lease for a read in hand and for a lookup.
         t.revoke_owner("device:phone-1");
-        assert!(t.read_media(&lease, 0, 4).is_err());
+        assert!(t.read_media(LANE, &lease, 0, 4).is_err());
         assert!(t.media_lease("phone-1", &media).is_none());
         // A finished transfer ends it too.
-        let again = t.begin_grant("device:phone-2", &grant_of(&t, dir.path(), "device:phone-2", "s1").grant_id).unwrap();
+        let again = t.begin_grant(LANE, "device:phone-2", &grant_of(&t, dir.path(), "device:phone-2", "s1").grant_id).unwrap();
         assert!(t.media_lease("phone-2", &again.media.asset_id).is_some());
-        t.finish_read("device:phone-2", &again.transfer_id).unwrap();
+        t.finish_read(LANE, "device:phone-2", &again.transfer_id).unwrap();
         assert!(t.media_lease("phone-2", &again.media.asset_id).is_none());
     }
 
     #[test]
     fn rendered_export_stream_ends_with_its_conversation_and_releases_the_render() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = canonical(dir.path()).unwrap().join("easyhub-visualize-export-fixture");
+        let folder = canonical(LANE, dir.path()).unwrap().join("easyhub-visualize-export-fixture");
         std::fs::create_dir(&folder).unwrap();
         let path = folder.join("chart.pdf");
         std::fs::write(&path, b"exported chart").unwrap();
@@ -2423,15 +2448,21 @@ mod tests {
         let session = "conversation-1";
         let grant = transfers
             .authorize_source(
+                LANE,
                 owner,
                 session,
                 transfers.mark(owner, session),
-                SourceFile { file: File::open(&path).unwrap(), name: "chart.pdf".into(), mime_type: "application/pdf".into(), cleanup: Some(folder.clone()) },
+                SourceFile {
+                    file: File::open(LANE, &path).unwrap(),
+                    name: "chart.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    cleanup: Some(folder.clone()),
+                },
             )
             .unwrap();
-        let opened = transfers.begin_grant(owner, &grant.grant_id).unwrap();
+        let opened = transfers.begin_grant(LANE, owner, &grant.grant_id).unwrap();
         let lease = transfers.media_lease("phone-1", &opened.media.asset_id).unwrap();
-        assert_eq!(transfers.read_media(&lease, 0, 8).unwrap(), b"exported");
+        assert_eq!(transfers.read_media(LANE, &lease, 0, 8).unwrap(), b"exported");
 
         transfers.remove_session(session);
         assert!(lease.ended.is_cancelled());
@@ -2447,8 +2478,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = Manual::new();
         let t = Transfers::with_clock(manual.clone(), UPLOAD_IDLE);
-        let mine = t.begin_grant("device:mine", &grant_of(&t, dir.path(), "device:mine", "s1").grant_id).unwrap();
-        let theirs = t.begin_grant("device:theirs", &grant_of(&t, dir.path(), "device:theirs", "s1").grant_id).unwrap();
+        let mine = t.begin_grant(LANE, "device:mine", &grant_of(&t, dir.path(), "device:mine", "s1").grant_id).unwrap();
+        let theirs = t.begin_grant(LANE, "device:theirs", &grant_of(&t, dir.path(), "device:theirs", "s1").grant_id).unwrap();
         let (mine, theirs) = (t.media_lease("mine", &mine.media.asset_id).unwrap(), t.media_lease("theirs", &theirs.media.asset_id).unwrap());
         let mut delivered = 0;
         assert!(t.media_commit(&mine, &mut || delivered += 1));
@@ -2458,7 +2489,7 @@ mod tests {
         assert!(!t.media_commit(&mine, &mut || delivered += 1), "the commit just before did not renew the idle time");
         assert_eq!(delivered, 2, "a refused commit runs nothing");
         // An unpair of one device refuses it and leaves the other's; a finished transfer is refused too.
-        let (other, finished) = (t.begin_grant("device:theirs", &grant_of(&t, dir.path(), "device:theirs", "s1").grant_id).unwrap(), delivered);
+        let (other, finished) = (t.begin_grant(LANE, "device:theirs", &grant_of(&t, dir.path(), "device:theirs", "s1").grant_id).unwrap(), delivered);
         let other = t.media_lease("theirs", &other.media.asset_id).unwrap();
         assert!(t.media_commit(&other, &mut || delivered += 1));
         t.revoke_owner("device:theirs");
@@ -2474,7 +2505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = Manual::new();
         let t = Arc::new(Transfers::with_clock(manual.clone(), UPLOAD_IDLE));
-        let leased = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
         let lease = t.media_lease("phone", &leased.media.asset_id).unwrap();
         assert!(t.media_commit(&lease, &mut || {}));
         // The deadline comes, and the scheduler publishes the end, while the read holds its file open.
@@ -2483,11 +2514,11 @@ mod tests {
             clock.advance(LEASE_IDLE_MS as u64 + 1);
             assert_eq!(table.end_due_leases(), None, "the end was published, nothing else is scheduled");
         });
-        assert!(t.read_media(&lease, 0, 4).is_err(), "the read finishing delivers nothing of an ended lease");
+        assert!(t.read_media(LANE, &lease, 0, 4).is_err(), "the read finishing delivers nothing of an ended lease");
         t.on_point(None);
         assert!(lease.ended.is_cancelled());
         assert!(!t.media_commit(&lease, &mut || {}), "the commit refuses it: the read renewed nothing");
-        assert!(t.read_media(&lease, 0, 4).is_err(), "and a new read finds it ended");
+        assert!(t.read_media(LANE, &lease, 0, 4).is_err(), "and a new read finds it ended");
     }
 
     /// A delivery that waits for the table's lock across the lease's deadline is judged at the time it holds the lock: the time is
@@ -2497,7 +2528,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = Manual::new();
         let t = Arc::new(Transfers::with_clock(manual.clone(), UPLOAD_IDLE));
-        let leased = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
         let lease = t.media_lease("phone", &leased.media.asset_id).unwrap();
         let held = t.reads.lock().unwrap();
         let waits = t.reads_lock_waits();
@@ -2542,7 +2573,7 @@ mod tests {
 
         async fn lease(&self) -> MediaLease {
             let began = self.sleeps();
-            let leased = self.t.begin_grant("device:phone", &grant_of(&self.t, self.dir.path(), "device:phone", "s1").grant_id).unwrap();
+            let leased = self.t.begin_grant(LANE, "device:phone", &grant_of(&self.t, self.dir.path(), "device:phone", "s1").grant_id).unwrap();
             let lease = self.t.media_lease("phone", &leased.media.asset_id).unwrap();
             self.manual.asleep(began + 1).await;
             lease
@@ -2564,7 +2595,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = Manual::new();
         let t = Arc::new(Transfers::with_clock(manual.clone(), UPLOAD_IDLE));
-        let leased = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
         let lease = t.media_lease("phone", &leased.media.asset_id).unwrap();
         let mut scheduler = Box::pin(t.run_lease_ends(&*manual));
         assert!(easyhub_rt::time::timeout(std::time::Duration::ZERO, &mut scheduler).await.is_err(), "parked on the idle deadline");
@@ -2595,7 +2626,7 @@ mod tests {
         let idle = LEASE_IDLE_MS as u64;
         let lease = rig.lease().await;
         rig.manual.advance(idle - 1);
-        assert_eq!(rig.t.read_media(&lease, 0, 4).unwrap(), b"0123");
+        assert_eq!(rig.t.read_media(LANE, &lease, 0, 4).unwrap(), b"0123");
         let before = rig.sleeps();
         rig.manual.advance(1);
         rig.manual.asleep(before + 1).await;
@@ -2609,7 +2640,7 @@ mod tests {
         let idle = LEASE_IDLE_MS as u64;
         let lease = rig.lease().await;
         rig.manual.advance(idle - 1);
-        assert_eq!(rig.t.read_media(&lease, 0, 4).unwrap(), b"0123");
+        assert_eq!(rig.t.read_media(LANE, &lease, 0, 4).unwrap(), b"0123");
         let before = rig.sleeps();
         rig.manual.advance(1);
         rig.manual.asleep(before + 1).await;
@@ -2630,7 +2661,7 @@ mod tests {
         while left > step {
             rig.manual.advance(step);
             left -= step;
-            assert_eq!(rig.t.read_media(&lease, 0, 4).unwrap(), b"0123");
+            assert_eq!(rig.t.read_media(LANE, &lease, 0, 4).unwrap(), b"0123");
             rig.manual.settled(&lease.ended).await;
             assert!(!lease.ended.is_cancelled(), "alive with {left} ms to go");
         }
@@ -2643,7 +2674,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = Transfers::with_clock(Manual::new(), UPLOAD_IDLE);
         let begin = |owner: &str, session: &str| {
-            let leased = t.begin_grant(owner, &grant_of(&t, dir.path(), owner, session).grant_id).unwrap();
+            let leased = t.begin_grant(LANE, owner, &grant_of(&t, dir.path(), owner, session).grant_id).unwrap();
             (t.media_lease(owner.trim_start_matches("device:"), &leased.media.asset_id).unwrap(), leased.transfer_id)
         };
         let (by_unpair, _) = begin("device:a", "s1");
@@ -2666,33 +2697,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = Manual::new();
         let t = Transfers::with_clock(manual.clone(), UPLOAD_IDLE);
-        let leased = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
         let lease = t.media_lease("phone", &leased.media.asset_id).unwrap();
         // Reads inside the idle time renew it, so a stream that keeps reading outlives the idle time.
         for _ in 0..3 {
             manual.advance(LEASE_IDLE_MS as u64 - 1);
-            assert_eq!(t.read_media(&lease, 0, 4).unwrap(), b"0123");
+            assert_eq!(t.read_media(LANE, &lease, 0, 4).unwrap(), b"0123");
         }
         // Idle past the limit: the stream in hand reads no more.
         manual.advance(LEASE_IDLE_MS as u64);
-        assert!(t.read_media(&lease, 0, 4).is_err(), "idle");
+        assert!(t.read_media(LANE, &lease, 0, 4).is_err(), "idle");
         // However active, the transfer's own thirty minutes end it.
-        let again = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let again = t.begin_grant(LANE, "device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
         let lease = t.media_lease("phone", &again.media.asset_id).unwrap();
         let mut left = LEASE_MAX_MS as u64;
         while left > LEASE_IDLE_MS as u64 / 2 {
             manual.advance(LEASE_IDLE_MS as u64 / 2);
             left -= LEASE_IDLE_MS as u64 / 2;
-            assert!(t.read_media(&lease, 0, 4).is_ok());
+            assert!(t.read_media(LANE, &lease, 0, 4).is_ok());
         }
         manual.advance(left);
-        assert!(t.read_media(&lease, 0, 4).is_err(), "past its thirty minutes");
+        assert!(t.read_media(LANE, &lease, 0, 4).is_err(), "past its thirty minutes");
         // An unpair ends one that is still inside both.
-        let third = t.begin_grant("device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
+        let third = t.begin_grant(LANE, "device:phone", &grant_of(&t, dir.path(), "device:phone", "s1").grant_id).unwrap();
         let lease = t.media_lease("phone", &third.media.asset_id).unwrap();
-        assert!(t.read_media(&lease, 0, 4).is_ok());
+        assert!(t.read_media(LANE, &lease, 0, 4).is_ok());
         t.revoke_owner("device:phone");
-        assert!(t.read_media(&lease, 0, 4).is_err(), "unpaired");
+        assert!(t.read_media(LANE, &lease, 0, 4).is_err(), "unpaired");
     }
 
     /// Whether `path` is open anywhere in this process: Windows refuses an open that shares with nobody while any handle is open; elsewhere
@@ -2714,7 +2745,7 @@ mod tests {
     #[test]
     fn a_staged_download_is_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt;
-        let (folder, file) = staged_payload().unwrap();
+        let (folder, file) = staged_payload(LANE).unwrap();
         drop(file);
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let (dir, payload) = (mode(&folder), mode(&folder.join(STAGED_PAYLOAD)));
@@ -2792,12 +2823,12 @@ mod tests {
     fn path_outside_is_refused_and_upload_commits_by_rename() {
         let (_d, root) = project();
         let t = Transfers::default();
-        let id = t.begin_write("o", &root, "in/up.txt", 5).unwrap();
-        t.write_chunk("o", &id, Some(0), "aGU=").unwrap();
+        let id = t.begin_write(LANE, "o", &root, "in/up.txt", 5).unwrap();
+        t.write_chunk(LANE, "o", &id, Some(0), "aGU=").unwrap();
         // The last chunk again is acknowledged, not rewritten.
-        assert_eq!(t.write_chunk("o", &id, Some(0), "eHg=").unwrap(), 2);
-        t.write_chunk("o", &id, Some(2), "bGxv").unwrap();
-        assert_eq!(t.commit("o", &id).unwrap().0, 5);
+        assert_eq!(t.write_chunk(LANE, "o", &id, Some(0), "eHg=").unwrap(), 2);
+        t.write_chunk(LANE, "o", &id, Some(2), "bGxv").unwrap();
+        assert_eq!(t.commit(LANE, "o", &id).unwrap().0, 5);
         assert_eq!(std::fs::read(root.join("in/up.txt")).unwrap(), b"hello");
     }
 
@@ -2813,24 +2844,24 @@ mod tests {
         let gone = "The upload is gone: it was cancelled or sat idle too long.";
         let (_d, root) = project();
         let t = Transfers::default();
-        let id = t.begin_write("o", &root, "up.txt", 4).unwrap();
-        let small = t.begin_write("o", &root, "small.txt", 2).unwrap();
-        same(t.write_chunk("o", &id, Some(0), "aGk="), Ok(2));
-        same(t.write_chunk("o", &id, Some(0), "aGk="), Ok(2));
-        same(t.write_chunk("o", &id, Some(3), "aGk="), Err("The upload chunk is out of order."));
-        same(t.write_chunk("o", &id, Some(2), "!!"), Err("chunk data is invalid."));
-        same(t.write_chunk("o", &id, Some(2), ""), Err("chunk data is invalid."));
-        same(t.write_chunk("o", &id, Some(5), "aGk="), Err("offset is invalid."));
-        same(t.write_chunk("o", &id, None, "aGk="), Err("offset is invalid."));
-        same(t.write_chunk("o", "nope", Some(0), "aGk="), Err(gone));
+        let id = t.begin_write(LANE, "o", &root, "up.txt", 4).unwrap();
+        let small = t.begin_write(LANE, "o", &root, "small.txt", 2).unwrap();
+        same(t.write_chunk(LANE, "o", &id, Some(0), "aGk="), Ok(2));
+        same(t.write_chunk(LANE, "o", &id, Some(0), "aGk="), Ok(2));
+        same(t.write_chunk(LANE, "o", &id, Some(3), "aGk="), Err("The upload chunk is out of order."));
+        same(t.write_chunk(LANE, "o", &id, Some(2), "!!"), Err("chunk data is invalid."));
+        same(t.write_chunk(LANE, "o", &id, Some(2), ""), Err("chunk data is invalid."));
+        same(t.write_chunk(LANE, "o", &id, Some(5), "aGk="), Err("offset is invalid."));
+        same(t.write_chunk(LANE, "o", &id, None, "aGk="), Err("offset is invalid."));
+        same(t.write_chunk(LANE, "o", "nope", Some(0), "aGk="), Err(gone));
         // Two chunks at one offset at once: the second meets the first mid-write.
         t.writes.lock().unwrap().get_mut(&id).unwrap().writing = true;
-        same(t.write_chunk("o", &id, Some(2), "aGk="), Err("The upload is already writing a chunk."));
+        same(t.write_chunk(LANE, "o", &id, Some(2), "aGk="), Err("The upload is already writing a chunk."));
         t.writes.lock().unwrap().get_mut(&id).unwrap().writing = false;
-        same(t.write_chunk("o", &id, Some(2), "aGk="), Ok(4));
-        same(t.write_chunk("o", &id, Some(2), "aGk="), Ok(4));
-        same(t.write_chunk("o", &small, Some(0), "YWJj"), Err("The upload is larger than it declared."));
-        same(t.write_chunk("o", &small, Some(0), "YWI="), Err(gone));
+        same(t.write_chunk(LANE, "o", &id, Some(2), "aGk="), Ok(4));
+        same(t.write_chunk(LANE, "o", &id, Some(2), "aGk="), Ok(4));
+        same(t.write_chunk(LANE, "o", &small, Some(0), "YWJj"), Err("The upload is larger than it declared."));
+        same(t.write_chunk(LANE, "o", &small, Some(0), "YWI="), Err(gone));
     }
     const EXPIRED: (&str, &str) = ("file-download:expired", "This download is no longer available.");
     const CHANGED: (&str, &str) = ("file-download:changed", "The file changed on the host.");
@@ -2881,7 +2912,7 @@ mod tests {
         let t = Arc::new(Transfers::default());
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         at(&t, "begin.taken", |t| t.revoke_owner("dev"));
-        assert_refused_as(t.begin_grant("dev", &grant.grant_id).unwrap_err(), &frame_of_held("unpair during begin"));
+        assert_refused_as(t.begin_grant(LANE, "dev", &grant.grant_id).unwrap_err(), &frame_of_held("unpair during begin"));
         assert_eq!(t.held_downloads(), open_in("unpair during begin", 0));
     }
     /// The second window: the file check is done and the transfer is about to be published.
@@ -2891,7 +2922,7 @@ mod tests {
         let t = Arc::new(Transfers::default());
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         at(&t, "begin.verify", |t| t.revoke_owner("dev"));
-        assert_refused_as(t.begin_grant("dev", &grant.grant_id).unwrap_err(), &frame_of_held("unpair during begin"));
+        assert_refused_as(t.begin_grant(LANE, "dev", &grant.grant_id).unwrap_err(), &frame_of_held("unpair during begin"));
         assert_eq!(t.held_downloads(), open_in("unpair during begin", 0));
     }
     /// A revoke the moment the transfer is published reaches it: publishing and the check are one step for a revoke. Node's next range
@@ -2902,7 +2933,7 @@ mod tests {
         let t = Arc::new(Transfers::default());
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         at(&t, "begin.published", |t| t.revoke_owner("dev"));
-        let leased = t.begin_grant("dev", &grant.grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "dev", &grant.grant_id).unwrap();
         assert_refused_as(range_of(&t, "dev", &leased).unwrap_err(), &frame_of_call("unpair during a read", 2));
         assert_eq!(t.held_downloads(), open_in("unpair during a read", 0));
     }
@@ -2913,7 +2944,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = Arc::new(Transfers::default());
         let grant = grant_of(&t, dir.path(), "dev", "s1");
-        let leased = t.begin_grant("dev", &grant.grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "dev", &grant.grant_id).unwrap();
         at(&t, "read.read", |t| t.revoke_owner("dev"));
         assert_refused_as(range_of(&t, "dev", &leased).unwrap_err(), &frame_of_held("unpair during a read"));
         assert_eq!(t.held_downloads(), open_in("unpair during a read", 0));
@@ -2922,8 +2953,8 @@ mod tests {
             at(&t, point, |t| t.revoke_owner("dev"));
             let path = dir.path().join("a.bin");
             let mark = t.mark("dev", "s1");
-            let refused = match open_session_download(&path.to_string_lossy(), "", None, None, &|reached| t.point(reached)) {
-                Ok(opened) => t.authorize("dev", "s1", mark, opened).unwrap_err(),
+            let refused = match open_session_download(LANE, &path.to_string_lossy(), "", None, None, &|reached| t.point(reached)) {
+                Ok(opened) => t.authorize(LANE, "dev", "s1", mark, opened).unwrap_err(),
                 Err(refused) => refused,
             };
             // The revoke came after the open for `authorize.opened`, and before the grant is published for both (`changed`).
@@ -2933,7 +2964,7 @@ mod tests {
         }
         // Another device is untouched.
         let other = grant_of(&t, dir.path(), "other", "s1");
-        let kept = t.begin_grant("other", &other.grant_id).unwrap();
+        let kept = t.begin_grant(LANE, "other", &other.grant_id).unwrap();
         t.revoke_owner("dev");
         assert!(range_of(&t, "other", &kept).is_ok());
     }
@@ -2943,24 +2974,24 @@ mod tests {
         let t = Arc::new(Transfers::default());
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         at(&t, "begin.taken", |t| t.remove_session("s1"));
-        assert_refused_as(t.begin_grant("dev", &grant.grant_id).unwrap_err(), &frame_of_held("session deleted during begin"));
+        assert_refused_as(t.begin_grant(LANE, "dev", &grant.grant_id).unwrap_err(), &frame_of_held("session deleted during begin"));
         let grant = grant_of(&t, dir.path(), "dev", "s3");
         at(&t, "begin.verify", |t| t.remove_session("s3"));
-        assert_refused_as(t.begin_grant("dev", &grant.grant_id).unwrap_err(), &frame_of_held("session deleted during begin"));
+        assert_refused_as(t.begin_grant(LANE, "dev", &grant.grant_id).unwrap_err(), &frame_of_held("session deleted during begin"));
         t.on_point(None);
         assert_eq!(t.held_downloads(), open_in("session deleted during begin", 0));
         let unbegun = grant_of(&t, dir.path(), "dev", "s4");
         let kept = grant_of(&t, dir.path(), "dev", "s2");
-        let live = t.begin_grant("dev", &kept.grant_id).unwrap();
+        let live = t.begin_grant(LANE, "dev", &kept.grant_id).unwrap();
         assert_eq!(t.held_downloads(), open_in("session deleted before begin", 0));
         t.remove_session("s4");
         assert_eq!(t.held_downloads(), open_in("session deleted before begin", 1));
-        assert_refused_as(t.begin_grant("dev", &unbegun.grant_id).unwrap_err(), &frame_of_call("session deleted before begin", 2));
+        assert_refused_as(t.begin_grant(LANE, "dev", &unbegun.grant_id).unwrap_err(), &frame_of_call("session deleted before begin", 2));
         assert!(range_of(&t, "dev", &live).is_ok(), "the other conversation's transfer lives");
         at(&t, "authorize.opened", |t| t.remove_session("s2"));
-        let opened = open_session_download(&dir.path().join("a.bin").to_string_lossy(), "", None, None, &|_| {}).unwrap();
+        let opened = open_session_download(LANE, &dir.path().join("a.bin").to_string_lossy(), "", None, None, &|_| {}).unwrap();
         let mark = t.mark("dev", "s2");
-        assert_refused_as(t.authorize("dev", "s2", mark, opened).unwrap_err(), &frame_of_held("session deleted during authorize"));
+        assert_refused_as(t.authorize(LANE, "dev", "s2", mark, opened).unwrap_err(), &frame_of_held("session deleted during authorize"));
         t.on_point(None);
         assert_refused_as(range_of(&t, "dev", &live).unwrap_err(), &frame_of_call("session deleted between ranges", 3));
         assert_eq!(t.held_downloads(), open_in("session deleted between ranges", 0));
@@ -2983,7 +3014,7 @@ mod tests {
     #[test]
     fn an_ancestor_swapped_for_a_link_between_resolving_and_opening_is_refused_and_leaves_no_handle() {
         let dir = tempfile::tempdir().unwrap();
-        let base = canonical(dir.path()).unwrap();
+        let base = canonical(LANE, dir.path()).unwrap();
         let (project, outside) = (base.join("project"), base.join("outside"));
         std::fs::create_dir_all(project.join("sub")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -2997,14 +3028,14 @@ mod tests {
                 link_folder(&outside, &project.join("sub"));
             }
         };
-        let refused = open_project_download(&project, "sub/a.bin", &swap).err().expect("the swapped open is refused");
+        let refused = open_project_download(LANE, &project, "sub/a.bin", &swap).err().expect("the swapped open is refused");
         assert_refused_as(refused, &frame_of_held("ancestor swapped between resolving and opening"));
         #[cfg(windows)]
         assert!(!held_open(&outside.join("a.bin")), "the handle of the swapped open is closed");
         #[cfg(target_os = "linux")]
         assert_eq!(descriptors(), before, "the handle of the swapped open is closed");
         // The link now stays: a new authorize of the same path is refused as a path that leaves the project.
-        let again = open_project_download(&project, "sub/a.bin", &|_| {}).err().unwrap();
+        let again = open_project_download(LANE, &project, "sub/a.bin", &|_| {}).err().unwrap();
         assert_refused_as(again, &frame_of_call("ancestor swapped between resolving and opening", 0));
     }
     /// The daemon's clock places the wall clock on the runtime's: between two reads the real time moved apart, the wall and real
@@ -3046,10 +3077,10 @@ mod tests {
         let t = Arc::new(Transfers::with_clock(Arc::new(HeldWall { wall, real: Instant::now() }), UPLOAD_IDLE));
         let first = grant_of(&t, dir.path(), "dev", "s1");
         tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
-        t.begin_grant("dev", &first.grant_id).expect("one millisecond before the limit");
+        t.begin_grant(LANE, "dev", &first.grant_id).expect("one millisecond before the limit");
         let second = grant_of(&t, dir.path(), "dev", "s1");
         tokio::time::advance(std::time::Duration::from_millis(60_000)).await;
-        assert_refused_as(t.begin_grant("dev", &second.grant_id).unwrap_err(), &frame_of_call("grant expiry", 3));
+        assert_refused_as(t.begin_grant(LANE, "dev", &second.grant_id).unwrap_err(), &frame_of_call("grant expiry", 3));
     }
     #[test]
     fn a_conversation_listed_again_takes_new_downloads_and_keeps_the_old_ones_ended() {
@@ -3059,11 +3090,11 @@ mod tests {
         let stale = t.mark("dev", "s1");
         t.remove_session("s1");
         t.relisted(&["s1"]);
-        assert_refused_as(t.begin_grant("dev", &before.grant_id).unwrap_err(), &frame_of_call("session deleted before begin", 2));
-        let opened = open_session_download(&dir.path().join("a.bin").to_string_lossy(), "", None, None, &|_| {}).unwrap();
-        assert_refused_as(t.authorize("dev", "s1", stale, opened).unwrap_err(), &frame_of_held("unpair during authorize"));
+        assert_refused_as(t.begin_grant(LANE, "dev", &before.grant_id).unwrap_err(), &frame_of_call("session deleted before begin", 2));
+        let opened = open_session_download(LANE, &dir.path().join("a.bin").to_string_lossy(), "", None, None, &|_| {}).unwrap();
+        assert_refused_as(t.authorize(LANE, "dev", "s1", stale, opened).unwrap_err(), &frame_of_held("unpair during authorize"));
         let fresh = grant_of(&t, dir.path(), "dev", "s1");
-        assert!(t.begin_grant("dev", &fresh.grant_id).is_ok(), "a fresh authorize of the listed conversation is a transfer");
+        assert!(t.begin_grant(LANE, "dev", &fresh.grant_id).is_ok(), "a fresh authorize of the listed conversation is a transfer");
     }
     /// A relay close drops the per-conversation bookkeeping as Node's next service starts without it, and still ends what was marked
     /// before: the removed mark and the counts are gone, and a mark taken before the close is `expired` (`revoke all`), never accepted.
@@ -3081,9 +3112,12 @@ mod tests {
         }
         assert_eq!(t.removed_marks.load(std::sync::atomic::Ordering::SeqCst), 0);
         std::fs::write(dir.path().join("a.bin"), b"0123").unwrap();
-        let opened = open_session_download(&dir.path().join("a.bin").to_string_lossy(), "", None, None, &|_| {}).unwrap();
-        assert_refused_as(t.authorize("dev", "s2", stale, opened).unwrap_err(), &frame_of_held("unpair during authorize"));
-        assert!(t.begin_grant("dev", &grant_of(&t, dir.path(), "dev", "s1").grant_id).is_ok(), "a conversation removed before the close is no longer marked");
+        let opened = open_session_download(LANE, &dir.path().join("a.bin").to_string_lossy(), "", None, None, &|_| {}).unwrap();
+        assert_refused_as(t.authorize(LANE, "dev", "s2", stale, opened).unwrap_err(), &frame_of_held("unpair during authorize"));
+        assert!(
+            t.begin_grant(LANE, "dev", &grant_of(&t, dir.path(), "dev", "s1").grant_id).is_ok(),
+            "a conversation removed before the close is no longer marked"
+        );
     }
     /// A range held at the file when the relay closes (every download revoked) answers what Node's phone
     /// got, the file is let go (nothing holds it: an exclusive open succeeds on Windows, where a held handle refuses one) and can be removed,
@@ -3094,7 +3128,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = Arc::new(Transfers::default());
         let grant = grant_of(&t, dir.path(), "dev", "s1");
-        let leased = t.begin_grant("dev", &grant.grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "dev", &grant.grant_id).unwrap();
         let closing = t.clone();
         t.on_point(Some(Arc::new(move |reached: &str| {
             if reached == "read.read" {
@@ -3124,13 +3158,13 @@ mod tests {
         let rename = |from: &str, to: &str| std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         rename("a.bin", "moved.bin");
-        assert_refused_as(t.begin_grant("dev", &grant.grant_id).unwrap_err(), &moved(1));
+        assert_refused_as(t.begin_grant(LANE, "dev", &grant.grant_id).unwrap_err(), &moved(1));
         assert_eq!(t.held_downloads(), open_in("file moved", 0));
         rename("moved.bin", "a.bin");
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         rename("a.bin", "moved.bin");
         rename("moved.bin", "a.bin");
-        let leased = t.begin_grant("dev", &grant.grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "dev", &grant.grant_id).unwrap();
         assert_eq!((moved(3)["ok"].clone(), moved(4)["ok"].clone()), (true.into(), true.into()));
         assert!(range_of(&t, "dev", &leased).is_ok());
         rename("a.bin", "moved.bin");
@@ -3139,16 +3173,16 @@ mod tests {
         assert_refused_as(range_of(&t, "dev", &leased).unwrap_err(), &moved(6));
         rename("moved.bin", "a.bin");
         let grant = grant_of(&t, dir.path(), "dev", "s1");
-        let leased = t.begin_grant("dev", &grant.grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "dev", &grant.grant_id).unwrap();
         rename("a.bin", "moved.bin");
-        assert_refused_as(t.finish_read("dev", &leased.transfer_id).unwrap_err(), &moved(9));
+        assert_refused_as(t.finish_read(LANE, "dev", &leased.transfer_id).unwrap_err(), &moved(9));
         assert_eq!(t.held_downloads(), open_in("file moved", 2));
         rename("moved.bin", "a.bin");
         let grant = grant_of(&t, dir.path(), "dev", "s1");
         std::fs::remove_file(dir.path().join("a.bin")).unwrap();
-        assert_refused_as(t.begin_grant("dev", &grant.grant_id).unwrap_err(), &moved(11));
+        assert_refused_as(t.begin_grant(LANE, "dev", &grant.grant_id).unwrap_err(), &moved(11));
         let grant = grant_of(&t, dir.path(), "dev", "s1");
-        let leased = t.begin_grant("dev", &grant.grant_id).unwrap();
+        let leased = t.begin_grant(LANE, "dev", &grant.grant_id).unwrap();
         std::fs::remove_file(dir.path().join("a.bin")).unwrap();
         assert_refused_as(range_of(&t, "dev", &leased).unwrap_err(), &moved(14));
         assert_eq!(t.held_downloads(), open_in("file moved", 3));
@@ -3156,7 +3190,7 @@ mod tests {
     #[test]
     fn a_project_path_beyond_the_project_is_refused_as_outside_the_project() {
         let (_d, root) = project();
-        let refused = Transfers::default().begin_project_read("o", &root, "../x").err().unwrap();
+        let refused = Transfers::default().begin_project_read(LANE, "o", &root, "../x").err().unwrap();
         assert_eq!(refused.reason, Reason::PermissionDenied);
         assert_eq!(refused.message, "The file is outside the conversation's project.");
     }
