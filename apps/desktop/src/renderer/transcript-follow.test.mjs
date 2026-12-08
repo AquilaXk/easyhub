@@ -1092,6 +1092,13 @@ async function tailHarness(sessionKey) {
       state.native = top;
       return React.act(async () => state.hook.handleScroll());
     },
+    /** Leave follow and move off the tail in the same task, matching production callers so rAF cannot re-arm at bottom. */
+    pauseAt: (top) =>
+      React.act(async () => {
+        state.hook.pause();
+        state.native = top;
+        state.hook.handleScroll();
+      }),
     /** The page changes under the reader: a node lands in the transcript. */
     mutate: () =>
       React.act(async () => {
@@ -2138,8 +2145,7 @@ test('a thumb dragged down to the bottom takes follow back when let go, not whil
   const harness = await tailHarness('thumb-into-band');
   const { state } = harness;
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     state.now += 1_000;
     await harness.pressBar();
     state.now += 50;
@@ -2166,8 +2172,7 @@ test('a selection autoscroll released over the composer ends its press there: sc
   const composer = document.createElement('div');
   document.body.appendChild(composer);
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     state.now += 1_000;
     await harness.pointerDown(row);
     await harness.act(async () => state.hook.handleSelectionAutoScroll(8));
@@ -2216,8 +2221,7 @@ test('holding thumb at the bottom while streaming appends height before pointer 
   const harness = await tailHarness('thumb-held-during-stream');
   const { state } = harness;
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     state.now += 1_000;
     await harness.pressBar();
     state.now += 50;
@@ -2239,8 +2243,7 @@ test('reversing a held drag after streaming growth does not snap back to bottom 
   const harness = await tailHarness('thumb-reverse-after-growth');
   const { state } = harness;
   try {
-    await harness.act(async () => state.hook.pause());
-    await harness.scroll(1400);
+    await harness.pauseAt(1400);
     await harness.frame();
     state.now += 1_000;
     await harness.pressBar();
