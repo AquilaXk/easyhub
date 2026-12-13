@@ -1,17 +1,5 @@
-import React, {
-  memo,
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type Dispatch,
-  type FormEvent,
-  type MutableRefObject,
-  type ReactNode,
-  type SetStateAction,
-} from 'react';
+import type React from 'react';
+import { type FormEvent, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   DesktopAbortOptions,
   DesktopModelSelection,
@@ -19,250 +7,76 @@ import type {
   DesktopSubmitOptions,
   SessionSnapshot,
 } from '../shared/contract';
-import { effortAutoField } from './route-auto-effort';
-import { t } from './i18n';
-import { useConversationReleaseHold } from './conversation-release';
-import { hasSendablePromptContent, shouldStopComposerGeneration } from './renderer-logic.mjs';
-import type { CommandSurface as CommandSurfaceName, SettingsSection } from './slash-commands';
-import { touchPrimaryPointer } from './surface-input-focus';
-// @ts-expect-error The shared TUI module is plain ESM and has no declaration file.
-import { shouldFoldPastedText } from '../../../../src/tui/paste-text-policy.mjs';
-
-// Project-context pill, attachment budget and prompt history live in
-// composer-support.tsx.
+import { useAgentRoute } from './acp-agent-status';
+import { backfillAgentChatRoute } from './agent-chat-route';
+import { BtwCard, useBtwCard } from './BtwCard';
+import { ComposerBanners } from './ComposerBanners';
 import {
-  ATTACHMENT_ACCEPT,
-  COMPOSER_PLACEHOLDERS,
-  pastedTextFields,
-  type ComposerAttachment,
-} from './composer-support';
+  ComposerFooter,
+  type ComposerModelControlProps,
+  ComposerModelControls,
+  ComposerModelLine,
+} from './ComposerFooter';
 import { ComposerPastedTextDialog } from './ComposerPastedTextDialog';
-import type { PendingPromptItem } from './conversation-prompt-items';
-import type { RouteSessionChoice } from './route-editor-panes';
-import { SteerContext } from './steer-actions';
 import {
-  composerAttachmentsCarryOver,
-  composerDraftAfterScopeChange,
-  composerScopeOpensFreshDraft,
+  handleComposerPaste,
+  sampleKeystrokePaint,
+  switchComposerIdentity,
+  useComposerSteerHandoff,
+  useHeldSessionLanding,
+  usePersistDraftOnHide,
+} from './composer/helpers';
+import { ComposerInputRow, ComposerPalettes } from './composer/palettes-and-input';
+import { attachmentContextNotice } from './composer-attachments';
+import { useOneLineOverflow } from './composer-card-layout';
+import {
   dropComposerDraft,
   noteComposerContent,
-  persistComposerDrafts,
   stashComposerAttachments,
   stashComposerDraft,
   stashComposerTags,
   stashedComposerDraft,
-  takeDraftPromotion,
   takeStashedComposerAttachments,
 } from './composer-draft';
-import { useComposerDictation, withTranscript } from './use-composer-dictation';
+import { draftAskingMore, roomAskCandidates, roomAskTargets, useComposerRoomMembers } from './composer-room-ask';
+import { shouldRemoveSelectedSkill, useComposerSkill } from './composer-skill';
+import { disabledMentionedSkills, useComposerSkillHighlight, useSkillCatalog } from './composer-skill-mentions';
+import { createSlashExecutor } from './composer-slash-executor';
+import { ATTACHMENT_ACCEPT, COMPOSER_PLACEHOLDERS } from './composer-support';
+import { AttachmentChips, composerPlaceholder, DictationOverlay } from './composer-surfaces';
+import type { PendingPromptItem } from './conversation-prompt-items';
+import { useConversationReleaseHold } from './conversation-release';
+import { t } from './i18n';
+import { useMobileRemoteSurface } from './mobile-surface';
+import { readCachedModelCatalog } from './model-catalog-cache';
+import { modelOffersUltrafast } from './model-route-utils';
+import { useNativeImagePaste } from './native-image-paste';
+import { useNextMessageSuggestion } from './next-message-suggestion';
+import { useRemoteSendBlocked } from './RemoteConnectionBanner';
+import { ReplyQuoteBlocks } from './ReplyQuoteBlocks';
+import { hasSendablePromptContent, shouldStopComposerGeneration } from './renderer-logic.mjs';
+import { onSideChatRequest, useReplyQuotes } from './reply-quotes';
+import { effortAutoField } from './route-auto-effort';
+import type { RouteSessionChoice } from './route-editor-panes';
+import type { CommandSurface as CommandSurfaceName, SettingsSection } from './slash-commands';
+import { useSurfaceActive } from './surface-activity';
+import { touchPrimaryPointer } from './surface-input-focus';
 import { useComposerAttachments } from './use-composer-attachments';
 import { useComposerCapability } from './use-composer-capability';
+import { useComposerDictation, withTranscript } from './use-composer-dictation';
 import { useComposerExternalDraft } from './use-composer-external-draft';
-import { useComposerPromptRestore } from './use-composer-prompt-restore';
-import { type SubmittedDraft, useComposerSubmission } from './use-composer-submission';
-import { useComposerKeyboard } from './use-composer-keyboard';
 import { useComposerFocus } from './use-composer-focus';
-import { restoreDraftHandoff } from './composer-attachment-restore';
-import { useRemoteSendBlocked } from './RemoteConnectionBanner';
 import { useComposerHistory } from './use-composer-history';
-import { type ComposerImeNewline, useComposerIme } from './use-composer-ime';
+import { useComposerIme } from './use-composer-ime';
+import { useComposerKeyboard } from './use-composer-keyboard';
 import { useComposerMessageSelector } from './use-composer-message-selector';
 import { useComposerNotice } from './use-composer-notice';
 import { useComposerPalettes } from './use-composer-palettes';
-import { createSlashExecutor } from './composer-slash-executor';
-import { attachmentContextNotice } from './composer-attachments';
-import { backfillAgentChatRoute } from './agent-chat-route';
-import { BtwCard, useBtwCard } from './BtwCard';
-import { useNextMessageSuggestion } from './next-message-suggestion';
-import { readCachedModelCatalog } from './model-catalog-cache';
-import { useAgentRoute } from './acp-agent-status';
-import { modelOffersUltrafast } from './model-route-utils';
-import {
-  AttachmentChips,
-  DictationOverlay,
-  MentionPalette,
-  MessageSelectorPalette,
-  SkillMentionPalette,
-  SlashPalette,
-  composerPlaceholder,
-} from './composer-surfaces';
-import { disabledMentionedSkills, useComposerSkillHighlight, useSkillCatalog } from './composer-skill-mentions';
-import { ComposerBanners } from './ComposerBanners';
-import {
-  type ComposerModelControlProps,
-  ComposerFooter,
-  ComposerModelControls,
-  ComposerModelLine,
-} from './ComposerFooter';
-import { useMobileRemoteSurface } from './mobile-surface';
-import { useOneLineOverflow } from './composer-card-layout';
-import { useSurfaceActive } from './surface-activity';
-import { useNativeImagePaste } from './native-image-paste';
-import { CapabilityIcon } from './CapabilityIcon';
-import { shouldRemoveSelectedSkill, skillTitle, useComposerSkill } from './composer-skill';
-import { VisualizeFeedbackCards } from './VisualizeFeedbackCards';
-import {
-  RoomAskChip,
-  RoomAskPalette,
-  RoomMentionChip,
-  draftAskingMore,
-  roomAskCandidates,
-  roomAskTargets,
-  useComposerRoomMembers,
-} from './composer-room-ask';
+import { useComposerPromptRestore } from './use-composer-prompt-restore';
 import { useComposerRoomTags } from './use-composer-room-tags';
+import { type SubmittedDraft, useComposerSubmission } from './use-composer-submission';
+import { VisualizeFeedbackCards } from './VisualizeFeedbackCards';
 import { useVisualizeFeedback, visualizeFeedbackPending } from './visualize-feedback-store';
-import { ReplyQuoteBlocks } from './ReplyQuoteBlocks';
-import { onSideChatRequest, useReplyQuotes } from './reply-quotes';
-
-// Perf diagnostics (EASYHUB_DESKTOP_PERF=1): keystroke→paint latency, logged
-// only when a frame is actually slow.
-function sampleKeystrokePaint(pending: MutableRefObject<boolean>) {
-  if (!window.easyhubDesktop?.perfLog || pending.current) return;
-  pending.current = true;
-  const inputAt = performance.now();
-  window.requestAnimationFrame(() =>
-    window.requestAnimationFrame(() => {
-      pending.current = false;
-      const ms = performance.now() - inputAt;
-      if (ms >= 25) window.easyhubDesktop?.perfLog?.(`composer-keystroke paint=${ms.toFixed(0)}ms`);
-    })
-  );
-}
-
-function pastedFiles(clipboard: DataTransfer): File[] {
-  const itemFiles = Array.from(clipboard.items || [])
-    .filter((item) => item.kind === 'file')
-    .map((item) => item.getAsFile())
-    .filter((file): file is File => Boolean(file));
-  return itemFiles.length ? itemFiles : Array.from(clipboard.files);
-}
-
-type ComposerAttachmentsApi = ReturnType<typeof useComposerAttachments>;
-
-/** Rich copies (Word, Excel, browsers) carry a rendered image beside their text, so files attach only when the clipboard holds no plain text. */
-function handleComposerPaste(
-  event: React.ClipboardEvent<HTMLTextAreaElement>,
-  {
-    attachFiles,
-    attachmentSequence,
-    insertAttachment,
-  }: {
-    attachFiles: ComposerAttachmentsApi['attachFiles'];
-    attachmentSequence: ComposerAttachmentsApi['attachmentSequence'];
-    insertAttachment: ComposerAttachmentsApi['insertAttachment'];
-  }
-) {
-  const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
-  const files = text.trim() ? [] : pastedFiles(event.clipboardData);
-  if (files.length) {
-    event.preventDefault();
-    void attachFiles(files);
-    return;
-  }
-  if (!shouldFoldPastedText(text)) return;
-  const id = attachmentSequence.current++;
-  const inserted = insertAttachment({
-    id,
-    ...pastedTextFields(id, text),
-    kind: 'text',
-    mimeType: 'text/plain',
-    source: 'paste',
-    chipOnly: true,
-  });
-  if (inserted) event.preventDefault();
-}
-
-/** Identity-scope transition: park the text of the pane being left, then open
- *  the incoming one with what it parked, or, when the draft left became this
- *  session, with the text it holds. Every transient surface (palettes,
- *  selector, notice, drag) resets with it. Returns whether the draft left
- *  became the incoming session. */
-function switchComposerIdentity({
-  identityScope,
-  previousScope,
-  textarea,
-  draftRef,
-  composingRef,
-  suppressImeLineBreakRef,
-  imeNewlineRef,
-  historyNavigation,
-  attachmentsRef,
-  resetAttachments,
-  replaceAttachments,
-  palettes,
-  selector,
-  setDraft,
-  clearNotice,
-  setComposerFocused,
-  setDraggingFiles,
-}: {
-  identityScope: string;
-  previousScope: string;
-  textarea: { current: HTMLTextAreaElement | null };
-  draftRef: { current: string };
-  composingRef: { current: boolean };
-  suppressImeLineBreakRef: { current: boolean };
-  imeNewlineRef: { current: ComposerImeNewline };
-  historyNavigation: { current: { index: number; seed: string } };
-  attachmentsRef: { current: ComposerAttachment[] };
-  resetAttachments(): void;
-  replaceAttachments(attachments: ComposerAttachment[]): void;
-  palettes: { reset(): void; invalidateSearch(): void };
-  selector: { reset(): void };
-  setDraft: Dispatch<SetStateAction<string>>;
-  clearNotice(): void;
-  setComposerFocused(focused: boolean): void;
-  setDraggingFiles(dragging: boolean): void;
-}): boolean {
-  // Park the text the user typed in the tab being left, so returning to
-  // that tab hands it back instead of opening empty. A draft that became
-  // this session is never shown again: nothing is parked under it.
-  const promotingDraft = takeDraftPromotion(previousScope, identityScope);
-  const leavingElement = textarea.current;
-  if (promotingDraft) {
-    dropComposerDraft(previousScope);
-  } else {
-    stashComposerDraft(
-      previousScope,
-      document.activeElement === leavingElement && leavingElement ? leavingElement.value : draftRef.current
-    );
-  }
-  const typingElement = textarea.current;
-  const typingLive = document.activeElement === typingElement;
-  // A fresh New Task pane is the exception: it ALWAYS opens clean.
-  const freshDraft = composerScopeOpensFreshDraft(identityScope);
-  const parkedAttachments = takeStashedComposerAttachments(identityScope);
-  if (composerAttachmentsCarryOver({ freshDraft, promotingDraft, parkedCount: parkedAttachments.length })) {
-    stashComposerAttachments(previousScope, []);
-  } else {
-    stashComposerAttachments(previousScope, attachmentsRef.current);
-    resetAttachments();
-    replaceAttachments(parkedAttachments);
-  }
-  composingRef.current = false;
-  suppressImeLineBreakRef.current = false;
-  imeNewlineRef.current = { pending: null, done: false };
-  palettes.invalidateSearch();
-  setDraft((current) => {
-    const next = composerDraftAfterScopeChange({
-      currentDraft: current,
-      liveDomDraft: typingElement?.value ?? current,
-      typingLive,
-      stashedDraft: stashedComposerDraft(identityScope),
-      sameConversation: promotingDraft,
-    });
-    draftRef.current = next;
-    return next;
-  });
-  clearNotice();
-  setComposerFocused(false);
-  palettes.reset();
-  setDraggingFiles(false);
-  selector.reset();
-  historyNavigation.current = { index: -1, seed: '' };
-  return promotingDraft;
-}
 
 export type ComposerProps = {
   /** Opens a staged attachment in the editor pane (the transcript's file opener). */
@@ -353,110 +167,6 @@ export type ComposerProps = {
    *  member who answers. */
   agentMode?: boolean;
 };
-
-// The document listener can survive many composer renders. Keep its
-// lexical environment separate from submit and the rest of the pane.
-function usePersistDraftOnHide(
-  identityScope: string,
-  textarea: React.RefObject<HTMLTextAreaElement | null>,
-  draftRef: React.RefObject<string>
-) {
-  useEffect(() => {
-    const save = (event: Event): void => {
-      if (event.type === 'visibilitychange' && document.visibilityState !== 'hidden') return;
-      const element = textarea.current;
-      stashComposerDraft(
-        identityScope,
-        document.activeElement === element && element ? element.value : draftRef.current
-      );
-      persistComposerDrafts();
-    };
-    document.addEventListener('visibilitychange', save);
-    window.addEventListener('pagehide', save);
-    return () => {
-      document.removeEventListener('visibilitychange', save);
-      window.removeEventListener('pagehide', save);
-    };
-  }, [identityScope, textarea, draftRef]);
-}
-
-/** A message taken back from the transcript (✕ on an unread bubble, an
- *  answer that did not go out) returns to this editor. While `held`, the
- *  transcript is the outgoing session's and this editor is not its own: none is lent. */
-function useComposerSteerHandoff({
-  held,
-  activeIdentityScope,
-  recoveryScopeRef,
-  draftRef,
-  attachmentsRef,
-  replaceAttachments,
-  restoredAttachments,
-  mergeRestoredAttachments,
-  setDraft,
-  historyNavigation,
-  textarea,
-  showNotice,
-  keepSubmissionId,
-}: {
-  held: boolean;
-  activeIdentityScope: { current: string };
-  recoveryScopeRef: { current: string };
-  draftRef: { current: string };
-  attachmentsRef: ComposerAttachmentsApi['attachmentsRef'];
-  replaceAttachments: ComposerAttachmentsApi['replaceAttachments'];
-  restoredAttachments: ComposerAttachmentsApi['restoredAttachments'];
-  mergeRestoredAttachments: ComposerAttachmentsApi['mergeRestoredAttachments'];
-  setDraft: Dispatch<SetStateAction<string>>;
-  historyNavigation: { current: { index: number; seed: string } };
-  textarea: { current: HTMLTextAreaElement | null };
-  showNotice: (notice: string) => void;
-  keepSubmissionId: (submissionId: string) => void;
-}) {
-  const steer = useContext(SteerContext);
-  useEffect(() => {
-    if (!steer || held) return undefined;
-    const handoff: typeof steer.draft.current = {
-      scope: () => activeIdentityScope.current,
-      recoveryScope: () => recoveryScopeRef.current,
-      restore(value, { ifEmpty = false, replace = false, notice, submissionId } = {}) {
-        const holdsNothing = !draftRef.current.trim() && attachmentsRef.current.length === 0;
-        if (
-          !restoreDraftHandoff(
-            { draftRef, attachmentsRef, replaceAttachments, restoredAttachments, mergeRestoredAttachments, setDraft },
-            value,
-            { ifEmpty, replace }
-          )
-        )
-          return false;
-        // Only a draft that is that message alone resends it; one joined to typed text is a new message.
-        if (submissionId && (holdsNothing || replace)) keepSubmissionId(submissionId);
-        historyNavigation.current = { index: -1, seed: '' };
-        if (notice) showNotice(notice);
-        window.setTimeout(() => textarea.current?.focus(), 0);
-        return true;
-      },
-    };
-    steer.draft.current = handoff;
-    return () => {
-      if (steer.draft.current === handoff) steer.draft.current = null;
-    };
-  }, [
-    steer,
-    held,
-    activeIdentityScope,
-    recoveryScopeRef,
-    draftRef,
-    attachmentsRef,
-    replaceAttachments,
-    restoredAttachments,
-    mergeRestoredAttachments,
-    setDraft,
-    showNotice,
-    historyNavigation,
-    textarea,
-    keepSubmissionId,
-  ]);
-}
 
 export const Composer = memo(function Composer(props: ComposerProps) {
   const {
@@ -609,7 +319,10 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   // the error toast when a failure arrives with it.
   useEffect(() => {
     if (!attachmentError && !attachmentInfo) return;
-    showComposerNotice([attachmentError, attachmentInfo].filter(Boolean).join('\n'), attachmentError ? 'error' : 'info');
+    showComposerNotice(
+      [attachmentError, attachmentInfo].filter(Boolean).join('\n'),
+      attachmentError ? 'error' : 'info'
+    );
     setAttachmentError('');
     setAttachmentInfo('');
   }, [attachmentError, attachmentInfo, setAttachmentError, setAttachmentInfo, showComposerNotice]);
@@ -941,54 +654,21 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     showNotice: showComposerNotice,
     keepSubmissionId,
   });
-  // What is started before the session's lane lands (a send, a goal) waits for the landing and then runs with that
-  // session's own state; it is dropped when the composer leaves the session first or its lane cannot be read.
-  const heldRef = useRef(held);
-  heldRef.current = held;
-  const laneUnavailableRef = useRef(laneUnavailable);
-  laneUnavailableRef.current = laneUnavailable;
-  const landings = useRef<Array<{ scope: string; settle(landed: boolean): void }>>([]);
-  const afterLanding = useCallback((): Promise<boolean> => {
-    if (!heldRef.current) return Promise.resolve(true);
-    if (laneUnavailableRef.current) return Promise.resolve(false);
-    return new Promise((settle) => landings.current.push({ scope: activeIdentityScope.current, settle }));
-  }, []);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: identityScope settles what waits for a session the composer left; the body reads it through the ref
-  useEffect(() => {
-    const scope = activeIdentityScope.current;
-    const waiting = held && !laneUnavailable;
-    const settled = landings.current.filter((entry) => !waiting || entry.scope !== scope);
-    if (!settled.length) return;
-    landings.current = landings.current.filter((entry) => !settled.includes(entry));
-    for (const entry of settled) entry.settle(!held && entry.scope === scope);
-  }, [held, laneUnavailable, identityScope]);
-  const sendNowRef = useRef(sendNow);
-  sendNowRef.current = sendNow;
-  // The send waiting for the landing is for the draft as it was: an edit or clear drops it.
-  const waitingSend = useRef<{ draft: string; attachments: ComposerAttachment[] } | null>(null);
-  const send = useCallback(
-    async (slash = '', source: Parameters<typeof sendNow>[1] = 'form-submit', submitted?: SubmittedDraft) => {
-      if (sendBlockedRef.current) {
-        submitted?.settle(false);
-        return;
-      }
-      if (!heldRef.current) return sendNow(slash, source, submitted);
-      // Words not in the editor yet wait there, where an edit drops the send.
-      submitted?.settle(false);
-      const waiting = { draft: submitted?.draft ?? draftRef.current, attachments: attachmentsRef.current };
-      waitingSend.current = waiting;
-      if (!(await afterLanding()) || waitingSend.current !== waiting) return;
-      waitingSend.current = null;
-      // The link dropped while the lane landed: the words stay in the editor.
-      if (sendBlockedRef.current) return;
-      return sendNowRef.current(slash, source);
-    },
-    [sendNow, afterLanding, attachmentsRef]
-  );
-  useEffect(() => {
-    const waiting = waitingSend.current;
-    if (waiting && (waiting.draft !== draft || waiting.attachments !== attachments)) waitingSend.current = null;
-  }, [draft, attachments]);
+  const goalDisabled = turnBusy || commandBusy || submitting || sendBlocked;
+  const { send, startGoal } = useHeldSessionLanding({
+    held,
+    laneUnavailable,
+    identityScope,
+    activeIdentityScope,
+    draft,
+    draftRef,
+    attachments,
+    attachmentsRef,
+    sendBlockedRef,
+    sendNow,
+    goalDisabled,
+    executeSlash,
+  });
   // Pins and picks queued from the session's visualize panel make a message
   // sendable on their own.
   // Passages quoted from a reply do the same.
@@ -1104,28 +784,6 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     const target = event.target as HTMLElement;
     if (!target.closest('button, input, textarea, [role="listbox"]')) textarea.current?.focus();
   };
-  const goalDisabled = turnBusy || commandBusy || submitting || sendBlocked;
-  const goalDisabledRef = useRef(goalDisabled);
-  goalDisabledRef.current = goalDisabled;
-  const executeSlashRef = useRef(executeSlash);
-  executeSlashRef.current = executeSlash;
-  // A goal started before the lane lands starts once it has, if the session's own state still takes one. One goal at
-  // most waits: a later start replaces it, and the replaced start answers with the outcome of the one that replaced it.
-  const waitingGoal = useRef<{ replacedBy?: Promise<boolean> } | null>(null);
-  const startGoal = useCallback(
-    (command: string): Promise<boolean> => {
-      const slot: { replacedBy?: Promise<boolean> } = {};
-      const start = afterLanding().then((landed) => {
-        if (slot.replacedBy) return slot.replacedBy;
-        if (waitingGoal.current === slot) waitingGoal.current = null;
-        return landed && !goalDisabledRef.current && executeSlashRef.current(command);
-      });
-      if (waitingGoal.current) waitingGoal.current.replacedBy = start;
-      waitingGoal.current = slot;
-      return start;
-    },
-    [afterLanding]
-  );
   const surfaceActive = useSurfaceActive();
   useNativeImagePaste(surfaceActive, attachFiles);
   const phone = useMobileRemoteSurface() && !roomMembers;
@@ -1176,67 +834,23 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         aria-busy={transitioning}
         onMouseDown={focusTextareaFromForm}
       >
-        {selector.open && (
-          <MessageSelectorPalette
-            anchor={paletteAnchor}
-            panel={selector.palette}
-            messages={selector.messages}
-            index={selector.index}
-            setIndex={selector.setIndex}
-            onSelect={(id) => void selector.rewindToMessage(id)}
-          />
-        )}
-        {slash.open && (
-          <SlashPalette
-            anchor={paletteAnchor}
-            panel={slash.palette}
-            commands={slash.commands}
-            index={slash.index}
-            setIndex={slash.setIndex}
-            onSelect={(usage) => {
-              // /btw needs a question (and /ask a member): complete the command instead of sending it bare.
-              if (usage !== '/btw' && usage !== '/ask') return void send(usage);
-              draftRef.current = `${usage} `;
-              setDraft(`${usage} `);
-              textarea.current?.focus();
-            }}
-          />
-        )}
-        {askCandidates.length > 0 && !slash.open && (
-          <RoomAskPalette anchor={paletteAnchor} members={askCandidates} onSelect={askMember} />
-        )}
-        {tags.candidates.length > 0 && (
-          <RoomAskPalette
-            anchor={paletteAnchor}
-            members={tags.candidates}
-            selected={tags.selected}
-            onSelect={tags.pick}
-          />
-        )}
-        {mention.open && (
-          <MentionPalette
-            anchor={paletteAnchor}
-            panel={mention.palette}
-            items={mention.items}
-            loading={mention.loading}
-            index={mention.index}
-            setIndex={mention.setIndex}
-            onSelect={selectMention}
-          />
-        )}
-        {skillMention.open && (
-          <SkillMentionPalette
-            anchor={paletteAnchor}
-            panel={skillMention.palette}
-            results={skillMention.results}
-            available={skillMention.available}
-            query={skillMention.match?.query || ''}
-            index={skillMention.index}
-            setIndex={skillMention.setIndex}
-            onSelect={selectSkillMention}
-            onOpenSkillSettings={() => onOpenSettings('skills')}
-          />
-        )}
+        <ComposerPalettes
+          anchor={paletteAnchor}
+          selector={selector}
+          slash={slash}
+          mention={mention}
+          skillMention={skillMention}
+          askCandidates={askCandidates}
+          tags={tags}
+          draftRef={draftRef}
+          setDraft={setDraft}
+          textarea={textarea}
+          onSendSlash={(usage) => void send(usage)}
+          onAskMember={askMember}
+          onSelectMention={selectMention}
+          onSelectSkillMention={selectSkillMention}
+          onOpenSettings={onOpenSettings}
+        />
         {attachments.length > 0 && (
           <AttachmentChips
             attachments={attachments}
@@ -1265,59 +879,34 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onCancel={() => dictation.cancelDictation()}
           />
         )}
-        <div className="composer-input-row">
-          {askTargets.length > 0 && <RoomAskChip members={askTargets} />}
-          {tags.members.map((member) => (
-            <RoomMentionChip key={member.id} member={member} onRemove={() => tags.remove(member.id)} />
-          ))}
-          {skillSelection.name && (
-            <span className="composer-selected-skill">
-              <button type="button" onClick={() => textarea.current?.focus()} title={skillSelection.name}>
-                <CapabilityIcon name={skillSelection.name} />
-                <span>{skillTitle(skillSelection.name)}</span>
-              </button>
-            </span>
-          )}
-          <div className="composer-text-field">
-            {skillHighlight.layer}
-            {/* Autosize is CSS-native (field-sizing: content). Resetting the height and reading scrollHeight in a
-                layout effect forced two whole-document synchronous reflows per keystroke on long transcripts. */}
-            {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: the textarea drives the slash/mention popup and reports whether it is open */}
-            <textarea
-              ref={textarea}
-              className={skillHighlight.active ? 'has-skill-mentions' : undefined}
-              value={draft}
-              onChange={onTextareaChange}
-              onFocus={() => setComposerFocused(true)}
-              onBlur={onTextareaBlur}
-              onPointerDown={() => {
-                escapeClearAtRef.current = 0;
-              }}
-              onSelect={(event) => setCaretOffset(event.currentTarget.selectionStart)}
-              onKeyDown={onTextareaKeyDown}
-              onPaste={onTextareaPaste}
-              rows={1}
-              placeholder={suggestion.text || placeholder}
-              disabled={transitioning}
-              aria-controls={palettes.paletteId}
-              aria-expanded={slash.open || mention.open || skillMention.open}
-              aria-activedescendant={palettes.activeDescendant}
-              aria-label={t('Write a message')}
-            />
-            {suggestion.text && (
-              <button
-                type="button"
-                className="composer-suggestion-accept"
-                aria-label={t('Use suggestion')}
-                onClick={() => {
-                  if (acceptSuggestion()) textarea.current?.focus();
-                }}
-              >
-                {phone ? t('Use') : 'Tab'}
-              </button>
-            )}
-          </div>
-        </div>
+        <ComposerInputRow
+          askTargets={askTargets}
+          tags={tags}
+          selectedSkillName={skillSelection.name}
+          skillHighlightLayer={skillHighlight.layer}
+          skillHighlightActive={skillHighlight.active}
+          textarea={textarea}
+          draft={draft}
+          onTextareaChange={onTextareaChange}
+          onFocus={() => setComposerFocused(true)}
+          onBlur={onTextareaBlur}
+          onPointerDown={() => {
+            escapeClearAtRef.current = 0;
+          }}
+          onSelect={(event) => setCaretOffset(event.currentTarget.selectionStart)}
+          onKeyDown={onTextareaKeyDown}
+          onPaste={onTextareaPaste}
+          placeholder={placeholder}
+          suggestionText={suggestion.text}
+          onAcceptSuggestion={() => {
+            if (acceptSuggestion()) textarea.current?.focus();
+          }}
+          phone={phone}
+          transitioning={transitioning}
+          paletteId={palettes.paletteId}
+          paletteOpen={slash.open || mention.open || skillMention.open}
+          activeDescendant={palettes.activeDescendant}
+        />
         <ComposerFooter
           attachAccept={ATTACHMENT_ACCEPT}
           fileInput={fileInput}
@@ -1371,4 +960,4 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   );
 });
 
-export { WorkflowSelect, OrchestrationModeSelect } from './model-controls';
+export { OrchestrationModeSelect, WorkflowSelect } from './model-controls';
