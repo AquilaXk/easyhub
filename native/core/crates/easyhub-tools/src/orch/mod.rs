@@ -9,6 +9,7 @@ pub mod explore;
 pub mod office;
 pub mod office_writes;
 pub mod ports;
+pub mod ranking;
 pub mod receipts;
 pub mod register;
 pub mod schema;

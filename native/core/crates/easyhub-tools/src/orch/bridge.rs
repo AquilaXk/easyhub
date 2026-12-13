@@ -434,18 +434,16 @@ fn select_targets(
     }
     let mut remaining = SEARCH_MAX_MATCHES;
     let keywords = std::mem::take(&mut missing);
+    let searchable: Vec<(usize, &ToolDoc)> =
+        available.iter().enumerate().filter(|(_, t)| !catalog.is_eager(thread, &t.name) && !is_meta_tool(&t.name) && block(&t.name).is_none()).collect();
     for keyword in keywords {
-        let needle = keyword.to_lowercase();
-        let tools: Vec<MatchTool> = available
-            .iter()
-            .filter(|t| {
-                !catalog.is_eager(thread, &t.name)
-                    && !is_meta_tool(&t.name)
-                    && format!("{} {}", t.name, t.description).to_lowercase().contains(&needle)
-                    && block(&t.name).is_none()
+        let ranked_indexes = super::ranking::rank_tools(&searchable, &keyword, remaining);
+        let tools: Vec<MatchTool> = ranked_indexes
+            .into_iter()
+            .map(|idx| {
+                let t = &available[idx];
+                MatchTool { name: t.name.clone(), description: t.description.js_trim().chars().take(SEARCH_DESCRIPTION_CHARS).collect() }
             })
-            .take(remaining)
-            .map(|t| MatchTool { name: t.name.clone(), description: t.description.js_trim().chars().take(SEARCH_DESCRIPTION_CHARS).collect() })
             .collect();
         if tools.is_empty() {
             missing.push(keyword);
