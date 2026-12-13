@@ -9,12 +9,19 @@
 
 use std::time::{Duration, Instant};
 
-use super::keypress::{KeyFlags, Scanner, decode_key};
+use super::keypress::{KeyEventType, KeyFlags, Scanner, decode_key};
+use super::kitty;
 use super::mouse::{self, MouseReport, WheelDirection};
 use super::termio::{PASTE_END, PASTE_START, TokenKind, Tokenizer};
 
 /// How long a partial escape sequence waits for its continuation before it is delivered as typed.
 pub const PENDING_ESCAPE_FLUSH: Duration = Duration::from_millis(20);
+// WHY: bounds unterminated OSC/DCS/APC terminal response payloads against memory/stall DoS when
+// excluded from the 20 ms pending-escape flush timer.
+pub const MAX_PENDING_RESPONSE_UNITS: usize = 4096;
+// WHY: short window in which a plain text duplicate emitted right after an unmodified Kitty CSI u
+// printable keypress is suppressed without swallowing genuine later typing.
+const KITTY_PRINTABLE_DEDUP_WINDOW: Duration = Duration::from_millis(50);
 
 /// One thing the terminal said.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +100,8 @@ pub struct Decoder {
     in_paste: bool,
     paste_buffer: String,
     deadline: Option<Instant>,
+    /// Unmodified Kitty printable codepoint awaiting suppression of an immediate plain-text duplicate.
+    pending_kitty_printable: Option<(u32, Instant)>,
 }
 
 impl Default for Decoder {
@@ -103,7 +112,14 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Self {
-        Self { utf8: Utf8Carry::default(), tokenizer: Tokenizer::new(true), in_paste: false, paste_buffer: String::new(), deadline: None }
+        Self {
+            utf8: Utf8Carry::default(),
+            tokenizer: Tokenizer::new(true),
+            in_paste: false,
+            paste_buffer: String::new(),
+            deadline: None,
+            pending_kitty_printable: None,
+        }
     }
 
     /// Decode one read of the terminal's input. `now` is the time of the read; a pending-escape flush that fell due before
@@ -118,8 +134,14 @@ impl Decoder {
         let had_pending_escape = self.has_pending_escape();
         let bare_escape_chunk = !had_pending_escape && text == "\x1b";
         let units: Vec<u16> = text.encode_utf16().collect();
-        let parsed = self.parse(Some(&units));
+        let parsed = self.parse(Some(&units), now);
         dispatch_all(parsed, &mut out);
+        // Fail-closed bound on unterminated delayed terminal responses (OSC/DCS/APC DoS protection).
+        if !self.in_paste && is_delayed_response_header(self.tokenizer.buffer()) && self.tokenizer.buffer().len() > MAX_PENDING_RESPONSE_UNITS {
+            self.tokenizer.reset();
+            self.deadline = None;
+            return out;
+        }
         if bare_escape_chunk && self.has_pending_escape() {
             out.extend(self.flush_pending_escape());
         }
@@ -145,13 +167,18 @@ impl Decoder {
         self.deadline
     }
 
-    /// Whether a bare ESC or a partial escape sequence is buffered. Not while a paste is open, and not while the paste
-    /// start marker (or its penultimate prefix) is being assembled: those complete on their own and must never flush as
-    /// literal input. Any other partial escape (`ESC [`, `ESC [ 2`, ...) arms the lone-ESC flush so it cannot buffer
-    /// indefinitely.
+    /// Whether a bare ESC or a partial escape sequence is buffered. Not while a paste is open, not while the paste
+    /// start marker (or its penultimate prefix) is being assembled, and not while a recognized delayed terminal
+    /// response (`OSC 10/11/4`, `DCS >|`, `APC _G`) is within [`MAX_PENDING_RESPONSE_UNITS`]: those complete on
+    /// their own and must never flush early (which would misparse a trailing BEL `\x07` as `Ctrl+G`). Any other
+    /// partial escape (`ESC [`, `ESC [ 2`, ...) arms the lone-ESC flush so it cannot buffer indefinitely.
     pub fn has_pending_escape(&self) -> bool {
         let pending = self.tokenizer.buffer();
-        !self.in_paste && pending.first() == Some(&0x1b) && !starts_with_ascii(pending, PASTE_START) && !equals_ascii(pending, "\x1b[200")
+        !self.in_paste
+            && pending.first() == Some(&0x1b)
+            && !starts_with_ascii(pending, PASTE_START)
+            && !equals_ascii(pending, "\x1b[200")
+            && !(is_delayed_response_header(pending) && pending.len() <= MAX_PENDING_RESPONSE_UNITS)
     }
 
     /// Force the buffered incomplete sequence out as keys (typically a lone Escape).
@@ -159,7 +186,7 @@ impl Decoder {
         if self.in_paste || self.tokenizer.buffer().first() != Some(&0x1b) {
             return Vec::new();
         }
-        let parsed = self.parse(None);
+        let parsed = self.parse(None, Instant::now());
         let mut out = Vec::new();
         dispatch_all(parsed, &mut out);
         self.deadline = None;
@@ -172,25 +199,28 @@ impl Decoder {
         self.in_paste = false;
         self.paste_buffer.clear();
         self.deadline = None;
+        self.pending_kitty_printable = None;
     }
 
     /// Run a chunk (or, with `None`, a flush) through the tokenizer and turn the tokens into events.
-    fn parse(&mut self, input: Option<&[u16]>) -> Vec<Parsed> {
+    fn parse(&mut self, input: Option<&[u16]>, now: Instant) -> Vec<Parsed> {
         let tokens = match input {
             Some(units) => self.tokenizer.feed(units),
             None => self.tokenizer.flush(),
         };
         let mut events = Vec::new();
         for token in tokens {
-            let value = String::from_utf16_lossy(&token.value);
+            let mut value = String::from_utf16_lossy(&token.value);
             let is_text = token.kind == TokenKind::Text;
             if !is_text && value == PASTE_START {
+                self.pending_kitty_printable = None;
                 self.in_paste = true;
                 self.paste_buffer.clear();
                 continue;
             }
             if !is_text && value == PASTE_END {
                 // An empty paste still emits an event so callers can react to it.
+                self.pending_kitty_printable = None;
                 self.in_paste = false;
                 events.push(Parsed::Paste(std::mem::take(&mut self.paste_buffer)));
                 continue;
@@ -200,12 +230,28 @@ impl Decoder {
                 continue;
             }
             if !is_text {
-                events.push(parsed_for_sequence(value));
+                let parsed = parsed_for_sequence(value);
+                self.pending_kitty_printable = match &parsed {
+                    Parsed::Key { sequence, wheel: None } => unmodified_kitty_printable_codepoint(sequence).map(|cp| (cp, now)),
+                    _ => None,
+                };
+                events.push(parsed);
                 continue;
             }
             if let Some(orphan) = parsed_for_orphan_tail(&value) {
+                self.pending_kitty_printable = None;
                 events.push(orphan);
                 continue;
+            }
+            if let Some((expected_cp, at)) = self.pending_kitty_printable.take()
+                && now.saturating_duration_since(at) <= KITTY_PRINTABLE_DEDUP_WINDOW
+                && let Some(ch) = char::from_u32(expected_cp)
+                && let Some(rest) = value.strip_prefix(ch)
+            {
+                value = rest.to_owned();
+                if value.is_empty() {
+                    continue;
+                }
             }
             events.extend(split_editing_bytes(&value).into_iter().map(as_key));
         }
@@ -216,6 +262,38 @@ impl Decoder {
         }
         events
     }
+}
+
+/// Recognized OSC/DCS/APC terminal query response prefixes that may arrive split across reads
+/// slower than [`PENDING_ESCAPE_FLUSH`] (`OSC 10/11/4`, `DCS >|`, `APC _G`).
+fn is_delayed_response_header(pending: &[u16]) -> bool {
+    starts_with_ascii(pending, "\x1b]10;")
+        || equals_ascii(pending, "\x1b]10")
+        || starts_with_ascii(pending, "\x1b]11;")
+        || equals_ascii(pending, "\x1b]11")
+        || starts_with_ascii(pending, "\x1b]4;")
+        || equals_ascii(pending, "\x1b]4")
+        || starts_with_ascii(pending, "\x1bP>|")
+        || equals_ascii(pending, "\x1bP>")
+        || starts_with_ascii(pending, "\x1b_G")
+}
+
+/// Returns the Unicode scalar codepoint when `sequence` is an unmodified Kitty CSI u printable
+/// keypress (Press/Repeat, no Ctrl/Alt/Meta/Shift/Super/Hyper, single printable scalar >= 0x20).
+fn unmodified_kitty_printable_codepoint(sequence: &str) -> Option<u32> {
+    let key = kitty::parse_kitty_keypress(sequence)?;
+    if !key.is_kitty || !key.is_printable || key.ctrl || key.meta || key.shift || key.sup || key.hyper || matches!(key.event_type, Some(KeyEventType::Release))
+    {
+        return None;
+    }
+    let text = key.text.as_deref()?;
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let cp = u32::from(ch);
+    (cp >= 0x20 && cp != 0x7f).then_some(cp)
 }
 
 fn equals_ascii(units: &[u16], ascii: &str) -> bool {
@@ -344,6 +422,9 @@ fn is_terminal_response(s: &str) -> bool {
         return false;
     }
     if let Some(rest) = s.strip_prefix("\x1bP>|") {
+        return ends_with_string_terminator(rest);
+    }
+    if let Some(rest) = s.strip_prefix("\x1b_G") {
         return ends_with_string_terminator(rest);
     }
     false
@@ -567,8 +648,71 @@ mod tests {
         ] {
             assert!(is_terminal_response(reply), "{reply:?}");
         }
-        for key in ["\x1b[1;2c", "\x1b[?1;2", "\x1b[?25$y", "\x1b[97u", "\x1b]x;\x07", "\x1b]11;abc", "\x1bP>|x", "\x1b[1;1R"] {
+        for key in ["\x1b[1;2c", "\x1b[?1;2", "\x1b[?25$y", "\x1b[97u", "\x1b]x;\x07", "\x1b]11;abc", "\x1bP>|x", "\x1b_Gi=1;OK", "\x1b[1;1R"] {
             assert!(!is_terminal_response(key), "{key:?}");
         }
+        assert!(is_terminal_response("\x1b_Gi=1;OK\x1b\\"));
+        assert!(is_terminal_response("\x1b_Gi=1;OK\x07"));
+    }
+
+    #[test]
+    fn delayed_osc_dcs_apc_responses_do_not_flush_at_20ms_or_misparse_bel_as_ctrl_g() {
+        for (head, tail) in [
+            (&b"\x1b]10;rgb:ffff/"[..], &b"ffff/ffff\x07"[..]),
+            (&b"\x1b]11;rgb:0000/"[..], &b"0000/0000\x07"[..]),
+            (&b"\x1b]4;1;rgb:aa/"[..], &b"bb/cc\x1b\\"[..]),
+            (&b"\x1bP>|Wez"[..], &b"Term 2026\x1b\\"[..]),
+            (&b"\x1b_Gi=42;"[..], &b"OK\x1b\\"[..]),
+        ] {
+            let mut d = Decoder::new();
+            let t = Instant::now();
+            assert!(d.feed(head, t).is_empty(), "head must stay buffered");
+            assert!(d.next_deadline().is_none(), "recognized response header must not arm 20ms flush timer");
+            assert!(d.flush_due(t + Duration::from_millis(100)).is_empty(), "must not flush after 20ms");
+            let events = d.feed(tail, t + Duration::from_millis(100));
+            assert!(events.is_empty(), "delayed response tail (including BEL) must be dropped cleanly, got {events:?}");
+        }
+    }
+
+    #[test]
+    fn unterminated_delayed_response_exceeding_max_bound_fails_closed() {
+        let mut d = Decoder::new();
+        let t = Instant::now();
+        let mut oversized = b"\x1b]11;".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', MAX_PENDING_RESPONSE_UNITS + 16));
+        assert!(d.feed(&oversized, t).is_empty(), "oversized unterminated response must be dropped fail-closed");
+        assert!(d.next_deadline().is_none());
+        // Subsequent normal input still works cleanly.
+        assert_eq!(d.feed(b"z", t + Duration::from_millis(10)), vec![key("z")]);
+    }
+
+    #[test]
+    fn unmodified_kitty_printable_codepoint_suppresses_immediate_duplicate_text() {
+        let mut d = Decoder::new();
+        let t = Instant::now();
+        // Same chunk: Kitty 'a' followed immediately by duplicate plain 'a'.
+        assert_eq!(
+            d.feed(b"\x1b[97ua", t),
+            vec![InputEvent::Key { input: "a".to_string(), key: KeyFlags { event_type: Some(KeyEventType::Press), ..KeyFlags::default() } }]
+        );
+
+        // Split across reads within dedup window: Kitty 'x' followed by plain 'xy' keeps 'y'.
+        let first = d.feed(b"\x1b[120;1:1u", t);
+        assert_eq!(first.len(), 1);
+        let second = d.feed(b"xy", t + Duration::from_millis(5));
+        assert_eq!(second, vec![key("y")]);
+
+        // Two genuine Kitty presses of 'a' both emit.
+        let both = d.feed(b"\x1b[97u\x1b[97u", t + Duration::from_millis(10));
+        assert_eq!(both.len(), 2);
+
+        // Modified Kitty keypress (Ctrl+A) does NOT suppress following plain 'a'.
+        let modified = d.feed(b"\x1b[97;5ua", t + Duration::from_millis(20));
+        assert_eq!(modified.len(), 2);
+
+        // Genuine plain 'a' typed well after the dedup window is NOT swallowed.
+        let _ = d.feed(b"\x1b[97u", t + Duration::from_millis(100));
+        let later = d.feed(b"a", t + Duration::from_millis(300));
+        assert_eq!(later, vec![key("a")]);
     }
 }
