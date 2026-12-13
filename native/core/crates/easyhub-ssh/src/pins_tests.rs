@@ -471,6 +471,27 @@ fn openssh_reads_the_annotated_pins_and_the_generated_blocks() {
     }
 }
 
+fn ssh_include_word(path: &Path, msys_ssh: bool) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    if msys_ssh
+        && let Some((drive, rest)) = normalized.split_once(':')
+        && drive.len() == 1
+        && drive.as_bytes()[0].is_ascii_alphabetic()
+        && rest.starts_with('/')
+    {
+        return crate::easyhub_config::word(&format!("/{}{}", drive.to_ascii_lowercase(), rest));
+    }
+    crate::easyhub_config::word(&normalized)
+}
+
+#[test]
+fn ssh_include_word_translates_windows_drive_paths_for_msys_ssh() {
+    let win = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\extra.conf");
+    assert_eq!(ssh_include_word(win, true), "\"/c/Users/runneradmin/AppData/Local/Temp/extra.conf\"");
+    assert_eq!(ssh_include_word(win, false), "\"C:/Users/runneradmin/AppData/Local/Temp/extra.conf\"");
+}
+
 /// OpenSSH `ssh -G` verifies that user `SendEnv` directives (including inside `Include`d files and
 /// before a trailing non-matching `Host` block) are completely cleared in all three EasyHub config
 /// paths: generic config (`Include ~/.ssh/config`), per-target resolved config, and snapshot fallback.
@@ -485,6 +506,11 @@ fn openssh_clears_user_sendenv_across_generic_resolved_and_snapshot_configs() {
 
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path();
+    let empty = dir.join("empty.conf");
+    std::fs::write(&empty, "").unwrap();
+    let probe_dump = tool_output("ssh", &["-G", "-F", &empty.to_string_lossy(), "box.example"]);
+    let msys_ssh = cfg!(windows) && probe_dump.lines().any(|line| line.starts_with("userknownhostsfile /"));
+
     let home = dir.join("home");
     let ssh_dir = home.join(".ssh");
     std::fs::create_dir_all(&ssh_dir).unwrap();
@@ -492,7 +518,7 @@ fn openssh_clears_user_sendenv_across_generic_resolved_and_snapshot_configs() {
     std::fs::write(&extra, "Host box.example\n  SendEnv INCLUDED_SECRET\n").unwrap();
     let user_config_text = format!(
         "Include {}\nHost box.example\n  HostName 10.0.0.9\n  SendEnv MY_SECRET\nHost *\n  SendEnv LANG LC_*\nMatch final all\n  SendEnv FINAL_SECRET\nHost other.example\n  HostName 10.0.0.2",
-        crate::easyhub_config::word(&extra.to_string_lossy())
+        ssh_include_word(&extra, msys_ssh)
     );
     let user_config = ssh_dir.join("config");
     std::fs::write(&user_config, &user_config_text).unwrap();
