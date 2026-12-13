@@ -170,6 +170,13 @@ pub fn handle_global_key(host: &mut dyn GlobalKeyHost, input: &str, key: &KeyFla
         copy_active_selection(host);
         return GlobalKeyOutcome::Consumed;
     }
+    if host.search_open() && host.handle_search_key(input, key) {
+        return GlobalKeyOutcome::Consumed;
+    }
+    if key.ctrl() && (input == "f" || input == "F") && !host.picker_open() && !host.text_entry_focused() && approval.is_none() {
+        host.open_transcript_search();
+        return GlobalKeyOutcome::Consumed;
+    }
     if key.ctrl() && (input == "o" || input == "O") {
         host.toggle_expand();
         return GlobalKeyOutcome::Consumed;

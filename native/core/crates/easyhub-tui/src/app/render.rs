@@ -318,6 +318,7 @@ impl AppState {
             self.heights.reset();
             self.scroll.reset_transcript_scroll();
             self.scroll.geom = Geometry::default();
+            self.search.reset_session();
         }
         self.scroll.swap_reset(&ids);
         let index = self.row_index.build(&list, &mut self.heights, &params, revision);
@@ -329,6 +330,7 @@ impl AppState {
             layout.floating_panel_rows,
         );
         let window = transcript_render_window(index, render_offset, layout.transcript_content_height as f64, &WindowTuning::current());
+        let first_window_line = index.prefix_rows.get(window.start_index).copied().unwrap_or(0);
         // The commit of the frame: the geometry a manual scroll reads, then the anchor lock and the follow rule against it.
         let previous_total_rows = std::mem::replace(&mut self.prev_total_rows, window.total_rows);
         self.scroll.geom = Geometry {
@@ -426,9 +428,63 @@ impl AppState {
         };
         let mut grid = Grid::new(columns, rows);
         let frame = render_app(&props, &mut Painter::new(&mut grid));
+        let first_corpus_line = first_window_line + mounted.live_window.filter(|live| live.at == 0).map_or(0, |live| live.first);
+        let search_corpus_key =
+            crate::search::CorpusKey { revision, columns: frame_columns, line_count: window.total_rows, tool_output_expanded: self.tool_output_expanded };
+        if self.search.is_open() {
+            if self.search.index().cache_key() != Some(search_corpus_key) {
+                let mut rendered_items: Vec<Arc<Vec<Line>>> = Vec::with_capacity(list.len());
+                let now_ms = self.clock.now() as f64;
+                for at in 0..list.len() {
+                    if let Some(item) = list.get(at) {
+                        let (lines, _) = self.heights.lines_flagged(item, list.prev_kind(at), &params, 0, now_ms);
+                        rendered_items.push(lines);
+                    }
+                }
+                self.search.sync_corpus(search_corpus_key, rendered_items.iter().flat_map(|lines| lines.iter().map(|line| line.0.as_str())));
+            }
+            if let Some(top) = frame.transcript_top {
+                let (vp_top, vp_bottom) = match self.shell_refs.transcript_viewport {
+                    Some(vp) => (u16::try_from(vp.top).unwrap_or(0), u16::try_from(vp.bottom).unwrap_or(rows)),
+                    None => (0, rows),
+                };
+                self.search.apply_highlights(&mut grid, top, first_corpus_line, vp_top, vp_bottom);
+                if vp_bottom > vp_top {
+                    let bar_y = vp_bottom.saturating_sub(1);
+                    self.search.paint_bar(&mut grid, bar_y, u16::try_from(frame_columns).unwrap_or(columns));
+                }
+            }
+        }
         self.shown = ShownTranscript { top: frame.transcript_top, start: window.start_index, rows: mounted, plain: None };
         self.publish_frame(&mut grid, &frame, rows_used, frame_columns);
         (grid, frame.cursor)
+    }
+
+    /// Synchronizes the cached transcript search corpus for keystroke handling between frames.
+    pub(crate) fn sync_transcript_search_corpus(&mut self) {
+        if !self.search.is_open() {
+            return;
+        }
+        let state = self.store.state();
+        let (items, tail) = transcript_parts(&state);
+        let list = Items::new(items, tail);
+        let frame_columns = self.view_columns.max(1);
+        let params = HeightParams { columns: frame_columns, tool_output_expanded: self.tool_output_expanded };
+        let revision = state.get("structureRevision").and_then(Value::as_u64).unwrap_or(0);
+        let index = self.row_index.build(&list, &mut self.heights, &params, revision);
+        let key = crate::search::CorpusKey { revision, columns: frame_columns, line_count: index.total_rows, tool_output_expanded: self.tool_output_expanded };
+        if self.search.index().cache_key() == Some(key) {
+            return;
+        }
+        let mut rendered_items: Vec<Arc<Vec<Line>>> = Vec::with_capacity(list.len());
+        let now_ms = self.clock.now() as f64;
+        for at in 0..list.len() {
+            if let Some(item) = list.get(at) {
+                let (lines, _) = self.heights.lines_flagged(item, list.prev_kind(at), &params, 0, now_ms);
+                rendered_items.push(lines);
+            }
+        }
+        self.search.sync_corpus(key, rendered_items.iter().flat_map(|lines| lines.iter().map(|line| line.0.as_str())));
     }
 
     /// What a painted frame tells the mouse, the prompt editor and the selection highlight.

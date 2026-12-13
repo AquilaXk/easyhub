@@ -121,4 +121,18 @@ pub trait GlobalKeyHost: PromptHost {
     fn clear_selection_rect(&mut self);
     /// `process.platform === 'win32'`.
     fn is_windows(&self) -> bool;
+    /// Whether the transcript in-view search bar (`Ctrl+F`) is currently open.
+    fn search_open(&self) -> bool {
+        false
+    }
+    /// Opens the transcript in-view search bar (`Ctrl+F`).
+    fn open_transcript_search(&mut self) {}
+    /// Handles a key while transcript in-view search is open; returns `true` if consumed.
+    fn handle_search_key(&mut self, _input: &str, _key: &easyhub_term::KeyFlags) -> bool {
+        false
+    }
+    /// Whether an inline text-entry prompt (provider/settings) currently owns keyboard focus.
+    fn text_entry_focused(&self) -> bool {
+        false
+    }
 }

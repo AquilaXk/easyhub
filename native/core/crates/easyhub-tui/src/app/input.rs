@@ -284,6 +284,13 @@ impl AppState {
 
     /// A bracketed paste.
     pub fn prompt_paste(&mut self, text: &str) {
+        if self.search.is_open() {
+            if self.search.push_str(text) {
+                self.scroll_to_active_search_match();
+                self.frame_requested = true;
+            }
+            return;
+        }
         if self.text_entry_open() && self.text_entry_paste(text) {
             return;
         }
@@ -929,6 +936,100 @@ impl GlobalKeyHost for AppState {
 
     fn is_windows(&self) -> bool {
         cfg!(windows)
+    }
+
+    fn text_entry_focused(&self) -> bool {
+        self.text_entry_open()
+    }
+
+    fn search_open(&self) -> bool {
+        self.search.is_open()
+    }
+
+    fn open_transcript_search(&mut self) {
+        self.search.open();
+        self.sync_transcript_search_corpus();
+        self.scroll_to_active_search_match();
+        self.frame_requested = true;
+    }
+
+    fn handle_search_key(&mut self, input: &str, key: &KeyFlags) -> bool {
+        if !self.search.is_open() {
+            return false;
+        }
+        self.sync_transcript_search_corpus();
+        if key.escape() {
+            self.search.close();
+            self.frame_requested = true;
+            return true;
+        }
+        if key.return_key() {
+            if key.shift() {
+                self.search.prev_match();
+            } else {
+                self.search.next_match();
+            }
+            self.scroll_to_active_search_match();
+            self.frame_requested = true;
+            return true;
+        }
+        if key.down_arrow() || (key.ctrl() && (input == "n" || input == "N")) {
+            self.search.next_match();
+            self.scroll_to_active_search_match();
+            self.frame_requested = true;
+            return true;
+        }
+        if key.up_arrow() || (key.ctrl() && (input == "p" || input == "P")) {
+            self.search.prev_match();
+            self.scroll_to_active_search_match();
+            self.frame_requested = true;
+            return true;
+        }
+        if key.ctrl() && (input == "f" || input == "F") {
+            self.search.next_match();
+            self.scroll_to_active_search_match();
+            self.frame_requested = true;
+            return true;
+        }
+        if key.ctrl() && (input == "u" || input == "U") {
+            if self.search.clear_query() {
+                self.frame_requested = true;
+            }
+            return true;
+        }
+        if key.meta() && (input == "c" || input == "C") {
+            self.search.toggle_case_sensitive();
+            self.scroll_to_active_search_match();
+            self.frame_requested = true;
+            return true;
+        }
+        if key.backspace() || key.delete() {
+            if self.search.backspace() {
+                self.scroll_to_active_search_match();
+                self.frame_requested = true;
+            }
+            return true;
+        }
+        if !key.ctrl() && !key.meta() && !input.is_empty() && self.search.push_str(input) {
+            self.scroll_to_active_search_match();
+            self.frame_requested = true;
+            return true;
+        }
+        // Keep keys scoped to the search bar while it is open.
+        true
+    }
+}
+
+impl AppState {
+    fn scroll_to_active_search_match(&mut self) {
+        let total = self.scroll.geom.total_rows;
+        let view = self.scroll.geom.view_rows;
+        if let Some(target_offset) = self.search.scroll_offset_for_active(total, view) {
+            let delta = target_offset as i64 - self.scroll.scroll_offset as i64;
+            if delta != 0 {
+                GlobalKeyHost::scroll_transcript_rows(self, delta);
+            }
+        }
     }
 }
 

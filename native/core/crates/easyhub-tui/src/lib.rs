@@ -14,6 +14,7 @@ pub mod mouse;
 pub mod panels;
 pub mod pickers;
 pub mod run;
+pub mod search;
 pub mod slash;
 pub mod surface;
 pub mod transcript;

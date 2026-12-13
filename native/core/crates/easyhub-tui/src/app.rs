@@ -235,6 +235,8 @@ pub struct AppState {
     pub(crate) zoom: Option<easyhub_term::modes::MouseTrackingRestore>,
     /// The pastes waiting for a read that blocks.
     pub(crate) paste: paste_jobs::PasteJobs,
+    /// In-view transcript search (`Ctrl+F`) state and cached ANSI-stripped corpus index.
+    pub(crate) search: crate::search::TranscriptSearch,
 }
 
 impl AppState {
@@ -319,7 +321,13 @@ impl AppState {
             terminal: None,
             zoom: None,
             paste: paste_jobs::PasteJobs::default(),
+            search: crate::search::TranscriptSearch::new(),
         }
+    }
+
+    /// Current transcript in-view search (`Ctrl+F`) state.
+    pub fn transcript_search(&self) -> &crate::search::TranscriptSearch {
+        &self.search
     }
 
     /// The last published store state.
