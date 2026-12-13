@@ -15,6 +15,10 @@ use super::counted;
 use super::history_rev_on;
 use super::level_bounds;
 use super::levels;
+use crate::schema::checkpoint::FramePos;
+
+// WHY: Bounds the number of abandoned branch rows scanned during opt-in rewind summary collection.
+pub const MAX_ABANDONED_BRANCH_ROWS: usize = 512;
 
 /// A prompt a rewind can name: its record's place in the lineage and the text the rewind hands back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +37,19 @@ pub struct RewindCut {
     pub removed: u64,
     /// The records of the model's history.
     pub messages: u64,
+}
+
+/// One live model-history record on the branch being abandoned by a rewind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbandonedBranchRow {
+    pub level: usize,
+    pub session: String,
+    pub ordinal: u64,
+    pub iid: String,
+    pub pos: FramePos,
+    pub frame_len: u64,
+    /// Latest live amend frame replacing the item body, when present.
+    pub amend: Option<(FramePos, u64)>,
 }
 
 const TARGET: &str = "SELECT p.ordinal, h.iid, p.text";
@@ -120,6 +137,71 @@ fn cut_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, ordinal: u
     Ok(total)
 }
 
+/// The live model-history rows of the lineage from `ordinal` on, newest first, up to `limit`
+/// (hard-capped at [`MAX_ABANDONED_BRANCH_ROWS`]) for opt-in abandoned branch summarization.
+fn abandoned_rows_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, ordinal: u64, limit: usize) -> Result<Vec<AbandonedBranchRow>, DbError> {
+    let cap = limit.min(MAX_ABANDONED_BRANCH_ROWS);
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for (level, entry) in lineage.iter().enumerate() {
+        if found.len() >= cap {
+            break;
+        }
+        let (below, floor) = level_bounds(lineage, cut, level, u64::MAX);
+        if below <= ordinal {
+            continue;
+        }
+        let remaining = (cap - found.len()) as i64;
+        let mut stmt = c.prepare_cached(
+            "SELECT ordinal, iid, file_no, frame_offset, frame_len, amend_ordinal FROM history
+             WHERE session = ?1 AND model = 1 AND ordinal >= ?2 AND ordinal < ?3
+               AND (superseded_rev IS NULL OR superseded_rev >= ?4)
+             ORDER BY ordinal DESC LIMIT ?5",
+        )?;
+        let rows = stmt
+            .query_map(params![entry.session, bound(ordinal), bound(below), floor, remaining], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? as u32,
+                    row.get::<_, i64>(3)? as u64,
+                    row.get::<_, i64>(4)? as u64,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (row_ordinal, iid, file_no, offset, frame_len, amend_ordinal) in rows {
+            let amend = match amend_ordinal {
+                Some(amend_ord) => c
+                    .prepare_cached(
+                        "SELECT file_no, frame_offset, frame_len FROM amends
+                         WHERE session = ?1 AND ordinal = ?2 AND (superseded_rev IS NULL OR superseded_rev >= ?3)",
+                    )?
+                    .query_row(params![entry.session, amend_ord, floor], |r| {
+                        Ok((
+                            FramePos { file_no: r.get::<_, i64>(0)? as u32, offset: r.get::<_, i64>(1)? as u64, ordinal: amend_ord as u64 },
+                            r.get::<_, i64>(2)? as u64,
+                        ))
+                    })
+                    .optional()?,
+                None => None,
+            };
+            found.push(AbandonedBranchRow {
+                level,
+                session: entry.session.clone(),
+                ordinal: row_ordinal,
+                iid,
+                pos: FramePos { file_no, offset, ordinal: row_ordinal },
+                frame_len,
+                amend,
+            });
+        }
+    }
+    Ok(found)
+}
+
 impl SqliteStore {
     /// The lineage's live prompts older than `before` (an ordinal; `None`: from the newest), newest first, with the
     /// history revision they were read at. Inside a job already on the read lane.
@@ -151,5 +233,71 @@ impl SqliteStore {
                 Ok(Some((history_rev_on(c, lineage)?, target, removed)))
             })
         })
+    }
+
+    /// Live model-history rows that a rewind to `target_ordinal` would abandon, ordered newest-first
+    /// and bounded by `limit.min(MAX_ABANDONED_BRANCH_ROWS)` for opt-in branch summarization.
+    pub fn rewind_abandoned_rows_on_lane(
+        &self,
+        _lane: &InLane<InteractiveIo>,
+        lineage: &[LineageLevel],
+        cut: Option<u64>,
+        target_ordinal: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<AbandonedBranchRow>), DbError> {
+        self.with_of(&levels(lineage), |c| {
+            counted(c, lineage, |c| Ok((history_rev_on(c, lineage)?, abandoned_rows_on(c, lineage, cut, target_ordinal, limit)?)))
+        })
+    }
+}
+
+#[cfg(test)]
+mod abandoned_branch_tests {
+    use super::*;
+    use crate::schema::sql::INDEX_DDL;
+
+    fn open_index() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(INDEX_DDL).expect("index ddl");
+        conn
+    }
+
+    fn insert_history(conn: &Connection, session: &str, ordinal: i64, iid: &str, model: i64, superseded: Option<i64>, amend: Option<i64>) {
+        conn.execute(
+            "INSERT INTO history (session, ordinal, iid, turn, form, model, visible, file_no, frame_offset, frame_len, amend_ordinal, superseded_rev)
+             VALUES (?1, ?2, ?3, NULL, 0, ?4, 1, 0, ?5, 100, ?6, ?7)",
+            params![session, ordinal, iid, model, ordinal * 100, amend, superseded],
+        )
+        .expect("insert history");
+    }
+
+    #[test]
+    fn collects_live_model_rows_newest_first_with_amends_and_bounds() {
+        let conn = open_index();
+        insert_history(&conn, "s1", 1, "i1", 1, None, None);
+        insert_history(&conn, "s1", 2, "i2", 1, None, Some(20));
+        insert_history(&conn, "s1", 3, "i3", 0, None, None); // display-only, not model
+        insert_history(&conn, "s1", 4, "i4", 1, Some(1), None); // superseded below floor
+        insert_history(&conn, "s1", 5, "i5", 1, None, None);
+        conn.execute(
+            "INSERT INTO amends (session, ordinal, target_ordinal, file_no, frame_offset, frame_len, superseded_rev)
+             VALUES ('s1', 20, 2, 1, 420, 55, NULL)",
+            [],
+        )
+        .expect("insert amend");
+
+        let lineage = [LineageLevel { session: "s1".into(), end: None }];
+        let rows = abandoned_rows_on(&conn, &lineage, None, 2, 10).expect("query");
+        let iids: Vec<&str> = rows.iter().map(|r| r.iid.as_str()).collect();
+        assert_eq!(iids, vec!["i5", "i2"], "newest first, excluding < target, non-model, and superseded");
+        assert_eq!(rows[0].amend, None);
+        assert_eq!(rows[1].amend, Some((FramePos { file_no: 1, offset: 420, ordinal: 20 }, 55)));
+
+        let capped = abandoned_rows_on(&conn, &lineage, None, 1, 1).expect("capped");
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].iid, "i5");
+
+        let zero = abandoned_rows_on(&conn, &lineage, None, 1, 0).expect("zero");
+        assert!(zero.is_empty());
     }
 }
