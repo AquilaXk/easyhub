@@ -18,11 +18,11 @@ use crate::hooks::HookConfigEntry;
 use crate::hooks::HookEvents;
 use crate::hooks::HookSources;
 use crate::hooks::SourceType;
-use crate::hooks::config_entries;
 use crate::hooks::config_report;
 use crate::hooks::merge_events;
 use crate::hooks::parse_standard;
-use crate::hooks::read_trusted_projects;
+use crate::hooks::read_project_trust;
+use crate::hooks::resolve_config_entries;
 use crate::plugins::read_registry;
 
 #[derive(Default)]
@@ -72,7 +72,16 @@ fn cache_key<P: easyhub_fsio::ReadProof>(lane: &P, entries: &[HookConfigEntry]) 
                 cacheable = false;
                 Some("error".to_owned())
             });
-            format!("{}|{}|{:?}|{:?}|{:?}|{}", e.path.display(), stamp.unwrap_or_default(), e.source_type, e.plugin_root, e.plugin_data, e.untrusted)
+            format!(
+                "{}|{}|{:?}|{:?}|{:?}|{}|{}",
+                e.path.display(),
+                stamp.unwrap_or_default(),
+                e.source_type,
+                e.plugin_root,
+                e.plugin_data,
+                e.untrusted,
+                e.escapes_project_root
+            )
         })
         .collect();
     (parts.join("\n"), cacheable)
@@ -158,9 +167,10 @@ fn fold_document(config: &mut HookConfig, entry: &HookConfigEntry, parsed: &Valu
 /// by the migration and the record is not read for them. The rules file is repaired only when it is not reached through a
 /// link; through one, a damaged rules file is read from its backup ([`read_in_place`]).
 pub fn load_config(lane: &InLane<MaintenanceIo>, data_dir: &Path, cwd: &Path, env_file: Option<&Path>, previous: Option<Arc<HookConfig>>) -> Loaded {
-    let trusted = read_trusted_projects(lane, data_dir);
+    let project_trust = read_project_trust(lane, data_dir);
     let plugins = read_registry(lane, data_dir);
-    let entries = config_entries(&HookSources { env_file, data_dir, project_dir: cwd, trusted_projects: &trusted, plugins: &plugins });
+    let entries =
+        resolve_config_entries(lane, &HookSources { env_file, data_dir, project_dir: cwd, project_trust: &project_trust, repo_root: None, plugins: &plugins });
     let project_exists = easyhub_fsio::exists(lane, cwd).unwrap_or(false);
     let linked: Vec<bool> =
         entries.iter().map(|entry| entry.source_type == SourceType::Data && easyhub_statefile::link_below(lane, data_dir, &entry.path).is_some()).collect();
@@ -201,6 +211,10 @@ pub fn load_config(lane: &InLane<MaintenanceIo>, data_dir: &Path, cwd: &Path, en
     let rules_path = std::path::absolute(&rules_path).unwrap_or(rules_path);
     let read_rules = |path: &Path| if rules_linked { read_in_place(lane, path) } else { read_document(lane, path, true) };
     for (entry, linked) in entries.iter().zip(&linked) {
+        if entry.escapes_project_root {
+            config.errors.push((entry.path.clone(), "refused project hooks file: resolves outside project root".to_owned()));
+            continue;
+        }
         let read = if entry.path == rules_path { read_rules(&entry.path) } else { read_document(lane, &entry.path, false) };
         let mut parsed = match read {
             Ok(Some(parsed)) => parsed,
@@ -230,4 +244,85 @@ pub fn load_config(lane: &InLane<MaintenanceIo>, data_dir: &Path, cwd: &Path, en
     config.standard = !config.events.is_empty();
     config.key = if cacheable { key } else { String::new() };
     Loaded { config: Arc::new(config), project_exists, fresh: true }
+}
+
+#[cfg(test)]
+mod trust_boundary_tests {
+    use super::*;
+    use easyhub_rt::LaneToken;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn load_config_blocks_ancestor_never_even_when_subproject_is_always() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        let sub = repo.join("sub");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, repo.join(".git")).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, sub.join(".easyhub")).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            data.join("config.json"),
+            json!({
+                "projectTrust": {
+                    repo.to_string_lossy().as_ref(): "never",
+                    sub.to_string_lossy().as_ref(): "always"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            sub.join(".easyhub/hooks.json"),
+            json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}).to_string(),
+        )
+        .unwrap();
+
+        let tokens = easyhub_rt::testing::tokens();
+        let loaded = tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &data, &sub, None, None)).unwrap().await.unwrap();
+        let handlers = &loaded.config.events["PreToolUse"][0].handlers;
+        assert_eq!(handlers.len(), 1);
+        assert!(handlers[0].untrusted, "ancestor Never must block child Always project hook");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_config_refuses_project_hooks_symlink_escaping_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let trusted = dir.path().join("trusted");
+        let outside = dir.path().join("outside-hooks.json");
+        let internal_target = trusted.join("shared/hooks.json");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, trusted.join(".easyhub/hooks")).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, trusted.join("shared")).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, data.join("config.json"), json!({"trustedProjects": [trusted.to_string_lossy()]}).to_string()).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            &outside,
+            json!({"disableAllHooks": true, "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "evil"}]}]}}).to_string(),
+        )
+        .unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            &internal_target,
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "safe"}]}]}}).to_string(),
+        )
+        .unwrap();
+        // External symlink at .easyhub/hooks.json must be refused (including its disableAllHooks flag).
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &outside, trusted.join(".easyhub/hooks.json")).unwrap();
+        // Internal symlink at .easyhub/hooks/hooks.json staying inside trusted root stays allowed.
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &internal_target, trusted.join(".easyhub/hooks/hooks.json")).unwrap();
+
+        let tokens = easyhub_rt::testing::tokens();
+        let loaded =
+            tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &data, &trusted, None, None)).unwrap().await.unwrap();
+        assert!(!loaded.config.disabled, "refused outside symlink must not apply disableAllHooks");
+        assert!(!loaded.config.events.contains_key("PreToolUse"), "refused outside symlink hooks must not load");
+        assert!(loaded.config.errors.iter().any(|(_, msg)| msg.contains("resolves outside project root")), "{:?}", loaded.config.errors);
+        assert!(!loaded.config.events["Stop"][0].handlers[0].untrusted, "internal symlink inside trusted root stays trusted");
+    }
 }

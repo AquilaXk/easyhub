@@ -464,7 +464,8 @@ pub(crate) fn wake_due_sleeping(tx: &Transaction<'_>, now_ms: i64, limit: usize)
              WHERE state = 'sleeping' AND wake_at_ms IS NOT NULL AND wake_at_ms <= ?1
              ORDER BY wake_at_ms ASC, checkpoint_id ASC LIMIT ?2",
         )?;
-        stmt.query_map(params![now_ms, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        stmt.query_map(params![now_ms, limit_i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
     let mut woken = Vec::with_capacity(due_ids.len());
     for (checkpoint_id, expected_generation) in due_ids {

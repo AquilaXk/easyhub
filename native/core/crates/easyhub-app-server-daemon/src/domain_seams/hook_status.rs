@@ -26,10 +26,10 @@ use easyhub_mcp::hook_bus::config::HookConfig;
 use easyhub_mcp::hook_bus::config::load_config;
 use easyhub_mcp::hooks::HookSources;
 use easyhub_mcp::hooks::SourceType;
-use easyhub_mcp::hooks::config_entries;
 use easyhub_mcp::hooks::config_report;
 use easyhub_mcp::hooks::parse_standard;
-use easyhub_mcp::hooks::read_trusted_projects;
+use easyhub_mcp::hooks::read_project_trust;
+use easyhub_mcp::hooks::resolve_config_entries;
 use easyhub_mcp::plugins::read_registry;
 use easyhub_rt::LaneToken;
 use easyhub_rt::MaintenanceIo;
@@ -373,18 +373,25 @@ impl HookStatus {
             .maintenance
             .submit(&CancellationToken::new(), move |lane| {
                 let loaded = load_config(lane, &data_dir, &cwd, env_file.as_deref(), previous);
-                let trusted = read_trusted_projects(lane, &data_dir);
+                let project_trust = read_project_trust(lane, &data_dir);
                 let plugins = read_registry(lane, &data_dir);
-                let entries = config_entries(&HookSources {
-                    env_file: env_file.as_deref(),
-                    data_dir: &data_dir,
-                    project_dir: &cwd,
-                    trusted_projects: &trusted,
-                    plugins: &plugins,
-                });
+                let entries = resolve_config_entries(
+                    lane,
+                    &HookSources {
+                        env_file: env_file.as_deref(),
+                        data_dir: &data_dir,
+                        project_dir: &cwd,
+                        project_trust: &project_trust,
+                        repo_root: None,
+                        plugins: &plugins,
+                    },
+                );
                 let mut sources = Vec::new();
                 let mut configured: Vec<String> = Vec::new();
                 for entry in &entries {
+                    if entry.escapes_project_root {
+                        continue;
+                    }
                     let Some(document) = parsed_document(&entry.path) else { continue };
                     sources.push(Source { path: entry.path.clone(), kind: entry.source_type, plugin_root: entry.plugin_root.clone() });
                     if !config_report(&document).standard {

@@ -6640,10 +6640,7 @@ async fn opt_in_turn_meter_rides_only_on_ephemeral_tail_reminder_and_never_accum
         })
     };
 
-    let mut u1 = easyhub_core_api::domain::provider::Usage::default();
-    u1.input_tokens = 10_000;
-    u1.cache_read_tokens = 8_000;
-    u1.output_tokens = 100;
+    let u1 = easyhub_core_api::domain::provider::Usage { input_tokens: 10_000, cache_read_tokens: 8_000, output_tokens: 100, ..Default::default() };
     let h = Harness::new(vec![
         turn(vec![Step::Event(StreamEvent::Usage(u1)), call("c1", "echo", json!({"text": "a"})), done(StopReason::ToolUse)]),
         turn(vec![text("finished"), done(StopReason::EndTurn)]),

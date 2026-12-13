@@ -503,6 +503,9 @@ mod tests {
             fn instruction_head(&self, _: &Path, _: Option<&Path>) -> InstructionHead {
                 InstructionHead::NotAFile
             }
+            fn canonicalize(&self, _: &Path) -> Option<PathBuf> {
+                None
+            }
         }
 
         const BODY: &str = "- Custom progress wording that does not match.";

@@ -11,6 +11,7 @@ use rusqlite::params;
 use super::DbError;
 use super::LineageLevel;
 use super::SqliteStore;
+use super::amend_bound;
 use super::counted;
 use super::history_rev_on;
 use super::level_bounds;
@@ -153,19 +154,26 @@ fn abandoned_rows_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>,
         if below <= ordinal {
             continue;
         }
+        let amend_limit = amend_bound(lineage, cut, level);
         let remaining = (cap - found.len()) as i64;
         let mut stmt = c.prepare_cached(
             "SELECT h.ordinal, h.iid, h.file_no, h.frame_offset, h.frame_len,
                     a.ordinal, a.file_no, a.frame_offset, a.frame_len
              FROM history h
              LEFT JOIN amends a
-               ON a.session = h.session AND a.ordinal = h.amend_ordinal
-               AND (a.superseded_rev IS NULL OR a.superseded_rev >= ?4)
+               ON a.session = h.session
+              AND a.ordinal = (
+                  SELECT max(x.ordinal) FROM amends x
+                  WHERE x.session = h.session
+                    AND x.target_ordinal = h.ordinal
+                    AND x.ordinal < ?5
+                    AND (x.superseded_rev IS NULL OR x.superseded_rev >= ?5)
+              )
              WHERE h.session = ?1 AND h.model = 1 AND h.ordinal >= ?2 AND h.ordinal < ?3
                AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?4)
-             ORDER BY h.ordinal DESC LIMIT ?5",
+             ORDER BY h.ordinal DESC LIMIT ?6",
         )?;
-        let rows = stmt.query_map(params![entry.session, bound(ordinal), bound(below), floor, remaining], |row| {
+        let rows = stmt.query_map(params![entry.session, bound(ordinal), bound(below), floor, amend_limit, remaining], |row| {
             let row_ordinal = row.get::<_, i64>(0)? as u64;
             let iid = row.get::<_, String>(1)?;
             let file_no = row.get::<_, i64>(2)? as u32;
@@ -292,5 +300,49 @@ mod abandoned_branch_tests {
 
         let zero = abandoned_rows_on(&conn, &lineage, None, 1, 0).expect("zero");
         assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn forked_session_excludes_parent_amends_written_after_fork_point() {
+        let conn = open_index();
+        // Parent rows before fork point (ordinal < 10):
+        // - i1 (ord 2): has a pre-fork amend (ord 6) AND a post-fork amend (ord 15) recorded on h.amend_ordinal.
+        // - i2 (ord 4): has ONLY a post-fork amend (ord 16) recorded on h.amend_ordinal.
+        // - i3 (ord 5): has a pre-fork amend (ord 7) superseded BEFORE the fork (rev 8 < 10),
+        //               and a pre-fork amend (ord 8) superseded AFTER the fork (rev 12 >= 10).
+        insert_history(&conn, "parent", 2, "i1", 1, None, Some(15));
+        insert_history(&conn, "parent", 4, "i2", 1, None, Some(16));
+        insert_history(&conn, "parent", 5, "i3", 1, None, Some(8));
+        insert_history(&conn, "parent", 11, "p_after_fork", 1, None, None);
+        insert_history(&conn, "child", 12, "c1", 1, None, None);
+
+        for (ord, target, offset, len, superseded) in
+            [(6_i64, 2_i64, 600_i64, 60_i64, None), (15, 2, 1500, 150, None), (16, 4, 1600, 160, None), (7, 5, 700, 70, Some(8_i64)), (8, 5, 800, 80, Some(12))]
+        {
+            conn.execute(
+                "INSERT INTO amends (session, ordinal, target_ordinal, file_no, frame_offset, frame_len, superseded_rev)
+                 VALUES ('parent', ?1, ?2, 1, ?3, ?4, ?5)",
+                params![ord, target, offset, len, superseded],
+            )
+            .expect("insert amend");
+        }
+
+        let lineage = [LineageLevel { session: "child".into(), end: None }, LineageLevel { session: "parent".into(), end: Some(10) }];
+        let rows = abandoned_rows_on(&conn, &lineage, None, 2, 10).expect("query");
+        let by_iid: std::collections::HashMap<&str, &AbandonedBranchRow> = rows.iter().map(|r| (r.iid.as_str(), r)).collect();
+
+        assert!(by_iid.contains_key("c1"));
+        assert!(!by_iid.contains_key("p_after_fork"), "parent rows at/after fork point must not appear");
+        assert_eq!(
+            by_iid["i1"].amend,
+            Some((FramePos { file_no: 1, offset: 600, ordinal: 6 }, 60)),
+            "must select the latest pre-fork amend (ord 6), not the post-fork amend (ord 15)"
+        );
+        assert_eq!(by_iid["i2"].amend, None, "post-fork-only parent amend (ord 16) must not leak into forked session");
+        assert_eq!(
+            by_iid["i3"].amend,
+            Some((FramePos { file_no: 1, offset: 800, ordinal: 8 }, 80)),
+            "amend superseded after fork (rev 12 >= 10) remains live at fork point, while rev 8 < 10 is excluded"
+        );
     }
 }

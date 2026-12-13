@@ -44,6 +44,7 @@ use super::sources::PromptSources;
 use easyhub_core_api::domain::project_trust::ProjectTrustContext;
 use easyhub_core_api::domain::project_trust::ProjectTrustStore;
 use easyhub_core_api::domain::project_trust::ProjectTrustVerdict;
+use easyhub_core_api::domain::project_trust::ResolvedTrustPaths;
 use easyhub_core_api::domain::project_trust::read_project_trust;
 use easyhub_core_config::config::bot_migration;
 use easyhub_core_config::config::hidden_agents::hidden_agent_traits;
@@ -216,7 +217,11 @@ impl<'a> RealSources<'a> {
                 && let Some(cwd_text) = cwd.as_deref().filter(|c| !c.is_empty())
             {
                 let _ = self.project_trust();
-                let _ = self.files.repository_root(cwd_text);
+                let root = std::path::absolute(cwd_text).unwrap_or_else(|_| PathBuf::from(cwd_text));
+                let _ = self.files.canonicalize(&root);
+                if let Some((repo_root, _)) = self.files.repository_root(cwd_text) {
+                    let _ = self.files.canonicalize(&repo_root);
+                }
             }
             for (path, root) in self.instruction_candidates(kinds, cwd.as_deref()) {
                 self.files.instruction_head(&path, root.as_deref());
@@ -396,7 +401,14 @@ impl<'a> RealSources<'a> {
         if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
             let root = std::path::absolute(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
             let repo_root = self.files.repository_root(cwd).map(|(r, _)| r);
-            let verdict = self.project_trust().evaluate_with_repo_root(&root, repo_root.as_deref(), ProjectTrustContext::HEADLESS);
+            let real_cwd = self.files.canonicalize(&root);
+            let real_repo_root = repo_root.as_deref().and_then(|r| self.files.canonicalize(r));
+            let verdict = self.project_trust().evaluate_resolved(
+                &root,
+                repo_root.as_deref(),
+                ResolvedTrustPaths { real_cwd: real_cwd.as_deref(), real_repo_root: real_repo_root.as_deref() },
+                ProjectTrustContext::HEADLESS,
+            );
             if verdict == ProjectTrustVerdict::Allow {
                 candidates.extend(kinds.iter().map(|kind| (root.join(file(kind)), Some(root.clone()))));
             }

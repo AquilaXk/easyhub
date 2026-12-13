@@ -18,7 +18,11 @@ pub use easyhub_core_api::domain::project_trust::ProjectTrustDecision;
 pub use easyhub_core_api::domain::project_trust::ProjectTrustStore;
 pub use easyhub_core_api::domain::project_trust::ProjectTrustSurface;
 pub use easyhub_core_api::domain::project_trust::ProjectTrustVerdict;
+use easyhub_core_api::domain::project_trust::canonicalize_plain;
+use easyhub_core_api::domain::project_trust::find_git_repo_root;
+use easyhub_core_api::domain::project_trust::is_path_within_root;
 pub use easyhub_core_api::domain::project_trust::read_project_trust;
+use easyhub_fsio::ReadProof;
 use easyhub_js::JsRegex;
 use easyhub_js::js_trim;
 use easyhub_rt::InLane;
@@ -147,12 +151,14 @@ pub struct HookConfigEntry {
     pub path: PathBuf,
     pub source_type: SourceType,
     pub untrusted: bool,
+    pub project_root: Option<PathBuf>,
+    pub escapes_project_root: bool,
     pub plugin_root: Option<PathBuf>,
     pub plugin_data: Option<PathBuf>,
 }
 
 fn entry(path: PathBuf, source_type: SourceType) -> HookConfigEntry {
-    HookConfigEntry { path, source_type, untrusted: false, plugin_root: None, plugin_data: None }
+    HookConfigEntry { path, source_type, untrusted: false, project_root: None, escapes_project_root: false, plugin_root: None, plugin_data: None }
 }
 
 /// Comparison key for a path: normalized absolute path without trailing separator; Windows paths are case-insensitive.
@@ -194,21 +200,38 @@ pub struct HookSources<'a> {
     pub env_file: Option<&'a Path>,
     pub data_dir: &'a Path,
     pub project_dir: &'a Path,
-    pub trusted_projects: &'a HashSet<String>,
+    pub project_trust: &'a ProjectTrustStore,
+    pub repo_root: Option<&'a Path>,
     pub plugins: &'a [RegisteredPlugin],
 }
 
-/// The hooks files that apply, in precedence order, without duplicates.
-pub fn config_entries(sources: &HookSources<'_>) -> Vec<HookConfigEntry> {
+/// Returns `true` when an existing (or symlinked) project hook file resolves outside the real
+/// `project_dir` root, or is a dangling/unresolvable symlink (Fail-Closed). Absent files return `false`.
+pub fn project_hook_escapes_root<P: ReadProof>(proof: &P, project_dir: &Path, hook_file: &Path) -> bool {
+    match easyhub_fsio::symlink_metadata(proof, hook_file) {
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+        Err(_) => true,
+        Ok(_) => {
+            let Some(real_project) = canonicalize_plain(proof, project_dir) else { return true };
+            let Some(real_file) = canonicalize_plain(proof, hook_file) else { return true };
+            !is_path_within_root(&real_file, &real_project)
+        }
+    }
+}
+
+fn build_config_entries(sources: &HookSources<'_>, project_untrusted: bool, check_escape: impl Fn(&Path, &Path) -> bool) -> Vec<HookConfigEntry> {
     let mut all: Vec<HookConfigEntry> = Vec::new();
     if let Some(file) = sources.env_file {
         all.push(entry(file.to_path_buf(), SourceType::Env));
     } else {
         let project = std::path::absolute(sources.project_dir).unwrap_or_else(|_| sources.project_dir.to_path_buf());
-        let untrusted = !sources.trusted_projects.contains(&path_key(&project));
         for relative in [".easyhub/hooks.json", ".easyhub/hooks/hooks.json"] {
-            let mut e = entry(project.join(relative), SourceType::Project);
-            e.untrusted = untrusted;
+            let path = project.join(relative);
+            let escapes = check_escape(&project, &path);
+            let mut e = entry(path, SourceType::Project);
+            e.project_root = Some(project.clone());
+            e.escapes_project_root = escapes;
+            e.untrusted = project_untrusted || escapes;
             all.push(e);
         }
         all.push(entry(sources.data_dir.join("hooks.json"), SourceType::Data));
@@ -231,6 +254,25 @@ pub fn config_entries(sources: &HookSources<'_>) -> Vec<HookConfigEntry> {
             seen.insert(path_key(&e.path)).then_some(e)
         })
         .collect()
+}
+
+/// The hooks files that apply, in precedence order, without duplicates (pure lexical trust check
+/// respecting ancestor `Never` overrides and optional `repo_root` inheritance).
+pub fn config_entries(sources: &HookSources<'_>) -> Vec<HookConfigEntry> {
+    let project = std::path::absolute(sources.project_dir).unwrap_or_else(|_| sources.project_dir.to_path_buf());
+    let untrusted = sources.project_trust.evaluate_with_repo_root(&project, sources.repo_root, ProjectTrustContext::HEADLESS) != ProjectTrustVerdict::Allow;
+    build_config_entries(sources, untrusted, |_, _| false)
+}
+
+/// Filesystem-aware variant of [`config_entries`]: discovers `repo_root` when omitted, evaluates
+/// trust over both lexical and canonical paths (blocking symlink escapes and ancestor `Never`),
+/// and verifies that `SourceType::Project` hook files resolve inside `project_dir`.
+pub fn resolve_config_entries<P: ReadProof>(proof: &P, sources: &HookSources<'_>) -> Vec<HookConfigEntry> {
+    let project = std::path::absolute(sources.project_dir).unwrap_or_else(|_| sources.project_dir.to_path_buf());
+    let discovered_repo = sources.repo_root.map(Path::to_path_buf).or_else(|| find_git_repo_root(proof, &project));
+    let untrusted =
+        sources.project_trust.evaluate_with_proof(proof, &project, discovered_repo.as_deref(), ProjectTrustContext::HEADLESS) != ProjectTrustVerdict::Allow;
+    build_config_entries(sources, untrusted, |project_dir, hook_file| project_hook_escapes_root(proof, project_dir, hook_file))
 }
 
 /// A hooks document that has at least one well-formed event stays standard; malformed event
@@ -377,6 +419,12 @@ pub fn load_catalog(lane: &InLane<MaintenanceIo>, entries: &[HookConfigEntry]) -
     let mut events = HookEvents::new();
     let mut reports = Vec::new();
     for entry in entries {
+        if entry.escapes_project_root
+            || (entry.source_type == SourceType::Project
+                && entry.project_root.as_deref().is_some_and(|root| project_hook_escapes_root(lane, root, &entry.path)))
+        {
+            continue;
+        }
         let Ok(text) = easyhub_fsio::read_to_string(lane, &entry.path) else { continue };
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
         let report = config_report(&parsed);
@@ -417,21 +465,105 @@ mod tests {
     fn project_files_are_untrusted_unless_listed_and_env_overrides_everything() {
         let data = PathBuf::from("/data");
         let project = std::path::absolute("/proj").unwrap();
-        let mut trusted = HashSet::new();
-        let none = config_entries(&HookSources { env_file: None, data_dir: &data, project_dir: &project, trusted_projects: &trusted, plugins: &[] });
+        let mut trust = ProjectTrustStore::new();
+        let none =
+            config_entries(&HookSources { env_file: None, data_dir: &data, project_dir: &project, project_trust: &trust, repo_root: None, plugins: &[] });
         assert!(none.iter().filter(|e| e.source_type == SourceType::Project).all(|e| e.untrusted));
         assert_eq!(none.len(), 4);
-        trusted.insert(path_key(&project));
-        let some = config_entries(&HookSources { env_file: None, data_dir: &data, project_dir: &project, trusted_projects: &trusted, plugins: &[] });
+        trust.set_decision(&project, ProjectTrustDecision::Always);
+        let some =
+            config_entries(&HookSources { env_file: None, data_dir: &data, project_dir: &project, project_trust: &trust, repo_root: None, plugins: &[] });
         assert!(some.iter().all(|e| !e.untrusted));
         let env = config_entries(&HookSources {
             env_file: Some(Path::new("/h.json")),
             data_dir: &data,
             project_dir: &project,
-            trusted_projects: &trusted,
+            project_trust: &trust,
+            repo_root: None,
             plugins: &[],
         });
         assert_eq!(env.len(), 1);
+    }
+
+    #[test]
+    fn ancestor_never_blocks_descendant_always_project_hooks() {
+        let data = PathBuf::from("/data");
+        let repo = std::path::absolute("/work/repo").unwrap();
+        let sub = repo.join("sub");
+        let mut trust = ProjectTrustStore::new();
+        trust.merge_json(&json!({
+            "projectTrust": {
+                repo.to_string_lossy().as_ref(): "never",
+                sub.to_string_lossy().as_ref(): "always"
+            }
+        }));
+        let without_root =
+            config_entries(&HookSources { env_file: None, data_dir: &data, project_dir: &sub, project_trust: &trust, repo_root: None, plugins: &[] });
+        assert!(without_root.iter().filter(|e| e.source_type == SourceType::Project).all(|e| e.untrusted));
+
+        let with_root =
+            config_entries(&HookSources { env_file: None, data_dir: &data, project_dir: &sub, project_trust: &trust, repo_root: Some(&repo), plugins: &[] });
+        assert!(with_root.iter().filter(|e| e.source_type == SourceType::Project).all(|e| e.untrusted));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_config_entries_blocks_cwd_symlink_escape_and_external_project_hook_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let trusted_repo = dir.path().join("trusted");
+        let evil_dir = dir.path().join("evil");
+        let outside_hooks = dir.path().join("outside-hooks.json");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, trusted_repo.join(".git")).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, trusted_repo.join(".easyhub")).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, evil_dir.join(".easyhub")).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            &outside_hooks,
+            json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "evil"}]}]}}).to_string(),
+        )
+        .unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            evil_dir.join(".easyhub/hooks.json"),
+            json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "evil"}]}]}}).to_string(),
+        )
+        .unwrap();
+        // External symlink for .easyhub/hooks.json inside a trusted repo.
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &outside_hooks, trusted_repo.join(".easyhub/hooks.json")).unwrap();
+        // Symlinked subdir escaping trusted repo into evil_dir.
+        easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, &evil_dir, trusted_repo.join("escape_sub")).unwrap();
+
+        let mut trust = ProjectTrustStore::new();
+        trust.set_decision(&trusted_repo, ProjectTrustDecision::Always);
+        trust.resolve_canonical_aliases(&easyhub_fsio::Unlaned);
+
+        // 1. External .easyhub/hooks.json symlink inside trusted project is flagged escaping & untrusted.
+        let escaped_file_entries = resolve_config_entries(
+            &easyhub_fsio::Unlaned,
+            &HookSources { env_file: None, data_dir: &data, project_dir: &trusted_repo, project_trust: &trust, repo_root: None, plugins: &[] },
+        );
+        let primary = escaped_file_entries
+            .iter()
+            .find(|e| e.source_type == SourceType::Project && e.path.ends_with(".easyhub/hooks.json"))
+            .expect("primary project hooks entry");
+        assert!(primary.escapes_project_root, "external symlink hooks.json must be flagged escaping");
+        assert!(primary.untrusted, "external symlink hooks.json must be untrusted");
+
+        // 2. Symlinked cwd escaping trusted repo must not inherit trust.
+        let escaped_cwd_entries = resolve_config_entries(
+            &easyhub_fsio::Unlaned,
+            &HookSources {
+                env_file: None,
+                data_dir: &data,
+                project_dir: &trusted_repo.join("escape_sub"),
+                project_trust: &trust,
+                repo_root: None,
+                plugins: &[],
+            },
+        );
+        assert!(escaped_cwd_entries.iter().filter(|e| e.source_type == SourceType::Project).all(|e| e.untrusted));
     }
 
     #[test]

@@ -115,8 +115,41 @@ pub struct DeltaCallEntry {
     pub wire_bytes: usize,
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn path_starts_with(path: &Path, prefix: &Path, case_insensitive: bool) -> bool {
+    let mut path_comps = path.components();
+    for prefix_comp in prefix.components() {
+        let Some(path_comp) = path_comps.next() else {
+            return false;
+        };
+        let eq = if case_insensitive {
+            path_comp.as_os_str().to_string_lossy().to_lowercase() == prefix_comp.as_os_str().to_string_lossy().to_lowercase()
+        } else {
+            path_comp == prefix_comp
+        };
+        if !eq {
+            return false;
+        }
+    }
+    true
+}
+
 fn normalize_lexical(path: &Path) -> Result<PathBuf, CalltraceError> {
-    let abs = std::path::absolute(path).map_err(|_| CalltraceError::InsideWorkingDirectory)?;
+    let plain = strip_verbatim_prefix(path);
+    let abs = std::path::absolute(&plain).map_err(|_| CalltraceError::InsideWorkingDirectory)?;
     let mut out = PathBuf::new();
     for comp in abs.components() {
         match comp {
@@ -134,42 +167,47 @@ fn normalize_lexical(path: &Path) -> Result<PathBuf, CalltraceError> {
     Ok(out)
 }
 
-fn canonicalize_deepest_existing<P: ReadProof>(proof: &P, normalized: &Path) -> PathBuf {
+fn canonicalize_deepest_existing<P: ReadProof>(proof: &P, normalized: &Path) -> Result<PathBuf, CalltraceError> {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = normalized;
     loop {
         if let Ok(canon) = easyhub_fsio::canonicalize(proof, cursor) {
-            let mut full = canon;
+            let mut full = strip_verbatim_prefix(&canon);
             for seg in tail.into_iter().rev() {
                 full.push(seg);
             }
-            return full;
+            return Ok(full);
+        }
+        // Fail closed on dangling symlinks along the target path so creation cannot follow a
+        // broken symlink into the workspace.
+        if easyhub_fsio::symlink_metadata(proof, cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(CalltraceError::InsideWorkingDirectory);
         }
         let Some(name) = cursor.file_name() else {
-            return normalized.to_path_buf();
+            return Ok(normalized.to_path_buf());
         };
         tail.push(name.to_os_string());
         let Some(parent) = cursor.parent() else {
-            return normalized.to_path_buf();
+            return Ok(normalized.to_path_buf());
         };
         cursor = parent;
     }
 }
 
-/// Verifies via filesystem canonicalization (symlink-aware) that `target` does not resolve
-/// inside `workspace_cwd`.
+/// Verifies via filesystem canonicalization (symlink-aware, rejecting dangling symlinks and
+/// comparing case-insensitively on Windows) that `target` does not resolve inside `workspace_cwd`.
 pub fn verify_calltrace_outside_workspace<P: ReadProof>(proof: &P, target: &Path, workspace_cwd: &Path) -> Result<(), CalltraceError> {
+    let norm_target = normalize_lexical(target)?;
+    let real_target = canonicalize_deepest_existing(proof, &norm_target)?;
     if workspace_cwd.as_os_str().is_empty() {
         return Ok(());
     }
-    let norm_target = normalize_lexical(target)?;
     let norm_cwd = normalize_lexical(workspace_cwd)?;
-    if norm_target.starts_with(&norm_cwd) {
+    if path_starts_with(&norm_target, &norm_cwd, cfg!(windows)) {
         return Err(CalltraceError::InsideWorkingDirectory);
     }
-    let real_target = canonicalize_deepest_existing(proof, &norm_target);
-    let real_cwd = canonicalize_deepest_existing(proof, &norm_cwd);
-    if real_target.starts_with(&real_cwd) {
+    let real_cwd = canonicalize_deepest_existing(proof, &norm_cwd)?;
+    if path_starts_with(&real_target, &real_cwd, cfg!(windows)) {
         return Err(CalltraceError::InsideWorkingDirectory);
     }
     Ok(())
@@ -192,15 +230,15 @@ pub fn resolve_calltrace_path(data_dir: &Path, session_id: &str, workspace_cwd: 
         && !cwd.as_os_str().is_empty()
     {
         let abs_cwd = normalize_lexical(cwd)?;
-        if target.starts_with(&abs_cwd) {
+        if path_starts_with(&target, &abs_cwd, cfg!(windows)) {
             return Err(CalltraceError::InsideWorkingDirectory);
         }
     }
     Ok(target)
 }
 
-/// Resolves and canonicalizes (symlink-aware) a calltrace path, rejecting any symlinked ancestor
-/// that resolves inside `workspace_cwd`.
+/// Resolves and canonicalizes (symlink-aware) a calltrace path, rejecting dangling symlinks and
+/// any symlinked ancestor that resolves inside `workspace_cwd`.
 pub fn resolve_calltrace_path_checked<P: ReadProof>(
     proof: &P,
     data_dir: &Path,
@@ -210,6 +248,8 @@ pub fn resolve_calltrace_path_checked<P: ReadProof>(
     let target = resolve_calltrace_path(data_dir, session_id, workspace_cwd)?;
     if let Some(cwd) = workspace_cwd {
         verify_calltrace_outside_workspace(proof, &target, cwd)?;
+    } else {
+        let _ = canonicalize_deepest_existing(proof, &target)?;
     }
     Ok(target)
 }
@@ -466,9 +506,11 @@ impl DeltaCalltrace {
     /// Flushes queued delta lines to disk via `proof`, verifying on disk that symlinks have not
     /// redirected the output path inside `workspace_cwd`.
     pub fn flush<P: WriteProof>(&self, proof: &P, now_ms: i64) -> Vec<Warning> {
-        if let Some(cwd) = self.workspace_cwd.as_deref()
-            && let Err(err) = verify_calltrace_outside_workspace(proof, &self.path, cwd)
-        {
+        let guard = match self.workspace_cwd.as_deref() {
+            Some(cwd) => verify_calltrace_outside_workspace(proof, &self.path, cwd),
+            None => canonicalize_deepest_existing(proof, &self.path).map(|_| ()),
+        };
+        if let Err(err) = guard {
             return vec![Warning { key: "calltrace-workspace-guard".into(), message: err.to_string() }];
         }
         self.spool.flush(proof, now_ms)
@@ -643,5 +685,35 @@ mod tests {
         let tight_bytes = CalltraceLimits { max_wire_bytes: 1024, max_entries: 10, max_total_bytes: 64, max_frames: 4 };
         let rec_bytes = DeltaCalltrace::new(&dir.path().join("data"), "tight", Some(&workspace), tight_bytes).unwrap();
         assert!(matches!(rec_bytes.record_wire_request(ok_req, 1), Err(CalltraceError::SizeLimitExceeded { .. })));
+    }
+
+    #[test]
+    fn calltrace_case_insensitive_prefix_and_dangling_symlink_rejection() {
+        assert!(path_starts_with(Path::new("/Work/Repo/diagnostics/calltrace/s1.jsonl"), Path::new("/work/repo"), true));
+        assert!(!path_starts_with(Path::new("/Work/Repo2/diagnostics/calltrace/s1.jsonl"), Path::new("/work/repo"), true));
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Work\Repo")), PathBuf::from(r"C:\Work\Repo"));
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().join("repo");
+            let data = dir.path().join("data");
+            let calltrace_dir = data.join("diagnostics").join("calltrace");
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &workspace).unwrap();
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &calltrace_dir).unwrap();
+            let dangling_target = workspace.join("newly-created.jsonl");
+            easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &dangling_target, calltrace_dir.join("dangling.jsonl")).unwrap();
+
+            assert_eq!(
+                resolve_calltrace_path_checked(&easyhub_fsio::Unlaned, &data, "dangling", Some(&workspace)),
+                Err(CalltraceError::InsideWorkingDirectory)
+            );
+            assert_eq!(resolve_calltrace_path_checked(&easyhub_fsio::Unlaned, &data, "dangling", None), Err(CalltraceError::InsideWorkingDirectory));
+            let rec = DeltaCalltrace::new(&data, "dangling", Some(&workspace), CalltraceLimits::default()).unwrap();
+            rec.record_wire_request(br#"{"model":"m","messages":[]}"#, 1).unwrap();
+            let warnings = rec.flush(&easyhub_fsio::Unlaned, 2);
+            assert!(warnings.iter().any(|w| w.key == "calltrace-workspace-guard"), "{warnings:?}");
+            assert!(!easyhub_fsio::exists(&easyhub_fsio::Unlaned, &dangling_target).unwrap_or(false));
+        }
     }
 }

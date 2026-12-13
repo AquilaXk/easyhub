@@ -161,12 +161,12 @@ async fn registry_skills_roots_and_hook_catalog_load_from_disk() {
     );
     write(&data.join("settings.json"), &json!({"trustedProjects": []}).to_string());
 
-    let (registry, roots, trusted) = {
+    let (registry, roots, project_trust) = {
         let (data, plug) = (data.clone(), plug.clone());
         tokens
             .maintenance_io
             .submit(&CancellationToken::new(), move |lane| {
-                (plugins::read_registry(lane, &data), plugins::skills_roots(lane, &plug), hooks::read_trusted_projects(lane, &data))
+                (plugins::read_registry(lane, &data), plugins::skills_roots(lane, &plug), hooks::read_project_trust(lane, &data))
             })
             .unwrap()
             .await
@@ -175,8 +175,14 @@ async fn registry_skills_roots_and_hook_catalog_load_from_disk() {
     assert_eq!(registry.len(), 1, "an entry whose root is missing is skipped");
     assert_eq!(roots, vec![plug.join("skills"), plug.join("more")]);
 
-    let entries =
-        hooks::config_entries(&hooks::HookSources { env_file: None, data_dir: &data, project_dir: &project, trusted_projects: &trusted, plugins: &registry });
+    let entries = hooks::config_entries(&hooks::HookSources {
+        env_file: None,
+        data_dir: &data,
+        project_dir: &project,
+        project_trust: &project_trust,
+        repo_root: None,
+        plugins: &registry,
+    });
     let (events, reports) = tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| hooks::load_catalog(lane, &entries)).unwrap().await.unwrap();
     assert_eq!(reports.len(), 2);
     let pre = &events["PreToolUse"][0];

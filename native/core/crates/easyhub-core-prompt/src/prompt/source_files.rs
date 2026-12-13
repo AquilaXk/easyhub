@@ -10,6 +10,9 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
+use easyhub_core_api::domain::project_trust::canonicalize_plain;
+use easyhub_core_api::domain::project_trust::is_path_within_root;
+use easyhub_core_api::domain::project_trust::strip_verbatim_prefix;
 use easyhub_fsio::ReadProof;
 use easyhub_js::js_trim;
 use easyhub_rt::InLane;
@@ -61,6 +64,9 @@ pub trait PromptFiles {
     fn repository_root(&self, start: &str) -> RepositoryRoot;
     /// The head of the instruction file at `path`, which must resolve inside `root`.
     fn instruction_head(&self, path: &Path, root: Option<&Path>) -> InstructionHead;
+    /// Canonical path of `path` with any Windows `\\?\` verbatim prefix stripped; `None` when it
+    /// cannot be resolved.
+    fn canonicalize(&self, path: &Path) -> Option<PathBuf>;
 }
 
 /// The disk itself, for callers at a non-lane sync boundary (such as `rules::refresh_rule_variants`
@@ -86,6 +92,10 @@ impl PromptFiles for LiveFiles {
 
     fn instruction_head(&self, path: &Path, root: Option<&Path>) -> InstructionHead {
         instruction_head(&easyhub_fsio::Unlaned, path, root).unwrap_or_else(|error| InstructionHead::Failed { kind: error.kind(), message: error.to_string() })
+    }
+
+    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        canonicalize_plain(&easyhub_fsio::Unlaned, path)
     }
 }
 
@@ -140,10 +150,11 @@ fn open_nonblocking<P: ReadProof>(proof: &P, path: &Path) -> std::io::Result<eas
 
 fn instruction_head<P: ReadProof>(proof: &P, path: &Path, root: Option<&Path>) -> std::io::Result<InstructionHead> {
     let real = easyhub_fsio::canonicalize(proof, path)?;
-    if let Some(root) = root
-        && !real.starts_with(easyhub_fsio::canonicalize(proof, root)?)
-    {
-        return Ok(InstructionHead::Outside);
+    if let Some(root) = root {
+        let real_root = easyhub_fsio::canonicalize(proof, root)?;
+        if !is_path_within_root(&strip_verbatim_prefix(&real), &strip_verbatim_prefix(&real_root)) {
+            return Ok(InstructionHead::Outside);
+        }
     }
     // Opening a FIFO for reading blocks until a writer appears, so the type is checked before the
     // open, which is non-blocking, and again on the opened file.
@@ -166,6 +177,7 @@ struct Kept {
     entries: HashMap<PathBuf, Option<Vec<Entry>>>,
     roots: HashMap<String, RepositoryRoot>,
     heads: HashMap<(PathBuf, Option<PathBuf>), InstructionHead>,
+    canonical: HashMap<PathBuf, Option<PathBuf>>,
 }
 
 /// The disk read inside an io-interactive lane job, each answer kept for the [`FileSnapshot`].
@@ -210,6 +222,10 @@ impl PromptFiles for FileReads<'_> {
         keep(&mut self.kept.borrow_mut().heads, (path.to_path_buf(), root.map(Path::to_path_buf)), || {
             instruction_head(self.lane, path, root).unwrap_or_else(|error| InstructionHead::Failed { kind: error.kind(), message: error.to_string() })
         })
+    }
+
+    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        keep(&mut self.kept.borrow_mut().canonical, path.to_path_buf(), || canonicalize_plain(self.lane, path))
     }
 }
 
@@ -256,5 +272,9 @@ impl PromptFiles for FileSnapshot {
             .get(&(path.to_path_buf(), root.map(Path::to_path_buf)))
             .cloned()
             .unwrap_or_else(|| self.unread(format_args!("instruction head {}", path.display())))
+    }
+
+    fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        self.kept.canonical.get(path).cloned().unwrap_or_else(|| self.unread(format_args!("canonicalize {}", path.display())))
     }
 }

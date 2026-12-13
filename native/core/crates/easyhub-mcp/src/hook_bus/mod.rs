@@ -707,10 +707,12 @@ mod payload_tests {
         let blocked = bus.run_one(&untrusted_handler, "UserPromptSubmit", &payload, &loaded).await;
         assert!(blocked.is_none(), "untrusted project prompt hook must be blocked");
         assert_eq!(prompt.0.load(Ordering::SeqCst), 0, "prompt runner must not be invoked");
-        let events = observer.0.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, "hook:error");
-        assert!(events[0].1["error"].as_str().unwrap().contains("blocked prompt hook from untrusted project"));
+        {
+            let events = observer.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].0, "hook:error");
+            assert!(events[0].1["error"].as_str().unwrap().contains("blocked prompt hook from untrusted project"));
+        }
 
         let trusted_handler = HookHandler { untrusted: false, ..untrusted_handler };
         let allowed = bus.run_one(&trusted_handler, "UserPromptSubmit", &payload, &loaded).await;
