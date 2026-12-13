@@ -474,7 +474,38 @@ impl Inner {
         let (tracker, owner_tracker) = self.tracker_with_owner(id);
         let owner_root = owner_tracker.as_ref().map(|t| t.meta.worktree_root.clone());
         let snapshot = owner_tracker.and_then(|t| t.snapshot());
-        let list = if snapshot.as_ref().is_some_and(|s| s.is_git_repo() && !s.root().is_empty()) { self.canonical_changes(changes) } else { changes };
+        let list = match snapshot.as_ref().filter(|s| !s.root().is_empty()) {
+            Some(snap) if snap.is_git_repo() => self.canonical_changes(changes),
+            Some(snap) => {
+                // Plain non-Git snapshots hold a canonical root: canonicalize paths that resolve
+                // inside the snapshot root (e.g. symlinked worktree paths on macOS `/var` -> `/private/var`),
+                // while preserving raw spellings for outside-root paths.
+                let snap_root = snap.root();
+                let inside_snap = |p: &str| {
+                    let rel = nodepath::relative_host(&snap_root, p);
+                    !rel.is_empty() && !nodepath::is_absolute_host(&rel) && nodepath::split_segments(&rel).first().copied() != Some("..")
+                };
+                changes
+                    .into_iter()
+                    .map(|mut change| {
+                        if !change.path.is_empty() {
+                            let canonical = self.worktrees.canonical_path(&change.path);
+                            if inside_snap(&canonical) {
+                                change.path = canonical;
+                            }
+                        }
+                        if let Some(new_path) = change.new_path.as_deref().filter(|p| !p.is_empty()) {
+                            let canonical = self.worktrees.canonical_path(new_path);
+                            if inside_snap(&canonical) {
+                                change.new_path = Some(canonical);
+                            }
+                        }
+                        change
+                    })
+                    .collect()
+            }
+            None => changes,
+        };
         self.capture_review_baselines(session_id, &tracker, owner_root.as_deref(), snapshot.as_ref(), &list);
         let root = tracker.patch_root("");
         let mut state = tracker.lock();

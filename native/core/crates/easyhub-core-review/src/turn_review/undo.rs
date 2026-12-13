@@ -557,6 +557,10 @@ impl Inner {
         let inner = self.clone();
         let owner2 = owner.clone();
         self.serialize_mutation(&owner, async move {
+            let freezing = inner.tracker_of(&owner2).and_then(|t| t.freezing());
+            if let Some(freezing) = freezing {
+                super::service::wait_done(freezing.done).await;
+            }
             if let Some(tracker) = inner.tracker_of(&owner2)
                 && clean(&tracker.meta.checkpoint_id) == checkpoint_id
             {
@@ -565,6 +569,9 @@ impl Inner {
                 }
                 if let Some(snapshot) = tracker.snapshot() {
                     let record = inner.store.load_turn_change_record(&owner2, &checkpoint_id).await;
+                    if record.as_ref().is_some_and(|r| obj_true(r, "contended")) {
+                        return Err(SnapshotRestoreError::Review(ReviewError::new(CONTENDED_UNDO_REASON)));
+                    }
                     let expected = record.as_ref().map(|r| clean(obj_str(r, "afterTree")).to_owned()).filter(|t| !t.is_empty());
                     return snapshot.restore_paths(expected.as_deref(), &paths_owned, mode, &checkpoint_id).await;
                 }

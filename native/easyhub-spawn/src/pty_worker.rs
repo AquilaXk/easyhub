@@ -1107,12 +1107,14 @@ struct WorkerShared {
     rows: u16,
     exited: Option<ExitStatus>,
     exited_at: Option<Instant>,
+    /// Number of IPC client handlers currently streaming a retained post-exit replay + `FRAME_EXITED`.
+    delivering_exit: usize,
     stopping: bool,
 }
 
 impl WorkerShared {
     fn new(cols: u16, rows: u16) -> Self {
-        Self { ring: VecDeque::new(), total_bytes: 0, client: None, cols, rows, exited: None, exited_at: None, stopping: false }
+        Self { ring: VecDeque::new(), total_bytes: 0, client: None, cols, rows, exited: None, exited_at: None, delivering_exit: 0, stopping: false }
     }
 
     fn push_output(&mut self, bytes: &[u8]) {
@@ -1346,6 +1348,7 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         {
             let mut state = lock_shared(&shared);
             if !state.stopping
+                && state.delivering_exit == 0
                 && let Some(exited_at) = state.exited_at
                 && exited_at.elapsed() >= exit_retention
             {
@@ -1409,6 +1412,12 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     let _ = fs::remove_file(&bound_endpoint);
     let _ = waiter_thread.join();
     let _ = reader_thread.join();
+    // Wait briefly for any in-flight IPC handler (e.g. post-exit ring + `FRAME_EXITED` delivery)
+    // to finish flushing before the worker process exits.
+    let handler_deadline = Instant::now() + WORKER_CONNECT_TIMEOUT;
+    while active_handlers.load(Ordering::Acquire) > 0 && Instant::now() < handler_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 
@@ -1474,8 +1483,22 @@ fn handle_worker_client(
     };
     let client_tx = Arc::new(Mutex::new(tx_stream));
 
+    struct ExitDeliveryGuard<'a> {
+        shared: &'a Mutex<WorkerShared>,
+        active: bool,
+    }
+    impl Drop for ExitDeliveryGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let mut state = lock_shared(self.shared);
+                state.delivering_exit = state.delivering_exit.saturating_sub(1);
+            }
+        }
+    }
+
     // Lock `client_tx` BEFORE publishing it into `shared.client` so `reader_thread` / `waiter_thread`
     // can never race `FRAME_OUTPUT` or `FRAME_EXITED` ahead of `FRAME_WELCOME` + ring snapshot.
+    let mut exit_guard = ExitDeliveryGuard { shared, active: false };
     let initial_exited = {
         let mut tx = client_tx.lock().unwrap_or_else(|e| e.into_inner());
         let (welcome_payload, snapshot, exited, previous) = {
@@ -1487,7 +1510,13 @@ fn handle_worker_client(
             });
             let (cursor, ring) = state.snapshot_from(requested_from);
             let welcome = encode_welcome(child_pid, state.cols, state.rows, exited_wire, cursor);
-            let previous = state.client.replace(Arc::clone(&client_tx));
+            let previous = if exited.is_some() {
+                state.delivering_exit += 1;
+                exit_guard.active = true;
+                None
+            } else {
+                state.client.replace(Arc::clone(&client_tx))
+            };
             (welcome, ring, exited, previous)
         };
         if let Some(previous) = previous {
@@ -1518,8 +1547,8 @@ fn handle_worker_client(
         }
         exited
     };
+    drop(exit_guard);
     if initial_exited.is_some() {
-        clear_client_if_same(shared, &client_tx);
         shutdown_ipc(&stream);
         return;
     }

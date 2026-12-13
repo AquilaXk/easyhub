@@ -19,7 +19,7 @@ use crate::surface::layout::{
 };
 use crate::transcript::scroll::anchor::Geometry;
 use crate::transcript::scroll::lock::{CommitFrame, RowIndex as LockRows};
-use crate::transcript::window::heights::{HeightParams, item_id, item_kind};
+use crate::transcript::window::heights::{HeightParams, item_fingerprint, item_id, item_kind};
 use crate::transcript::window::render_window::{WindowTuning, transcript_render_window};
 use crate::transcript::window::row_index::Items;
 use crate::transcript::window::visible_items::{overlay_hint_placement, visible_transcript_items};
@@ -428,36 +428,61 @@ impl AppState {
         };
         let mut grid = Grid::new(columns, rows);
         let frame = render_app(&props, &mut Painter::new(&mut grid));
-        let first_corpus_line = first_window_line + mounted.live_window.filter(|live| live.at == 0).map_or(0, |live| live.first);
-        let search_corpus_key =
-            crate::search::CorpusKey { revision, columns: frame_columns, line_count: window.total_rows, tool_output_expanded: self.tool_output_expanded };
-        if self.search.is_open() {
-            if self.search.index().cache_key() != Some(search_corpus_key) {
-                let mut rendered_items: Vec<Arc<Vec<Line>>> = Vec::with_capacity(list.len());
-                let now_ms = self.clock.now() as f64;
-                for at in 0..list.len() {
-                    if let Some(item) = list.get(at) {
-                        let (lines, _) = self.heights.lines_flagged(item, list.prev_kind(at), &params, 0, now_ms);
-                        rendered_items.push(lines);
-                    }
-                }
-                self.search.sync_corpus(search_corpus_key, rendered_items.iter().flat_map(|lines| lines.iter().map(|line| line.0.as_str())));
+        let (first_corpus_line, live_window_skip) = match mounted.live_window {
+            Some(live) if live.first > 0 && live.at == 0 => (first_window_line.saturating_add(live.first), None),
+            Some(live) if live.first > 0 => {
+                let live_start = self
+                    .scroll
+                    .geom
+                    .prefix_rows
+                    .as_deref()
+                    .and_then(|rows| rows.get(window.start_index.saturating_add(live.at)).copied())
+                    .unwrap_or(first_window_line);
+                (first_window_line, Some((live_start, live.first)))
             }
+            _ => (first_window_line, None),
+        };
+        let search_corpus_key = Self::search_corpus_key(&list, revision, frame_columns, window.total_rows, self.tool_output_expanded);
+        self.shown = ShownTranscript { top: frame.transcript_top, start: window.start_index, rows: mounted, plain: None };
+        // Publish the clean layout grid first so mouse clicks and drag selections never read the Find bar overlay.
+        self.publish_frame(&mut grid, &frame, rows_used, frame_columns);
+        if self.search.is_open() {
+            self.sync_search_corpus_for(&list, &params, search_corpus_key);
             if let Some(top) = frame.transcript_top {
-                let (vp_top, vp_bottom) = match self.shell_refs.transcript_viewport {
-                    Some(vp) => (u16::try_from(vp.top).unwrap_or(0), u16::try_from(vp.bottom).unwrap_or(rows)),
+                let (vp_top, vp_bottom_excl) = match self.shell_refs.transcript_viewport {
+                    // `TranscriptViewport::bottom` is inclusive; convert to exclusive for grid row slicing.
+                    Some(vp) => (u16::try_from(vp.top).unwrap_or(0), u16::try_from(vp.bottom.saturating_add(1)).unwrap_or(rows).min(rows)),
                     None => (0, rows),
                 };
-                self.search.apply_highlights(&mut grid, top, first_corpus_line, vp_top, vp_bottom);
-                if vp_bottom > vp_top {
-                    let bar_y = vp_bottom.saturating_sub(1);
-                    self.search.paint_bar(&mut grid, bar_y, u16::try_from(frame_columns).unwrap_or(columns));
+                self.search.apply_highlights(&mut grid, top, first_corpus_line, vp_top, vp_bottom_excl, live_window_skip);
+                if vp_bottom_excl > vp_top {
+                    // Anchor the Find bar at the top of the transcript viewport so bottom-aligned
+                    // messages and live streaming tails are never occluded.
+                    self.search.paint_bar(&mut grid, vp_top, u16::try_from(frame_columns).unwrap_or(columns));
                 }
             }
         }
-        self.shown = ShownTranscript { top: frame.transcript_top, start: window.start_index, rows: mounted, plain: None };
-        self.publish_frame(&mut grid, &frame, rows_used, frame_columns);
         (grid, frame.cursor)
+    }
+
+    fn search_corpus_key(list: &Items<'_>, revision: u64, columns: usize, line_count: usize, tool_output_expanded: bool) -> crate::search::CorpusKey {
+        let tail_fingerprint = list.len().checked_sub(1).and_then(|last| list.get(last)).map_or(0, item_fingerprint);
+        crate::search::CorpusKey { revision, columns, line_count, tool_output_expanded, tail_fingerprint }
+    }
+
+    fn sync_search_corpus_for(&mut self, list: &Items<'_>, params: &HeightParams, key: crate::search::CorpusKey) {
+        if self.search.index().cache_key() == Some(key) {
+            return;
+        }
+        let mut rendered_items: Vec<Arc<Vec<Line>>> = Vec::with_capacity(list.len());
+        let now_ms = self.clock.now() as f64;
+        for at in 0..list.len() {
+            if let Some(item) = list.get(at) {
+                let (lines, _) = self.heights.lines_flagged(item, list.prev_kind(at), params, 0, now_ms);
+                rendered_items.push(lines);
+            }
+        }
+        self.search.sync_corpus(key, rendered_items.iter().flat_map(|lines| lines.iter().map(|line| line.0.as_str())));
     }
 
     /// Synchronizes the cached transcript search corpus for keystroke handling between frames.
@@ -472,19 +497,8 @@ impl AppState {
         let params = HeightParams { columns: frame_columns, tool_output_expanded: self.tool_output_expanded };
         let revision = state.get("structureRevision").and_then(Value::as_u64).unwrap_or(0);
         let index = self.row_index.build(&list, &mut self.heights, &params, revision);
-        let key = crate::search::CorpusKey { revision, columns: frame_columns, line_count: index.total_rows, tool_output_expanded: self.tool_output_expanded };
-        if self.search.index().cache_key() == Some(key) {
-            return;
-        }
-        let mut rendered_items: Vec<Arc<Vec<Line>>> = Vec::with_capacity(list.len());
-        let now_ms = self.clock.now() as f64;
-        for at in 0..list.len() {
-            if let Some(item) = list.get(at) {
-                let (lines, _) = self.heights.lines_flagged(item, list.prev_kind(at), &params, 0, now_ms);
-                rendered_items.push(lines);
-            }
-        }
-        self.search.sync_corpus(key, rendered_items.iter().flat_map(|lines| lines.iter().map(|line| line.0.as_str())));
+        let key = Self::search_corpus_key(&list, revision, frame_columns, index.total_rows, self.tool_output_expanded);
+        self.sync_search_corpus_for(&list, &params, key);
     }
 
     /// What a painted frame tells the mouse, the prompt editor and the selection highlight.

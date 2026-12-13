@@ -64,6 +64,15 @@ pub async fn check_restore_nested_git(disk: &dyn ReviewDisk, root: &str, reject_
         for seg in segments.iter().take(segments.len().saturating_sub(1)) {
             cursor.push(seg);
             if checked_ancestors.insert(cursor.clone()) {
+                match disk.lstat(&cursor).await {
+                    Ok(Some(stat)) if stat.is_symlink => {
+                        return Err(ReviewError::new(format!("restore refused: symlinked ancestor directory along {rel}")));
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(error) => {
+                        return Err(ReviewError::new(format!("restore refused: could not inspect ancestor of {rel}: {error}")));
+                    }
+                }
                 match disk.lstat(&cursor.join(".git")).await {
                     Ok(Some(_)) => {
                         return Err(ReviewError::new(format!("restore refused: nested .git repository found at ancestor of {rel}")));

@@ -131,8 +131,8 @@ impl Decoder {
             return out;
         }
         self.deadline = None;
-        let had_pending_escape = self.has_pending_escape();
-        let bare_escape_chunk = !had_pending_escape && text == "\x1b";
+        let had_buffered = !self.tokenizer.buffer().is_empty();
+        let bare_escape_chunk = !had_buffered && !self.in_paste && text == "\x1b";
         let units: Vec<u16> = text.encode_utf16().collect();
         let parsed = self.parse(Some(&units), now);
         dispatch_all(parsed, &mut out);
@@ -143,7 +143,7 @@ impl Decoder {
             return out;
         }
         if bare_escape_chunk && self.has_pending_escape() {
-            out.extend(self.flush_pending_escape());
+            out.extend(self.flush_pending_escape_at(now));
         }
         if self.has_pending_escape() {
             self.deadline = Some(now + PENDING_ESCAPE_FLUSH);
@@ -156,7 +156,7 @@ impl Decoder {
         match self.deadline {
             Some(deadline) if now >= deadline => {
                 self.deadline = None;
-                self.flush_pending_escape()
+                self.flush_pending_escape_at(now)
             }
             _ => Vec::new(),
         }
@@ -183,10 +183,14 @@ impl Decoder {
 
     /// Force the buffered incomplete sequence out as keys (typically a lone Escape).
     pub fn flush_pending_escape(&mut self) -> Vec<InputEvent> {
+        self.flush_pending_escape_at(Instant::now())
+    }
+
+    fn flush_pending_escape_at(&mut self, now: Instant) -> Vec<InputEvent> {
         if self.in_paste || self.tokenizer.buffer().first() != Some(&0x1b) {
             return Vec::new();
         }
-        let parsed = self.parse(None, Instant::now());
+        let parsed = self.parse(None, now);
         let mut out = Vec::new();
         dispatch_all(parsed, &mut out);
         self.deadline = None;
@@ -672,6 +676,15 @@ mod tests {
             let events = d.feed(tail, t + Duration::from_millis(100));
             assert!(events.is_empty(), "delayed response tail (including BEL) must be dropped cleanly, got {events:?}");
         }
+
+        // Split ST (`\x1b` in one read, `\\` in the next) arriving after 20ms must NOT mis-flush as bare ESC.
+        let mut d = Decoder::new();
+        let t = Instant::now();
+        assert!(d.feed(b"\x1b]11;rgb:0000/0000/0000", t).is_empty());
+        assert!(d.next_deadline().is_none());
+        assert!(d.feed(b"\x1b", t + Duration::from_millis(50)).is_empty(), "lead ESC of ST must stay buffered");
+        assert!(d.next_deadline().is_none());
+        assert!(d.feed(b"\\z", t + Duration::from_millis(60)) == vec![key("z")]);
     }
 
     #[test]

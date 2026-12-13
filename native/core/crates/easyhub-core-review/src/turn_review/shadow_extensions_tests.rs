@@ -378,3 +378,96 @@ async fn multi_session_contention_refuses_one_click_undo_and_sequential_turns_re
     review.revert_turn_review(&ws_text, "s3", "cp3").await.unwrap();
     assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), before3);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_way_preserves_untouched_post_turn_files_and_handles_file_dir_replacement_and_symlink_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+    std::fs::write(ws.join("morph"), "originally a file\n").unwrap();
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+    let token = review.begin_turn(&ws_text, "s1", TurnOpen { checkpoint_id: "cp-edge".into() }).await.unwrap();
+
+    // Turn edits a.txt and replaces file `morph` with directory `morph/child.txt`.
+    let before_a = std::fs::read(ws.join("a.txt")).unwrap();
+    let after_a = b"turn-line-1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after_a).unwrap();
+    review
+        .record_tool_changes(
+            "s1",
+            &ws_text,
+            vec![CallChange { path: plain(&ws.join("a.txt")), new_path: None, before: ReviewContent::bytes(before_a), after: ReviewContent::bytes(after_a) }],
+        )
+        .await;
+    std::fs::remove_file(ws.join("morph")).unwrap();
+    std::fs::create_dir_all(ws.join("morph")).unwrap();
+    std::fs::write(ws.join("morph/child.txt"), "nested child\n").unwrap();
+    review.note_change(None);
+    assert!(review.complete_turn("s1", Some(&token)).await);
+
+    // After the turn, user creates an unrelated file `user_new.txt` and makes a non-overlapping edit on a.txt.
+    std::fs::write(ws.join("user_new.txt"), "keep me\n").unwrap();
+    std::fs::write(ws.join("a.txt"), "turn-line-1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nuser-tail\n").unwrap();
+
+    // Whole-turn ThreeWay restore (empty scope_paths) must:
+    // 1. Merge a.txt cleanly (undo line 1, keep user-tail),
+    // 2. Replace `morph/child.txt` directory back to regular file `morph`,
+    // 3. Preserve user's unrelated `user_new.txt` untouched with zero false conflict!
+    let outcome = review.restore_turn_with_mode(&ws_text, "s1", "cp-edge", &[], RestoreMode::ThreeWay).await.unwrap();
+    assert_eq!(outcome.merged_paths, vec!["a.txt"]);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nuser-tail\n");
+    assert!(ws.join("morph").is_file(), "morph must be restored back to a regular file");
+    assert_eq!(std::fs::read_to_string(ws.join("morph")).unwrap(), "originally a file\n");
+    assert_eq!(std::fs::read_to_string(ws.join("user_new.txt")).unwrap(), "keep me\n");
+
+    // Option-like ref injection to restore_overwritten_backup fails closed.
+    assert!(review.restore_overwritten_backup(&ws_text, "--all", &["a.txt".to_owned()]).await.is_err());
+
+    // Symlinked ancestor directory guard + plain non-Git directory accessed via symlinked path.
+    #[cfg(unix)]
+    {
+        let external_repo = base.join("external-repo");
+        std::fs::create_dir_all(external_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(external_repo.join("sub")).unwrap();
+        std::os::unix::fs::symlink(external_repo.join("sub"), ws.join("escape_link")).unwrap();
+        let (_repos, disk) = shadow_repos(&data);
+        let err = check_restore_nested_git(disk.as_ref(), &ws_text, false, &["escape_link/file.txt".to_owned()]).await.unwrap_err();
+        assert!(err.message.contains("symlinked ancestor"), "{}", err.message);
+
+        // Plain non-Git folder opened via a symlinked worktree path must still attribute tool edits
+        // to primary `files` (not leak them into `unattributedFiles`).
+        let real_plain = base.join("real-plain");
+        let link_plain = base.join("link-plain");
+        std::fs::create_dir_all(&real_plain).unwrap();
+        std::fs::write(real_plain.join("note.txt"), "v1\n").unwrap();
+        std::os::unix::fs::symlink(&real_plain, &link_plain).unwrap();
+
+        let link_text = plain(&link_plain);
+        let tok_plain = review.begin_turn(&link_text, "s-plain-link", TurnOpen { checkpoint_id: "cp-pl".into() }).await.unwrap();
+        std::fs::write(link_plain.join("note.txt"), "v2\n").unwrap();
+        review
+            .record_tool_changes(
+                "s-plain-link",
+                &link_text,
+                vec![CallChange {
+                    path: plain(&link_plain.join("note.txt")),
+                    new_path: None,
+                    before: ReviewContent::bytes(b"v1\n".to_vec()),
+                    after: ReviewContent::bytes(b"v2\n".to_vec()),
+                }],
+            )
+            .await;
+        assert!(review.complete_turn("s-plain-link", Some(&tok_plain)).await);
+        let changes = review.turn_changes("s-plain-link", ChangesRead { checkpoint_id: "cp-pl".into(), patch: false, file: None }).await.unwrap();
+        let files: Vec<&str> = changes["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+        assert_eq!(files, vec!["note.txt"], "symlinked plain-folder edit must land in primary files");
+        assert!(changes.get("unattributedFiles").is_none(), "primary tool edit must not leak into unattributedFiles");
+        let rev = changes["revision"].as_f64().unwrap();
+        review.revert_turn_changes("s-plain-link", "cp-pl", None, rev).await.unwrap();
+        assert_eq!(std::fs::read_to_string(real_plain.join("note.txt")).unwrap(), "v1\n");
+    }
+}

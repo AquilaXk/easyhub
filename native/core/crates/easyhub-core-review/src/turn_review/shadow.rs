@@ -509,7 +509,7 @@ impl ShadowRepos {
     pub(super) async fn state_for_root_kind(&self, root: &str, is_git_repo: bool) -> Arc<Root> {
         let ignores_case = probe_ignores_case(self.shared.disk.as_ref(), root).await;
         let key = fold_path_key(root, ignores_case);
-        let digest = Sha256::digest(shadow_key(root).as_bytes());
+        let digest = Sha256::digest(key.as_bytes());
         let name: String = digest.iter().flat_map(|b| [b >> 4, b & 15]).take(24).map(|n| char::from_digit(n as u32, 16).expect("hex")).collect();
         let git_dir = self.shared.store.join(name);
         let mut states = self.shared.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -589,7 +589,12 @@ impl ShadowRepos {
         if text.is_empty() {
             return (removed, kept);
         }
-        let keys: HashSet<String> = [shadow_key(&nodepath::resolve_host(&[text])), shadow_key(&canonical_path(text))].into_iter().collect();
+        let resolved = nodepath::resolve_host(&[text]);
+        let canonical = canonical_path(text);
+        let keys: HashSet<String> =
+            [fold_path_key(&resolved, false), fold_path_key(&resolved, true), fold_path_key(&canonical, false), fold_path_key(&canonical, true)]
+                .into_iter()
+                .collect();
         let mut git_dirs: Vec<PathBuf> = Vec::new();
         let add_dir = |dir: PathBuf, dirs: &mut Vec<PathBuf>| {
             if !dirs.contains(&dir) {
@@ -1462,7 +1467,7 @@ impl Root {
         let out = write_all?;
         if out.code == 0 {
             Ok(Some(out.stdout))
-        } else if out.code > 0 {
+        } else if (1..=127).contains(&out.code) {
             Ok(None)
         } else {
             Err(format!("git merge-file failed ({}): {}", out.code, clean(&String::from_utf8_lossy(&out.stderr))))
@@ -1597,6 +1602,11 @@ impl Root {
                         continue;
                     }
                     RestoreMode::ThreeWay => {
+                        // When target == expected, the turn made no change to this path; preserve
+                        // the user's post-turn creation, deletion, or edit untouched.
+                        if t_oid == e_oid {
+                            continue;
+                        }
                         let merged = match (c_oid, e_oid, t_oid) {
                             (Some(co), Some(eo), Some(to)) => {
                                 let cur = self.blob_bytes(co).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
@@ -1644,17 +1654,44 @@ impl Root {
         };
 
         let mut restored_paths = Vec::new();
+        // Remove absent paths BEFORE checking out restored paths so file<->directory replacements
+        // (e.g. `foo` file replaced by `foo/bar.txt` or vice versa) never collide on disk.
+        let root_buf = PathBuf::from(&self.root);
+        for rel in &absent_remove {
+            let full = PathBuf::from(nodepath::resolve_host(&[&self.root, rel]));
+            self.disk().remove(&full).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e.to_string())))?;
+            // Prune now-empty directories strictly under `self.root` so a file replacing a directory can land.
+            let mut dir = full.parent();
+            while let Some(parent) = dir {
+                if parent == root_buf.as_path() || !parent.starts_with(&root_buf) {
+                    break;
+                }
+                match self.disk().list(parent).await {
+                    Ok(entries) if entries.is_empty() => {
+                        let _ = self.disk().remove_tree(parent).await;
+                        dir = parent.parent();
+                    }
+                    _ => break,
+                }
+            }
+            restored_paths.push(rel.clone());
+        }
+        for rel in &present_restore {
+            let full = PathBuf::from(nodepath::resolve_host(&[&self.root, rel]));
+            // If an empty directory remains where a regular file is being restored (already verified
+            // free of nested `.git` above), remove it before `git checkout`.
+            if let Ok(Some(stat)) = self.disk().lstat(&full).await
+                && stat.is_dir
+            {
+                self.disk().remove_tree(&full).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e.to_string())))?;
+            }
+        }
         for chunk in present_restore.chunks(RESTORE_CHECKOUT_BATCH) {
             let literal: Vec<String> = chunk.iter().map(|p| literal_pathspec(p)).collect();
             let mut args: Vec<&str> = vec!["checkout", target_tree, "--"];
             args.extend(literal.iter().map(String::as_str));
             self.shadow(&args, Vec::new()).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
             restored_paths.extend(chunk.iter().cloned());
-        }
-        for rel in &absent_remove {
-            let full = PathBuf::from(nodepath::resolve_host(&[&self.root, rel]));
-            self.disk().remove(&full).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e.to_string())))?;
-            restored_paths.push(rel.clone());
         }
         let mut merged_paths = Vec::new();
         for (rel, bytes) in merged_writes {
@@ -1675,8 +1712,8 @@ impl Root {
     /// Restores files from a previously recorded `overwritten` rollback commit/ref in 1 click.
     pub(super) async fn restore_overwritten_commit(&self, commit_or_ref: &str, scope_paths: &[String]) -> Result<Vec<String>, ReviewError> {
         let target_ref = clean(commit_or_ref);
-        if target_ref.is_empty() {
-            return Err(ReviewError::type_error("overwritten commit or ref is required"));
+        if target_ref.is_empty() || target_ref.starts_with('-') {
+            return Err(ReviewError::type_error("valid overwritten commit or ref is required"));
         }
         self.ensure_state().await.map_err(ReviewError::new)?;
         let spec = format!("{target_ref}^{{tree}}");

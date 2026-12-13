@@ -28,6 +28,9 @@ pub struct CorpusKey {
     pub columns: usize,
     pub line_count: usize,
     pub tool_output_expanded: bool,
+    /// Fingerprint of the streaming tail (or last item) so in-place streaming updates within the
+    /// same line count still invalidate the cached search corpus.
+    pub tail_fingerprint: u64,
 }
 
 /// One grapheme cluster's folded byte range and terminal display column range.
@@ -484,27 +487,66 @@ impl TranscriptSearch {
     }
 
     /// Computes the transcript scroll offset (rows above the bottom edge) that brings the active
-    /// match's line near the vertical center of a viewport of `view_rows` rows.
+    /// match's line near the vertical center of a viewport of `view_rows` rows (reserving 1 row for
+    /// the bottom Find bar when `view_rows > 1`).
     pub fn scroll_offset_for_active(&self, total_rows: usize, view_rows: usize) -> Option<usize> {
         let active = self.active_match()?;
         if total_rows <= view_rows || view_rows == 0 {
             return Some(0);
         }
         let max_scroll = total_rows - view_rows;
-        let target_top = active.line.saturating_sub(view_rows / 2).min(max_scroll);
+        let visible_rows = view_rows.saturating_sub(1).max(1);
+        let target_top = active.line.saturating_sub(visible_rows / 2).min(max_scroll);
         Some(max_scroll.saturating_sub(target_top))
     }
 
     /// Highlights all visible matches in `grid` for transcript lines whose corpus line index
-    /// `line_idx` maps to screen row `y = transcript_top + (line_idx - first_corpus_line)`.
-    pub fn apply_highlights(&self, grid: &mut Grid, transcript_top: i32, first_corpus_line: usize, viewport_top: u16, viewport_bottom: u16) {
+    /// `line_idx` maps to screen row `y = transcript_top + (line_idx - first_corpus_line)` (less
+    /// any `live_trimmed` prefix rows sliced out at `live_corpus_start` when a non-first mounted
+    /// streaming item uses a live window). Uses binary search on the line-sorted match list so
+    /// per-frame work is O(log M + visible_matches).
+    pub fn apply_highlights(
+        &self,
+        grid: &mut Grid,
+        transcript_top: i32,
+        first_corpus_line: usize,
+        viewport_top: u16,
+        viewport_bottom: u16,
+        live_window_skip: Option<(usize, usize)>,
+    ) {
         if !self.is_open() || self.matches.is_empty() || grid.width == 0 || grid.height == 0 {
             return;
         }
         let vp_top = i32::from(viewport_top);
         let vp_bottom = i32::from(viewport_bottom.min(grid.height));
-        for (idx, m) in self.matches.iter().enumerate() {
-            let Some(rel_line) = m.line.checked_sub(first_corpus_line) else { continue };
+        if vp_bottom <= vp_top {
+            return;
+        }
+        let min_rel = vp_top.saturating_sub(transcript_top).max(0) as usize;
+        let max_rel_excl = vp_bottom.saturating_sub(transcript_top).max(0) as usize;
+        if max_rel_excl == 0 {
+            return;
+        }
+        let live_extra = live_window_skip.map_or(0, |(_, trimmed)| trimmed);
+        let min_line = first_corpus_line.saturating_add(min_rel);
+        let max_line_excl = first_corpus_line.saturating_add(max_rel_excl).saturating_add(live_extra);
+
+        let start_idx = self.matches.partition_point(|m| m.line < min_line);
+        for (idx, m) in self.matches.iter().enumerate().skip(start_idx) {
+            if m.line >= max_line_excl {
+                break;
+            }
+            let Some(mut rel_line) = m.line.checked_sub(first_corpus_line) else { continue };
+            if let Some((live_start, live_trimmed)) = live_window_skip
+                && live_trimmed > 0
+                && m.line >= live_start
+            {
+                let live_end = live_start.saturating_add(live_trimmed);
+                if m.line < live_end {
+                    continue;
+                }
+                rel_line = rel_line.saturating_sub(live_trimmed);
+            }
             let y = transcript_top.saturating_add(rel_line as i32);
             if y < vp_top || y >= vp_bottom {
                 continue;
@@ -563,7 +605,7 @@ mod tests {
     use super::*;
 
     fn key(rev: u64, n: usize) -> CorpusKey {
-        CorpusKey { revision: rev, columns: 80, line_count: n, tool_output_expanded: false }
+        CorpusKey { revision: rev, columns: 80, line_count: n, tool_output_expanded: false, tail_fingerprint: 0 }
     }
 
     #[test]
@@ -643,10 +685,23 @@ mod tests {
                 painter.line(0, row as i32, text, Style::default());
             }
         }
-        search.apply_highlights(&mut grid, 0, 0, 0, 4);
+        search.apply_highlights(&mut grid, 0, 0, 0, 4, None);
         assert_eq!(grid.row(0)[0].style.bg, Color::Literal(MATCH_BG));
         assert_eq!(grid.row(2)[0].style.bg, Color::Literal(ACTIVE_MATCH_BG));
         assert_eq!(grid.row(2)[0].style.fg, Color::Literal(ACTIVE_MATCH_FG));
+
+        // Verify live_window_skip hides sliced lines and shifts lines after the slice up cleanly.
+        let mut live_grid = Grid::new(20, 5);
+        let mut live_search = TranscriptSearch::new();
+        live_search.open();
+        let live_lines = ["head match", "trimmed match", "trimmed 2", "visible tail match"];
+        live_search.sync_corpus(key(2, live_lines.len()), live_lines);
+        live_search.set_query("match");
+        // Item 0 = line 0 (row 0); Item 1 starts at corpus line 1 with 2 lines trimmed -> line 3 renders at row 1.
+        live_search.apply_highlights(&mut live_grid, 0, 0, 0, 4, Some((1, 2)));
+        assert_eq!(live_grid.row(0)[5].style.bg, Color::Literal(ACTIVE_MATCH_BG));
+        assert_eq!(live_grid.row(1)[13].style.bg, Color::Literal(MATCH_BG));
+        assert_eq!(live_grid.row(3)[13].style.bg, Color::Default);
 
         search.paint_bar(&mut grid, 4, 20);
         assert!(grid.row_text(4).contains("Find: alpha"));
@@ -726,15 +781,90 @@ mod tests {
         app.on_key("", &(KeyFlags::RETURN_KEY | KeyFlags::SHIFT));
         assert_eq!(app.transcript_search().counter_label(), "1/3");
 
-        // Frame renders search bar and highlights match cells on the grid.
+        // Frame renders search bar and highlights match cells on the grid without polluting rendered_grid.
         let (grid, _) = app.render_frame(80, 24);
         let any_bar = (0..grid.height).any(|y| grid.row_text(y).contains("Find: needle  [1/3]"));
         assert!(any_bar, "expected Find bar on rendered grid");
         let any_active_bg = (0..grid.height).any(|y| grid.row(y).iter().any(|c| c.style.bg == Color::Literal(ACTIVE_MATCH_BG)));
         assert!(any_active_bg, "expected active match highlight on rendered grid");
+        let snapshot = app.rendered_grid.as_ref().expect("rendered_grid published");
+        let snapshot_has_bar = (0..snapshot.height).any(|y| snapshot.row_text(y).contains("Find: needle"));
+        assert!(!snapshot_has_bar, "selection snapshot grid must not be polluted by Find bar overlay");
 
         // Escape closes search.
         app.on_key("", &KeyFlags::ESCAPE);
         assert!(!app.transcript_search().is_open());
+    }
+
+    #[test]
+    fn streaming_tail_update_on_same_line_invalidates_search_corpus() {
+        use crate::app::{AppOptions, AppState, clock::Clock, store::AppStore};
+        use easyhub_term::KeyFlags;
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        struct MutableStore(Arc<Mutex<Arc<Value>>>);
+        impl AppStore for MutableStore {
+            fn call(&mut self, _: &str, _: &[Value]) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn has_method(&self, _: &str) -> bool {
+                false
+            }
+            fn state(&self) -> Arc<Value> {
+                Arc::clone(&self.0.lock().unwrap())
+            }
+            fn tick(&mut self) -> bool {
+                false
+            }
+            fn push_notice(&mut self, _: &str, _: &str) {}
+            fn submit(&mut self, _: &Value, _: &Value) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn abort(&mut self, _: &Value) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn restore_queued(&mut self, _: &str) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn resolve_tool_approval(&mut self, _: &str, _: &Value) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn onboarding_completed(&mut self) -> bool {
+                true
+            }
+            fn dispose(&mut self, _: &str) -> bool {
+                true
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(Arc::new(json!({
+            "sessionId": "sess-stream",
+            "structureRevision": 1,
+            "items": [{ "id": "m1", "kind": "user", "text": "hello" }],
+            "streamingTail": { "id": "s1", "kind": "assistant", "streaming": true, "text": "working" }
+        }))));
+        let mut app = AppState::new(
+            Box::new(MutableStore(Arc::clone(&shared))),
+            Clock::new(1000),
+            AppOptions { onboarding_completed: Some(true), ..AppOptions::default() },
+        );
+        let _ = app.render_frame(80, 24);
+        app.on_key("f", &KeyFlags { ctrl: true, ..KeyFlags::default() });
+        app.on_key("foundme", &KeyFlags::default());
+        assert_eq!(app.transcript_search().matches().len(), 0);
+
+        // Append text to the SAME streaming tail line (structureRevision and line_count stay identical!).
+        *shared.lock().unwrap() = Arc::new(json!({
+            "sessionId": "sess-stream",
+            "structureRevision": 1,
+            "items": [{ "id": "m1", "kind": "user", "text": "hello" }],
+            "streamingTail": { "id": "s1", "kind": "assistant", "streaming": true, "text": "working foundme" }
+        }));
+        let (grid, _) = app.render_frame(80, 24);
+        assert_eq!(app.transcript_search().matches().len(), 1, "same-line streaming tail append must refresh search corpus");
+        assert_eq!(app.transcript_search().counter_label(), "1/1");
+        let any_active_bg = (0..grid.height).any(|y| grid.row(y).iter().any(|c| c.style.bg == Color::Literal(ACTIVE_MATCH_BG)));
+        assert!(any_active_bg, "newly streamed match must highlight immediately");
     }
 }

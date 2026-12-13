@@ -1022,12 +1022,19 @@ impl GlobalKeyHost for AppState {
 
 impl AppState {
     fn scroll_to_active_search_match(&mut self) {
-        let total = self.scroll.geom.total_rows;
+        let total = self.scroll.geom.total_rows.max(self.search.index().line_count());
         let view = self.scroll.geom.view_rows;
         if let Some(target_offset) = self.search.scroll_offset_for_active(total, view) {
             let delta = target_offset as i64 - self.scroll.scroll_offset as i64;
             if delta != 0 {
-                GlobalKeyHost::scroll_transcript_rows(self, delta);
+                if self.mouse.is_some() {
+                    GlobalKeyHost::scroll_transcript_rows(self, delta);
+                } else {
+                    let clamped = target_offset.min(self.scroll.max_scroll_rows);
+                    self.scroll.scroll_offset = clamped;
+                    self.scroll.target = clamped as f64;
+                    self.scroll.position = clamped as f64;
+                }
             }
         }
     }
