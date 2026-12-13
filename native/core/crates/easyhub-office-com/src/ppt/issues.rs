@@ -123,18 +123,17 @@ fn upright_bounds(turn: f64, bound_width: f32, bound_height: f32) -> (f32, f32) 
     (((width * cos - height * sin) / det) as f32, ((height * cos - width * sin) / det) as f32)
 }
 
+struct TextShape<'a> {
+    shape: &'a Com,
+    chains: &'a Chains,
+    frame: &'a Frame,
+    path: &'a str,
+    index: usize,
+}
+
 /// The text checks of one shape that has text and is not a motif. A failure ends them and keeps what was found.
-fn inspect_text(
-    shape: &Com,
-    chains: &Chains,
-    frame: &Frame,
-    path: &str,
-    shape_index: usize,
-    slide_size: (f32, f32),
-    fonts: &FontSet,
-    counts: &mut SlideCounts,
-    issues: &mut Vec<Value>,
-) -> Result<()> {
+fn inspect_text(target: &TextShape<'_>, slide_size: (f32, f32), fonts: &FontSet, counts: &mut SlideCounts, issues: &mut Vec<Value>) -> Result<()> {
+    let TextShape { shape, chains, frame, path, index: shape_index } = *target;
     counts.text_shapes += 1;
     counts.text_boxes.push(TextBox {
         index: shape_index,
@@ -237,7 +236,8 @@ fn inspect_shape(
     let frame = Frame::read(shape)?;
     let _ = (|| -> Result<()> {
         if truth(&chains.frame) && truth(&chains.frame.member("HasText")?) && !is_motif {
-            inspect_text(shape, &chains, &frame, &path, shape_index, slide_size, fonts, counts, issues)?;
+            let target = TextShape { shape, chains: &chains, frame: &frame, path: &path, index: shape_index };
+            inspect_text(&target, slide_size, fonts, counts, issues)?;
         }
         Ok(())
     })();

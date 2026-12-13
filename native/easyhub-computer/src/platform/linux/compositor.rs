@@ -67,7 +67,19 @@ fn text(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-fn window(handle: Wid, title: String, app: String, pid: i64, focused: bool, minimized: bool, maximized: bool, rect: (i32, i32, i32, i32)) -> WindowInfo {
+struct CompositorWindow {
+    handle: Wid,
+    title: String,
+    app: String,
+    pid: i64,
+    focused: bool,
+    minimized: bool,
+    maximized: bool,
+    rect: (i32, i32, i32, i32),
+}
+
+fn window(spec: CompositorWindow) -> WindowInfo {
+    let CompositorWindow { handle, title, app, pid, focused, minimized, maximized, rect } = spec;
     WindowInfo {
         handle,
         title,
@@ -98,16 +110,16 @@ fn sway_windows(node: &Value, out: &mut Vec<WindowInfo>) {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| node.pointer("/window_properties/class").and_then(Value::as_str).unwrap_or_default().to_string());
-        out.push(window(
-            node.get("id").and_then(Value::as_u64).unwrap_or(0),
-            text(node, "name"),
+        out.push(window(CompositorWindow {
+            handle: node.get("id").and_then(Value::as_u64).unwrap_or(0),
+            title: text(node, "name"),
             app,
-            node.get("pid").and_then(Value::as_i64).unwrap_or(0),
-            node.get("focused").and_then(Value::as_bool).unwrap_or(false),
-            !node.get("visible").and_then(Value::as_bool).unwrap_or(true),
-            node.get("fullscreen_mode").and_then(Value::as_i64).unwrap_or(0) != 0,
-            (int(&rect, "x") + int(&inner, "x"), int(&rect, "y") + int(&inner, "y"), int(&inner, "width"), int(&inner, "height")),
-        ));
+            pid: node.get("pid").and_then(Value::as_i64).unwrap_or(0),
+            focused: node.get("focused").and_then(Value::as_bool).unwrap_or(false),
+            minimized: !node.get("visible").and_then(Value::as_bool).unwrap_or(true),
+            maximized: node.get("fullscreen_mode").and_then(Value::as_i64).unwrap_or(0) != 0,
+            rect: (int(&rect, "x") + int(&inner, "x"), int(&rect, "y") + int(&inner, "y"), int(&inner, "width"), int(&inner, "height")),
+        }));
     }
     for key in ["nodes", "floating_nodes"] {
         for child in node.get(key).and_then(Value::as_array).into_iter().flatten() {
@@ -148,31 +160,31 @@ impl Compositor {
                     let size = client.get("size").and_then(Value::as_array).cloned().unwrap_or_default();
                     let number = |list: &Vec<Value>, index: usize| list.get(index).and_then(Value::as_f64).unwrap_or(0.0) as i32;
                     let handle = hypr_address(client);
-                    windows.push(window(
+                    windows.push(window(CompositorWindow {
                         handle,
-                        text(client, "title"),
-                        text(client, "class"),
-                        client.get("pid").and_then(Value::as_i64).unwrap_or(0),
-                        handle == active,
-                        client.get("hidden").and_then(Value::as_bool).unwrap_or(false),
-                        client.get("fullscreen").is_some_and(|value| value.as_bool().unwrap_or(false) || value.as_i64().unwrap_or(0) != 0),
-                        (number(&at, 0), number(&at, 1), number(&size, 0), number(&size, 1)),
-                    ));
+                        title: text(client, "title"),
+                        app: text(client, "class"),
+                        pid: client.get("pid").and_then(Value::as_i64).unwrap_or(0),
+                        focused: handle == active,
+                        minimized: client.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                        maximized: client.get("fullscreen").is_some_and(|value| value.as_bool().unwrap_or(false) || value.as_i64().unwrap_or(0) != 0),
+                        rect: (number(&at, 0), number(&at, 1), number(&size, 0), number(&size, 1)),
+                    }));
                 }
             }
             Compositor::Gnome => {
                 for item in gnome_json("List", &())?.as_array()? {
                     let flag = |key: &str| item.get(key).and_then(Value::as_bool).unwrap_or(false);
-                    windows.push(window(
-                        item.get("id").and_then(Value::as_u64).unwrap_or(0),
-                        text(item, "title"),
-                        text(item, "app"),
-                        item.get("pid").and_then(Value::as_i64).unwrap_or(0),
-                        flag("focus"),
-                        flag("minimized"),
-                        flag("maximized"),
-                        (int(item, "x"), int(item, "y"), int(item, "width"), int(item, "height")),
-                    ));
+                    windows.push(window(CompositorWindow {
+                        handle: item.get("id").and_then(Value::as_u64).unwrap_or(0),
+                        title: text(item, "title"),
+                        app: text(item, "app"),
+                        pid: item.get("pid").and_then(Value::as_i64).unwrap_or(0),
+                        focused: flag("focus"),
+                        minimized: flag("minimized"),
+                        maximized: flag("maximized"),
+                        rect: (int(item, "x"), int(item, "y"), int(item, "width"), int(item, "height")),
+                    }));
                 }
                 windows.sort_by_key(|window| !window.focused);
             }

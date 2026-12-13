@@ -187,23 +187,12 @@ fn rotate_in_place(width: f64, height: f64, rotation: u32) -> Vec<String> {
     vec![translate(x, y), rotate_radians(degrees_to_radians(angle))]
 }
 
-fn draw_check_box(
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    thickness: f64,
-    border_width: f64,
-    mark_color: Color,
-    color: Option<Color>,
-    border_color: Option<Color>,
-    filled: bool,
-) -> Vec<String> {
-    let outline = draw_rectangle(&RectangleStyle { x, y, width, height, border_width, color, border_color });
+fn draw_check_box(rect: &RectangleStyle, thickness: f64, mark_color: Color, filled: bool) -> Vec<String> {
+    let outline = draw_rectangle(rect);
     if !filled {
         return outline;
     }
-    let mark = draw_check_mark(width / 2.0, height / 2.0, width.min(height) / 2.0, thickness, Some(mark_color));
+    let mark = draw_check_mark(rect.width / 2.0, rect.height / 2.0, rect.width.min(rect.height) / 2.0, thickness, Some(mark_color));
     let mut ops = vec!["q".to_owned()];
     ops.extend(outline);
     ops.extend(mark);
@@ -242,7 +231,7 @@ fn draw_ellipse(x: f64, y: f64, x_scale: f64, y_scale: f64, color: Option<Color>
     ops
 }
 
-fn draw_radio_button(
+struct RadioButtonStyle {
     x: f64,
     y: f64,
     width: f64,
@@ -252,13 +241,15 @@ fn draw_radio_button(
     color: Option<Color>,
     border_color: Option<Color>,
     filled: bool,
-) -> Vec<String> {
-    let scale = width.min(height) / 2.0;
-    let outline = draw_ellipse(x, y, scale, scale, color, border_color, border_width);
-    if !filled {
+}
+
+fn draw_radio_button(style: &RadioButtonStyle) -> Vec<String> {
+    let scale = style.width.min(style.height) / 2.0;
+    let outline = draw_ellipse(style.x, style.y, scale, scale, style.color, style.border_color, style.border_width);
+    if !style.filled {
         return outline;
     }
-    let dot = draw_ellipse(x, y, scale * 0.45, scale * 0.45, Some(dot_color), None, 0.0);
+    let dot = draw_ellipse(style.x, style.y, scale * 0.45, scale * 0.45, Some(style.dot_color), None, 0.0);
     let mut ops = vec!["q".to_owned()];
     ops.extend(outline);
     ops.extend(dot);
@@ -749,9 +740,32 @@ fn checkbox_ops(store: &mut ObjectStore, field: Ref, widget: &Widget, radio: boo
     let border = g.border_width;
     let draw = |background: Option<Color>, filled: bool| -> Vec<String> {
         let drawn = if radio {
-            draw_radio_button(g.width / 2.0, g.height / 2.0, g.width - border, g.height - border, border, text_color, background, Some(border_color), filled)
+            draw_radio_button(&RadioButtonStyle {
+                x: g.width / 2.0,
+                y: g.height / 2.0,
+                width: g.width - border,
+                height: g.height - border,
+                border_width: border,
+                dot_color: text_color,
+                color: background,
+                border_color: Some(border_color),
+                filled,
+            })
         } else {
-            draw_check_box(border / 2.0, border / 2.0, g.width - border, g.height - border, 1.5, border, text_color, background, Some(border_color), filled)
+            draw_check_box(
+                &RectangleStyle {
+                    x: border / 2.0,
+                    y: border / 2.0,
+                    width: g.width - border,
+                    height: g.height - border,
+                    border_width: border,
+                    color: background,
+                    border_color: Some(border_color),
+                },
+                1.5,
+                text_color,
+                filled,
+            )
         };
         with_rotation(&g.rotate, drawn)
     };

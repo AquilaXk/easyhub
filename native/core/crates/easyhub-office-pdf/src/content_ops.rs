@@ -181,6 +181,34 @@ pub(crate) struct PageInk {
     states: Vec<(String, Dict)>,
 }
 
+struct InkText<'a> {
+    lines: &'a [Vec<u8>],
+    font: &'a str,
+    size: f64,
+    color: [f64; 3],
+    rotate: f64,
+    x: f64,
+    y: f64,
+    state: Option<&'a str>,
+}
+
+pub(crate) struct InkRect<'a> {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) fill: Option<[f64; 3]>,
+    pub(crate) stroke: Option<[f64; 3]>,
+    pub(crate) border_width: f64,
+    pub(crate) state: Option<&'a str>,
+}
+
+struct StampTarget<'a> {
+    font_name: &'a str,
+    page: Ref,
+    text: &'a str,
+}
+
 impl PageInk {
     pub(crate) fn new(document: &PdfDocument, page: Ref) -> Self {
         let resources = page_resources(document, page);
@@ -233,7 +261,8 @@ impl PageInk {
     }
 
     /// `drawLinesOfText`: the lines in one text object, turned by `rotate` (radians) about their start.
-    fn draw_text(&mut self, lines: &[Vec<u8>], font: &str, size: f64, color: [f64; 3], rotate: f64, x: f64, y: f64, state: Option<&str>) {
+    fn draw_text(&mut self, spec: &InkText<'_>) {
+        let InkText { lines, font, size, color, rotate, x, y, state } = *spec;
         let mut ops = String::from("q\n");
         if let Some(state) = state {
             ops.push_str(&format!("/{state} gs\n"));
@@ -259,17 +288,8 @@ impl PageInk {
     }
 
     /// `drawRectangle`: filled when it has a colour and a border, outlined when it has a border colour only.
-    pub(crate) fn draw_rectangle(
-        &mut self,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        fill: Option<[f64; 3]>,
-        stroke: Option<[f64; 3]>,
-        border_width: f64,
-        state: Option<&str>,
-    ) {
+    pub(crate) fn draw_rectangle(&mut self, spec: &InkRect<'_>) {
+        let InkRect { x, y, width, height, fill, stroke, border_width, state } = *spec;
         let mut ops = String::from("q\n");
         if let Some(state) = state {
             ops.push_str(&format!("/{state} gs\n"));
@@ -470,11 +490,10 @@ impl ContentOperations {
         document: &PdfDocument,
         ink: &mut PageInk,
         rng: &mut SuffixRng,
-        font_name: &str,
-        page: Ref,
-        text: &str,
+        target: &StampTarget<'_>,
         stamp: &Stamp<'_>,
     ) -> Result<(), AnalysisError> {
+        let StampTarget { font_name, page, text } = *target;
         let text_width = stamp.font.width_of_text_at_size(text, stamp.size).map_err(embed_error)?;
         let spin = page_spin(document, page);
         let media = document.media_box(page).map_err(edit_error)?;
@@ -492,7 +511,7 @@ impl ContentOperations {
         let state = ink.state(rng, stamp.opacity, None);
         let lines = text_lines(text).iter().map(|line| stamp.font.encode_text(line).map_err(embed_error)).collect::<Result<Vec<_>, _>>()?;
         let size = if stamp.size.is_nan() || stamp.size == 0.0 { DEFAULT_FONT_SIZE } else { stamp.size };
-        ink.draw_text(&lines, font_name, size, color, (stamp.angle + spin as f64) * PI / 180.0, x, y, Some(&state));
+        ink.draw_text(&InkText { lines: &lines, font: font_name, size, color, rotate: (stamp.angle + spin as f64) * PI / 180.0, x, y, state: Some(&state) });
         Ok(())
     }
 
@@ -537,7 +556,7 @@ impl ContentOperations {
             let text = template.replace("{page}", &(selected.index + 1).to_string()).replace("{pages}", &page_count.to_string());
             let mut ink = PageInk::new(&state.document, selected.page);
             let font_name = ink.font(&mut rng, font_ref);
-            self.stamp_text(&state.document, &mut ink, &mut rng, &font_name, selected.page, &text, &stamp)?;
+            self.stamp_text(&state.document, &mut ink, &mut rng, &StampTarget { font_name: &font_name, page: selected.page, text: &text }, &stamp)?;
             ink.commit(&mut state.document, &self.wrapped);
             pages.push(json!(selected.index + 1));
         }
@@ -574,7 +593,16 @@ impl ContentOperations {
             let ink = &mut inks[at].1;
             // Multiply keeps the glyphs under the mark legible, the way a marker pen does.
             let gs = ink.state(&mut rng, opacity, Some("Multiply"));
-            ink.draw_rectangle(mark.x - 1.0, mark.y - 1.0, mark.width + 2.0, mark.height + 2.0, Some(fill), None, 0.0, Some(&gs));
+            ink.draw_rectangle(&InkRect {
+                x: mark.x - 1.0,
+                y: mark.y - 1.0,
+                width: mark.width + 2.0,
+                height: mark.height + 2.0,
+                fill: Some(fill),
+                stroke: None,
+                border_width: 0.0,
+                state: Some(&gs),
+            });
         }
         for (_, ink) in inks {
             ink.commit(&mut state.document, &self.wrapped);
@@ -827,9 +855,27 @@ impl ContentOperations {
         let mut outline = |copy: &mut PdfDocument, page: Ref, rect: [f64; 4], label: &str| -> Result<(), AnalysisError> {
             let mut ink = PageInk::new(copy, page);
             let font_name = ink.font(&mut rng, reference);
-            ink.draw_rectangle(rect[0], rect[1], rect[2], rect[3], None, Some(ink_color), 1.0, None);
+            ink.draw_rectangle(&InkRect {
+                x: rect[0],
+                y: rect[1],
+                width: rect[2],
+                height: rect[3],
+                fill: None,
+                stroke: Some(ink_color),
+                border_width: 1.0,
+                state: None,
+            });
             let lines = text_lines(label).iter().map(|line| chosen.font.encode_text(line).map_err(embed_error)).collect::<Result<Vec<_>, _>>()?;
-            ink.draw_text(&lines, &font_name, 7.0, ink_color, 0.0, rect[0], rect[1] + rect[3] + 2.0, None);
+            ink.draw_text(&InkText {
+                lines: &lines,
+                font: &font_name,
+                size: 7.0,
+                color: ink_color,
+                rotate: 0.0,
+                x: rect[0],
+                y: rect[1] + rect[3] + 2.0,
+                state: None,
+            });
             ink.commit(copy, &wrapped);
             Ok(())
         };

@@ -191,7 +191,7 @@ impl Host {
                 (point.int("x").unwrap_or(0) as i32, point.int("y").unwrap_or(0) as i32)
             })
             .collect();
-        self.drag_points(req, info.handle, &points, modifiers, button, allowed, None)
+        self.drag_points(req, DragPoints { target: info.handle, points: &points, modifiers, button, allowed, element: None })
     }
 
     fn drag_coordinates(&self, req: &Req, modifiers: &[Mod], button: Button, allowed: &[String]) -> Res<Obj> {
@@ -203,7 +203,7 @@ impl Host {
         }
         let info = self.resolve_window(req)?;
         let points = [(x1 as i32, y1 as i32), (x2 as i32, y2 as i32)];
-        self.drag_points(req, info.handle, &points, modifiers, button, allowed, None)
+        self.drag_points(req, DragPoints { target: info.handle, points: &points, modifiers, button, allowed, element: None })
     }
 
     fn drag_refs(&self, req: &Req, modifiers: &[Mod], button: Button, allowed: &[String]) -> Res<Obj> {
@@ -228,7 +228,7 @@ impl Host {
         }
         if !req.delivery_foreground() {
             let points = [(a.x, a.y), (b.x, b.y)];
-            return self.drag_points(req, a.target, &points, modifiers, button, allowed, Some(&element));
+            return self.drag_points(req, DragPoints { target: a.target, points: &points, modifiers, button, allowed, element: Some(&element) });
         }
         let target = a.target;
         let mut body = || -> Res<()> {
@@ -243,16 +243,8 @@ impl Host {
         self.foreground_input(target, "drag", true, &mut body)
     }
 
-    fn drag_points(
-        &self,
-        req: &Req,
-        target: Wid,
-        points: &[(i32, i32)],
-        modifiers: &[Mod],
-        button: Button,
-        allowed: &[String],
-        element: Option<&Rc<dyn Element>>,
-    ) -> Res<Obj> {
+    fn drag_points(&self, req: &Req, drag: DragPoints<'_>) -> Res<Obj> {
+        let DragPoints { target, points, modifiers, button, allowed, element } = drag;
         let id = Some(window_id(target));
         if !req.delivery_foreground() {
             if button != Button::Left {
@@ -546,6 +538,15 @@ struct BackgroundClick<'a> {
     modifiers: &'a [Mod],
     element: Option<&'a Rc<dyn Element>>,
     before: Option<String>,
+}
+
+struct DragPoints<'a> {
+    target: Wid,
+    points: &'a [(i32, i32)],
+    modifiers: &'a [Mod],
+    button: Button,
+    allowed: &'a [String],
+    element: Option<&'a Rc<dyn Element>>,
 }
 
 struct ScrollAt<'a> {
