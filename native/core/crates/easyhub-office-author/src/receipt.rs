@@ -143,8 +143,18 @@ fn saturation(hex: &str) -> f64 {
 
 /// `bgrHex`: the `RRGGBB` of a COM colour long (blue in the high byte).
 fn bgr_hex(rgb: f64) -> String {
-    let part = |value: f64| format!("{:02X}", math::round(value) as u64);
-    format!("{}{}{}", part(rgb % 256.0), part(math::floor(rgb / 256.0) % 256.0), part(math::floor(rgb / 65536.0) % 256.0))
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let channels =
+        [math::round(rgb % 256.0) as u64, math::round(math::floor(rgb / 256.0) % 256.0) as u64, math::round(math::floor(rgb / 65536.0) % 256.0) as u64];
+    if channels.iter().all(|&v| v <= 0xff) {
+        let mut buf = [0u8; 6];
+        for (slot, v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(channels) {
+            slot[0] = HEX[((v >> 4) & 0x0f) as usize];
+            slot[1] = HEX[(v & 0x0f) as usize];
+        }
+        return String::from_utf8(buf.to_vec()).unwrap_or_default();
+    }
+    format!("{:02X}{:02X}{:02X}", channels[0], channels[1], channels[2])
 }
 
 /// A field that owns the page: a dark or saturated surface over three fifths of the canvas is what a reader sees as a

@@ -61,112 +61,44 @@ pub(crate) struct Event {
 }
 
 /// Pending byte buffer capacity kept between chunks; larger allocations are returned after the chunk is consumed.
-const BUFFER_RETAIN_BYTES: usize = 64 * 1024;
+#[cfg(test)]
+const BUFFER_RETAIN_BYTES: usize = easyhub_ai::line_framer::BUFFER_RETAIN_BYTES;
 
-/// Accumulates a byte stream into events.
+/// Accumulates a byte stream into events using a single reusable line buffer.
 #[derive(Default)]
 pub(crate) struct EventParser {
-    pending: Vec<u8>,
-    text: String,
-    /// The previous chunk ended with `\r` (already emitted as `\n`), so a leading `\n` in the next
-    /// chunk completes that CRLF pair and must be skipped.
-    pending_cr: bool,
-}
-
-fn append_normalized(dest: &mut String, pending_cr: &mut bool, mut slice: &str) {
-    if slice.is_empty() {
-        return;
-    }
-    if *pending_cr {
-        *pending_cr = false;
-        if let Some(rest) = slice.strip_prefix('\n') {
-            slice = rest;
-        }
-    }
-    if !slice.contains('\r') {
-        dest.push_str(slice);
-        return;
-    }
-    let bytes = slice.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            dest.push_str(&slice[start..i]);
-            dest.push('\n');
-            if i + 1 < bytes.len() {
-                i += if bytes[i + 1] == b'\n' { 2 } else { 1 };
-            } else {
-                *pending_cr = true;
-                i += 1;
-            }
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start < bytes.len() {
-        dest.push_str(&slice[start..]);
-    }
+    framer: easyhub_ai::line_framer::LineFramer,
+    event_name: Option<String>,
+    data: String,
+    has_data: bool,
 }
 
 impl EventParser {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<Event> {
-        let prev_len = self.text.len();
-        self.pending.extend_from_slice(chunk);
-        match std::str::from_utf8(&self.pending) {
-            Ok(text) => {
-                append_normalized(&mut self.text, &mut self.pending_cr, text);
-                self.pending.clear();
-                if self.pending.capacity() > BUFFER_RETAIN_BYTES {
-                    self.pending = Vec::new();
-                }
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if valid > 0 {
-                    let text = std::str::from_utf8(&self.pending[..valid]).unwrap_or_default();
-                    append_normalized(&mut self.text, &mut self.pending_cr, text);
-                    self.pending.drain(..valid);
-                }
-                if self.pending.capacity() > BUFFER_RETAIN_BYTES && self.pending.len() <= BUFFER_RETAIN_BYTES {
-                    self.pending.shrink_to(BUFFER_RETAIN_BYTES);
-                }
-            }
-        }
-        let mut consumed = 0;
-        let mut search = if prev_len > 0 && self.text.as_bytes()[prev_len - 1] == b'\n' { prev_len - 1 } else { prev_len };
         let mut events = Vec::new();
-        while let Some(offset) = self.text[search..].find("\n\n") {
-            let end = search + offset;
-            let block = &self.text[consumed..end];
-            consumed = end + 2;
-            search = consumed;
-            let (mut name, mut data) = (String::from("message"), Vec::new());
-            for line in block.lines() {
-                if let Some(value) = line.strip_prefix("event:") {
-                    name = value.trim().to_owned();
-                } else if let Some(value) = line.strip_prefix("data:") {
-                    data.push(value.strip_prefix(' ').unwrap_or(value));
+        let event_name = &mut self.event_name;
+        let data = &mut self.data;
+        let has_data = &mut self.has_data;
+        self.framer.feed_any_eol(chunk, |raw| {
+            if raw.is_empty() {
+                let name = event_name.take();
+                if *has_data {
+                    *has_data = false;
+                    events.push(Event { name: name.unwrap_or_else(|| "message".to_owned()), data: std::mem::take(data) });
                 }
+                return;
             }
-            if !data.is_empty() {
-                events.push(Event { name, data: data.join("\n") });
-            }
-        }
-        if consumed > 0 {
-            if consumed == self.text.len() {
-                self.text.clear();
-                if self.text.capacity() > BUFFER_RETAIN_BYTES {
-                    self.text = String::new();
+            let line = String::from_utf8_lossy(raw);
+            if let Some(value) = line.strip_prefix("event:") {
+                *event_name = Some(value.trim().to_owned());
+            } else if let Some(value) = line.strip_prefix("data:") {
+                if *has_data {
+                    data.push('\n');
                 }
-            } else {
-                self.text.drain(..consumed);
-                if self.text.capacity() > BUFFER_RETAIN_BYTES && self.text.len() <= BUFFER_RETAIN_BYTES {
-                    self.text.shrink_to(BUFFER_RETAIN_BYTES);
-                }
+                data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                *has_data = true;
             }
-        }
+        });
         events
     }
 }
@@ -404,8 +336,8 @@ mod tests {
         let big = format!("data: {}\n\n", "x".repeat(512 * 1024));
         let events = parser.push(big.as_bytes());
         assert_eq!(events.len(), 1);
-        assert!(parser.pending.capacity() <= BUFFER_RETAIN_BYTES, "pending capacity stayed at {}", parser.pending.capacity());
-        assert!(parser.text.capacity() <= BUFFER_RETAIN_BYTES, "text capacity stayed at {}", parser.text.capacity());
+        assert!(parser.framer.capacity() <= BUFFER_RETAIN_BYTES, "framer capacity stayed at {}", parser.framer.capacity());
+        assert!(parser.data.capacity() <= BUFFER_RETAIN_BYTES, "data capacity stayed at {}", parser.data.capacity());
     }
 
     #[test]
@@ -420,6 +352,8 @@ mod tests {
         assert!(parser.push(b"\ndata: next").is_empty());
         let next = parser.push(b"\r\r");
         assert_eq!(next, vec![Event { name: "message".into(), data: "next".into() }]);
-        assert!(parser.text.is_empty());
+        assert!(parser.framer.is_empty());
+        assert!(parser.data.is_empty());
+        assert!(!parser.has_data);
     }
 }

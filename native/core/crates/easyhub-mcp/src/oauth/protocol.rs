@@ -31,13 +31,19 @@ pub struct Challenge {
     pub error: Option<String>,
 }
 
+fn extract_quoted_param(header: &str, prefix: &str) -> Option<String> {
+    let after = header.find(prefix).map(|at| &header[at + prefix.len()..])?;
+    let end = after.find('"')?;
+    Some(after[..end].to_owned())
+}
+
 pub fn parse_challenge(header: Option<&str>) -> Challenge {
     let Some(header) = header else { return Challenge::default() };
-    let param = |name: &str| {
-        let pattern = regex::Regex::new(&format!(r#"{name}="([^"]*)""#)).ok()?;
-        pattern.captures(header).map(|c| c[1].to_owned())
-    };
-    Challenge { resource_metadata_url: param("resource_metadata"), scope: param("scope"), error: param("error") }
+    Challenge {
+        resource_metadata_url: extract_quoted_param(header, "resource_metadata=\""),
+        scope: extract_quoted_param(header, "scope=\""),
+        error: extract_quoted_param(header, "error=\""),
+    }
 }
 
 /// What discovery found, stored with the sign-in so a refresh needs no new discovery.

@@ -984,8 +984,21 @@ fn envelope(message: &Message) -> (String, Vec<String>) {
 }
 
 fn generated_message_id(domain: &str) -> String {
-    let hex = |bytes: usize| (0..bytes).map(|_| format!("{:02x}", rand::random::<u8>())).collect::<String>();
-    format!("<{}-{}-{}-{}-{}@{domain}>", hex(4), hex(2), hex(2), hex(2), hex(6))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let raw: [u8; 16] = rand::random();
+    let mut out = String::with_capacity(39 + domain.len());
+    out.push('<');
+    for (i, &b) in raw.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out.push('@');
+    out.push_str(domain);
+    out.push('>');
+    out
 }
 
 // ---- dates ----

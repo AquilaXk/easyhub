@@ -2,7 +2,7 @@
 // file handling for managed processes.
 
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::sync::Condvar;
 use std::sync::mpsc;
 
 /// One item for the stdout writer: a line, or a marker it acknowledges once
@@ -13,12 +13,22 @@ enum Out {
 }
 
 static OUT: Mutex<Option<mpsc::Sender<Out>>> = Mutex::new(None);
-/// Bytes queued and not yet written.
-static QUEUED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes queued and not yet written, plus a condvar signaled when the queue drops to or below `OUTPUT_HIGH_WATER`.
+static QUEUED_BYTES: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 /// Stream output (emit_output) waits while more than this is queued, as it
 /// waited on a full stdout pipe when it wrote stdout itself: a fast command
 /// with a slow client does not grow the queue without bound.
 const OUTPUT_HIGH_WATER: usize = 8 * 1024 * 1024;
+
+fn account_dequeued(len: usize) {
+    let (lock, cv) = &QUEUED_BYTES;
+    let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let was_high = *queued > OUTPUT_HIGH_WATER;
+    *queued = queued.saturating_sub(len);
+    if was_high && *queued <= OUTPUT_HIGH_WATER {
+        cv.notify_all();
+    }
+}
 
 fn start_writer(mut sink: impl Write + Send + 'static) -> mpsc::Sender<Out> {
     let (queue, items) = mpsc::channel::<Out>();
@@ -28,7 +38,7 @@ fn start_writer(mut sink: impl Write + Send + 'static) -> mpsc::Sender<Out> {
                 Out::Line(line) => {
                     let _ = writeln!(sink, "{line}");
                     let _ = sink.flush();
-                    QUEUED_BYTES.fetch_sub(line.len(), Ordering::AcqRel);
+                    account_dequeued(line.len());
                 }
                 Out::Drained(ack) => {
                     let _ = ack.send(());
@@ -39,25 +49,34 @@ fn start_writer(mut sink: impl Write + Send + 'static) -> mpsc::Sender<Out> {
     queue
 }
 
-fn enqueue(item: Out) {
+fn enqueue(item: Out) -> bool {
     let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
     let queue = out.get_or_insert_with(|| start_writer(std::io::stdout()));
-    let _ = queue.send(item);
+    queue.send(item).is_ok()
 }
 
 /// Every emission: a non-blocking enqueue for the stdout writer.
 pub(crate) fn emit(value: &serde_json::Value) {
     let line = value.to_string();
-    QUEUED_BYTES.fetch_add(line.len(), Ordering::AcqRel);
-    enqueue(Out::Line(line));
+    let len = line.len();
+    {
+        let mut queued = QUEUED_BYTES.0.lock().unwrap_or_else(|e| e.into_inner());
+        *queued = queued.saturating_add(len);
+    }
+    if !enqueue(Out::Line(line)) {
+        account_dequeued(len);
+    }
 }
 
 /// A command's stream output (pump_pipe, which holds no lock here): first
 /// waits while the queue is past OUTPUT_HIGH_WATER.
 pub(crate) fn emit_output(value: &serde_json::Value) {
-    while QUEUED_BYTES.load(Ordering::Acquire) > OUTPUT_HIGH_WATER {
-        thread::sleep(Duration::from_millis(2));
+    let (lock, cv) = &QUEUED_BYTES;
+    let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *queued > OUTPUT_HIGH_WATER {
+        queued = cv.wait(queued).unwrap_or_else(|e| e.into_inner());
     }
+    drop(queued);
     emit(value);
 }
 
@@ -65,7 +84,9 @@ pub(crate) fn emit_output(value: &serde_json::Value) {
 /// a client that stopped reading cannot hold the exit).
 pub(crate) fn drain_output(within: Duration) -> bool {
     let (ack, acked) = mpsc::channel();
-    enqueue(Out::Drained(ack));
+    if !enqueue(Out::Drained(ack)) {
+        return false;
+    }
     acked.recv_timeout(within).is_ok()
 }
 
@@ -131,34 +152,29 @@ pub(crate) fn kill_over_cap(managed: &ManagedProcess, state: &mut TaskState) {
 
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let bits = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8) | bytes[index + 2] as u32;
-        out.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((bits >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(bits & 0x3f) as usize] as char);
-        index += 3;
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let bits = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            TABLE[((bits >> 18) & 0x3f) as usize],
+            TABLE[((bits >> 12) & 0x3f) as usize],
+            TABLE[((bits >> 6) & 0x3f) as usize],
+            TABLE[(bits & 0x3f) as usize],
+        ]);
     }
-    match bytes.len() - index {
-        1 => {
-            let bits = (bytes[index] as u32) << 16;
-            out.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
+    match remainder {
+        [b0] => {
+            let bits = u32::from(*b0) << 16;
+            out.extend_from_slice(&[TABLE[((bits >> 18) & 0x3f) as usize], TABLE[((bits >> 12) & 0x3f) as usize], b'=', b'=']);
         }
-        2 => {
-            let bits = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
-            out.push(TABLE[((bits >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((bits >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((bits >> 6) & 0x3f) as usize] as char);
-            out.push('=');
+        [b0, b1] => {
+            let bits = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.extend_from_slice(&[TABLE[((bits >> 18) & 0x3f) as usize], TABLE[((bits >> 12) & 0x3f) as usize], TABLE[((bits >> 6) & 0x3f) as usize], b'=']);
         }
         _ => {}
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 pub(crate) fn pump_pipe(id: u64, kind: &'static str, mut pipe: impl Read, managed: Arc<ManagedProcess>, stream: bool, raw_output: bool) {

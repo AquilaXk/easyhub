@@ -17,11 +17,11 @@ interface BrowserPageStateHost {
 
 const STORAGE_VALUE_CHARS = 12_000;
 const COOKIE_REPORT_CHARS = 24_000;
-const SENSITIVE_STORAGE_KEY_PATTERN =
-  '^(?:access[_-]?token|api[_-]?key|apikey|authorization|id[_-]?token|password|passwd|refresh[_-]?token|secret|session[_-]?(?:id|token)|token)$';
+const SENSITIVE_STORAGE_KEY_RE =
+  /^(?:access[_-]?token|api[_-]?key|apikey|authorization|id[_-]?token|password|passwd|refresh[_-]?token|secret|session[_-]?(?:id|token)|token)$/i;
 
 export function browserStorageKeyIsSensitive(name: string): boolean {
-  return new RegExp(SENSITIVE_STORAGE_KEY_PATTERN, 'i').test(name);
+  return SENSITIVE_STORAGE_KEY_RE.test(name);
 }
 
 export function createBrowserPageState(host: BrowserPageStateHost) {

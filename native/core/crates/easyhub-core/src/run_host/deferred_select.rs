@@ -5,7 +5,7 @@
 //! `Value`, changed in place as Node changes its live session; whatever the load asks of the world
 //! (the route's exclusions, the MCP servers' status) is looked up before and passed in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use easyhub_store::schema::record::Header;
 use serde_json::Map;
@@ -64,10 +64,36 @@ fn blocked_value(blocked: &[(String, String)]) -> Value {
     Value::Array(blocked.iter().map(|(name, reason)| json!({ "name": name, "reason": reason })).collect())
 }
 
-/// An ordered set: `name` joins unless it is in already.
-pub(super) fn insert(set: &mut Vec<String>, name: String) {
-    if !set.contains(&name) {
-        set.push(name);
+/// Insertion-ordered string set with O(1) membership and deduplicated insertion.
+#[derive(Default)]
+pub(super) struct OrderedSet {
+    items: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl OrderedSet {
+    pub(super) fn insert(&mut self, name: String) {
+        if self.seen.insert(name.clone()) {
+            self.items.push(name);
+        }
+    }
+
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.seen.contains(name)
+    }
+
+    pub(super) fn remove(&mut self, name: &str) {
+        if self.seen.remove(name) {
+            self.items.retain(|known| known != name);
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[String] {
+        &self.items
+    }
+
+    pub(super) fn into_vec(self) -> Vec<String> {
+        self.items
     }
 }
 
@@ -113,16 +139,16 @@ pub(super) fn select(
 ) -> Selection {
     let header = session.as_object().cloned().unwrap_or_default();
     let catalog = resolvable(surface, session);
-    let mut active: Vec<String> = Vec::new();
+    let mut active = OrderedSet::default();
     let eager = session.get("tools").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     for name in eager.iter().map(tool_name).filter(|name| !name.is_empty()).chain(parse_tool_selection(session.get("deferredCallableTools"))) {
-        insert(&mut active, name);
+        active.insert(name);
     }
     let native =
         session.get("deferredProviderMode").and_then(Value::as_str) == Some("native") || session.get("deferredNativeTools") == Some(&Value::Bool(true));
-    let mut discovered: Vec<String> = Vec::new();
+    let mut discovered = OrderedSet::default();
     for name in session.get("deferredDiscoveredTools").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        insert(&mut discovered, name.to_owned());
+        discovered.insert(name.to_owned());
     }
     // Bridge sessions keep a fixed surface: deferred tools are described and run through the
     // bridge, never appended to `session.tools`.
@@ -151,12 +177,12 @@ pub(super) fn select(
             })
             .collect()
     };
-    let mut unique: Vec<String> = Vec::new();
+    let mut unique = OrderedSet::default();
     for raw in requested {
-        insert(&mut unique, raw);
+        unique.insert(raw);
     }
     let mut selection = Selection { added: Vec::new(), already: Vec::new(), blocked: Vec::new(), missing: Vec::new(), native, unavailable: Vec::new() };
-    for raw in unique {
+    for raw in unique.into_vec() {
         let requested = easyhub_js::js_trim(&raw);
         let Some(tool) = lookup(requested).filter(|tool| deferred_available(session, &tool_name(tool))) else {
             selection.missing.push(requested.to_owned());
@@ -183,21 +209,21 @@ pub(super) fn select(
             continue;
         }
         if native {
-            insert(&mut discovered, name.clone());
+            discovered.insert(name.clone());
         } else {
             if let Some(Value::Array(tools)) = session.get_mut("tools") {
                 tools.push(tool.clone());
             }
-            discovered.retain(|known| *known != name);
+            discovered.remove(&name);
         }
-        insert(&mut active, name.clone());
+        active.insert(name.clone());
         selection.added.push(name);
     }
     if !bridge && let Some(map) = session.as_object_mut() {
-        let selected = names_value(&sorted_names_by_measured_usage(active));
+        let selected = names_value(&sorted_names_by_measured_usage(active.into_vec()));
         if native {
             map.insert("deferredCallableTools".to_owned(), selected.clone());
-            map.insert("deferredDiscoveredTools".to_owned(), names_value(&sorted_names_by_measured_usage(discovered)));
+            map.insert("deferredDiscoveredTools".to_owned(), names_value(&sorted_names_by_measured_usage(discovered.into_vec())));
         } else {
             map.insert("deferredDiscoveredTools".to_owned(), selected.clone());
         }
@@ -232,7 +258,7 @@ fn loadable_spec(tool: &Value, name: &str, custom_tools: bool) -> Value {
 /// `toolSearchNativePayload(catalog, names, provider)`: the named tools in the catalog's order, as
 /// the provider's tool search takes them; `None` when none of them is in the catalog.
 pub(super) fn tool_search_native_payload<'a>(catalog: impl IntoIterator<Item = &'a Value>, names: &[String], provider: &str) -> Option<Value> {
-    let selected: Vec<&str> = names.iter().map(|name| easyhub_js::js_trim(name)).filter(|name| !name.is_empty()).collect();
+    let selected: HashSet<&str> = names.iter().map(|name| easyhub_js::js_trim(name)).filter(|name| !name.is_empty()).collect();
     if selected.is_empty() {
         return None;
     }
@@ -241,7 +267,7 @@ pub(super) fn tool_search_native_payload<'a>(catalog: impl IntoIterator<Item = &
     let (mut references, mut tools) = (Vec::new(), Vec::new());
     for tool in catalog {
         let name = tool_name(tool);
-        if name.is_empty() || !selected.contains(&name.as_str()) {
+        if name.is_empty() || !selected.contains(name.as_str()) {
             continue;
         }
         tools.push(loadable_spec(tool, &name, custom_tools));
@@ -275,18 +301,20 @@ fn active_tool_schemas(catalog: &[Value], session: &Value, names: &[String]) -> 
 /// The MCP servers `mcpStatus` names as still connecting (`disconnected`) and as `failed`, each
 /// sorted, once (`pendingAndFailedMcpServers`). A status that is not `{servers: [..]}` names none.
 pub(super) fn pending_and_failed_mcp_servers(status: &Value) -> (Vec<String>, Vec<String>) {
-    let (mut pending, mut failed) = (Vec::new(), Vec::new());
+    let (mut pending, mut failed) = (OrderedSet::default(), OrderedSet::default());
     for row in status.get("servers").and_then(Value::as_array).into_iter().flatten() {
         let name = clean(row.get("name"));
         if name.is_empty() {
             continue;
         }
         match row.get("status").and_then(Value::as_str) {
-            Some("disconnected") => insert(&mut pending, name),
-            Some("failed") => insert(&mut failed, name),
+            Some("disconnected") => pending.insert(name),
+            Some("failed") => failed.insert(name),
             _ => {}
         }
     }
+    let mut pending = pending.into_vec();
+    let mut failed = failed.into_vec();
     pending.sort();
     failed.sort();
     (pending, failed)
@@ -360,15 +388,22 @@ pub(super) fn render_tool_search(
         return pretty(&Value::Object(out));
     }
     let selection = select(surface, session, excluded, &requested, mode == "readonly", false);
-    let mut next_active: Vec<String> = Vec::new();
+    let mut next_active = OrderedSet::default();
     for name in eager_names(session).into_iter().chain(parse_tool_selection(session.get("deferredCallableTools"))) {
-        insert(&mut next_active, name);
+        next_active.insert(name);
     }
+    let next_active = next_active.into_vec();
     let loaded = selection.added.clone();
     let already = selection.already.clone();
     // A tool a settings gate closed is named as such, not as unknown.
-    let disabled: Vec<String> = selection.missing.iter().filter(|name| feature_denies(session, name)).cloned().collect();
-    let missing: Vec<String> = selection.missing.iter().filter(|name| !disabled.contains(name)).cloned().collect();
+    let (mut disabled, mut missing) = (Vec::new(), Vec::new());
+    for name in &selection.missing {
+        if feature_denies(session, name) {
+            disabled.push(name.clone());
+        } else {
+            missing.push(name.clone());
+        }
+    }
     let both: Vec<String> = loaded.iter().chain(&already).cloned().collect();
     let provider = clean(session.get("provider"));
     // Native discovery is history-driven: an explicit re-selection emits the reference again.

@@ -182,7 +182,7 @@ pub struct Wire {
     /// (nodemailer's `ESOCKET`); `None` keeps the OS's own.
     socket_code: Option<&'static str>,
     max_pending: usize,
-    plain: Vec<u8>,
+    plain: easyhub_ai::line_framer::LineCursor,
     inflate: Option<Decompress>,
     deflate: Option<Compress>,
 }
@@ -197,7 +197,7 @@ impl Wire {
         socket_code: Option<&'static str>,
         max_pending: usize,
     ) -> Self {
-        Self { io, idle, idle_failure, socket_code, max_pending, plain: Vec::new(), inflate: None, deflate: None }
+        Self { io, idle, idle_failure, socket_code, max_pending, plain: easyhub_ai::line_framer::LineCursor::default(), inflate: None, deflate: None }
     }
 
     fn socket_failure(&self, error: &io::Error) -> Failure {
@@ -210,7 +210,7 @@ impl Wire {
 
     /// Bytes received and not yet taken as a line.
     pub fn pending(&self) -> &[u8] {
-        &self.plain
+        self.plain.pending()
     }
 
     /// Switches both directions to raw DEFLATE. Bytes already read behind the `COMPRESS` reply
@@ -251,7 +251,7 @@ impl Wire {
         }
         match self.inflate.as_mut() {
             None => self.plain.extend_from_slice(&buffer[..read]),
-            Some(decompress) => inflate(decompress, &buffer[..read], &mut self.plain)?,
+            Some(decompress) => inflate(decompress, &buffer[..read], self.plain.prepare_append())?,
         }
         Ok(true)
     }
@@ -259,15 +259,10 @@ impl Wire {
     /// One line without its line break; `None` at the end of the stream.
     pub async fn line(&mut self) -> Result<Option<Vec<u8>>, Failure> {
         loop {
-            if let Some(at) = self.plain.iter().position(|byte| *byte == b'\n') {
-                let mut line: Vec<u8> = self.plain.drain(..=at).collect();
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
+            if let Some(line) = self.plain.take_line() {
                 return Ok(Some(line));
             }
-            if self.plain.len() > self.max_pending {
+            if self.plain.pending_len() > self.max_pending {
                 return Err(Failure::new("EPROTOCOL", "Server response exceeds maximum allowed size"));
             }
             if !self.fill().await? {
@@ -278,11 +273,11 @@ impl Wire {
 
     /// Exactly `count` bytes (an IMAP literal); `None` at the end of the stream.
     pub async fn exact(&mut self, count: usize) -> Result<Option<Vec<u8>>, Failure> {
-        while self.plain.len() < count {
+        while self.plain.pending_len() < count {
             if !self.fill().await? {
                 return Ok(None);
             }
         }
-        Ok(Some(self.plain.drain(..count).collect()))
+        Ok(self.plain.take_exact(count))
     }
 }

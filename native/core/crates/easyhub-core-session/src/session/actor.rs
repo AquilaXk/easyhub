@@ -1640,7 +1640,7 @@ pub(crate) struct SessionActor {
     /// The newest stored records as a page of them reads, oldest first: what a positioned snapshot carries. `tail_older`:
     /// records older than them are stored. `tail_next`: one past the newest record the line has read; a subscription
     /// that follows the tail holds every record from there on.
-    tail: Vec<Arc<super::reads::StoredUnit>>,
+    tail: std::collections::VecDeque<Arc<super::reads::StoredUnit>>,
     tail_older: bool,
     tail_next: u64,
     /// The calls of the running turns, folded from the released entries (`units.rs`): how each reads in a stored
@@ -2229,7 +2229,7 @@ impl SessionActor {
             closing_pending: 0,
             close_marked: None,
             compacted: Vec::new(),
-            tail: Vec::new(),
+            tail: std::collections::VecDeque::new(),
             // Every record stored before the actor began is older than this, and is the first read's to carry.
             tail_older: acked_end > 0,
             tail_next: acked_end,

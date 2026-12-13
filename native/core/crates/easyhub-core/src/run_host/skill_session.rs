@@ -29,7 +29,7 @@ use easyhub_tools::policy::SessionSurface;
 use serde_json::Map;
 use serde_json::Value;
 
-use super::deferred_select::insert;
+use super::deferred_select::OrderedSet;
 use super::deferred_select::names_value;
 use super::deferred_select::select;
 use super::deferred_select::tool_search_native_payload;
@@ -249,13 +249,13 @@ fn record_loaded_tools(session: &mut Value, loaded: &[String]) {
         return;
     }
     let Some(map) = session.as_object_mut() else { return };
-    let mut kept: Vec<String> = Vec::new();
+    let mut kept = OrderedSet::default();
     for name in
         map.get("skillLoadedTools").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).chain(loaded.iter().cloned())
     {
-        insert(&mut kept, name);
+        kept.insert(name);
     }
-    map.insert("skillLoadedTools".to_owned(), names_value(&kept));
+    map.insert("skillLoadedTools".to_owned(), names_value(kept.as_slice()));
 }
 
 fn tool_doc(name: &str, tool: &Value) -> ToolDoc {
@@ -346,24 +346,24 @@ fn notice_of(
 /// names of the catalog's tools of that server. A server with no tools, and any other kind, are
 /// pushed to `unavailable`.
 fn wanted_names(catalog: &[(String, Value)], dependencies: &[Value], unavailable: &mut Vec<String>) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+    let mut names = OrderedSet::default();
     for dependency in dependencies {
         let (Some(kind), Some(value)) = (dependency.get("type").and_then(Value::as_str), dependency.get("value").and_then(Value::as_str)) else { continue };
         match kind {
-            "tool" => insert(&mut names, value.to_owned()),
+            "tool" => names.insert(value.to_owned()),
             "mcp" => {
                 let matches: Vec<&String> = catalog.iter().filter(|(_, tool)| server_of(tool) == value).map(|(name, _)| name).collect();
                 if matches.is_empty() {
                     unavailable.push(format!("mcp:{value} (no available connected tools)"));
                 }
                 for name in matches {
-                    insert(&mut names, name.clone());
+                    names.insert(name.clone());
                 }
             }
             _ => unavailable.push(format!("{kind}:{value} (unsupported dependency type)")),
         }
     }
-    names
+    names.into_vec()
 }
 
 /// The `selectedMode === 'readonly'` of `loadSkillToolDependencies` for a Skill tool call (no mode

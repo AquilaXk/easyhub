@@ -15,10 +15,10 @@ pub(crate) fn estimate_added_hunk_bytes(entry: &Entry) -> usize {
     bytes
 }
 
-pub(crate) fn parse_hunk_parts(hunk: &Hunk) -> Result<HunkParts, String> {
-    let mut old: Vec<HunkLine> = Vec::new();
-    let mut new: Vec<HunkLine> = Vec::new();
-    let mut ops: Vec<HunkOp> = Vec::new();
+pub(crate) fn parse_hunk_parts(hunk: &Hunk) -> Result<HunkParts<'_>, String> {
+    let mut old: Vec<HunkLine<'_>> = Vec::new();
+    let mut new: Vec<HunkLine<'_>> = Vec::new();
+    let mut ops: Vec<HunkOp<'_>> = Vec::with_capacity(hunk.lines.len());
     let mut last_op: Option<usize> = None;
     let mut last_old: Option<usize> = None;
     let mut last_new: Option<usize> = None;
@@ -56,24 +56,24 @@ pub(crate) fn parse_hunk_parts(hunk: &Hunk) -> Result<HunkParts, String> {
             return Err("malformed empty hunk line".to_string());
         }
         let tag = raw.as_bytes()[0];
-        let body = raw.as_bytes()[1..].to_vec();
+        let body = &raw.as_bytes()[1..];
         match tag {
             b' ' => {
-                old.push(HunkLine { tag: HunkTag::Context, body: body.clone(), has_newline: true });
-                new.push(HunkLine { tag: HunkTag::Context, body: body.clone(), has_newline: true });
+                old.push(HunkLine { tag: HunkTag::Context, body, has_newline: true });
+                new.push(HunkLine { tag: HunkTag::Context, body, has_newline: true });
                 ops.push(HunkOp { tag: HunkTag::Context, body, new_has_newline: true });
                 last_old = Some(old.len() - 1);
                 last_new = Some(new.len() - 1);
                 last_op = Some(ops.len() - 1);
             }
             b'-' => {
-                old.push(HunkLine { tag: HunkTag::Delete, body: body.clone(), has_newline: true });
+                old.push(HunkLine { tag: HunkTag::Delete, body, has_newline: true });
                 ops.push(HunkOp { tag: HunkTag::Delete, body, new_has_newline: true });
                 last_old = Some(old.len() - 1);
                 last_op = Some(ops.len() - 1);
             }
             b'+' => {
-                new.push(HunkLine { tag: HunkTag::Add, body: body.clone(), has_newline: true });
+                new.push(HunkLine { tag: HunkTag::Add, body, has_newline: true });
                 ops.push(HunkOp { tag: HunkTag::Add, body, new_has_newline: true });
                 last_new = Some(new.len() - 1);
                 last_op = Some(ops.len() - 1);
@@ -84,24 +84,26 @@ pub(crate) fn parse_hunk_parts(hunk: &Hunk) -> Result<HunkParts, String> {
     Ok(HunkParts { old, new, ops })
 }
 
-pub(crate) fn append_hunk_lines(out: &mut Vec<u8>, lines: &[HunkLine], eol: &str) {
+pub(crate) fn append_hunk_lines(out: &mut Vec<u8>, lines: &[HunkLine<'_>], eol: &str) {
     for line in lines {
-        out.extend_from_slice(&line.body);
+        out.extend_from_slice(line.body);
         if line.has_newline {
             out.extend_from_slice(eol.as_bytes());
         }
     }
 }
 
-pub(crate) fn hunk_lines_to_bytes(lines: &[HunkLine], eol: &str) -> Vec<u8> {
-    let mut out = Vec::new();
+pub(crate) fn hunk_lines_to_bytes(lines: &[HunkLine<'_>], eol: &str) -> Vec<u8> {
+    let eol_len = eol.len();
+    let cap: usize = lines.iter().map(|line| line.body.len() + if line.has_newline { eol_len } else { 0 }).sum();
+    let mut out = Vec::with_capacity(cap);
     append_hunk_lines(&mut out, lines, eol);
     out
 }
 
 type DeleteSlot<'a> = (&'a [u8], Option<&'a str>, bool, usize);
 
-fn collect_delete_pool<'a>(parts: &'a HunkParts, old_eols: &[Option<&'a str>]) -> Vec<DeleteSlot<'a>> {
+fn collect_delete_pool<'a>(parts: &HunkParts<'a>, old_eols: &[Option<&'a str>]) -> Vec<DeleteSlot<'a>> {
     let mut pool = Vec::new();
     let mut cursor = 0usize;
     let mut run = 0usize;
@@ -112,7 +114,7 @@ fn collect_delete_pool<'a>(parts: &'a HunkParts, old_eols: &[Option<&'a str>]) -
                 run += 1;
             }
             HunkTag::Delete => {
-                pool.push((op.body.as_slice(), old_eols.get(cursor).copied().flatten(), false, run));
+                pool.push((op.body, old_eols.get(cursor).copied().flatten(), false, run));
                 cursor += 1;
             }
             HunkTag::Add => {}
@@ -129,9 +131,9 @@ fn find_replaced_delete(pool: &[DeleteSlot<'_>], body: &[u8], last_claimed: isiz
         .or_else(|| pool.iter().position(|(_, _, used, slot_run)| !*used && *slot_run == run))
 }
 
-pub(crate) fn hunk_ops_to_bytes<'a>(parts: &'a HunkParts, old_eols: &[Option<&'a str>], fallback_eol: &'a str) -> Vec<u8> {
+pub(crate) fn hunk_ops_to_bytes<'a>(parts: &HunkParts<'a>, old_eols: &[Option<&'a str>], fallback_eol: &'a str) -> Vec<u8> {
     let mut pool = collect_delete_pool(parts, old_eols);
-    let mut pieces: Vec<(&'a [u8], Option<&'a str>)> = Vec::new();
+    let mut pieces: Vec<(&'a [u8], Option<&'a str>)> = Vec::with_capacity(parts.new.len());
     let mut old_cursor = 0usize;
     let mut current_run = 0usize;
     let mut last_claimed: isize = -1;
@@ -141,13 +143,13 @@ pub(crate) fn hunk_ops_to_bytes<'a>(parts: &'a HunkParts, old_eols: &[Option<&'a
                 let eol = old_eols.get(old_cursor).copied().flatten();
                 old_cursor += 1;
                 current_run += 1;
-                pieces.push((op.body.as_slice(), eol));
+                pieces.push((op.body, eol));
             }
             HunkTag::Delete => {
                 old_cursor += 1;
             }
             HunkTag::Add => {
-                let body = op.body.as_slice();
+                let body = op.body;
                 let mut inherited: Option<&'a str> = None;
                 if let Some(position) = find_replaced_delete(&pool, body, last_claimed, current_run) {
                     pool[position].2 = true;
@@ -164,7 +166,20 @@ pub(crate) fn hunk_ops_to_bytes<'a>(parts: &'a HunkParts, old_eols: &[Option<&'a
 
 fn join_line_pieces(pieces: Vec<(&[u8], Option<&str>)>, fallback_eol: &str) -> Vec<u8> {
     let count = pieces.len();
-    let mut out = Vec::new();
+    let fallback_len = fallback_eol.len();
+    let cap: usize = pieces
+        .iter()
+        .enumerate()
+        .map(|(index, (body, eol))| {
+            body.len()
+                + match eol {
+                    Some(value) => value.len(),
+                    None if index + 1 < count => fallback_len,
+                    None => 0,
+                }
+        })
+        .sum();
+    let mut out = Vec::with_capacity(cap);
     for (index, (body, eol)) in pieces.into_iter().enumerate() {
         out.extend_from_slice(body);
         match eol {
@@ -176,7 +191,7 @@ fn join_line_pieces(pieces: Vec<(&[u8], Option<&str>)>, fallback_eol: &str) -> V
     out
 }
 
-pub(crate) fn old_hunk_span_line_eols<'a>(parts: &HunkParts, span: &'a [u8]) -> Option<Vec<Option<&'a str>>> {
+pub(crate) fn old_hunk_span_line_eols<'a>(parts: &HunkParts<'_>, span: &'a [u8]) -> Option<Vec<Option<&'a str>>> {
     let mut eols: Vec<Option<&'a str>> = Vec::with_capacity(parts.old.len());
     let mut pos = 0usize;
     for (index, expected) in parts.old.iter().enumerate() {
@@ -214,7 +229,7 @@ pub(crate) fn old_hunk_span_line_eols<'a>(parts: &HunkParts, span: &'a [u8]) -> 
     Some(eols)
 }
 
-pub(crate) fn newline_flags_compatible(line: &SourceLine, expected: &HunkLine, is_last_old_in_hunk: bool, is_last_line_in_file: bool) -> bool {
+pub(crate) fn newline_flags_compatible(line: &SourceLine, expected: &HunkLine<'_>, is_last_old_in_hunk: bool, is_last_line_in_file: bool) -> bool {
     if expected.has_newline == line.has_newline {
         return true;
     }
@@ -224,7 +239,7 @@ pub(crate) fn newline_flags_compatible(line: &SourceLine, expected: &HunkLine, i
 pub(crate) fn source_line_matches_eof_aware(
     source: &[u8],
     line: &SourceLine,
-    expected: &HunkLine,
+    expected: &HunkLine<'_>,
     is_last_old_in_hunk: bool,
     is_last_line_in_file: bool,
 ) -> bool {
@@ -234,10 +249,10 @@ pub(crate) fn source_line_matches_eof_aware(
     if !newline_flags_compatible(line, expected, is_last_old_in_hunk, is_last_line_in_file) {
         return false;
     }
-    source[line.start..line.body_end] == expected.body
+    &source[line.start..line.body_end] == expected.body
 }
 
-pub(crate) fn apply_declared_hunk(source: &[u8], hunk: &Hunk, parts: &HunkParts, cursor: usize, scan: &mut Scan) -> Option<(usize, usize, Vec<u8>)> {
+pub(crate) fn apply_declared_hunk(source: &[u8], hunk: &Hunk, parts: &HunkParts<'_>, cursor: usize, scan: &mut Scan) -> Option<(usize, usize, Vec<u8>)> {
     let mut local_scan = *scan;
     if parts.old.is_empty() {
         if parts.new.is_empty() {
@@ -268,7 +283,7 @@ pub(crate) fn apply_declared_hunk(source: &[u8], hunk: &Hunk, parts: &HunkParts,
     Some((start_offset, end_offset, hunk_ops_to_bytes(parts, &old_eols, fallback_eol)))
 }
 
-pub(crate) fn apply_fuzzy_hunk(source: &[u8], hunk: &Hunk, parts: &HunkParts, cursor: usize, fuzz_factor: usize) -> Option<(usize, usize, Vec<u8>)> {
+pub(crate) fn apply_fuzzy_hunk(source: &[u8], hunk: &Hunk, parts: &HunkParts<'_>, cursor: usize, fuzz_factor: usize) -> Option<(usize, usize, Vec<u8>)> {
     if parts.old.is_empty() {
         return None;
     }
@@ -299,7 +314,7 @@ pub(crate) fn apply_fuzzy_hunk(source: &[u8], hunk: &Hunk, parts: &HunkParts, cu
     best.map(|(_, _, _, start, end, bytes)| (start, end, bytes))
 }
 
-fn change_band(parts: &HunkParts) -> (Option<usize>, Option<usize>) {
+fn change_band(parts: &HunkParts<'_>) -> (Option<usize>, Option<usize>) {
     let mut first_change_pos: Option<usize> = None;
     let mut last_change_pos: Option<usize> = None;
     let mut old_cursor = 0usize;
@@ -331,7 +346,14 @@ enum LineFit {
     Mismatch,
 }
 
-fn fit_old_line(source: &[u8], src: &SourceLine, expected: &HunkLine, is_last_old_in_hunk: bool, is_last_line_in_file: bool, fuzz_factor: usize) -> LineFit {
+fn fit_old_line(
+    source: &[u8],
+    src: &SourceLine,
+    expected: &HunkLine<'_>,
+    is_last_old_in_hunk: bool,
+    is_last_line_in_file: bool,
+    fuzz_factor: usize,
+) -> LineFit {
     if source_line_matches_eof_aware(source, src, expected, is_last_old_in_hunk, is_last_line_in_file) {
         LineFit::Exact
     } else if fuzz_factor > 0 && source_context_line_matches_fuzzy(source, src, expected, is_last_old_in_hunk, is_last_line_in_file) {
@@ -355,7 +377,7 @@ pub(crate) fn evaluate_fuzzy_candidate(
     source: &[u8],
     lines: &[SourceLine],
     idx: usize,
-    parts: &HunkParts,
+    parts: &HunkParts<'_>,
     fuzz_factor: usize,
 ) -> Option<(usize, usize, Vec<u8>)> {
     let band = change_band(parts);
@@ -386,7 +408,7 @@ pub(crate) fn evaluate_fuzzy_candidate(
 
 /// The hunk's new side at candidate `idx`: context copied verbatim from the
 /// source, adds terminated like the deleted lines they replace.
-fn render_fuzzy_candidate(source: &[u8], lines: &[SourceLine], idx: usize, parts: &HunkParts) -> Option<Vec<u8>> {
+fn render_fuzzy_candidate(source: &[u8], lines: &[SourceLine], idx: usize, parts: &HunkParts<'_>) -> Option<Vec<u8>> {
     // apply_fuzzy_hunk bounds idx to 0..=lines.len()-parts.old.len() and
     // parts.old is non-empty, so lines[idx] is always in range.
     let anchor = &lines[idx];
@@ -413,7 +435,7 @@ fn render_fuzzy_candidate(source: &[u8], lines: &[SourceLine], idx: usize, parts
                 old_offset += 1;
             }
             HunkTag::Add => {
-                new_bytes.extend_from_slice(&op.body);
+                new_bytes.extend_from_slice(op.body);
                 if op.new_has_newline {
                     let eol = replaced_eols.get(replaced_cursor).copied().unwrap_or(fallback_eol);
                     replaced_cursor += 1;
@@ -425,11 +447,11 @@ fn render_fuzzy_candidate(source: &[u8], lines: &[SourceLine], idx: usize, parts
     Some(new_bytes)
 }
 
-pub(crate) fn source_line_matches(source: &[u8], line: &SourceLine, expected: &HunkLine) -> bool {
+pub(crate) fn source_line_matches(source: &[u8], line: &SourceLine, expected: &HunkLine<'_>) -> bool {
     if expected.has_newline != line.has_newline {
         return false;
     }
-    source[line.start..line.body_end] == expected.body
+    &source[line.start..line.body_end] == expected.body
 }
 
 pub(crate) fn trim_patch_ws(bytes: &[u8]) -> &[u8] {
@@ -447,14 +469,14 @@ pub(crate) fn trim_patch_ws(bytes: &[u8]) -> &[u8] {
 pub(crate) fn source_context_line_matches_fuzzy(
     source: &[u8],
     line: &SourceLine,
-    expected: &HunkLine,
+    expected: &HunkLine<'_>,
     is_last_old_in_hunk: bool,
     is_last_line_in_file: bool,
 ) -> bool {
     if !newline_flags_compatible(line, expected, is_last_old_in_hunk, is_last_line_in_file) {
         return false;
     }
-    trim_patch_ws(&source[line.start..line.body_end]) == trim_patch_ws(&expected.body)
+    trim_patch_ws(&source[line.start..line.body_end]) == trim_patch_ws(expected.body)
 }
 
 pub(crate) fn normalize_typographic(bytes: &[u8]) -> String {
@@ -474,7 +496,7 @@ pub(crate) fn normalize_typographic(bytes: &[u8]) -> String {
 pub(crate) fn source_context_line_matches_normalized(
     source: &[u8],
     line: &SourceLine,
-    expected: &HunkLine,
+    expected: &HunkLine<'_>,
     is_last_old_in_hunk: bool,
     is_last_line_in_file: bool,
 ) -> bool {
@@ -482,10 +504,10 @@ pub(crate) fn source_context_line_matches_normalized(
         return false;
     }
     let src_body = &source[line.start..line.body_end];
-    if std::str::from_utf8(src_body).is_err() || std::str::from_utf8(&expected.body).is_err() {
+    if std::str::from_utf8(src_body).is_err() || std::str::from_utf8(expected.body).is_err() {
         return false;
     }
-    normalize_typographic(src_body) == normalize_typographic(&expected.body)
+    normalize_typographic(src_body) == normalize_typographic(expected.body)
 }
 
 pub(crate) fn source_line_eol<'a>(source: &'a [u8], line: &SourceLine) -> Option<&'a str> {
@@ -641,7 +663,7 @@ pub(crate) fn strip_trailing_eol(bytes: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn preserve_eof_newline_state(source: &[u8], parts: &HunkParts, applied: (usize, usize, Vec<u8>)) -> (usize, usize, Vec<u8>) {
+pub(crate) fn preserve_eof_newline_state(source: &[u8], parts: &HunkParts<'_>, applied: (usize, usize, Vec<u8>)) -> (usize, usize, Vec<u8>) {
     let (start, end, mut bytes) = applied;
     if source.is_empty() || end != source.len() || source_ends_with_newline(source) {
         return (start, end, bytes);

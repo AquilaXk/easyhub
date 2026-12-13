@@ -97,7 +97,14 @@ fn same_token(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn random_hex(bytes: usize) -> String {
-    (0..bytes).map(|_| format!("{:02x}", rand::random::<u8>())).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes * 2);
+    for _ in 0..bytes {
+        let byte = rand::random::<u8>();
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 0x0f) as usize]);
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// How long a question waits.

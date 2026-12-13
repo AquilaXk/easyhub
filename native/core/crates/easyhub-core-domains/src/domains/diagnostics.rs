@@ -25,7 +25,6 @@ use easyhub_core_api::service::DomainService;
 use easyhub_rt::CancellationToken;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneTokens;
-use regex::Regex;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -251,26 +250,50 @@ fn report_update(package_version: Option<&str>, update: &Value) -> Option<Verdic
     }
 }
 
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_engine_alternative(part: &str) -> Option<(&'static str, &str)> {
+    let trimmed = part.trim_matches(easyhub_core_base::support::is_js_space);
+    let (operator, minimum) = if let Some(rest) = trimmed.strip_prefix('^') { ("^", rest) } else { (">=", trimmed.strip_prefix(">=")?) };
+    let mut parts = minimum.split('.');
+    let (Some(major), Some(minor), Some(patch), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if !major.as_bytes().first().is_some_and(|b| matches!(b, b'1'..=b'9')) || !is_ascii_digits(major) || !is_ascii_digits(minor) || !is_ascii_digits(patch) {
+        return None;
+    }
+    Some((operator, minimum))
+}
+
+fn is_valid_node_version(version: &str) -> bool {
+    let (core, prerelease) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !is_ascii_digits(major) || !is_ascii_digits(minor) || !is_ascii_digits(patch) {
+        return false;
+    }
+    prerelease.is_none_or(|pre| !pre.is_empty() && pre.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+}
+
 /// `nodeEngineSupport`: only the stable `^major.minor.patch` and `>=major.minor.patch`
 /// alternatives are understood; anything else is unverified, never supported.
 fn node_engine_support(version: &str, range: Option<&str>) -> Option<bool> {
     let range = range?;
-    let alternative = Regex::new(r"^(\^|>=)([1-9][0-9]*\.[0-9]+\.[0-9]+)$").expect("static pattern");
-    let alternatives: Option<Vec<(String, String)>> = range
-        .split("||")
-        .map(|part| {
-            let caps = alternative.captures(part.trim_matches(easyhub_core_base::support::is_js_space))?;
-            Some((caps[1].to_owned(), caps[2].to_owned()))
-        })
-        .collect();
-    let alternatives = alternatives?;
-    if !Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9_.-]+)?$").expect("static pattern").is_match(version) {
+    let alternatives: Vec<(&'static str, &str)> = range.split("||").map(parse_engine_alternative).collect::<Option<_>>()?;
+    if !is_valid_node_version(version) {
         return None;
     }
     if version.contains('-') {
         return Some(false);
     }
-    Some(alternatives.iter().any(|(operator, minimum)| {
+    Some(alternatives.iter().any(|&(operator, minimum)| {
         if compare_semver(version, minimum) == Ordering::Less {
             return false;
         }

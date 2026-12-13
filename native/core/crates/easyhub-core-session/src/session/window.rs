@@ -216,16 +216,29 @@ pub(crate) fn wire_ranges(ranges: &[GrantRange]) -> Vec<WindowRange> {
 
 /// Whole units dropped from the far end (`front`: the oldest) until at most `rows` rows are left, never the last unit.
 fn trim(units: &mut Vec<StoredUnit>, rows: usize, front: bool) -> bool {
-    let mut trimmed = false;
-    while units.len() > 1 && units.iter().map(|unit| unit.unit.items.len()).sum::<usize>() > rows.max(1) {
-        if front {
-            units.remove(0);
-        } else {
-            units.pop();
-        }
-        trimmed = true;
+    let limit = rows.max(1);
+    let mut total_rows: usize = units.iter().map(|unit| unit.unit.items.len()).sum();
+    if units.len() <= 1 || total_rows <= limit {
+        return false;
     }
-    trimmed
+    if front {
+        let max_drop = units.len() - 1;
+        let mut drop_count = 0usize;
+        while drop_count < max_drop && total_rows > limit {
+            total_rows -= units[drop_count].unit.items.len();
+            drop_count += 1;
+        }
+        units.drain(..drop_count);
+        drop_count > 0
+    } else {
+        let mut keep_len = units.len();
+        while keep_len > 1 && total_rows > limit {
+            keep_len -= 1;
+            total_rows -= units[keep_len].unit.items.len();
+        }
+        units.truncate(keep_len);
+        true
+    }
 }
 
 /// The range `units` make: `None` when there are none.
@@ -292,10 +305,6 @@ async fn range(
 /// Worst-case UUID epoch string (36 ASCII bytes) for sizing `thread/window/changed` frames before the fence is minted.
 const WORST_CASE_EPOCH: &str = "00000000-0000-0000-0000-000000000000";
 
-fn units_json_bytes(units: &[StoredUnit]) -> usize {
-    units.iter().map(|unit| unit.bytes).sum::<usize>() + units.len().saturating_sub(1)
-}
-
 fn preview_changed_params(id: &ThreadId, params: &ThreadWindowSetParams, held: &Grant, demand: &Demand, include_units: bool) -> ThreadWindowChangedParams {
     let ranges: Vec<GrantRange> = demand.ranges.iter().map(|wanted| wanted.range.clone()).collect();
     let removed = held.ranges.iter().filter(|old| !ranges.iter().any(|range| range.id == old.id)).map(|old| old.id.to_string()).collect();
@@ -349,10 +358,6 @@ fn drop_one_unit(wanted: &mut Wanted) -> bool {
     true
 }
 
-fn optional_units_bytes(units: &[StoredUnit], keep: usize) -> usize {
-    units.get(keep).map_or(0, |anchor| units_json_bytes(units).saturating_sub(anchor.bytes))
-}
-
 /// The newly held units, cut to what one `thread/window/changed` frame of `budget` bytes delivers: whole units are
 /// dropped from a range's far ends, never the record it was asked at, and the range then says where it continues.
 /// Accounts for the exact serialized frame envelope (including `request_id`, `thread_id`, `subscription_id`, `ranges`,
@@ -375,19 +380,33 @@ pub(crate) fn fit_demand(
     for wanted in demand.ranges.iter_mut() {
         let Some(units) = wanted.units.as_mut() else { continue };
         let (mut cut_older, mut cut_newer) = (false, false);
-        while optional_units_bytes(units, wanted.keep) > optional_room {
-            if wanted.keep > 0 {
-                units.remove(0);
-                wanted.keep -= 1;
-                cut_older = true;
-            } else if units.len() > 1 {
-                units.pop();
-                cut_newer = true;
-            } else {
-                break;
+        if let Some(anchor_bytes) = units.get(wanted.keep).map(|unit| unit.bytes) {
+            let mut total_bytes: usize = units.iter().map(|unit| unit.bytes).sum();
+            let mut start = 0usize;
+            let mut end = units.len();
+            while total_bytes.saturating_add((end - start).saturating_sub(1)).saturating_sub(anchor_bytes) > optional_room {
+                if start < wanted.keep {
+                    total_bytes = total_bytes.saturating_sub(units[start].bytes);
+                    start += 1;
+                    cut_older = true;
+                } else if end - start > 1 {
+                    end -= 1;
+                    total_bytes = total_bytes.saturating_sub(units[end].bytes);
+                    cut_newer = true;
+                } else {
+                    break;
+                }
             }
+            if end < units.len() {
+                units.truncate(end);
+            }
+            if start > 0 {
+                units.drain(..start);
+                wanted.keep -= start;
+            }
+            let remaining_optional = total_bytes.saturating_add(units.len().saturating_sub(1)).saturating_sub(anchor_bytes);
+            optional_room = optional_room.saturating_sub(remaining_optional);
         }
-        optional_room = optional_room.saturating_sub(optional_units_bytes(units, wanted.keep));
         let (reaches_start, reaches_end) = (wanted.range.older.is_none() && !cut_older, wanted.range.newer.is_none() && !cut_newer);
         if let Some(range) = range_of(&wanted.range.id, units, reaches_start, reaches_end) {
             wanted.range = range;

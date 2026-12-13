@@ -29,11 +29,32 @@ pub enum Marker {
     Resume,
 }
 
-const PREFIX: &[u8] = b"\x1b]697;";
+// WHY: UTF-16 form of OSC 697 prefix (`ESC ] 6 9 7 ;`) without per-call heap allocation.
+const PREFIX_U16: [u16; 6] = [0x1b, b']' as u16, b'6' as u16, b'9' as u16, b'7' as u16, b';' as u16];
 // WHY: longest OSC 697 body worth holding across chunks ("D;-2147483648" or "A;<short-reason>").
 const MAX_BODY: usize = 24;
 // WHY: caps incomplete OSC 9/99/777 carry buffer across chunks so unterminated escape sequences cannot grow without bound.
 pub const MAX_ATTENTION_PENDING_BYTES: usize = 256;
+
+/// Finds the first index of `needle` in `bytes` using 8-byte SWAR scanning.
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let splat = u64::from(needle) * LO;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let x = word ^ splat;
+        let mask = x.wrapping_sub(LO) & !x & HI;
+        if mask != 0 {
+            return Some(offset + (mask.trailing_zeros() as usize >> 3));
+        }
+        offset += 8;
+    }
+    remainder.iter().position(|&b| b == needle).map(|i| offset + i)
+}
 
 fn parse(body: &[u8]) -> Option<Marker> {
     match body {
@@ -87,15 +108,17 @@ impl MarkerScanner {
     }
 
     pub fn scan(&mut self, data: &str) -> (String, Vec<Marker>) {
+        if self.carry.is_empty() && find_byte(data.as_bytes(), 0x1b).is_none() {
+            return (data.to_owned(), Vec::new());
+        }
         let mut input = std::mem::take(&mut self.carry);
         input.extend(data.encode_utf16());
-        let prefix: Vec<u16> = PREFIX.iter().map(|b| u16::from(*b)).collect();
         let mut markers = Vec::new();
         let mut out: Vec<u16> = Vec::with_capacity(input.len());
         let mut from = 0usize;
         let mut search = 0usize;
-        while let Some(start) = find(&input, &prefix, search) {
-            let body = start + prefix.len();
+        while let Some(start) = find(&input, &PREFIX_U16, search) {
+            let body = start + PREFIX_U16.len();
             let window = &input[body..(body + MAX_BODY + 2).min(input.len())];
             let bel = window.iter().position(|u| *u == 0x07);
             let st = find(window, &[0x1b, u16::from(b'\\')], 0);
@@ -125,7 +148,7 @@ impl MarkerScanner {
             }
         }
         // A chunk ending inside the prefix itself ("…\x1b]69").
-        let held = (1..=(prefix.len() - 1).min(input.len() - from)).rev().find(|length| input.ends_with(&prefix[..*length])).unwrap_or(0);
+        let held = (1..=(PREFIX_U16.len() - 1).min(input.len() - from)).rev().find(|length| input.ends_with(&PREFIX_U16[..*length])).unwrap_or(0);
         out.extend_from_slice(&input[from..input.len() - held]);
         self.carry = input[input.len() - held..].to_vec();
         (String::from_utf16_lossy(&out), markers)
@@ -139,10 +162,24 @@ pub struct Utf8Decoder {
 
 impl Utf8Decoder {
     pub fn push(&mut self, bytes: &[u8]) -> String {
-        let mut input = std::mem::take(&mut self.pending);
-        input.extend_from_slice(bytes);
-        let mut text = String::new();
-        let mut rest = input.as_slice();
+        if bytes.is_empty() {
+            return String::new();
+        }
+        if self.pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(bytes)
+        {
+            return valid.to_owned();
+        }
+        let owned;
+        let mut rest = if self.pending.is_empty() {
+            bytes
+        } else {
+            let mut input = std::mem::take(&mut self.pending);
+            input.extend_from_slice(bytes);
+            owned = input;
+            owned.as_slice()
+        };
+        let mut text = String::with_capacity(rest.len());
         loop {
             match std::str::from_utf8(rest) {
                 Ok(valid) => {
@@ -151,10 +188,12 @@ impl Utf8Decoder {
                 }
                 Err(error) => {
                     let (valid, after) = rest.split_at(error.valid_up_to());
-                    text.push_str(&String::from_utf8_lossy(valid));
+                    if let Ok(valid_str) = std::str::from_utf8(valid) {
+                        text.push_str(valid_str);
+                    }
                     match error.error_len() {
                         None => {
-                            self.pending = after.to_vec();
+                            self.pending.extend_from_slice(after);
                             return text;
                         }
                         Some(length) => {
@@ -193,14 +232,16 @@ impl AttentionScanner {
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            let b = bytes[i];
-            i += 1;
             if self.pending.is_empty() {
-                if b == 0x1b {
-                    self.pending.push(b);
-                }
+                let Some(rel) = find_byte(&bytes[i..], 0x1b) else {
+                    break;
+                };
+                self.pending.push(0x1b);
+                i += rel + 1;
                 continue;
             }
+            let b = bytes[i];
+            i += 1;
             if self.pending.len() == 1 {
                 if b == b']' {
                     self.pending.push(b);

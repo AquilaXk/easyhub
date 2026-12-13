@@ -10,7 +10,7 @@
 //! - `Option<HashSet<String>>` allowlist semantics (`None` = unconfigured vs `Some(empty)` = deny all).
 //! - Strict canonical JSON with no truncation (`max_state_chars = 4000`) and SHA-256 LRU+TTL cache.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -602,17 +602,12 @@ fn validate_question_answer(qid: &str, question: &TypeSafeQuestion, raw: Option<
 pub struct LruTtlCache<V: Clone> {
     capacity: usize,
     ttl: Duration,
-    inner: Mutex<CacheState<V>>,
-}
-
-struct CacheState<V> {
-    entries: HashMap<String, (V, Instant)>,
-    order: VecDeque<String>,
+    inner: Mutex<easyhub_js::lru::LruMap<String, (V, Instant)>>,
 }
 
 impl<V: Clone> LruTtlCache<V> {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
-        Self { capacity, ttl, inner: Mutex::new(CacheState { entries: HashMap::new(), order: VecDeque::new() }) }
+        Self { capacity, ttl, inner: Mutex::new(easyhub_js::lru::LruMap::with_capacity(capacity.min(64))) }
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
@@ -624,15 +619,12 @@ impl<V: Clone> LruTtlCache<V> {
             return None;
         }
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (value, expires_at) = guard.entries.get(key)?.clone();
-        if expires_at <= now {
-            guard.entries.remove(key);
-            guard.order.retain(|k| k != key);
+        let expired = guard.peek(key)?.1 <= now;
+        if expired {
+            guard.remove(key);
             return None;
         }
-        guard.order.retain(|k| k != key);
-        guard.order.push_back(key.to_owned());
-        Some(value)
+        guard.get(key).map(|(value, _)| value.clone())
     }
 
     pub fn put(&self, key: String, value: V) {
@@ -647,20 +639,16 @@ impl<V: Clone> LruTtlCache<V> {
             return;
         };
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.order.retain(|k| k != &key);
-        guard.order.push_back(key.clone());
-        guard.entries.insert(key, (value, expires_at));
-        while guard.entries.len() > self.capacity {
-            if let Some(evicted) = guard.order.pop_front() {
-                guard.entries.remove(&evicted);
-            } else {
+        guard.insert(key, (value, expires_at));
+        while guard.len() > self.capacity {
+            if guard.pop_lru().is_none() {
                 break;
             }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len()
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
     pub fn is_empty(&self) -> bool {

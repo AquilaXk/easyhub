@@ -136,8 +136,9 @@ pub struct ResponsesDecoder {
     framing: Framing,
     context: Arc<dyn WireContext>,
     replay_owner: ProviderId,
-    line_buf: Vec<u8>,
-    data: Vec<String>,
+    line_framer: crate::line_framer::LineFramer,
+    data: String,
+    has_data: bool,
     terminal: bool,
     /// A failure that followed events decoded from the same unit: those are delivered first, and the next `feed` (an
     /// empty one suffices) returns it, so the outcome does not depend on how the network cut the stream.
@@ -472,8 +473,9 @@ impl ResponsesDecoder {
             framing,
             context,
             replay_owner,
-            line_buf: Vec::new(),
-            data: Vec::new(),
+            line_framer: crate::line_framer::LineFramer::default(),
+            data: String::new(),
+            has_data: false,
             terminal: false,
             pending_error: None,
             failure_param: None,
@@ -633,22 +635,28 @@ impl ResponsesDecoder {
     // framing
 
     fn feed_sse(&mut self, unit: &[u8], out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
-        self.line_buf.extend_from_slice(unit);
-        while !self.terminal
-            && let Some(pos) = self.line_buf.iter().position(|b| *b == b'\n')
-        {
-            let mut line: Vec<u8> = self.line_buf.drain(..=pos).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        let mut framer = std::mem::take(&mut self.line_framer);
+        let stop = framer.feed_lf(unit, |raw| {
+            if self.terminal {
+                return std::ops::ControlFlow::Break(Ok(()));
             }
-            self.sse_line(&line, out)?;
+            let line = crate::line_framer::strip_cr(raw);
+            match self.sse_line(line, out) {
+                Ok(()) if self.terminal => std::ops::ControlFlow::Break(Ok(())),
+                Ok(()) => std::ops::ControlFlow::Continue(()),
+                Err(err) => std::ops::ControlFlow::Break(Err(err)),
+            }
+        });
+        self.line_framer = framer;
+        if let Some(Err(err)) = stop {
+            return Err(err);
         }
         if self.terminal {
             // The turn is over: frames buffered behind the terminal one are
             // ignored, as Node's loop does, so the turn finishes exactly once.
-            self.line_buf.clear();
+            self.line_framer.clear();
             self.data.clear();
+            self.has_data = false;
         }
         Ok(())
     }
@@ -663,17 +671,22 @@ impl ResponsesDecoder {
         }
         let text = String::from_utf8_lossy(line);
         if let Some(rest) = text.strip_prefix("data:") {
-            self.data.push(rest.trim_start().to_owned());
+            if self.has_data {
+                self.data.push('\n');
+            }
+            self.data.push_str(rest.trim_start());
+            self.has_data = true;
         }
         Ok(())
     }
 
     fn sse_dispatch(&mut self, out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
-        if self.data.is_empty() {
+        if !self.has_data {
             return Ok(());
         }
-        let raw = std::mem::take(&mut self.data).join("\n");
-        let raw = raw.trim();
+        self.has_data = false;
+        let raw_buf = std::mem::take(&mut self.data);
+        let raw = raw_buf.trim();
         if raw.is_empty() || raw == "[DONE]" {
             return Ok(());
         }
@@ -1426,9 +1439,9 @@ impl WireDecoder for ResponsesDecoder {
         let mut out = Vec::new();
         if !self.terminal && self.framing == Framing::Sse {
             let flushed = (|| {
-                if !self.line_buf.is_empty() {
-                    let line = std::mem::take(&mut self.line_buf);
-                    let line = line.strip_suffix(b"\r").unwrap_or(&line);
+                if !self.line_framer.is_empty() {
+                    let line = self.line_framer.take_trailing();
+                    let line = crate::line_framer::strip_cr(&line);
                     self.sse_line(line, &mut out)?;
                 }
                 if !self.terminal {

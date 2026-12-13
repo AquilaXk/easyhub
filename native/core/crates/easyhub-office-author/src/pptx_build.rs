@@ -886,7 +886,16 @@ fn mean_colour(image: &Image, draw: Bounds, bounds: Bounds, inset: f64) -> (Opti
         }
         y += step;
     }
-    let hex = (n > 0).then(|| [r, g, b].iter().map(|sum| format!("{:02X}", js_round(*sum as f64 / n as f64) as u64)).collect::<String>());
+    let hex = (n > 0).then(|| {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut buf = [0u8; 6];
+        for (slot, sum) in buf.as_chunks_mut::<2>().0.iter_mut().zip([r, g, b]) {
+            let v = js_round(sum as f64 / n as f64) as u8;
+            slot[0] = HEX[(v >> 4) as usize];
+            slot[1] = HEX[(v & 0x0f) as usize];
+        }
+        String::from_utf8(buf.to_vec()).unwrap_or_default()
+    });
     (hex, if total > 0 { n as f64 / total as f64 } else { 0.0 })
 }
 

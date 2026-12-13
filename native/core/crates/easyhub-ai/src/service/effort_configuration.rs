@@ -2,11 +2,10 @@
 //! whether a route takes a mid-conversation effort update (and on which wire), and whether a
 //! custom route takes a per-request effort. Row hydration reads both (`autoEffortCapable`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use easyhub_js::{js_trim, to_number, value_to_string};
-use regex::Regex;
 use serde_json::Value;
 
 use crate::effort::custom_levels;
@@ -33,27 +32,63 @@ fn model_text(model: &Value) -> String {
     if js_truthy(Some(model)) { value_to_string(model) } else { String::new() }
 }
 
+/// Strips a trailing `-YYYY-MM-DD` ASCII date suffix.
+fn strip_dashed_date(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 11 {
+        let tail = &bytes[bytes.len() - 11..];
+        if tail[0] == b'-'
+            && tail[1..5].iter().all(u8::is_ascii_digit)
+            && tail[5] == b'-'
+            && tail[6..8].iter().all(u8::is_ascii_digit)
+            && tail[8] == b'-'
+            && tail[9..11].iter().all(u8::is_ascii_digit)
+        {
+            return &s[..s.len() - 11];
+        }
+    }
+    s
+}
+
+/// Strips a trailing `-YYYYMMDD` ASCII date suffix.
+fn strip_compact_date(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 9 {
+        let tail = &bytes[bytes.len() - 9..];
+        if tail[0] == b'-' && tail[1..9].iter().all(u8::is_ascii_digit) {
+            return &s[..s.len() - 9];
+        }
+    }
+    s
+}
+
 /// `modelKey(model)`: trimmed, lowercase, without a trailing date, dots folded to dashes.
 pub fn model_key(model: &Value) -> String {
-    let dashed = Regex::new(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}$").expect("static pattern");
-    let compact = Regex::new(r"-[0-9]{8}$").expect("static pattern");
     let lower = js_trim(&model_text(model)).to_lowercase();
-    let lower = dashed.replace(&lower, "");
-    compact.replace(&lower, "").replace('.', "-")
+    let trimmed = strip_compact_date(strip_dashed_date(&lower));
+    trimmed.replace('.', "-")
 }
 
 /// The models that rejected a mid-conversation effort update in this process
 /// (`markEffortConfigurationUnsupported`).
 #[derive(Default)]
-pub struct UnsupportedEfforts(Mutex<HashSet<String>>);
+pub struct UnsupportedEfforts(Mutex<HashMap<String, HashSet<String>>>);
 
 impl UnsupportedEfforts {
     pub fn mark(&self, provider: &str, model: &Value) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(format!("{provider}:{}", model_key(model)));
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = model_key(model);
+        if let Some(ids) = guard.get_mut(provider) {
+            ids.insert(id);
+        } else {
+            let mut ids = HashSet::new();
+            ids.insert(id);
+            guard.insert(provider.to_owned(), ids);
+        }
     }
 
     fn contains(&self, provider: &str, id: &str) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).contains(&format!("{provider}:{id}"))
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).get(provider).is_some_and(|ids| ids.contains(id))
     }
 }
 
@@ -67,8 +102,17 @@ fn anthropic_version_supported(provider: &str, id: &str) -> bool {
 
 /// Any `gpt-<major>` id, whatever follows the major.
 fn openai_version_supported(id: &str) -> bool {
-    let pattern = Regex::new(r"^gpt-([0-9]+)(?:-|$)").expect("static pattern");
-    pattern.captures(id).is_some_and(|m| m[1].parse::<f64>().is_ok_and(|major| major >= OPENAI_MIN_MAJOR))
+    let Some(rest) = id.strip_prefix("gpt-") else { return false };
+    let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return false;
+    }
+    if let Some(&next) = rest.as_bytes().get(digits_end)
+        && next != b'-'
+    {
+        return false;
+    }
+    rest[..digits_end].parse::<f64>().is_ok_and(|major| major >= OPENAI_MIN_MAJOR)
 }
 
 /// The wire an update travels on.

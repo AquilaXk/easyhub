@@ -178,7 +178,14 @@ fn is_hex(value: &Value) -> bool {
 }
 
 fn rgb_to_hex(channels: [f64; 3]) -> String {
-    channels.iter().map(|channel| format!("{:02X}", math::round(clamp(*channel, 0.0, 255.0)) as u32)).collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut buf = [0u8; 6];
+    for (slot, channel) in buf.as_chunks_mut::<2>().0.iter_mut().zip(channels) {
+        let v = math::round(clamp(channel, 0.0, 255.0)) as u8;
+        slot[0] = HEX[(v >> 4) as usize];
+        slot[1] = HEX[(v & 0x0f) as usize];
+    }
+    String::from_utf8(buf.to_vec()).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy)]

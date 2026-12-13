@@ -54,15 +54,17 @@ fn covers_bounds(entry: &Frame, bounds: &Frame) -> bool {
 
 /// The colour a translucent fill shows: `foreground` at `alpha` (0-1) over `background`, per channel.
 fn blend_hex(foreground: &str, background: &str, alpha: f64) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let channel =
         |hex: &str, at: usize| -> f64 { hex.get(at..at + 2).and_then(|pair| i64::from_str_radix(pair, 16).ok()).map_or(f64::NAN, |value| value as f64) };
-    [0, 2, 4]
-        .iter()
-        .map(|at| math::round(alpha * channel(foreground, *at) + (1.0 - alpha) * channel(background, *at)))
-        .map(|value| math::max(0.0, math::min(255.0, value)))
-        .map(|value| format!("{:02x}", value as i64))
-        .collect::<String>()
-        .to_uppercase()
+    let mut buf = [0u8; 6];
+    for (slot, at) in buf.as_chunks_mut::<2>().0.iter_mut().zip([0, 2, 4]) {
+        let rounded = math::round(alpha * channel(foreground, at) + (1.0 - alpha) * channel(background, at));
+        let v = math::max(0.0, math::min(255.0, rounded)) as u8;
+        slot[0] = HEX[(v >> 4) as usize];
+        slot[1] = HEX[(v & 0x0f) as usize];
+    }
+    String::from_utf8(buf.to_vec()).unwrap_or_default()
 }
 
 fn matched<'a>(pattern: &str, text: &'a str) -> Option<&'a str> {

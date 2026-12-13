@@ -140,7 +140,7 @@ impl SessionActor {
     pub(in crate::session) fn seed_tail(&mut self, units: Vec<StoredUnit>, older: bool) {
         self.tail = units.into_iter().map(Arc::new).collect();
         self.tail_older = older;
-        self.tail_next = self.tail_next.max(self.tail.last().map_or(0, |last| last.ordinal + 1));
+        self.tail_next = self.tail_next.max(self.tail.back().map_or(0, |last| last.ordinal + 1));
         self.tail_unread = None;
         self.unit_jobs.retain(|job| !matches!(job, UnitJob::Tail));
         let mut view = self.view();
@@ -349,7 +349,10 @@ impl SessionActor {
                 UnitJob::Closing => self.closing_pending = self.closing_pending.saturating_sub(1),
                 UnitJob::Unit(unit) => {
                     // The record before it is the newest the tail holds: known here, with no read.
-                    let before = self.tail.iter().rev().find(|held| held.ordinal < unit.ordinal).map(|held| held.unit.position.clone());
+                    let before = match self.tail.binary_search_by_key(&unit.ordinal, |held| held.ordinal) {
+                        Ok(0) | Err(0) => None,
+                        Ok(at) | Err(at) => Some(self.tail[at - 1].unit.position.clone()),
+                    };
                     let older = before.is_some() || self.tail_older;
                     self.deliver_unit(self.acked.history_rev, *unit, before, older);
                 }
@@ -501,18 +504,18 @@ impl SessionActor {
             Arc::make_mut(&mut self.calls).read(&unit);
         }
         let unit = Arc::new(unit);
-        match self.tail.iter().position(|held| held.ordinal >= unit.ordinal) {
-            Some(at) if self.tail[at].ordinal == unit.ordinal => self.tail[at] = unit.clone(),
+        match self.tail.binary_search_by_key(&unit.ordinal, |held| held.ordinal) {
+            Ok(at) => self.tail[at] = unit.clone(),
             // Older than everything the tail holds: a page of it shows it.
-            Some(0) => {}
-            Some(at) => self.tail.insert(at, unit.clone()),
+            Err(0) if !self.tail.is_empty() => {}
+            Err(at) if at < self.tail.len() => self.tail.insert(at, unit.clone()),
             // Read again where the tail no longer reaches (it was let go after a read failed): a page of it shows it.
-            None if unit.ordinal < self.tail_next => {}
-            None => {
-                self.tail.push(unit.clone());
+            Err(_) if unit.ordinal < self.tail_next => {}
+            Err(_) => {
+                self.tail.push_back(unit.clone());
                 let cap = self.tail_cap();
                 if self.tail.len() > cap {
-                    self.tail.remove(0);
+                    self.tail.pop_front();
                     self.tail_older = true;
                 }
             }

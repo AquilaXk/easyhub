@@ -77,26 +77,27 @@ pub(super) struct ChangeState {
 
 #[derive(Default)]
 pub(super) struct ChangeCache {
-    /// Least recently used first.
-    order: Vec<String>,
-    entries: HashMap<String, (String, u64, Arc<ChangeState>, std::time::Instant)>,
+    /// Least recently used first, with O(1) refresh and eviction.
+    entries: easyhub_js::lru::LruMap<String, (String, u64, Arc<ChangeState>, std::time::Instant)>,
+    total_bytes: u64,
 }
 
 impl ChangeCache {
     pub(super) fn forget(&mut self, id: &str) {
-        self.entries.remove(id);
-        self.order.retain(|k| k != id);
+        if let Some((_, bytes, _, _)) = self.entries.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
     }
 
-    /// Drops the sessions untouched for `CHANGE_RECORDS_CACHE_IDLE` as of `now` (they lead `order`).
+    /// Drops the sessions untouched for `CHANGE_RECORDS_CACHE_IDLE` as of `now` (they lead the LRU list).
     fn expire(&mut self, now: std::time::Instant) {
-        while let Some(oldest) = self.order.first() {
-            let idle = self.entries.get(oldest).is_none_or(|e| now.saturating_duration_since(e.3) >= CHANGE_RECORDS_CACHE_IDLE);
-            if !idle {
+        while let Some((_, (_, _, _, used))) = self.entries.peek_lru() {
+            if now.saturating_duration_since(*used) < CHANGE_RECORDS_CACHE_IDLE {
                 break;
             }
-            let oldest = self.order.remove(0);
-            self.entries.remove(&oldest);
+            if let Some((_, (_, bytes, _, _))) = self.entries.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            }
         }
     }
 
@@ -106,16 +107,13 @@ impl ChangeCache {
 
     fn hit_at(&mut self, id: &str, signature: &str, now: std::time::Instant) -> Option<Arc<ChangeState>> {
         self.expire(now);
-        if self.entries.get(id)?.0 != signature {
+        if self.entries.peek(id)?.0 != signature {
             self.forget(id);
             return None;
         }
         let (_, _, state, used) = self.entries.get_mut(id)?;
         *used = now;
-        let state = state.clone();
-        self.order.retain(|k| k != id);
-        self.order.push(id.to_owned());
-        Some(state)
+        Some(state.clone())
     }
 
     fn put(&mut self, id: &str, signature: String, bytes: u64, state: Arc<ChangeState>) {
@@ -126,17 +124,14 @@ impl ChangeCache {
         self.forget(id);
         self.expire(now);
         self.entries.insert(id.to_owned(), (signature, bytes, state, now));
-        self.order.push(id.to_owned());
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         // Least recently used first; bounded by session count and by the summed file bytes (the
         // newest entry always stays, however large).
-        loop {
-            let total: u64 = self.entries.values().map(|(_, b, _, _)| *b).sum();
-            if self.order.len() > 1 && (self.order.len() > CHANGE_RECORDS_CACHE_SESSIONS || total > CHANGE_RECORDS_CACHE_BYTES) {
-                let oldest = self.order.remove(0);
-                self.entries.remove(&oldest);
-            } else {
+        while self.entries.len() > 1 && (self.entries.len() > CHANGE_RECORDS_CACHE_SESSIONS || self.total_bytes > CHANGE_RECORDS_CACHE_BYTES) {
+            let Some((_, (_, evicted_bytes, _, _))) = self.entries.pop_lru() else {
                 break;
-            }
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
         }
     }
 }
@@ -636,10 +631,33 @@ mod cache_tests {
         let later = start + CHANGE_RECORDS_CACHE_IDLE + Duration::from_secs(1);
         assert!(cache.hit_at("b", "sb", later).is_some(), "touched within the idle period");
         assert!(cache.hit_at("a", "sa", later).is_none(), "idle past the period");
-        assert_eq!(cache.order, ["b"]);
+        assert_eq!(cache.entries.keys_lru().iter().map(|k| k.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(cache.total_bytes, 10);
         let much_later = later + CHANGE_RECORDS_CACHE_IDLE;
         cache.put_at("c", "sc".into(), 10, Arc::new(ChangeState::default()), much_later);
-        assert_eq!(cache.order, ["c"]);
+        assert_eq!(cache.entries.keys_lru().iter().map(|k| k.as_str()).collect::<Vec<_>>(), ["c"]);
         assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_bytes, 10);
+    }
+
+    #[test]
+    fn byte_budget_eviction_tracks_total_bytes_accurately() {
+        use super::CHANGE_RECORDS_CACHE_BYTES;
+
+        let mut cache = ChangeCache::default();
+        let now = Instant::now();
+        let half = CHANGE_RECORDS_CACHE_BYTES / 2 + 1;
+        cache.put_at("a", "sa".into(), half, Arc::new(ChangeState::default()), now);
+        cache.put_at("b", "sb".into(), half, Arc::new(ChangeState::default()), now);
+        // Sum exceeds CHANGE_RECORDS_CACHE_BYTES, so oldest ("a") is evicted while newest ("b") stays.
+        assert_eq!(cache.entries.keys_lru().iter().map(|k| k.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(cache.total_bytes, half);
+
+        // Re-inserting "b" replaces its byte count without leaking the previous size.
+        cache.put_at("b", "sb2".into(), 42, Arc::new(ChangeState::default()), now);
+        assert_eq!(cache.total_bytes, 42);
+        cache.forget("b");
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.entries.is_empty());
     }
 }

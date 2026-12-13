@@ -14,9 +14,13 @@ pub enum SseItem {
     Comment,
 }
 
+use std::ops::ControlFlow;
+
+use crate::line_framer::{LineFramer, strip_cr};
+
 #[derive(Default, Debug)]
 pub struct SseDecoder {
-    line: Vec<u8>,
+    framer: LineFramer,
     event: Option<String>,
     data: String,
     has_data: bool,
@@ -25,54 +29,47 @@ pub struct SseDecoder {
 impl SseDecoder {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseItem> {
         let mut out = Vec::new();
-        for &byte in bytes {
-            if byte == b'\n' {
-                self.take_line(&mut out);
-            } else {
-                self.line.push(byte);
+        let event = &mut self.event;
+        let data = &mut self.data;
+        let has_data = &mut self.has_data;
+        self.framer.feed_lf(bytes, |raw| {
+            let line = strip_cr(raw);
+            if line.is_empty() {
+                if *has_data || event.is_some() {
+                    out.push(SseItem::Event { event: event.take(), data: std::mem::take(data) });
+                    *has_data = false;
+                }
+                return ControlFlow::<()>::Continue(());
             }
-        }
+            if line[0] == b':' {
+                out.push(SseItem::Comment);
+                return ControlFlow::Continue(());
+            }
+            let text = String::from_utf8_lossy(line);
+            let (field, value) = match text.split_once(':') {
+                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+                None => (text.as_ref(), ""),
+            };
+            match field {
+                "data" => {
+                    if *has_data {
+                        data.push('\n');
+                    }
+                    data.push_str(value);
+                    *has_data = true;
+                }
+                "event" => *event = Some(value.to_owned()),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
         out
     }
 
     /// Whether a partial line or an undispatched event is buffered: the body
     /// ended inside an event.
     pub fn has_pending(&self) -> bool {
-        !self.line.is_empty() || self.has_data || self.event.is_some()
-    }
-
-    fn take_line(&mut self, out: &mut Vec<SseItem>) {
-        let mut line = std::mem::take(&mut self.line);
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if line.is_empty() {
-            if self.has_data || self.event.is_some() {
-                out.push(SseItem::Event { event: self.event.take(), data: std::mem::take(&mut self.data) });
-                self.has_data = false;
-            }
-            return;
-        }
-        if line[0] == b':' {
-            out.push(SseItem::Comment);
-            return;
-        }
-        let text = String::from_utf8_lossy(&line);
-        let (field, value) = match text.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (text.as_ref(), ""),
-        };
-        match field {
-            "data" => {
-                if self.has_data {
-                    self.data.push('\n');
-                }
-                self.data.push_str(value);
-                self.has_data = true;
-            }
-            "event" => self.event = Some(value.to_owned()),
-            _ => {}
-        }
+        !self.framer.is_empty() || self.has_data || self.event.is_some()
     }
 }
 

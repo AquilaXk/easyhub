@@ -6,7 +6,6 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use easyhub_tui_style::get_theme_version;
 
 use crate::format::{Context, format_token};
-use crate::lexer::rules::Re;
 use crate::lexer::{Token, TokenKind, lex};
 use crate::lru::Lru;
 use crate::table::build_table_render;
@@ -15,11 +14,16 @@ const TOKEN_CACHE_MAX: usize = 500;
 const RENDERED_SEGMENT_CACHE_MAX: usize = 12;
 const RENDERED_SEGMENT_CACHE_MAX_CHARS: usize = 256 * 1024;
 
-/// Block/inline syntax probe. Beyond the inline marker class it catches the block forms whose markers are not in that
-/// class, or the text renders as a literal paragraph: `+ ` bullets, `1)` ordered items, a setext `===` underline, and
-/// 4-space indented code.
-static MD_SYNTAX: LazyLock<Re> =
-    LazyLock::new(|| Re::new(r##"[#*`|[>\-_~]|\n\n|(?:^|\n)\d+[.)] |(?:^|\n)\+ |(?:^|\n)={2,}[ \t]*(?:\n|$)|(?:^|\n) {4}\S"##, ""));
+// WHY: 128-bit ASCII bitmask of the inline markdown syntax triggers `[#*`|[>\-_~]`.
+const INLINE_SYNTAX_MASK: u128 = (1u128 << b'#')
+    | (1u128 << b'*')
+    | (1u128 << b'`')
+    | (1u128 << b'|')
+    | (1u128 << b'[')
+    | (1u128 << b'>')
+    | (1u128 << b'-')
+    | (1u128 << b'_')
+    | (1u128 << b'~');
 
 /// The tokens of settled text, by the text (`tokenCache` of `render-ansi.mjs`).
 static TOKEN_CACHE: LazyLock<Mutex<Lru<String, Arc<Vec<Token>>>>> = LazyLock::new(|| Mutex::new(Lru::new(TOKEN_CACHE_MAX)));
@@ -32,9 +36,80 @@ pub struct LexOptions {
     pub trim_partial_fences: bool,
 }
 
-/// `hasMarkdownSyntax(text)`.
+/// `hasMarkdownSyntax(text)`: single-pass byte scanner combining the inline ASCII trigger bitmask
+/// (`[#*`|[>\-_~]`) with blank-line (`\n\n`) and line-start block checks (`+ `, `\d+[.)] `,
+/// setext `==+`, and 4-space indented code `    \S`).
 pub fn has_markdown_syntax(text: &str) -> bool {
-    MD_SYNTAX.test(text)
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut prev_nl = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b < 128 && (INLINE_SYNTAX_MASK & (1u128 << b)) != 0 {
+            return true;
+        }
+        if b == b'\n' {
+            if prev_nl {
+                return true;
+            }
+            prev_nl = true;
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        prev_nl = false;
+        if at_line_start {
+            at_line_start = false;
+            match b {
+                b'+' if bytes.get(i + 1) == Some(&b' ') => return true,
+                b'0'..=b'9' => {
+                    let mut j = i + 1;
+                    while j < len && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j + 1 < len && matches!(bytes[j], b'.' | b')') && bytes[j + 1] == b' ' {
+                        return true;
+                    }
+                    i = j;
+                    continue;
+                }
+                b'=' => {
+                    let mut j = i + 1;
+                    while j < len && bytes[j] == b'=' {
+                        j += 1;
+                    }
+                    if j - i >= 2 {
+                        let mut k = j;
+                        while k < len && matches!(bytes[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if k == len || bytes[k] == b'\n' {
+                            return true;
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+                b' ' if i + 4 < len && bytes[i + 1..i + 4] == *b"   " => {
+                    let fifth = bytes[i + 4];
+                    let is_non_space = if fifth < 128 {
+                        !matches!(fifth, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+                    } else {
+                        text[i + 4..].chars().next().is_some_and(|c| !easyhub_js::is_js_space(c))
+                    };
+                    if is_non_space {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `lexMarkdown(content, { trimPartialFences })`: the tokens of `content`. Text with no markdown syntax is one paragraph
@@ -272,5 +347,67 @@ mod tests {
         assert_eq!(table.len(), 1);
         assert!(table[0].is_table());
         assert_eq!(table[0].token().kind, TokenKind::Table);
+    }
+
+    #[test]
+    fn has_markdown_syntax_matches_reference_regex_across_edge_cases() {
+        let reference = crate::lexer::rules::Re::new(r##"[#*`|[>\-_~]|\n\n|(?:^|\n)\d+[.)] |(?:^|\n)\+ |(?:^|\n)={2,}[ \t]*(?:\n|$)|(?:^|\n) {4}\S"##, "");
+        let cases = [
+            "",
+            "plain text",
+            "hello\nworld",
+            "hello\n\nworld",
+            "\n",
+            "\n\n",
+            "foo\n\r\nbar",
+            "+ item",
+            "+item",
+            "a + b",
+            "x\n+ item",
+            "1. item",
+            "123) item",
+            "1.item",
+            "1)item",
+            "x 1. item",
+            "x\n42. item",
+            "123#",
+            "123\n\n",
+            "==",
+            "===  \t",
+            "===\nnext",
+            "===\r\n",
+            "=  \n",
+            "===x",
+            "===x#",
+            "Title\n==",
+            "    code",
+            "     five spaces",
+            "    ",
+            "    \n",
+            "    \t",
+            "    \u{00a0}",
+            "    \u{3000}",
+            "    \u{3000}#",
+            "    한",
+            "x\n    code",
+            "a#b",
+            "a*b",
+            "a`b",
+            "a|b",
+            "a[b",
+            "a>b",
+            "a-b",
+            "a_b",
+            "a~b",
+            "a]b!@$%^&()+=:;\"',./?\\",
+        ];
+        for case in cases {
+            assert_eq!(has_markdown_syntax(case), reference.test(case), "mismatch on {case:?}");
+        }
+        // Check every single ASCII byte individually.
+        for byte in 0u8..128 {
+            let s = String::from(byte as char);
+            assert_eq!(has_markdown_syntax(&s), reference.test(&s), "mismatch on ASCII byte {byte:#x}");
+        }
     }
 }

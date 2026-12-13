@@ -51,23 +51,24 @@ enum HunkTag {
     Add,
 }
 
-#[derive(Clone)]
-struct HunkLine {
+#[derive(Clone, Copy)]
+struct HunkLine<'a> {
     tag: HunkTag,
-    body: Vec<u8>,
+    body: &'a [u8],
     has_newline: bool,
 }
 
-struct HunkOp {
+#[derive(Clone, Copy)]
+struct HunkOp<'a> {
     tag: HunkTag,
-    body: Vec<u8>,
+    body: &'a [u8],
     new_has_newline: bool,
 }
 
-struct HunkParts {
-    old: Vec<HunkLine>,
-    new: Vec<HunkLine>,
-    ops: Vec<HunkOp>,
+struct HunkParts<'a> {
+    old: Vec<HunkLine<'a>>,
+    new: Vec<HunkLine<'a>>,
+    ops: Vec<HunkOp<'a>>,
 }
 
 struct SourceLine {

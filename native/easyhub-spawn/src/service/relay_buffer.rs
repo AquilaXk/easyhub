@@ -56,7 +56,13 @@ impl RelayBuffer {
             return Vec::new();
         }
         self.last = Some(now);
-        split_units(&std::mem::take(&mut self.pending), RELAY_FRAME_UNITS)
+        let pending = std::mem::take(&mut self.pending);
+        // UTF-8 byte length upper-bounds UTF-16 code unit count (valid or invalid), so chunks within
+        // the byte limit always fit in one frame with zero scanning or copying.
+        if pending.len() <= RELAY_FRAME_UNITS {
+            return vec![RelayFrame { lead: None, bytes: pending, tail: None }];
+        }
+        split_units(&pending, RELAY_FRAME_UNITS)
     }
 }
 

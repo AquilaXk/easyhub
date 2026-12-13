@@ -12,6 +12,7 @@ mod json_error;
 mod json_parse;
 mod json_well_formed;
 mod locale_compare;
+pub mod lru;
 pub mod math;
 pub mod nodepath;
 mod number;

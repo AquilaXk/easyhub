@@ -136,9 +136,33 @@ struct Capabilities {
     smtputf8: bool,
 }
 
+// WHY: amortizes compaction memmoves across multi-line SMTP replies.
+const BUFFER_COMPACT_BYTES: usize = 8192;
+
+/// Finds the first index of `b'\n'` in `bytes` using 8-byte SWAR scanning.
+#[inline]
+fn find_newline(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LF: u64 = (b'\n' as u64) * LO;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let x = word ^ LF;
+        let mask = x.wrapping_sub(LO) & !x & HI;
+        if mask != 0 {
+            return Some(offset + (mask.trailing_zeros() as usize >> 3));
+        }
+        offset += 8;
+    }
+    remainder.iter().position(|&b| b == b'\n').map(|i| offset + i)
+}
+
 struct Session {
     io: Option<Box<dyn Io>>,
     buffer: Vec<u8>,
+    cursor: usize,
     /// The lines of the reply being received.
     lines: Vec<String>,
     /// The socket timeout: the longest the connection may be silent.
@@ -182,26 +206,43 @@ impl Session {
         self.write(format!("{text}\r\n").as_bytes()).await
     }
 
+    fn compact_buffer(&mut self) {
+        if self.cursor == self.buffer.len() {
+            self.buffer.clear();
+            self.cursor = 0;
+        } else if self.cursor >= BUFFER_COMPACT_BYTES {
+            let remaining = self.buffer.len() - self.cursor;
+            self.buffer.copy_within(self.cursor.., 0);
+            self.buffer.truncate(remaining);
+            self.cursor = 0;
+        }
+    }
+
     /// Takes the next complete reply out of the buffer: `250-…` lines continue it, a line without the dash ends it.
     fn take_reply(&mut self) -> Result<Option<String>, MailError> {
-        while let Some(at) = self.buffer.iter().position(|&b| b == b'\n') {
-            let raw: Vec<u8> = self.buffer.drain(..=at).collect();
-            let mut line = &raw[..raw.len() - 1];
-            if line.last() == Some(&b'\r') {
-                line = &line[..line.len() - 1];
-            }
-            let text = decode_reply(line);
+        while let Some(rel) = find_newline(&self.buffer[self.cursor..]) {
+            let start = self.cursor;
+            let end = start + rel;
+            self.cursor = end + 1;
+            let line_end = if end > start && self.buffer[end - 1] == b'\r' { end - 1 } else { end };
+            let text = decode_reply(&self.buffer[start..line_end]);
             if self.lines.is_empty() && text.trim().is_empty() {
                 continue;
             }
             let partial = is_partial_line(&text);
             self.lines.push(text);
             if !partial {
+                if self.cursor == self.buffer.len() {
+                    self.buffer.clear();
+                    self.cursor = 0;
+                }
                 return Ok(Some(std::mem::take(&mut self.lines).join("\n")));
             }
         }
-        if self.buffer.len() + self.lines.iter().map(String::len).sum::<usize>() > MAX_REPLY_BYTES {
+        self.compact_buffer();
+        if (self.buffer.len() - self.cursor) + self.lines.iter().map(String::len).sum::<usize>() > MAX_REPLY_BYTES {
             self.buffer.clear();
+            self.cursor = 0;
             self.lines.clear();
             return Err(MailError { command: Some("CONN"), ..MailError::new(MailCode::Protocol, "Server response exceeds maximum allowed size") });
         }
@@ -232,6 +273,7 @@ impl Session {
                 let code = if upgrading { MailCode::Tls } else { MailCode::Connection };
                 return Err(MailError { command: Some("CONN"), ..MailError::new(code, "Connection closed unexpectedly") });
             }
+            self.compact_buffer();
             self.buffer.extend_from_slice(&chunk[..read]);
         }
     }
@@ -278,6 +320,7 @@ impl Session {
     /// `_upgradeConnection`: what arrived in plain text is dropped, then the TLS handshake runs under the setup timer.
     async fn upgrade(&mut self) -> Result<(), MailError> {
         self.buffer.clear();
+        self.cursor = 0;
         self.lines.clear();
         let plain = self.io.take().ok_or_else(|| MailError::new(MailCode::Connection, "Connection closed unexpectedly"))?;
         self.upgrading = true;
@@ -665,6 +708,7 @@ async fn run(config: &MailConfig, message: &Message, tls: Arc<rustls::ClientConf
     let mut session = Session {
         io: Some(io),
         buffer: Vec::new(),
+        cursor: 0,
         lines: Vec::new(),
         idle: config.timeout,
         secure,

@@ -47,38 +47,36 @@ struct Frame {
     data: String,
 }
 
-/// Splits the byte stream at the last `\n` (a partial line stays buffered),
+/// Splits the byte stream at `\n` (a partial line stays buffered),
 /// drops `:` comments and blank lines, keeps the `event:` name until the next
 /// one, trims `data:` payloads and drops empty ones. CRLF is tolerated.
 #[derive(Default)]
 struct SseFramer {
-    buffer: Vec<u8>,
+    framer: crate::line_framer::LineFramer,
     event: String,
 }
 
 impl SseFramer {
     /// Frames of the complete lines now available, with their event names.
     fn push(&mut self, bytes: &[u8]) -> Vec<(String, Frame)> {
-        self.buffer.extend_from_slice(bytes);
-        let Some(cut) = self.buffer.iter().rposition(|b| *b == b'\n') else {
-            return Vec::new();
-        };
-        let region: Vec<u8> = self.buffer.drain(..=cut).collect();
         let mut frames = Vec::new();
-        for raw in region.split(|b| *b == b'\n') {
+        let event = &mut self.event;
+        self.framer.feed_lf(bytes, |raw| {
+            let raw = crate::line_framer::strip_cr(raw);
             if raw.is_empty() || raw[0] == b':' {
-                continue;
+                return std::ops::ControlFlow::<()>::Continue(());
             }
             let line = String::from_utf8_lossy(raw);
             if let Some(name) = line.strip_prefix("event:") {
-                self.event = name.trim().to_owned();
+                *event = name.trim().to_owned();
             } else if let Some(data) = line.strip_prefix("data:") {
                 let data = data.trim();
                 if !data.is_empty() {
-                    frames.push((self.event.clone(), Frame { data: data.to_owned() }));
+                    frames.push((event.clone(), Frame { data: data.to_owned() }));
                 }
             }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
         frames
     }
 }

@@ -218,7 +218,7 @@ struct HopMark {
 #[derive(Clone)]
 pub struct GeminiDecoder {
     dialect: DecodeDialect,
-    buf: Vec<u8>,
+    framer: crate::line_framer::LineFramer,
     parts: Vec<Value>,
     saw_chunk: bool,
     finish: Option<String>,
@@ -298,7 +298,7 @@ impl GeminiDecoder {
     pub fn new(dialect: DecodeDialect) -> Self {
         Self {
             dialect,
-            buf: Vec::new(),
+            framer: crate::line_framer::LineFramer::default(),
             parts: Vec::new(),
             saw_chunk: false,
             finish: None,
@@ -767,7 +767,7 @@ impl GeminiDecoder {
         if let Some(err) = self.failed.take() {
             return Err(err);
         }
-        let rest = std::mem::take(&mut self.buf);
+        let rest = self.framer.take_trailing();
         let mut out = Vec::new();
         if let Err(mut err) = self.line(&rest, &mut out) {
             self.stamp_failure(&mut err);
@@ -899,20 +899,23 @@ impl WireDecoder for GeminiDecoder {
         if let Some(err) = self.failed.take() {
             return Err(err);
         }
-        self.buf.extend_from_slice(unit);
         let mut out = Vec::new();
-        while let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=end).collect();
-            if let Err(mut err) = self.line(&line[..line.len() - 1], &mut out) {
+        let mut framer = std::mem::take(&mut self.framer);
+        let failed = framer.feed_lf(unit, |line| {
+            if let Err(mut err) = self.line(line, &mut out) {
                 // Node relays every chunk before the failing one of the same read (`relayChunk` per payload): those
                 // events go out first, and the failure ends the stream on the next call.
                 self.stamp_failure(&mut err);
-                if out.is_empty() {
-                    return Err(err);
-                }
-                self.failed = Some(err);
-                break;
+                return std::ops::ControlFlow::Break(err);
             }
+            std::ops::ControlFlow::Continue(())
+        });
+        self.framer = framer;
+        if let Some(err) = failed {
+            if out.is_empty() {
+                return Err(err);
+            }
+            self.failed = Some(err);
         }
         Ok(out)
     }
@@ -921,7 +924,7 @@ impl WireDecoder for GeminiDecoder {
         if let Some(err) = self.failed.take() {
             return Err(err);
         }
-        let rest = std::mem::take(&mut self.buf);
+        let rest = self.framer.take_trailing();
         let mut out = Vec::new();
         let end = self.line(&rest, &mut out).and_then(|()| self.conclude()).map_err(|mut err| {
             self.stamp_failure(&mut err);
