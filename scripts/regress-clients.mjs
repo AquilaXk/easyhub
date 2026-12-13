@@ -236,7 +236,7 @@ const refusalOf = (answer) => {
 
 /** The methods of the protocol's request table (the client notifications, a table of their own after it, get no answer). */
 function requestMethods() {
-  const text = readFileSync(join(ROOT, 'packages/protocol/src/index.ts'), 'utf8');
+  const text = readFileSync(join(ROOT, 'packages/protocol/src/method-table.ts'), 'utf8');
   const start = text.indexOf('"clientMethods": [');
   const end = text.indexOf('"clientNotifications": [', start);
   return new Set(

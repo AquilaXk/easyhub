@@ -10,7 +10,7 @@ import { generate } from './gen-session-method-args.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const FILES = [
   'scripts/gen-session-method-args.mjs',
-  'packages/protocol/src/index.ts',
+  'packages/protocol/src',
   'packages/protocol-client/src/actions/action-namespaces.mjs',
   'packages/protocol-client/src/actions/method-args.generated.mjs',
   'packages/protocol-client/src/actions/method-args.generated.d.mts',
@@ -20,7 +20,7 @@ function tempTree() {
   const dir = mkdtempSync(join(tmpdir(), 'gen-method-args-'));
   for (const file of FILES) {
     mkdirSync(join(dir, file, '..'), { recursive: true });
-    cpSync(join(root, file), join(dir, file));
+    cpSync(join(root, file), join(dir, file), { recursive: true });
   }
   return dir;
 }
@@ -43,7 +43,7 @@ test('--check passes on the committed files and drifts when the protocol changes
     // macOS temp paths can enter through /var while ESM resolves /private/var.
     const alias = join(dir, 'packages-alias');
     symlinkSync(dir, alias, 'junction');
-    const protocol = join(dir, 'packages/protocol/src/index.ts');
+    const protocol = join(dir, 'packages/protocol/src/account.ts');
     const text = readFileSync(protocol, 'utf8');
     const changed = text.replace(
       /^(export type AccountAuthenticateProviderParams = \{[^\r\n]*) \};$/m,

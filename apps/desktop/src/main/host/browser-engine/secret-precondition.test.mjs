@@ -222,7 +222,7 @@ function leaky() {
 
 /** The methods the protocol lists as the host's engine lane (every `host/browser/*` request but the two the host serves itself). */
 function engineMethods() {
-  const file = fileURLToPath(new URL('../../../../../../packages/protocol/src/index.ts', import.meta.url));
+  const file = fileURLToPath(new URL('../../../../../../packages/protocol/src/rpc.ts', import.meta.url));
   const line = readFileSync(file, 'utf8')
     .split('\n')
     .find((text) => text.startsWith('export type ServerRequest ='));

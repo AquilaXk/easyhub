@@ -753,8 +753,10 @@ fn an_initialize_reply_must_state_the_upload_window() {
 #[test]
 fn schema_and_typescript_goldens_match() {
     let update = std::env::var_os("EASYHUB_UPDATE_PROTOCOL_GOLDEN").is_some();
+    let files = easyhub_app_protocol::export::generate();
+    let expected_ts: HashSet<&str> = files.iter().filter(|f| f.kind == FileKind::TypeScript).map(|f| f.name).collect();
     let mut stale = Vec::new();
-    for file in easyhub_app_protocol::export::generate() {
+    for file in &files {
         let path = golden_path(file.kind, file.name);
         if update {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -764,6 +766,22 @@ fn schema_and_typescript_goldens_match() {
         let current = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
         if current != file.content {
             stale.push(path.display().to_string());
+        }
+    }
+    let ts_dir = crate_dir().join("../../../../packages/protocol/src");
+    if let Ok(entries) = std::fs::read_dir(&ts_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".ts") && !expected_ts.contains(name) {
+                if update {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    stale.push(format!("unexpected file {}", path.display()));
+                }
+            }
         }
     }
     assert!(stale.is_empty(), "stale golden files (rerun with EASYHUB_UPDATE_PROTOCOL_GOLDEN=1): {stale:?}");

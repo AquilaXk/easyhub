@@ -1,9 +1,11 @@
 //! Generation of the golden files: JSON Schema under `schema/` and the
-//! TypeScript types and method table of `packages/protocol/src/index.ts`. Both are derived
-//! from the Rust types and tables of this crate only.
+//! domain-namespaced TypeScript types, method maps, and method table under
+//! `packages/protocol/src/` (re-exported through `packages/protocol/src/index.ts`).
+//! Both are derived from the Rust types and tables of this crate only.
 
 use std::any::TypeId;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 
 use schemars::JsonSchema;
@@ -158,11 +160,305 @@ fn constants() -> String {
     }))
 }
 
-/// Collects TypeScript declarations of every reachable named type.
+const TS_HEADER: &str = "// Generated from the Rust crates easyhub-protocol and easyhub-app-protocol\n\
+// (cargo test -p easyhub-app-protocol with EASYHUB_UPDATE_PROTOCOL_GOLDEN=1). Do not edit.\n\n";
+
+/// Domain namespace files emitted under `packages/protocol/src/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TsNamespace {
+    Account,
+    Agent,
+    Browser,
+    Common,
+    Computer,
+    Config,
+    Connections,
+    Desktop,
+    Git,
+    Host,
+    Media,
+    Remote,
+    Rpc,
+    Thread,
+    Workspace,
+}
+
+impl TsNamespace {
+    const ALL: &[Self] = &[
+        Self::Account,
+        Self::Agent,
+        Self::Browser,
+        Self::Common,
+        Self::Computer,
+        Self::Config,
+        Self::Connections,
+        Self::Desktop,
+        Self::Git,
+        Self::Host,
+        Self::Media,
+        Self::Remote,
+        Self::Rpc,
+        Self::Thread,
+        Self::Workspace,
+    ];
+
+    const fn file_name(self) -> &'static str {
+        match self {
+            Self::Account => "account.ts",
+            Self::Agent => "agent.ts",
+            Self::Browser => "browser.ts",
+            Self::Common => "common.ts",
+            Self::Computer => "computer.ts",
+            Self::Config => "config.ts",
+            Self::Connections => "connections.ts",
+            Self::Desktop => "desktop.ts",
+            Self::Git => "git.ts",
+            Self::Host => "host.ts",
+            Self::Media => "media.ts",
+            Self::Remote => "remote.ts",
+            Self::Rpc => "rpc.ts",
+            Self::Thread => "thread.ts",
+            Self::Workspace => "workspace.ts",
+        }
+    }
+}
+
+fn classify_ts_namespace(type_name: &str, ident: &str) -> TsNamespace {
+    // Envelope and top-level RPC unions live together in `rpc.ts`.
+    if type_name.contains("::rpc::")
+        || type_name.contains("::methods::")
+        || type_name.contains("::server_requests::")
+        || type_name.contains("::notifications::")
+        || type_name.contains("::media::MediaFrame")
+    {
+        return TsNamespace::Rpc;
+    }
+    if type_name.contains("::error::") || type_name.contains("::limits::") || type_name.contains("::common::") {
+        return TsNamespace::Common;
+    }
+    if type_name.contains("::v2::params::account::") || type_name.contains("::v2::model_proxy::") {
+        return TsNamespace::Account;
+    }
+    if type_name.contains("::v2::params::agent::") {
+        return TsNamespace::Agent;
+    }
+    if type_name.contains("::v2::browser_engine::") {
+        return TsNamespace::Browser;
+    }
+    if type_name.contains("::v2::computer_host::") || type_name.contains("::v2::takeover::") || type_name.contains("::v2::takeover_state::") {
+        return TsNamespace::Computer;
+    }
+    if type_name.contains("::v2::config::")
+        || type_name.contains("::v2::params::config::")
+        || type_name.contains("::v2::params::extensions::")
+        || type_name.contains("::v2::import_progress::")
+    {
+        return TsNamespace::Config;
+    }
+    if type_name.contains("::v2::connections::") {
+        return TsNamespace::Connections;
+    }
+    if type_name.contains("::v2::params::runtime::") {
+        if ident.starts_with("Browser") {
+            return TsNamespace::Browser;
+        }
+        if ident.starts_with("Visualize") || ident.starts_with("Notify") {
+            return TsNamespace::Desktop;
+        }
+        return TsNamespace::Workspace;
+    }
+    if type_name.contains("::v2::desktop_") || type_name.contains("::v2::migrate_profile::") || type_name.contains("::v2::screen_indicator::") {
+        return TsNamespace::Desktop;
+    }
+    if type_name.contains("::v2::params::git::") {
+        return TsNamespace::Git;
+    }
+    if type_name.contains("::v2::host::") || type_name.contains("::v2::host_notification::") {
+        return TsNamespace::Host;
+    }
+    if type_name.contains("::v2::params::media::") {
+        return TsNamespace::Media;
+    }
+    if type_name.contains("::v2::params::remote::") || type_name.contains("::v2::pc_access::") || type_name.contains("::v2::relay_payload::") {
+        return TsNamespace::Remote;
+    }
+    if type_name.contains("::v1::")
+        || type_name.contains("::v2::thread::")
+        || type_name.contains("::v2::feed::")
+        || type_name.contains("::v2::op::")
+        || type_name.contains("::v2::approval::")
+        || type_name.contains("::v2::statusline::")
+        || type_name.contains("::v2::params::thread::")
+    {
+        return TsNamespace::Thread;
+    }
+    if type_name.contains("::v2::params::workspace::") || type_name.contains("::v2::server_download::") {
+        return TsNamespace::Workspace;
+    }
+    if type_name.contains("::v2::domain::") {
+        if ident.starts_with("Channel") {
+            return TsNamespace::Config;
+        }
+        if ident.starts_with("Git") {
+            return TsNamespace::Git;
+        }
+        if ident.starts_with("Browser") {
+            return TsNamespace::Browser;
+        }
+    }
+    // Shared wire primitives from `easyhub-protocol` stay in `common.ts`.
+    if matches!(
+        ident,
+        "BlobDescriptor"
+            | "DomainErrorDetail"
+            | "ItemId"
+            | "JsonValue"
+            | "MaybeBlob"
+            | "OpId"
+            | "ProviderId"
+            | "SectionUpdate"
+            | "ThreadId"
+            | "ToolCallId"
+            | "TurnId"
+    ) {
+        return TsNamespace::Common;
+    }
+    if ident.starts_with("Account") || ident.starts_with("LocalProvider") || ident.starts_with("Proxy") {
+        return TsNamespace::Account;
+    }
+    if ident.starts_with("Agent") || ident.starts_with("Room") || ident.starts_with("Instructions") {
+        return TsNamespace::Agent;
+    }
+    if ident.starts_with("Browser") {
+        return TsNamespace::Browser;
+    }
+    if ident.starts_with("Computer") || ident.starts_with("Takeover") {
+        return TsNamespace::Computer;
+    }
+    if ident.starts_with("Config") || ident.starts_with("Mcp") || ident.starts_with("Channel") || ident.starts_with("ToolModule") {
+        return TsNamespace::Config;
+    }
+    if ident.starts_with("Ssh") || ident.starts_with("Connection") || ident.starts_with("Placement") {
+        return TsNamespace::Connections;
+    }
+    if ident.starts_with("Desktop") || ident.starts_with("Visualize") || ident.starts_with("Ui") {
+        return TsNamespace::Desktop;
+    }
+    if ident.starts_with("Git") {
+        return TsNamespace::Git;
+    }
+    if ident.starts_with("Host") {
+        return TsNamespace::Host;
+    }
+    if ident.starts_with("Media") {
+        return TsNamespace::Media;
+    }
+    if ident.starts_with("Remote") || ident.starts_with("PcAccess") {
+        return TsNamespace::Remote;
+    }
+    if ident.starts_with("Thread")
+        || ident.starts_with("Turn")
+        || ident.starts_with("Prompt")
+        || ident.starts_with("Approval")
+        || ident.starts_with("UserRow")
+        || ident.starts_with("Model")
+        || ident.starts_with("Submit")
+        || ident.starts_with("Feed")
+    {
+        return TsNamespace::Thread;
+    }
+    if ident.starts_with("Project")
+        || ident.starts_with("Transfer")
+        || ident.starts_with("Terminal")
+        || ident.starts_with("Process")
+        || ident.starts_with("Lsp")
+        || ident.starts_with("Search")
+    {
+        return TsNamespace::Workspace;
+    }
+    TsNamespace::Common
+}
+
+/// Scans TypeScript declaration text (skipping comments and string literals) and collects every
+/// PascalCase identifier present in `owners`.
+fn collect_referenced_types(text: &str, owners: &BTreeMap<String, TsNamespace>, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'A'..=b'Z' => {
+                let preceded_by_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                    i += 1;
+                }
+                if !preceded_by_ident {
+                    let ident = &text[start..i];
+                    if owners.contains_key(ident) {
+                        out.insert(ident.to_owned());
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn format_type_imports(refs: &BTreeSet<String>, owners: &BTreeMap<String, TsNamespace>, exclude: Option<TsNamespace>) -> String {
+    let mut by_ns: BTreeMap<TsNamespace, Vec<&str>> = BTreeMap::new();
+    for ident in refs {
+        if let Some(&ns) = owners.get(ident)
+            && Some(ns) != exclude
+        {
+            by_ns.entry(ns).or_default().push(ident.as_str());
+        }
+    }
+    let mut imports = String::new();
+    for (ns, names) in by_ns {
+        imports.push_str("import type { ");
+        imports.push_str(&names.join(", "));
+        imports.push_str(" } from \"./");
+        imports.push_str(ns.file_name());
+        imports.push_str("\";\n");
+    }
+    if !imports.is_empty() {
+        imports.push('\n');
+    }
+    imports
+}
+
+/// Collects TypeScript declarations of every reachable named type, tagged with its domain namespace.
 #[derive(Default)]
 struct TsCollector {
     seen: HashSet<TypeId>,
-    decls: BTreeMap<String, String>,
+    decls: BTreeMap<String, (TsNamespace, String)>,
 }
 
 impl TypeVisitor for TsCollector {
@@ -181,11 +477,12 @@ impl TypeVisitor for TsCollector {
             decl.push_str("export ");
             decl.push_str(&<T::WithoutGenerics as TS>::decl());
             let ident = <T as TS>::ident();
+            let ns = classify_ts_namespace(std::any::type_name::<T>(), &ident);
             // Two Rust types exporting one TS name would silently shadow each other.
-            if let Some(existing) = self.decls.get(&ident) {
+            if let Some((_, existing)) = self.decls.get(&ident) {
                 assert_eq!(existing, &decl, "two types export the TS name {ident}");
             }
-            self.decls.insert(ident, decl);
+            self.decls.insert(ident, (ns, decl));
         }
         <T as TS>::visit_dependencies(self);
         <T as TS>::visit_generics(self);
@@ -219,7 +516,7 @@ impl NotificationTypeVisitor for TsMethodMap<'_> {
     }
 }
 
-fn typescript() -> String {
+fn typescript_files() -> Vec<GeneratedFile> {
     let mut collector = TsCollector::default();
     collector.visit::<crate::rpc::JsonRpcMessage>();
     collector.visit::<crate::methods::ClientRequest>();
@@ -253,46 +550,102 @@ fn typescript() -> String {
     crate::notifications::visit_server_notifications(&mut notes);
     let note_lines = notes.lines;
 
-    let mut out = String::from(
-        "// Generated from the Rust crates easyhub-protocol and easyhub-app-protocol\n\
-         // (cargo test -p easyhub-app-protocol with EASYHUB_UPDATE_PROTOCOL_GOLDEN=1). Do not edit.\n\n",
-    );
-    for decl in collector.decls.values() {
+    let owners: BTreeMap<String, TsNamespace> = collector.decls.iter().map(|(ident, (ns, _))| (ident.clone(), *ns)).collect();
+    let mut by_ns: BTreeMap<TsNamespace, Vec<(&str, String)>> = BTreeMap::new();
+    for (ident, (ns, decl)) in &collector.decls {
         // ts-rs leaves a space before the newline that precedes a documented field.
-        out.push_str(&decl.lines().map(str::trim_end).collect::<Vec<_>>().join("\n"));
-        out.push_str("\n\n");
+        let cleaned = decl.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        by_ns.entry(*ns).or_default().push((ident.as_str(), cleaned));
     }
-    out.push_str("/** Params and result of every client method. */\nexport type ClientMethods = {\n");
-    out.push_str(&client_lines.join("\n"));
-    out.push_str("\n};\n\nexport type ClientMethod = keyof ClientMethods;\n\n");
-    out.push_str("/** Params and result of every server request (core → client). */\nexport type ServerRequestMethods = {\n");
-    out.push_str(&server_lines.join("\n"));
-    out.push_str("\n};\n\n/** Params of every server notification. */\nexport type ServerNotificationMethods = {\n");
-    out.push_str(&note_lines.join("\n"));
-    out.push_str("\n};\n\n");
-    out.push_str(
+
+    let ts = |name, content| GeneratedFile { kind: FileKind::TypeScript, name, content };
+    let mut files = Vec::new();
+    let mut emitted_namespaces = Vec::new();
+
+    for &ns in TsNamespace::ALL {
+        let Some(entries) = by_ns.get(&ns) else {
+            continue;
+        };
+        emitted_namespaces.push(ns);
+        let mut refs = BTreeSet::new();
+        for (_, decl) in entries {
+            collect_referenced_types(decl, &owners, &mut refs);
+        }
+        let mut out = String::from(TS_HEADER);
+        out.push_str(&format_type_imports(&refs, &owners, Some(ns)));
+        for (idx, (_, decl)) in entries.iter().enumerate() {
+            out.push_str(decl);
+            if idx + 1 < entries.len() {
+                out.push_str("\n\n");
+            } else {
+                out.push('\n');
+            }
+        }
+        files.push(ts(ns.file_name(), out));
+    }
+
+    // Method map types (`ClientMethods`, `ServerRequestMethods`, `ServerNotificationMethods`).
+    let mut methods_body = String::new();
+    methods_body.push_str("/** Params and result of every client method. */\nexport type ClientMethods = {\n");
+    methods_body.push_str(&client_lines.join("\n"));
+    methods_body.push_str("\n};\n\nexport type ClientMethod = keyof ClientMethods;\n\n");
+    methods_body.push_str("/** Params and result of every server request (core → client). */\nexport type ServerRequestMethods = {\n");
+    methods_body.push_str(&server_lines.join("\n"));
+    methods_body.push_str("\n};\n\n/** Params of every server notification. */\nexport type ServerNotificationMethods = {\n");
+    methods_body.push_str(&note_lines.join("\n"));
+    methods_body.push_str("\n};\n");
+
+    let mut method_refs = BTreeSet::new();
+    collect_referenced_types(&methods_body, &owners, &mut method_refs);
+    let mut methods_out = String::from(TS_HEADER);
+    methods_out.push_str(&format_type_imports(&method_refs, &owners, None));
+    methods_out.push_str(&methods_body);
+    files.push(ts("methods.ts", methods_out));
+
+    // Runtime method table (`methodTable`, `MethodTable`, `MethodSpec`).
+    let mut table_out = String::from(TS_HEADER);
+    table_out.push_str(
         "/** The method tables (same content as `schema/method_table.json`): per client\n \
          * method its scope, class, mutation, opScope and origins, with wire field paths. */\n\
          export const methodTable = ",
     );
-    out.push_str(pretty(&tables()).trim_end());
-    out.push_str(
+    table_out.push_str(pretty(&tables()).trim_end());
+    table_out.push_str(
         " as const;\n\nexport type MethodTable = typeof methodTable;\n\
-         export type MethodSpec = MethodTable[\"clientMethods\"][number];\n\n",
+         export type MethodSpec = MethodTable[\"clientMethods\"][number];\n",
     );
-    out.push_str(
+    files.push(ts("method-table.ts", table_out));
+
+    // Runtime SSH connection message catalog (`sshMessages`).
+    let mut ssh_out = String::from(TS_HEADER);
+    ssh_out.push_str(
         "/** The sentences of the connection code by stable code (same content as `schema/constants.json` `sshMessages`). */\n\
          export const sshMessages = ",
     );
-    out.push_str(pretty(&ssh_messages()).trim_end());
-    out.push_str(" as const;\n");
-    out
+    ssh_out.push_str(pretty(&ssh_messages()).trim_end());
+    ssh_out.push_str(" as const;\n");
+    files.push(ts("ssh-messages.ts", ssh_out));
+
+    // Barrel `index.ts` re-exporting every domain namespace, method map, and runtime table.
+    let mut index_out = String::from(TS_HEADER);
+    for ns in emitted_namespaces {
+        index_out.push_str("export type * from \"./");
+        index_out.push_str(ns.file_name());
+        index_out.push_str("\";\n");
+    }
+    index_out.push_str("export type * from \"./methods.ts\";\n");
+    index_out.push_str("export { methodTable } from \"./method-table.ts\";\n");
+    index_out.push_str("export type { MethodSpec, MethodTable } from \"./method-table.ts\";\n");
+    index_out.push_str("export { sshMessages } from \"./ssh-messages.ts\";\n");
+    files.push(ts("index.ts", index_out));
+
+    files
 }
 
 /// Every golden file, in a fixed order.
 pub fn generate() -> Vec<GeneratedFile> {
     let schema = |name, content| GeneratedFile { kind: FileKind::Schema, name, content };
-    vec![
+    let mut files = vec![
         schema("jsonrpc.json", root::<crate::rpc::JsonRpcMessage>()),
         schema("client_request.json", root::<crate::methods::ClientRequest>()),
         schema("client_notification.json", root::<crate::notifications::ClientNotification>()),
@@ -306,6 +659,7 @@ pub fn generate() -> Vec<GeneratedFile> {
         schema("method_table.json", pretty(&tables())),
         schema("operations_map.json", operations_map()),
         schema("constants.json", constants()),
-        GeneratedFile { kind: FileKind::TypeScript, name: "index.ts", content: typescript() },
-    ]
+    ];
+    files.extend(typescript_files());
+    files
 }

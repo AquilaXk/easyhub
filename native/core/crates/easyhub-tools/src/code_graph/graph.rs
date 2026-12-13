@@ -630,35 +630,7 @@ fn call_bytes(call: &CallInfo) -> u64 {
 }
 
 #[cfg(test)]
-mod measured_tests {
-    use super::*;
-
-    /// The counted sizes are the sizes of the serialized values, member for member.
-    #[test]
-    fn a_symbol_and_a_call_measure_as_their_serialized_values() {
-        let of = |value: serde_json::Value| js_value(&value);
-        let mut symbol = easyhub_graph::outline::SymbolInfo {
-            name: "읽기".into(),
-            kind: "function",
-            start_line: 3,
-            end_line: 9,
-            start_col: 1,
-            end_col: 2,
-            exported: false,
-            sig: String::new(),
-            parent: String::new(),
-        };
-        assert_eq!(symbol_bytes(&Sym::from(&symbol)), of(serde_json::to_value(&symbol).unwrap()));
-        symbol.exported = true;
-        symbol.sig = "pub fn 읽기(path: &Path) -> io::Result<String>".into();
-        symbol.parent = "Store".into();
-        assert_eq!(symbol_bytes(&Sym::from(&symbol)), of(serde_json::to_value(&symbol).unwrap()));
-        for (recv, in_symbol, kind) in [("", "", "call"), ("self.store", "Store", "method"), ("", "main", "new")] {
-            let call = CallInfo { name: "open😀".into(), line: 12, col: 4, end_col: 9, kind, recv: recv.into(), in_symbol: in_symbol.into() };
-            assert_eq!(call_bytes(&call), of(serde_json::to_value(&call).unwrap()));
-        }
-    }
-}
+mod measured_tests;
 
 /// The source-cache entries Node keeps for a file it read (`{ fingerprint, text }` and `{ fingerprint, lines }` twice),
 /// each with its Map slot and key. The lines are counted off the text (`text.split(/\r?\n/)`: one line per `\n` plus
@@ -1328,32 +1300,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-mod bound_tests {
-    use super::*;
-
-    /// Released words leave the table and the text; the words still held keep their ids through a compaction.
-    #[test]
-    fn the_word_table_keeps_held_words_through_compaction() {
-        let mut words = Words::default();
-        let ids: Vec<u32> = (0..20_000).map(|n| words.acquire(&format!("token_{n:06}"))).collect();
-        assert_eq!(words.acquire("token_000007"), ids[7], "a held word is found, not added");
-        for (n, id) in ids.iter().enumerate().filter(|(n, _)| n % 4 != 0) {
-            words.release(*id);
-            if n == 7 {
-                words.release(*id);
-            }
-        }
-        assert!(words.text.len() <= 20_000 * 12 / 2, "compacted: {} bytes", words.text.len());
-        for (n, id) in ids.iter().enumerate() {
-            let held = n % 4 == 0;
-            assert_eq!(words.id_of(&format!("token_{n:06}")), held.then_some(*id));
-            assert_eq!(words.word(*id), if held { format!("token_{n:06}") } else { String::new() });
-        }
-        let again = words.acquire("fresh");
-        assert!(ids.contains(&again), "a freed id is reused");
-        assert_eq!((words.word(again), words.id_of("fresh")), ("fresh", Some(again)));
-    }
-}
+mod bound_tests;
 
 /// `(size, mtime_ns)` of a file, from one metadata call.
 fn stamp_of(meta: &std::fs::Metadata) -> Option<(u64, u64)> {

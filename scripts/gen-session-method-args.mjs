@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // Writes packages/protocol-client/src/actions/method-args.generated.{mjs,d.mts} from the generated protocol types
-// (packages/protocol/src/index.ts). `--check` writes nothing and exits 1 when a committed file differs.
+// (packages/protocol/src/*.ts). `--check` writes nothing and exits 1 when a committed file differs.
 //
 // A method is listed when it is a `ClientMethods` entry that the finite session surface exposes as an action
 // (`<namespace>/<action>` of action-namespaces.mjs). Per method: `thread` is whether its params type has `threadId`,
 // `args` its named params in declared order without `opId` and `threadId`.
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = new URL('../', import.meta.url);
-const PROTOCOL = new URL('packages/protocol/src/index.ts', ROOT);
+const PROTOCOL_DIR = new URL('packages/protocol/src/', ROOT);
 const NAMESPACES = new URL('packages/protocol-client/src/actions/action-namespaces.mjs', ROOT);
 const OUT_DIR = new URL('packages/protocol-client/src/actions/', ROOT);
 
@@ -71,10 +71,17 @@ export function generate(source, namespaces) {
   };
 }
 
+function readProtocolSource(dirUrl) {
+  const files = readdirSync(dirUrl)
+    .filter((name) => name.endsWith('.ts'))
+    .sort((a, b) => a.localeCompare(b, 'en'));
+  return files.map((name) => readFileSync(new URL(name, dirUrl), 'utf8')).join('\n');
+}
+
 async function main() {
   const check = process.argv.includes('--check');
   const { ACTION_NAMESPACES } = await import(NAMESPACES.href);
-  const out = generate(readFileSync(PROTOCOL, 'utf8'), ACTION_NAMESPACES);
+  const out = generate(readProtocolSource(PROTOCOL_DIR), ACTION_NAMESPACES);
   const targets = [
     [new URL('method-args.generated.mjs', OUT_DIR), out.mjs],
     [new URL('method-args.generated.d.mts', OUT_DIR), out.dmts],

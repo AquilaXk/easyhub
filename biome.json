@@ -25,7 +25,7 @@
       "!apps/mobile/android",
       "!apps/mobile/test-vectors",
       "!packages/protocol-client/conformance",
-      "!packages/protocol/src/index.ts",
+      "!packages/protocol/src",
       "!packages/protocol-client/package-lock.json",
       "!packages/protocol-client/src/actions/method-args.generated.*",
       "!packages/protocol-client/test/live-turn-items.json",
