@@ -602,16 +602,58 @@ fn typescript_files() -> Vec<GeneratedFile> {
     methods_out.push_str(&methods_body);
     files.push(ts("methods.ts", methods_out));
 
-    // Runtime method table (`methodTable`, `MethodTable`, `MethodSpec`).
+    // Runtime method table split by domain under `method-table/` and reassembled in `method-table.ts`.
+    let mut offset = 0usize;
+    for &(file_name, export_ident, count) in crate::methods::CLIENT_METHOD_DOMAINS {
+        let slice = &crate::methods::CLIENT_METHODS[offset..offset + count];
+        offset += count;
+        let mut part = String::from(TS_HEADER);
+        part.push_str("export const ");
+        part.push_str(export_ident);
+        part.push_str(" = ");
+        part.push_str(pretty(&json!(slice)).trim_end());
+        part.push_str(" as const;\n");
+        files.push(ts(file_name, part));
+    }
+    assert_eq!(offset, crate::methods::CLIENT_METHODS.len(), "CLIENT_METHOD_DOMAINS must cover CLIENT_METHODS");
+
+    let mut notif_out = String::from(TS_HEADER);
+    notif_out.push_str("export const clientNotifications = ");
+    notif_out.push_str(pretty(&json!(crate::notifications::CLIENT_NOTIFICATIONS)).trim_end());
+    notif_out.push_str(" as const;\n\nexport const serverNotifications = ");
+    notif_out.push_str(pretty(&json!(crate::notifications::SERVER_NOTIFICATIONS)).trim_end());
+    notif_out.push_str(" as const;\n");
+    files.push(ts("method-table/notifications.ts", notif_out));
+
+    let mut srv_req_out = String::from(TS_HEADER);
+    srv_req_out.push_str("export const serverRequests = ");
+    srv_req_out.push_str(pretty(&json!(crate::server_requests::SERVER_REQUESTS)).trim_end());
+    srv_req_out.push_str(" as const;\n");
+    files.push(ts("method-table/server-requests.ts", srv_req_out));
+
     let mut table_out = String::from(TS_HEADER);
+    for &(file_name, export_ident, _) in crate::methods::CLIENT_METHOD_DOMAINS {
+        table_out.push_str("import { ");
+        table_out.push_str(export_ident);
+        table_out.push_str(" } from \"./");
+        table_out.push_str(file_name);
+        table_out.push_str("\";\n");
+    }
+    table_out.push_str("import { clientNotifications, serverNotifications } from \"./method-table/notifications.ts\";\n");
+    table_out.push_str("import { serverRequests } from \"./method-table/server-requests.ts\";\n\n");
     table_out.push_str(
         "/** The method tables (same content as `schema/method_table.json`): per client\n \
          * method its scope, class, mutation, opScope and origins, with wire field paths. */\n\
-         export const methodTable = ",
+         export const methodTable = {\n  clientMethods: [\n",
     );
-    table_out.push_str(pretty(&tables()).trim_end());
+    for &(_, export_ident, _) in crate::methods::CLIENT_METHOD_DOMAINS {
+        table_out.push_str("    ...");
+        table_out.push_str(export_ident);
+        table_out.push_str(",\n");
+    }
     table_out.push_str(
-        " as const;\n\nexport type MethodTable = typeof methodTable;\n\
+        "  ],\n  clientNotifications,\n  serverNotifications,\n  serverRequests,\n} as const;\n\n\
+         export type MethodTable = typeof methodTable;\n\
          export type MethodSpec = MethodTable[\"clientMethods\"][number];\n",
     );
     files.push(ts("method-table.ts", table_out));

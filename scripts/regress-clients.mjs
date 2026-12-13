@@ -26,6 +26,7 @@ const CORPUS = join(
   ROOT,
   'native/core/crates/easyhub-app-protocol/src/boundary/validate/fixtures/clients-accepted.json'
 );
+const METHOD_TABLE = join(ROOT, 'native/core/crates/easyhub-app-protocol/schema/method_table.json');
 const IMPORTS_DOC = join(ROOT, 'docs/internal/mobile-imports-of-desktop.md');
 const REFUSALS = new Set(['invalidParams', 'permissionDenied', 'methodNotFound']);
 const CALL_MS = 15_000;
@@ -236,12 +237,8 @@ const refusalOf = (answer) => {
 
 /** The methods of the protocol's request table (the client notifications, a table of their own after it, get no answer). */
 function requestMethods() {
-  const text = readFileSync(join(ROOT, 'packages/protocol/src/method-table.ts'), 'utf8');
-  const start = text.indexOf('"clientMethods": [');
-  const end = text.indexOf('"clientNotifications": [', start);
-  return new Set(
-    [...text.slice(start, end < 0 ? undefined : end).matchAll(/^\s{6}"method": "([^"]+)"/gm)].map((m) => m[1])
-  );
+  const table = JSON.parse(readFileSync(METHOD_TABLE, 'utf8'));
+  return new Set(table.clientMethods.map((row) => row.method));
 }
 
 /** Sends every row of the corpus, by client kind, to the serving core; throws the refusals, returns a one-line summary. */

@@ -242,7 +242,11 @@ pub const fn wire_path<const N: usize>(rust: &str) -> [u8; N] {
     out
 }
 
-/// Byte length of a stringified type path with spaces around `::`, `<`, and `>` removed
+const fn skip_type_path_space(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b' ' && ((i > 0 && matches!(bytes[i - 1], b':' | b'<' | b'>')) || (i + 1 < bytes.len() && matches!(bytes[i + 1], b':' | b'<' | b'>' | b',')))
+}
+
+/// Byte length of a stringified type path with spaces around `::`, `<`, `>`, and before `,` removed
 /// (macro-forwarded token streams stringify `Vec<a::b>` as `Vec < a :: b >`).
 #[doc(hidden)]
 pub const fn compact_type_path_len(raw: &str) -> usize {
@@ -250,9 +254,7 @@ pub const fn compact_type_path_len(raw: &str) -> usize {
     let mut len = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let skip =
-            bytes[i] == b' ' && ((i > 0 && matches!(bytes[i - 1], b':' | b'<' | b'>')) || (i + 1 < bytes.len() && matches!(bytes[i + 1], b':' | b'<' | b'>')));
-        if !skip {
+        if !skip_type_path_space(bytes, i) {
             len += 1;
         }
         i += 1;
@@ -260,16 +262,14 @@ pub const fn compact_type_path_len(raw: &str) -> usize {
     len
 }
 
-/// Stringified type path with macro-inserted spaces around `::`, `<`, and `>` removed.
+/// Stringified type path with macro-inserted spaces around `::`, `<`, `>`, and before `,` removed.
 #[doc(hidden)]
 pub const fn compact_type_path<const N: usize>(raw: &str) -> [u8; N] {
     let bytes = raw.as_bytes();
     let mut out = [0u8; N];
     let (mut i, mut o) = (0, 0);
     while i < bytes.len() {
-        let skip =
-            bytes[i] == b' ' && ((i > 0 && matches!(bytes[i - 1], b':' | b'<' | b'>')) || (i + 1 < bytes.len() && matches!(bytes[i + 1], b':' | b'<' | b'>')));
-        if !skip {
+        if !skip_type_path_space(bytes, i) {
             out[o] = bytes[i];
             o += 1;
         }

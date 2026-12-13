@@ -1,5 +1,17 @@
 use super::*;
 
+/// `_estimateValueBytes` of a JSON value as Node holds it parsed: what [`symbol_bytes`] and [`call_bytes`] count directly.
+fn js_value(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Null => 0,
+        serde_json::Value::Bool(_) => 4,
+        serde_json::Value::Number(_) => 8,
+        serde_json::Value::String(s) => js_str(s),
+        serde_json::Value::Array(items) => 24 + items.iter().map(|v| 8 + js_value(v)).sum::<u64>(),
+        serde_json::Value::Object(map) => 48 + map.iter().map(|(k, v)| 8 + js_str(k) + js_value(v)).sum::<u64>(),
+    }
+}
+
 /// The counted sizes are the sizes of the serialized values, member for member.
 #[test]
 fn a_symbol_and_a_call_measure_as_their_serialized_values() {

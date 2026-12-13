@@ -769,13 +769,21 @@ fn schema_and_typescript_goldens_match() {
         }
     }
     let ts_dir = crate_dir().join("../../../../packages/protocol/src");
-    if let Ok(entries) = std::fs::read_dir(&ts_dir) {
+    fn check_unexpected_ts(root: &std::path::Path, dir: &std::path::Path, expected_ts: &HashSet<&str>, update: bool, stale: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            if path.is_dir() {
+                check_unexpected_ts(root, &path, expected_ts, update, stale);
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
-            if name.ends_with(".ts") && !expected_ts.contains(name) {
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if rel_posix.ends_with(".ts") && !expected_ts.contains(rel_posix.as_str()) {
                 if update {
                     std::fs::remove_file(&path).unwrap();
                 } else {
@@ -784,5 +792,6 @@ fn schema_and_typescript_goldens_match() {
             }
         }
     }
+    check_unexpected_ts(&ts_dir, &ts_dir, &expected_ts, update, &mut stale);
     assert!(stale.is_empty(), "stale golden files (rerun with EASYHUB_UPDATE_PROTOCOL_GOLDEN=1): {stale:?}");
 }
