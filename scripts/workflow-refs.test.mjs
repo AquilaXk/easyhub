@@ -111,3 +111,19 @@ test('no workflow names the deleted Node core pieces', () => {
   );
   assert.deepEqual(found, []);
 });
+
+test('sonarcloud.yml pins every action by commit hash and generates the LCOV path declared in sonar-project.properties', () => {
+  const workflow = read('.github/workflows/sonarcloud.yml');
+  const uses = [...workflow.matchAll(/^\s*uses:\s*(\S+)/gm)].map((match) => match[1]);
+  assert.ok(uses.length >= 3, 'sonarcloud.yml uses checkout, setup-node, and sonarqube-scan-action');
+  for (const ref of uses) {
+    assert.match(ref, /@[0-9a-f]{40}$/, `sonarcloud.yml action ${ref} must be pinned by 40-char commit SHA`);
+  }
+  const props = read('sonar-project.properties');
+  const lcovPath = /^sonar\.javascript\.lcov\.reportPaths=(.+)$/m.exec(props)?.[1]?.trim();
+  assert.ok(lcovPath, 'sonar-project.properties sets sonar.javascript.lcov.reportPaths');
+  assert.ok(
+    workflow.includes(`npm test -- --lcov ${lcovPath}`) && workflow.includes(`test -s ${lcovPath}`),
+    `sonarcloud.yml generates and checks non-empty ${lcovPath}`
+  );
+});

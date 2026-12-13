@@ -10,7 +10,7 @@ const LANES = [...FILE_LANES, 'all'];
 
 export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [--exclude-lane <lane>]...
                              [--exclude-path <path>]...
-                             [--rerun-failed <n>] [--list] [--coverage] [--changed]
+                             [--rerun-failed <n>] [--list] [--coverage] [--lcov <path>] [--changed]
                              [--import <spec>]... [--test-*]... [filter...]
   filter          substring of a file path; only matching files run.
   --changed       only the selected files whose relative imports, file URLs or
@@ -40,6 +40,8 @@ export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [
                   it into .runtime/coverage/coverage.json, which answers "did the
                   suite execute this function?" — see scripts/coverage-query.mjs.
                   Selection, lanes, reporting and exit codes are untouched.
+  --lcov <path>   write a Node built-in LCOV report (--experimental-test-coverage
+                  --test-reporter=lcov) to <path> alongside the normal test run.
   --list          print the selected files with their lane, run nothing.
 
 Test-file rule: files run with --test-force-exit, so a file's top-level
@@ -116,6 +118,15 @@ export function parseArgs(argv) {
     // were, so nothing downstream can branch on coverage, lane exclusion or
     // re-runs by accident.
     else if (arg === '--coverage') options.coverage = true;
+    else if (arg === '--lcov') {
+      const target = argv[++index];
+      if (!target || target.startsWith('--')) throw new Error('--lcov requires a file path');
+      options.lcov = target;
+    } else if (arg.startsWith('--lcov=')) {
+      const target = arg.slice('--lcov='.length);
+      if (!target) throw new Error('--lcov requires a file path');
+      options.lcov = target;
+    }
     // Two session-lane suites measure retention with `globalThis.gc` and skip without it; a lane that must run them passes this.
     else if (arg === '--expose-gc') options.nodeArgs.push(arg);
     else if (arg === '--changed') options.changed = true;
@@ -292,6 +303,7 @@ async function run(options) {
     files,
     {
       coverage: options.coverage === true,
+      lcovPath: options.lcov,
       rerunFailed: options.rerunFailed ?? defaultRerunFailed(),
       testTimeoutMs: options.lane === 'fast' ? DEFAULT_TEST_TIMEOUT_MS : LONG_TEST_TIMEOUT_MS,
     }

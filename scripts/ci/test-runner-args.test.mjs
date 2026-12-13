@@ -17,3 +17,12 @@ test('delegating a test directory leaves the rest of the fast lane with its orig
   assert.deepEqual(selectTestFiles(files, parseArgs(['--exclude-path', subtree])), [sibling]);
   assert.deepEqual(selectTestFiles(files, parseArgs([`${subtree}/`])), [client]);
 });
+
+test('--lcov accepts a file path in either form and rejects a missing path', () => {
+  assert.equal(parseArgs(['--lcov', '.runtime/coverage/lcov.info']).lcov, '.runtime/coverage/lcov.info');
+  assert.equal(parseArgs(['--lcov=.runtime/coverage/lcov.info']).lcov, '.runtime/coverage/lcov.info');
+  assert.equal(parseArgs([]).lcov, undefined);
+  assert.throws(() => parseArgs(['--lcov']), /--lcov requires a file path/);
+  assert.throws(() => parseArgs(['--lcov', '--list']), /--lcov requires a file path/);
+  assert.throws(() => parseArgs(['--lcov=']), /--lcov requires a file path/);
+});

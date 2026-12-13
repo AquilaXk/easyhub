@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 30
     env:
       HAS_SONAR: ${{ secrets.SONAR_TOKEN != '' }}
+      ONNXRUNTIME_NODE_INSTALL: skip
     steps:
       - name: Skip without SONAR_TOKEN
         if: ${{ env.HAS_SONAR != 'true' }}
@@ -37,6 +38,32 @@ jobs:
           persist-credentials: false
           submodules: false
 
+      - name: Setup Node
+        if: ${{ env.HAS_SONAR == 'true' }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        if: ${{ env.HAS_SONAR == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            npm ci --ignore-scripts --prefer-offline --no-audit --no-fund && exit 0
+            echo "npm ci failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Generate JS/TS LCOV coverage
+        if: ${{ env.HAS_SONAR == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test -- --lcov .runtime/coverage/lcov.info
+          test -s .runtime/coverage/lcov.info
+
       - name: Read package version
         id: version
         if: ${{ env.HAS_SONAR == 'true' }}
@@ -45,10 +72,9 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       # Pass package.json version so SonarCloud's previous_version New Code Period advances on
-      # releases instead of staying pinned to the initial scan. sonar.qualitygate.wait=true stays
-      # off until TODO.md's new_coverage=0.0% Quality Gate condition is resolved (either by
-      # uploading coverage reports or adjusting the Quality Gate in SonarCloud); the SonarCloud
-      # Code Analysis check run still reports the Quality Gate verdict on every commit.
+      # releases instead of staying pinned to the initial scan. JS/TS LCOV is uploaded via
+      # sonar.javascript.lcov.reportPaths=.runtime/coverage/lcov.info; keep sonar.qualitygate.wait=true
+      # off until the first live upload confirms the Quality Gate verdict across JS/TS and Rust new code.
       - name: SonarCloud scan
         if: ${{ env.HAS_SONAR == 'true' }}
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1

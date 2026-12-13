@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { appendFile, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { availableParallelism, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pruneStaleTempDirs } from './stale-temp.mjs';
 import { FAILURE_RECORDS_ENV, spawnLedgerPath } from './test-failure-records.mjs';
@@ -382,12 +382,13 @@ export async function runNodeTests(nodeArgs, fileArgs, options = {}) {
 }
 
 // The runner's argv and how the files split into batches that fit the argument budget.
-function planBatches(nodeArgs, fileArgs, { argBudget, testTimeoutMs }, logPath) {
+function planBatches(nodeArgs, fileArgs, { argBudget, testTimeoutMs, lcovPath }, logPath) {
   // The explicit entry also accepts Node options alongside its file paths.
   const concurrencyArg = testConcurrencyArg([...nodeArgs, ...fileArgs]);
   const timeoutArg = testTimeoutArg([...nodeArgs, ...fileArgs], process.env, testTimeoutMs);
   const runArgs = [
     ...nodeArgs,
+    ...(lcovPath ? ['--disable-warning=MaxListenersExceededWarning', '--experimental-test-coverage'] : []),
     ...(concurrencyArg ? [concurrencyArg] : []),
     ...(timeoutArg ? [timeoutArg] : []),
     // Node's test runner passes --import on to every test file process.
@@ -400,6 +401,7 @@ function planBatches(nodeArgs, fileArgs, { argBudget, testTimeoutMs }, logPath) 
     argCost(process.execPath) +
     runArgs.reduce((total, arg) => total + argCost(arg), 0) +
     argCost(`--test-reporter-destination=${logPath}`) +
+    (lcovPath ? argCost('--test-reporter=lcov') + argCost(`--test-reporter-destination=${lcovPath}.999`) : 0) +
     argCost('.999') + // the per-batch log suffix
     argCost('--test-concurrency=999'); // the per-batch share when batches overlap
   const batches = chunkFileArgs(fileArgs, Math.max(argBudget - fixedCost, 1));
@@ -444,30 +446,39 @@ async function rerunFailures({ failures, rerunFailed, runArgs, childEnv, batchOp
 // Runs the batches side by side and merges their logs and failure records in batch order.
 async function runBatches(
   { batches, overlapped, batchRunArgs },
-  { childEnv, batchOptions, logPath, failureDir, scratchDir }
+  { childEnv, batchOptions, logPath, lcovPath, failureDir, scratchDir }
 ) {
   let status = 0;
   const failures = [];
   const hung = [];
   const batchLogOf = (index) => (batches.length === 1 ? logPath : `${logPath}.${index + 1}`);
+  const batchLcovOf = (index) => (!lcovPath ? '' : batches.length === 1 ? lcovPath : `${lcovPath}.${index + 1}`);
   const batchFailuresOf = (index) => join(failureDir, `batch-${index + 1}.jsonl`);
+  if (lcovPath) await mkdir(dirname(lcovPath), { recursive: true });
   const outcomes = await Promise.all(
-    batches.map((batch, index) =>
-      spawnBatch(
-        [...batchRunArgs(), `--test-reporter-destination=${batchLogOf(index)}`, ...batch],
+    batches.map((batch, index) => {
+      const lcovArgs = lcovPath ? ['--test-reporter=lcov', `--test-reporter-destination=${batchLcovOf(index)}`] : [];
+      return spawnBatch(
+        [...batchRunArgs(), `--test-reporter-destination=${batchLogOf(index)}`, ...lcovArgs, ...batch],
         childEnv(batchFailuresOf(index)),
         batchOptions(batch, batchFailuresOf(index), !overlapped)
-      )
-    )
+      );
+    })
   );
   // Peers were still running while each batch exited, so the scratch root is swept once, here.
   if (overlapped) await killOwned([], { scratchDir });
+  if (lcovPath && batches.length > 1) await writeFile(lcovPath, '');
   for (const [index, outcome] of outcomes.entries()) {
     const batchLog = batchLogOf(index);
+    const batchLcov = batchLcovOf(index);
     if (outcome.hung) hung.push(outcome.hung);
     if (batchLog !== logPath) {
       await appendFile(logPath, await readFile(batchLog));
       await rm(batchLog, { force: true });
+    }
+    if (lcovPath && batchLcov !== lcovPath) {
+      await appendFile(lcovPath, await readFile(batchLcov));
+      await rm(batchLcov, { force: true });
     }
     failures.push(...(await readFailureRecords(batchFailuresOf(index))));
     if (status === 0) status = outcome.code;
@@ -499,13 +510,14 @@ function batchSpawnSettings(nodeArgs, { coverageDir, scratchDir }) {
 async function executeRun(
   nodeArgs,
   fileArgs,
-  { argBudget = ARG_BUDGET, coverage = false, rerunFailed = 0, testTimeoutMs = DEFAULT_TEST_TIMEOUT_MS },
+  { argBudget = ARG_BUDGET, coverage = false, lcovPath = '', rerunFailed = 0, testTimeoutMs = DEFAULT_TEST_TIMEOUT_MS },
   { logPath, failureDir, scratchDir }
 ) {
+  const resolvedLcov = lcovPath ? resolve(lcovPath) : '';
   const { runArgs, batches, overlapped, batchRunArgs } = planBatches(
     nodeArgs,
     fileArgs,
-    { argBudget, testTimeoutMs },
+    { argBudget, testTimeoutMs, lcovPath: resolvedLcov },
     logPath
   );
   const coverageDir = coverage ? await mkdtemp(join(tmpdir(), 'easyhub-v8-coverage-')) : '';
@@ -517,7 +529,7 @@ async function executeRun(
     status: batchStatus,
   } = await runBatches(
     { batches, overlapped, batchRunArgs },
-    { childEnv, batchOptions, logPath, failureDir, scratchDir }
+    { childEnv, batchOptions, logPath, lcovPath: resolvedLcov, failureDir, scratchDir }
   );
   let status = batchStatus;
 
