@@ -268,6 +268,9 @@ fn sanitize_schema(schema: Option<&Value>) -> Value {
         Some(Value::Object(map)) => {
             let mut map = map.clone();
             map.insert("type".to_owned(), json!("object"));
+            if !map.contains_key("properties") {
+                map.insert("properties".to_owned(), json!({}));
+            }
             Value::Object(map)
         }
         _ => json!({"type": "object", "properties": {}}),

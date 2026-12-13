@@ -168,11 +168,21 @@ struct SseEnd {
     last_id: Option<String>,
     /// The server's `retry:` interval, which replaces the backoff delay.
     retry: Option<Duration>,
+    /// Whether a JSON-RPC response matching the tracked POST request `id` was delivered.
+    response_received: bool,
+}
+
+fn value_answers_request(value: &Value, expected_id: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.get("id") == Some(expected_id) && (map.contains_key("result") || map.contains_key("error")),
+        Value::Array(batch) => batch.iter().any(|item| value_answers_request(item, expected_id)),
+        _ => false,
+    }
 }
 
 /// Splits an SSE byte stream into events and forwards each `data` payload that is JSON. Returns
 /// when the stream ends or `shutdown` is cancelled.
-async fn pump_sse(response: reqwest::Response, tx: IncomingTx, shutdown: CancellationToken) -> SseEnd {
+async fn pump_sse(response: reqwest::Response, tx: IncomingTx, shutdown: CancellationToken, expected_id: Option<&Value>) -> SseEnd {
     let mut end = SseEnd::default();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
@@ -212,7 +222,14 @@ async fn pump_sse(response: reqwest::Response, tx: IncomingTx, shutdown: Cancell
                 continue;
             }
             match serde_json::from_str::<Value>(&data.join("\n")) {
-                Ok(value) => deliver(&tx, value),
+                Ok(value) => {
+                    if let Some(id) = expected_id
+                        && value_answers_request(&value, id)
+                    {
+                        end.response_received = true;
+                    }
+                    deliver(&tx, value);
+                }
                 Err(error) => tracing::warn!(%error, "mcp http: SSE data is not JSON"),
             }
         }
@@ -235,9 +252,11 @@ const RECONNECT_INITIAL: Duration = Duration::from_millis(1000);
 const RECONNECT_MAX: Duration = Duration::from_millis(30_000);
 const RECONNECT_GROWTH: f64 = 1.5;
 const RECONNECT_RETRIES: u32 = 2;
+// WHY: bounds POST-SSE `Last-Event-ID` GET resume attempts so a permanently broken server cannot loop forever.
+const POST_SSE_RESUME_MAX_RETRIES: u32 = 3;
 
 fn reconnect_delay(attempt: u32, server_retry: Option<Duration>) -> Duration {
-    server_retry.unwrap_or_else(|| RECONNECT_INITIAL.mul_f64(RECONNECT_GROWTH.powi(attempt as i32)).min(RECONNECT_MAX))
+    server_retry.map(|d| d.min(RECONNECT_MAX)).unwrap_or_else(|| RECONNECT_INITIAL.mul_f64(RECONNECT_GROWTH.powi(attempt as i32)).min(RECONNECT_MAX))
 }
 
 impl Drop for HttpTransport {
@@ -538,6 +557,87 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Incoming::Message(_))));
         assert!(rx.try_recv().is_err(), "no Incoming::Closed: the POST path still works");
     }
+
+    #[tokio::test]
+    async fn post_sse_resumes_via_get_last_event_id_until_request_response_arrives() {
+        let _runtime = easyhub_rt::testing::tokens();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_gets = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_gets_srv = Arc::clone(&seen_gets);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen_gets_srv = Arc::clone(&seen_gets_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..read]).to_lowercase();
+                    let reply = if head.starts_with("post ") {
+                        let body = "id: evt-1\nretry: 10\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nmcp-session-id: s-resume\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let id = head.lines().find_map(|l| l.strip_prefix("last-event-id: ")).map(|v| v.trim().to_owned());
+                        seen_gets_srv.lock().unwrap().push(id);
+                        let body = "id: evt-2\ndata: {\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"ok\":true}}\n\n";
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}/mcp")).unwrap();
+        let (transport, mut rx) = HttpTransport::new(url, &BTreeMap::new(), None).unwrap();
+        transport.post_message(serde_json::json!({"jsonrpc": "2.0", "id": 42, "method": "tools/call"})).await.unwrap();
+        let first = easyhub_rt::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let second = easyhub_rt::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let Incoming::Message(m1) = first else { panic!("expected progress message") };
+        let Incoming::Message(m2) = second else { panic!("expected resumed response") };
+        assert_eq!(m1["method"], "notifications/progress");
+        assert_eq!(m2["id"], 42);
+        assert_eq!(m2["result"]["ok"], true);
+        easyhub_rt::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*seen_gets.lock().unwrap(), vec![Some("evt-1".to_owned())], "resumes exactly once and stops after final response");
+        transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn post_sse_does_not_resume_when_response_already_delivered() {
+        let _runtime = easyhub_rt::testing::tokens();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let gets_srv = Arc::clone(&gets);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gets_srv = Arc::clone(&gets_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..read]).to_lowercase();
+                    let reply = if head.starts_with("post ") {
+                        let body = "id: evt-1\nretry: 10\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"done\":true}}\n\n";
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                    } else {
+                        gets_srv.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}/mcp")).unwrap();
+        let (transport, mut rx) = HttpTransport::new(url, &BTreeMap::new(), None).unwrap();
+        transport.post_message(serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call"})).await.unwrap();
+        let first = easyhub_rt::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let Incoming::Message(m) = first else { panic!("expected response") };
+        assert_eq!(m["id"], 7);
+        easyhub_rt::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(gets.load(Ordering::SeqCst), 0, "no GET resume when POST SSE already delivered the response");
+        transport.close().await;
+    }
 }
 
 /// The standalone stream as the SDK keeps it (`_startOrAuthSse`, `_scheduleReconnection`): the
@@ -567,7 +667,7 @@ where
         }
         match open(resume.clone()).await {
             Listener::Stream(response) => {
-                let ended = pump_sse(response, tx.clone(), shutdown.clone()).await;
+                let ended = pump_sse(response, tx.clone(), shutdown.clone(), None).await;
                 if shutdown.is_cancelled() {
                     return;
                 }
@@ -581,6 +681,49 @@ where
         }
         first = false;
     }
+}
+
+/// Pumps a POST response's SSE stream and, if it drops before delivering the JSON-RPC response for
+/// `expected_id` after advertising a `Last-Event-ID`, resumes it via bounded `GET` requests.
+async fn pump_post_sse<O, F>(initial: reqwest::Response, expected_id: Option<Value>, mut open: O, tx: IncomingTx, shutdown: CancellationToken)
+where
+    O: FnMut(Option<String>) -> F,
+    F: std::future::Future<Output = Listener>,
+{
+    let mut ended = pump_sse(initial, tx.clone(), shutdown.clone(), expected_id.as_ref()).await;
+    if shutdown.is_cancelled() || ended.response_received || expected_id.is_none() {
+        return;
+    }
+    let Some(mut resume) = ended.last_id.take() else {
+        return;
+    };
+    let mut server_retry = ended.retry;
+    let mut attempt = 0u32;
+    while attempt < POST_SSE_RESUME_MAX_RETRIES {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = easyhub_rt::time::sleep(reconnect_delay(attempt, server_retry)) => {}
+        }
+        if shutdown.is_cancelled() {
+            return;
+        }
+        match open(Some(resume.clone())).await {
+            Listener::Stream(response) => {
+                let resumed = pump_sse(response, tx.clone(), shutdown.clone(), expected_id.as_ref()).await;
+                if shutdown.is_cancelled() || resumed.response_received {
+                    return;
+                }
+                if let Some(next_id) = resumed.last_id {
+                    resume = next_id;
+                }
+                server_retry = resumed.retry.or(server_retry);
+                attempt += 1;
+            }
+            Listener::Absent => return,
+            Listener::Failed => attempt += 1,
+        }
+    }
+    tracing::warn!("mcp http: POST SSE resumption attempts exceeded");
 }
 #[async_trait]
 impl Transport for HttpTransport {
@@ -794,7 +937,87 @@ impl HttpTransport {
         }
         let is_sse = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
         if is_sse {
-            easyhub_rt::spawn("mcp.http.sse", easyhub_rt::TaskClass::Work, pump_sse(response, self.incoming.clone(), self.shutdown.clone()));
+            let expected_id = message.get("id").filter(|id| !id.is_null()).cloned();
+            let base = self.decorate(self.client.get(self.url.clone())).header(reqwest::header::ACCEPT, "text/event-stream").build().ok();
+            let client = self.client.clone();
+            let auth = self.auth.clone();
+            let open = move |resume: Option<String>| {
+                let (client, auth, base) = (client.clone(), auth.clone(), base.as_ref().and_then(|req| req.try_clone()));
+                async move {
+                    let Some(base) = base else {
+                        return Listener::Absent;
+                    };
+                    let request = |token: Option<String>| {
+                        let mut request = base.try_clone()?;
+                        if let Some(token) = token
+                            && let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {token}"))
+                        {
+                            value.set_sensitive(true);
+                            request.headers_mut().insert(reqwest::header::AUTHORIZATION, value);
+                        }
+                        if let Some(id) = resume.clone().and_then(|id| HeaderValue::from_str(&id).ok()) {
+                            request.headers_mut().insert("last-event-id", id);
+                        }
+                        Some(request)
+                    };
+                    let attempted = match &auth {
+                        Some(auth) => match auth.token().await {
+                            Ok(token) => token,
+                            Err(_) => return Listener::Absent,
+                        },
+                        None => None,
+                    };
+                    let mut sent = attempted.clone();
+                    let Some(first) = request(attempted.clone()) else {
+                        return Listener::Absent;
+                    };
+                    let Ok(Ok(mut response)) = STARTUP.bound_head(client.execute(first)).await else {
+                        return Listener::Failed;
+                    };
+                    if let Some(auth) = &auth
+                        && crate::transport::refused(response.status().as_u16(), crate::transport::challenge_of(&response).as_deref())
+                    {
+                        if auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await.is_err() {
+                            return Listener::Absent;
+                        }
+                        let Ok(fresh) = auth.token().await else { return Listener::Absent };
+                        let Some(second) = request(fresh.clone()) else {
+                            return Listener::Absent;
+                        };
+                        let Ok(Ok(replayed)) = STARTUP.bound_head(client.execute(second)).await else {
+                            return Listener::Failed;
+                        };
+                        response = replayed;
+                        let challenge = crate::transport::challenge_of(&response);
+                        if crate::transport::refused(response.status().as_u16(), challenge.as_deref()) {
+                            auth.refused_after_renewal(attempted.as_deref(), challenge.as_deref());
+                            return Listener::Absent;
+                        }
+                        sent = fresh;
+                    }
+                    let status = response.status();
+                    if status.is_success() {
+                        if let Some(auth) = &auth {
+                            auth.answered(sent.as_deref());
+                        }
+                        let sse = response
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.starts_with("text/event-stream"));
+                        if sse { Listener::Stream(response) } else { Listener::Absent }
+                    } else if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        Listener::Absent
+                    } else {
+                        Listener::Failed
+                    }
+                }
+            };
+            easyhub_rt::spawn(
+                "mcp.http.sse",
+                easyhub_rt::TaskClass::Work,
+                pump_post_sse(response, expected_id, open, self.incoming.clone(), self.shutdown.clone()),
+            );
         } else {
             let value: Value = response.json().await.map_err(request_error)?;
             self.deliver(value);

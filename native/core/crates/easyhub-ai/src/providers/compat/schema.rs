@@ -62,6 +62,10 @@ const NODE_KEYS: [&str; 11] =
     ["items", "additionalProperties", "unevaluatedItems", "unevaluatedProperties", "contains", "propertyNames", "not", "if", "then", "else", "contentSchema"];
 const LIST_KEYS: [&str; 4] = ["prefixItems", "allOf", "anyOf", "oneOf"];
 const ROOT_FORBIDDEN_KEYS: [&str; 4] = ["anyOf", "oneOf", "allOf", "not"];
+// WHY: bounds recursive schema property-name validation against hostile deeply nested MCP schemas.
+const MAX_SCHEMA_PROPERTY_DEPTH: usize = 64;
+// WHY: Anthropic Messages API rejects tool schema property names longer than 64 chars or outside `[a-zA-Z0-9_.-]`.
+const MAX_ANTHROPIC_PROPERTY_NAME_BYTES: usize = 64;
 
 /// Carries OpenAPI's type-level `nullable` into JSON Schema without weakening
 /// sibling constraints such as `enum`. Literal values and property names are not schemas.
@@ -224,9 +228,19 @@ fn repair_root(schema: JsonValue) -> JsonValue {
     let JsonValue::Object(mut map) = schema else {
         return schema;
     };
+    let ensure_properties = |obj: &mut JsonObject| {
+        if !obj.contains_key("properties") && !ROOT_FORBIDDEN_KEYS.iter().any(|k| obj.contains_key(*k)) {
+            obj.insert("properties".into(), json!({}));
+        }
+    };
     match map.get("type") {
         Some(JsonValue::Array(types)) if types.iter().any(|t| t == "object") => {
             map.insert("type".into(), "object".into());
+            ensure_properties(&mut map);
+            JsonValue::Object(map)
+        }
+        Some(JsonValue::String(kind)) if kind == "object" => {
+            ensure_properties(&mut map);
             JsonValue::Object(map)
         }
         Some(_) => JsonValue::Object(map),
@@ -235,9 +249,7 @@ fn repair_root(schema: JsonValue) -> JsonValue {
             let mut out = JsonObject::new();
             out.insert("type".into(), "object".into());
             out.extend(map);
-            if !out.contains_key("properties") && !ROOT_FORBIDDEN_KEYS.iter().any(|k| out.contains_key(*k)) {
-                out.insert("properties".into(), json!({}));
-            }
+            ensure_properties(&mut out);
             JsonValue::Object(out)
         }
     }
@@ -303,6 +315,59 @@ fn assert_object_root(schema: &JsonValue, rule: Rule) -> Result<(), Problem> {
     Ok(())
 }
 
+fn is_valid_anthropic_property_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_ANTHROPIC_PROPERTY_NAME_BYTES && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Single-pass fail-closed check of `properties` keys for Anthropic (`^[a-zA-Z0-9_.-]{1,64}$`),
+/// walking only schema positions up to [`MAX_SCHEMA_PROPERTY_DEPTH`] and skipping literal keywords
+/// (`const`, `enum`, `default`, `examples`).
+fn assert_anthropic_property_names(node: &JsonValue, ptr: &str, depth: usize) -> Result<(), Problem> {
+    if depth > MAX_SCHEMA_PROPERTY_DEPTH {
+        return Err(problem(ptr, format!("Anthropic input_schema exceeds maximum nesting depth of {MAX_SCHEMA_PROPERTY_DEPTH}")));
+    }
+    let Some(map) = node.as_object() else {
+        return Ok(());
+    };
+    for (key, value) in map {
+        if matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
+            continue;
+        }
+        if key == "properties" {
+            if let Some(props) = value.as_object() {
+                for (prop_name, prop_schema) in props {
+                    let prop_ptr = format!("{ptr}/properties/{}", escape_pointer(prop_name));
+                    if !is_valid_anthropic_property_name(prop_name) {
+                        return Err(problem(
+                            prop_ptr,
+                            format!("Anthropic input_schema property name {prop_name:?} must match ^[a-zA-Z0-9_.-]{{1,{MAX_ANTHROPIC_PROPERTY_NAME_BYTES}}}$"),
+                        ));
+                    }
+                    assert_anthropic_property_names(prop_schema, &prop_ptr, depth + 1)?;
+                }
+            }
+        } else if MAP_KEYS.contains(&key.as_str()) || key == "dependencies" {
+            if let Some(children) = value.as_object() {
+                for (child_key, child_schema) in children {
+                    let child_ptr = format!("{ptr}/{}/{}", escape_pointer(key), escape_pointer(child_key));
+                    assert_anthropic_property_names(child_schema, &child_ptr, depth + 1)?;
+                }
+            }
+        } else if LIST_KEYS.contains(&key.as_str()) || (key == "items" && value.is_array()) {
+            if let Some(children) = value.as_array() {
+                for (index, child_schema) in children.iter().enumerate() {
+                    let child_ptr = format!("{ptr}/{}/{index}", escape_pointer(key));
+                    assert_anthropic_property_names(child_schema, &child_ptr, depth + 1)?;
+                }
+            }
+        } else if NODE_KEYS.contains(&key.as_str()) || key == "additionalItems" {
+            let child_ptr = format!("{ptr}/{}", escape_pointer(key));
+            assert_anthropic_property_names(value, &child_ptr, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 /// Why `schema` is not accepted as written on a `rule` wire.
 pub(crate) fn wire_problem(schema: &JsonValue, rule: Rule) -> Option<Problem> {
     let JsonValue::Object(map) = schema else {
@@ -311,7 +376,9 @@ pub(crate) fn wire_problem(schema: &JsonValue, rule: Rule) -> Option<Problem> {
     let mut rest = map.clone();
     rest.shift_remove("$schema");
     let rest = JsonValue::Object(rest);
-    assert_valid_2020_12(&rest).and_then(|()| assert_object_root(&rest, rule)).err()
+    let checked = assert_valid_2020_12(&rest).and_then(|()| assert_object_root(&rest, rule));
+    let checked = if rule == Rule::Anthropic { checked.and_then(|()| assert_anthropic_property_names(&rest, "", 0)) } else { checked };
+    checked.err()
 }
 
 /// The schema to send for a tool on a `rule` wire: the input itself when it is
@@ -593,5 +660,57 @@ mod tests {
         let (out, report) = accept(&[tool("t", schema)], Rule::Anthropic);
         assert!(out.is_empty());
         assert_eq!(report[0].pointer, "/anyOf");
+    }
+
+    #[test]
+    fn the_anthropic_rule_pre_gates_invalid_property_names_and_skips_literals() {
+        let bad = json!({
+            "type": "object",
+            "properties": {
+                "pipeline": {
+                    "type": "object",
+                    "properties": {
+                        "$vectorSearch": { "type": "object" }
+                    }
+                }
+            }
+        });
+        assert!(accept(&[tool("mongo", bad.clone())], Rule::OpenAi).1.is_empty());
+        let (out, report) = accept(&[tool("mongo", bad)], Rule::Anthropic);
+        assert!(out.is_empty());
+        assert_eq!(report[0].pointer, "/properties/pipeline/properties/$vectorSearch");
+
+        let too_long = json!({
+            "type": "object",
+            "properties": {
+                "a".repeat(65): { "type": "string" }
+            }
+        });
+        assert!(accept(&[tool("long_key", too_long)], Rule::Anthropic).0.is_empty());
+
+        // Literal values inside const/enum/default/examples are not property definitions.
+        let literal_ok = json!({
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["$vectorSearch"],
+                    "default": "$vectorSearch",
+                    "examples": [{ "properties": { "$not_a_schema": 1 } }]
+                }
+            }
+        });
+        assert_eq!(accept(&[tool("ok_literal", literal_ok)], Rule::Anthropic).0.len(), 1);
+    }
+
+    #[test]
+    fn anthropic_property_gate_fails_closed_past_max_depth() {
+        let mut deep = json!({"type": "string"});
+        for _ in 0..70 {
+            deep = json!({"type": "object", "properties": {"a": deep}});
+        }
+        let (out, report) = accept(&[tool("deep", deep)], Rule::Anthropic);
+        assert!(out.is_empty());
+        assert!(report[0].reason.contains("maximum nesting depth"), "{}", report[0].reason);
     }
 }
