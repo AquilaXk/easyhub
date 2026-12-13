@@ -136,10 +136,17 @@ jobs:
       - name: Resolve the version-neutral Cargo cache key
         id: cargo-key
         if: ${{ runner.environment == 'github-hosted' }}
+        env:
+          MATRIX_IMAGE: ${{ matrix.image }}
         run: |
           key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/core/Cargo.lock)
           test -n "$key"
           echo "key=$key" >> "$GITHUB_OUTPUT"
+          if [ -n "$MATRIX_IMAGE" ]; then
+            image=$(printf '%s' "$MATRIX_IMAGE" | sha256sum | cut -c1-16)
+            test -n "$image"
+            echo "image=$image" >> "$GITHUB_OUTPUT"
+          fi
       # The project's own machine keeps the build folder outside the checkout, one per target: another workflow's checkout of this
       # repository in the same runner folder (clean: true) removes every ignored file there, and the build after it compiled every
       # third-party package again. Both manifests build into it; the stamp and the removal below act on it.
@@ -191,8 +198,8 @@ jobs:
             ${{ runner.temp }}/cargo-registry
             ${{ runner.temp }}/cargo-git
             native/core/target
-          key: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.key }}-${{ hashFiles('rust-toolchain.toml', 'native/core/crates/**/Cargo.toml', 'native/core/.cargo/config.toml', 'src/runtime/**/data/*manifest.json', 'src/runtime/effort-judge/model-manifest.json', 'apps/desktop/scripts/linux-build-core-old-glibc.sh') }}
-          restore-keys: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
+          key: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.image }}-${{ steps.cargo-key.outputs.key }}-${{ hashFiles('rust-toolchain.toml', 'native/core/crates/**/Cargo.toml', 'native/core/.cargo/config.toml', 'src/runtime/**/data/*manifest.json', 'src/runtime/effort-judge/model-manifest.json', 'apps/desktop/scripts/linux-build-core-old-glibc.sh', 'apps/desktop/scripts/linux-cross-arm64.Dockerfile') }}
+          restore-keys: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.image }}-
       # The x86_64 programs of this leg start on an arm64 Mac through Rosetta 2 ("Every program starts ..."). The hosted image
       # may not have it; the project's own M4 does, and then nothing is installed.
       - name: Install Rosetta 2 (x86_64 programs on an arm64 machine)

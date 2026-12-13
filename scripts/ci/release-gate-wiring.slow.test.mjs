@@ -2362,6 +2362,8 @@ test('easyhubd-build.yml caches pruned third-party release targets safely and co
     'easyhubd-build.yml assigns cargo-key directly so a digest failure aborts the step'
   );
   assert.match(keyStep.run, /\btest -n "\$key"/);
+  assert.equal(keyStep.env?.MATRIX_IMAGE, '${{ matrix.image }}');
+  assert.match(keyStep.run, /sha256sum.*echo "image=\$image" >> "\$GITHUB_OUTPUT"/s);
 
   for (const [id, pruneName, saveName] of [
     ['deps', 'Keep only the third-party release dependencies in the cache', 'Save the compiled release dependencies'],
@@ -2387,6 +2389,20 @@ test('easyhubd-build.yml caches pruned third-party release targets safely and co
     assert.match(save.if, /github\.event\.inputs\.rehearsal != 'true'/);
     assert.match(save.if, new RegExp(`steps\\.${id}\\.outputs\\.cache-hit != 'true'`));
     assert.ok(buildSteps.indexOf(restore) < buildSteps.indexOf(prune) && buildSteps.indexOf(prune) < buildSteps.indexOf(save));
+    if (id === 'deps-container') {
+      assert.ok(
+        restore.with.key.includes('${{ steps.cargo-key.outputs.image }}'),
+        'deps-container key includes the container image digest so image bumps invalidate the cache cleanly'
+      );
+      assert.ok(
+        restore.with['restore-keys'].includes('${{ steps.cargo-key.outputs.image }}'),
+        'deps-container restore-keys stays scoped to the matching container image digest'
+      );
+      assert.ok(
+        restore.with.key.includes('apps/desktop/scripts/linux-cross-arm64.Dockerfile'),
+        'deps-container key hashes the cross Dockerfile too'
+      );
+    }
   }
 
   // Container build bind-mounts native/core/target on hosted runners too, and linux-build-core-old-glibc.sh chmods /tmp/target.
@@ -2394,11 +2410,14 @@ test('easyhubd-build.yml caches pruned third-party release targets safely and co
   assert.match(containerBuild.run, /-v "\$PWD\/native\/core\/target:\/tmp\/target" -e "EASYHUB_BUILD_STAMP=\$IMAGE"/);
   assert.match(read('apps/desktop/scripts/linux-build-core-old-glibc.sh'), /chmod -R a\+rwX .*\/tmp\/target/);
 
-  // core-tests-windows preserves its pruned third-party cache after a test failure once the build and listing succeed, matching macOS.
+  // core-tests-windows preserves its pruned third-party cache after a test failure once the build and listing succeed, matching macOS,
+  // and neither job can ever save an unpruned target directory if the prune step fails.
   for (const os of ['macos', 'windows']) {
     const steps = stepsOf(gate.jobs[`core-tests-${os}`]);
     const prune = steps.find((step) => step.name === 'Keep only the third-party dependencies in the cache');
     const save = steps.find((step) => step.name === 'Save the compiled dependencies');
+    assert.equal(prune.id, 'prune', `core-tests-${os}: prune step declares id: prune`);
+    assert.match(save.if, /steps\.prune\.outcome == 'success'/, `core-tests-${os}: save requires prune to succeed`);
     for (const step of [prune, save]) {
       assert.match(step.if, /^always\(\) && !cancelled\(\) && steps\.ignored-audit\.outcome == 'success'/, `core-tests-${os}: ${step.name}`);
       assert.match(step.if, /inputs\.gate != 'release'/, `core-tests-${os}: ${step.name}`);

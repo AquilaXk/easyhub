@@ -28,15 +28,35 @@ const TRIPLE = /^[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_-]+$/;
 const underscored = (name) => name.replaceAll('-', '_');
 export const packageNames = (value) => value.split(/\s+/).filter(Boolean);
 
+// Strip a TOML `#` comment outside single/double-quoted strings so commented-out members or inline comments never confuse parsing.
+function stripTomlComment(line) {
+  let quote = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
 // Parse [workspace] members directly from Cargo.toml so container legs without a host Rust toolchain can prune cleanly.
 function tomlSection(text, heading) {
   const header = `[${heading}]`;
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r?\n/).map(stripTomlComment);
   const start = lines.findIndex((line) => line.trim() === header);
   if (start < 0) return '';
   const body = [];
   for (let i = start + 1; i < lines.length; i += 1) {
-    if (lines[i].startsWith('[')) break;
+    if (lines[i].trimStart().startsWith('[')) break;
     body.push(lines[i]);
   }
   return body.join('\n');

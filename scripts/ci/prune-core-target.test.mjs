@@ -159,3 +159,18 @@ test('workspaceMemberNames reads all native/core workspace members without invok
     assert.ok(names.includes(required), `missing ${required}`);
   }
 });
+
+test('workspaceMemberNames ignores TOML comments and indented headers', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'prune-core-toml-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'crates/alpha'), { recursive: true });
+  writeFileSync(
+    join(root, 'Cargo.toml'),
+    `[workspace] # root workspace\nmembers = [\n  # "crates/removed-member",\n  "crates/alpha", # active member\n]\n  [workspace.package]\nversion = "0.1.0"\n`
+  );
+  writeFileSync(
+    join(root, 'crates/alpha/Cargo.toml'),
+    `[package] # crate\n# name = "commented-out"\nname = "alpha-crate" # real name\n  [dependencies]\nname = "wrong-section"\n`
+  );
+  assert.deepEqual(workspaceMemberNames(join(root, 'Cargo.toml')), ['alpha-crate']);
+});
