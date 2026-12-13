@@ -123,7 +123,8 @@ async function tunnel(proxy, host, port, { ca, timeoutMs }) {
       const prevTotal = totalBytes;
       totalBytes += chunk.length;
       let headerEnd = -1;
-      for (let i = 0; i < chunk.length; i += 1) {
+      const scanLimit = Math.min(chunk.length, MAX_PROXY_CONNECT_HEADER_BYTES - prevTotal);
+      for (let i = 0; i < scanLimit; i += 1) {
         const byte = chunk[i];
         if (byte === 13) {
           crlfState = crlfState === 2 ? 3 : 1;
@@ -149,8 +150,8 @@ async function tunnel(proxy, host, port, { ca, timeoutMs }) {
       }
       chunks.push(chunk);
       if (headerEnd !== -1) {
-        const received = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
-        done(() => resolve({ head: received.subarray(0, headerEnd).toString('latin1'), rest: received.length - headerEnd - 4 }));
+        const headBuf = chunks.length === 1 ? chunks[0].subarray(0, headerEnd) : Buffer.concat(chunks, headerEnd);
+        done(() => resolve({ head: headBuf.toString('latin1'), rest: totalBytes - headerEnd - 4 }));
       }
     };
     const onError = (error) => done(() => reject(error));

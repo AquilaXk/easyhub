@@ -98,8 +98,9 @@ const WAKE_PROBE_MS = 2_500;
 export const WAKE_TRAFFIC_PROOF_MS = 1_000;
 const PING = '{"ping":1}';
 const textEncoder = new TextEncoder();
-const RPC_REQUEST_HEAD = /^\{"id":(-?\d+|"(?:[^"\\]|\\.)*"),"method":"(?:[^"\\]|\\.)*"(?:,|\})/u;
-const RPC_RESPONSE_HEAD = /^\{"id":(-?\d+|"(?:[^"\\]|\\.)*"),"(?:result|error)":/u;
+const RPC_REQUEST_HEAD = /^\{"id":(0|-?[1-9]\d*|"(?:[^"\\]|\\.)*"),"method":"(?:[^"\\]|\\.)*"(?:,|\})/u;
+const RPC_REQUEST_HEAD_ALT = /^\{"method":"(?:[^"\\]|\\.)*","id":(0|-?[1-9]\d*|"(?:[^"\\]|\\.)*")(?:,|\})/u;
+const RPC_RESPONSE_HEAD = /^\{"id":(0|-?[1-9]\d*|"(?:[^"\\]|\\.)*"),"(?:result|error)":/u;
 
 function parseJsonIdToken(token: string): string | number {
   return token.charCodeAt(0) === 34 ? (JSON.parse(token) as string) : Number(token);
@@ -109,7 +110,9 @@ function parseJsonIdToken(token: string): string | number {
 function requestMetaOf(text: string): { isRequest: boolean; id: unknown } {
   const fast = RPC_REQUEST_HEAD.exec(text);
   if (fast) return { isRequest: true, id: parseJsonIdToken(fast[1]) };
-  if (text.length > 4096 && text.startsWith('{"method":"') && !text.slice(-128).includes('"id"')) {
+  const alt = RPC_REQUEST_HEAD_ALT.exec(text);
+  if (alt) return { isRequest: true, id: parseJsonIdToken(alt[1]) };
+  if (text.startsWith('{"method":"') && !text.includes('"id"') && !text.includes('\\u')) {
     return { isRequest: false, id: undefined };
   }
   const request = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
@@ -604,7 +607,7 @@ export class RelaySession {
       const responseMatch = RPC_RESPONSE_HEAD.exec(text);
       if (responseMatch) {
         this.inflight.delete(parseJsonIdToken(responseMatch[1]));
-      } else if (!text.startsWith('{"method":') && !text.startsWith('{"feed":')) {
+      } else if (!text.startsWith('{"method":') && (text.includes('"id"') || text.includes('\\u'))) {
         try {
           const answered = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
           if (answered && answered.id !== undefined && answered.method === undefined) {

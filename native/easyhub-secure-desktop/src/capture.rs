@@ -147,14 +147,17 @@ impl ScreenCapturer {
                 let inner = GdiCapture::open(width, height)?;
                 self.gdi = Some(CachedGdi { width, height, inner });
             }
-            let gdi = &self.gdi.as_ref().expect("GDI capture initialized").inner;
+            let (screen_dc, mem_dc, bitmap) = {
+                let gdi = &self.gdi.as_ref().expect("GDI capture initialized").inner;
+                (gdi.screen_dc, gdi.mem_dc, gdi.bitmap)
+            };
 
             // CAPTUREBLT includes layered (WS_EX_LAYERED) windows in the copy
             // (https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-bitblt);
             // without it, layered UI such as parts of the sign-in and consent
             // screens is missing from the frame. Known cost: on some systems the
             // mouse cursor flickers while CAPTUREBLT copies are taken.
-            let blt = BitBlt(gdi.mem_dc, 0, 0, width, height, Some(gdi.screen_dc), origin_x, origin_y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+            let blt = BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), origin_x, origin_y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
             if blt.is_err() {
                 self.gdi = None;
                 return Err(io::Error::new(io::ErrorKind::Other, "BitBlt failed"));
@@ -162,11 +165,7 @@ impl ScreenCapturer {
 
             let stride = (width as u32) * 4;
             let needed = stride as usize * height as usize;
-            if self.pixels.len() < needed {
-                self.pixels.resize(needed, 0);
-            } else if self.pixels.len() > needed {
-                self.pixels.truncate(needed);
-            }
+            self.pixels.resize(needed, 0);
             let mut info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -181,7 +180,7 @@ impl ScreenCapturer {
                 },
                 ..Default::default()
             };
-            let scanlines = GetDIBits(gdi.mem_dc, gdi.bitmap, 0, height as u32, Some(self.pixels.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+            let scanlines = GetDIBits(mem_dc, bitmap, 0, height as u32, Some(self.pixels.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
             if scanlines == 0 {
                 self.gdi = None;
                 return Err(io::Error::new(io::ErrorKind::Other, "GetDIBits returned no scanlines"));

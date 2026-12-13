@@ -79,11 +79,11 @@ enum EasyHubOriginPolicy {
 
     static func save(_ list: [Any]) {
         let sanitized = sanitize(list)
-        UserDefaults.standard.set(sanitized, forKey: savedKey)
         savedLock.lock()
+        defer { savedLock.unlock() }
+        UserDefaults.standard.set(sanitized, forKey: savedKey)
         cachedSaved = sanitized
         cachedSavedSet = Set(sanitized)
-        savedLock.unlock()
     }
 
     static func isAllowed(_ origin: String?) -> Bool {

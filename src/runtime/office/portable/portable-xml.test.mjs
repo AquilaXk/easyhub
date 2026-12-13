@@ -2,7 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { fillTemplateParts } from './portable-opc.mjs';
-import { containerInner, elementSpans, replaceInParagraphs, textNodes, topLevelElements } from './portable-xml.mjs';
+import {
+  containerInner,
+  elementSpans,
+  replaceAcrossRuns,
+  replaceInParagraphs,
+  textNodes,
+  topLevelElements,
+  xmlDecode,
+  xmlEncode,
+} from './portable-xml.mjs';
 import { reviewVerticalBalance } from './text-metrics.mjs';
 
 test('text nodes preserve source spans, attributes, escaping, and empty runs', () => {
@@ -126,4 +135,32 @@ test('reviewVerticalBalance reports a hollow band and edge-heavy slides but not 
     },
   ]);
   assert.deepEqual(reviewVerticalBalance(bounds, { slideWidth: 0, slideHeight: 540 }), []);
+});
+
+test('xmlDecode and xmlEncode handle standard, numeric, leading-zero, malformed, and adversarial entity streams', () => {
+  assert.equal(xmlDecode('plain text'), 'plain text');
+  assert.equal(xmlDecode('&lt;&gt;&quot;&apos;&amp;'), '<>"\'&');
+  assert.equal(xmlDecode('&amp;lt;'), '&lt;');
+  assert.equal(xmlDecode('&foo&lt;'), '&foo<');
+  assert.equal(xmlDecode('&#65;&#x42;&#X1F680;'), 'AB🚀');
+  assert.equal(xmlDecode('&#x0000000000041;&#0000000000065;'), 'AA');
+  assert.equal(xmlDecode('&#x110000;&#999999999;&#;&#x;'), '&#x110000;&#999999999;&#;&#x;');
+  assert.equal(xmlEncode('a&b<c>d"e\'f'), 'a&amp;b&lt;c&gt;d&quot;e&apos;f');
+  assert.equal(xmlEncode('no entities'), 'no entities');
+  const ampFlood = '&'.repeat(100_000);
+  assert.equal(xmlDecode(ampFlood), ampFlood);
+  const ampSemiFlood = `${'&'.repeat(50_000)};`;
+  assert.equal(xmlDecode(ampSemiFlood), ampSemiFlood);
+});
+
+test('replaceAcrossRuns handles adjacent empty runs and zero-length replacements', () => {
+  const xml = '<w:t></w:t><w:t>ab</w:t><w:t></w:t><w:t>cd</w:t><w:t></w:t><w:t>ab</w:t>';
+  assert.deepEqual(replaceAcrossRuns(xml, 'w:t', 'ab', ''), {
+    xml: '<w:t></w:t><w:t></w:t><w:t></w:t><w:t>cd</w:t><w:t></w:t><w:t></w:t>',
+    count: 2,
+  });
+  assert.deepEqual(replaceAcrossRuns('<w:t>a</w:t><w:t></w:t><w:t>b</w:t>', 'w:t', 'ab', 'X'), {
+    xml: '<w:t>X</w:t><w:t></w:t><w:t></w:t>',
+    count: 1,
+  });
 });

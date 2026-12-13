@@ -131,10 +131,12 @@ impl Host {
         }
         if delivery.is_none() {
             if let Ok(surface) = capture.surface.as_mut() {
-                if surface.png.is_empty() {
+                if surface.png.is_empty() && surface.width > 0 && surface.height > 0 {
                     if let Some(rgba) = &surface.rgba {
-                        if let Some((_, bytes)) = self.desktop.encode_image(rgba, surface.width as u32, surface.height as u32, None) {
-                            surface.png = bytes;
+                        if let (Ok(w), Ok(h)) = (u32::try_from(surface.width), u32::try_from(surface.height)) {
+                            if let Some((_, bytes)) = self.desktop.encode_image(rgba, w, h, None) {
+                                surface.png = bytes;
+                            }
                         }
                     }
                 }

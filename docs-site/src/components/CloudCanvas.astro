@@ -317,7 +317,7 @@ void main() {
 			step();
 		}
 
-		private pause(): void {
+		pause(): void {
 			if (this.frameHandle === 0) return;
 			cancelAnimationFrame(this.frameHandle);
 			this.frameHandle = 0;
@@ -360,14 +360,33 @@ void main() {
 		});
 		themeObserver.observe(docEl, { attributeFilter: ['data-theme'] });
 
+		const onPageHide = (event: PageTransitionEvent) => {
+			if (event.persisted) {
+				for (const surface of surfaces) surface.pause();
+				return;
+			}
+			teardown();
+		};
+		const onPageShow = (event: PageTransitionEvent) => {
+			if (!event.persisted) return;
+			const nextMix = currentNightMix();
+			for (const surface of surfaces) {
+				surface.onThemeChanged(nextMix, true);
+				surface.syncPlayback();
+			}
+		};
 		const teardown = () => {
 			document.removeEventListener('visibilitychange', onVisibilityChange);
 			reducedMotionQuery.removeEventListener('change', onReducedMotionChange);
+			window.removeEventListener('pagehide', onPageHide);
+			window.removeEventListener('pageshow', onPageShow);
+			document.removeEventListener('astro:before-swap', teardown);
 			themeObserver.disconnect();
 			for (const surface of surfaces) surface.destroy();
 			surfaces.length = 0;
 		};
-		window.addEventListener('pagehide', teardown, { once: true });
-		document.addEventListener('astro:before-swap', teardown, { once: true });
+		window.addEventListener('pagehide', onPageHide);
+		window.addEventListener('pageshow', onPageShow);
+		document.addEventListener('astro:before-swap', teardown);
 	}
 </script>

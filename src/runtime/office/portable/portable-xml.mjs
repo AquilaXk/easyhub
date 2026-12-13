@@ -38,74 +38,77 @@ export function xmlDecode(value = '') {
   const text = String(value);
   let amp = text.indexOf('&');
   if (amp === -1) return text;
+  let semi = text.indexOf(';', amp + 1);
+  if (semi === -1) return text;
   let out = '';
   let last = 0;
   const len = text.length;
   while (amp !== -1) {
-    const semi = text.indexOf(';', amp + 1);
-    if (semi !== -1 && semi - amp <= 12) {
-      let decoded = null;
-      const bodyLen = semi - amp - 1;
-      if (bodyLen >= 2 && text.charCodeAt(amp + 1) === 35) {
-        // Numeric character reference: &#...; or &#x...;
-        const c2 = text.charCodeAt(amp + 2);
-        if (c2 === 120 || c2 === 88) {
-          // hex: &#x...;
-          let cp = 0;
-          let valid = bodyLen > 2;
-          for (let j = amp + 3; j < semi; j += 1) {
-            const code = text.charCodeAt(j);
-            let digit;
-            if (code >= 48 && code <= 57) digit = code - 48;
-            else if (code >= 65 && code <= 70) digit = code - 55;
-            else if (code >= 97 && code <= 102) digit = code - 87;
-            else {
-              valid = false;
-              break;
-            }
-            cp = cp * 16 + digit;
-            if (cp > 0x10ffff) {
-              valid = false;
-              break;
-            }
+    if (semi <= amp) {
+      semi = text.indexOf(';', amp + 1);
+      if (semi === -1) break;
+    }
+    let decoded = null;
+    const bodyLen = semi - amp - 1;
+    if (bodyLen >= 2 && text.charCodeAt(amp + 1) === 35) {
+      // Numeric character reference: &#...; or &#x...; (handles leading zeros in O(N) total time).
+      const c2 = text.charCodeAt(amp + 2);
+      if (c2 === 120 || c2 === 88) {
+        // hex: &#x...;
+        let cp = 0;
+        let valid = bodyLen > 2;
+        for (let j = amp + 3; j < semi; j += 1) {
+          const code = text.charCodeAt(j);
+          let digit;
+          if (code >= 48 && code <= 57) digit = code - 48;
+          else if (code >= 65 && code <= 70) digit = code - 55;
+          else if (code >= 97 && code <= 102) digit = code - 87;
+          else {
+            valid = false;
+            break;
           }
-          if (valid) decoded = String.fromCodePoint(cp);
-        } else {
-          // decimal: &#...;
-          let cp = 0;
-          let valid = true;
-          for (let j = amp + 2; j < semi; j += 1) {
-            const code = text.charCodeAt(j);
-            if (code < 48 || code > 57) {
-              valid = false;
-              break;
-            }
-            cp = cp * 10 + (code - 48);
-            if (cp > 0x10ffff) {
-              valid = false;
-              break;
-            }
+          cp = cp * 16 + digit;
+          if (cp > 0x10ffff) {
+            valid = false;
+            break;
           }
-          if (valid) decoded = String.fromCodePoint(cp);
         }
-      } else if (bodyLen === 2) {
-        const c1 = text.charCodeAt(amp + 1);
-        const c2 = text.charCodeAt(amp + 2);
-        if (c1 === 108 && c2 === 116) decoded = '<'; // lt
-        else if (c1 === 103 && c2 === 116) decoded = '>'; // gt
-      } else if (bodyLen === 3) {
-        if (text.startsWith('amp', amp + 1)) decoded = '&';
-      } else if (bodyLen === 4) {
-        if (text.startsWith('quot', amp + 1)) decoded = '"';
-        else if (text.startsWith('apos', amp + 1)) decoded = "'";
+        if (valid) decoded = String.fromCodePoint(cp);
+      } else {
+        // decimal: &#...;
+        let cp = 0;
+        let valid = true;
+        for (let j = amp + 2; j < semi; j += 1) {
+          const code = text.charCodeAt(j);
+          if (code < 48 || code > 57) {
+            valid = false;
+            break;
+          }
+          cp = cp * 10 + (code - 48);
+          if (cp > 0x10ffff) {
+            valid = false;
+            break;
+          }
+        }
+        if (valid) decoded = String.fromCodePoint(cp);
       }
-      if (decoded !== null) {
-        if (amp > last) out += text.slice(last, amp);
-        out += decoded;
-        last = semi + 1;
-        amp = text.indexOf('&', last);
-        continue;
-      }
+    } else if (bodyLen === 2) {
+      const c1 = text.charCodeAt(amp + 1);
+      const c2 = text.charCodeAt(amp + 2);
+      if (c1 === 108 && c2 === 116) decoded = '<'; // lt
+      else if (c1 === 103 && c2 === 116) decoded = '>'; // gt
+    } else if (bodyLen === 3) {
+      if (text.startsWith('amp', amp + 1)) decoded = '&';
+    } else if (bodyLen === 4) {
+      if (text.startsWith('quot', amp + 1)) decoded = '"';
+      else if (text.startsWith('apos', amp + 1)) decoded = "'";
+    }
+    if (decoded !== null) {
+      if (amp > last) out += text.slice(last, amp);
+      out += decoded;
+      last = semi + 1;
+      amp = text.indexOf('&', last);
+      continue;
     }
     amp = text.indexOf('&', amp + 1);
   }

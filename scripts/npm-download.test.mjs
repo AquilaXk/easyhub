@@ -221,3 +221,25 @@ test('a proxy sending oversized CONNECT response headers is rejected fail-closed
     /sent CONNECT headers exceeding/
   );
 });
+
+test('a proxy splitting CONNECT \\r\\n\\r\\n across chunks with unexpected trailing bytes is handled without unbounded concat', async (t) => {
+  const splitProxy = net.createServer((client) => {
+    client.once('data', () => {
+      client.write('HTTP/1.1 200 OK\r\nX-A: 1\r');
+      setTimeout(() => {
+        client.write(`\n\r\n${'z'.repeat(128 * 1024)}`);
+      }, 5);
+    });
+  });
+  const proxyPort = await listen(t, splitProxy);
+  const file = join(scratch(t), 'split');
+  await assert.rejects(
+    download({
+      url: 'http://127.0.0.1:9/asset',
+      file,
+      length: BODY.length,
+      env: { HTTP_PROXY: `http://127.0.0.1:${proxyPort}` },
+    }),
+    /refused the tunnel to 127\.0\.0\.1:9: HTTP\/1\.1 200 OK/
+  );
+});

@@ -687,3 +687,77 @@ test('legacy RelaySession delivers local JSON-RPC error before resyncHint even i
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(events, ['sink.frame', 'resyncHint', 'sink.closed']);
 });
+
+test('legacy RelaySession tracks oversize requests with method-first key order and clears inflight for feed-prefixed responses', async () => {
+  const identity = await generateRelayE2EEServerIdentity();
+  const pairing = relayE2EEPairingMaterial(identity);
+  const ws = new RelayHoldingSocket();
+  const state: ConnectorState = { active: null, current: null, parked: null };
+  const receivedFrames: string[] = [];
+
+  let session!: RelaySession;
+  const readyPromise = new Promise<TransportWriter>((resolve, reject) => {
+    session = new RelaySession({
+      state,
+      deps: {
+        pairing: () => pairing,
+        socketUrl: () => 'wss://relay.example/ws',
+        createSocket: () => ws,
+      },
+      ws,
+      pairing,
+      reuse: null,
+      sink: {
+        frame: (text) => receivedFrames.push(text),
+        closed: () => {},
+      },
+      resolve,
+      reject,
+    });
+  });
+
+  ws.onopen?.();
+  const challenge = createRelayE2EEChallenge();
+  const helloSent = ws.waitForSend((frame) => typeof frame === 'string' && frame.includes('e2ee-hello'));
+  ws.onmessage?.({ data: JSON.stringify(challenge) });
+  const helloRaw = await helloSent;
+  const server = await acceptRelayE2EEClientHello(identity, challenge, JSON.parse(helloRaw as string));
+  ws.onmessage?.({
+    data: await server.encryptJson({
+      type: 'e2ee-ready',
+      version: 1,
+      hostName: 'PC',
+      uplinkCapacityBytes: 2048,
+      uplinkBinaryCeilingBytes: 1024,
+      uplinkTextCeilingBytes: 256,
+    }),
+  });
+  const writer = await readyPromise;
+
+  // 1. Oversize request > 4096 bytes with "method" before "id" must still be recognized as a request.
+  let claimPromise: Promise<void> | undefined;
+  writer.send(
+    JSON.stringify({ method: 'echo', id: 42, params: { blob: 'x'.repeat(5_000) } }),
+    (p) => {
+      claimPromise = p;
+    }
+  );
+  await assert.rejects(() => claimPromise!, /payload too large/);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(receivedFrames.length, 1);
+  const errFrame = JSON.parse(receivedFrames[0]) as { id?: unknown; error?: { code?: number } };
+  assert.equal(errFrame.id, 42);
+  assert.equal(errFrame.error?.code, -32000);
+
+  // 2. Normal request followed by a response whose first key is "feed" (not "id") must still clear inflight.
+  const sentBefore = ws.sent.length;
+  writer.send(JSON.stringify({ id: 99, method: 'ping', params: {} }));
+  await ws.waitForSend(() => ws.sent.length > sentBefore);
+  ws.onmessage?.({
+    data: await server.encryptSerializedJson('{"feed":"thread","id":99,"result":{"ok":true}}'),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  // If inflight was cleared, wake() must not treat request 99 as still pending.
+  assert.equal((session as unknown as { inflight: Set<unknown> }).inflight.size, 0);
+  writer.close(1000, 'done');
+});

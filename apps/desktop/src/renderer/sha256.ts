@@ -67,7 +67,7 @@ export function sha256Bytes(bytes: Uint8Array): Uint8Array {
   ]);
   const w = new Uint32Array(64);
   const len = bytes.length;
-  const fullEnd = len & ~63;
+  const fullEnd = len - (len & 63);
   for (let offset = 0; offset < fullEnd; offset += 64) {
     compressBlock(bytes, offset, hash, w);
   }
