@@ -593,3 +593,37 @@ test('a non-zero exit with no failed test is reported as a failed run, not "0 fa
   );
   assert.match(formatFailureSummary({ exitCode: 0 }), /^\[failure-summary\] 0 failed, 0 flaky/);
 });
+
+test('--lcov writes merged LCOV records across multiple batches, clears stale output, and removes per-batch temp files', async (t) => {
+  const cwd = await fixture(t, {
+    'lib-a.mjs': 'export const a = () => 1;\n',
+    'lib-b.mjs': 'export const b = () => 2;\n',
+    'a.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { a } from './lib-a.mjs';\ntest('a', () => assert.equal(a(), 1));\n",
+    'b.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { b } from './lib-b.mjs';\ntest('b', () => assert.equal(b(), 2));\n",
+  });
+  const lcovDir = join(cwd, '.runtime/coverage');
+  const lcovPath = join(lcovDir, 'lcov.info');
+  await mkdir(lcovDir, { recursive: true });
+  await writeFile(lcovPath, 'SF:stale-file.mjs\nend_of_record\n');
+  const probe = `
+    const { runNodeTests } = await import(${JSON.stringify(runNodeTestsUrl)});
+    await runNodeTests(['--test'], ['a.test.mjs', 'b.test.mjs'], { argBudget: 1, lcovPath: ${JSON.stringify(lcovPath)} });
+  `;
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', probe], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    timeout: 60_000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const lcov = await readFile(lcovPath, 'utf8');
+  assert.doesNotMatch(lcov, /stale-file\.mjs/, 'stale LCOV content is cleared before writing');
+  assert.match(lcov, /^SF:.*lib-a\.mjs$/m);
+  assert.match(lcov, /^SF:.*lib-b\.mjs$/m);
+  assert.match(lcov, /^DA:\d+,[1-9]\d*$/m);
+  assert.match(lcov, /^end_of_record$/m);
+  assert.deepEqual(await readdir(lcovDir), ['lcov.info'], 'per-batch LCOV temp files are removed');
+});

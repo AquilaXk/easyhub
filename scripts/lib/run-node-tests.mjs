@@ -454,7 +454,10 @@ async function runBatches(
   const batchLogOf = (index) => (batches.length === 1 ? logPath : `${logPath}.${index + 1}`);
   const batchLcovOf = (index) => (!lcovPath ? '' : batches.length === 1 ? lcovPath : `${lcovPath}.${index + 1}`);
   const batchFailuresOf = (index) => join(failureDir, `batch-${index + 1}.jsonl`);
-  if (lcovPath) await mkdir(dirname(lcovPath), { recursive: true });
+  if (lcovPath) {
+    await mkdir(dirname(lcovPath), { recursive: true });
+    await rm(lcovPath, { force: true });
+  }
   const outcomes = await Promise.all(
     batches.map((batch, index) => {
       const lcovArgs = lcovPath ? ['--test-reporter=lcov', `--test-reporter-destination=${batchLcovOf(index)}`] : [];
@@ -477,7 +480,11 @@ async function runBatches(
       await rm(batchLog, { force: true });
     }
     if (lcovPath && batchLcov !== lcovPath) {
-      await appendFile(lcovPath, await readFile(batchLcov));
+      try {
+        await appendFile(lcovPath, await readFile(batchLcov));
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
       await rm(batchLcov, { force: true });
     }
     failures.push(...(await readFailureRecords(batchFailuresOf(index))));

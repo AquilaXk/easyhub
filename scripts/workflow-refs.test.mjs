@@ -112,13 +112,26 @@ test('no workflow names the deleted Node core pieces', () => {
   assert.deepEqual(found, []);
 });
 
-test('sonarcloud.yml pins every action by commit hash and generates the LCOV path declared in sonar-project.properties', () => {
+test('sonarcloud.yml pins every action by commit hash, disables npm download cache, installs Office fonts, and generates the LCOV path declared in sonar-project.properties', () => {
   const workflow = read('.github/workflows/sonarcloud.yml');
   const uses = [...workflow.matchAll(/^\s*uses:\s*(\S+)/gm)].map((match) => match[1]);
-  assert.ok(uses.length >= 3, 'sonarcloud.yml uses checkout, setup-node, and sonarqube-scan-action');
+  assert.ok(uses.includes('./.github/actions/setup-node-ci'), 'sonarcloud.yml uses setup-node-ci (package-manager-cache: false)');
+  assert.ok(uses.includes('./.github/actions/apt-packages'), 'sonarcloud.yml installs Office text-metrics fonts via apt-packages');
+  assert.match(workflow, /packages:\s*fonts-liberation fonts-crosextra-carlito fonts-nanum/);
+  const externalUses = [];
   for (const ref of uses) {
+    if (ref.startsWith('./')) {
+      const actionYml = read(`${ref.slice(2)}/action.yml`);
+      for (const match of actionYml.matchAll(/^\s*(?:-\s*)?uses:\s*(\S+)/gm)) externalUses.push(match[1]);
+    } else {
+      externalUses.push(ref);
+    }
+  }
+  assert.ok(externalUses.length >= 3, 'sonarcloud.yml resolves checkout, setup-node, and sonarqube-scan-action');
+  for (const ref of externalUses) {
     assert.match(ref, /@[0-9a-f]{40}$/, `sonarcloud.yml action ${ref} must be pinned by 40-char commit SHA`);
   }
+  assert.match(read('.github/actions/setup-node-ci/action.yml'), /package-manager-cache:\s*false/);
   const props = read('sonar-project.properties');
   const lcovPath = /^sonar\.javascript\.lcov\.reportPaths=(.+)$/m.exec(props)?.[1]?.trim();
   assert.ok(lcovPath, 'sonar-project.properties sets sonar.javascript.lcov.reportPaths');

@@ -40,9 +40,13 @@ jobs:
 
       - name: Setup Node
         if: ${{ env.HAS_SONAR == 'true' }}
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: ./.github/actions/setup-node-ci
+
+      - name: Install Office text-metrics fonts
+        if: ${{ env.HAS_SONAR == 'true' }}
+        uses: ./.github/actions/apt-packages
         with:
-          node-version: "22"
+          packages: fonts-liberation fonts-crosextra-carlito fonts-nanum
 
       - name: Install dependencies
         if: ${{ env.HAS_SONAR == 'true' }}
