@@ -303,23 +303,22 @@ impl UnigramTokenizer {
                 lstrip: token["lstrip"].as_bool().unwrap_or(false),
                 rstrip: token["rstrip"].as_bool().unwrap_or(false),
             };
-            if let Some(&vocab_id) = self.index.get(content.as_str())
-                && vocab_id != entry.id
-            {
-                self.vocab_added_override.insert(vocab_id, entry.id);
-            }
             self.added.insert(content.clone(), entry.clone());
             if token["normalized"].as_bool().unwrap_or(false) {
                 let normalized = self.normalize(&content);
-                if let Some(&vocab_id) = self.index.get(normalized.as_str())
-                    && vocab_id != entry.id
-                {
-                    self.vocab_added_override.insert(vocab_id, entry.id);
-                }
                 self.normalized_added.push(normalized.clone());
                 self.added.insert(normalized, entry);
             } else {
                 self.raw_added.push(content);
+            }
+        }
+        // Derive vocab-to-added overrides from the final `added` map so duplicate entries stay exact.
+        self.vocab_added_override.clear();
+        for (text, entry) in &self.added {
+            if let Some(&vocab_id) = self.index.get(text.as_str())
+                && vocab_id != entry.id
+            {
+                self.vocab_added_override.insert(vocab_id, entry.id);
             }
         }
     }
@@ -879,6 +878,32 @@ mod unigram_tests {
             assert_eq!(precompiled_normalize(&sample), expected, "mismatch at U+{cp:04X}");
         }
         assert_eq!(precompiled_normalize("a\u{FF5E}ﬁ\u{01}\u{2003}b"), "a\u{FF5E}fi b");
+        // Verify non-BMP supplementary characters (NFKC fold + astral emoji) match reference behavior.
+        assert_eq!(precompiled_normalize("\u{1D400}\u{1F600}\u{01}\u{3000}\u{1D7CE}"), "A\u{1F600} 0");
+    }
+
+    #[test]
+    fn duplicate_added_token_restoring_vocab_id_clears_stale_override() {
+        let json = serde_json::json!({
+            "model": {
+                "type": "Unigram",
+                "unk_id": 0,
+                "vocab": [["<unk>", 0.0], ["\u{2581}", -1.0], ["a", -1.0]]
+            },
+            "pre_tokenizer": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always"},
+            "normalizer": null,
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"Sequence": {"id": "A", "type_id": 0}}],
+                "special_tokens": {}
+            },
+            "added_tokens": [
+                {"id": 99, "content": "\u{2581}", "lstrip": false, "rstrip": false, "normalized": false},
+                {"id": 1, "content": "\u{2581}", "lstrip": false, "rstrip": false, "normalized": false}
+            ]
+        });
+        let tok = UnigramTokenizer::from_json(&json, 32).unwrap();
+        assert_eq!(tok.encode("a"), vec![1, 2]);
     }
 
     #[test]

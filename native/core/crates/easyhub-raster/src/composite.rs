@@ -179,8 +179,8 @@ pub fn composite(base: &Image, overlays: &[Overlay]) -> Image {
     for pixel in canvas.as_chunks::<4>().0 {
         let a = pixel[3];
         if a > 0.0 {
-            let inv_a = 255.0 / a;
-            let byte = |v: f32| (v * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+            let inv_a = 255.0 / f64::from(a);
+            let byte = |v: f32| (f64::from(v) * inv_a + 0.5).clamp(0.0, 255.0) as u8;
             data.extend_from_slice(&[byte(pixel[0]), byte(pixel[1]), byte(pixel[2]), (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8]);
         } else {
             data.extend_from_slice(&[0, 0, 0, 0]);
@@ -271,5 +271,15 @@ mod tests {
         assert_eq!(&masked.rgba()[..4], &[0, 0, 0, 0]);
         assert_eq!(&masked.rgba()[(4 + 1) * 4..][..4], &[40, 80, 120, 255]);
         assert_eq!(&masked.rgba()[(2 * 4 + 3) * 4..][..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn tiny_positive_alpha_does_not_overflow_unpremultiply() {
+        let base = solid(1, 1, [128, 64, 0, 255]);
+        // 16 DestIn passes with alpha=1/255 reduce canvas alpha to ~3.06e-39, where `255.0f32 / a` overflows to +inf.
+        let mask = solid(1, 1, [255, 255, 255, 1]);
+        let overlays: Vec<Overlay> = (0..16).map(|_| overlay(mask.clone(), Blend::DestIn, Placement::At { left: 0, top: 0 })).collect();
+        let out = composite(&base, &overlays);
+        assert_eq!(out.rgba(), &[128, 64, 0, 0]);
     }
 }

@@ -251,7 +251,7 @@ fn is_printable_ascii(text: &str) -> bool {
         let word = u64::from_ne_bytes(*chunk);
         // Term 1 catches bytes >= 0x80; with bit 7 clear on all lanes, neither addition can carry across lanes,
         // so Term 2 catches 0x7F and Term 3 catches bytes < 0x20.
-        let bad = (word & HIGH) | (word.wrapping_add(ADD_ONE) & HIGH) | (!word.wrapping_add(ADD_LOW_GUARD) & HIGH);
+        let bad = (word & HIGH) | (word.wrapping_add(ADD_ONE) & HIGH) | (!(word.wrapping_add(ADD_LOW_GUARD)) & HIGH);
         if bad != 0 {
             return false;
         }

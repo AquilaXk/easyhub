@@ -74,7 +74,7 @@ pub(crate) fn g4_decode(src: &[u8], start_bit: usize, width: i32, height: i32, p
 
 /// The first position at or after `start` (and before `max`) holding `bit`, else `max`.
 fn find_bit(buf: &[u8], max: i32, start: i32, bit: bool) -> i32 {
-    if start >= max {
+    if max <= 0 || start >= max {
         return max;
     }
     let mut p = start.max(0) as usize;
@@ -807,6 +807,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(find_bit(&buf, -1, -2, true), -1);
+        assert_eq!(find_bit(&buf, 0, -1, false), 0);
     }
 
     #[test]

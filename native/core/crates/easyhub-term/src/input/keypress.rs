@@ -67,6 +67,7 @@ impl KeyFlags {
     // immediately above the 20 boolean flag bits so `KeyFlags` stays 4 bytes.
     const EVENT_TYPE_SHIFT: u32 = 20;
     const EVENT_TYPE_MASK: u32 = 0b11 << Self::EVENT_TYPE_SHIFT;
+    const FLAGS_MASK: u32 = (1 << Self::EVENT_TYPE_SHIFT) - 1;
 
     #[inline]
     pub const fn bits(self) -> u32 {
@@ -80,17 +81,21 @@ impl KeyFlags {
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
+        let flags_match = (self.0 & other.0 & Self::FLAGS_MASK) == (other.0 & Self::FLAGS_MASK);
+        let other_event = other.0 & Self::EVENT_TYPE_MASK;
+        flags_match && (other_event == 0 || (self.0 & Self::EVENT_TYPE_MASK) == other_event)
     }
 
     #[inline]
     pub const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
+        let flags_hit = (self.0 & other.0 & Self::FLAGS_MASK) != 0;
+        let other_event = other.0 & Self::EVENT_TYPE_MASK;
+        flags_hit || (other_event != 0 && (self.0 & Self::EVENT_TYPE_MASK) == other_event)
     }
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
-        let flags = (self.0 | other.0) & !Self::EVENT_TYPE_MASK;
+        let flags = (self.0 | other.0) & Self::FLAGS_MASK;
         let event = if (other.0 & Self::EVENT_TYPE_MASK) != 0 { other.0 & Self::EVENT_TYPE_MASK } else { self.0 & Self::EVENT_TYPE_MASK };
         Self(flags | event)
     }
@@ -834,6 +839,18 @@ mod tests {
             assert!(f.up_arrow() && f.num_lock() && f.ctrl() && f.shift() && f.meta());
         }
         assert_eq!((KeyFlags::CTRL.with_event_type(Some(KeyEventType::Press)) | KeyFlags::SHIFT).event_type(), Some(KeyEventType::Press));
+
+        // Event-type tag (bits 20..22) is an enum, not a bitmask: Release (0b11) must not contain or intersect Press (0b01) or Repeat (0b10).
+        let press = KeyFlags::CTRL.with_event_type(Some(KeyEventType::Press));
+        let repeat = KeyFlags::CTRL.with_event_type(Some(KeyEventType::Repeat));
+        let release = KeyFlags::CTRL.with_event_type(Some(KeyEventType::Release));
+        assert!(release.contains(KeyFlags::CTRL));
+        assert!(release.contains(release));
+        assert!(!release.contains(press));
+        assert!(!release.contains(repeat));
+        assert!(!KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Release)).intersects(KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Press))));
+        assert!(!KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Release)).intersects(KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Repeat))));
+        assert!(KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Release)).intersects(KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Release))));
     }
 
     #[test]
