@@ -106,7 +106,7 @@ async fn a_newer_schema_whose_version_is_only_in_the_wal_is_refused_and_left_alo
     holder.pragma_update(None, "user_version", 99).unwrap();
     let wal = dir.path().join("core.sqlite-wal");
     let (main_before, wal_before) = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
-    assert_eq!(i32::from_be_bytes(main_before[60..64].try_into().unwrap()), 2, "the header still says the old version");
+    assert_eq!(i32::from_be_bytes(main_before[60..64].try_into().unwrap()), crate::schema::sql::STATE_USER_VERSION, "the header still says the old version");
     assert!(!wal_before.is_empty());
 
     assert!(matches!(open_aside(&path), Err(DbError::Rebuild(_))), "SQLite answers 99: a newer build's file is refused, not set aside");
