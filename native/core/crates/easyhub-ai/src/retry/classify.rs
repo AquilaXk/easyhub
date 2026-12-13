@@ -55,10 +55,12 @@ static CONTEXT_OVERFLOW_WORDING: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)exceeds? the (?:maximum )?context (?:window|length)",
         r"(?i)maximum context length",
         r"(?i)context[_ ]length[_ ]exceeded",
+        r"(?i)context[_ ]window[_ ]exceeded",
         r"(?i)prompt is too long",
         r"(?i)reduce the length of (?:the )?(?:messages|input|prompt)",
         r"(?i)prompt too long",
         r"(?i)prompt exceeds max length",
+        r"(?i)prompt has \d+ tokens?,? but the configured context size is \d+",
         r"(?i)input is too long for requested model",
         r"(?i)input token count.*exceeds the maximum",
         r"(?i)maximum prompt length is \d+",
@@ -71,8 +73,19 @@ static CONTEXT_OVERFLOW_WORDING: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)too large for model with \d+ maximum context length",
         r"(?i)range of input length should be",
         r"(?i)model_context_window_exceeded",
+        // OpenCode Go HTTP 400 body-size cap when the serialized conversation exceeds the gateway limit.
+        r"(?i)decoded body exceeds \d+ bytes",
+        // Cerebras / Mistral SDK synthesized no-body 400/413 overflow error messages.
+        r"(?i)^(?:400|413)\s*(?:\(no body\)|status code \(no body\))$",
     ])
     .expect("static patterns")
+});
+
+/// Rate-limit and throttling refusals that must never be misclassified as context overflow even if a
+/// gateway mentions token/window wording alongside rate limits.
+static NON_OVERFLOW_WORDING: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([r"(?i)\b(?:rate[_ -]?limit(?:ed)?|too many requests|tokens? per minute|requests? per minute|throttl(?:ed|ing))\b"])
+        .expect("static patterns")
 });
 
 /// Byte or media size refusals (`REQUEST_SIZE_PATTERNS`): the body itself is
@@ -119,7 +132,7 @@ pub fn wording_kind_scoped(kind: ErrorKind, text: &str, scope: Option<QuotaScope
     if !matches!(kind, ErrorKind::Unknown | ErrorKind::InvalidRequest) {
         return kind;
     }
-    if CONTEXT_OVERFLOW_WORDING.is_match(text) {
+    if !NON_OVERFLOW_WORDING.is_match(text) && CONTEXT_OVERFLOW_WORDING.is_match(text) {
         ErrorKind::ContextOverflow
     } else if REQUEST_SIZE_WORDING.is_match(text) {
         ErrorKind::RequestTooLarge
@@ -399,6 +412,11 @@ mod tests {
             "This model's maximum context length is 8192 tokens",
             "the request exceeds the available context size (8192 tokens)",
             "Exceeded model token limit: 262144",
+            "decoded body exceeds 10485760 bytes",
+            "context window exceeded for model",
+            "prompt has 135000 tokens, but the configured context size is 131072",
+            "400 (no body)",
+            "413 status code (no body)",
         ] {
             let facts = Facts { status: Some(400), text: Some(text), ..Facts::default() };
             assert_eq!(kind_of(&facts), ErrorKind::ContextOverflow, "{text}");
@@ -411,6 +429,8 @@ mod tests {
         assert_eq!(kind_of(&rate), ErrorKind::RateLimited);
         let tpm = Facts { status: Some(400), text: Some("tokens per minute limit"), ..Facts::default() };
         assert_eq!(kind_of(&tpm), ErrorKind::InvalidRequest);
+        let throttled = Facts { status: Some(400), text: Some("Request throttled: context window exceeded rate limit"), ..Facts::default() };
+        assert_eq!(kind_of(&throttled), ErrorKind::InvalidRequest);
     }
 
     #[test]

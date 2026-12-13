@@ -168,6 +168,33 @@ pub fn is_output_limit(stop: Option<&StopReason>) -> bool {
     }
 }
 
+/// Detects a completed response that silently exhausted the context window without producing output:
+/// - Zero-output length-stop at >= 99% of `context_window` (e.g. Xiaomi MiMo returning `finish_reason="length"`
+///   with `output_tokens == 0` when the prompt fills the context window).
+/// - Silent overflow where a provider ends normally (`end_turn`) with no visible output or tool calls
+///   and `prompt_tokens > context_window`.
+pub fn silent_context_overflow_reason(response: &ModelResponse, prompt_tokens: u64, context_window: Option<u64>) -> Option<&'static str> {
+    let window = context_window.filter(|&w| w > 0)?;
+    let has_output = response.has_content() || !easyhub_js::js_trim(&response.reasoning).is_empty() || !response.tool_calls.is_empty();
+    if has_output {
+        return None;
+    }
+    let stop = response.stop.as_ref();
+    if is_output_limit(stop) && response.usage.output_tokens == 0 && u128::from(prompt_tokens) * 100 >= u128::from(window) * 99 {
+        return Some("zero-output length stop at context window limit");
+    }
+    if matches!(stop, Some(StopReason::EndTurn)) && prompt_tokens > window {
+        return Some("prompt tokens exceeded context window with empty response");
+    }
+    None
+}
+
+/// Whether a length-stop response is a recoverable output truncation rather than a zero-output
+/// context overflow.
+pub fn is_recoverable_length(response: &ModelResponse, prompt_tokens: u64, context_window: Option<u64>) -> bool {
+    is_output_limit(response.stop.as_ref()) && silent_context_overflow_reason(response, prompt_tokens, context_window).is_none()
+}
+
 /// True safety-classifier stops (`refusal`, `content_filter`, and provider-specific
 /// safety/policy finish reasons). Even when partial text was emitted before the
 /// classifier halted the stream, the turn is never a clean completion.
@@ -374,5 +401,43 @@ mod tests {
             (Some("anthropic"), Some("acct-2"), Some("acct-1"))
         );
         assert_eq!(message.wire().account_routing, Some(served));
+    }
+
+    #[test]
+    fn silent_context_overflow_detects_zero_output_length_stop_and_empty_end_turn_overflow() {
+        let mimo_overflow = ModelResponse {
+            stop: Some(StopReason::MaxTokens),
+            usage: Usage { input_tokens: 99_000, output_tokens: 0, ..Usage::default() },
+            ..ModelResponse::default()
+        };
+        assert!(silent_context_overflow_reason(&mimo_overflow, 99_000, Some(100_000)).is_some());
+        assert!(!is_recoverable_length(&mimo_overflow, 99_000, Some(100_000)));
+        // Below 99% threshold is a regular recoverable length stop, not context overflow.
+        assert!(silent_context_overflow_reason(&mimo_overflow, 98_999, Some(100_000)).is_none());
+        assert!(is_recoverable_length(&mimo_overflow, 98_999, Some(100_000)));
+
+        // Non-empty length stop is recoverable output truncation, never context overflow.
+        let truncated = ModelResponse {
+            content: "partial".into(),
+            stop: Some(StopReason::MaxTokens),
+            usage: Usage { input_tokens: 100_000, output_tokens: 20, ..Usage::default() },
+            ..ModelResponse::default()
+        };
+        assert!(silent_context_overflow_reason(&truncated, 100_000, Some(100_000)).is_none());
+        assert!(is_recoverable_length(&truncated, 100_000, Some(100_000)));
+
+        // Silent overflow: EndTurn with no output and prompt > context_window.
+        let silent = ModelResponse {
+            stop: Some(StopReason::EndTurn),
+            usage: Usage { input_tokens: 100_001, output_tokens: 0, ..Usage::default() },
+            ..ModelResponse::default()
+        };
+        assert!(silent_context_overflow_reason(&silent, 100_001, Some(100_000)).is_some());
+        assert!(silent_context_overflow_reason(&silent, 100_000, Some(100_000)).is_none());
+        assert!(silent_context_overflow_reason(&silent, 100_001, None).is_none());
+
+        // Visible answer with prompt > window must never be discarded as silent overflow.
+        let answered = ModelResponse { content: "done".into(), ..silent };
+        assert!(silent_context_overflow_reason(&answered, 100_001, Some(100_000)).is_none());
     }
 }

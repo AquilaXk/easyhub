@@ -1281,6 +1281,17 @@ impl Run {
             error.exposure.text_emitted = shown_chars > 0;
             return Ok(fail(error, builder, true, shown_chars, reasoning_shown, reasoning_marked, provisional_tool_shown));
         }
+        let response = builder.so_far();
+        let context_window = self.config.compact.as_ref().and_then(|s| s.context_window).filter(|w| *w > 0);
+        let prompt = crate::boundary::prompt_tokens(&response.usage, self.input_excludes_cache());
+        if shown_chars == 0
+            && !reasoning_shown
+            && let Some(reason) = crate::response::silent_context_overflow_reason(response, prompt, context_window)
+        {
+            let mut error = ProviderError::new(ErrorKind::ContextOverflow, stream.delivery());
+            error.message = format!("Context overflow detected: {reason} ({prompt} tokens, window {})", context_window.unwrap_or(0));
+            return Ok(fail(error, builder, true, shown_chars, reasoning_shown, reasoning_marked, provisional_tool_shown));
+        }
         self.last_streamed_chars = shown_chars;
         if keeps_its_run(provider.id().as_str()) {
             *self.open_run.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
