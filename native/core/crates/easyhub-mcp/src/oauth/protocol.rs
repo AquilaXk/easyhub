@@ -22,6 +22,8 @@ const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 // WHY: caps OAuth token lifetime to 365 days so unbounded expires_in values cannot create permanent grants.
 const MAX_EXPIRES_IN_SECS: u64 = 365 * 86_400;
+// WHY: bounds Client ID Metadata Document (CIMD) HTTPS URLs against oversized header/query abuse.
+pub const MAX_CIMD_URL_BYTES: usize = 2048;
 
 /// The `WWW-Authenticate` parameters a sign-in challenge carries.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -116,6 +118,56 @@ fn issuers_match(advertised: &str, expected: &Url) -> bool {
         return false;
     }
     adv.origin() == expected.origin() && adv.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
+}
+
+/// Validates an OAuth Client ID Metadata Document (CIMD) URL per
+/// draft-ietf-oauth-client-id-metadata-document §4.1 and EasyHub's SSRF guard:
+/// - Must be `https://` with a public host (no private/loopback/link-local/metadata IPs or special hostnames).
+/// - Must not carry userinfo, fragment, or dot-segments (`.` / `..`).
+/// - Must have a non-root path component and fit within [`MAX_CIMD_URL_BYTES`].
+pub fn validate_cimd_client_id_url(raw: &str) -> Result<Url, &'static str> {
+    let trimmed = easyhub_js::js_trim(raw);
+    if trimmed.is_empty() || trimmed.len() > MAX_CIMD_URL_BYTES {
+        return Err("CIMD client_id URL is empty or exceeds maximum length");
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err("CIMD client_id URL contains invalid control or whitespace characters");
+    }
+    let url = Url::parse(trimmed).map_err(|_| "CIMD client_id is not a valid URL")?;
+    if url.scheme() != "https" {
+        return Err("CIMD client_id URL must use https");
+    }
+    if !is_trusted_oauth_url(&url, false) {
+        return Err("CIMD client_id URL failed SSRF/host/userinfo/fragment policy");
+    }
+    // Check raw path before URL normalization so `/./` and `/../` dot-segments cannot slip past `Url::parse`.
+    let after_scheme = trimmed.strip_prefix("https://").or_else(|| trimmed.get(8..)).unwrap_or_default();
+    let raw_path_and_more = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
+    let raw_path = raw_path_and_more.split(['?', '#']).next().unwrap_or_default();
+    if raw_path.is_empty() || raw_path == "/" {
+        return Err("CIMD client_id URL must include a non-root path component");
+    }
+    if raw_path.split('/').any(|seg| matches!(seg, "." | "..") || seg.eq_ignore_ascii_case("%2e") || seg.eq_ignore_ascii_case("%2e%2e")) {
+        return Err("CIMD client_id URL must not contain dot-segments");
+    }
+    if url.path().is_empty() || url.path() == "/" {
+        return Err("CIMD client_id URL must include a non-root path component");
+    }
+    Ok(url)
+}
+
+/// Builds client registration info using a Client ID Metadata Document (CIMD) HTTPS URL when the
+/// authorization server advertises `client_id_metadata_document_supported: true` and `cimd_url`
+/// passes [`validate_cimd_client_id_url`].
+pub fn cimd_client_info(discovery: &Discovery, cimd_url: Option<&str>) -> Option<Value> {
+    if !discovery.supports_client_id_metadata_document() {
+        return None;
+    }
+    let url = validate_cimd_client_id_url(cimd_url?).ok()?;
+    Some(json!({
+        "client_id": url.as_str(),
+        "client_id_metadata_document": true,
+    }))
 }
 
 /// Safe HTTP `Authorization: Bearer` header value (visible ASCII `VCHAR` `0x21..=0x7e` only:
@@ -232,6 +284,34 @@ impl Discovery {
         let list = self.resource_metadata.as_ref()?.get("scopes_supported")?.as_array()?;
         let joined: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
         (!joined.is_empty()).then(|| joined.join(" "))
+    }
+
+    /// RFC 9207 §3: whether the authorization server declares it returns the `iss` parameter in
+    /// authorization responses for mix-up attack defense.
+    pub fn supports_iss_parameter(&self) -> bool {
+        self.authorization_server_metadata.as_ref().and_then(|m| m.get("authorization_response_iss_parameter_supported")).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Authoritative issuer identifier advertised in AS metadata (falling back to the discovered
+    /// authorization server URL when metadata carries no explicit `issuer`).
+    pub fn expected_issuer(&self) -> Option<String> {
+        self.authorization_server_metadata
+            .as_ref()
+            .and_then(|m| m.get("issuer"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| (!self.authorization_server_url.is_empty()).then(|| self.authorization_server_url.clone()))
+    }
+
+    /// Expected `iss` callback parameter when RFC 9207 enforcement is active for this server.
+    pub fn expected_callback_issuer(&self) -> Option<String> {
+        self.supports_iss_parameter().then(|| self.expected_issuer()).flatten()
+    }
+
+    /// Whether the authorization server advertises Client ID Metadata Document (CIMD) support.
+    pub fn supports_client_id_metadata_document(&self) -> bool {
+        self.authorization_server_metadata.as_ref().and_then(|m| m.get("client_id_metadata_document_supported")).and_then(Value::as_bool) == Some(true)
     }
 }
 
@@ -460,6 +540,30 @@ impl Protocol {
         ClientCredentials::from_info(&info).map(|_| info).ok_or(TokenError::Failed)
     }
 
+    /// Resolves client registration for a server without a static client: prefers RFC 7591 dynamic
+    /// client registration when available, and falls back to Client ID Metadata Document (CIMD)
+    /// when DCR is disabled or refused and the server advertises `client_id_metadata_document_supported: true`.
+    pub async fn resolve_client_registration(
+        &self,
+        discovery: &Discovery,
+        redirect_uri: &str,
+        scope: Option<&str>,
+        cimd_url: Option<&str>,
+    ) -> Result<Value, TokenError> {
+        if discovery.registration_endpoint().is_some() {
+            match self.register(discovery, redirect_uri, scope).await {
+                Ok(info) => return Ok(info),
+                Err(err) => {
+                    if let Some(info) = cimd_client_info(discovery, cimd_url) {
+                        return Ok(info);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        cimd_client_info(discovery, cimd_url).ok_or(TokenError::Failed)
+    }
+
     /// One token request (`authorization_code` or `refresh_token`).
     pub async fn token(
         &self,
@@ -680,5 +784,95 @@ mod tests {
         let floored = validate_and_normalize_token_response(json!({"access_token": "ok", "expires_in": -50})).unwrap();
         assert_eq!(floored["expires_in"].as_u64(), Some(0));
         assert!(validate_and_normalize_token_response(json!({"access_token": "ok", "expires_in": "soon"})).is_none());
+    }
+
+    #[test]
+    fn cimd_url_validation_enforces_https_ssrf_guard_path_and_no_dot_segments() {
+        assert_eq!(
+            validate_cimd_client_id_url("https://client.example.com/oauth/client-metadata.json").unwrap().as_str(),
+            "https://client.example.com/oauth/client-metadata.json"
+        );
+        for bad in [
+            "",
+            "http://client.example.com/client.json",
+            "https://client.example.com",
+            "https://client.example.com/",
+            "https://user:pass@client.example.com/client.json",
+            "https://client.example.com/client.json#frag",
+            "https://client.example.com/a/../client.json",
+            "https://client.example.com/./client.json",
+            "https://client.example.com/%2e%2e/client.json",
+            "https://127.0.0.1/client.json",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/client.json",
+            "https://metadata.google.internal/client.json",
+            "https://10.0.0.5/client.json",
+            "https://[::1]/client.json",
+        ] {
+            assert!(validate_cimd_client_id_url(bad).is_err(), "expected CIMD rejection for {bad:?}");
+        }
+        let oversized = format!("https://client.example.com/{}", "a".repeat(MAX_CIMD_URL_BYTES));
+        assert!(validate_cimd_client_id_url(&oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_client_registration_falls_back_to_cimd_when_dcr_is_disabled() {
+        let protocol = Protocol::new().unwrap();
+        let dcr_disabled_with_cimd = Discovery {
+            authorization_server_url: "https://as.example".into(),
+            authorization_server_metadata: Some(json!({
+                "issuer": "https://as.example",
+                "authorization_endpoint": "https://as.example/authorize",
+                "token_endpoint": "https://as.example/token",
+                "authorization_response_iss_parameter_supported": true,
+                "client_id_metadata_document_supported": true,
+            })),
+            ..Discovery::default()
+        };
+        assert_eq!(dcr_disabled_with_cimd.expected_callback_issuer().as_deref(), Some("https://as.example"));
+        assert!(dcr_disabled_with_cimd.supports_client_id_metadata_document());
+
+        // Valid CIMD URL succeeds without DCR.
+        let info = protocol
+            .resolve_client_registration(
+                &dcr_disabled_with_cimd,
+                "http://127.0.0.1:4444/oauth/callback",
+                None,
+                Some("https://app.example.com/oauth/client.json"),
+            )
+            .await
+            .expect("CIMD fallback succeeds");
+        assert_eq!(info["client_id"], "https://app.example.com/oauth/client.json");
+        assert_eq!(info["client_id_metadata_document"], true);
+
+        // Missing or SSRF CIMD URL fails closed when DCR is disabled.
+        assert_eq!(
+            protocol.resolve_client_registration(&dcr_disabled_with_cimd, "http://127.0.0.1:4444/oauth/callback", None, None).await,
+            Err(TokenError::Failed)
+        );
+        assert_eq!(
+            protocol
+                .resolve_client_registration(&dcr_disabled_with_cimd, "http://127.0.0.1:4444/oauth/callback", None, Some("https://169.254.169.254/c.json"))
+                .await,
+            Err(TokenError::Failed)
+        );
+
+        // Server that does NOT advertise CIMD fails closed even if client passes a CIMD URL.
+        let no_cimd = Discovery {
+            authorization_server_url: "https://as.example".into(),
+            authorization_server_metadata: Some(json!({
+                "issuer": "https://as.example",
+                "authorization_endpoint": "https://as.example/authorize",
+                "token_endpoint": "https://as.example/token",
+                "client_id_metadata_document_supported": false,
+            })),
+            ..Discovery::default()
+        };
+        assert_eq!(
+            protocol
+                .resolve_client_registration(&no_cimd, "http://127.0.0.1:4444/oauth/callback", None, Some("https://app.example.com/oauth/client.json"))
+                .await,
+            Err(TokenError::Failed)
+        );
     }
 }

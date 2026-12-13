@@ -166,6 +166,12 @@ fn oauth_binding_with(name: &str, entry: &Value, url: &Url, connector_id: Option
         (None, None)
     };
     let own_key = text(entry, "oauthKey");
+    let client_metadata_url = {
+        let top = text(entry, "clientMetadataUrl");
+        let nested = entry.pointer("/oauth/clientMetadataUrl").and_then(Value::as_str).map(js_trim).unwrap_or_default();
+        let chosen = if !nested.is_empty() { nested } else { top };
+        (!chosen.is_empty()).then(|| chosen.to_owned())
+    };
     let requires_sign_in = client_unavailable.is_none()
         && catalog.is_some_and(|c| matches!(c.backend, Backend::OAuth { url: own } if Url::parse(own).is_ok_and(|own| own == *url)));
     OAuthBinding {
@@ -175,6 +181,7 @@ fn oauth_binding_with(name: &str, entry: &Value, url: &Url, connector_id: Option
         client,
         client_unavailable,
         requires_sign_in,
+        client_metadata_url,
     }
 }
 

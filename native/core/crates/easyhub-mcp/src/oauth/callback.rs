@@ -39,6 +39,26 @@ pub fn same_state(supplied: Option<&str>, expected: &str) -> bool {
     !expected.is_empty() && supplied.len() == expected.len() && supplied.iter().zip(expected).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// RFC 9207 issuer verification requirement for an OAuth authorization callback.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum IssuerExpectation {
+    /// AS metadata did not advertise `authorization_response_iss_parameter_supported: true`.
+    #[default]
+    NotRequired,
+    /// AS metadata advertised `authorization_response_iss_parameter_supported: true`:
+    /// the callback MUST carry exactly one `iss` parameter matching the expected issuer
+    /// byte-for-byte per RFC 9207 §2.4 (mix-up attack defense).
+    Required(String),
+}
+
+/// Validates callback `iss` query values against `expected` (Fail-Closed).
+pub fn verify_callback_issuer(supplied: &[String], expected: &IssuerExpectation) -> bool {
+    match expected {
+        IssuerExpectation::NotRequired => supplied.len() <= 1,
+        IssuerExpectation::Required(expected_iss) => !expected_iss.is_empty() && supplied.len() == 1 && supplied[0] == *expected_iss,
+    }
+}
+
 /// What a pasted redirect URL carries.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Pasted {
@@ -50,6 +70,12 @@ pub enum Pasted {
 /// is `redirect_url` and state `state`. Anything that is not exactly that login's callback is
 /// refused with a fixed message.
 pub fn parse_pasted(pasted: &str, redirect_url: &str, state: &str) -> Result<Pasted, &'static str> {
+    parse_pasted_with_issuer(pasted, redirect_url, state, &IssuerExpectation::NotRequired)
+}
+
+/// [`parse_pasted`] with RFC 9207 `iss` parameter verification when the authorization server
+/// advertises `authorization_response_iss_parameter_supported: true`.
+pub fn parse_pasted_with_issuer(pasted: &str, redirect_url: &str, state: &str, expected_issuer: &IssuerExpectation) -> Result<Pasted, &'static str> {
     let invalid = INVALID_CALLBACK_PASTE;
     if pasted.len() > CALLBACK_MAX_BYTES {
         return Err(invalid);
@@ -83,6 +109,10 @@ pub fn parse_pasted(pasted: &str, redirect_url: &str, state: &str) -> Result<Pas
     }
     let value_of = |name: &str| target.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
     if !same_state(value_of("state").as_deref(), state) {
+        return Err(invalid);
+    }
+    let iss_values: Vec<String> = target.query_pairs().filter(|(k, _)| k == "iss").map(|(_, v)| v.into_owned()).collect();
+    if !verify_callback_issuer(&iss_values, expected_issuer) {
         return Err(invalid);
     }
     match (seen.contains("code"), seen.contains("error")) {
@@ -275,11 +305,22 @@ pub struct Stopper {
 pub struct Listener {
     pub port: u16,
     stopper: Stopper,
+    expected_issuer: Arc<std::sync::Mutex<IssuerExpectation>>,
 }
 
 impl Listener {
     pub fn stopper(&self) -> Stopper {
         self.stopper.clone()
+    }
+
+    /// Updates the RFC 9207 issuer expectation once discovery completes (before opening the browser).
+    pub fn set_expected_issuer(&self, expectation: IssuerExpectation) {
+        *self.expected_issuer.lock().unwrap_or_else(|e| e.into_inner()) = expectation;
+    }
+
+    /// Shared handle for updating the RFC 9207 issuer expectation from the login flow.
+    pub fn expected_issuer_handle(&self) -> Arc<std::sync::Mutex<IssuerExpectation>> {
+        Arc::clone(&self.expected_issuer)
     }
 }
 
@@ -475,6 +516,59 @@ mod tests {
         assert!(matches!(read, Ok(0)), "the connection was destroyed: {read:?}");
         assert_eq!(registered.elapsed(), Duration::from_secs(1), "shutdown destroyed the connections at 1 s, not 2 s");
     }
+
+    #[test]
+    fn rfc9207_pasted_callback_requires_exact_iss_match_when_supported() {
+        let req = IssuerExpectation::Required("https://as.example".into());
+        let check = |url: &str| parse_pasted_with_issuer(url, REDIRECT, "st4te", &req);
+
+        assert_eq!(check(&format!("{REDIRECT}?code=abc&state=st4te&iss=https%3A%2F%2Fas.example")), Ok(Pasted::Code("abc".into())));
+        assert_eq!(check(&format!("{REDIRECT}?error=access_denied&state=st4te&iss=https%3A%2F%2Fas.example")), Ok(Pasted::Denied));
+
+        // Fail closed on missing, mismatched, trailing-slash-different, empty, or duplicate `iss`.
+        for bad in [
+            format!("{REDIRECT}?code=abc&state=st4te"),
+            format!("{REDIRECT}?error=access_denied&state=st4te"),
+            format!("{REDIRECT}?code=abc&state=st4te&iss=https%3A%2F%2Fevil.example"),
+            format!("{REDIRECT}?code=abc&state=st4te&iss=https%3A%2F%2Fas.example%2F"),
+            format!("{REDIRECT}?code=abc&state=st4te&iss="),
+            format!("{REDIRECT}?code=abc&state=st4te&iss=https%3A%2F%2Fas.example&iss=https%3A%2F%2Fas.example"),
+        ] {
+            assert_eq!(check(&bad), Err(INVALID_CALLBACK_PASTE), "must reject mix-up paste {bad}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rfc9207_loopback_callback_rejects_missing_or_mismatched_iss_without_consuming_login() {
+        let _runtime = easyhub_rt::testing::tokens();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = listen_with_issuer(0, "st4te".into(), "Acme".into(), IssuerExpectation::Required("https://as.example".into()), tx).await.unwrap();
+        let port = listener.port;
+        let host = format!("127.0.0.1:{port}");
+
+        // Mix-up attempts: missing iss, wrong iss, trailing-slash mismatch, duplicate iss -> all 400.
+        for bad_path in [
+            "/oauth/callback?code=c&state=st4te",
+            "/oauth/callback?code=c&state=st4te&iss=https%3A%2F%2Fevil.example",
+            "/oauth/callback?code=c&state=st4te&iss=https%3A%2F%2Fas.example%2F",
+            "/oauth/callback?code=c&state=st4te&iss=https%3A%2F%2Fas.example&iss=https%3A%2F%2Fas.example",
+        ] {
+            let answer = raw(port, get_with_host(bad_path, &host)).await;
+            assert!(answer.starts_with("HTTP/1.1 400 Bad Request"), "{bad_path} -> {answer:?}");
+        }
+        assert!(rx.try_recv().is_err(), "rejected mix-up callbacks must never reach the login");
+
+        // The legitimate callback with exact `iss` still succeeds afterwards.
+        let page = tokio::spawn(raw(port, get_with_host("/oauth/callback?code=real&state=st4te&iss=https%3A%2F%2Fas.example", &host)));
+        let callback = rx.recv().await.unwrap();
+        assert_eq!(callback.code.as_deref(), Some("real"));
+        assert_eq!(callback.iss.as_deref(), Some("https://as.example"));
+        callback.respond.send(PageOutcome::Done).unwrap();
+        callback.flushed.wait().await;
+        let body = page.await.unwrap();
+        assert!(body.starts_with("HTTP/1.1 200 OK"), "{body:?}");
+        listener.stopper.stop().await;
+    }
 }
 
 /// The flush of a held page: done once the page was written, or its connection went away. Waiting for it is bounded,
@@ -553,6 +647,8 @@ impl Drop for FlushGuard {
 /// A valid callback: `code` is `None` when the authorization server answered with an error.
 pub struct Callback {
     pub code: Option<String>,
+    /// RFC 9207 `iss` parameter carried by the authorization response, when present.
+    pub iss: Option<String>,
     /// Answers the held browser page once the code exchange and scope check ended.
     pub respond: oneshot::Sender<PageOutcome>,
     /// Cancelled once the held page task took the outcome and began writing the page, so the caller's next step
@@ -565,10 +661,14 @@ pub struct Callback {
 impl Callback {
     /// A callback with no held page: a pasted URL, or a denial (already answered).
     pub fn unheld(code: Option<String>) -> Self {
+        Self::unheld_with_iss(code, None)
+    }
+
+    pub fn unheld_with_iss(code: Option<String>, iss: Option<String>) -> Self {
         let (respond, _) = oneshot::channel();
         let begun = CancellationToken::new();
         begun.cancel();
-        Self { code, respond, begun, flushed: Flush::finished() }
+        Self { code, iss, respond, begun, flushed: Flush::finished() }
     }
 }
 impl Stopper {
@@ -641,7 +741,15 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let host = lines.filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_owned());
     Some(Request { method, target, host })
 }
-async fn answer(mut stream: TcpStream, port: u16, state: String, server: String, tx: mpsc::UnboundedSender<Callback>, answered: Arc<AtomicBool>) {
+async fn answer(
+    mut stream: TcpStream,
+    port: u16,
+    state: String,
+    server: String,
+    expected_issuer: Arc<std::sync::Mutex<IssuerExpectation>>,
+    tx: mpsc::UnboundedSender<Callback>,
+    answered: Arc<AtomicBool>,
+) {
     let invalid = page::error_html("This sign-in link is invalid or has expired.");
     let Some(request) = read_request(&mut stream).await else { return };
     let head_only = request.method == "HEAD";
@@ -650,11 +758,14 @@ async fn answer(mut stream: TcpStream, port: u16, state: String, server: String,
     };
     let all = |name: &str| target.query_pairs().filter(|(k, _)| k == name).map(|(_, v)| v.into_owned()).collect::<Vec<_>>();
     let states = all("state");
+    let iss_values = all("iss");
+    let expectation = expected_issuer.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let valid = request.method == "GET"
         && request.host.as_deref() == Some(&format!("127.0.0.1:{port}"))
         && target.path() == CALLBACK_PATH
         && states.len() == 1
-        && same_state(states.first().map(String::as_str), &state);
+        && same_state(states.first().map(String::as_str), &state)
+        && verify_callback_issuer(&iss_values, &expectation);
     let has_error = target.query_pairs().any(|(k, _)| k == "error");
     if !valid || (!has_error && all("code").len() != 1) {
         return write_page(&mut stream, "400 Bad Request", &invalid, head_only).await;
@@ -663,10 +774,11 @@ async fn answer(mut stream: TcpStream, port: u16, state: String, server: String,
     if answered.swap(true, Ordering::SeqCst) {
         return write_page(&mut stream, "400 Bad Request", &invalid, false).await;
     }
+    let iss = iss_values.into_iter().next();
     if has_error {
         // The authorization server's error text is never reflected.
         write_page(&mut stream, "400 Bad Request", &page::error_html(&format!("Sign-in to {server} was not completed.")), false).await;
-        let _ = tx.send(Callback::unheld(None));
+        let _ = tx.send(Callback::unheld_with_iss(None, iss));
         return;
     }
     let (respond, outcome) = oneshot::channel();
@@ -674,7 +786,7 @@ async fn answer(mut stream: TcpStream, port: u16, state: String, server: String,
     let _flush_done = FlushGuard(flushed.clone(), begun.clone());
     // An empty code is no code: the login fails without an exchange and the page says so.
     let code = all("code").pop().filter(|code| !code.is_empty());
-    if tx.send(Callback { code, respond, begun: begun.clone(), flushed }).is_err() {
+    if tx.send(Callback { code, iss, respond, begun: begun.clone(), flushed }).is_err() {
         return write_page(&mut stream, "400 Bad Request", &invalid, false).await;
     }
     // The code is only the start: the page stays open until the login reports its outcome.
@@ -722,6 +834,18 @@ async fn answer(mut stream: TcpStream, port: u16, state: String, server: String,
 /// destroys them through its [`Stopper`].
 #[allow(clippy::disallowed_types, reason = "makes the Stopper's drain lock (see Stopper)")]
 pub async fn listen(port: u16, state: String, server: String, tx: mpsc::UnboundedSender<Callback>) -> std::io::Result<Listener> {
+    listen_with_issuer(port, state, server, IssuerExpectation::NotRequired, tx).await
+}
+
+/// [`listen`] initialized with an RFC 9207 [`IssuerExpectation`].
+#[allow(clippy::disallowed_types, reason = "makes the Stopper's drain lock (see Stopper)")]
+pub async fn listen_with_issuer(
+    port: u16,
+    state: String,
+    server: String,
+    issuer: IssuerExpectation,
+    tx: mpsc::UnboundedSender<Callback>,
+) -> std::io::Result<Listener> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
     let (alive, drained) = mpsc::channel::<()>(1);
@@ -732,8 +856,10 @@ pub async fn listen(port: u16, state: String, server: String, tx: mpsc::Unbounde
         drained: Arc::new(tokio::sync::Mutex::new(drained)),
         shut: Arc::new(AtomicBool::new(false)),
     };
+    let expected_issuer = Arc::new(std::sync::Mutex::new(issuer));
     let (token, closed, kill) = (stopper.stop.clone(), stopper.closed.clone(), stopper.kill.clone());
     let answered = Arc::new(AtomicBool::new(false));
+    let task_issuer = Arc::clone(&expected_issuer);
     event("listener-up");
     #[cfg(feature = "test-support")]
     seam::LISTENER_PORT.store(port, Ordering::SeqCst);
@@ -746,13 +872,13 @@ pub async fn listen(port: u16, state: String, server: String, tx: mpsc::Unbounde
             let Ok((stream, _)) = accepted else { continue };
             #[cfg(feature = "test-support")]
             seam::CONNECTIONS.fire();
-            let (state, server, tx, taken) = (state.clone(), server.clone(), tx.clone(), Arc::clone(&answered));
+            let (state, server, tx, taken, issuer) = (state.clone(), server.clone(), tx.clone(), Arc::clone(&answered), Arc::clone(&task_issuer));
             let (alive, kill) = (alive.clone(), kill.clone());
             easyhub_rt::spawn("mcp.oauth.callback.page", easyhub_rt::TaskClass::Work, async move {
                 let _alive = alive;
                 tokio::select! {
                     () = kill.cancelled() => {}
-                    () = answer(stream, port, state, server, tx, taken) => {}
+                    () = answer(stream, port, state, server, issuer, tx, taken) => {}
                 }
             });
         }
@@ -766,5 +892,5 @@ pub async fn listen(port: u16, state: String, server: String, tx: mpsc::Unbounde
             seam::LISTENERS_CLOSED.fire();
         }
     });
-    Ok(Listener { port, stopper })
+    Ok(Listener { port, stopper, expected_issuer })
 }

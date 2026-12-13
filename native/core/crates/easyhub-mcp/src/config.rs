@@ -93,6 +93,9 @@ pub struct OAuthBinding {
     pub client_unavailable: Option<String>,
     /// A catalog connector at the catalog's own sign-in address: without stored tokens it cannot connect.
     pub requires_sign_in: bool,
+    /// Optional HTTPS Client ID Metadata Document (CIMD) URL used as `client_id` when the server
+    /// advertises `client_id_metadata_document_supported: true` and DCR is unavailable.
+    pub client_metadata_url: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

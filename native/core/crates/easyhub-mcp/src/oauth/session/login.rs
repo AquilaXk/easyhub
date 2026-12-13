@@ -40,8 +40,10 @@ struct AuthUrlRequest<'a> {
 use crate::oauth::callback::CALLBACK_PATH;
 use crate::oauth::callback::Callback;
 use crate::oauth::callback::Flush;
+use crate::oauth::callback::IssuerExpectation;
 use crate::oauth::callback::PageOutcome;
 use crate::oauth::callback::Stopper;
+use crate::oauth::callback::verify_callback_issuer;
 use crate::oauth::protocol::ClientCredentials;
 use crate::oauth::protocol::Discovery;
 use crate::oauth::protocol::TokenError;
@@ -266,6 +268,7 @@ struct Run<'a> {
     /// The challenge of the refused request: its `resource_metadata` and `scope`.
     challenge: crate::oauth::protocol::Challenge,
     redirect_url: String,
+    expected_issuer: Arc<Mutex<IssuerExpectation>>,
     callbacks: mpsc::UnboundedSender<Callback>,
     stopper: Stopper,
 }
@@ -323,6 +326,7 @@ impl McpOAuth {
         let redirect_url = format!("http://127.0.0.1:{}{CALLBACK_PATH}", listener.port);
         creds.redirect_url = Some(redirect_url.clone());
         let stopper = listener.stopper();
+        let expected_issuer = listener.expected_issuer_handle();
         let held = Arc::new(Held::default());
 
         let watcher = spawn_abort_watcher(abort.clone(), Arc::clone(&held), stopper.clone());
@@ -342,6 +346,7 @@ impl McpOAuth {
             identity: None,
             challenge,
             redirect_url,
+            expected_issuer,
             callbacks,
             stopper: stopper.clone(),
         };
@@ -388,8 +393,13 @@ impl Run<'_> {
         if let Authorized::Redirect = authorized {
             let callback = self.abort.guard(callback_rx.recv()).await?;
             self.ctl.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Callback { code, respond, begun, flushed } = callback.ok_or(OAuthError::LoginFailed)?;
+            let Callback { code, iss, respond, begun, flushed } = callback.ok_or(OAuthError::LoginFailed)?;
             held.hold(Responder { tx: respond, begun, flush: flushed });
+            let expectation = self.expected_issuer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let iss_slice: Vec<String> = iss.into_iter().collect();
+            if !verify_callback_issuer(&iss_slice, &expectation) {
+                return Err(OAuthError::LoginFailed.into());
+            }
             let code = code.ok_or(OAuthError::LoginFailed)?;
             *code_received = true;
             self.abort.check()?;
@@ -634,9 +644,12 @@ impl Run<'_> {
             self.save(cache, false, |c| c.client_information = Some(info)).await?;
         }
         self.browser_opened = true;
+        let expected_issuer = discovery.expected_callback_issuer().map_or(IssuerExpectation::NotRequired, IssuerExpectation::Required);
+        *self.expected_issuer.lock().unwrap_or_else(|e| e.into_inner()) = expected_issuer.clone();
         *self.ctl.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pending {
             redirect_url: self.redirect_url.clone(),
             state: self.state.clone(),
+            expected_issuer,
             callbacks: self.callbacks.clone(),
             stopper: self.stopper.clone(),
         });
@@ -691,7 +704,12 @@ impl Run<'_> {
         }
         let oauth = Arc::clone(self.oauth);
         let redirect = self.redirect_url.clone();
-        let mut registered = self.abort.guard(oauth.protocol.register(discovery, &redirect, scope)).await?.map_err(|_| OAuthError::LoginFailed)?;
+        let cimd_url = oauth.binding.client_metadata_url.clone();
+        let mut registered = self
+            .abort
+            .guard(oauth.protocol.resolve_client_registration(discovery, &redirect, scope, cimd_url.as_deref()))
+            .await?
+            .map_err(|_| OAuthError::LoginFailed)?;
         registered["issuer"] = Value::String(issuer.to_owned());
         let stored = registered.clone();
         self.save(cache, false, |c| c.client_information = Some(stored)).await?;

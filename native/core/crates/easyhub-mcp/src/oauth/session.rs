@@ -35,8 +35,9 @@ use tokio_util::sync::CancellationToken;
 use super::account::AccountMode;
 use super::account::Identity;
 use super::callback::Callback;
+use super::callback::IssuerExpectation;
 use super::callback::Pasted;
-use super::callback::parse_pasted;
+use super::callback::parse_pasted_with_issuer;
 use super::protocol::Challenge;
 use super::protocol::ClientCredentials;
 use super::protocol::Discovery;
@@ -704,6 +705,7 @@ impl Authorizer for McpOAuth {
 struct Pending {
     redirect_url: String,
     state: String,
+    expected_issuer: IssuerExpectation,
     callbacks: mpsc::UnboundedSender<Callback>,
     /// Closes the listener, as a pasted callback does before the exchange runs.
     stopper: super::callback::Stopper,
@@ -829,13 +831,17 @@ impl LoginSession for Session {
         if self.state().is_terminal() {
             return Err(LoginError::Finished);
         }
-        let (waiting, parsed) = {
+        let (waiting, parsed, iss) = {
             let mut pending = self.control.pending.lock().unwrap_or_else(|e| e.into_inner());
             let Some(waiting) = pending.as_ref() else { return Err(LoginError::InputNotExpected) };
-            let parsed = parse_pasted(&pasted, &waiting.redirect_url, &waiting.state)
+            let parsed = parse_pasted_with_issuer(&pasted, &waiting.redirect_url, &waiting.state, &waiting.expected_issuer)
                 .map_err(|message| LoginError::Failed(LoginFailure::Failed { code: "invalidCallback".to_owned(), message: message.to_owned() }))?;
+            let iss = match &waiting.expected_issuer {
+                IssuerExpectation::Required(expected) => Some(expected.clone()),
+                IssuerExpectation::NotRequired => None,
+            };
             // The same answer the loopback would give; an invalid paste above leaves the login pending.
-            (pending.take().ok_or(LoginError::InputNotExpected)?, parsed)
+            (pending.take().ok_or(LoginError::InputNotExpected)?, parsed, iss)
         };
         // Node stops listening before it answers the callback: while the exchange runs, the browser is refused.
         waiting.stopper.shutdown(None).await;
@@ -843,7 +849,7 @@ impl LoginSession for Session {
             Pasted::Code(code) => Some(code),
             Pasted::Denied => None,
         };
-        let _ = waiting.callbacks.send(Callback::unheld(code));
+        let _ = waiting.callbacks.send(Callback::unheld_with_iss(code, iss));
         Ok(())
     }
 
