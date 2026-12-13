@@ -10,7 +10,9 @@
 //   - production relay /app answers 200 and links an existing, published
 //     mobile-v* release; skipped with a notice when CHECK_RELAY is "false"
 //     (no RELAY_SSH_KEY / RELAY_KNOWN_HOSTS, so release.yml did not deploy it)
-//   - the effort-judge manifest release exists, is published, and is not Latest
+//   - the effort-judge manifest release exists, is published, and is not Latest;
+//     when CHECK_EFFORT_JUDGE is "false" and the release does not exist (404),
+//     skipped with a notice (an existing release is always validated strictly)
 //
 // Env: GITHUB_REPOSITORY, RELEASE_TAG (vX.Y.Z), RELAY_DOMAIN (unless CHECK_RELAY is "false"), GH_TOKEN.
 
@@ -204,10 +206,16 @@ export async function checkRelayApp({ domain, fetchFn = fetch, getRelease, mobil
   return { problems: [], warnings };
 }
 
-export function checkEffortJudge({ manifest, latestTag, getRelease }) {
+export function checkEffortJudge({ manifest, latestTag, getRelease, requirePublished = true }) {
   const tag = manifest.release;
   const release = getRelease(tag);
-  if (!release) return [`effort-judge release ${tag} does not exist`];
+  if (!release) {
+    return requirePublished
+      ? [`effort-judge release ${tag} does not exist`]
+      : skippedOutcome(
+          `optional release ${tag} is not published on this repository (set vars.CHECK_EFFORT_JUDGE=true to require it)`
+        );
+  }
   const problems = [];
   if (release.draft) problems.push(`effort-judge release ${tag} is a draft`);
   if (latestTag === tag) problems.push(`effort-judge release ${tag} is GitHub Latest`);
@@ -313,8 +321,10 @@ async function main() {
   const tag = process.env.RELEASE_TAG;
   const domain = process.env.RELAY_DOMAIN;
   // release.yml publishes npm only with NPM_TOKEN and deploys the relay only with its SSH secrets; a target it skipped is not checked.
+  // effort-judge-v* is a separately published optional model release: when CHECK_EFFORT_JUDGE is "false", 404 skips with a notice.
   const npmPublished = process.env.CHECK_NPM !== 'false';
   const relayDeployed = process.env.CHECK_RELAY !== 'false';
+  const requireEffortJudge = process.env.CHECK_EFFORT_JUDGE !== 'false';
   if (!repo || !APP_TAG_RE.test(tag ?? '') || (relayDeployed && !domain)) {
     throw new Error('GITHUB_REPOSITORY, RELEASE_TAG (vX.Y.Z) and RELAY_DOMAIN are required');
   }
@@ -362,6 +372,7 @@ async function main() {
           manifest: JSON.parse(readFileSync('src/runtime/effort-judge/model-manifest.json', 'utf8')),
           latestTag,
           getRelease,
+          requirePublished: requireEffortJudge,
         }),
     ],
     [

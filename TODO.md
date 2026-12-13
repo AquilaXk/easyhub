@@ -1,6 +1,6 @@
 # TODO
 
-- Publish the `effort-judge-v7` release assets (`model.onnx`, `tokenizer.json`, `calibration.json` referenced by `src/runtime/effort-judge/model-manifest.json`) or gate/remove the check in `scripts/post-release-check.mjs` so `Deploy`'s `post-release-check` passes.
+- Publish the `effort-judge-v7` model release assets (`model.onnx`, `tokenizer.json`, `calibration.json` referenced by `src/runtime/effort-judge/model-manifest.json`) and set repository variable `CHECK_EFFORT_JUDGE=true` when shipping the effort-judge model.
 - Keep the push Release Gate on `main` green so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
 - Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
 - Resolve SonarCloud `new_coverage=0.0%` on the Quality Gate (upload coverage reports in `.github/workflows/sonarcloud.yml` or adjust the Quality Gate condition in SonarCloud), then enable `-Dsonar.qualitygate.wait=true` in `.github/workflows/sonarcloud.yml`.

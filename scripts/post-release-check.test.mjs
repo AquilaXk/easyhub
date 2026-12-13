@@ -280,6 +280,85 @@ test('effort-judge release must exist, be published, not be Latest, and carry th
     checkEffortJudge({ manifest, latestTag: 'v1', getRelease: () => ({ draft: false, assets: [] }) })[0],
     /lacks model\.onnx/
   );
+  assert.match(
+    checkEffortJudge({
+      manifest,
+      latestTag: 'v1',
+      getRelease: () => ({ draft: false, assets: [{ name: 'model.onnx', size: 9 }] }),
+    })[0],
+    /size 9 != manifest 5/
+  );
+});
+
+test('optional effort-judge skips with a notice only on 404, still validates an existing release, and fails on API errors', async () => {
+  const manifest = { release: 'effort-judge-v7', files: { 'model.onnx': { size: 5 } } };
+  const good = { draft: false, assets: [{ name: 'model.onnx', size: 5 }] };
+
+  const missing = checkEffortJudge({
+    manifest,
+    latestTag: 'v0.1.0',
+    getRelease: () => null,
+    requirePublished: false,
+  });
+  assert.deepEqual(missing.problems, []);
+  assert.deepEqual(missing.warnings, []);
+  assert.match(missing.skipped, /optional release effort-judge-v7 is not published.*CHECK_EFFORT_JUDGE=true/);
+
+  const skippedRun = await runSections([['effort-judge release', async () => missing]]);
+  const { text, annotations } = renderReport('v0.1.0', skippedRun);
+  assert.match(text, /^- SKIP effort-judge release\n {4}- skipped: optional release effort-judge-v7/m);
+  assert.equal(annotations.length, 1);
+  assert.match(annotations[0], /^::notice title=Post-release effort-judge release::skipped: /);
+
+  // Even with requirePublished: false, an existing release is validated strictly.
+  assert.deepEqual(
+    checkEffortJudge({ manifest, latestTag: 'v0.1.0', getRelease: () => good, requirePublished: false }),
+    []
+  );
+  assert.match(
+    checkEffortJudge({
+      manifest,
+      latestTag: 'effort-judge-v7',
+      getRelease: () => good,
+      requirePublished: false,
+    })[0],
+    /is GitHub Latest/
+  );
+  assert.match(
+    checkEffortJudge({
+      manifest,
+      latestTag: 'v0.1.0',
+      getRelease: () => ({ ...good, draft: true }),
+      requirePublished: false,
+    })[0],
+    /is a draft/
+  );
+  assert.match(
+    checkEffortJudge({
+      manifest,
+      latestTag: 'v0.1.0',
+      getRelease: () => ({ draft: false, assets: [{ name: 'model.onnx', size: 4 }] }),
+      requirePublished: false,
+    })[0],
+    /size 4 != manifest 5/
+  );
+
+  // Non-404 API errors throw and remain hard failures.
+  const apiError = await runSections([
+    [
+      'effort-judge release',
+      async () =>
+        checkEffortJudge({
+          manifest,
+          latestTag: 'v0.1.0',
+          getRelease: () => {
+            throw new Error('HTTP 502');
+          },
+          requirePublished: false,
+        }),
+    ],
+  ]);
+  assert.deepEqual(apiError, [{ name: 'effort-judge release', problems: ['check failed: HTTP 502'], warnings: [] }]);
 });
 
 test('getReleaseByTag maps only 404/not-found to null and rethrows everything else', () => {
@@ -405,4 +484,5 @@ test('release.yml publishes npm and deploys the relay only with their secrets, a
   const check = deploy.jobs['post-release-check'].steps.find((step) => step.name === 'Verify the published release end to end');
   assert.equal(check.env.CHECK_NPM, "${{ secrets.NPM_TOKEN != '' }}");
   assert.equal(check.env.CHECK_RELAY, "${{ secrets.RELAY_SSH_KEY != '' && secrets.RELAY_KNOWN_HOSTS != '' }}");
+  assert.equal(check.env.CHECK_EFFORT_JUDGE, "${{ vars.CHECK_EFFORT_JUDGE == 'true' }}");
 });

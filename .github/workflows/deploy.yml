@@ -649,7 +649,9 @@ jobs:
 
   # Last job: confirm what users will actually see once publish and the relay
   # deploy are done (Latest pointer, update feeds, npm, relay /app link). The
-  # npm and relay checks are skipped when their secrets are not set.
+  # npm and relay checks are skipped when their secrets are not set; absence of
+  # the optional effort-judge model release skips with a notice unless
+  # vars.CHECK_EFFORT_JUDGE is "true".
   # It runs whenever the release call was not cancelled, even if it failed: the
   # Android release (or the relay deploy) can turn `release` red after the
   # desktop release is already public, and that state is exactly what needs
@@ -694,6 +696,9 @@ jobs:
           # release.yml publishes npm and deploys the relay only with their secrets; the checks follow the same two conditions.
           CHECK_NPM: ${{ secrets.NPM_TOKEN != '' }}
           CHECK_RELAY: ${{ secrets.RELAY_SSH_KEY != '' && secrets.RELAY_KNOWN_HOSTS != '' }}
+          # Optional separately-published model release: 404 skips with a notice until vars.CHECK_EFFORT_JUDGE=true is set,
+          # while an existing release is always validated strictly for draft, Latest, and manifest asset integrity.
+          CHECK_EFFORT_JUDGE: ${{ vars.CHECK_EFFORT_JUDGE == 'true' }}
         run: node scripts/post-release-check.mjs
 
   # Runs beside post-release-check once the release call is done (it used to
