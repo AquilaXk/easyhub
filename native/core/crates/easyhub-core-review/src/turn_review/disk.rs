@@ -183,7 +183,18 @@ struct LaneFs<'a> {
 /// that is not there is not an error.
 fn rm_recursive(lane: &InLane<easyhub_rt::DurabilityIo>, path: &Path) -> std::io::Result<()> {
     let removed = match easyhub_statefile::symlink_metadata(lane, path) {
-        Ok(meta) if meta.file_type().is_symlink() => easyhub_statefile::remove_file(lane, path),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            #[cfg(windows)]
+            if meta.is_dir() {
+                easyhub_statefile::remove_dir(lane, path)
+            } else {
+                easyhub_statefile::remove_file(lane, path)
+            }
+            #[cfg(not(windows))]
+            {
+                easyhub_statefile::remove_file(lane, path)
+            }
+        }
         Ok(meta) if meta.is_dir() => easyhub_statefile::remove_dir_all(lane, path),
         Ok(_) => easyhub_statefile::remove_file(lane, path),
         Err(e) => Err(e),

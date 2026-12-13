@@ -226,6 +226,37 @@ fn meta_path_for(dir: &Path, tab_id: &str) -> PathBuf {
     dir.join(format!("{}.meta.json", tab_file_stem(tab_id)))
 }
 
+fn ensure_lock_path_for(dir: &Path, tab_id: &str) -> PathBuf {
+    dir.join(format!("{}.ensure.lock", tab_file_stem(tab_id)))
+}
+
+/// Acquires an exclusive advisory file lock per `(dir, tab_id)` so concurrent `Ensure` calls
+/// serialize post-exit reclaim, spec publication, and startup-attach without racing on files.
+fn acquire_ensure_lock(dir: &Path, tab_id: &str) -> io::Result<fs::File> {
+    let lock_path = ensure_lock_path_for(dir, tab_id);
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path)?;
+    let deadline = Instant::now() + WORKER_STARTUP_TIMEOUT + WORKER_CONNECT_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for detached terminal worker ensure lock"));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn socket_path_for(dir: &Path, tab_id: &str) -> PathBuf {
     dir.join(format!("{}.sock", tab_file_stem(tab_id)))
@@ -1012,6 +1043,7 @@ pub(crate) fn spawn_or_attach_detached(
 ) -> io::Result<PtyParts> {
     validate_tab_id(tab_id)?;
     ensure_owner_dir(&config.dir)?;
+    let _ensure_lock = acquire_ensure_lock(&config.dir, tab_id)?;
     if let Ok((_, _, parts)) = attach_detached_inner(config, tab_id, 0, true, None) {
         return Ok(parts);
     }
@@ -1396,13 +1428,16 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         if last_socket_check.elapsed() >= SOCKET_HEALTH_CHECK_INTERVAL {
             use std::os::unix::fs::MetadataExt;
             last_socket_check = Instant::now();
-            let sock_path = Path::new(&bound_endpoint);
-            let intact = fs::symlink_metadata(sock_path).is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_dev_ino);
-            if !intact {
-                let parent_ok = sock_path.parent().filter(|p| !p.as_os_str().is_empty()).is_none_or(|parent| ensure_owner_dir(parent).is_ok());
-                if parent_ok && let Ok((rebound, dev_ino)) = bind_socket_atomic(sock_path) {
-                    listener = rebound;
-                    socket_dev_ino = dev_ino;
+            let owns_meta = fs::read(&meta_path).ok().as_deref() == Some(meta_bytes.as_slice());
+            if owns_meta {
+                let sock_path = Path::new(&bound_endpoint);
+                let intact = fs::symlink_metadata(sock_path).is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_dev_ino);
+                if !intact {
+                    let parent_ok = sock_path.parent().filter(|p| !p.as_os_str().is_empty()).is_none_or(|parent| ensure_owner_dir(parent).is_ok());
+                    if parent_ok && let Ok((rebound, dev_ino)) = bind_socket_atomic(sock_path) {
+                        listener = rebound;
+                        socket_dev_ino = dev_ino;
+                    }
                 }
             }
         }
@@ -1441,6 +1476,9 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         }
     }
 
+    // Close the listening socket immediately before thread joins so probes on both Unix and
+    // Windows TCP observe shutdown right away instead of queuing in the kernel backlog.
+    drop(listener);
     if fs::read(&meta_path).ok().as_deref() == Some(meta_bytes.as_slice()) {
         let _ = fs::remove_file(&meta_path);
     }
@@ -1581,10 +1619,10 @@ fn handle_worker_client(
         if let Some(status) = exited {
             let payload = encode_exit(status);
             let delivered = write_frame(&mut *tx, FRAME_EXITED, &payload).is_ok();
-            shutdown_ipc(&tx);
             if delivered {
                 lock_shared(shared).stopping = true;
             }
+            shutdown_ipc(&tx);
         }
         exited
     };

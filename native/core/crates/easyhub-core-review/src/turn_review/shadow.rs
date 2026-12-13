@@ -39,6 +39,7 @@ use super::ports::GC_TIMEOUT;
 use super::ports::GitOptions;
 use super::ports::GitRun;
 use super::ports::OUTPUT_OVERFLOW;
+use super::ports::ReadFs;
 use super::ports::RestoreMode;
 use super::ports::RestoreOutcome;
 use super::ports::ReviewDisk;
@@ -58,6 +59,10 @@ type R<T> = Result<T, String>;
 const COMMAND_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const PATCH_OUTPUT_SLACK_BYTES: u64 = 64 * 1024;
 const PATCH_BATCH_FILES: usize = 32;
+// WHY: bounds pre-flight scan of directories being replaced by files during restore; exceeding fails closed.
+const MAX_REPLACE_DIR_SCAN_DEPTH: usize = 32;
+// WHY: bounds total entries visited when verifying a replaced directory contains only `absent_remove` entries.
+const MAX_REPLACE_DIR_SCAN_ENTRIES: usize = 10_000;
 // WHY: FreeHand 1 MiB ceiling avoids hashing multi-MB untracked/generated artifacts into the shadow repo.
 pub(super) const MAX_UNTRACKED_FILE_BYTES: usize = 1024 * 1024;
 // WHY: bounds per-root sticky exclusion sets against adversarial directory trees.
@@ -1646,6 +1651,11 @@ impl Root {
             return Err(SnapshotRestoreError::Conflict { conflicts });
         }
 
+        // Verify BEFORE creating any rollback commit or deleting any `absent_remove` file that
+        // every directory currently occupying a `present_restore` file path will actually be
+        // empty once `absent_remove` finishes; otherwise fail closed with zero partial mutation.
+        self.verify_present_restore_dirs_removable(&present_restore, &absent_remove).await?;
+
         let (overwritten_commit, overwritten_tree, overwritten_ref) = if mode == RestoreMode::ForceWithBackup {
             let (commit, ref_name) =
                 self.create_overwritten_commit(&current_tree, checkpoint_id).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
@@ -1715,6 +1725,43 @@ impl Root {
         }
         self.note_review_changed();
         Ok(RestoreOutcome { restored_paths, merged_paths, overwritten_commit, overwritten_tree, overwritten_ref })
+    }
+
+    /// Bounded read-only pre-flight check ensuring that any directory currently occupying a
+    /// `present_restore` target path contains no entries outside `absent_remove` (such as
+    /// excluded `> 1 MiB` files, broken symlinks, or stray empty subdirectories that `absent_remove`
+    /// will not prune). Runs before any mutation so a refusal never partially deletes unrelated files.
+    async fn verify_present_restore_dirs_removable(&self, present_restore: &[String], absent_remove: &[String]) -> Result<(), SnapshotRestoreError> {
+        let absent_keys: Arc<HashSet<String>> = Arc::new(absent_remove.iter().map(|p| fold_path_key(p, self.ignores_case)).collect());
+        let ignores_case = self.ignores_case;
+        for rel in present_restore {
+            let full = PathBuf::from(nodepath::resolve_host(&[&self.root, rel]));
+            match self.disk().lstat(&full).await {
+                Ok(Some(stat)) if stat.is_dir => {
+                    let start = full.clone();
+                    let label = rel.clone();
+                    let absent_ref = Arc::clone(&absent_keys);
+                    let result: Arc<Mutex<Option<Result<(), ReviewError>>>> = Arc::new(Mutex::new(None));
+                    let out = Arc::clone(&result);
+                    self.disk()
+                        .blocking_read(Box::new(move |fs: &dyn ReadFs| {
+                            let checked = check_dir_only_contains_absent(fs, &start, &label, &absent_ref, ignores_case);
+                            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(checked);
+                        }))
+                        .await
+                        .map_err(|e| SnapshotRestoreError::Review(ReviewError::new(format!("restore refused: could not inspect directory {rel}: {e}"))))?;
+                    let outcome = result
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or_else(|| Err(ReviewError::new(format!("restore refused: directory inspection did not complete for {rel}"))));
+                    outcome.map_err(SnapshotRestoreError::Review)?;
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(e) => return Err(SnapshotRestoreError::Review(ReviewError::new(e.to_string()))),
+            }
+        }
+        Ok(())
     }
 
     /// Restores files from a previously recorded `overwritten` rollback commit/ref in 1 click.
@@ -1926,4 +1973,35 @@ pub(super) fn pending_content(before: &ReviewContent) -> (Option<Vec<u8>>, Optio
         ReviewContent::Bytes(bytes) => (None, Some(bytes.len() as u64)),
         ReviewContent::Omitted { size, .. } => (None, Some(*size)),
     }
+}
+
+/// Bounded iterative walk verifying that every descendant of `start` (representing relative path
+/// `label`) will be removed by `absent_keys` and no stray empty subdirectories or excluded entries
+/// remain to block `rmdir`. Fails closed on any non-absent entry, empty nested subdirectory, I/O
+/// error, or scan-bound overflow.
+fn check_dir_only_contains_absent(fs: &dyn ReadFs, start: &Path, label: &str, absent_keys: &HashSet<String>, ignores_case: bool) -> Result<(), ReviewError> {
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(start.to_owned(), label.to_owned(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, cur_rel, depth)) = stack.pop() {
+        if depth > MAX_REPLACE_DIR_SCAN_DEPTH {
+            return Err(ReviewError::new(format!("restore refused: directory {label} exceeded scan depth limit")));
+        }
+        let entries = fs.list(&dir).map_err(|e| ReviewError::new(format!("restore refused: could not read directory {label}: {e}")))?;
+        if depth > 0 && entries.is_empty() {
+            return Err(ReviewError::new(format!("restore refused: directory {label} contains non-removable empty subdirectory {cur_rel}")));
+        }
+        for (name, _is_file, is_dir) in entries {
+            visited += 1;
+            if visited > MAX_REPLACE_DIR_SCAN_ENTRIES {
+                return Err(ReviewError::new(format!("restore refused: directory {label} exceeded entry scan limit")));
+            }
+            let child_rel = format!("{cur_rel}/{name}");
+            if is_dir {
+                stack.push((dir.join(&name), child_rel, depth + 1));
+            } else if !absent_keys.contains(&fold_path_key(&child_rel, ignores_case)) {
+                return Err(ReviewError::new(format!("restore refused: directory {label} is not empty (contains {child_rel})")));
+            }
+        }
+    }
+    Ok(())
 }

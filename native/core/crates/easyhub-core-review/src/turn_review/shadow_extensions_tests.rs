@@ -579,3 +579,62 @@ async fn check_restore_nested_git_rejects_absolute_and_escaping_paths() {
         assert!(err.message.contains("restore refused"), "expected refusal for {bad:?}, got {}", err.message);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_refusal_on_non_empty_dir_does_not_partially_delete_other_absent_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+    std::fs::write(ws.join("foo"), "original foo\n").unwrap();
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+    let tok = review.begin_turn(&ws_text, "s-atomic-dir", TurnOpen { checkpoint_id: "cp-atomic".into() }).await.unwrap();
+
+    // During the turn: replace file `foo` with a directory holding both a tracked file and an excluded (>1 MiB) binary,
+    // and also add an unrelated tracked file `added_other.txt` that would otherwise be removed by `absent_remove`.
+    std::fs::remove_file(ws.join("foo")).unwrap();
+    std::fs::create_dir_all(ws.join("foo/sub")).unwrap();
+    let big_bytes = vec![0xCDu8; MAX_UNTRACKED_FILE_BYTES + 64];
+    std::fs::write(ws.join("foo/large.bin"), &big_bytes).unwrap();
+    std::fs::write(ws.join("foo/sub/tracked.txt"), "inside foo\n").unwrap();
+    std::fs::write(ws.join("added_other.txt"), "must not be partially deleted\n").unwrap();
+    review.note_change(None);
+    assert!(review.complete_turn("s-atomic-dir", Some(&tok)).await);
+
+    for mode in [RestoreMode::Strict, RestoreMode::ThreeWay, RestoreMode::ForceWithBackup] {
+        let err = review.restore_turn_with_mode(&ws_text, "s-atomic-dir", "cp-atomic", &[], mode).await.unwrap_err();
+        assert!(matches!(err, SnapshotRestoreError::Review(_)), "expected Review error for {mode:?}, got {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("added_other.txt")).unwrap(),
+            "must not be partially deleted\n",
+            "refused {mode:?} restore must not partially delete unrelated absent_remove files"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("foo/sub/tracked.txt")).unwrap(),
+            "inside foo\n",
+            "refused {mode:?} restore must not partially delete tracked children before refusing"
+        );
+        assert_eq!(std::fs::read(ws.join("foo/large.bin")).unwrap(), big_bytes);
+    }
+
+    // Replace the excluded binary with a stray empty nested subdirectory: restore must still fail
+    // closed atomically without deleting `added_other.txt` or `foo/sub/tracked.txt`.
+    std::fs::remove_file(ws.join("foo/large.bin")).unwrap();
+    std::fs::create_dir_all(ws.join("foo/empty_nested")).unwrap();
+    let err = review.restore_turn_with_mode(&ws_text, "s-atomic-dir", "cp-atomic", &[], RestoreMode::Strict).await.unwrap_err();
+    assert!(matches!(err, SnapshotRestoreError::Review(_)), "expected Review error for stray empty subdir, got {err:?}");
+    assert_eq!(std::fs::read_to_string(ws.join("added_other.txt")).unwrap(), "must not be partially deleted\n");
+    assert_eq!(std::fs::read_to_string(ws.join("foo/sub/tracked.txt")).unwrap(), "inside foo\n");
+
+    // Once the stray empty nested dir is removed, only tracked descendants (`foo/sub/tracked.txt`) remain,
+    // so restore cleans them up, prunes `foo/sub` and `foo`, deletes `added_other.txt`, and restores file `foo`.
+    std::fs::remove_dir(ws.join("foo/empty_nested")).unwrap();
+    let outcome = review.restore_turn_with_mode(&ws_text, "s-atomic-dir", "cp-atomic", &[], RestoreMode::Strict).await.unwrap();
+    assert!(outcome.restored_paths.iter().any(|p| p == "foo"));
+    assert!(!ws.join("added_other.txt").exists());
+    assert!(ws.join("foo").is_file());
+    assert_eq!(std::fs::read_to_string(ws.join("foo")).unwrap(), "original foo\n");
+}

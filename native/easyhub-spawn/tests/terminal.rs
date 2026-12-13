@@ -1720,3 +1720,90 @@ async fn detached_worker_ensure_reclaims_post_exit_retained_worker_and_spawns_fr
     let _ = manager2.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_worker_concurrent_ensure_serializes_reclaim_without_spec_loss() {
+    use std::path::PathBuf;
+
+    use easyhub_protocol::ProcessHandle;
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::SpawnOptions;
+    use easyhub_spawn::manager::DetachedWorkerMode;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+    use easyhub_spawn::pty_worker::list_live_workers;
+
+    let base = std::env::temp_dir().join(format!("eh-dw-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let worker_dir = base.join("w");
+    let worktree = base.join("wt");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let script = format!(
+        "EASYHUB_DETACHED_WORKER_RETENTION_MS=5000 EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture",
+        exe.display()
+    );
+    let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+    let _cleanup = WorkerCleanupGuard { cfg: worker_cfg.clone(), base: base.clone() };
+
+    // Spawn initial worker and let its shell exit into post-exit retention.
+    let tokens0 = easyhub_rt::testing::tokens();
+    let manager0 = LocalProcessManager::new(tokens0.spawn_io, ProcessConfig::default());
+    let events0 = Arc::new(Events::default());
+    let mut cfg0 = TerminalConfig::new(Arc::clone(&events0) as Arc<dyn TerminalEvents>);
+    cfg0.detached_worker = Some(worker_cfg.clone());
+    let tabs0 = Arc::new(TerminalTabs::new(manager0.clone(), cfg0));
+    let profile = SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() };
+    let req0 = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile), cols: Some(80), rows: Some(24) };
+    tabs0.ensure(Some("term_race"), req0).await.unwrap();
+    let _ = tabs0.write("term_race", "sleep 0.12; exit 0\r");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    tabs0.detach_all();
+    let _ = manager0.shutdown().await;
+    drop(tabs0);
+    drop(manager0);
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let retained = list_live_workers(&worker_cfg);
+    assert_eq!(retained.len(), 1, "exited worker should be retained before concurrent Ensure");
+    let old_pid = retained[0].pid;
+
+    // Launch two concurrent Ensure calls for the exact same tab_id simultaneously.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let b = Arc::clone(&barrier);
+        let cfg = worker_cfg.clone();
+        handles.push(tokio::spawn(async move {
+            let tokens = easyhub_rt::testing::tokens();
+            let manager = LocalProcessManager::new(tokens.spawn_io, ProcessConfig::default());
+            let h = ProcessHandle::from("term_race");
+            let req = pty_request(&h, shell("", "sleep 5"), PtySize { cols: 80, rows: 24 });
+            let opts = SpawnOptions { detached_worker: Some(DetachedWorkerMode::Ensure(cfg)), ..SpawnOptions::default() };
+            b.wait().await;
+            let res = manager.spawn_with(req, opts).await;
+            (manager, res)
+        }));
+    }
+
+    let mut managers = Vec::new();
+    let mut results = Vec::new();
+    for jh in handles {
+        let (manager, res) = jh.await.unwrap();
+        managers.push(manager);
+        results.push(res);
+    }
+    for (idx, res) in results.iter().enumerate() {
+        assert!(res.is_ok(), "concurrent Ensure caller {idx} must succeed without spec-file race: {res:?}");
+    }
+    let live = list_live_workers(&worker_cfg);
+    assert_eq!(live.len(), 1, "exactly one live worker should exist after concurrent Ensure");
+    assert_ne!(live[0].pid, old_pid, "live worker must be a freshly spawned shell");
+
+    for manager in managers {
+        let _ = manager.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
