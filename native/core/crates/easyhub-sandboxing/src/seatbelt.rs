@@ -37,6 +37,9 @@ const SYSTEM_READ_SUBPATHS: &[&str] = &[
     "/private/tmp",
 ];
 
+// WHY: Minimal dyld/system library paths required for a zero-access worker binary to load on macOS without exposing workspace, home, `/tmp`, or `/etc`.
+const ZERO_ACCESS_SYSTEM_READ_SUBPATHS: &[&str] = &["/usr/lib", "/System/Library", "/Library/Apple", "/private/var/db/dyld"];
+
 /// Validated macOS Seatbelt profile ready to pass to `/usr/bin/sandbox-exec -p`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SeatbeltProfile {
@@ -104,6 +107,47 @@ pub fn build_workspace_only_profile(workspace_root: &Path, extra_writable_roots:
 pub fn build_read_only_profile(workspace_root: &Path, allow_network: bool) -> Result<SeatbeltProfile, SandboxError> {
     let sbpl = render_sbpl(workspace_root, &[], allow_network)?;
     Ok(SeatbeltProfile { sbpl, allow_network, writable_roots: Vec::new() })
+}
+
+/// Builds a macOS SBPL profile for `ZeroAccess` confinement: zero user/workspace FS access,
+/// zero file writes (except null sinks), zero network, and zero child-process spawning (`process-fork` denied).
+pub fn build_zero_access_profile(executable: &Path) -> Result<SeatbeltProfile, SandboxError> {
+    if is_filesystem_root(executable) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "zero-access executable path must not be filesystem root '/'".to_owned() });
+    }
+    let exe_escaped = escape_sbpl_path(executable)?;
+    let mut lines = vec![
+        "(version 1)".to_owned(),
+        "(deny default)".to_owned(),
+        "(allow process-exec)".to_owned(),
+        "(allow process-info* (target self))".to_owned(),
+        "(allow signal (target self))".to_owned(),
+        "(allow sysctl-read)".to_owned(),
+        "(allow file-map-executable)".to_owned(),
+        "(allow file-read-metadata)".to_owned(),
+        "(allow file-read* (literal \"/\"))".to_owned(),
+    ];
+    push_literal_with_macos_aliases(&mut lines, "file-read*", &exe_escaped);
+    for sys in ZERO_ACCESS_SYSTEM_READ_SUBPATHS {
+        lines.push(format!("(allow file-read* (subpath \"{sys}\"))"));
+    }
+    lines.push("(allow file-read* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/urandom\") (literal \"/dev/random\"))".to_owned());
+    lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))".to_owned());
+    lines.push("(deny network*)".to_owned());
+    Ok(SeatbeltProfile { sbpl: lines.join("\n"), allow_network: false, writable_roots: Vec::new() })
+}
+
+fn push_literal_with_macos_aliases(lines: &mut Vec<String>, operation: &str, escaped: &str) {
+    lines.push(format!("(allow {operation} (literal \"{escaped}\"))"));
+    if let Some(rest) = escaped.strip_prefix("/var/") {
+        lines.push(format!("(allow {operation} (literal \"/private/var/{rest}\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/private/var/") {
+        lines.push(format!("(allow {operation} (literal \"/var/{rest}\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/tmp/") {
+        lines.push(format!("(allow {operation} (literal \"/private/tmp/{rest}\"))"));
+    } else if let Some(rest) = escaped.strip_prefix("/private/tmp/") {
+        lines.push(format!("(allow {operation} (literal \"/tmp/{rest}\"))"));
+    }
 }
 
 fn push_subpath_with_macos_aliases(lines: &mut Vec<String>, operation: &str, escaped: &str) {

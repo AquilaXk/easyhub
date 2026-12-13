@@ -1,0 +1,46 @@
+[package]
+name = "easyhub-codemode"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Test-only binary fixture (`codemode_worker_fixture`) for real OS-sandboxed worker integration tests.
+test-support = []
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+easyhub-core-api = { workspace = true }
+easyhub-protocol = { workspace = true }
+easyhub-rt = { workspace = true }
+easyhub-sandboxing = { workspace = true }
+rquickjs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+easyhub-codemode = { path = ".", features = ["test-support"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }
+easyhub-testkit = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "test-util"] }
+
+[[bin]]
+name = "codemode_worker_fixture"
+path = "src/bin/codemode_worker_fixture.rs"
+required-features = ["test-support"]

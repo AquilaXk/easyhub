@@ -32,6 +32,7 @@ members = [
     "crates/easyhub-migrate",
     "crates/easyhub-ai",
     "crates/easyhub-sandboxing",
+    "crates/easyhub-codemode",
     "crates/easyhub-tools",
     "crates/easyhub-agent",
     "crates/easyhub-mcp",
@@ -233,6 +234,7 @@ easyhub-ledger = { path = "crates/easyhub-ledger" }
 easyhub-migrate = { path = "crates/easyhub-migrate" }
 easyhub-ai = { path = "crates/easyhub-ai" }
 easyhub-sandboxing = { path = "crates/easyhub-sandboxing" }
+easyhub-codemode = { path = "crates/easyhub-codemode" }
 easyhub-tools = { path = "crates/easyhub-tools" }
 easyhub-agent = { path = "crates/easyhub-agent" }
 easyhub-mcp = { path = "crates/easyhub-mcp" }
@@ -352,6 +354,7 @@ once_cell = "1.20.2"
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"] } # not in Codex (WP-REMOTE)
 pretty_assertions = "1.4.1"
 rand = "0.9"
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 ttf-parser = "=0.25.1"
 tiny-skia = "=0.11.4"
 rustybuzz = "=0.20.1"

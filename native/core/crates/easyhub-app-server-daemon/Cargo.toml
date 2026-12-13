@@ -47,6 +47,7 @@ easyhub-core-agents = { workspace = true }
 easyhub-core-ports = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-remote = { workspace = true }
+easyhub-codemode = { workspace = true }
 easyhub-tools = { workspace = true }
 # The code graph helper's host: the composition's one, shared by the tool, the prewarm, the worktree cleanup and the stop.
 easyhub-graph-host = { workspace = true }

@@ -29,6 +29,10 @@ pub enum SandboxPolicy {
     WorkspaceOnly { workspace_root: PathBuf, writable_roots: Vec<PathBuf>, allow_network: bool },
     /// Read-only confinement: writes denied everywhere (except null sinks).
     ReadOnly { workspace_root: PathBuf, allow_network: bool },
+    /// Zero filesystem/network access confinement for isolated compute workers (e.g. `codemode` JS VM):
+    /// only the worker executable itself and OS dynamic-loader libraries may be read; zero workspace FS,
+    /// zero writes, zero network, and zero child-process spawning.
+    ZeroAccess { executable: PathBuf },
 }
 
 /// Fail-closed error returned when a restricted sandbox policy cannot be satisfied.
@@ -76,11 +80,16 @@ impl SandboxPolicy {
         Self::ReadOnly { workspace_root: workspace_root.into(), allow_network: false }
     }
 
+    /// Constructs a `ZeroAccess` policy (FS/Net 0-permission) permitting only `executable` to load.
+    pub fn zero_access(executable: impl Into<PathBuf>) -> Self {
+        Self::ZeroAccess { executable: executable.into() }
+    }
+
     /// Whether this policy requires OS confinement.
     pub fn is_restricted(&self) -> bool {
         match self {
             Self::Unrestricted => false,
-            Self::WorkspaceOnly { .. } | Self::ReadOnly { .. } => true,
+            Self::WorkspaceOnly { .. } | Self::ReadOnly { .. } | Self::ZeroAccess { .. } => true,
         }
     }
 
@@ -90,7 +99,7 @@ impl SandboxPolicy {
     /// filesystem access, symlinks are not followed).
     pub fn resolve_in_workspace(&self, cwd: &Path, path: &Path) -> PathBuf {
         match self {
-            Self::Unrestricted | Self::WorkspaceOnly { .. } | Self::ReadOnly { .. } => normalize(&cwd.join(path)),
+            Self::Unrestricted | Self::WorkspaceOnly { .. } | Self::ReadOnly { .. } | Self::ZeroAccess { .. } => normalize(&cwd.join(path)),
         }
     }
 
@@ -117,6 +126,7 @@ impl SandboxPolicy {
                 let norm_root = validated_scope_root(workspace_root)?;
                 if resolved.starts_with(&norm_root) { Ok(resolved) } else { Err(SandboxError::PathEscapesWorkspace { path: resolved, root: norm_root }) }
             }
+            Self::ZeroAccess { .. } => Err(SandboxError::PolicyBuildFailed { reason: "zero-access sandbox forbids all filesystem paths".to_owned() }),
         }
     }
 }
@@ -229,7 +239,7 @@ impl SandboxManager {
     pub fn select_for_platform(&self, policy: &SandboxPolicy, platform: HostPlatform) -> SandboxType {
         match policy {
             SandboxPolicy::Unrestricted => SandboxType::None,
-            SandboxPolicy::WorkspaceOnly { .. } | SandboxPolicy::ReadOnly { .. } => match platform {
+            SandboxPolicy::WorkspaceOnly { .. } | SandboxPolicy::ReadOnly { .. } | SandboxPolicy::ZeroAccess { .. } => match platform {
                 HostPlatform::MacOs => SandboxType::MacOsSeatbelt,
                 HostPlatform::Linux => SandboxType::LinuxLandlockSeccomp,
                 HostPlatform::Windows => SandboxType::WindowsAppContainerJob,
@@ -288,6 +298,22 @@ impl SandboxManager {
                 }
                 HostPlatform::Other => Err(SandboxError::UnsupportedPlatform { requested: "os-native-sandbox", host: platform.as_str() }),
             },
+            SandboxPolicy::ZeroAccess { executable } => match platform {
+                HostPlatform::MacOs => {
+                    let profile = seatbelt::build_zero_access_profile(executable)?;
+                    let wrapped = seatbelt::wrap_command(command, &profile);
+                    Ok(ExecRequest { sandbox: SandboxType::MacOsSeatbelt, command: wrapped, os_policy: Some(OsSandboxPolicy::MacOsSeatbelt(profile)) })
+                }
+                HostPlatform::Linux => {
+                    let built = linux::build_zero_access_policy(executable)?;
+                    Ok(ExecRequest { sandbox: SandboxType::LinuxLandlockSeccomp, command, os_policy: Some(OsSandboxPolicy::LinuxLandlockSeccomp(built)) })
+                }
+                HostPlatform::Windows => {
+                    let built = windows::build_zero_access_policy(executable)?;
+                    Ok(ExecRequest { sandbox: SandboxType::WindowsAppContainerJob, command, os_policy: Some(OsSandboxPolicy::WindowsAppContainerJob(built)) })
+                }
+                HostPlatform::Other => Err(SandboxError::UnsupportedPlatform { requested: "os-native-sandbox", host: platform.as_str() }),
+            },
         }
     }
 
@@ -312,6 +338,12 @@ impl SandboxManager {
                 HostPlatform::MacOs => Ok(Some(OsSandboxPolicy::MacOsSeatbelt(seatbelt::build_read_only_profile(workspace_root, *allow_network)?))),
                 HostPlatform::Linux => Ok(Some(OsSandboxPolicy::LinuxLandlockSeccomp(linux::build_read_only_policy(workspace_root, *allow_network)?))),
                 HostPlatform::Windows => Ok(Some(OsSandboxPolicy::WindowsAppContainerJob(windows::build_read_only_policy(workspace_root, *allow_network)?))),
+                HostPlatform::Other => Err(SandboxError::UnsupportedPlatform { requested: "os-native-sandbox", host: platform.as_str() }),
+            },
+            SandboxPolicy::ZeroAccess { executable } => match platform {
+                HostPlatform::MacOs => Ok(Some(OsSandboxPolicy::MacOsSeatbelt(seatbelt::build_zero_access_profile(executable)?))),
+                HostPlatform::Linux => Ok(Some(OsSandboxPolicy::LinuxLandlockSeccomp(linux::build_zero_access_policy(executable)?))),
+                HostPlatform::Windows => Ok(Some(OsSandboxPolicy::WindowsAppContainerJob(windows::build_zero_access_policy(executable)?))),
                 HostPlatform::Other => Err(SandboxError::UnsupportedPlatform { requested: "os-native-sandbox", host: platform.as_str() }),
             },
         }
@@ -546,5 +578,52 @@ mod tests {
         ));
 
         assert!(matches!(manager.try_transform_for_platform(spec, &ws_policy, HostPlatform::Other), Err(SandboxError::UnsupportedPlatform { .. })));
+    }
+
+    #[test]
+    fn zero_access_policy_enforces_no_fs_no_net_no_fork_across_platforms() {
+        let manager = SandboxManager;
+        let mac_policy = SandboxPolicy::zero_access("/usr/local/bin/easyhubd");
+        assert!(mac_policy.is_restricted());
+        assert!(mac_policy.try_resolve_in_workspace(Path::new("/tmp"), Path::new("a.txt")).is_err());
+
+        let Some(OsSandboxPolicy::MacOsSeatbelt(sb)) = manager.build_os_policy(&mac_policy, HostPlatform::MacOs).expect("macos zero-access") else {
+            panic!("expected seatbelt profile");
+        };
+        assert!(!sb.allow_network);
+        assert!(sb.writable_roots.is_empty());
+        assert!(sb.sbpl.contains("(deny default)"));
+        assert!(sb.sbpl.contains("(deny network*)"));
+        assert!(!sb.sbpl.contains("(allow process-fork)"));
+        assert!(!sb.sbpl.contains("(subpath \"/tmp\")"));
+        assert!(sb.sbpl.contains("(allow file-read* (literal \"/usr/local/bin/easyhubd\"))"));
+
+        let Some(OsSandboxPolicy::LinuxLandlockSeccomp(lp)) = manager.build_os_policy(&mac_policy, HostPlatform::Linux).expect("linux zero-access") else {
+            panic!("expected linux policy");
+        };
+        assert!(!lp.allow_network);
+        assert_eq!(lp.min_landlock_abi, 4);
+        assert!(lp.no_new_privs);
+        assert!(!lp.rules.iter().any(|r| r.path == Path::new("/etc")));
+        assert!(lp.rules.iter().any(|r| r.path == Path::new("/usr/local/bin/easyhubd") && r.access == linux::LandlockAccess::ReadOnly));
+
+        let win_policy = SandboxPolicy::zero_access(r"C:\Program Files\EasyHub\easyhubd.exe");
+        let Some(OsSandboxPolicy::WindowsAppContainerJob(wp)) = manager.build_os_policy(&win_policy, HostPlatform::Windows).expect("windows zero-access")
+        else {
+            panic!("expected windows policy");
+        };
+        assert!(!wp.allow_network_capability);
+        assert!(wp.writable_roots.is_empty());
+        assert_eq!(wp.read_only_roots, vec![PathBuf::from(r"C:\Program Files\EasyHub\easyhubd.exe")]);
+        assert_eq!(wp.job_limits.active_process_limit, 1);
+        assert!(wp.job_limits.kill_on_job_close);
+        assert!(wp.job_limits.disallow_breakaway);
+        assert!(wp.profile_name.starts_with("easyhub.sandbox.za."));
+        assert!(wp.profile_name.len() <= 64);
+
+        // Root paths are rejected fail-closed on every platform.
+        assert!(manager.build_os_policy(&SandboxPolicy::zero_access("/"), HostPlatform::MacOs).is_err());
+        assert!(manager.build_os_policy(&SandboxPolicy::zero_access("/"), HostPlatform::Linux).is_err());
+        assert!(manager.build_os_policy(&SandboxPolicy::zero_access(r"C:\"), HostPlatform::Windows).is_err());
     }
 }

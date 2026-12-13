@@ -18,6 +18,7 @@ futures = { workspace = true, features = ["alloc", "async-await", "std", "execut
 easyhub-agent = { workspace = true }
 easyhub-ai = { workspace = true }
 easyhub-app-protocol = { workspace = true }
+easyhub-codemode = { workspace = true }
 easyhub-core-api = { workspace = true }
 easyhub-exthost = { workspace = true }
 easyhub-js = { workspace = true }

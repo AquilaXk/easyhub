@@ -16,15 +16,16 @@ use easyhub_mcp::skills::compact_manifest_text;
 use easyhub_services::connectors::triggers::connector_trigger;
 use serde_json::{Map, Value, json};
 
-use super::tool_exposure::{TOOL_BRIDGE_GUIDANCE, is_tool_bridge_enabled};
+use super::tool_exposure::{CODEMODE_TOOL_NAME, TOOL_BRIDGE_GUIDANCE, build_codemode_guidance, is_codemode_enabled, is_tool_bridge_enabled};
 
 /// `SKILL_TRIGGER_LISTING_MAX`.
 const TRIGGER_LISTING_MAX: usize = 100;
 
-// The native deferred-pool manifest and the static bridge guidance occupy the same slot: one
-// replaces the other when the exposure changes.
-static DEFERRED_TOOLS_BLOCK: LazyLock<JsRegex> =
-    LazyLock::new(|| JsRegex::new_static(r"(\n\n---\n*)?<(available-deferred-tools|tool-bridge)>[\s\S]*?</(?:available-deferred-tools|tool-bridge)>\s*", "gi"));
+// The native deferred-pool manifest, static bridge guidance, and opt-in codemode declarations
+// occupy the same slot: rebuilding replaces prior blocks cleanly without duplication.
+static DEFERRED_TOOLS_BLOCK: LazyLock<JsRegex> = LazyLock::new(|| {
+    JsRegex::new_static(r"(\n\n---\n*)?<(available-deferred-tools|tool-bridge|codemode)>[\s\S]*?</(?:available-deferred-tools|tool-bridge|codemode)>\s*", "gi")
+});
 static MCP_INSTRUCTIONS_BLOCK: LazyLock<JsRegex> =
     LazyLock::new(|| JsRegex::new_static(r"(\n\n---\n*)?<mcp-instructions>[\s\S]*?</mcp-instructions>\s*", "gi"));
 static TRAILING_RULE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\n\n---\n*$", ""));
@@ -32,10 +33,11 @@ static ACCOUNT_SENTENCE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_stati
 static SKILLS_BLOCK: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"<available_skills>([\s\S]*?)</available_skills>", "g"));
 static SKILL_ROUTE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^- [^:\r\n]+:\s+\S[^\r\n]* \[tools: ([^\]\r\n]+)\]$", "gm"));
 static ROUTE_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^[A-Za-z0-9_]+$", ""));
-static BLOCK_PROBES: LazyLock<[JsRegex; 3]> = LazyLock::new(|| {
+static BLOCK_PROBES: LazyLock<[JsRegex; 4]> = LazyLock::new(|| {
     [
         JsRegex::new_static(r"<available-deferred-tools>[\s\S]*?</available-deferred-tools>", "i"),
         JsRegex::new_static(r"<tool-bridge>[\s\S]*?</tool-bridge>", "i"),
+        JsRegex::new_static(r"<codemode>[\s\S]*?</codemode>", "i"),
         JsRegex::new_static(r"<mcp-instructions>[\s\S]*?</mcp-instructions>", "i"),
     ]
 });
@@ -302,6 +304,24 @@ fn compose_manifest(session: &Value, pool: &[String]) -> String {
     }
     if bridge {
         parts.push(TOOL_BRIDGE_GUIDANCE.to_owned());
+    }
+    if is_codemode_enabled(session) {
+        let has_codemode = session
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(CODEMODE_TOOL_NAME)));
+        if has_codemode {
+            let mut catalog = session.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+            if let Some(deferred) = session.get("deferredToolCatalog").and_then(Value::as_array) {
+                for entry in deferred {
+                    let name = entry.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if !name.is_empty() && !catalog.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(name)) {
+                        catalog.push(entry.clone());
+                    }
+                }
+            }
+            parts.push(build_codemode_guidance(&catalog, easyhub_codemode::DEFAULT_MAX_DTS_BYTES));
+        }
     }
     parts.join("\n\n")
 }

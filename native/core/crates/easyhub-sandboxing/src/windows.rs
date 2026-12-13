@@ -80,6 +80,10 @@ fn is_windows_root(path: &Path) -> bool {
 // WHY: Keep scoped Windows AppContainer profile names well under Win32's 64-character limit (`19 + 32 = 51`).
 const APPCONTAINER_WORKSPACE_PREFIX: &str = "easyhub.sandbox.ws.";
 const APPCONTAINER_READONLY_PREFIX: &str = "easyhub.sandbox.ro.";
+const APPCONTAINER_ZERO_ACCESS_PREFIX: &str = "easyhub.sandbox.za.";
+
+// WHY: Zero-access worker runs a single sandboxed VM process with tight memory ceiling (512 MiB).
+pub const ZERO_ACCESS_JOB_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Derives a deterministic, case-folded, separator-normalized 128-bit profile name per root set
 /// so distinct workspaces get distinct AppContainer SIDs and never share NTFS DACL grants.
@@ -159,5 +163,28 @@ pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Res
         read_only_roots,
         writable_roots: Vec::new(),
         job_limits: WindowsJobLimits::default(),
+    })
+}
+
+/// Builds a Windows AppContainer + Job Object policy for `ZeroAccess` confinement:
+/// zero workspace access, zero writable roots, zero network capability, and `active_process_limit = 1`.
+pub fn build_zero_access_policy(executable: &Path) -> Result<WindowsSandboxPolicy, SandboxError> {
+    let exe = validate_windows_path(executable)?;
+    if is_windows_root(&exe) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "zero-access Windows executable path must not be a drive or filesystem root".to_owned() });
+    }
+    let read_only_roots = vec![exe];
+    let profile_name = scoped_profile_name(APPCONTAINER_ZERO_ACCESS_PREFIX, &read_only_roots);
+    Ok(WindowsSandboxPolicy {
+        profile_name,
+        allow_network_capability: false,
+        read_only_roots,
+        writable_roots: Vec::new(),
+        job_limits: WindowsJobLimits {
+            kill_on_job_close: true,
+            disallow_breakaway: true,
+            active_process_limit: 1,
+            memory_limit_bytes: ZERO_ACCESS_JOB_MEMORY_LIMIT_BYTES,
+        },
     })
 }

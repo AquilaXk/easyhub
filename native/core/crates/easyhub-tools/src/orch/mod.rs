@@ -4,6 +4,7 @@
 pub mod acceptance;
 pub mod agent;
 pub mod bridge;
+pub mod codemode;
 pub mod dag;
 pub mod explore;
 pub mod office;

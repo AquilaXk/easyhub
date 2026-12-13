@@ -155,6 +155,15 @@ The Markdown lexer and block/inline rules of `native/core/crates/easyhub-markdow
 are a Rust translation of marked 14.1.4. Full license text:
 `LICENSES/marked-MIT.txt`.
 
+### rquickjs 0.15.0 / QuickJS-NG — MIT
+
+<https://github.com/DelSkayn/rquickjs>, <https://github.com/quickjs-ng/quickjs>
+
+The `rquickjs` crate and bundled QuickJS-NG engine are compiled into `easyhub-codemode`
+(`native/core/crates/easyhub-codemode/`) to execute sandboxed JavaScript tool
+orchestration scripts inside the zero-FS/zero-network worker process. Both `rquickjs`
+and QuickJS-NG are licensed under the MIT License (`LICENSES/MIT.txt`).
+
 ### webrtc and rtc 0.21.1 — Copyright (c) 2021 WebRTC.rs
 
 <https://github.com/webrtc-rs/webrtc>, <https://github.com/webrtc-rs/rtc>

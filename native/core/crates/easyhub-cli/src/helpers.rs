@@ -37,6 +37,10 @@ pub enum Helper {
     /// serves document calls until the pool says bye.
     #[command(name = "ext-worker", hide = true)]
     ExtWorker,
+    /// Sandboxed JS tool-orchestration worker (`easyhub-codemode`): runs QuickJS-NG inside a zero-FS/zero-net OS sandbox
+    /// and communicates over framed stdio until the host says bye or closes stdin.
+    #[command(name = "codemode-worker", hide = true)]
+    CodemodeWorker,
     /// The code graph helper the core's `GraphHost` starts: it owns the graph cache under `cache_dir` and answers the core's
     /// frames on its standard pipes, writing nothing else there, until the core drains it or closes its input.
     #[command(name = "graph-worker", hide = true)]
@@ -105,6 +109,7 @@ pub fn run(helper: Helper) -> ExitCode {
             }
             easyhub_exthost_worker::main_entry::ext_worker_main_with(&[web_methods])
         }
+        Helper::CodemodeWorker => easyhub_codemode::worker::serve_stdio(),
         Helper::SkillRun { args } => {
             // A script that is not shipped runs on the install's script interpreter.
             let runtime = match easyhub_app_server_daemon::js_runtime::resolve_current() {

@@ -68,6 +68,7 @@ easyhub-core-config = { workspace = true }
 easyhub-services = { workspace = true }
 easyhub-exthost = { workspace = true }
 easyhub-exthost-worker = { workspace = true }
+easyhub-codemode = { workspace = true }
 # The command words `easyhubd exec` shares with the terminal program that hands its execs here (the usage, the tool modes).
 easyhub-launch = { workspace = true }
 # The code graph helper (`graph-worker`, src/helpers.rs) serves the code_graph engine.

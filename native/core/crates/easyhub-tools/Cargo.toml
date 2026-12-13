@@ -16,6 +16,7 @@ test-support = []
 [dependencies]
 easyhub-ai = { workspace = true }
 easyhub-sandboxing = { workspace = true }
+easyhub-codemode = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-jssyntax = { workspace = true }
 easyhub-browser-policy = { workspace = true }

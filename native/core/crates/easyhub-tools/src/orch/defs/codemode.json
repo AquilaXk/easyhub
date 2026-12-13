@@ -1,0 +1,38 @@
+{
+  "name": "codemode",
+  "title": "codemode",
+  "description": "Execute a short JavaScript program inside a zero-FS/zero-network sandboxed VM to orchestrate multiple tool calls in one round. Exposed tools are async functions on `tools.<id>(args)` (see `ALL_TOOLS`). Emit final output with `text()`, `image()` (base64 only), `exit()`, or `return`, and keep intermediate JSON state with `store(k, v)` / `load(k)`. Nested tool calls enforce normal permissions, approvals, and hooks but stay out of model history.",
+  "annotations": {
+    "title": "codemode",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "openWorldHint": true,
+    "agentHidden": true
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 262144,
+        "description": "Async JavaScript body to execute inside the sandboxed VM."
+      },
+      "store": {
+        "type": "object",
+        "description": "Optional initial JSON key-value store readable via `load(key)`."
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 50,
+        "maximum": 300000,
+        "description": "Optional wall-clock timeout override in milliseconds."
+      }
+    },
+    "required": [
+      "code"
+    ],
+    "additionalProperties": false
+  }
+}

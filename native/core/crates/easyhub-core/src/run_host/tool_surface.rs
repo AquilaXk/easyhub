@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 
 use super::deferred_manifest::{apply_initial_manifest, listed_deferred_tool_names};
 use super::tool_exposure::{
-    LoadToolDef, TOOL_EXPOSURE_BRIDGE, TOOL_EXPOSURE_NATIVE, bridge_surface_outdated, deferred_provider_mode, is_bridge_tool_definition,
-    is_tool_bridge_enabled, native_provider_family, session_tool_exposure, tool_exposure_mode_for_provider,
+    CODEMODE_TOOL_NAME, LoadToolDef, TOOL_EXPOSURE_BRIDGE, TOOL_EXPOSURE_NATIVE, bridge_surface_outdated, deferred_provider_mode, is_bridge_tool_definition,
+    is_codemode_enabled, is_tool_bridge_enabled, native_provider_family, session_tool_exposure, tool_exposure_mode_for_provider,
 };
 
 /// Canonical route order: locator, path, content, symbol, read, edit, execute.
@@ -295,10 +295,14 @@ pub(super) fn readonly_selectable(tool: &Value) -> bool {
 
 /// Whether a bridge session's roster may name `tool`: only what its own policy lets it run.
 pub(super) fn roster_permits(session: &Value, tool: &Value) -> bool {
+    let name = tool_name(tool);
+    if name == CODEMODE_TOOL_NAME && !is_codemode_enabled(session) {
+        return false;
+    }
     if !is_tool_bridge_enabled(session) {
         return true;
     }
-    if !permitted_by_session_policy(session, &tool_name(tool)) {
+    if !permitted_by_session_policy(session, &name) {
         return false;
     }
     !(bridge_readonly_session(session) && !readonly_selectable(tool))
@@ -615,6 +619,10 @@ impl ToolSurface<'_> {
         // Tools a workflow switch opened stay loadable, never eager, until the prompt is rebuilt.
         let opened = clean_list(session, "workflowOpenedTools");
         names.retain(|n| !opened.contains(n));
+        // Opt-in `codemode` becomes eagerly exposed only when `session.codemodeEnabled == true`.
+        if is_codemode_enabled(session) && available.contains(CODEMODE_TOOL_NAME) && !names.iter().any(|n| n == CODEMODE_TOOL_NAME) {
+            names.push(CODEMODE_TOOL_NAME.to_owned());
+        }
         names
     }
 
@@ -1416,5 +1424,56 @@ mod tests {
             surface.apply(&mut session, "lead", &[], &ApplyOptions::default());
             assert!(names(&session).contains(&"web_search".to_owned()), "{provider}: back at a later boundary");
         }
+    }
+
+    #[test]
+    fn codemode_stays_absent_by_default_and_activates_with_ts_manifest_when_opted_in() {
+        let schema = json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] });
+        let tool = |name: &str| json!({ "name": name, "description": format!("{name} tool"), "inputSchema": schema });
+        let host = Host(vec![tool("load_tool"), tool("call_tool")]);
+        let surface = ToolSurface { host: &host, clock: &Fixed };
+        let catalog = vec![tool("read"), tool("grep"), tool("codemode"), tool("load_tool")];
+
+        let all_system_text = |session: &Value| -> String {
+            session["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Default (codemodeEnabled absent): codemode is not eagerly installed and not listed in roster or manifest.
+        let mut default_session = json!({
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "toolSpec": "full",
+            "tools": catalog.clone(),
+            "messages": [{ "role": "system", "content": "Base system prompt" }],
+        });
+        surface.apply(&mut default_session, "lead", &[], &ApplyOptions::default());
+        let default_names: Vec<String> = tools_of(&default_session).iter().map(tool_name).collect();
+        assert!(!default_names.contains(&"codemode".to_owned()));
+        assert!(!surface.pool_tool_names(&default_session).contains(&"codemode".to_owned()));
+        assert!(!all_system_text(&default_session).contains("<codemode>"));
+
+        // Opt-in (codemodeEnabled: true): codemode is eagerly installed and `<codemode>` TS declarations appear in BP2.
+        let mut opted_in = json!({
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "toolSpec": "full",
+            "codemodeEnabled": true,
+            "tools": catalog,
+            "messages": [{ "role": "system", "content": "Base system prompt" }],
+        });
+        surface.apply(&mut opted_in, "lead", &[], &ApplyOptions::default());
+        let opted_names: Vec<String> = tools_of(&opted_in).iter().map(tool_name).collect();
+        assert!(opted_names.contains(&"codemode".to_owned()));
+        let opted_sys = all_system_text(&opted_in);
+        assert!(opted_sys.contains("<codemode>"), "expected <codemode> guidance in system prompt: {opted_sys}");
+        assert!(opted_sys.contains("readonly read:"));
+        assert!(!opted_sys.contains("readonly codemode:"));
     }
 }

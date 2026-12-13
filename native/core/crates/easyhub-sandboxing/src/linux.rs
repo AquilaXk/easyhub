@@ -37,6 +37,8 @@ pub const SECCOMP_DENIED_SYSCALLS: &[&str] = &[
 ];
 
 const LINUX_SYSTEM_READ_PATHS: &[&str] = &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev/urandom", "/proc/self"];
+// WHY: Minimal shared-library and dynamic-linker read paths for a zero-access worker binary on Linux.
+const LINUX_ZERO_ACCESS_READ_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/dev/urandom", "/proc/self"];
 // WHY: Allow writes to null sinks in both WorkspaceOnly and ReadOnly modes so standard shell redirections (`>/dev/null`) keep working.
 const LINUX_NULL_SINK_PATHS: &[&str] = &["/dev/null", "/dev/zero"];
 
@@ -140,4 +142,22 @@ pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Res
         rules,
         denied_syscalls: SECCOMP_DENIED_SYSCALLS.to_vec(),
     })
+}
+
+/// Builds a Linux Landlock + seccomp policy for `ZeroAccess` confinement: zero workspace/user FS
+/// access, zero writable paths (except null sinks), and zero network (`min_landlock_abi = 4`).
+pub fn build_zero_access_policy(executable: &Path) -> Result<LinuxSandboxPolicy, SandboxError> {
+    let exe = validate_linux_path(executable)?;
+    if is_linux_root(&exe) {
+        return Err(SandboxError::InvalidWorkspaceRoot { reason: "zero-access Landlock executable path must not be '/'".to_owned() });
+    }
+    let mut rules = Vec::with_capacity(LINUX_ZERO_ACCESS_READ_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1);
+    for sys in LINUX_ZERO_ACCESS_READ_PATHS {
+        rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnly });
+    }
+    for sink in LINUX_NULL_SINK_PATHS {
+        rules.push(LandlockRule { path: PathBuf::from(sink), access: LandlockAccess::ReadWrite });
+    }
+    rules.push(LandlockRule { path: exe, access: LandlockAccess::ReadOnly });
+    Ok(LinuxSandboxPolicy { min_landlock_abi: 4, no_new_privs: true, allow_network: false, rules, denied_syscalls: SECCOMP_DENIED_SYSCALLS.to_vec() })
 }

@@ -13,6 +13,7 @@ use super::bridge::CallTool;
 use super::bridge::CatalogView;
 use super::bridge::LoadTool;
 use super::bridge::ToolDispatcher;
+use super::codemode::CodemodeTool;
 use super::explore::ExploreRunner;
 use super::explore::ExploreTool;
 use super::office::OfficeTool;
@@ -71,13 +72,15 @@ pub struct Services {
     pub command_policy: Arc<dyn CommandPolicy>,
     /// `None` where the OS has no computer-use backend.
     pub computer: Option<Arc<dyn ComputerSessions>>,
+    /// Opt-in sandboxed JS orchestration runner; `None` keeps `codemode` disabled (zero default regression).
+    pub codemode: Option<Arc<dyn easyhub_codemode::CodemodeRunner>>,
 }
 
 /// All tools, in the order the catalog lists them.
 pub fn tools(s: Services) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = vec![
         Arc::new(LoadTool::new(s.catalog.clone())),
-        Arc::new(CallTool::new(s.catalog, s.dispatcher)),
+        Arc::new(CallTool::new(s.catalog.clone(), s.dispatcher.clone())),
         Arc::new(SkillTool::new(s.skills)),
         Arc::new(SessionTool::new(s.sessions.clone(), s.facts.clone())),
         Arc::new(AgentTool::new(s.agents, s.sessions, s.facts.clone())),
@@ -98,6 +101,9 @@ pub fn tools(s: Services) -> Vec<Arc<dyn Tool>> {
     ];
     if let Some(sessions) = s.computer {
         all.push(Arc::new(ComputerTool::new(sessions)));
+    }
+    if let Some(runner) = s.codemode {
+        all.push(Arc::new(CodemodeTool::new(s.catalog, s.dispatcher, runner)));
     }
     all
 }

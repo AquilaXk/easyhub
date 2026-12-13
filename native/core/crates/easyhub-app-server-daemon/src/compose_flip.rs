@@ -2845,6 +2845,12 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         )),
         command_policy: Arc::new(easyhub_tools::desktop::terminal::ExecPolicyGate::node()),
         computer: computer_pool.clone().map(|pool| pool as Arc<dyn easyhub_core_api::domain::computer::ComputerSessions>),
+        codemode: (std::env::var("EASYHUB_CODEMODE").as_deref() == Ok("1")).then(|| {
+            Arc::new(easyhub_codemode::SandboxedProcessRunner::new(easyhub_codemode::WorkerBinary {
+                program: b.js_runtime.core_program.clone(),
+                args: vec!["codemode-worker".to_owned()],
+            })) as Arc<dyn easyhub_codemode::CodemodeRunner>
+        }),
     });
     if easyhub_mcp::skill_catalog::skills_disabled_by_env() {
         tool_pool.retain(|tool| tool.spec().name != "Skill");

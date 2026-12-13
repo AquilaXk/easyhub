@@ -3,6 +3,7 @@ use serde_json::Value;
 pub const TOOL_EXPOSURE_BRIDGE: &str = "bridge-v1";
 pub const TOOL_EXPOSURE_NATIVE: &str = "native";
 pub const TOOL_SURFACE_MIGRATION_INTENT: &str = "tool_surface_bridge_migration";
+pub const CODEMODE_TOOL_NAME: &str = "codemode";
 
 /// Static and byte-stable; it follows the deferred roster, never replaces it. A prompt holding
 /// any other bridge guidance is migrated once.
@@ -81,6 +82,45 @@ pub fn tool_exposure_mode_for_provider(provider: &str, route: Option<&Value>) ->
 /// `isToolBridgeEnabled`.
 pub fn is_tool_bridge_enabled(session: &Value) -> bool {
     session.get("toolExposureMode").and_then(Value::as_str) == Some(TOOL_EXPOSURE_BRIDGE)
+}
+
+/// Opt-in gate for the sandboxed `codemode` JS orchestration tool. Default is `false` so existing
+/// sessions keep byte-identical surfaces and prompt prefixes.
+pub fn is_codemode_enabled(session: &Value) -> bool {
+    session.get("codemodeEnabled").and_then(Value::as_bool) == Some(true)
+}
+
+/// Builds the `<codemode>` TypeScript declaration summary block describing tools callable from
+/// `codemode` (`tools.<id>(args)`), excluding `codemode` itself and bridge meta-tools.
+pub fn build_codemode_guidance(catalog: &[Value], max_bytes: usize) -> String {
+    let mut raw_tools: Vec<(&str, &str, Value)> = Vec::new();
+    for entry in catalog {
+        let name = entry.get("name").and_then(Value::as_str).map(easyhub_js::js_trim).unwrap_or_default();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME)
+            || matches!(name.to_ascii_lowercase().as_str(), "load_tool" | "call_tool" | "tool_search")
+        {
+            continue;
+        }
+        let description = entry.get("description").and_then(Value::as_str).unwrap_or_default();
+        let input_schema =
+            entry.get("inputSchema").filter(|s| s.is_object()).cloned().unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
+        raw_tools.push((name, description, input_schema));
+    }
+    let names: Vec<&str> = raw_tools.iter().map(|(n, _, _)| *n).collect();
+    let ids = easyhub_codemode::assign_tool_ids(&names);
+    let descriptors: Vec<easyhub_codemode::ToolDescriptor> = raw_tools
+        .into_iter()
+        .zip(ids)
+        .map(|((name, description, input_schema), id)| easyhub_codemode::ToolDescriptor {
+            id,
+            name: name.to_owned(),
+            description: description.to_owned(),
+            input_schema,
+        })
+        .collect();
+    let dts = easyhub_codemode::render_typescript_declarations(&descriptors, max_bytes);
+    format!("<codemode>\nUse `codemode` to batch multiple tool calls in one sandboxed JS turn:\n```ts\n{dts}```\n</codemode>")
 }
 
 /// `sessionToolExposure`: the exposure a session's persisted surface was built with, or `None`
@@ -163,5 +203,32 @@ mod tests {
         assert!(!tool_exposure_migration_needed(&session, None, &load));
         session["tools"][0]["inputSchema"] = json!({ "properties": {}, "type": "object" });
         assert!(tool_exposure_migration_needed(&session, None, &load));
+    }
+
+    #[test]
+    fn codemode_exposure_is_opt_in_and_generates_ts_declaration_summary() {
+        assert!(!is_codemode_enabled(&json!({})));
+        assert!(!is_codemode_enabled(&json!({ "codemodeEnabled": false })));
+        assert!(is_codemode_enabled(&json!({ "codemodeEnabled": true })));
+
+        let catalog = vec![
+            json!({
+                "name": "read",
+                "description": "Read a workspace file",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }),
+            json!({ "name": "codemode", "description": "Self" }),
+            json!({ "name": "call_tool", "description": "Bridge" }),
+        ];
+        let guidance = build_codemode_guidance(&catalog, easyhub_codemode::DEFAULT_MAX_DTS_BYTES);
+        assert!(guidance.starts_with("<codemode>"));
+        assert!(guidance.ends_with("</codemode>"));
+        assert!(guidance.contains("readonly read: (args: { path: string }) => Promise<unknown>;"));
+        assert!(!guidance.contains("readonly codemode:"));
+        assert!(!guidance.contains("readonly call_tool:"));
     }
 }

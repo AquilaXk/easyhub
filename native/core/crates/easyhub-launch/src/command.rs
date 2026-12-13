@@ -38,8 +38,18 @@ pub const HELP_TEXT: &str = include_str!("help.txt");
 pub const REACT_REMOVED: &str = "easyhub: --react was removed; run `easyhub` for the canonical TUI.\n";
 
 /// The subcommands of the helper processes a core starts as its own program (`easyhub_cli::helpers::Helper`).
-pub const HELPER_SUBCOMMANDS: [&str; 9] =
-    ["embedding-host", "effort-judge-host", "ext-worker", "graph-worker", "search-worker", "office-com-host", "acp-mcp-bridge", "acp-browser", "skill-run"];
+pub const HELPER_SUBCOMMANDS: [&str; 10] = [
+    "embedding-host",
+    "effort-judge-host",
+    "ext-worker",
+    "codemode-worker",
+    "graph-worker",
+    "search-worker",
+    "office-com-host",
+    "acp-mcp-bridge",
+    "acp-browser",
+    "skill-run",
+];
 
 /// Resource-oriented daemon control subcommands forwarded directly from `easyhub` to `easyhubd`.
 pub const CONTROL_SUBCOMMANDS: [&str; 3] = ["agent", "thread", "usage"];
