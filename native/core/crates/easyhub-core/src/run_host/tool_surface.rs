@@ -1470,50 +1470,6 @@ mod tests {
         assert!(!surface.pool_tool_names(&default_session).contains(&"codemode".to_owned()));
         assert!(!all_system_text(&default_session).contains("<codemode>"));
 
-        // Explicit `codemodeEnabled: false` must strip `codemode` from tools and deferredToolCatalog even if passed in `extra`.
-        let mut explicit_off = json!({
-            "provider": "gemini",
-            "model": "gemini-2.5-pro",
-            "toolSpec": "full",
-            "codemodeEnabled": false,
-            "tools": catalog.clone(),
-            "messages": [{ "role": "system", "content": "Base system prompt" }],
-        });
-        surface.apply(&mut explicit_off, "lead", &[tool("codemode")], &ApplyOptions::default());
-        assert!(!tools_of(&explicit_off).iter().map(tool_name).any(|n| n == "codemode"));
-        assert!(!explicit_off["deferredToolCatalog"].as_array().expect("catalog").iter().map(tool_name).any(|n| n == "codemode"));
-        assert!(!surface.pool_tool_names(&explicit_off).contains(&"codemode".to_owned()));
-        assert!(!all_system_text(&explicit_off).contains("<codemode>"));
-
-        // Read-only or agent-owned sessions must strip `codemode` even when `codemodeEnabled: true`.
-        for blocked_session in [
-            json!({
-                "provider": "anthropic",
-                "model": "claude-sonnet-4-6",
-                "toolSpec": "readonly",
-                "codemodeEnabled": true,
-                "tools": catalog.clone(),
-                "messages": [{ "role": "system", "content": "Base system prompt" }],
-            }),
-            json!({
-                "provider": "anthropic",
-                "model": "claude-sonnet-4-6",
-                "toolSpec": "full",
-                "scope": "agent:worker",
-                "codemodeEnabled": true,
-                "tools": catalog.clone(),
-                "messages": [{ "role": "system", "content": "Base system prompt" }],
-            }),
-        ] {
-            let mut s = blocked_session;
-            let mode = if s["toolSpec"] == "readonly" { "readonly" } else { "lead" };
-            surface.apply(&mut s, mode, &[tool("codemode")], &ApplyOptions::default());
-            assert!(!tools_of(&s).iter().map(tool_name).any(|n| n == "codemode"));
-            assert!(!s["deferredToolCatalog"].as_array().expect("catalog").iter().map(tool_name).any(|n| n == "codemode"));
-            assert!(!surface.pool_tool_names(&s).contains(&"codemode".to_owned()));
-            assert!(!all_system_text(&s).contains("<codemode>"));
-        }
-
         // Opt-in (codemodeEnabled: true): codemode is eagerly installed and `<codemode>` TS declarations appear in BP2.
         let mut opted_in = json!({
             "provider": "anthropic",
@@ -1546,5 +1502,121 @@ mod tests {
         assert!(restricted_sys.contains("<codemode>"), "expected <codemode> guidance: {restricted_sys}");
         assert!(restricted_sys.contains("readonly read:"));
         assert!(!restricted_sys.contains("readonly shell:"), "disallowed shell must not appear in <codemode>: {restricted_sys}");
+    }
+
+    #[test]
+    fn codemode_surface_blocks_disabled_readonly_and_agent_sessions() {
+        let schema = json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] });
+        let tool = |name: &str| json!({ "name": name, "description": format!("{name} tool"), "inputSchema": schema });
+        let host = Host(vec![tool("load_tool"), tool("call_tool")]);
+        let surface = ToolSurface { host: &host, clock: &Fixed };
+        let catalog = vec![tool("read"), tool("grep"), tool("codemode"), tool("load_tool")];
+
+        let all_system_text = |session: &Value| -> String {
+            session["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Explicit `codemodeEnabled: false`, read-only specs/modes, and agent-owned sessions must
+        // strip `codemode` from `tools`, `deferredToolCatalog`, `pool_tool_names`, and `<codemode>`
+        // even when passed in `extra` and even when `EASYHUB_CODEMODE=1` is set in the environment.
+        for (mode, blocked_session) in [
+            (
+                "lead",
+                json!({
+                    "provider": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "toolSpec": "full",
+                    "codemodeEnabled": false,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+            (
+                "lead",
+                json!({
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "toolSpec": "full",
+                    "codemodeEnabled": false,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+            (
+                "readonly",
+                json!({
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "toolSpec": "readonly",
+                    "codemodeEnabled": true,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+            (
+                "lead",
+                json!({
+                    "provider": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "toolSpec": ["tools:readonly"],
+                    "codemodeEnabled": true,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+            (
+                "lead",
+                json!({
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "toolSpec": "full",
+                    "toolMode": "readonly",
+                    "codemodeEnabled": true,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+            (
+                "lead",
+                json!({
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-6",
+                    "toolSpec": "full",
+                    "scope": "agent:worker",
+                    "codemodeEnabled": true,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+            (
+                "lead",
+                json!({
+                    "provider": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "toolSpec": "full",
+                    "owner": "agent",
+                    "codemodeEnabled": true,
+                    "tools": catalog.clone(),
+                    "messages": [{ "role": "system", "content": "Base system prompt" }],
+                }),
+            ),
+        ] {
+            let mut s = blocked_session;
+            surface.apply(&mut s, mode, &[tool("codemode")], &ApplyOptions::default());
+            assert!(!tools_of(&s).iter().map(tool_name).any(|n| n == "codemode"), "active tools leaked codemode for {s}");
+            assert!(
+                !s["deferredToolCatalog"].as_array().expect("catalog").iter().map(tool_name).any(|n| n == "codemode"),
+                "deferredToolCatalog leaked codemode for {s}"
+            );
+            assert!(!surface.pool_tool_names(&s).contains(&"codemode".to_owned()), "pool_tool_names leaked codemode for {s}");
+            assert!(!all_system_text(&s).contains("<codemode>"), "system prompt leaked <codemode> for {s}");
+        }
     }
 }

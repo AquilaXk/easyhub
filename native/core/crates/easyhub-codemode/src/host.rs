@@ -652,6 +652,7 @@ mod tests {
                     && lp.no_child_processes
                     && lp.min_landlock_abi == 4
                     && lp.rules.iter().any(|r| r.path == std::path::Path::new("/usr/lib") && r.access == LinuxLandlockAccess::ReadOnlyNoExec)
+                    && lp.rules.iter().any(|r| r.path == std::path::Path::new("/lib64/ld-linux-x86-64.so.2") && r.access == LinuxLandlockAccess::ReadOnly)
         ));
 
         let win_runner = SandboxedProcessRunner::new(WorkerBinary {

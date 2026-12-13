@@ -37,8 +37,11 @@ pub const SECCOMP_DENIED_SYSCALLS: &[&str] = &[
 ];
 
 const LINUX_SYSTEM_READ_PATHS: &[&str] = &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev/urandom", "/proc/self"];
-// WHY: Minimal shared-library and dynamic-linker read paths for a zero-access worker binary on Linux (without exposing `/etc` as a directory).
+// WHY: Minimal shared-library and runtime metadata read paths for a zero-access worker binary on Linux (without exposing `/etc` as a directory or granting `FS_EXECUTE` on library trees).
 const LINUX_ZERO_ACCESS_READ_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache", "/dev/urandom", "/proc/self"];
+// COUPLING: Must match `OPTIONAL_SYSTEM_READ_PATHS` in `easyhub-spawn/src/sandbox/linux.rs`; kernel `binfmt_elf::open_exec(PT_INTERP)` requires `LANDLOCK_ACCESS_FS_EXECUTE` on the ELF dynamic linker inode alone when starting dynamically linked binaries.
+pub const LINUX_ZERO_ACCESS_INTERPRETER_PATHS: &[&str] =
+    &["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"];
 // WHY: Allow writes to null sinks in both WorkspaceOnly and ReadOnly modes so standard shell redirections (`>/dev/null`) keep working.
 const LINUX_NULL_SINK_PATHS: &[&str] = &["/dev/null", "/dev/zero"];
 
@@ -152,17 +155,23 @@ pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Res
 
 /// Builds a Linux Landlock + seccomp policy for `ZeroAccess` confinement: zero workspace/user FS
 /// access, zero writable paths (except null sinks), zero network (`min_landlock_abi = 4`),
-/// `no_child_processes = true`, and `FS_EXECUTE` granted exclusively to `executable`.
+/// `no_child_processes = true`, and `FS_EXECUTE` scoped strictly to `executable` plus the single
+/// ELF `PT_INTERP` dynamic linker file needed by `binfmt_elf::open_exec`.
 pub fn build_zero_access_policy(executable: &Path) -> Result<LinuxSandboxPolicy, SandboxError> {
     let exe = validate_linux_path(executable)?;
     if is_linux_root(&exe) {
         return Err(SandboxError::InvalidWorkspaceRoot { reason: "zero-access Landlock executable path must not be '/'".to_owned() });
     }
-    let mut rules = Vec::with_capacity(LINUX_ZERO_ACCESS_READ_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1);
+    let mut rules = Vec::with_capacity(LINUX_ZERO_ACCESS_READ_PATHS.len() + LINUX_ZERO_ACCESS_INTERPRETER_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1);
     for sys in LINUX_ZERO_ACCESS_READ_PATHS {
-        // Shared library and runtime metadata paths need read access only—never `FS_EXECUTE`—so
-        // helper binaries under `/usr/lib` or loaders under `/lib64` cannot be `execve`'d.
+        // Shared library trees and runtime metadata paths need read access only—never `FS_EXECUTE`—
+        // so helper binaries under `/usr/lib` or `/lib` cannot be `execve`'d.
         rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnlyNoExec });
+    }
+    for interp in LINUX_ZERO_ACCESS_INTERPRETER_PATHS {
+        // Dynamically linked ELF binaries invoke `open_exec(PT_INTERP)` inside `execve`, which
+        // checks `LANDLOCK_ACCESS_FS_EXECUTE` on the dynamic linker inode itself.
+        rules.push(LandlockRule { path: PathBuf::from(interp), access: LandlockAccess::ReadOnly });
     }
     for sink in LINUX_NULL_SINK_PATHS {
         rules.push(LandlockRule { path: PathBuf::from(sink), access: LandlockAccess::ReadWrite });

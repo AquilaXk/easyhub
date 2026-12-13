@@ -232,7 +232,7 @@ impl SessionSurface {
         if self.agent_owned && AGENT_DENIED_TOOLS.contains(&name) {
             return Some(refused("lead-only", format!("Error: control-plane tool \"{name}\" is Lead-only and not available to agent workers.")));
         }
-        if name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME) || schema.eq_ignore_ascii_case(CODEMODE_TOOL_NAME) {
+        if easyhub_js::js_trim(name).eq_ignore_ascii_case(CODEMODE_TOOL_NAME) || easyhub_js::js_trim(schema).eq_ignore_ascii_case(CODEMODE_TOOL_NAME) {
             if !self.codemode_enabled {
                 return Some(refused("codemode-disabled", format!("Error: tool \"{name}\" is not enabled for this session.")));
             }
@@ -562,6 +562,7 @@ mod tests {
         assert!(!disabled.active_tools.iter().any(|n| n == "codemode"));
         assert!(!disabled.catalog_tools.iter().any(|n| n == "codemode"));
         assert_eq!(text(disabled.refusal("codemode", None)), "Error: tool \"codemode\" is not enabled for this session.");
+        assert_eq!(text(disabled.refusal(" codemode ", None)), "Error: tool \" codemode \" is not enabled for this session.");
 
         let agent = SessionSurface::from_header(
             &header(serde_json::json!({

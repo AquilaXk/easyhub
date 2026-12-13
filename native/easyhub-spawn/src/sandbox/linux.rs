@@ -110,9 +110,24 @@ const PR_SET_SECCOMP: libc::c_int = 22;
 #[cfg(target_os = "linux")]
 const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
-// WHY: System read-only paths whose presence varies by distro/architecture (e.g. `/lib64` and `/usr/lib64` are absent on Debian/Ubuntu, `/etc/ld.so.cache` is absent on musl/Alpine).
-const OPTIONAL_SYSTEM_READ_PATHS: &[&str] =
-    &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc", "/etc/ld.so.cache", "/dev/urandom", "/proc/self"];
+// WHY: System read-only paths and ELF PT_INTERP dynamic linkers whose presence varies by distro/architecture/libc (e.g. `/lib64` and `/usr/lib64` are absent on some distros, `/etc/ld.so.cache` is absent on musl/Alpine, and only the host arch/libc loader exists).
+const OPTIONAL_SYSTEM_READ_PATHS: &[&str] = &[
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/etc",
+    "/etc/ld.so.cache",
+    "/dev/urandom",
+    "/proc/self",
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/ld-linux-aarch64.so.1",
+    "/lib/ld-musl-x86_64.so.1",
+    "/lib/ld-musl-aarch64.so.1",
+];
 
 /// Classic BPF instruction (`struct sock_filter` from `linux/filter.h`).
 #[repr(C)]
@@ -580,7 +595,7 @@ impl PreparedLinuxSandbox {
     }
 
     pub(crate) fn clone_for_exec(&self) -> io::Result<PreExecLinuxSandbox> {
-        let ruleset_fd = self.ruleset_fd.as_ref().map(|fd| fd.try_clone()).transpose()?;
+        let ruleset_fd = self.ruleset_fd.as_ref().map(std::os::fd::OwnedFd::try_clone).transpose()?;
         Ok(PreExecLinuxSandbox { ruleset_fd, proc_self_access: self.proc_self_access, bpf: self.bpf.clone() })
     }
 }
@@ -941,6 +956,10 @@ mod tests {
         assert!(is_optional_system_read_path(Path::new("/usr/lib")));
         assert!(is_optional_system_read_path(Path::new("/usr/lib64")));
         assert!(is_optional_system_read_path(Path::new("/etc/ld.so.cache")));
+        assert!(is_optional_system_read_path(Path::new("/lib64/ld-linux-x86-64.so.2")));
+        assert!(is_optional_system_read_path(Path::new("/lib/ld-linux-aarch64.so.1")));
+        assert!(is_optional_system_read_path(Path::new("/lib/ld-musl-x86_64.so.1")));
+        assert!(is_optional_system_read_path(Path::new("/lib/ld-musl-aarch64.so.1")));
         assert!(is_optional_system_read_path(Path::new("/sbin")));
         assert!(is_optional_system_read_path(Path::new("/usr")));
         assert!(!is_optional_system_read_path(Path::new("/workspace/project")));

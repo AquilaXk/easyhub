@@ -42,6 +42,7 @@ const GENERIC_EXECUTE_BIT: u32 = 0x2000_0000;
 const GENERIC_ALL_BIT: u32 = 0x1000_0000;
 const ACE_FLAG_OBJECT_INHERIT: u8 = 0x01;
 const ACE_FLAG_CONTAINER_INHERIT: u8 = 0x02;
+const ACE_FLAG_NO_PROPAGATE_INHERIT: u8 = 0x04;
 const ACE_FLAG_INHERIT_ONLY: u8 = 0x08;
 const ACE_FLAG_DIR_INHERIT: u8 = ACE_FLAG_OBJECT_INHERIT | ACE_FLAG_CONTAINER_INHERIT;
 const WIN32_NO_INHERITANCE: u32 = 0;
@@ -82,46 +83,77 @@ pub(crate) struct AceEvalEntry {
     pub kind: AceKind,
     pub flags: u8,
     pub mask: u32,
-    pub matches_target: bool,
+    pub matches_allow: bool,
+    pub matches_deny: bool,
+}
+
+/// Zero-allocation streaming evaluator over an NTFS DACL's ACEs in canonical order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DaclGrantEvaluator {
+    is_dir: bool,
+    remaining_self: u32,
+    remaining_inherit: u32,
+}
+
+impl DaclGrantEvaluator {
+    pub(crate) const fn new(required_mask: u32, is_dir: bool) -> Self {
+        Self { is_dir, remaining_self: required_mask, remaining_inherit: if is_dir { required_mask } else { 0 } }
+    }
+
+    /// Processes one ACE. Returns `Some(true)` once all required rights are granted, `Some(false)`
+    /// on a matching deny of any still-needed right, or `None` to keep scanning.
+    pub(crate) fn step(&mut self, entry: AceEvalEntry) -> Option<bool> {
+        if self.remaining_self == 0 && self.remaining_inherit == 0 {
+            return Some(true);
+        }
+        let applies_to_self = (entry.flags & ACE_FLAG_INHERIT_ONLY) == 0;
+        let applies_to_all_children =
+            self.is_dir && (entry.flags & ACE_FLAG_DIR_INHERIT) == ACE_FLAG_DIR_INHERIT && (entry.flags & ACE_FLAG_NO_PROPAGATE_INHERIT) == 0;
+        let applies_to_any_child = self.is_dir && (entry.flags & ACE_FLAG_DIR_INHERIT) != 0;
+        let expanded = expand_generic_file_rights(entry.mask);
+        match entry.kind {
+            AceKind::Deny => {
+                if entry.matches_deny
+                    && ((applies_to_self && (expanded & self.remaining_self) != 0) || (applies_to_any_child && (expanded & self.remaining_inherit) != 0))
+                {
+                    return Some(false);
+                }
+            }
+            AceKind::Allow => {
+                if !entry.matches_allow {
+                    return None;
+                }
+                if applies_to_self {
+                    self.remaining_self &= !expanded;
+                }
+                if applies_to_all_children {
+                    self.remaining_inherit &= !expanded;
+                }
+                if self.remaining_self == 0 && self.remaining_inherit == 0 {
+                    return Some(true);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) const fn finish(self) -> bool {
+        self.remaining_self == 0 && self.remaining_inherit == 0
+    }
 }
 
 /// Evaluates an NTFS DACL's ACEs in canonical order to determine whether `required_mask` is
 /// already granted (without a preceding matching deny ACE) for the object itself and—when
-/// `is_dir` is true—for inherited child containers and objects.
+/// `is_dir` is true—for recursively inherited child containers and objects.
+#[cfg(test)]
 pub(crate) fn dacl_already_grants(entries: &[AceEvalEntry], required_mask: u32, is_dir: bool) -> bool {
-    if required_mask == 0 {
-        return true;
-    }
-    let mut remaining_self = required_mask;
-    let mut remaining_inherit = if is_dir { required_mask } else { 0 };
-    for entry in entries {
-        if !entry.matches_target {
-            continue;
-        }
-        let applies_to_self = (entry.flags & ACE_FLAG_INHERIT_ONLY) == 0;
-        let applies_to_all_children = is_dir && (entry.flags & ACE_FLAG_DIR_INHERIT) == ACE_FLAG_DIR_INHERIT;
-        let applies_to_any_child = is_dir && (entry.flags & ACE_FLAG_DIR_INHERIT) != 0;
-        let expanded = expand_generic_file_rights(entry.mask);
-        match entry.kind {
-            AceKind::Deny => {
-                if (applies_to_self && (expanded & remaining_self) != 0) || (applies_to_any_child && (expanded & remaining_inherit) != 0) {
-                    return false;
-                }
-            }
-            AceKind::Allow => {
-                if applies_to_self {
-                    remaining_self &= !expanded;
-                }
-                if applies_to_all_children {
-                    remaining_inherit &= !expanded;
-                }
-                if remaining_self == 0 && remaining_inherit == 0 {
-                    return true;
-                }
-            }
+    let mut eval = DaclGrantEvaluator::new(required_mask, is_dir);
+    for &entry in entries {
+        if let Some(decision) = eval.step(entry) {
+            return decision;
         }
     }
-    remaining_self == 0 && remaining_inherit == 0
+    eval.finish()
 }
 
 /// Resolved Win32 Job Object limit flags and numeric ceilings for `Containment::create`.
@@ -254,12 +286,13 @@ mod imp {
     use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
     use windows_sys::Win32::Security::WinBuiltinAnyPackageSid;
     use windows_sys::Win32::Security::WinCapabilityInternetClientSid;
+    use windows_sys::Win32::Security::WinWorldSid;
 
     use super::AceEvalEntry;
     use super::AceKind;
+    use super::DaclGrantEvaluator;
     use super::NTFS_READ_EXECUTE_MASK;
     use super::NTFS_READ_WRITE_EXECUTE_DELETE_MASK;
-    use super::dacl_already_grants;
     use super::ntfs_inheritance_flags;
     use super::validate_windows_policy;
 
@@ -447,7 +480,20 @@ mod imp {
         Ok(owned)
     }
 
-    fn dacl_grants_access(dacl: *const ACL, appcontainer_sid: PSID, all_app_packages_sid: PSID, required_mask: u32, is_dir: bool) -> bool {
+    fn dacl_grants_access(
+        dacl: *const ACL,
+        appcontainer_sid: PSID,
+        all_app_packages_sid: PSID,
+        world_sid: PSID,
+        writable: bool,
+        required_mask: u32,
+        is_dir: bool,
+    ) -> bool {
+        // WHY: `ACCESS_*_ACE` has a 4-byte `SidStart` placeholder while every valid Win32 SID header is at least 8 bytes.
+        const MIN_SID_BYTES: usize = 8;
+        let min_allowed_size = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + MIN_SID_BYTES;
+        let min_denied_size = std::mem::size_of::<ACCESS_DENIED_ACE>() - std::mem::size_of::<u32>() + MIN_SID_BYTES;
+
         let mut info = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
         // SAFETY: `dacl` is a valid non-null ACL returned by `GetNamedSecurityInfoW`; `&mut info` matches `ACL_SIZE_INFORMATION`.
         let ok = unsafe {
@@ -456,7 +502,7 @@ mod imp {
         if ok == 0 {
             return false;
         }
-        let mut entries = Vec::with_capacity(info.AceCount as usize);
+        let mut eval = DaclGrantEvaluator::new(required_mask, is_dir);
         for index in 0..info.AceCount {
             let mut ace_ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: `index < info.AceCount` and `dacl` is a valid ACL; `&mut ace_ptr` receives a pointer inside `dacl`.
@@ -467,20 +513,20 @@ mod imp {
             let header = unsafe { *(ace_ptr.cast::<ACE_HEADER>()) };
             let (kind, mask, sid_ptr) = match header.AceType {
                 ACCESS_ALLOWED_ACE_TYPE => {
-                    if usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                    if usize::from(header.AceSize) < min_allowed_size {
                         continue;
                     }
-                    // SAFETY: `header.AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize >= size_of::<ACCESS_ALLOWED_ACE>()`.
+                    // SAFETY: `header.AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize >= min_allowed_size`.
                     let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
                     let mask = unsafe { (*ace).Mask };
                     let sid = unsafe { std::ptr::addr_of!((*ace).SidStart) }.cast_mut().cast::<c_void>();
                     (AceKind::Allow, mask, sid)
                 }
                 ACCESS_DENIED_ACE_TYPE => {
-                    if usize::from(header.AceSize) < std::mem::size_of::<ACCESS_DENIED_ACE>() {
-                        continue;
+                    if usize::from(header.AceSize) < min_denied_size {
+                        return false;
                     }
-                    // SAFETY: `header.AceType == ACCESS_DENIED_ACE_TYPE` and `AceSize >= size_of::<ACCESS_DENIED_ACE>()`.
+                    // SAFETY: `header.AceType == ACCESS_DENIED_ACE_TYPE` and `AceSize >= min_denied_size`.
                     let ace = ace_ptr.cast::<ACCESS_DENIED_ACE>();
                     let mask = unsafe { (*ace).Mask };
                     let sid = unsafe { std::ptr::addr_of!((*ace).SidStart) }.cast_mut().cast::<c_void>();
@@ -488,17 +534,27 @@ mod imp {
                 }
                 _ => continue,
             };
-            // SAFETY: `sid_ptr` points to the ACE's embedded SID; `appcontainer_sid` and optional `all_app_packages_sid` are validated SIDs.
-            let matches_target = unsafe {
-                IsValidSid(sid_ptr) != 0
-                    && (EqualSid(sid_ptr, appcontainer_sid) != 0 || (!all_app_packages_sid.is_null() && EqualSid(sid_ptr, all_app_packages_sid) != 0))
+            // SAFETY: `sid_ptr` points to the ACE's embedded SID; all comparison SIDs are validated when non-null.
+            let (matches_allow, matches_deny) = unsafe {
+                if IsValidSid(sid_ptr) == 0 {
+                    (false, kind == AceKind::Deny)
+                } else {
+                    let is_ac = EqualSid(sid_ptr, appcontainer_sid) != 0;
+                    let is_shared = (!all_app_packages_sid.is_null() && EqualSid(sid_ptr, all_app_packages_sid) != 0)
+                        || (!world_sid.is_null() && EqualSid(sid_ptr, world_sid) != 0);
+                    // A DENY for AppContainer, `ALL APPLICATION PACKAGES`, or `Everyone` blocks the
+                    // AppContainer even on writable roots; shared ALLOW only satisfies read-only roots.
+                    (if writable { is_ac } else { is_ac || is_shared }, is_ac || is_shared)
+                }
             };
-            entries.push(AceEvalEntry { kind, flags: header.AceFlags, mask, matches_target });
+            if let Some(decision) = eval.step(AceEvalEntry { kind, flags: header.AceFlags, mask, matches_allow, matches_deny }) {
+                return decision;
+            }
         }
-        dacl_already_grants(&entries, required_mask, is_dir)
+        eval.finish()
     }
 
-    fn grant_ntfs_dacl_access(path: &Path, sid: PSID, all_app_packages_sid: PSID, writable: bool) -> io::Result<()> {
+    fn grant_ntfs_dacl_access(path: &Path, sid: PSID, all_app_packages_sid: PSID, world_sid: PSID, writable: bool) -> io::Result<()> {
         let meta = std::fs::metadata(path).map_err(|e| io::Error::new(e.kind(), format!("failed to inspect Windows sandbox path {}: {e}", path.display())))?;
         let is_dir = meta.is_dir();
 
@@ -534,10 +590,9 @@ mod imp {
 
         let required_mask = if writable { NTFS_READ_WRITE_EXECUTE_DELETE_MASK } else { NTFS_READ_EXECUTE_MASK };
         // Skip DACL mutation when the existing ACL already grants the required access (for read-only
-        // paths such as `C:\Program Files\EasyHub\easyhubd.exe`, `ALL APPLICATION PACKAGES` already
-        // carries RX and standard users lack `WRITE_DAC`).
-        let shared_sid = if writable { std::ptr::null_mut() } else { all_app_packages_sid };
-        if dacl_grants_access(old_dacl, sid, shared_sid, required_mask, is_dir) {
+        // paths such as `C:\Program Files\EasyHub\easyhubd.exe`, `ALL APPLICATION PACKAGES` or
+        // `Everyone` already carries RX and standard users lack `WRITE_DAC`).
+        if dacl_grants_access(old_dacl, sid, all_app_packages_sid, world_sid, writable, required_mask, is_dir) {
             return Ok(());
         }
 
@@ -604,11 +659,17 @@ mod imp {
             let all_app_packages_sid: PSID =
                 if all_app_packages_ok != 0 { all_app_packages_storage.as_mut_ptr().cast::<c_void>() } else { std::ptr::null_mut() };
 
+            let mut world_storage = [0u32; MAX_SID_WORDS];
+            let mut world_bytes = std::mem::size_of_val(&world_storage) as u32;
+            // SAFETY: `world_storage` is 68-byte (`SECURITY_MAX_SID_SIZE`) `u32`-aligned storage.
+            let world_ok = unsafe { CreateWellKnownSid(WinWorldSid, std::ptr::null_mut(), world_storage.as_mut_ptr().cast::<c_void>(), &mut world_bytes) };
+            let world_sid: PSID = if world_ok != 0 { world_storage.as_mut_ptr().cast::<c_void>() } else { std::ptr::null_mut() };
+
             for root in &policy.read_only_roots {
-                grant_ntfs_dacl_access(root, appcontainer_sid.0, all_app_packages_sid, false)?;
+                grant_ntfs_dacl_access(root, appcontainer_sid.0, all_app_packages_sid, world_sid, false)?;
             }
             for root in &policy.writable_roots {
-                grant_ntfs_dacl_access(root, appcontainer_sid.0, all_app_packages_sid, true)?;
+                grant_ntfs_dacl_access(root, appcontainer_sid.0, all_app_packages_sid, world_sid, true)?;
             }
 
             let (cap_sid_storage, cap_attr, cap_ptr, cap_count) = if policy.allow_network_capability {
@@ -752,54 +813,53 @@ mod tests {
 
     #[test]
     fn dacl_evaluation_handles_program_files_rx_generic_rights_inherit_only_and_denies() {
+        let ace = |kind, flags, mask, matches| AceEvalEntry { kind, flags, mask, matches_allow: matches, matches_deny: matches };
+
         // File in `C:\Program Files\...` with inherited `ALL APPLICATION PACKAGES` RX ACE skips DACL mutation.
-        let program_files_file = [AceEvalEntry {
-            kind: AceKind::Allow,
-            flags: 0x10, // INHERITED_ACE
-            mask: NTFS_READ_EXECUTE_MASK,
-            matches_target: true,
-        }];
+        let program_files_file = [ace(AceKind::Allow, 0x10 /* INHERITED_ACE */, NTFS_READ_EXECUTE_MASK, true)];
         assert!(dacl_already_grants(&program_files_file, NTFS_READ_EXECUTE_MASK, false));
         // Generic `GENERIC_READ | GENERIC_EXECUTE` also satisfies NTFS_READ_EXECUTE_MASK.
-        let generic_rx = [AceEvalEntry { kind: AceKind::Allow, flags: 0, mask: GENERIC_READ_BIT | GENERIC_EXECUTE_BIT, matches_target: true }];
+        let generic_rx = [ace(AceKind::Allow, 0, GENERIC_READ_BIT | GENERIC_EXECUTE_BIT, true)];
         assert!(dacl_already_grants(&generic_rx, NTFS_READ_EXECUTE_MASK, false));
 
         // Inherit-only ACE does NOT apply to a file itself -> must not skip DACL grant.
-        let inherit_only =
-            [AceEvalEntry { kind: AceKind::Allow, flags: ACE_FLAG_INHERIT_ONLY | ACE_FLAG_DIR_INHERIT, mask: NTFS_READ_EXECUTE_MASK, matches_target: true }];
+        let inherit_only = [ace(AceKind::Allow, ACE_FLAG_INHERIT_ONLY | ACE_FLAG_DIR_INHERIT, NTFS_READ_EXECUTE_MASK, true)];
         assert!(!dacl_already_grants(&inherit_only, NTFS_READ_EXECUTE_MASK, false));
 
         // Preceding DENY ACE blocks even if a subsequent ALLOW ACE exists.
-        let denied_then_allowed = [
-            AceEvalEntry { kind: AceKind::Deny, flags: 0, mask: FILE_GENERIC_EXECUTE_MASK, matches_target: true },
-            AceEvalEntry { kind: AceKind::Allow, flags: 0, mask: FILE_ALL_ACCESS_MASK, matches_target: true },
-        ];
+        let denied_then_allowed = [ace(AceKind::Deny, 0, FILE_GENERIC_EXECUTE_MASK, true), ace(AceKind::Allow, 0, FILE_ALL_ACCESS_MASK, true)];
         assert!(!dacl_already_grants(&denied_then_allowed, NTFS_READ_EXECUTE_MASK, false));
 
+        // Shared-SID DENY (`ALL APPLICATION PACKAGES` / `Everyone`) on a writable root blocks even when
+        // `appcontainer_sid` has a later ALLOW ACE (`matches_allow: false, matches_deny: true`).
+        let writable_shared_deny = [
+            AceEvalEntry { kind: AceKind::Deny, flags: ACE_FLAG_DIR_INHERIT, mask: FILE_GENERIC_WRITE_MASK, matches_allow: false, matches_deny: true },
+            AceEvalEntry { kind: AceKind::Allow, flags: ACE_FLAG_DIR_INHERIT, mask: GENERIC_ALL_BIT, matches_allow: true, matches_deny: true },
+        ];
+        assert!(!dacl_already_grants(&writable_shared_deny, NTFS_READ_WRITE_EXECUTE_DELETE_MASK, true));
+
         // Non-matching SIDs do not satisfy the grant.
-        let other_sid = [AceEvalEntry { kind: AceKind::Allow, flags: 0, mask: FILE_ALL_ACCESS_MASK, matches_target: false }];
+        let other_sid = [ace(AceKind::Allow, 0, FILE_ALL_ACCESS_MASK, false)];
         assert!(!dacl_already_grants(&other_sid, NTFS_READ_EXECUTE_MASK, false));
 
-        // Directories require BOTH self and child-inheritance coverage.
-        let dir_self_only = [AceEvalEntry { kind: AceKind::Allow, flags: 0, mask: NTFS_READ_EXECUTE_MASK, matches_target: true }];
+        // Directories require BOTH self and recursive child-inheritance coverage (NO_PROPAGATE_INHERIT does not suffice).
+        let dir_self_only = [ace(AceKind::Allow, 0, NTFS_READ_EXECUTE_MASK, true)];
         assert!(!dacl_already_grants(&dir_self_only, NTFS_READ_EXECUTE_MASK, true));
-        let dir_full_inherit = [AceEvalEntry { kind: AceKind::Allow, flags: ACE_FLAG_DIR_INHERIT, mask: NTFS_READ_EXECUTE_MASK, matches_target: true }];
+        let dir_no_propagate = [ace(AceKind::Allow, ACE_FLAG_DIR_INHERIT | ACE_FLAG_NO_PROPAGATE_INHERIT, NTFS_READ_EXECUTE_MASK, true)];
+        assert!(!dacl_already_grants(&dir_no_propagate, NTFS_READ_EXECUTE_MASK, true));
+        let dir_full_inherit = [ace(AceKind::Allow, ACE_FLAG_DIR_INHERIT, NTFS_READ_EXECUTE_MASK, true)];
         assert!(dacl_already_grants(&dir_full_inherit, NTFS_READ_EXECUTE_MASK, true));
         // Partial child deny on directory fails closed.
         let dir_partial_child_deny = [
-            AceEvalEntry { kind: AceKind::Deny, flags: ACE_FLAG_OBJECT_INHERIT, mask: FILE_GENERIC_READ_MASK, matches_target: true },
-            AceEvalEntry { kind: AceKind::Allow, flags: ACE_FLAG_DIR_INHERIT, mask: NTFS_READ_EXECUTE_MASK, matches_target: true },
+            ace(AceKind::Deny, ACE_FLAG_OBJECT_INHERIT, FILE_GENERIC_READ_MASK, true),
+            ace(AceKind::Allow, ACE_FLAG_DIR_INHERIT, NTFS_READ_EXECUTE_MASK, true),
         ];
         assert!(!dacl_already_grants(&dir_partial_child_deny, NTFS_READ_EXECUTE_MASK, true));
 
         // Writable root requires full RWXD mask (GENERIC_ALL satisfies it; GENERIC_READ | GENERIC_WRITE alone does not).
-        assert!(dacl_already_grants(
-            &[AceEvalEntry { kind: AceKind::Allow, flags: ACE_FLAG_DIR_INHERIT, mask: GENERIC_ALL_BIT, matches_target: true }],
-            NTFS_READ_WRITE_EXECUTE_DELETE_MASK,
-            true,
-        ));
+        assert!(dacl_already_grants(&[ace(AceKind::Allow, ACE_FLAG_DIR_INHERIT, GENERIC_ALL_BIT, true)], NTFS_READ_WRITE_EXECUTE_DELETE_MASK, true));
         assert!(!dacl_already_grants(
-            &[AceEvalEntry { kind: AceKind::Allow, flags: ACE_FLAG_DIR_INHERIT, mask: GENERIC_READ_BIT | GENERIC_WRITE_BIT, matches_target: true }],
+            &[ace(AceKind::Allow, ACE_FLAG_DIR_INHERIT, GENERIC_READ_BIT | GENERIC_WRITE_BIT, true)],
             NTFS_READ_WRITE_EXECUTE_DELETE_MASK,
             true,
         ));

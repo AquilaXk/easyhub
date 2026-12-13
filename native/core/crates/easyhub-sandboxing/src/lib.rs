@@ -613,10 +613,16 @@ mod tests {
         assert!(lp.rules.iter().any(|r| r.path == Path::new("/etc/ld.so.cache") && r.access == linux::LandlockAccess::ReadOnlyNoExec));
         assert!(lp.rules.iter().any(|r| r.path == Path::new("/proc/self") && r.access == linux::LandlockAccess::ReadOnlyNoExec));
         assert!(lp.rules.iter().any(|r| r.path == Path::new("/usr/local/bin/easyhubd") && r.access == linux::LandlockAccess::ReadOnly));
+        for interp in linux::LINUX_ZERO_ACCESS_INTERPRETER_PATHS {
+            assert!(
+                lp.rules.iter().any(|r| r.path == Path::new(interp) && r.access == linux::LandlockAccess::ReadOnly),
+                "dynamic linker {interp} must receive FS_EXECUTE so binfmt_elf::open_exec succeeds"
+            );
+        }
         assert_eq!(
             lp.rules.iter().filter(|r| r.access == linux::LandlockAccess::ReadOnly).count(),
-            1,
-            "only the worker executable itself may receive FS_EXECUTE under ZeroAccess"
+            1 + linux::LINUX_ZERO_ACCESS_INTERPRETER_PATHS.len(),
+            "only the worker executable and standard ELF PT_INTERP dynamic linkers may receive FS_EXECUTE under ZeroAccess"
         );
 
         let win_policy = SandboxPolicy::zero_access(r"C:\Program Files\EasyHub\easyhubd.exe");
