@@ -186,9 +186,7 @@ fn now_ms() -> u64 {
 fn generate_auth_token() -> io::Result<String> {
     use rand::TryRngCore;
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut raw)
-        .map_err(|err| io::Error::other(format!("failed to generate terminal worker auth token: {err}")))?;
+    rand::rngs::OsRng.try_fill_bytes(&mut raw).map_err(|err| io::Error::other(format!("failed to generate terminal worker auth token: {err}")))?;
     let mut hex = String::with_capacity(AUTH_TOKEN_HEX_LEN);
     for b in raw {
         use std::fmt::Write as _;

@@ -84,8 +84,7 @@ static CONTEXT_OVERFLOW_WORDING: LazyLock<RegexSet> = LazyLock::new(|| {
 /// Rate-limit and throttling refusals that must never be misclassified as context overflow even if a
 /// gateway mentions token/window wording alongside rate limits.
 static NON_OVERFLOW_WORDING: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([r"(?i)\b(?:rate[_ -]?limit(?:ed)?|too many requests|tokens? per minute|requests? per minute|throttl(?:ed|ing))\b"])
-        .expect("static patterns")
+    RegexSet::new([r"(?i)\b(?:rate[_ -]?limit(?:ed)?|too many requests|tokens? per minute|requests? per minute|throttl(?:ed|ing))\b"]).expect("static patterns")
 });
 
 /// Byte or media size refusals (`REQUEST_SIZE_PATTERNS`): the body itself is
