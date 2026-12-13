@@ -19,7 +19,9 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use super::plan::{CacheStrategy, Gap, LEAD_MS, Plan, PlanInput, Prices, TurnKind, entry_lapsed, plan_cache_warm, warm_delay_ms, warm_rewrote};
+use super::plan::{
+    CacheStrategy, Gap, LEAD_MS, Plan, PlanInput, Prices, TurnKind, WarmPhase, entry_lapsed, plan_cache_warm_for_phase, warm_delay_ms, warm_rewrote,
+};
 use super::stores::{GapStore, Touch, TouchStore};
 use super::stream::{WarmFailure, WarmUsage};
 use crate::accounts::ACCOUNT_PROVIDERS;
@@ -175,6 +177,7 @@ pub struct ChainState {
     pub account_id: String,
     pub latency_ms: Option<f64>,
     pub refresh_at: f64,
+    pub phase: WarmPhase,
 }
 
 struct ChainInner {
@@ -184,6 +187,8 @@ struct ChainInner {
     account_id: String,
     latency_ms: Option<f64>,
     refresh_at: f64,
+    phase: WarmPhase,
+    wait_origin_at: f64,
     timer: Option<Box<dyn TimerHandle>>,
     controller: Option<CancellationToken>,
 }
@@ -207,6 +212,8 @@ struct Suspended {
     prompt_tokens: f64,
     account_id: String,
     latency_ms: Option<f64>,
+    phase: WarmPhase,
+    wait_origin_at: f64,
 }
 
 /// A running turn of a session, as the warmer holds it.
@@ -327,6 +334,8 @@ impl Warmer {
                 prompt_tokens: c.prompt_tokens,
                 account_id: c.account_id.clone(),
                 latency_ms: c.latency_ms,
+                phase: c.phase,
+                wait_origin_at: c.wait_origin_at,
             }
         };
         let latency = from.latency_ms;
@@ -381,6 +390,7 @@ impl Warmer {
             account_id: c.account_id.clone(),
             latency_ms: c.latency_ms,
             refresh_at: c.refresh_at,
+            phase: c.phase,
         })
     }
 
@@ -422,6 +432,8 @@ impl Warmer {
                 prompt_tokens: c.prompt_tokens,
                 account_id: c.account_id.clone(),
                 latency_ms: c.latency_ms,
+                phase: WarmPhase::Idle,
+                wait_origin_at: 0.0,
             });
             drop(c);
             self.stop_chain(session_id, &chain, "turn entered", true);
@@ -433,12 +445,20 @@ impl Warmer {
     /// it. When it sent no request and the cache entry has not expired, the chain it stopped comes
     /// back with its original touch and schedule.
     pub fn end_turn(self: &Arc<Self>, session_id: &str, turn: &Arc<Turn>) {
-        {
+        let in_flight_chain = {
             let mut state = self.state();
             if !state.turns.get(session_id).is_some_and(|held| Arc::ptr_eq(held, turn)) {
                 return;
             }
             state.turns.remove(session_id);
+            state.chains.get(session_id).cloned()
+        };
+        // If an in-flight wait chain was still armed when the turn closed (e.g. cancelled mid-tool),
+        // transition it back to idle warming instead of leaving it stuck in `InFlightWait`.
+        if let Some(chain) = in_flight_chain
+            && chain.inner().phase == WarmPhase::InFlightWait
+        {
+            chain.inner().phase = WarmPhase::Idle;
         }
         let Some(chain) = turn.suspended.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         if self.state().chains.contains_key(session_id) {
@@ -523,6 +543,8 @@ impl Warmer {
                 account_id: from.account_id,
                 latency_ms: None,
                 refresh_at: 0.0,
+                phase: from.phase,
+                wait_origin_at: from.wait_origin_at,
                 timer: None,
                 controller: None,
             }),
@@ -553,6 +575,16 @@ impl Warmer {
     /// an ineligible request, one without a send time, or a response that does not prove the tier
     /// it wrote or the prompt size — and the durable touch is dropped.
     pub fn arm(self: &Arc<Self>, session_id: &str, request: Option<Arc<dyn WarmRequest>>, response: &ArmResponse) {
+        self.arm_with_phase(session_id, request, response, WarmPhase::Idle);
+    }
+
+    /// Arms an in-flight wait warm chain (`WarmPhase::InFlightWait`) when a model turn pauses for
+    /// tool execution, user approval, or subagents with a fixed prompt prefix.
+    pub fn arm_in_flight_wait(self: &Arc<Self>, session_id: &str, request: Option<Arc<dyn WarmRequest>>, response: &ArmResponse) {
+        self.arm_with_phase(session_id, request, response, WarmPhase::InFlightWait);
+    }
+
+    fn arm_with_phase(self: &Arc<Self>, session_id: &str, request: Option<Arc<dyn WarmRequest>>, response: &ArmResponse, phase: WarmPhase) {
         self.cancel(session_id);
         // A real request settled: the session's own activity is the latest use.
         if !session_id.is_empty() {
@@ -585,7 +617,16 @@ impl Warmer {
         }
         let chain = self.start_chain(
             session_id,
-            Suspended { request, ttl_ms, touch_at, prompt_tokens, account_id: response.account_id.clone().unwrap_or_default(), latency_ms: None },
+            Suspended {
+                request,
+                ttl_ms,
+                touch_at,
+                prompt_tokens,
+                account_id: response.account_id.clone().unwrap_or_default(),
+                latency_ms: None,
+                phase,
+                wait_origin_at: touch_at,
+            },
         );
         self.record_touch(session_id, &chain);
     }
@@ -638,6 +679,8 @@ impl Warmer {
                     prompt_tokens: touch.prompt_tokens,
                     account_id: touch.account_id.unwrap_or_default(),
                     latency_ms: None,
+                    phase: WarmPhase::Idle,
+                    wait_origin_at: 0.0,
                 },
             );
             armed += 1;
@@ -662,21 +705,26 @@ impl Warmer {
         candidates
     }
 
-    /// The plan of `chain` at its refresh point `at`, from the session's own idle history.
-    /// Unknown facts fail closed.
+    /// The plan of `chain` at its refresh point `at`, from the session's own idle history (or
+    /// guaranteed continuation during an in-flight wait). Unknown facts fail closed.
     async fn plan_for(&self, session_id: &str, chain: &Chain, at: f64) -> Result<Plan, String> {
         if !self.deps.enabled().await {
             return Ok(Plan::Stop("cache warming off"));
         }
-        let (touch_at, ttl_ms, prompt_tokens, latency_ms) = {
+        let (phase, touch_at, ttl_ms, prompt_tokens, latency_ms, wait_origin_at) = {
             let c = chain.inner();
-            (c.touch_at, c.ttl_ms, c.prompt_tokens, c.latency_ms)
+            (c.phase, c.touch_at, c.ttl_ms, c.prompt_tokens, c.latency_ms, c.wait_origin_at)
         };
-        // Idle time counts from the last real activity, the clock the gaps were learned on.
-        let last_call_at = self.gaps.open_at(session_id);
-        let gaps: Vec<Gap> = self.gaps.gaps(session_id);
+        let last_call_at = match phase {
+            WarmPhase::Idle => self.gaps.open_at(session_id),
+            WarmPhase::InFlightWait => wait_origin_at,
+        };
+        let gaps: Vec<Gap> = match phase {
+            WarmPhase::Idle => self.gaps.gaps(session_id),
+            WarmPhase::InFlightWait => Vec::new(),
+        };
         let prices = self.deps.prices(chain.request.as_ref(), ttl_ms, prompt_tokens).await?;
-        Ok(plan_cache_warm(&PlanInput { now: at, touch_at, ttl_ms, last_call_at, gaps: &gaps, prompt_tokens, prices, latency_ms }))
+        Ok(plan_cache_warm_for_phase(&PlanInput { now: at, touch_at, ttl_ms, last_call_at, gaps: &gaps, prompt_tokens, prices, latency_ms }, phase))
     }
 
     /// The account a warm of `chain` goes to: the roster account that holds the entry, or none for
@@ -693,9 +741,19 @@ impl Warmer {
         if !self.is_current(session_id, chain) {
             return;
         }
-        chain.inner().timer = None;
-        if self.deps.turn_in_flight(session_id) {
-            return self.stop_chain(session_id, chain, "turn in flight", false);
+        let phase = {
+            let mut c = chain.inner();
+            c.timer = None;
+            c.phase
+        };
+        match phase {
+            WarmPhase::Idle if self.deps.turn_in_flight(session_id) => {
+                return self.stop_chain(session_id, chain, "turn in flight", false);
+            }
+            WarmPhase::InFlightWait if !self.deps.turn_in_flight(session_id) => {
+                return self.stop_chain(session_id, chain, "in-flight wait ended", false);
+            }
+            _ => {}
         }
         let plan = match self.plan_for(session_id, chain, self.deps.now()).await {
             Ok(plan) => plan,
@@ -718,10 +776,17 @@ impl Warmer {
         let Some(target) = Self::target_of(chain) else {
             return self.stop_chain(session_id, chain, "account holding the cache unknown", false);
         };
-        // Last check before dispatch, after the final await: a turn that began during the lookups
-        // has the cache to itself.
-        if self.deps.turn_in_flight(session_id) {
-            return self.stop_chain(session_id, chain, "turn in flight", false);
+        // Last check before dispatch, after the final await: in idle mode a turn that began during the
+        // lookups has the cache to itself; in in-flight wait mode a turn that already finished no longer waits.
+        let current_phase = chain.inner().phase;
+        match current_phase {
+            WarmPhase::Idle if self.deps.turn_in_flight(session_id) => {
+                return self.stop_chain(session_id, chain, "turn in flight", false);
+            }
+            WarmPhase::InFlightWait if !self.deps.turn_in_flight(session_id) => {
+                return self.stop_chain(session_id, chain, "in-flight wait ended", false);
+            }
+            _ => {}
         }
         let sent_at = self.deps.now();
         let (touch_at, ttl_ms, latency) = {

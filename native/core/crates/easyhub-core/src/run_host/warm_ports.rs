@@ -219,7 +219,13 @@ impl SendWarmth for SessionWarmth {
 
     fn settled(&self, thread: &ThreadId, provider_name: &str, side: &SideMaterial, sent_at: u64, reply: &ModelResponse) {
         if self.warmer.enabled() {
-            self.warmer.arm(thread.as_str(), Some(self.request(thread, provider_name, side, sent_at)), &arm_response(side, reply));
+            let request = Some(self.request(thread, provider_name, side, sent_at));
+            let response = arm_response(side, reply);
+            if reply.tool_calls.is_empty() {
+                self.warmer.arm(thread.as_str(), request, &response);
+            } else {
+                self.warmer.arm_in_flight_wait(thread.as_str(), request, &response);
+            }
         }
     }
 

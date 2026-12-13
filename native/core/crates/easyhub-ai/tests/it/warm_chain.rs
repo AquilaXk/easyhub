@@ -20,6 +20,7 @@ use easyhub_ai::warmer::plan::IDLE_RETURN_LOOKBACK_MS;
 use easyhub_ai::warmer::plan::IDLE_RETURN_WINDOW_MS;
 use easyhub_ai::warmer::plan::Prices;
 use easyhub_ai::warmer::plan::TurnKind;
+use easyhub_ai::warmer::plan::WarmPhase;
 use easyhub_ai::warmer::plan::warm_delay_ms;
 use easyhub_ai::warmer::stores::GapRules;
 use easyhub_ai::warmer::stores::GapStore;
@@ -584,6 +585,30 @@ async fn a_warm_is_not_sent_while_a_turn_runs_nor_for_a_replaced_provider_or_an_
     f.advance(f.at(REFRESH)).await;
     assert!(f.sends().is_empty());
     assert!(f.logged("s1: stopped (turn in flight)"));
+
+    // In-flight wait warming keeps a 5m cache hot during long tool/approval waits even with no idle history.
+    let f_wait = fixture_with(|_| {}).await;
+    *lock(&f_wait.deps.in_flight) = true;
+    let five_min_req = Req {
+        strategy: Some(CacheStrategy { tools: None, system: Some("5m".into()), tier3: Some("5m".into()), messages: Some("5m".into()) }),
+        ..Req::default()
+    };
+    let five_min_resp = ArmResponse {
+        input: 500.0,
+        cached: 100_000.0,
+        cache_write: 5_000.0,
+        tail_ttl_ms: Some(5.0 * MINUTE),
+        prompt_tokens: Some(105_500.0),
+        account_id: Some("acct-1".into()),
+    };
+    f_wait.warmer.arm_in_flight_wait("s1", Some(arc(five_min_req)), &five_min_resp);
+    assert_eq!(f_wait.warmer.chain_state("s1").unwrap().phase, WarmPhase::InFlightWait);
+    f_wait.advance(f_wait.at(4.0 * MINUTE)).await;
+    assert_eq!(f_wait.sends().len(), 1, "in-flight wait warm fired while turn was waiting");
+    *lock(&f_wait.deps.in_flight) = false;
+    f_wait.advance(f_wait.at(8.0 * MINUTE)).await;
+    assert_eq!(f_wait.sends().len(), 1, "once turn ends, in-flight wait chain stops cleanly");
+    assert!(f_wait.logged("s1: stopped (in-flight wait ended)"));
 
     let f = fixture().await;
     f.arm_default();

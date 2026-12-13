@@ -11,8 +11,21 @@ pub const LEAD_MS: f64 = 60_000.0;
 pub const IDLE_RETURN_WINDOW_MS: f64 = 12.0 * 60.0 * 60_000.0;
 /// The period a session's idle gaps are kept and learned from: the last 7 days.
 pub const IDLE_RETURN_LOOKBACK_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
+// WHY: bounds in-flight wait warming to 60 minutes so a wedged tool or abandoned approval never warms indefinitely.
+pub const IN_FLIGHT_WARM_MAX_AGE_MS: f64 = 60.0 * 60_000.0;
 pub const TTL_5M_MS: f64 = 5.0 * 60_000.0;
 pub const TTL_1H_MS: f64 = 60.0 * 60_000.0;
+
+/// Why the warmer is keeping a cached prompt prefix alive.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WarmPhase {
+    /// Session is idle between turns: return probability uses the 7-day 95% Wilson lower bound.
+    #[default]
+    Idle,
+    /// A turn is actively paused waiting on tools, approval, or subagents with a fixed prefix:
+    /// continuation probability is 1.0 up to [`IN_FLIGHT_WARM_MAX_AGE_MS`].
+    InFlightWait,
+}
 /// z of a two-sided 95% normal interval.
 const WILSON_Z_95: f64 = 1.959_963_984_540_054;
 /// A write below this many tokens is prompt growth, never a rewrite.
@@ -201,7 +214,7 @@ pub enum Plan {
     Stop(&'static str),
 }
 
-/// `planCacheWarm`: whether a warm sent at `now` pays off for the session.
+/// `planCacheWarm`: whether a warm sent at `now` pays off for the session while idle.
 pub fn plan_cache_warm(input: &PlanInput<'_>) -> Plan {
     let PlanInput { now, touch_at, ttl_ms, last_call_at, gaps, prompt_tokens, prices, latency_ms } = input;
     if last_call_at.is_nan() || *last_call_at <= 0.0 {
@@ -230,6 +243,32 @@ pub fn plan_cache_warm(input: &PlanInput<'_>) -> Plan {
         j += 1.0;
     }
     Plan::Stop("warms cost more than the expected miss")
+}
+
+/// Plans whether a warm at `input.now` pays off under `phase`.
+/// In [`WarmPhase::Idle`] this is identical to [`plan_cache_warm`].
+/// In [`WarmPhase::InFlightWait`] continuation is guaranteed (`p = 1.0`) up to [`IN_FLIGHT_WARM_MAX_AGE_MS`]
+/// as long as refreshing costs strictly less than rewriting on a cache miss.
+pub fn plan_cache_warm_for_phase(input: &PlanInput<'_>, phase: WarmPhase) -> Plan {
+    match phase {
+        WarmPhase::Idle => plan_cache_warm(input),
+        WarmPhase::InFlightWait => {
+            let PlanInput { now, touch_at, ttl_ms, last_call_at, prompt_tokens, prices, latency_ms, .. } = input;
+            if last_call_at.is_nan() || *last_call_at <= 0.0 {
+                return Plan::Stop("last real call unknown");
+            }
+            if (now - last_call_at).partial_cmp(&IN_FLIGHT_WARM_MAX_AGE_MS) != Some(std::cmp::Ordering::Less) {
+                return Plan::Stop("in-flight wait exceeded max warm age");
+            }
+            if entry_lapsed(*touch_at, *ttl_ms, *now, *latency_ms) {
+                return Plan::Stop("late timer");
+            }
+            let Some(economics) = warm_economics(*prompt_tokens, prices) else {
+                return Plan::Stop("prompt size or cache prices unknown");
+            };
+            if economics.miss_cost > economics.warm_cost { Plan::Warm { warms: 1.0, p: 1.0 } } else { Plan::Stop("warms cost more than the expected miss") }
+        }
+    }
 }
 
 /// What a turn of a session is for the idle learning.

@@ -8,12 +8,15 @@ use bytes::Bytes;
 use easyhub_ai::transport::link::BodyStream;
 use easyhub_ai::warmer::plan::CacheStrategy;
 use easyhub_ai::warmer::plan::Gap;
+use easyhub_ai::warmer::plan::IN_FLIGHT_WARM_MAX_AGE_MS;
 use easyhub_ai::warmer::plan::Plan;
 use easyhub_ai::warmer::plan::PlanInput;
 use easyhub_ai::warmer::plan::Prices;
 use easyhub_ai::warmer::plan::TurnKind;
+use easyhub_ai::warmer::plan::WarmPhase;
 use easyhub_ai::warmer::plan::entry_lapsed;
 use easyhub_ai::warmer::plan::plan_cache_warm;
+use easyhub_ai::warmer::plan::plan_cache_warm_for_phase;
 use easyhub_ai::warmer::plan::session_return_chance;
 use easyhub_ai::warmer::plan::turn_kind;
 use easyhub_ai::warmer::plan::warm_delay_ms;
@@ -173,6 +176,28 @@ fn a_warm_is_refused_with_its_reason() {
         Plan::Stop("warms cost more than the expected miss")
     );
     assert_eq!(plan_of(&vec![gap(400_000.0, true); 30], |_| {}), Plan::Stop("warms cost more than the expected miss"), "censored gaps never returned");
+}
+
+#[test]
+fn in_flight_wait_warming_assumes_certain_return_up_to_sixty_minutes_without_idle_history() {
+    let input = PlanInput {
+        now: 241_000.0,
+        touch_at: 1_000.0,
+        ttl_ms: FIVE_MIN,
+        last_call_at: 1_000.0,
+        gaps: &[],
+        prompt_tokens: 100_000.0,
+        prices: Prices { read: Some(0.3e-6), write: Some(3.75e-6), output: Some(15e-6) },
+        latency_ms: None,
+    };
+    assert_eq!(plan_cache_warm_for_phase(&input, WarmPhase::Idle), Plan::Stop("no idle history this long"));
+    assert_eq!(plan_cache_warm_for_phase(&input, WarmPhase::InFlightWait), Plan::Warm { warms: 1.0, p: 1.0 });
+
+    let expired = PlanInput { now: 1_000.0 + IN_FLIGHT_WARM_MAX_AGE_MS, touch_at: 1_000.0 + IN_FLIGHT_WARM_MAX_AGE_MS - 240_000.0, ..input };
+    assert_eq!(plan_cache_warm_for_phase(&expired, WarmPhase::InFlightWait), Plan::Stop("in-flight wait exceeded max warm age"));
+
+    let uneconomic = PlanInput { prompt_tokens: 10.0, prices: Prices { read: Some(1.0), write: Some(1.1), output: Some(5.0) }, ..input };
+    assert_eq!(plan_cache_warm_for_phase(&uneconomic, WarmPhase::InFlightWait), Plan::Stop("warms cost more than the expected miss"));
 }
 
 #[test]
