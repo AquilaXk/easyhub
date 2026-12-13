@@ -128,12 +128,12 @@ pub fn wording_kind_scoped(kind: ErrorKind, text: &str, scope: Option<QuotaScope
     if kind == ErrorKind::RateLimited && !short && BUDGET_SPENT_WORDING.is_match(text) {
         return ErrorKind::QuotaExhausted;
     }
-    if !matches!(kind, ErrorKind::Unknown | ErrorKind::InvalidRequest) {
+    if !matches!(kind, ErrorKind::Unknown | ErrorKind::InvalidRequest | ErrorKind::RequestTooLarge) {
         return kind;
     }
     if !NON_OVERFLOW_WORDING.is_match(text) && CONTEXT_OVERFLOW_WORDING.is_match(text) {
         ErrorKind::ContextOverflow
-    } else if REQUEST_SIZE_WORDING.is_match(text) {
+    } else if matches!(kind, ErrorKind::Unknown | ErrorKind::InvalidRequest) && REQUEST_SIZE_WORDING.is_match(text) {
         ErrorKind::RequestTooLarge
     } else {
         kind
@@ -430,6 +430,14 @@ mod tests {
         assert_eq!(kind_of(&tpm), ErrorKind::InvalidRequest);
         let throttled = Facts { status: Some(400), text: Some("Request throttled: context window exceeded rate limit"), ..Facts::default() };
         assert_eq!(kind_of(&throttled), ErrorKind::InvalidRequest);
+        // HTTP 413 with explicit context-overflow wording (or synthesized no-body 413) classifies as ContextOverflow,
+        // while generic 413 payload refusals remain RequestTooLarge.
+        let overflow_413 = Facts { status: Some(413), text: Some("413 status code (no body)"), ..Facts::default() };
+        assert_eq!(kind_of(&overflow_413), ErrorKind::ContextOverflow);
+        let prompt_413 = Facts { status: Some(413), text: Some("prompt is too long"), ..Facts::default() };
+        assert_eq!(kind_of(&prompt_413), ErrorKind::ContextOverflow);
+        let generic_413 = Facts { status: Some(413), text: Some("payload too large"), ..Facts::default() };
+        assert_eq!(kind_of(&generic_413), ErrorKind::RequestTooLarge);
     }
 
     #[test]

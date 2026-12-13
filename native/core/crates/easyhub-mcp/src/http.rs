@@ -638,6 +638,42 @@ mod tests {
         assert_eq!(gets.load(Ordering::SeqCst), 0, "no GET resume when POST SSE already delivered the response");
         transport.close().await;
     }
+
+    #[tokio::test]
+    async fn post_sse_does_not_resume_on_empty_last_event_id() {
+        let _runtime = easyhub_rt::testing::tokens();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let gets_srv = Arc::clone(&gets);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gets_srv = Arc::clone(&gets_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..read]).to_lowercase();
+                    let reply = if head.starts_with("post ") {
+                        // Server resets last-event-id to empty string before closing: not resumable.
+                        let body = "id: evt-1\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\nid:\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                    } else {
+                        gets_srv.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}/mcp")).unwrap();
+        let (transport, mut rx) = HttpTransport::new(url, &BTreeMap::new(), None).unwrap();
+        transport.post_message(serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call"})).await.unwrap();
+        let _ = easyhub_rt::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        let _ = easyhub_rt::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        easyhub_rt::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(gets.load(Ordering::SeqCst), 0, "empty Last-Event-ID reset must not trigger GET resume");
+        transport.close().await;
+    }
 }
 
 /// The standalone stream as the SDK keeps it (`_startOrAuthSse`, `_scheduleReconnection`): the
@@ -683,6 +719,112 @@ where
     }
 }
 
+/// Shared GET-SSE opener with one-shot auth renewal used by both the standalone listener and
+/// POST-SSE `Last-Event-ID` resumption.
+#[derive(Clone, Copy)]
+enum GetSseMode {
+    /// Standalone stream: only 405 is permanent (`Absent`); other failures retry up to `RECONNECT_RETRIES`.
+    Standalone,
+    /// POST-SSE resume: requires `text/event-stream`, treats non-retryable 4xx / invalid `Last-Event-ID` as `Absent`.
+    PostResume,
+}
+
+async fn open_get_sse(
+    client: reqwest::Client,
+    auth: Option<Arc<crate::transport::OpenedAs>>,
+    base: Option<reqwest::Request>,
+    resume: Option<String>,
+    mode: GetSseMode,
+) -> Listener {
+    let abort = match mode {
+        GetSseMode::Standalone => Listener::Failed,
+        GetSseMode::PostResume => Listener::Absent,
+    };
+    let Some(base) = base else {
+        return abort;
+    };
+    let resume_header = match resume {
+        Some(id) => match HeaderValue::from_str(&id) {
+            Ok(val) => Some(val),
+            // Fail closed on invalid Last-Event-ID header bytes rather than dropping the header.
+            Err(_) => return abort,
+        },
+        None => None,
+    };
+    let request = |token: Option<String>| {
+        let mut request = base.try_clone()?;
+        if let Some(token) = token
+            && let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            value.set_sensitive(true);
+            request.headers_mut().insert(reqwest::header::AUTHORIZATION, value);
+        }
+        if let Some(id) = resume_header.clone() {
+            request.headers_mut().insert("last-event-id", id);
+        }
+        Some(request)
+    };
+    let attempted = match &auth {
+        Some(auth) => match auth.token().await {
+            Ok(token) => token,
+            Err(_) => return abort,
+        },
+        None => None,
+    };
+    let mut sent = attempted.clone();
+    let Some(first) = request(attempted.clone()) else {
+        return abort;
+    };
+    let Ok(Ok(mut response)) = STARTUP.bound_head(client.execute(first)).await else {
+        return Listener::Failed;
+    };
+    if let Some(auth) = &auth
+        && crate::transport::refused(response.status().as_u16(), crate::transport::challenge_of(&response).as_deref())
+    {
+        if auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await.is_err() {
+            return abort;
+        }
+        let Ok(fresh) = auth.token().await else { return abort };
+        let Some(second) = request(fresh.clone()) else {
+            return abort;
+        };
+        let Ok(Ok(replayed)) = STARTUP.bound_head(client.execute(second)).await else {
+            return Listener::Failed;
+        };
+        response = replayed;
+        let challenge = crate::transport::challenge_of(&response);
+        if crate::transport::refused(response.status().as_u16(), challenge.as_deref()) {
+            auth.refused_after_renewal(attempted.as_deref(), challenge.as_deref());
+            return abort;
+        }
+        sent = fresh;
+    }
+    let status = response.status();
+    if status.is_success() {
+        if let Some(auth) = &auth {
+            auth.answered(sent.as_deref());
+        }
+        match mode {
+            GetSseMode::Standalone => Listener::Stream(response),
+            GetSseMode::PostResume => {
+                let sse =
+                    response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
+                if sse { Listener::Stream(response) } else { Listener::Absent }
+            }
+        }
+    } else {
+        match mode {
+            GetSseMode::Standalone if status == reqwest::StatusCode::METHOD_NOT_ALLOWED => Listener::Absent,
+            GetSseMode::PostResume
+                if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT && status != reqwest::StatusCode::TOO_MANY_REQUESTS =>
+            {
+                Listener::Absent
+            }
+            _ => Listener::Failed,
+        }
+    }
+}
+
 /// Pumps a POST response's SSE stream and, if it drops before delivering the JSON-RPC response for
 /// `expected_id` after advertising a `Last-Event-ID`, resumes it via bounded `GET` requests.
 async fn pump_post_sse<O, F>(initial: reqwest::Response, expected_id: Option<Value>, mut open: O, tx: IncomingTx, shutdown: CancellationToken)
@@ -694,7 +836,7 @@ where
     if shutdown.is_cancelled() || ended.response_received || expected_id.is_none() {
         return;
     }
-    let Some(mut resume) = ended.last_id.take() else {
+    let Some(mut resume) = ended.last_id.take().filter(|id| !id.is_empty()) else {
         return;
     };
     let mut server_retry = ended.retry;
@@ -714,6 +856,9 @@ where
                     return;
                 }
                 if let Some(next_id) = resumed.last_id {
+                    if next_id.is_empty() {
+                        return;
+                    }
                     resume = next_id;
                 }
                 server_retry = resumed.retry.or(server_retry);
@@ -768,75 +913,7 @@ impl Transport for HttpTransport {
         let tx = self.incoming.clone();
         let shutdown = self.shutdown.clone();
         let auth = self.auth.clone();
-        let open = move |resume: Option<String>| {
-            let (client, auth, base) = (client.clone(), auth.clone(), base.try_clone());
-            async move {
-                let Some(base) = base else {
-                    return Listener::Failed;
-                };
-                // Each attempt takes the token it is given (a reopen takes the current one, as the
-                // SDK's `_commonHeaders` does).
-                let request = |token: Option<String>| {
-                    let mut request = base.try_clone()?;
-                    if let Some(token) = token
-                        && let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {token}"))
-                    {
-                        value.set_sensitive(true);
-                        request.headers_mut().insert(reqwest::header::AUTHORIZATION, value);
-                    }
-                    if let Some(id) = resume.clone().and_then(|id| HeaderValue::from_str(&id).ok()) {
-                        request.headers_mut().insert("last-event-id", id);
-                    }
-                    Some(request)
-                };
-                let attempted = match &auth {
-                    Some(auth) => match auth.token().await {
-                        Ok(token) => token,
-                        Err(_) => return Listener::Failed,
-                    },
-                    None => None,
-                };
-                let mut sent = attempted.clone();
-                let Some(first) = request(attempted.clone()) else {
-                    return Listener::Failed;
-                };
-                let Ok(Ok(mut response)) = STARTUP.bound_head(client.execute(first)).await else {
-                    return Listener::Failed;
-                };
-                if let Some(auth) = &auth
-                    && crate::transport::refused(response.status().as_u16(), crate::transport::challenge_of(&response).as_deref())
-                {
-                    // As `post_message`: renew once and replay; a second refusal needs the user.
-                    if auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await.is_err() {
-                        return Listener::Failed;
-                    }
-                    let Ok(fresh) = auth.token().await else { return Listener::Failed };
-                    let Some(second) = request(fresh.clone()) else {
-                        return Listener::Failed;
-                    };
-                    let Ok(Ok(replayed)) = STARTUP.bound_head(client.execute(second)).await else {
-                        return Listener::Failed;
-                    };
-                    response = replayed;
-                    let challenge = crate::transport::challenge_of(&response);
-                    if crate::transport::refused(response.status().as_u16(), challenge.as_deref()) {
-                        auth.refused_after_renewal(attempted.as_deref(), challenge.as_deref());
-                        return Listener::Failed;
-                    }
-                    sent = fresh;
-                }
-                if response.status().is_success() {
-                    if let Some(auth) = &auth {
-                        auth.answered(sent.as_deref());
-                    }
-                    Listener::Stream(response)
-                } else if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-                    Listener::Absent
-                } else {
-                    Listener::Failed
-                }
-            }
-        };
+        let open = move |resume: Option<String>| open_get_sse(client.clone(), auth.clone(), base.try_clone(), resume, GetSseMode::Standalone);
         easyhub_rt::spawn("mcp.http.listen", easyhub_rt::TaskClass::Work, keep_listening(open, tx, shutdown));
     }
 }
@@ -942,76 +1019,7 @@ impl HttpTransport {
             let client = self.client.clone();
             let auth = self.auth.clone();
             let open = move |resume: Option<String>| {
-                let (client, auth, base) = (client.clone(), auth.clone(), base.as_ref().and_then(|req| req.try_clone()));
-                async move {
-                    let Some(base) = base else {
-                        return Listener::Absent;
-                    };
-                    let request = |token: Option<String>| {
-                        let mut request = base.try_clone()?;
-                        if let Some(token) = token
-                            && let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {token}"))
-                        {
-                            value.set_sensitive(true);
-                            request.headers_mut().insert(reqwest::header::AUTHORIZATION, value);
-                        }
-                        if let Some(id) = resume.clone().and_then(|id| HeaderValue::from_str(&id).ok()) {
-                            request.headers_mut().insert("last-event-id", id);
-                        }
-                        Some(request)
-                    };
-                    let attempted = match &auth {
-                        Some(auth) => match auth.token().await {
-                            Ok(token) => token,
-                            Err(_) => return Listener::Absent,
-                        },
-                        None => None,
-                    };
-                    let mut sent = attempted.clone();
-                    let Some(first) = request(attempted.clone()) else {
-                        return Listener::Absent;
-                    };
-                    let Ok(Ok(mut response)) = STARTUP.bound_head(client.execute(first)).await else {
-                        return Listener::Failed;
-                    };
-                    if let Some(auth) = &auth
-                        && crate::transport::refused(response.status().as_u16(), crate::transport::challenge_of(&response).as_deref())
-                    {
-                        if auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await.is_err() {
-                            return Listener::Absent;
-                        }
-                        let Ok(fresh) = auth.token().await else { return Listener::Absent };
-                        let Some(second) = request(fresh.clone()) else {
-                            return Listener::Absent;
-                        };
-                        let Ok(Ok(replayed)) = STARTUP.bound_head(client.execute(second)).await else {
-                            return Listener::Failed;
-                        };
-                        response = replayed;
-                        let challenge = crate::transport::challenge_of(&response);
-                        if crate::transport::refused(response.status().as_u16(), challenge.as_deref()) {
-                            auth.refused_after_renewal(attempted.as_deref(), challenge.as_deref());
-                            return Listener::Absent;
-                        }
-                        sent = fresh;
-                    }
-                    let status = response.status();
-                    if status.is_success() {
-                        if let Some(auth) = &auth {
-                            auth.answered(sent.as_deref());
-                        }
-                        let sse = response
-                            .headers()
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| v.starts_with("text/event-stream"));
-                        if sse { Listener::Stream(response) } else { Listener::Absent }
-                    } else if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        Listener::Absent
-                    } else {
-                        Listener::Failed
-                    }
-                }
+                open_get_sse(client.clone(), auth.clone(), base.as_ref().and_then(|req| req.try_clone()), resume, GetSseMode::PostResume)
             };
             easyhub_rt::spawn(
                 "mcp.http.sse",

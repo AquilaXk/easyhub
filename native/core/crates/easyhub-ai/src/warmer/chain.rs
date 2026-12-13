@@ -776,9 +776,12 @@ impl Warmer {
         let Some(target) = Self::target_of(chain) else {
             return self.stop_chain(session_id, chain, "account holding the cache unknown", false);
         };
-        // Last check before dispatch, after the final await: in idle mode a turn that began during the
-        // lookups has the cache to itself; in in-flight wait mode a turn that already finished no longer waits.
+        // Last check before dispatch, after the final await: if `end_turn` downgraded `InFlightWait` to
+        // `Idle` while `plan_for` ran, do not dispatch using the stale `InFlightWait` (`p = 1.0`) plan.
         let current_phase = chain.inner().phase;
+        if current_phase != phase {
+            return self.stop_chain(session_id, chain, "in-flight wait ended", false);
+        }
         match current_phase {
             WarmPhase::Idle if self.deps.turn_in_flight(session_id) => {
                 return self.stop_chain(session_id, chain, "turn in flight", false);

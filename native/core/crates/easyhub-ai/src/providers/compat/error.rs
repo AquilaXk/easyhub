@@ -144,10 +144,18 @@ pub(crate) fn extract_html_title(body: &[u8]) -> Option<String> {
     let slice = &body[..body.len().min(MAX_HTML_TITLE_SCAN_BYTES)];
     let text = String::from_utf8_lossy(slice);
     let lower = text.to_ascii_lowercase();
-    let open = lower.find("<title")?;
-    let after_open = open + "<title".len();
-    let tag_end_rel = lower[after_open..].find('>')?;
-    let content_start = after_open + tag_end_rel + 1;
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    let content_start = loop {
+        let rel = lower[search_from..].find("<title")?;
+        let open = search_from + rel;
+        let after_open = open + "<title".len();
+        if bytes.get(after_open).is_some_and(|b| *b == b'>' || b.is_ascii_whitespace()) {
+            let tag_end_rel = lower[after_open..].find('>')?;
+            break after_open + tag_end_rel + 1;
+        }
+        search_from = after_open;
+    };
     let close_rel = lower[content_start..].find("</title>")?;
     let raw_title = &text[content_start..content_start + close_rel];
     let decoded = raw_title.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
@@ -217,7 +225,24 @@ pub fn classify_parts(profile: &CompatProfile, status: Option<u16>, headers: &[(
     let unwrapped = unwrap_embedded_json_error(message);
     let effective_message = unwrapped.message.as_deref().unwrap_or(message);
     let inner_typed = [unwrapped.code.as_deref(), unwrapped.kind_type.as_deref()].into_iter().flatten().find(|c| kind_from_code(c).is_some());
-    let facts_code = if budget { Some(OPENROUTER_IN_FLIGHT_BUDGET) } else { typed.or(inner_typed) };
+    let is_generic_outer = |code: &str| {
+        matches!(
+            kind_from_code(code),
+            Some(
+                easyhub_core_api::domain::provider::ErrorKind::InvalidRequest
+                    | easyhub_core_api::domain::provider::ErrorKind::Transient
+                    | easyhub_core_api::domain::provider::ErrorKind::Unknown
+            )
+        )
+    };
+    let prefer_inner = inner_typed.is_some() && typed.is_none_or(is_generic_outer);
+    let facts_code = if budget {
+        Some(OPENROUTER_IN_FLIGHT_BUDGET)
+    } else if prefer_inner {
+        inner_typed
+    } else {
+        typed.or(inner_typed)
+    };
     let kind = kind_of(&Facts {
         status,
         code: facts_code,
@@ -230,7 +255,11 @@ pub fn classify_parts(profile: &CompatProfile, status: Option<u16>, headers: &[(
 
     let mut err = ProviderError::new(kind, DeliveryState::Accepted);
     err.status = status;
-    err.code = code.or(kind_type).or(unwrapped.code).or(unwrapped.kind_type);
+    err.code = if prefer_inner {
+        unwrapped.code.or(unwrapped.kind_type).or(code).or(kind_type)
+    } else {
+        code.or(kind_type).or(unwrapped.code).or(unwrapped.kind_type)
+    };
     err.retry_after = retry_after;
     err.reset_at = detail.and_then(|d| reset_at(d, now));
     let rejected_key = status == Some(401) && matches!(profile.credential, CredentialKind::StaticKey { reauth_on_401: true });
@@ -407,6 +436,28 @@ mod tests {
         let err = run(&p, 400, &[], body);
         assert_eq!(err.kind, ErrorKind::ContextOverflow);
         assert!(err.message.contains("prompt is too long: 210000 tokens"), "{}", err.message);
+
+        // Generic outer gateway type (`api_error` / `invalid_request_error`) must not mask a more specific
+        // upstream typed code extracted from the embedded JSON error.
+        let wrapped_overflow = json!({
+            "error": {
+                "type": "api_error",
+                "message": "litellm.APIError: upstream - {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too many tokens\"}}"
+            }
+        });
+        let err = run(&p, 500, &[], wrapped_overflow);
+        assert_eq!(err.kind, ErrorKind::ContextOverflow);
+        assert_eq!(err.code.as_deref(), Some("context_length_exceeded"));
+
+        let wrapped_billing = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": "proxy failed: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"account empty\"}}"
+            }
+        });
+        let err = run(&p, 400, &[], wrapped_billing);
+        assert_eq!(err.kind, ErrorKind::Billing);
+        assert_eq!(err.code.as_deref(), Some("insufficient_quota"));
     }
 
     #[test]
@@ -415,10 +466,12 @@ mod tests {
         let response = ErrorResponse {
             status: Some(502),
             headers: Vec::new(),
-            body: b"<!doctype html><html><head><TITLE>  502 Bad Gateway &amp; Proxy Error </TITLE></head><body>oops</body></html>".to_vec(),
+            body: b"<!doctype html><html><head><titlebar>ignore</titlebar><TITLE lang=\"en\">  502 Bad Gateway &amp; Proxy Error </TITLE></head><body>oops</body></html>"
+                .to_vec(),
         };
         let err = classify(&p, &response);
         assert_eq!(err.kind, ErrorKind::Transient);
         assert!(err.message.contains("502 Bad Gateway & Proxy Error"), "{}", err.message);
+        assert!(!err.message.contains("ignore"), "{}", err.message);
     }
 }

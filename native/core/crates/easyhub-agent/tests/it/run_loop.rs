@@ -2905,6 +2905,42 @@ async fn a_second_overflow_surfaces_with_the_overflow_text() {
 }
 
 #[tokio::test]
+async fn zero_output_length_stop_at_context_window_compacts_reactively_and_replays_once() {
+    let mimo_overflow = turn(vec![
+        Step::Event(StreamEvent::Usage(easyhub_core_api::domain::provider::Usage { input_tokens: 99_500, output_tokens: 0, ..Default::default() })),
+        done(StopReason::MaxTokens),
+    ]);
+    let mut h = Harness::new(vec![mimo_overflow, turn(vec![text("recovered"), done(StopReason::EndTurn)])]);
+    h.compactor = Some(Arc::new(Compactor100 { requests: Mutex::new(Vec::new()), ..Default::default() }));
+    let mut cfg = config();
+    cfg.compact = Some(CompactSettings { auto: true, context_window: Some(100_000), token_calibration: 1.0, ..CompactSettings::default() });
+    let messages = vec![AgentMessage::user("a"), AgentMessage::assistant("b", Vec::new()), AgentMessage::user("c")];
+    let output = finish(h.run(cfg, vec![], messages)).await;
+    assert_eq!(output.response.content, "recovered");
+    let compactor = h.compactor.as_ref().unwrap();
+    assert_eq!(*compactor.requests.lock().unwrap(), [(3, CompactTrigger::Reactive)]);
+    assert_eq!(wire_dump(&h.provider.requests()[1]), ["User:[summary]", "User:c"]);
+}
+
+#[tokio::test]
+async fn second_silent_end_turn_overflow_surfaces_context_overflow_without_looping() {
+    let silent_overflow = || {
+        turn(vec![
+            Step::Event(StreamEvent::Usage(easyhub_core_api::domain::provider::Usage { input_tokens: 100_500, output_tokens: 0, ..Default::default() })),
+            done(StopReason::EndTurn),
+        ])
+    };
+    let mut h = Harness::new(vec![silent_overflow(), silent_overflow()]);
+    h.compactor = Some(Arc::new(Compactor100 { requests: Mutex::new(Vec::new()), ..Default::default() }));
+    let mut cfg = config();
+    cfg.compact = Some(CompactSettings { auto: true, context_window: Some(100_000), token_calibration: 1.0, ..CompactSettings::default() });
+    let messages = vec![AgentMessage::user("a"), AgentMessage::user("b"), AgentMessage::user("c")];
+    let failure = h.run(cfg, vec![], messages).run().await.expect_err("second silent overflow surfaces");
+    assert!(failure.error.to_string().starts_with("agent context overflow (scripted/m, stage=send): latest turn cannot fit target context budget=100000"));
+    assert_eq!(h.compactor.as_ref().unwrap().requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_compacted_context_does_not_reuse_the_old_prompt_on_an_overflow_retry() {
     let mut h = Harness::new(vec![
         Attempt::Reject(ProviderError::new(ErrorKind::ContextOverflow, DeliveryState::Accepted)),

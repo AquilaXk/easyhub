@@ -241,10 +241,12 @@ fn verify_owner_dir(dir: &Path) -> io::Result<()> {
 fn ensure_owner_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::DirBuilderExt;
+
         match fs::symlink_metadata(dir) {
             Ok(_) => verify_owner_dir(dir),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(dir)?;
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
                 verify_owner_dir(dir)
             }
             Err(err) => Err(err),
@@ -301,6 +303,9 @@ fn bind_socket_atomic(sock_path: &Path) -> io::Result<(std::os::unix::net::UnixL
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
 
+    if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        verify_owner_dir(parent)?;
+    }
     let bind_path = sock_path.with_extension("bind");
     let _ = fs::remove_file(&bind_path);
     let listener = std::os::unix::net::UnixListener::bind(&bind_path)?;
@@ -1130,10 +1135,8 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
             let sock_path = Path::new(&bound_endpoint);
             let intact = fs::symlink_metadata(sock_path).is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_dev_ino);
             if !intact {
-                if let Some(parent) = sock_path.parent() {
-                    let _ = ensure_owner_dir(parent);
-                }
-                if let Ok((rebound, dev_ino)) = bind_socket_atomic(sock_path) {
+                let parent_ok = sock_path.parent().filter(|p| !p.as_os_str().is_empty()).is_none_or(|parent| ensure_owner_dir(parent).is_ok());
+                if parent_ok && let Ok((rebound, dev_ino)) = bind_socket_atomic(sock_path) {
                     listener = rebound;
                     socket_dev_ino = dev_ino;
                 }
@@ -1461,6 +1464,11 @@ mod unit_tests {
         drop(client);
         drop(server_stream);
         drop(listener);
+
+        let symlink_parent = dir.join("link-parent");
+        std::os::unix::fs::symlink(&dir, &symlink_parent).unwrap();
+        let err = bind_socket_atomic(&socket_path_for(&symlink_parent, "term_symlink_reject")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = fs::remove_dir_all(&dir);
     }

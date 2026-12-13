@@ -610,6 +610,25 @@ async fn a_warm_is_not_sent_while_a_turn_runs_nor_for_a_replaced_provider_or_an_
     assert_eq!(f_wait.sends().len(), 1, "once turn ends, in-flight wait chain stops cleanly");
     assert!(f_wait.logged("s1: stopped (in-flight wait ended)"));
 
+    // Calling `end_turn` downgrades any residual `InFlightWait` chain to `Idle` so it cannot warm without idle history.
+    let f_end = fixture_with(|_| {}).await;
+    let turn = f_end.warmer.note_turn("s1", TurnKind::Return).unwrap();
+    *lock(&f_end.deps.in_flight) = true;
+    f_end.warmer.arm_in_flight_wait(
+        "s1",
+        Some(arc(Req {
+            strategy: Some(CacheStrategy { tools: None, system: Some("5m".into()), tier3: Some("5m".into()), messages: Some("5m".into()) }),
+            ..Req::default()
+        })),
+        &five_min_resp,
+    );
+    assert_eq!(f_end.warmer.chain_state("s1").unwrap().phase, WarmPhase::InFlightWait);
+    *lock(&f_end.deps.in_flight) = false;
+    f_end.warmer.end_turn("s1", &turn);
+    assert_eq!(f_end.warmer.chain_state("s1").unwrap().phase, WarmPhase::Idle);
+    f_end.advance(f_end.at(4.0 * MINUTE)).await;
+    assert!(f_end.sends().is_empty(), "downgraded chain must respect idle history and not send");
+
     let f = fixture().await;
     f.arm_default();
     *lock(&f.deps.replaced) = true;

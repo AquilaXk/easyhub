@@ -34,11 +34,13 @@ const MAX_SCHEMA_WALK_DEPTH: usize = 16;
 const MAX_SCHEMA_WALK_NODES: usize = 256;
 
 /// Splits an identifier or prose slice into lowercase alphanumeric tokens, breaking on punctuation,
-/// whitespace, and camelCase/PascalCase boundaries, capped at `limit`.
+/// whitespace, and camelCase/PascalCase/acronym boundaries (e.g. `parseHTMLDocument` -> `parse`, `html`, `document`),
+/// capped at `limit`.
 pub(crate) fn tokenize(text: &str, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut prev_is_lower_or_digit = false;
+    let mut prev_is_upper = false;
     let flush = |current: &mut String, out: &mut Vec<String>| {
         if !current.is_empty() && out.len() < limit {
             out.push(std::mem::take(current));
@@ -46,13 +48,17 @@ pub(crate) fn tokenize(text: &str, limit: usize) -> Vec<String> {
             current.clear();
         }
     };
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         if out.len() >= limit {
             break;
         }
         if ch.is_alphanumeric() {
             let is_upper = ch.is_uppercase();
-            if is_upper && prev_is_lower_or_digit && !current.is_empty() {
+            let next_is_lower = chars.peek().is_some_and(|next| next.is_lowercase());
+            let split_camel = is_upper && prev_is_lower_or_digit;
+            let split_acronym = is_upper && prev_is_upper && next_is_lower;
+            if (split_camel || split_acronym) && !current.is_empty() {
                 flush(&mut current, &mut out);
                 if out.len() >= limit {
                     break;
@@ -62,9 +68,11 @@ pub(crate) fn tokenize(text: &str, limit: usize) -> Vec<String> {
                 current.push(lower);
             }
             prev_is_lower_or_digit = ch.is_lowercase() || ch.is_numeric();
+            prev_is_upper = is_upper;
         } else {
             flush(&mut current, &mut out);
             prev_is_lower_or_digit = false;
+            prev_is_upper = false;
         }
     }
     flush(&mut current, &mut out);
@@ -118,6 +126,9 @@ fn collect_schema_tokens(value: &Value, depth: usize, nodes: &mut usize, out: &m
         if let Some(child) = map.get(key) {
             if let Some(defs) = child.as_object().filter(|_| matches!(key, "$defs" | "definitions")) {
                 for def in defs.values() {
+                    if *nodes >= MAX_SCHEMA_WALK_NODES || out.len() >= MAX_BM25_DOC_TOKENS {
+                        break;
+                    }
                     collect_schema_tokens(def, depth + 1, nodes, out);
                 }
             } else {
@@ -284,5 +295,18 @@ mod tests {
         // Depth bound prevents walking to level 64; does not stack-overflow or hang.
         assert!(rank_tools(&refs, "leaf_secret_token", 5).is_empty());
         assert_eq!(rank_tools(&refs, "inner", 5), vec![0]);
+    }
+
+    #[test]
+    fn acronym_camel_case_identifiers_split_cleanly() {
+        assert_eq!(tokenize("parseHTMLDocument", 16), vec!["parse", "html", "document"]);
+        assert_eq!(tokenize("XMLParser", 16), vec!["xml", "parser"]);
+        assert_eq!(tokenize("getHTTP2Response", 16), vec!["get", "http2", "response"]);
+        let tools = [
+            tool("text_reader", "reads plain text files", json!({"type": "object"})),
+            tool("parseHTMLDocument", "extract dom tree", json!({"type": "object"})),
+        ];
+        let refs: Vec<(usize, &ToolDoc)> = tools.iter().enumerate().collect();
+        assert_eq!(rank_tools(&refs, "html document", 5), vec![1]);
     }
 }

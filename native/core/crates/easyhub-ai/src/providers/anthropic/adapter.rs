@@ -1438,37 +1438,15 @@ impl ModelStream for AnthropicStream {
             let read = if let (Some(cap), Some(last_semantic)) = (self.semantic_idle_cap, self.last_semantic_at) {
                 let remaining = cap.saturating_sub(last_semantic.elapsed());
                 if remaining.is_zero() {
-                    let exposure = self.decoder.exposure();
                     let connection = body.connection();
-                    let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
-                    err.code = Some("ESTREAMSTALL".into());
-                    err.message = format!("{} SSE stream produced no semantic progress within {}ms", self.semantic_label, cap.as_millis());
-                    easyhub_rt::node_stderr!("[provider-stall] {} (tool dispatched: {})", err.message, exposure.tool_dispatched);
-                    err.timed_out = true;
-                    err.timeout_phase = Some(StreamTimeoutPhase::Idle);
-                    err.exposure = exposure;
-                    err.unsafe_to_retry = exposure.tool_dispatched;
-                    err.partial_usage = self.last_usage.clone().map(Box::new);
-                    err.connection = connection;
-                    self.fail(err);
+                    self.fail_semantic_stall(cap, connection);
                     continue;
                 }
                 tokio::select! {
                     read = body.next() => read,
                     () = easyhub_rt::time::sleep(remaining) => {
-                        let exposure = self.decoder.exposure();
                         let connection = body.connection();
-                        let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
-                        err.code = Some("ESTREAMSTALL".into());
-                        err.message = format!("{} SSE stream produced no semantic progress within {}ms", self.semantic_label, cap.as_millis());
-                        easyhub_rt::node_stderr!("[provider-stall] {} (tool dispatched: {})", err.message, exposure.tool_dispatched);
-                        err.timed_out = true;
-                        err.timeout_phase = Some(StreamTimeoutPhase::Idle);
-                        err.exposure = exposure;
-                        err.unsafe_to_retry = exposure.tool_dispatched;
-                        err.partial_usage = self.last_usage.clone().map(Box::new);
-                        err.connection = connection;
-                        self.fail(err);
+                        self.fail_semantic_stall(cap, connection);
                         continue;
                     }
                 }
@@ -2519,6 +2497,21 @@ impl AnthropicStream {
             }
         }
         self.queue.extend(events);
+    }
+
+    fn fail_semantic_stall(&mut self, cap: std::time::Duration, connection: Option<easyhub_core_api::domain::provider::ConnectionInfo>) {
+        let exposure = self.decoder.exposure();
+        let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
+        err.code = Some("ESTREAMSTALL".into());
+        err.message = format!("{} SSE stream produced no semantic progress within {}ms", self.semantic_label, cap.as_millis());
+        easyhub_rt::node_stderr!("[provider-stall] {} (tool dispatched: {})", err.message, exposure.tool_dispatched);
+        err.timed_out = true;
+        err.timeout_phase = Some(StreamTimeoutPhase::Idle);
+        err.exposure = exposure;
+        err.unsafe_to_retry = exposure.tool_dispatched;
+        err.partial_usage = self.last_usage.clone().map(Box::new);
+        err.connection = connection;
+        self.fail(err);
     }
 
     fn fail(&mut self, mut err: ProviderError) {
