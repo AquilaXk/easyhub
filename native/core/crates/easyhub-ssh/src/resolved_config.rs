@@ -33,8 +33,9 @@ const FORWARDING_KEYS: [&str; 13] = [
     "permitlocalcommand",
     "localcommand",
 ];
-/// Lines that would open another block, or are written by EasyHub itself.
-const SKIPPED_KEYS: [&str; 7] = ["host", "match", "include", "userknownhostsfile", "globalknownhostsfile", "updatehostkeys", "stricthostkeychecking"];
+/// Lines that would open another block, leak env vars, or are written by EasyHub itself.
+const SKIPPED_KEYS: [&str; 8] =
+    ["host", "match", "include", "sendenv", "userknownhostsfile", "globalknownhostsfile", "updatehostkeys", "stricthostkeychecking"];
 const GENERATED_HEADER: &str = "# Written by EasyHub from what ssh resolves for this server; forwards are left out.";
 /// The header of a config that is the user's own, as it was read, behind EasyHub's known_hosts settings.
 const SNAPSHOT_HEADER: &str = "# Written by EasyHub for one connection: the user's ssh config as it was read, behind EasyHub's known_hosts settings.";
@@ -257,6 +258,7 @@ impl ResolvedConfigs {
         text.extend(route.blocks.iter().map(|block| known_hosts_head(&block.pattern, &block.host, &own).join("\n")));
         text.push(crate::easyhub_config::generic_block(&own, &[]));
         text.extend(user_config.map(str::to_owned));
+        text.push(crate::easyhub_config::CLEAR_SEND_ENV_BLOCK.to_owned());
         easyhub_fsio::write(&Unlaned, file.path(), text.join("\n"))?;
         Ok((self.select(key, file), route.forwards()))
     }

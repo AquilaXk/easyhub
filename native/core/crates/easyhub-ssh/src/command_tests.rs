@@ -76,7 +76,6 @@ fn exec_arguments_carry_every_mandatory_option_and_put_the_target_after_the_sepa
         "StrictHostKeyChecking=yes",
         "RemoteCommand=none",
         "PermitLocalCommand=no",
-        "SendEnv=-*",
         "IgnoreUnknown=KnownHostsCommand",
         "KnownHostsCommand=none",
         "VerifyHostKeyDNS=no",
@@ -84,6 +83,7 @@ fn exec_arguments_carry_every_mandatory_option_and_put_the_target_after_the_sepa
         let index = args.iter().position(|arg| arg == option).unwrap();
         assert!(index > 0 && args[index - 1] == "-o", "{option}");
     }
+    assert!(!args.iter().any(|arg| arg.starts_with("SendEnv=")), "SendEnv is cleared in -F configs, not via no-op -o");
     let ignore_pos = args.iter().position(|arg| arg == "IgnoreUnknown=KnownHostsCommand").unwrap();
     let known_hosts_cmd_pos = args.iter().position(|arg| arg == "KnownHostsCommand=none").unwrap();
     assert!(ignore_pos < known_hosts_cmd_pos, "IgnoreUnknown must precede KnownHostsCommand");

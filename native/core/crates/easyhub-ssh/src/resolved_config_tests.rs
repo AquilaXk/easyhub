@@ -419,3 +419,28 @@ async fn a_machine_without_easyhubs_config_names_no_file() {
     assert_eq!(reviewed.file, None);
     assert_eq!(configs.for_args(&args(&["-p", "22", "--", "ops@10.0.0.9"])), None);
 }
+
+#[tokio::test]
+async fn sendenv_is_stripped_from_generated_configs_and_cleared_after_snapshot_user_config() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let tools = Ssh::new(&[("ops@gate", dump("sendenv MY_SECRET\nsendenv LANG LC_*\n"))]);
+    let (env, configs) = configured(folder.path(), &tools).await;
+    let found = resolve(&configs, &env, &target("ops@gate")).await;
+    assert!(found.generated, "stripping sendenv must not fail faithfulness check");
+    let body = text(&found.file);
+    assert!(!body.to_lowercase().contains("sendenv"), "generated per-target config must omit sendenv: {body}");
+
+    // Snapshot fallback appends Host * / SendEnv -* after user config, even without a trailing newline.
+    let unfaithful_tools = Ssh::unfaithful(&[("ops@gate", dump("sendenv MY_SECRET\n"))]);
+    let mut snap_env = env_for(&folder.path().join("snap"), Arc::clone(&unfaithful_tools));
+    snap_env.home = folder.path().join("home");
+    std::fs::create_dir_all(snap_env.home.join(".ssh")).expect("a folder");
+    std::fs::write(snap_env.home.join(".ssh").join("config"), "Host gate\n  HostName 10.0.0.9\n  SendEnv MY_SECRET").expect("written");
+    let snap_configs = ResolvedConfigs::new(EasyHubSshConfig::configure(&snap_env).await.expect("configured"));
+    let snapshot = resolve(&snap_configs, &snap_env, &target("ops@gate")).await;
+    assert!(!snapshot.generated);
+    let snap_body = text(&snapshot.file);
+    let send_pos = snap_body.find("SendEnv MY_SECRET").expect("user config kept in snapshot");
+    let clear_pos = snap_body.rfind("Host *\n  SendEnv -*").expect("trailing SendEnv -* block");
+    assert!(clear_pos > send_pos, "clearing block must follow user config: {snap_body}");
+}

@@ -224,23 +224,24 @@ fn translate(node: &JsonValue, ptr: &str, is_root: bool, ctx: Lowering) -> Resul
     Ok(JsonValue::Object(out))
 }
 
+fn ensure_object_properties(obj: &mut JsonObject) {
+    if !obj.contains_key("properties") && !ROOT_FORBIDDEN_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        obj.insert("properties".into(), json!({}));
+    }
+}
+
 fn repair_root(schema: JsonValue) -> JsonValue {
     let JsonValue::Object(mut map) = schema else {
         return schema;
     };
-    let ensure_properties = |obj: &mut JsonObject| {
-        if !obj.contains_key("properties") && !ROOT_FORBIDDEN_KEYS.iter().any(|k| obj.contains_key(*k)) {
-            obj.insert("properties".into(), json!({}));
-        }
-    };
     match map.get("type") {
         Some(JsonValue::Array(types)) if types.iter().any(|t| t == "object") => {
             map.insert("type".into(), "object".into());
-            ensure_properties(&mut map);
+            ensure_object_properties(&mut map);
             JsonValue::Object(map)
         }
         Some(JsonValue::String(kind)) if kind == "object" => {
-            ensure_properties(&mut map);
+            ensure_object_properties(&mut map);
             JsonValue::Object(map)
         }
         Some(_) => JsonValue::Object(map),
@@ -249,7 +250,7 @@ fn repair_root(schema: JsonValue) -> JsonValue {
             let mut out = JsonObject::new();
             out.insert("type".into(), "object".into());
             out.extend(map);
-            ensure_properties(&mut out);
+            ensure_object_properties(&mut out);
             JsonValue::Object(out)
         }
     }
@@ -382,11 +383,19 @@ pub(crate) fn wire_problem(schema: &JsonValue, rule: Rule) -> Option<Problem> {
 }
 
 /// The schema to send for a tool on a `rule` wire: the input itself when it is
-/// accepted as written, else its lowered copy; `Err` when broken even after
+/// accepted as written (with `"properties": {}` ensured on non-Gemini object roots
+/// that omit `properties`), else its lowered copy; `Err` when broken even after
 /// lowering.
 pub fn wire_input_schema(input: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
     let Some(problem) = wire_problem(input, rule) else {
-        return Ok(input.clone());
+        let mut accepted = input.clone();
+        if rule != Rule::Gemini
+            && let JsonValue::Object(map) = &mut accepted
+            && map.get("type") == Some(&JsonValue::String("object".into()))
+        {
+            ensure_object_properties(map);
+        }
+        return Ok(accepted);
     };
     match repaired_tool_input_schema(input, rule) {
         Some(repaired) => match wire_problem(&repaired, rule) {
@@ -712,5 +721,20 @@ mod tests {
         let (out, report) = accept(&[tool("deep", deep)], Rule::Anthropic);
         assert!(out.is_empty());
         assert!(report[0].reason.contains("maximum nesting depth"), "{}", report[0].reason);
+    }
+
+    #[test]
+    fn accepted_object_root_without_properties_gets_empty_properties_for_non_gemini_wires() {
+        let bare_object = json!({"type": "object"});
+        assert_eq!(wire_input_schema(&bare_object, Rule::Anthropic).unwrap(), json!({"type": "object", "properties": {}}));
+        assert_eq!(wire_input_schema(&bare_object, Rule::OpenAi).unwrap(), json!({"type": "object", "properties": {}}));
+        assert_eq!(wire_input_schema(&bare_object, Rule::Gemini).unwrap(), bare_object);
+
+        let closed_object = json!({"type": "object", "additionalProperties": false});
+        assert_eq!(wire_input_schema(&closed_object, Rule::Anthropic).unwrap(), json!({"type": "object", "additionalProperties": false, "properties": {}}));
+
+        // Root combinator schemas accepted on OpenAI must not receive synthetic empty properties.
+        let combinator = json!({"type": "object", "anyOf": [{"required": ["a"]}, {"required": ["b"]}]});
+        assert_eq!(wire_input_schema(&combinator, Rule::OpenAi).unwrap(), combinator);
     }
 }

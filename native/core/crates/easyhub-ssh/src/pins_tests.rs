@@ -470,3 +470,72 @@ fn openssh_reads_the_annotated_pins_and_the_generated_blocks() {
         assert!(seen.contains("stricthostkeychecking true"), "{name}: {seen}");
     }
 }
+
+/// OpenSSH `ssh -G` verifies that user `SendEnv` directives (including inside `Include`d files and
+/// before a trailing non-matching `Host` block) are completely cleared in all three EasyHub config
+/// paths: generic config (`Include ~/.ssh/config`), per-target resolved config, and snapshot fallback.
+#[test]
+fn openssh_clears_user_sendenv_across_generic_resolved_and_snapshot_configs() {
+    if !tool_runs("ssh", &["-V"]) {
+        eprintln!("skipped: the OpenSSH client tool is not installed here");
+        return;
+    }
+    let sendenv_lines =
+        |dump: &str| -> Vec<String> { dump.lines().filter(|line| line.to_ascii_lowercase().starts_with("sendenv")).map(str::to_owned).collect() };
+
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let home = dir.join("home");
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let extra = ssh_dir.join("extra.conf");
+    std::fs::write(&extra, "Host box.example\n  SendEnv INCLUDED_SECRET\n").unwrap();
+    let user_config_text = format!(
+        "Include {}\nHost box.example\n  HostName 10.0.0.9\n  SendEnv MY_SECRET\nHost *\n  SendEnv LANG LC_*\nHost other.example\n  HostName 10.0.0.2",
+        crate::easyhub_config::word(&extra.to_string_lossy())
+    );
+    let user_config = ssh_dir.join("config");
+    std::fs::write(&user_config, &user_config_text).unwrap();
+
+    // Sanity check: reading the user's config directly leaks SendEnv patterns.
+    let raw_dump = tool_output("ssh", &["-G", "-F", &user_config.to_string_lossy(), "box.example"]);
+    assert!(sendenv_lines(&raw_dump).iter().any(|line| line.contains("MY_SECRET")), "expected raw user config to leak MY_SECRET: {raw_dump}");
+    assert!(sendenv_lines(&raw_dump).iter().any(|line| line.contains("INCLUDED_SECRET")), "expected included config to leak INCLUDED_SECRET: {raw_dump}");
+
+    let known_hosts = dir.join("known_hosts");
+    std::fs::write(&known_hosts, "").unwrap();
+    let own = known_hosts.to_string_lossy().into_owned();
+
+    // 1. Generic EasyHub config (Include ~/.ssh/config followed by Host * / SendEnv -*).
+    let generic = dir.join("generic.conf");
+    std::fs::write(&generic, crate::easyhub_config::easyhub_ssh_config_text(&own, &[], &home)).unwrap();
+    let generic_dump = tool_output("ssh", &["-G", "-F", &generic.to_string_lossy(), "box.example"]);
+    assert!(sendenv_lines(&generic_dump).is_empty(), "generic config leaked SendEnv: {:?}", sendenv_lines(&generic_dump));
+
+    // 2. Resolved per-target config built from the leaked `ssh -G` dump.
+    let host = crate::host_key::ResolvedHost {
+        hostname: "10.0.0.9".to_owned(),
+        port: 22,
+        user: None,
+        known_hosts_files: Vec::new(),
+        global_known_hosts_files: Vec::new(),
+        host_key_algorithms: Vec::new(),
+        host_key_signatures: Vec::new(),
+        proxy_jump: None,
+        proxy_command: false,
+        proxied: false,
+        forwards: Vec::new(),
+    };
+    let resolved_text = crate::resolved_config::resolved_block_text("box.example", &crate::resolved_config::parse_dump(&raw_dump), &host, &own);
+    let resolved_file = dir.join("resolved.conf");
+    std::fs::write(&resolved_file, format!("{resolved_text}\n")).unwrap();
+    let resolved_dump = tool_output("ssh", &["-G", "-F", &resolved_file.to_string_lossy(), "box.example"]);
+    assert!(sendenv_lines(&resolved_dump).is_empty(), "resolved config leaked SendEnv: {:?}", sendenv_lines(&resolved_dump));
+
+    // 3. Snapshot fallback config (inline user config without trailing newline followed by CLEAR_SEND_ENV_BLOCK).
+    let snapshot_text = [crate::easyhub_config::generic_block(&own, &[]), user_config_text, crate::easyhub_config::CLEAR_SEND_ENV_BLOCK.to_owned()].join("\n");
+    let snapshot_file = dir.join("snapshot.conf");
+    std::fs::write(&snapshot_file, snapshot_text).unwrap();
+    let snapshot_dump = tool_output("ssh", &["-G", "-F", &snapshot_file.to_string_lossy(), "box.example"]);
+    assert!(sendenv_lines(&snapshot_dump).is_empty(), "snapshot config leaked SendEnv: {:?}", sendenv_lines(&snapshot_dump));
+}

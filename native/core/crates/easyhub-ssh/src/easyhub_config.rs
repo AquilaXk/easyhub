@@ -22,14 +22,19 @@ pub fn word(path: &str) -> String {
     format!("\"{}\"", path.replace('\\', "/").replace('"', ""))
 }
 
+// WHY: OpenSSH parses CLI `-o` before `-F` and evaluates `SendEnv` cumulatively, so `-o SendEnv=-*` is a no-op;
+// a trailing `Host *` block after user config / `Include` strips every accumulated `SendEnv` pattern.
+pub(crate) const CLEAR_SEND_ENV_BLOCK: &str = "Host *\n  SendEnv -*\n";
+
 /// The config text. EasyHub's file comes first so that `StrictHostKeyChecking=yes` finds a pin there; ssh reads all
 /// the listed files.
 pub fn easyhub_ssh_config_text(known_hosts_file: &str, extra_user_files: &[String], home: &Path) -> String {
     let user_config = home.join(".ssh").join("config");
     format!(
-        "# Written by EasyHub; rewritten on every start.\n{}\nInclude {}\n",
+        "# Written by EasyHub; rewritten on every start.\n{}\nInclude {}\n{}",
         generic_block(known_hosts_file, extra_user_files),
-        word(&user_config.to_string_lossy())
+        word(&user_config.to_string_lossy()),
+        CLEAR_SEND_ENV_BLOCK,
     )
 }
 

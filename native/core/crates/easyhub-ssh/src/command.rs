@@ -20,7 +20,7 @@ pub struct SshTarget {
 /// Options every ssh spawn carries. Windows OpenSSH has no ControlMaster, so multiplexing is switched off
 /// everywhere for identical behavior. Host keys are checked strictly: a key enters known_hosts only through the
 /// pin the user confirmed, never silently from a connection.
-pub const SSH_COMMON_OPTIONS: [&str; 32] = [
+pub const SSH_COMMON_OPTIONS: [&str; 30] = [
     "-o",
     "BatchMode=yes",
     "-o",
@@ -42,13 +42,12 @@ pub const SSH_COMMON_OPTIONS: [&str; 32] = [
     "ForwardX11=no",
     "-o",
     "ForwardX11Trusted=no",
-    // Neutralize user ssh_config directives that execute hooks, leak env vars, or bypass known_hosts.
+    // Neutralize user ssh_config directives that execute hooks or bypass known_hosts.
+    // SendEnv is cumulative and CLI `-o` is parsed before `-F`, so SendEnv is cleared in EasyHub's generated configs.
     "-o",
     "RemoteCommand=none",
     "-o",
     "PermitLocalCommand=no",
-    "-o",
-    "SendEnv=-*",
     "-o",
     "IgnoreUnknown=KnownHostsCommand",
     "-o",

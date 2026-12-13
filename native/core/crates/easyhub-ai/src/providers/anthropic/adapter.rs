@@ -652,7 +652,7 @@ struct AnthropicStream {
     /// Secondary semantic inactivity ceiling so ping-only keepalive frames cannot hold a dead stream open forever.
     semantic_idle_cap: Option<std::time::Duration>,
     semantic_label: &'static str,
-    last_semantic_at: Option<tokio::time::Instant>,
+    last_semantic_at: Option<easyhub_rt::time::Instant>,
 }
 
 impl Drop for AnthropicStream {
@@ -1435,16 +1435,17 @@ impl ModelStream for AnthropicStream {
             // The body is the driver's: a read that outlives the deadline of the phase the attempt is in ends with its fault.
             // Alongside the byte-idle deadline, enforce a secondary semantic inactivity ceiling so ping-only keepalives
             // cannot hold a dead stream open indefinitely.
-            let read = if let (Some(cap), Some(last_semantic)) = (self.semantic_idle_cap, self.last_semantic_at) {
-                let remaining = cap.saturating_sub(last_semantic.elapsed());
-                if remaining.is_zero() {
+            let read = if let (Some(cap), Some(last_semantic)) = (self.semantic_idle_cap, self.last_semantic_at)
+                && let Some(deadline) = last_semantic.checked_add(cap)
+            {
+                if easyhub_rt::time::Instant::now() >= deadline {
                     let connection = body.connection();
                     self.fail_semantic_stall(cap, connection);
                     continue;
                 }
                 tokio::select! {
                     read = body.next() => read,
-                    () = easyhub_rt::time::sleep(remaining) => {
+                    () = easyhub_rt::time::sleep_until(deadline) => {
                         let connection = body.connection();
                         self.fail_semantic_stall(cap, connection);
                         continue;
@@ -1477,7 +1478,7 @@ impl ModelStream for AnthropicStream {
                             let message_started = started(self);
                             let saw_semantic_output = events.iter().any(crate::providers::idle::output);
                             if message_started && (!was_started || saw_semantic_output) {
-                                self.last_semantic_at = Some(tokio::time::Instant::now());
+                                self.last_semantic_at = Some(easyhub_rt::time::Instant::now());
                             }
                             if let Some(attempt) = &self.attempt
                                 && message_started
