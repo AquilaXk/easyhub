@@ -2,12 +2,12 @@
 
 What third-party source, data and licence text is in the tree (or was fetched for it), where it came from, and whether it
 came over the network on 2026-11-15 without the owner's approval. Facts are read from the tree, its provenance files, the
-Cargo registry cache timestamps and the audit of the Codex session (`<build-root>/mig/results/codex-audit/`). The owner
+Cargo registry cache timestamps and the prior third-party import audit. The owner
 decision of 2026-11-15 (downloaded sources approved only for the parts in use) was applied: see "Trim" below; the table
 keeps its original facts and each row says what became of it. Licence texts are in `LICENSES/` (new files marked below).
 
 Reading the "downloaded" column: **yes** = the origin URL or the cache timestamp shows a network fetch on 2026-11-15 and the only
-approval on record is the Codex lead's, not the owner's. **no** = taken from a local copy (the Cargo cache of 2026-11-06, an
+approval on record is from the import pass, not the owner's. **no** = taken from a local copy (the Cargo cache of 2026-11-06, an
 installed Node package of the original) or authored here. **not shown** = the tree does not say how the file reached it.
 
 ## Sources ported into Rust or kept as references
@@ -100,7 +100,7 @@ in the tree or the registry source (line ends normalised to LF); none was fetche
 
 ## Open for the owner
 
-- The sources and data marked "yes" were fetched on 2026-11-15 under the Codex lead's approval only. The parts not in use were
+- The sources and data marked "yes" were fetched on 2026-11-15 during the import pass without explicit owner approval. The parts not in use were
   removed (Trim above); the parts in use remain, awaiting approval after the fact.
 - The 5.3 MB of icu_collator CLDR conformance data is read only by the vendored crate's own `cargo test` (the regression suite of
   the patch), by no workspace test; whether to keep it is the owner's decision.

@@ -811,8 +811,15 @@ fn the_electron_profile_corpus_migrates_verified_and_leaves_electron_files_alone
     assert!(config["notifications"]["devices"]["pc"]["scope"].is_string());
     let connection = rusqlite::Connection::open(data.join("state").join("core.sqlite")).unwrap();
     let count = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let desktop_projects = json(&corpus.join("electron-profile").join("desktop-projects.json"));
+    let expected_aliases: Vec<&str> =
+        desktop_projects["aliases"].as_object().unwrap().values().filter_map(Value::as_str).filter(|alias| !alias.is_empty()).collect();
+    assert!(!expected_aliases.is_empty());
     assert_eq!(count("SELECT count(*) FROM projects"), 2);
-    assert_eq!(count("SELECT count(*) FROM projects WHERE alias = 'mixdog.ai'"), 1);
+    for alias in expected_aliases {
+        let matched: i64 = connection.query_row("SELECT count(*) FROM projects WHERE alias = ?1", [alias], |row| row.get(0)).unwrap();
+        assert_eq!(matched, 1, "missing migrated project alias");
+    }
     assert_eq!(count("SELECT count(*) FROM rooms"), 0);
     assert_eq!(count("SELECT count(*) FROM meta WHERE key LIKE 'migration:%'"), 4);
 

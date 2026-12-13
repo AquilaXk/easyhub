@@ -38,11 +38,11 @@ const trackFavicons = (pageUrl) => {
 };
 
 test('the icon a page declares is read on any origin, with the page it came from', async () => {
-  const { store, guest, fetched } = trackFavicons('https://github.com/easyhub/easyhub');
+  const { store, guest, fetched } = trackFavicons('https://github.com/AquilaXk/easyhub');
   guest.emit('page-favicon-updated', {}, ['https://github.githubassets.com/favicons/favicon.svg']);
   await settle();
   assert.deepEqual(fetched, [
-    ['https://github.githubassets.com/favicons/favicon.svg', 'https://github.com/easyhub/easyhub'],
+    ['https://github.githubassets.com/favicons/favicon.svg', 'https://github.com/AquilaXk/easyhub'],
   ]);
   assert.equal(store.lookup('https://github.com/other').favicon, 'data:icon');
 });

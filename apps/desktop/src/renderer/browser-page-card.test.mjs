@@ -109,7 +109,7 @@ async function withCardDom(run) {
 const FAVICON = 'data:image/png;base64,AAAA';
 const SHOT = 'data:image/jpeg;base64,BBBB';
 const identities = {
-  'https://github.com/easyhub/easyhub/pull/412': {
+  'https://github.com/AquilaXk/easyhub/pull/412': {
     title: 'Composer island · Pull Request #412',
     favicon: FAVICON,
     thumbnail: SHOT,
@@ -147,12 +147,12 @@ function withIdentityCard(url, run) {
 }
 
 test('the card with a screenshot shows the thumbnail, site icon and host, title and path', () =>
-  withIdentityCard('https://github.com/easyhub/easyhub/pull/412', async ({ card }) => {
+  withIdentityCard('https://github.com/AquilaXk/easyhub/pull/412', async ({ card }) => {
     assert.equal(card.querySelector('.transcript-browser-page-thumb img')?.getAttribute('src'), SHOT);
     assert.equal(card.querySelector('.transcript-browser-page-site img')?.getAttribute('src'), FAVICON);
     assert.equal(card.querySelector('.transcript-browser-page-site').textContent, 'github.com');
     assert.equal(card.querySelector('b').textContent, 'Composer island · Pull Request #412');
-    assert.equal(card.querySelector('small').textContent, '/easyhub/easyhub/pull/412');
+    assert.equal(card.querySelector('small').textContent, '/AquilaXk/easyhub/pull/412');
     assert.equal(card.querySelector('button').textContent, 'Open');
   }));
 

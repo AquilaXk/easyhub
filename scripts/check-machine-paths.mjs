@@ -49,8 +49,7 @@ export const ALLOW = [
       'apps/desktop/src/renderer/transcript-tool-row-pairs.test.mjs',
       'apps/desktop/src/main/desktop-state-project.test.mjs',
       'packages/protocol-client/test/live-turn-items.json',
-      'native/core/crates/easyhub-highlight/tests/corpus/bash.docs.txt',
-      'native/core/crates/easyhub-markdown-ansi/tests/corpus/docs.json'
+      'native/core/crates/easyhub-highlight/tests/corpus/bash.docs.txt'
     ),
     why: 'recordings and recording-based tests, named file by file',
   },

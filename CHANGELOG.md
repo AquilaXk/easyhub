@@ -9,4 +9,4 @@ the Unreleased section is empty, and stamps it with the released version.
 
 - Chrome passwords import in one guided flow: EasyHub reads what it can directly (Windows, macOS), then opens Chrome's export page, finds the exported CSV in Downloads, imports it and deletes it. Firefox, Bitwarden, 1Password and LastPass exports work too. Passwords that differ from saved ones wait for your choice, and the import can be undone. Cookie import is removed.
 
-First EasyHub release, derived from mixdog. See `NOTICE.md` for its origin and license attribution.
+First EasyHub release. See `NOTICE.md` for origin and license attribution.

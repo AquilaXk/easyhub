@@ -37,7 +37,7 @@ If SmartScreen appears on Windows, choose **More info**, then **Run anyway**.
 - OpenRouter, DeepSeek, and OpenCode Go
 - Built-in Local Provider: download and run models in the app (Windows x64 with an NVIDIA GPU)
 
-Cursor, Antigravity (Gemini), and MiMo OAuth are off by default under **Settings, Developer**. Using them through OAuth risks account restrictions.
+Cursor and MiMo OAuth are off by default under **Settings, Developer**. Using them through OAuth risks account restrictions.
 
 ## Headless `easyhubd exec`
 

@@ -357,7 +357,7 @@ test('an agent task answer wraps a long heading inside its card', async (t) => {
   const { page, render } = await openMarkdownPage(t);
   await render(
     360,
-    '## See https://github.com/easyhub-app/easyhub/blob/main/apps/desktop/src/renderer/desktop/22-markdown.css#L449-L465\n\nThe answer.',
+    '## See https://github.com/AquilaXk/easyhub/blob/main/apps/desktop/src/renderer/desktop/22-markdown.css#L449-L465\n\nThe answer.',
     { surface: 'taskAnswer' }
   );
   const geometry = await page.evaluate(() => {
@@ -514,7 +514,7 @@ test('a heading with a long URL wraps inside the column', async (t) => {
   const { page, render } = await openMarkdownPage(t);
   await render(
     360,
-    '## See https://github.com/easyhub-app/easyhub/blob/main/apps/desktop/src/renderer/desktop/22-markdown.css#L449-L465'
+    '## See https://github.com/AquilaXk/easyhub/blob/main/apps/desktop/src/renderer/desktop/22-markdown.css#L449-L465'
   );
   const geometry = await page.evaluate(() => {
     const heading = document.querySelector('h2');
