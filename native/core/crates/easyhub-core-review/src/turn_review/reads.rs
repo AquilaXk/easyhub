@@ -205,8 +205,12 @@ impl Inner {
         if too_large {
             reply.insert("diffTooLarge".into(), Value::Bool(true));
         }
+        let contended = super::patch::obj_true(&record, "contended");
         reply.insert("snapshotKind".into(), Value::String("scoped".into()));
-        reply.insert("revertMode".into(), Value::String("scoped".into()));
+        reply.insert("revertMode".into(), Value::String(if contended { "" } else { "scoped" }.into()));
+        if contended {
+            reply.insert("contended".into(), Value::Bool(true));
+        }
         reply.insert("checkpointId".into(), Value::String(clean(obj_str(&record, "checkpointId")).to_owned()));
         reply.insert("patchTruncated".into(), Value::Bool(false));
         reply.insert("authoritative".into(), Value::Bool(true));
@@ -305,12 +309,15 @@ impl Inner {
             let mut state = t.lock();
             tracker_view(&self.differ, &mut state, &root, &mut LineDiffBudget::default())
         });
-        let worktree = tracker.as_ref().is_some_and(|t| !t.contended() && t.snapshot().is_some());
+        let contended = tracker.as_ref().is_some_and(|t| t.contended());
+        let worktree = tracker.as_ref().is_some_and(|t| !t.contended() && t.snapshot().is_some_and(|s| s.is_git_repo()));
         let mut revert_mode = "";
-        if worktree {
-            revert_mode = "worktree";
-        } else if tracker.as_ref().is_some_and(|t| t.lock().valid) && view.as_ref().is_some_and(|v| !v.files.is_empty()) {
-            revert_mode = "tracked";
+        if !contended {
+            if worktree {
+                revert_mode = "worktree";
+            } else if tracker.as_ref().is_some_and(|t| t.lock().valid) && view.as_ref().is_some_and(|v| !v.files.is_empty()) {
+                revert_mode = "tracked";
+            }
         }
         let (files, patch, too_large) =
             per_file_review(view.as_ref().map(|v| v.files.clone()).unwrap_or_default(), view.as_ref().map_or("", |v| v.patch.as_str()));
@@ -327,6 +334,10 @@ impl Inner {
         }
         reply.insert("snapshotKind".into(), Value::String(if worktree { "worktree" } else { "tool" }.into()));
         reply.insert("revertMode".into(), Value::String(revert_mode.into()));
+        if contended {
+            reply.insert("contended".into(), Value::Bool(true));
+            reply.insert("revertRefusedReason".into(), Value::String(super::patch::CONTENDED_UNDO_REASON.into()));
+        }
         reply.insert("checkpointId".into(), Value::String(checkpoint));
         reply.insert("patchTruncated".into(), Value::Bool(false));
         reply.insert("authoritative".into(), Value::Bool(turn_generation.is_some() && tracker.is_some()));
@@ -455,7 +466,7 @@ impl Inner {
             "pending"
         } else if let Some(rec) = &record {
             let n = |key: &str| rec.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-            if n("files") || n("outside") { "ready" } else { "none" }
+            if n("files") || n("outside") || n("unattributedFiles") { "ready" } else { "none" }
         } else {
             "missing"
         };

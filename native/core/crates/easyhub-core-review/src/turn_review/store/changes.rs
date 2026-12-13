@@ -265,6 +265,10 @@ fn change_content(record: &Obj) -> String {
         },
         get("files"),
         get("outside"),
+        get("unattributedFiles"),
+        record.get("contended").cloned().unwrap_or(Value::Bool(false)),
+        record.get("baselineTree").cloned().unwrap_or(Value::Null),
+        record.get("afterTree").cloned().unwrap_or(Value::Null),
     ]))
 }
 
@@ -295,7 +299,7 @@ fn bound_change_record(state: &ChangeState, mut record: Obj, prior_bytes: usize)
     }
     // Replay patches and display patches share one budget, measured in UTF-8 bytes.
     let mut targets: Vec<(&'static str, usize, usize)> = Vec::new();
-    for list in ["files", "outside"] {
+    for list in ["files", "outside", "unattributedFiles"] {
         if let Some(files) = record.get(list).and_then(Value::as_array) {
             for (i, file) in files.iter().enumerate() {
                 if let Some(o) = file.as_object() {
@@ -424,6 +428,33 @@ fn candidate_of(prior: Option<&Obj>, checkpoint_id: &str, next: &Obj) -> Obj {
     if !outside.is_empty() {
         candidate.insert("outside".into(), Value::Array(outside));
     }
+    // Opt-in exec/bash changes captured by the shadow snapshot (separated from primary file-tool segments).
+    let mut unattributed: Vec<Obj> = obj_list(next, "unattributedFiles")
+        .into_iter()
+        .map(|mut file| {
+            file.insert("state".into(), Value::String("applied".into()));
+            file
+        })
+        .collect();
+    let present_unattr: Vec<String> = unattributed.iter().map(|f| root_key(obj_str(f, "path"))).collect();
+    for file in prior.map(|p| obj_list(p, "unattributedFiles")).unwrap_or_default() {
+        if obj_str(&file, "state") == "reverted" && !present_unattr.contains(&root_key(obj_str(&file, "path"))) {
+            unattributed.push(file);
+        }
+    }
+    unattributed.sort_by(|l, r| locale_compare(obj_str(l, "path"), obj_str(r, "path")));
+    if !unattributed.is_empty() {
+        candidate.insert("unattributedFiles".into(), Value::Array(unattributed.into_iter().map(Value::Object).collect()));
+    }
+    if next.get("contended") == Some(&Value::Bool(true)) {
+        candidate.insert("contended".into(), Value::Bool(true));
+    }
+    for tree_key in ["baselineTree", "afterTree"] {
+        let val = clean(obj_str(next, tree_key));
+        if !val.is_empty() {
+            candidate.insert(tree_key.into(), Value::String(val.to_owned()));
+        }
+    }
     candidate
 }
 
@@ -453,12 +484,19 @@ fn upsert_sync(fs: &dyn BlockingFs, ctx: &Ctx, checkpoint_id: &str, next: &Obj, 
     Ok(((*stored).clone(), true))
 }
 
-fn update_sync(fs: &dyn BlockingFs, ctx: &Ctx, checkpoint_id: &str, mutate: impl FnOnce(&Record) -> Option<Vec<Obj>>, now: f64) -> io::Result<Option<Record>> {
+fn update_sync_field(
+    fs: &dyn BlockingFs,
+    ctx: &Ctx,
+    checkpoint_id: &str,
+    field: &'static str,
+    mutate: impl FnOnce(&Record) -> Option<Vec<Obj>>,
+    now: f64,
+) -> io::Result<Option<Record>> {
     let Some(state) = load_state(fs, ctx) else { return Ok(None) };
     let Some(prior) = state.records.get(checkpoint_id) else { return Ok(None) };
     let Some(files) = mutate(&prior.record) else { return Ok(Some((*prior.record).clone())) };
     let mut record = (*prior.record).clone();
-    record.insert("files".into(), Value::Array(files.into_iter().map(Value::Object).collect()));
+    record.insert(field.into(), Value::Array(files.into_iter().map(Value::Object).collect()));
     record.insert("revision".into(), easyhub_js::json_number(number(&record, "revision") + 1.0));
     record.insert("updatedAt".into(), easyhub_js::json_number(now));
     let stored = store_change_record(fs, ctx, &state, record, prior.bytes, Vec::new())?;
@@ -552,6 +590,18 @@ impl Store {
         checkpoint_id: &str,
         mutate: impl FnOnce(&Record) -> Option<Vec<Obj>> + Send + 'static,
     ) -> io::Result<Option<Record>> {
+        self.update_turn_change_bucket(session_id, checkpoint_id, "files", mutate).await
+    }
+
+    /// Apply `mutate(record)` to a named file-bucket field (`"files"` or `"unattributedFiles"`)
+    /// and bump the revision. Serialized with every other write of the session.
+    pub async fn update_turn_change_bucket(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        field: &'static str,
+        mutate: impl FnOnce(&Record) -> Option<Vec<Obj>> + Send + 'static,
+    ) -> io::Result<Option<Record>> {
         let id = clean(session_id).to_owned();
         let key = clean(checkpoint_id).to_owned();
         if id.is_empty() || key.is_empty() {
@@ -561,7 +611,7 @@ impl Store {
         let result = async {
             self.prepare_changes_dir().await?;
             let (ctx, now) = (self.changes_ctx(&id), self.disk.now_ms());
-            self.locked_job(&id, move |fs| update_sync(fs, &ctx, &key, mutate, now)).await?
+            self.locked_job(&id, move |fs| update_sync_field(fs, &ctx, &key, field, mutate, now)).await?
         }
         .await;
         drop(guard);

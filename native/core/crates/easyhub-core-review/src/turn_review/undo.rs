@@ -12,13 +12,18 @@ use super::apply::record_files;
 use super::freeze::edit_change_file;
 use super::line_diff::LineDiffBudget;
 use super::nodepath;
+use super::patch::CONTENDED_UNDO_REASON;
 use super::patch::change_path_key;
 use super::patch::clean;
 use super::patch::file_state;
 use super::patch::find_change_file;
 use super::patch::obj_str;
+use super::patch::obj_true;
 use super::patch::stored_change_file;
 use super::patch::turn_changes_reply;
+use super::ports::RestoreMode;
+use super::ports::RestoreOutcome;
+use super::ports::SnapshotRestoreError;
 use super::review_diff::Obj;
 use super::service::Inner;
 use super::service::Tracker;
@@ -108,27 +113,42 @@ fn tracked_targets(tracker: &Tracker, root: &PatchRoot, file: Option<&str>) -> R
     Ok(targets)
 }
 
-/// The record files an Undo (`reverse`) or Reapply takes: the one named, which must be in the state the verb leaves from,
-/// or every file in it.
-fn change_targets(record: &Record, file: Option<&str>, reverse: bool) -> Result<Vec<Obj>, ReviewError> {
+/// The record files of a named bucket (`"files"` or `"unattributedFiles"`) an Undo (`reverse`)
+/// or Reapply takes: the one named, which must be in the state the verb leaves from, or every file in it.
+fn bucket_change_targets(record: &Record, bucket: &'static str, file: Option<&str>, reverse: bool) -> Result<Vec<Obj>, ReviewError> {
     let verb = if reverse { "undone" } else { "reapplied" };
     let from = if reverse { "applied" } else { "reverted" };
+    let entries: Vec<Obj> = record.get(bucket).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_object).cloned().collect()).unwrap_or_default();
     match file {
         Some(file) => {
-            let matched = find_change_file(record, file).ok_or_else(|| ReviewError::new(format!("{file} is not part of this turn's changes")))?;
-            if file_state(matched) != from {
-                return Err(ReviewError::new(format!("{} is already {verb}", obj_str(matched, "path"))));
+            let matched = if bucket == "files" {
+                find_change_file(record, file).cloned()
+            } else {
+                let key = change_path_key(file);
+                entries
+                    .iter()
+                    .find(|entry| change_path_key(obj_str(entry, "path")) == key)
+                    .or_else(|| entries.iter().find(|entry| !obj_str(entry, "oldPath").is_empty() && change_path_key(obj_str(entry, "oldPath")) == key))
+                    .cloned()
             }
-            Ok(vec![matched.clone()])
+            .ok_or_else(|| ReviewError::new(format!("{file} is not part of this turn's changes")))?;
+            if file_state(&matched) != from {
+                return Err(ReviewError::new(format!("{} is already {verb}", obj_str(&matched, "path"))));
+            }
+            Ok(vec![matched])
         }
         None => {
-            let all: Vec<Obj> = record_files(record).into_iter().filter(|entry| file_state(entry) == from).collect();
+            let all: Vec<Obj> = entries.into_iter().filter(|entry| file_state(entry) == from).collect();
             if all.is_empty() {
                 return Err(ReviewError::new(format!("this turn has no changes to be {verb}")));
             }
             Ok(all)
         }
     }
+}
+
+fn change_targets(record: &Record, file: Option<&str>, reverse: bool) -> Result<Vec<Obj>, ReviewError> {
+    bucket_change_targets(record, "files", file, reverse)
 }
 
 impl Inner {
@@ -148,13 +168,20 @@ impl Inner {
 
     /// Persist `state` for the record files under `keys`, bumping the revision when anything
     /// changed: the one state write of composer and historical Undo.
-    async fn write_turn_change_state(&self, owner: &str, checkpoint_id: &str, keys: &IndexSet<String>, state: &'static str) -> std::io::Result<Option<Record>> {
+    async fn write_turn_change_state_in(
+        &self,
+        owner: &str,
+        checkpoint_id: &str,
+        bucket: &'static str,
+        keys: &IndexSet<String>,
+        state: &'static str,
+    ) -> std::io::Result<Option<Record>> {
         let keys = keys.clone();
         self.store
-            .update_turn_change_record(owner, checkpoint_id, move |current| {
+            .update_turn_change_bucket(owner, checkpoint_id, bucket, move |current| {
                 let mut changed = false;
                 let files: Vec<Obj> = current
-                    .get("files")
+                    .get(bucket)
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_object).cloned().collect::<Vec<_>>())
                     .unwrap_or_default()
@@ -171,6 +198,10 @@ impl Inner {
                 changed.then_some(files)
             })
             .await
+    }
+
+    async fn write_turn_change_state(&self, owner: &str, checkpoint_id: &str, keys: &IndexSet<String>, state: &'static str) -> std::io::Result<Option<Record>> {
+        self.write_turn_change_state_in(owner, checkpoint_id, "files", keys, state).await
     }
 
     /// A state write failed after the worktree changed and could not be undone: mark those files
@@ -234,9 +265,16 @@ impl Inner {
         }
     }
 
-    /// Reverse-apply (`reverse`) or forward-apply the record files `targets` against the current
-    /// disk, all-or-nothing. Then their state is recorded. Resolves to the updated record.
-    async fn mutate_record_files(&self, owner: &str, record: &Record, targets: &[Obj], reverse: bool) -> Result<Option<Record>, ReviewError> {
+    /// Reverse-apply (`reverse`) or forward-apply the record files `targets` in `bucket` against
+    /// the current disk, all-or-nothing. Then their state is recorded. Resolves to the updated record.
+    async fn mutate_record_bucket_files(
+        &self,
+        owner: &str,
+        record: &Record,
+        bucket: &'static str,
+        targets: &[Obj],
+        reverse: bool,
+    ) -> Result<Option<Record>, ReviewError> {
         let verb = if reverse { "undone" } else { "reapplied" };
         let checkpoint_id = clean(obj_str(record, "checkpointId")).to_owned();
         if let Some(blocked) = targets.iter().find(|entry| entry.get("revertable") != Some(&Value::Bool(true))) {
@@ -246,16 +284,21 @@ impl Inner {
             };
             return Err(ReviewError::new(format!("{} cannot be {verb}: {reason}", obj_str(blocked, "path"))));
         }
-        let scope = ReplayRoot { root: obj_str(record, "root"), kind: obj_str(record, "kind"), counts: obj_str(record, "counts") };
+        // Unattributed shadow-snapshot diffs use the repository's line-ending conversion when Git,
+        // or raw bytes when non-Git (`kind != "git"`).
+        let counts = if bucket == "unattributedFiles" { "" } else { obj_str(record, "counts") };
+        let scope = ReplayRoot { root: obj_str(record, "root"), kind: obj_str(record, "kind"), counts };
         apply_turn_change_files(self.disk.as_ref(), self.git.as_ref(), &scope, targets, reverse).await?;
         // State lands only after git applied every target; a state that cannot land takes the
         // worktree change back with it.
         let keys: IndexSet<String> = targets.iter().map(|entry| change_path_key(obj_str(entry, "path"))).collect();
-        let updated = match self.write_turn_change_state(owner, &checkpoint_id, &keys, if reverse { "reverted" } else { "applied" }).await {
+        let updated = match self.write_turn_change_state_in(owner, &checkpoint_id, bucket, &keys, if reverse { "reverted" } else { "applied" }).await {
             Ok(updated) => updated,
             Err(error) => {
                 if let Err(rollback) = apply_turn_change_files(self.disk.as_ref(), self.git.as_ref(), &scope, targets, !reverse).await {
-                    self.mark_turn_change_state_unknown(owner, &checkpoint_id, &keys).await;
+                    if bucket == "files" {
+                        self.mark_turn_change_state_unknown(owner, &checkpoint_id, &keys).await;
+                    }
                     self.refresh_latest_turn_review(owner, record, targets, reverse).await;
                     return Err(ReviewError::new(format!(
                         "turn changes were {verb} but could not be recorded ({error}), and restoring the worktree failed ({}); Undo/Reapply of those files is disabled",
@@ -267,6 +310,10 @@ impl Inner {
         };
         self.refresh_latest_turn_review(owner, record, targets, reverse).await;
         Ok(updated)
+    }
+
+    async fn mutate_record_files(&self, owner: &str, record: &Record, targets: &[Obj], reverse: bool) -> Result<Option<Record>, ReviewError> {
+        self.mutate_record_bucket_files(owner, record, "files", targets, reverse).await
     }
 
     /// Undo a sealed turn's applied record files (all, or the one named).
@@ -328,11 +375,14 @@ impl Inner {
 
     /// Reverse-apply the latest turn's own changes: every file its own tools wrote or the own file
     /// the user picked. A sealed turn undoes its change record (state included); a running one its
-    /// tracker's own segments.
+    /// tracker's own segments. Refused when two sessions contended on the same worktree (FreeHand rule).
     async fn revert_latest_turn_unlocked(&self, worktree: &str, owner: &str, file: Option<&str>, expected: &str) -> Result<Restored, ReviewError> {
         let tracker = self.tracker_of(owner);
         if let Some(t) = &tracker {
             assert_checkpoint_matches(expected, &t.meta.checkpoint_id)?;
+            if t.contended() {
+                return Err(ReviewError::new(CONTENDED_UNDO_REASON));
+            }
         }
         if tracker.as_ref().is_none_or(|t| t.sealed()) {
             let own = tracker.as_ref().map(|t| clean(&t.meta.checkpoint_id).to_owned()).filter(|c| !c.is_empty());
@@ -345,6 +395,9 @@ impl Inner {
             }
             let record = if checkpoint_id.is_empty() { None } else { self.store.load_turn_change_record(owner, &checkpoint_id).await };
             if let Some(record) = record {
+                if obj_true(&record, "contended") {
+                    return Err(ReviewError::new(CONTENDED_UNDO_REASON));
+                }
                 let record = self.with_unknown_change_states(owner, Some(record)).expect("record");
                 return self.revert_recorded_turn(owner, record, file).await;
             }
@@ -418,6 +471,30 @@ impl Inner {
         revision: f64,
         reverse: bool,
     ) -> Result<Reply, ReviewError> {
+        self.mutate_turn_changes_bucket(session_id, checkpoint_id, "files", file, revision, reverse).await
+    }
+
+    /// Opt-in Undo (`reverse`) or Reapply of unattributed (`exec`/bash) changes for one turn.
+    pub(super) async fn mutate_unattributed_turn_changes(
+        self: &Arc<Self>,
+        session_id: &str,
+        checkpoint_id: &str,
+        file: Option<&str>,
+        revision: f64,
+        reverse: bool,
+    ) -> Result<Reply, ReviewError> {
+        self.mutate_turn_changes_bucket(session_id, checkpoint_id, "unattributedFiles", file, revision, reverse).await
+    }
+
+    async fn mutate_turn_changes_bucket(
+        self: &Arc<Self>,
+        session_id: &str,
+        checkpoint_id: &str,
+        bucket: &'static str,
+        file: Option<&str>,
+        revision: f64,
+        reverse: bool,
+    ) -> Result<Reply, ReviewError> {
         let owner = clean(session_id).to_owned();
         if owner.is_empty() {
             return Err(ReviewError::new("turn changes are unavailable without a session"));
@@ -437,17 +514,75 @@ impl Inner {
             let Some(record) = inner.with_unknown_change_states(&owner2, loaded) else {
                 return Err(ReviewError::new("turn changes are unavailable: no record for this turn"));
             };
+            if reverse && obj_true(&record, "contended") {
+                return Err(ReviewError::new(CONTENDED_UNDO_REASON));
+            }
             let current = super::patch::obj_f64(&record, "revision");
             if current != revision && !(current.is_nan() && revision.is_nan()) {
                 return Err(ReviewError::new("turn changes changed; refresh"));
             }
-            let targets = change_targets(&record, file.as_deref().filter(|f| !f.is_empty()), reverse)?;
-            let updated = inner.mutate_record_files(&owner2, &record, &targets, reverse).await?;
+            let targets = if bucket == "files" {
+                change_targets(&record, file.as_deref().filter(|f| !f.is_empty()), reverse)?
+            } else {
+                bucket_change_targets(&record, bucket, file.as_deref().filter(|f| !f.is_empty()), reverse)?
+            };
+            let updated = inner.mutate_record_bucket_files(&owner2, &record, bucket, &targets, reverse).await?;
             let updated = inner.with_unknown_change_states(&owner2, updated);
             let status = if updated.is_some() { "ready" } else { "missing" };
             let reply = turn_changes_reply(status, &checkpoint_id, updated.as_ref(), false, None)?;
             // The viewer caches this reply as it caches a read: the same `ignored` flags.
             Ok(if updated.is_some() { inner.with_ignored_change_files(&owner2, reply).await } else { reply })
+        })
+        .await
+    }
+
+    /// Restores a turn's files from its shadow snapshot baseline under `mode` (`Strict`, `ThreeWay`,
+    /// or `ForceWithBackup` with an `overwritten` rollback commit). Refused fail-closed when
+    /// contended or when a nested `.git` is found.
+    pub(super) async fn restore_turn_with_mode(
+        self: &Arc<Self>,
+        worktree: &str,
+        session_id: &str,
+        checkpoint_id: &str,
+        paths: &[String],
+        mode: RestoreMode,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        let owner = clean(session_id).to_owned();
+        if owner.is_empty() {
+            return Err(SnapshotRestoreError::Review(ReviewError::new("turn restore is unavailable without a session")));
+        }
+        let checkpoint_id = self.required_checkpoint_id(checkpoint_id)?;
+        let worktree_owned = worktree.to_owned();
+        let paths_owned = paths.to_vec();
+        let inner = self.clone();
+        let owner2 = owner.clone();
+        self.serialize_mutation(&owner, async move {
+            if let Some(tracker) = inner.tracker_of(&owner2)
+                && clean(&tracker.meta.checkpoint_id) == checkpoint_id
+            {
+                if tracker.contended() {
+                    return Err(SnapshotRestoreError::Review(ReviewError::new(CONTENDED_UNDO_REASON)));
+                }
+                if let Some(snapshot) = tracker.snapshot() {
+                    let record = inner.store.load_turn_change_record(&owner2, &checkpoint_id).await;
+                    let expected = record.as_ref().map(|r| clean(obj_str(r, "afterTree")).to_owned()).filter(|t| !t.is_empty());
+                    return snapshot.restore_paths(expected.as_deref(), &paths_owned, mode, &checkpoint_id).await;
+                }
+            }
+            let Some(record) = inner.store.load_turn_change_record(&owner2, &checkpoint_id).await else {
+                return Err(SnapshotRestoreError::Review(ReviewError::new("turn changes are unavailable: no record for this turn")));
+            };
+            if obj_true(&record, "contended") {
+                return Err(SnapshotRestoreError::Review(ReviewError::new(CONTENDED_UNDO_REASON)));
+            }
+            let baseline = clean(obj_str(&record, "baselineTree")).to_owned();
+            if baseline.is_empty() {
+                return Err(SnapshotRestoreError::Review(ReviewError::new("turn baseline tree is unavailable")));
+            }
+            let expected = clean(obj_str(&record, "afterTree")).to_owned();
+            let root = clean(obj_str(&record, "root"));
+            let target_root = if root.is_empty() { worktree_owned.as_str() } else { root };
+            inner.worktrees.restore_tree(target_root, &baseline, (!expected.is_empty()).then_some(expected.as_str()), &paths_owned, mode, &checkpoint_id).await
         })
         .await
     }

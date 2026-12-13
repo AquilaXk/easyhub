@@ -36,10 +36,15 @@ pub const PATCH_EDIT_MAX_BYTES: usize = 64 * 1024 * 1024;
 // Room for one maximum-size edit's before and after content plus small edits.
 pub const MAX_TRACKED_CONTENT_BYTES: usize = 2 * PATCH_EDIT_MAX_BYTES + 32 * 1024 * 1024;
 
+/// `pathKey`: trimmed, folded when `ignore_case` is true.
+pub fn path_key_for(value: &str, ignore_case: bool) -> String {
+    let text = clean(value);
+    if ignore_case { text.to_lowercase() } else { text.to_owned() }
+}
+
 /// `pathKey`: trimmed, folded on Windows.
 pub fn path_key(value: &str) -> String {
-    let text = clean(value);
-    if cfg!(windows) { text.to_lowercase() } else { text.to_owned() }
+    path_key_for(value, cfg!(windows))
 }
 
 /// `displayPath`: forward slashes, no leading `a/` or `b/`.
@@ -195,9 +200,9 @@ pub struct PatchRoot {
 
 /// `trackerPatchRoot(tracker, fallback)`.
 pub fn patch_root(meta: &TrackerMeta, snapshot: Option<&Arc<dyn WorktreeBase>>, fallback: &str) -> PatchRoot {
-    let git_root = snapshot.map(|s| clean(&s.root()).to_owned()).filter(|r| !r.is_empty());
-    let git = git_root.is_some();
-    let root = git_root.unwrap_or_else(|| {
+    let snap_root = snapshot.map(|s| clean(&s.root()).to_owned()).filter(|r| !r.is_empty());
+    let git = snapshot.is_some_and(|s| !clean(&s.root()).is_empty() && s.is_git_repo());
+    let root = snap_root.unwrap_or_else(|| {
         let own = clean(&meta.worktree_root);
         if own.is_empty() { clean(fallback).to_owned() } else { own.to_owned() }
     });

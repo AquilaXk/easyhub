@@ -690,16 +690,22 @@ fn undo_blocker(files: &[&Obj]) -> String {
     }
 }
 
+pub const CONTENDED_UNDO_REASON: &str = "undo is refused: multiple sessions contended on the same worktree";
+
 /// The fixed TurnChangesReply contract.
 pub fn turn_changes_reply(status: &str, checkpoint_id: &str, record: Option<&Obj>, patch: bool, file: Option<&str>) -> Result<Obj, ReviewError> {
     let files = record_files(record, "files");
     // Edits outside a Git turn's root are listed beside its files but are view-only: Undo, Reapply
     // and the blocker never see them.
     let outside = record_files(record, "outside");
+    let unattributed = record_files(record, "unattributedFiles");
+    let contended = record.is_some_and(|r| obj_true(r, "contended"));
     let ready = status == "ready";
-    let blocker = undo_blocker(&files);
+    let blocker = if contended { CONTENDED_UNDO_REASON.to_owned() } else { undo_blocker(&files) };
     let mut reason = String::new();
-    if !files.is_empty() {
+    if contended {
+        reason = CONTENDED_UNDO_REASON.to_owned();
+    } else if !files.is_empty() {
         if status == "pending" {
             reason = "the turn is still running".to_owned();
         } else if !blocker.is_empty() {
@@ -720,8 +726,28 @@ pub fn turn_changes_reply(status: &str, checkpoint_id: &str, record: Option<&Obj
     reply.insert("revision".into(), if revision.is_nan() || revision == 0.0 { Value::from(0) } else { easyhub_js::json_number(revision) });
     reply.insert("root".into(), Value::String(record.map_or("", |r| clean(obj_str(r, "root"))).to_owned()));
     reply.insert("files".into(), Value::Array(listed.into_iter().map(Value::Object).collect()));
-    reply.insert("canUndo".into(), Value::Bool(ready && blocker.is_empty()));
+    reply.insert("canUndo".into(), Value::Bool(ready && !contended && blocker.is_empty()));
     reply.insert("canReapply".into(), Value::Bool(ready && files.iter().any(|entry| obj_str(entry, "state") == "reverted" && obj_true(entry, "revertable"))));
+    if contended {
+        reply.insert("contended".into(), Value::Bool(true));
+    }
+    if !unattributed.is_empty() {
+        let unattr_blocker = if contended { CONTENDED_UNDO_REASON.to_owned() } else { undo_blocker(&unattributed) };
+        let public_unattr: Vec<Value> = unattributed
+            .iter()
+            .map(|f| {
+                let mut item = public_change_file(f);
+                item.insert("origin".into(), Value::String(obj_str(f, "origin").to_owned()));
+                Value::Object(item)
+            })
+            .collect();
+        reply.insert("unattributedFiles".into(), Value::Array(public_unattr));
+        reply.insert("canUndoUnattributed".into(), Value::Bool(ready && !contended && unattr_blocker.is_empty()));
+        reply.insert(
+            "canReapplyUnattributed".into(),
+            Value::Bool(ready && unattributed.iter().any(|entry| obj_str(entry, "state") == "reverted" && obj_true(entry, "revertable"))),
+        );
+    }
     if !reason.is_empty() {
         reply.insert("reason".into(), Value::String(reason));
     }

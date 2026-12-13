@@ -1,6 +1,12 @@
 //! Replaying a record's patches: the `git apply` that undoes (reverse) or reapplies (forward) a
 //! turn's own writes, all-or-nothing (Node `turn-changes.mjs`, `applyTurnChangeFiles`).
 
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+
 use easyhub_core_api::turn_review::ReviewError;
 use serde_json::Value;
 
@@ -14,9 +20,121 @@ use super::patch::safe_change_path;
 use super::patch::split_patch_sections;
 use super::ports::APPLY_TIMEOUT;
 use super::ports::GitOptions;
+use super::ports::ReadFs;
 use super::ports::ReviewDisk;
 use super::ports::ReviewGit;
 use super::review_diff::Obj;
+
+// WHY: bounds descendant directory walk against deep-tree/cycle DoS during nested `.git` checks; exceeding fails closed.
+const MAX_NESTED_GIT_SCAN_DEPTH: usize = 32;
+// WHY: bounds total entries scanned during nested `.git` descendant checks; exceeding fails closed.
+const MAX_NESTED_GIT_SCAN_ENTRIES: usize = 10_000;
+
+/// Fail-Closed nested `.git` guard (`_check_restore`): refuses a restore immediately if any
+/// target path touches `.git`, has a nested `.git` at an ancestor directory under `root`, or
+/// targets a directory containing a descendant `.git` (or exceeds scan bounds).
+/// When `reject_root_git` is `true` (a plain non-Git folder turn), a `.git` created at `root`
+/// itself also fails closed.
+pub async fn check_restore_nested_git(disk: &dyn ReviewDisk, root: &str, reject_root_git: bool, rel_paths: &[String]) -> Result<(), ReviewError> {
+    let root_path = PathBuf::from(root);
+    if reject_root_git {
+        match disk.lstat(&root_path.join(".git")).await {
+            Ok(Some(_)) => {
+                return Err(ReviewError::new("restore refused: nested .git repository found at worktree root"));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(ReviewError::new(format!("restore refused: could not verify worktree root .git: {error}")));
+            }
+        }
+    }
+    let mut checked_ancestors: HashSet<PathBuf> = HashSet::new();
+    let mut checked_targets: HashSet<PathBuf> = HashSet::new();
+    for raw in rel_paths {
+        let rel = clean(raw).replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.iter().any(|seg| seg.eq_ignore_ascii_case(".git") || *seg == "..") {
+            return Err(ReviewError::new(format!("restore refused: path {rel} touches a .git boundary")));
+        }
+        // Check every intermediate ancestor directory between `root` (exclusive) and the target (exclusive).
+        let mut cursor = root_path.clone();
+        for seg in segments.iter().take(segments.len().saturating_sub(1)) {
+            cursor.push(seg);
+            if checked_ancestors.insert(cursor.clone()) {
+                match disk.lstat(&cursor.join(".git")).await {
+                    Ok(Some(_)) => {
+                        return Err(ReviewError::new(format!("restore refused: nested .git repository found at ancestor of {rel}")));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(ReviewError::new(format!("restore refused: could not inspect ancestor of {rel}: {error}")));
+                    }
+                }
+            }
+        }
+        // Check the target itself and any descendants if it is a directory on disk.
+        let target = root_path.join(&rel);
+        if !checked_targets.insert(target.clone()) {
+            continue;
+        }
+        match disk.lstat(&target).await {
+            Ok(Some(stat)) if stat.is_dir => {
+                if scan_dir_for_nested_git(disk, &target, &rel).await? {
+                    return Err(ReviewError::new(format!("restore refused: nested .git repository found inside {rel}")));
+                }
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => {
+                return Err(ReviewError::new(format!("restore refused: could not inspect target {rel}: {error}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounded iterative walk of `dir` on the interactive read lane; returns `Ok(true)` if any
+/// descendant is named `.git` (ASCII case-insensitive), `Err` fail-closed if scan limits or I/O fail.
+async fn scan_dir_for_nested_git(disk: &dyn ReviewDisk, dir: &Path, label: &str) -> Result<bool, ReviewError> {
+    let start = dir.to_owned();
+    let label_owned = label.to_owned();
+    let result: Arc<Mutex<Option<Result<bool, ReviewError>>>> = Arc::new(Mutex::new(None));
+    let out = result.clone();
+    disk.blocking_read(Box::new(move |fs: &dyn ReadFs| {
+        let found = scan_dir_sync(fs, &start, &label_owned);
+        *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+    }))
+    .await
+    .map_err(|error| ReviewError::new(format!("restore refused: could not scan {label} for nested .git: {error}")))?;
+    let taken = result.lock().unwrap_or_else(|e| e.into_inner()).take();
+    taken.unwrap_or_else(|| Err(ReviewError::new(format!("restore refused: nested .git scan did not complete for {label}"))))
+}
+
+fn scan_dir_sync(fs: &dyn ReadFs, start: &Path, label: &str) -> Result<bool, ReviewError> {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_owned(), 0)];
+    let mut visited = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_NESTED_GIT_SCAN_DEPTH {
+            return Err(ReviewError::new(format!("restore refused: directory depth under {label} exceeded nested .git scan limit")));
+        }
+        let entries = fs.list(&current).map_err(|error| ReviewError::new(format!("restore refused: failed to read {label}: {error}")))?;
+        for (name, _is_file, is_dir) in entries {
+            visited += 1;
+            if visited > MAX_NESTED_GIT_SCAN_ENTRIES {
+                return Err(ReviewError::new(format!("restore refused: directory entries under {label} exceeded nested .git scan limit")));
+            }
+            if name.eq_ignore_ascii_case(".git") {
+                return Ok(true);
+            }
+            if is_dir {
+                stack.push((current.join(name), depth + 1));
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// The scope of a replay: the directory the patches were taken against and how they were taken.
 pub struct ReplayRoot<'a> {
@@ -117,6 +235,18 @@ pub async fn apply_turn_change_files(
     reverse: bool,
 ) -> Result<String, ReviewError> {
     let root = assert_recorded_root(disk, git, record).await?;
+    let mut rel_paths: Vec<String> = Vec::with_capacity(files.len() * 2);
+    for file in files {
+        let path = clean(obj_str(file, "path"));
+        if !path.is_empty() {
+            rel_paths.push(path.to_owned());
+        }
+        let old = clean(obj_str(file, "oldPath"));
+        if !old.is_empty() {
+            rel_paths.push(old.to_owned());
+        }
+    }
+    check_restore_nested_git(disk, &root, record.kind != "git", &rel_paths).await?;
     let input = patch_input(files, reverse)?;
     // An older Git record (worktree diff) replays with the repository's own line-ending
     // conversion, the semantics the shadow snapshot hashed with. A record of the session's own tool

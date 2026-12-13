@@ -24,20 +24,26 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use easyhub_core_api::turn_review::ReviewContent;
+use easyhub_core_api::turn_review::ReviewError;
 use indexmap::IndexMap;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::apply::check_restore_nested_git;
 use super::nodepath;
 use super::patch::clean;
 use super::patch::split_patch_sections;
+use super::ports::ConflictFile;
 use super::ports::GC_TIMEOUT;
 use super::ports::GitOptions;
 use super::ports::GitRun;
 use super::ports::OUTPUT_OVERFLOW;
+use super::ports::RestoreMode;
+use super::ports::RestoreOutcome;
 use super::ports::ReviewDisk;
 use super::ports::ReviewGit;
+use super::ports::SnapshotRestoreError;
 use super::review_diff::Obj;
 use super::review_diff::PATCH_TOO_LARGE;
 use super::review_diff::REVIEW_FILE_PATCH_MAX_BYTES;
@@ -52,16 +58,122 @@ type R<T> = Result<T, String>;
 const COMMAND_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const PATCH_OUTPUT_SLACK_BYTES: u64 = 64 * 1024;
 const PATCH_BATCH_FILES: usize = 32;
-pub(super) const MAX_UNTRACKED_FILE_BYTES: usize = 2 * 1024 * 1024;
+// WHY: FreeHand 1 MiB ceiling avoids hashing multi-MB untracked/generated artifacts into the shadow repo.
+pub(super) const MAX_UNTRACKED_FILE_BYTES: usize = 1024 * 1024;
+// WHY: bounds per-root sticky exclusion sets against adversarial directory trees.
+const MAX_STICKY_EXCLUSIONS: usize = 16_384;
+// WHY: bounds git checkout argv batch size across OS command-line limits during snapshot restore.
+const RESTORE_CHECKOUT_BATCH: usize = 64;
 const MAX_TOOL_BASELINE_BYTES: usize = PATCH_EDIT_MAX_BYTES;
 const SHADOW_GC_PRUNE: &str = "7.days.ago";
 const SHADOW_GC_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 const REMOVED_CODE: &str = "TURN_WORKTREE_SNAPSHOT_REMOVED";
 
-/// `pathKey` of this module: forward slashes, folded on Windows.
-pub(super) fn shadow_key(value: &str) -> String {
+// WHY: generated/dependency directory names are excluded stickily when untracked so build/install
+// commands never bloat shadow snapshots.
+const GENERATED_DIR_NAMES: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".gradle",
+    "DerivedData",
+    ".tox",
+    ".angular",
+    "Pods",
+    "coverage",
+];
+
+/// Normalizes a path to forward slashes and folds ASCII/Unicode case when `ignore_case` is true.
+pub(super) fn fold_path_key(value: &str, ignore_case: bool) -> String {
     let text = clean(value).replace('\\', "/");
-    if cfg!(windows) { text.to_lowercase() } else { text }
+    if ignore_case { text.to_lowercase() } else { text }
+}
+
+/// `pathKey` of this module when no root-specific `ignores_case` probe is available.
+pub(super) fn shadow_key(value: &str) -> String {
+    fold_path_key(value, cfg!(windows))
+}
+
+fn flip_ascii_case(name: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
+            changed = true;
+        } else if ch.is_ascii_uppercase() {
+            out.push(ch.to_ascii_lowercase());
+            changed = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    changed.then_some(out)
+}
+
+async fn lstat_same_entry(disk: &dyn ReviewDisk, path: &Path, swapped: &Path) -> Option<bool> {
+    let original = disk.lstat(path).await.ok().flatten()?;
+    let Some(alt) = disk.lstat(swapped).await.ok().flatten() else {
+        return Some(false);
+    };
+    match (original.inode, alt.inode) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => Some(true),
+    }
+}
+
+/// Dynamically probes whether the filesystem at `root` ignores filename case via `lstat`, without
+/// creating or modifying any file inside `root`.
+pub(super) async fn probe_ignores_case(disk: &dyn ReviewDisk, root: &str) -> bool {
+    let root_path = PathBuf::from(root);
+    if let (Some(parent), Some(name)) = (root_path.parent(), root_path.file_name().and_then(|n| n.to_str()))
+        && let Some(flipped) = flip_ascii_case(name)
+        && let Some(result) = lstat_same_entry(disk, &root_path, &parent.join(flipped)).await
+    {
+        return result;
+    }
+    if let Ok(entries) = disk.list(&root_path).await {
+        for (name, _) in entries.into_iter().take(64) {
+            if let Some(flipped) = flip_ascii_case(&name)
+                && let Some(result) = lstat_same_entry(disk, &root_path.join(&name), &root_path.join(flipped)).await
+            {
+                return result;
+            }
+        }
+    }
+    cfg!(any(windows, target_os = "macos"))
+}
+
+/// Returns the first generated directory prefix of `rel` (e.g. `packages/app/node_modules`) when
+/// `rel` lies inside a generated/dependency directory.
+pub(super) fn generated_dir_prefix(rel: &str, ignore_case: bool) -> Option<String> {
+    let clean_rel = rel.replace('\\', "/");
+    let segments: Vec<&str> = clean_rel.split('/').filter(|s| !s.is_empty()).collect();
+    // Only directory segments (not a top-level file whose name happens to equal a dir name).
+    for (idx, seg) in segments.iter().take(segments.len().saturating_sub(1)).enumerate() {
+        let matched = if ignore_case { GENERATED_DIR_NAMES.iter().any(|name| name.eq_ignore_ascii_case(seg)) } else { GENERATED_DIR_NAMES.contains(seg) };
+        if matched {
+            return Some(segments[..=idx].join("/"));
+        }
+    }
+    None
+}
+
+fn is_git_boundary_path(rel: &str) -> bool {
+    rel.ends_with('/') || rel.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
 fn plain(path: String) -> String {
@@ -153,6 +265,10 @@ struct RootState {
     capture_seq: u64,
     last_capture: Option<Capture>,
     forgotten: bool,
+    /// Session-sticky excluded file keys (> 1 MiB untracked).
+    sticky_excluded_paths: HashSet<String>,
+    /// Session-sticky excluded generated directory prefixes.
+    sticky_excluded_dirs: HashSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -170,6 +286,8 @@ struct Gc {
 /// One worktree root's shadow repository and in-memory state.
 pub(super) struct Root {
     pub(super) root: String,
+    pub(super) is_git_repo: bool,
+    pub(super) ignores_case: bool,
     canonical_key: String,
     git_dir: PathBuf,
     /// `withStateLock`: one capture at a time.
@@ -374,21 +492,39 @@ impl ShadowRepos {
         (!top.is_empty()).then(|| nodepath::resolve_host(&[&top]))
     }
 
-    pub(super) fn state_for_root(&self, root: &str) -> Arc<Root> {
-        let key = shadow_key(root);
-        let digest = Sha256::digest(key.as_bytes());
+    /// Resolves `worktree` to either its Git repository top level (`is_git_repo = true`) or the
+    /// canonical plain directory (`is_git_repo = false`). Returns `None` when `worktree` is not an
+    /// existing directory.
+    pub(super) async fn snapshot_root(&self, worktree: &str) -> Option<(String, bool)> {
+        if let Some(top) = self.repository_root(worktree).await {
+            return Some((top, true));
+        }
+        let cwd = nodepath::resolve_host(&[if clean(worktree).is_empty() { "." } else { clean(worktree) }]);
+        if self.shared.disk.is_dir(Path::new(&cwd)).await {
+            return Some((canonical_path(&cwd), false));
+        }
+        None
+    }
+
+    pub(super) async fn state_for_root_kind(&self, root: &str, is_git_repo: bool) -> Arc<Root> {
+        let ignores_case = probe_ignores_case(self.shared.disk.as_ref(), root).await;
+        let key = fold_path_key(root, ignores_case);
+        let digest = Sha256::digest(shadow_key(root).as_bytes());
         let name: String = digest.iter().flat_map(|b| [b >> 4, b & 15]).take(24).map(|n| char::from_digit(n as u32, 16).expect("hex")).collect();
         let git_dir = self.shared.store.join(name);
         let mut states = self.shared.states.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = states.get(&key)
             && state.git_dir == git_dir
+            && state.is_git_repo == is_git_repo
         {
             return state.clone();
         }
         let state = Arc::new(Root {
             root: root.to_owned(),
+            is_git_repo,
+            ignores_case,
             // Matched beside `root`'s own spelling: a watcher on a canonical root reports this one.
-            canonical_key: shadow_key(&canonical_path(root)),
+            canonical_key: fold_path_key(&canonical_path(root), ignores_case),
             git_dir,
             lock: SerialChain::new(),
             state: Mutex::new(RootState::default()),
@@ -468,7 +604,15 @@ impl ShadowRepos {
         let states: Vec<(String, Arc<Root>)> =
             self.shared.states.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (key, state) in states {
-            if !keys.contains(&key) && !keys.contains(&shadow_key(&state.root)) {
+            let state_folded_keys: HashSet<String> =
+                [fold_path_key(&nodepath::resolve_host(&[text]), state.ignores_case), fold_path_key(&canonical_path(text), state.ignores_case)]
+                    .into_iter()
+                    .collect();
+            if !keys.contains(&key)
+                && !keys.contains(&shadow_key(&state.root))
+                && !state_folded_keys.contains(&key)
+                && !state_folded_keys.contains(&state.key(&state.root))
+            {
                 continue;
             }
             add_dir(state.git_dir.clone(), &mut git_dirs);
@@ -491,15 +635,15 @@ impl ShadowRepos {
 
 /// Indexes of the roots a path lies under or contains.
 fn roots_touched_by(states: &[Arc<Root>], paths: &[&String]) -> HashSet<usize> {
-    let roots: Vec<(usize, String)> = states
+    let roots: Vec<(usize, bool, String)> = states
         .iter()
         .enumerate()
         .flat_map(|(i, s)| {
-            let mut keys = vec![shadow_key(&s.root)];
+            let mut keys = vec![s.key(&s.root)];
             if s.canonical_key != keys[0] {
                 keys.push(s.canonical_key.clone());
             }
-            keys.into_iter().map(move |k| (i, k))
+            keys.into_iter().map(move |k| (i, s.ignores_case, k))
         })
         .collect();
     let mut stamped: HashSet<usize> = HashSet::new();
@@ -508,13 +652,14 @@ fn roots_touched_by(states: &[Arc<Root>], paths: &[&String]) -> HashSet<usize> {
         if stamped.len() == states.len() {
             break;
         }
-        let spelled = shadow_key(&nodepath::resolve_host(&[value.as_str()]));
+        let spelled = nodepath::resolve_host(&[value.as_str()]);
         if !seen.insert(spelled) {
             continue;
         }
-        let key = shadow_key(&canonical_path(value));
-        let dir = if key.ends_with('/') { key.clone() } else { format!("{key}/") };
-        for (index, root) in &roots {
+        let canonical = canonical_path(value);
+        for (index, ignore_case, root) in &roots {
+            let key = fold_path_key(&canonical, *ignore_case);
+            let dir = if key.ends_with('/') { key.clone() } else { format!("{key}/") };
             if key == *root || key.starts_with(&format!("{root}/")) || root.starts_with(&dir) {
                 stamped.insert(*index);
             }
@@ -524,7 +669,7 @@ fn roots_touched_by(states: &[Arc<Root>], paths: &[&String]) -> HashSet<usize> {
 }
 
 /// The `--raw --numstat --patch -z` output of one `git diff`; `None` when it does not parse.
-fn parse_combined_diff(text: &str) -> Option<Combined> {
+fn parse_combined_diff(text: &str, ignore_case: bool) -> Option<Combined> {
     if text.is_empty() {
         return Some(Combined::default());
     }
@@ -554,9 +699,9 @@ fn parse_combined_diff(text: &str) -> Option<Combined> {
     }
     let numstat_end = if text[cursor..].starts_with('\0') { cursor } else { cursor + text[cursor..].find("\0\0")? + 1 };
     Some(Combined {
-        statuses: parse_name_status(&format!("{}\0", name_status.join("\0"))),
-        stats: parse_numstat(&text[cursor..numstat_end]),
-        sections: sections_by_path(&text[numstat_end + 1..]),
+        statuses: parse_name_status(&format!("{}\0", name_status.join("\0")), ignore_case),
+        stats: parse_numstat(&text[cursor..numstat_end], ignore_case),
+        sections: sections_by_path(&text[numstat_end + 1..], ignore_case),
     })
 }
 
@@ -569,8 +714,51 @@ impl Root {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(super) fn key(&self, value: &str) -> String {
+        fold_path_key(value, self.ignores_case)
+    }
+
     pub(super) fn bump_change(&self) {
         self.st().change_stamp += 1;
+    }
+
+    fn is_sticky_excluded_in(state: &RootState, rel: &str, ignore_case: bool) -> bool {
+        let key = fold_path_key(rel, ignore_case);
+        if state.sticky_excluded_paths.contains(&key) {
+            return true;
+        }
+        if state.sticky_excluded_dirs.is_empty() {
+            return false;
+        }
+        let mut cursor = key.as_str();
+        while let Some(slash) = cursor.rfind('/') {
+            cursor = &cursor[..slash];
+            if state.sticky_excluded_dirs.contains(cursor) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_sticky_excluded(&self, rel: &str) -> bool {
+        let state = self.st();
+        Self::is_sticky_excluded_in(&state, rel, self.ignores_case)
+    }
+
+    fn record_sticky_path(&self, rel: &str) {
+        let key = self.key(rel);
+        let mut state = self.st();
+        if state.sticky_excluded_paths.len() < MAX_STICKY_EXCLUSIONS {
+            state.sticky_excluded_paths.insert(key);
+        }
+    }
+
+    fn record_sticky_dir(&self, dir_prefix: &str) {
+        let key = self.key(dir_prefix);
+        let mut state = self.st();
+        if state.sticky_excluded_dirs.len() < MAX_STICKY_EXCLUSIONS {
+            state.sticky_excluded_dirs.insert(key);
+        }
     }
 
     /// `noteTurnReviewChanged()`: a capture changed what a review shows.
@@ -763,6 +951,9 @@ impl Root {
 
     /// `refreshSourceTracked`.
     async fn refresh_source_tracked(&self, force: bool) -> R<()> {
+        if !self.is_git_repo {
+            return Ok(());
+        }
         let identity = self.source_index_identity().await?;
         if !force && self.st().source_index_identity.as_deref() == Some(identity.as_str()) {
             return Ok(());
@@ -772,13 +963,13 @@ impl Root {
             return Ok(());
         }
         let mut state = self.st();
-        state.source_tracked = nul_list(&out.stdout).iter().map(|p| shadow_key(p)).collect();
+        state.source_tracked = nul_list(&out.stdout).iter().map(|p| self.key(p)).collect();
         state.source_index_identity = Some(identity);
         Ok(())
     }
 
     /// `ensureState`: the repository exists, borrows the source's objects and exclude list, and its
-    /// index mirrors the source's.
+    /// index mirrors the source's (or starts empty for a plain non-Git folder).
     pub(super) async fn ensure_state(&self) -> R<()> {
         self.assert_live()?;
         let config = self.git_dir.join("config");
@@ -815,46 +1006,56 @@ impl Root {
         }
         // Every (re)initialisation reads the source layout afresh.
         self.st().source_paths = None;
-        let paths = self.source_git_paths().await?;
-        let (line_ending, exclude, ..) =
-            tokio::join!(self.source_line_ending_args(), self.sync_source_exclude(paths.exclude.as_deref()), self.sync_alternates(paths.common_dir.as_deref()));
-        exclude?;
-        self.st().line_ending_args = line_ending;
-        self.refresh_source_tracked(true).await?;
+        if self.is_git_repo {
+            let paths = self.source_git_paths().await?;
+            let (line_ending, exclude, ..) = tokio::join!(
+                self.source_line_ending_args(),
+                self.sync_source_exclude(paths.exclude.as_deref()),
+                self.sync_alternates(paths.common_dir.as_deref())
+            );
+            exclude?;
+            self.st().line_ending_args = line_ending;
+            self.refresh_source_tracked(true).await?;
+        } else {
+            self.st().line_ending_args = ["-c", "core.autocrlf=false", "-c", "core.eol=lf"].map(str::to_owned).to_vec();
+            self.st().source_tracked.clear();
+        }
         self.reset_shadow_index().await?;
         self.st().initialized = true;
         Ok(())
     }
 
-    /// `resetShadowIndex`: the shadow index starts as a copy of the source index.
+    /// `resetShadowIndex`: the shadow index starts as a copy of the source index (or empty for plain folders).
     async fn reset_shadow_index(&self) -> R<()> {
         self.st().last_capture = None;
-        let cached = self.st().source_index_path.clone();
-        let source = match cached {
-            Some(path) => Some(path),
-            None => {
-                let path = self.source_git_paths().await?.index;
-                self.st().source_index_path = path.clone();
-                path
-            }
-        };
         let target = self.git_dir.join("index");
-        if let Some(source) = source.filter(|s| !s.is_empty())
-            && self.exists(Path::new(&source)).await
-        {
-            let now = self.disk().now_ms();
-            let temporary = PathBuf::from(format!("{}.{}.{}.tmp", target.display(), std::process::id(), now as u64));
-            self.disk().copy_file(Path::new(&source), &temporary).await.map_err(|e| e.to_string())?;
-            let _ = self.disk().remove(&target).await;
-            self.disk().rename(&temporary, &target).await.map_err(|e| e.to_string())?;
-            return Ok(());
+        if self.is_git_repo {
+            let cached = self.st().source_index_path.clone();
+            let source = match cached {
+                Some(path) => Some(path),
+                None => {
+                    let path = self.source_git_paths().await?.index;
+                    self.st().source_index_path = path.clone();
+                    path
+                }
+            };
+            if let Some(source) = source.filter(|s| !s.is_empty())
+                && self.exists(Path::new(&source)).await
+            {
+                let now = self.disk().now_ms();
+                let temporary = PathBuf::from(format!("{}.{}.{}.tmp", target.display(), std::process::id(), now as u64));
+                self.disk().copy_file(Path::new(&source), &temporary).await.map_err(|e| e.to_string())?;
+                let _ = self.disk().remove(&target).await;
+                self.disk().rename(&temporary, &target).await.map_err(|e| e.to_string())?;
+                return Ok(());
+            }
         }
         let _ = self.disk().remove(&target).await;
         self.shadow(&["read-tree", "--empty"], Vec::new()).await?;
         Ok(())
     }
 
-    /// `changedWorktreePaths`: the paths a capture must add, and the large untracked ones it leaves out.
+    /// `changedWorktreePaths`: the paths a capture must add, and the large/generated untracked ones it leaves out.
     async fn changed_worktree_paths(&self) -> R<(Vec<String>, Vec<String>)> {
         self.refresh_source_tracked(false).await?;
         let (tracked, untracked) = tokio::join!(
@@ -863,27 +1064,45 @@ impl Root {
         );
         let (tracked, untracked) = (nul_list(&tracked?.stdout), nul_list(&untracked?.stdout));
         let source_tracked = self.st().source_tracked.clone();
-        let source_tracked_paths: Vec<String> = tracked.iter().filter(|v| source_tracked.contains(&shadow_key(v))).cloned().collect();
-        let shadow_tracked: HashSet<String> = tracked.iter().map(|v| shadow_key(v)).collect();
+        let source_tracked_paths: Vec<String> = tracked.iter().filter(|v| !is_git_boundary_path(v) && source_tracked.contains(&self.key(v))).cloned().collect();
+        let shadow_tracked: HashSet<String> = tracked.iter().map(|v| self.key(v)).collect();
         let mut changed_untracked: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
-        for value in tracked.iter().filter(|v| !source_tracked.contains(&shadow_key(v))).chain(untracked.iter()) {
-            if seen.insert(value.clone()) {
+        for value in tracked.iter().filter(|v| !source_tracked.contains(&self.key(v))).chain(untracked.iter()) {
+            if is_git_boundary_path(value) {
+                continue;
+            }
+            if seen.insert(self.key(value)) {
                 changed_untracked.push(value.clone());
             }
         }
-        // Never hash a newly created multi-MB build artifact just to power a review bar.
-        let (mut allowed, mut excluded) = (Vec::new(), Vec::new());
-        for chunk in changed_untracked.chunks(16) {
+        // Never hash a >1 MiB artifact or generated directory; once excluded, keep it sticky for the session.
+        let (mut allowed, mut excluded, mut to_stat) = (Vec::new(), Vec::new(), Vec::new());
+        for rel in changed_untracked {
+            if self.is_sticky_excluded(&rel) {
+                excluded.push(rel);
+                continue;
+            }
+            if let Some(dir_prefix) = generated_dir_prefix(&rel, self.ignores_case) {
+                self.record_sticky_dir(&dir_prefix);
+                excluded.push(rel);
+                continue;
+            }
+            to_stat.push(rel);
+        }
+        for chunk in to_stat.chunks(16) {
             let fulls: Vec<PathBuf> = chunk.iter().map(|rel| PathBuf::from(nodepath::resolve_host(&[&self.root, rel]))).collect();
             let stats = futures::future::join_all(fulls.iter().map(|full| self.disk().lstat(full))).await;
             for (rel, stat) in chunk.iter().zip(stats) {
                 match stat {
-                    Ok(Some(stat)) if stat.is_file && stat.size as usize > MAX_UNTRACKED_FILE_BYTES => excluded.push(rel.clone()),
+                    Ok(Some(stat)) if stat.is_file && stat.size as usize > MAX_UNTRACKED_FILE_BYTES => {
+                        self.record_sticky_path(rel);
+                        excluded.push(rel.clone());
+                    }
                     Ok(Some(_)) => allowed.push(rel.clone()),
                     // A previously indexed untracked path was deleted: include the deletion.
                     _ => {
-                        if shadow_tracked.contains(&shadow_key(rel)) {
+                        if shadow_tracked.contains(&self.key(rel)) {
                             allowed.push(rel.clone());
                         }
                     }
@@ -891,9 +1110,9 @@ impl Root {
             }
         }
         let mut paths = source_tracked_paths;
-        let mut have: HashSet<String> = paths.iter().cloned().collect();
+        let mut have: HashSet<String> = paths.iter().map(|p| self.key(p)).collect();
         for p in allowed {
-            if have.insert(p.clone()) {
+            if have.insert(self.key(&p)) {
                 paths.push(p);
             }
         }
@@ -922,7 +1141,11 @@ impl Root {
         };
         let stamp = self.st().change_stamp;
         let (mut paths, excluded_untracked) = self.changed_worktree_paths().await?;
+        let tool_keys: HashSet<String> = tool_paths.iter().map(|p| self.key(p)).collect();
         for rel in tool_paths {
+            if is_git_boundary_path(rel) {
+                continue;
+            }
             match self.disk().lstat(Path::new(&nodepath::resolve_host(&[&self.root, rel]))).await {
                 Ok(Some(stat)) if stat.is_file || stat.is_symlink => paths.push(rel.clone()),
                 Ok(_) => {}
@@ -933,14 +1156,14 @@ impl Root {
             let mut unique = Vec::new();
             let mut seen = HashSet::new();
             for p in paths {
-                if seen.insert(p.clone()) {
+                if seen.insert(self.key(&p)) {
                     unique.push(p);
                 }
             }
             let input = format!("{}\0", unique.join("\0")).into_bytes();
             self.shadow(&["add", "--force", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"], input).await?;
         }
-        let excluded: Vec<String> = excluded_untracked.into_iter().filter(|rel| !tool_paths.contains(rel)).collect();
+        let excluded: Vec<String> = excluded_untracked.into_iter().filter(|rel| !tool_keys.contains(&self.key(rel))).collect();
         if !excluded.is_empty() {
             // A small untracked file may already live in the persistent shadow index; one that grew
             // past the bound loses only its index entry.
@@ -972,7 +1195,7 @@ impl Root {
         let mut entries: Vec<ToolEntry> = Vec::new();
         for entry in all.iter().filter(|e| !e.omitted) {
             let path = safe_relative_path(&self.root, &entry.path)?;
-            let noop = entry.content.is_none() && entry.oid.is_none() && absent.is_some_and(|a| a.contains(&shadow_key(&path)));
+            let noop = entry.content.is_none() && entry.oid.is_none() && absent.is_some_and(|a| a.contains(&self.key(&path)));
             entries.push((path, entry.content.clone(), entry.oid.clone(), noop));
         }
         if entries.iter().all(|e| e.3) {
@@ -1041,7 +1264,7 @@ impl Root {
         args.extend(pathspec.iter().map(String::as_str));
         let options = GitOptions { max_bytes: Some(max_bytes as u64 + PATCH_OUTPUT_SLACK_BYTES), ..GitOptions::default() };
         match self.run_args(self.shadow_args(&args, None)?, Vec::new(), &options, false).await {
-            Ok(out) => Ok(Some(sections_by_path(&String::from_utf8_lossy(&out.stdout)))),
+            Ok(out) => Ok(Some(sections_by_path(&String::from_utf8_lossy(&out.stdout), self.ignores_case))),
             Err(e) if e == OUTPUT_OVERFLOW => Ok(None),
             Err(e) => Err(e),
         }
@@ -1060,7 +1283,7 @@ impl Root {
         if out.code != 0 {
             return Ok(None);
         }
-        Ok(parse_combined_diff(&String::from_utf8_lossy(&out.stdout)))
+        Ok(parse_combined_diff(&String::from_utf8_lossy(&out.stdout), self.ignores_case))
     }
 
     /// After the whole range overflowed: patches read in path batches, the smallest changes first.
@@ -1118,7 +1341,7 @@ impl Root {
             self.batched_patch_sections(baseline, current, &files, &mut found).await?;
             sections = Some(found);
         }
-        Ok(bounded_from_sections(files, &sections.unwrap_or_default(), whole))
+        Ok(bounded_from_sections(files, &sections.unwrap_or_default(), whole, self.ignores_case))
     }
 
     /// `diffTreesUnlocked`: the review of `current` against `baseline`, scoped to `paths`.
@@ -1136,7 +1359,7 @@ impl Root {
         range.extend(pathspec.iter().cloned());
         if let Some(combined) = self.combined_tree_diff(&range).await? {
             let files = review_files(&combined.statuses, &combined.stats);
-            let (patch, files) = bounded_from_sections(files, &combined.sections, true);
+            let (patch, files) = bounded_from_sections(files, &combined.sections, true, self.ignores_case);
             let diff_too_large = review_diff_too_large(&files, &patch);
             return Ok(TreeReview { patch, files, patch_truncated: false, diff_too_large, current_tree: current.to_owned() });
         }
@@ -1146,8 +1369,10 @@ impl Root {
         let mut num = vec!["diff", "--numstat", "-z"];
         num.extend(&range_refs);
         let (name_status, numstat) = tokio::join!(self.shadow(&ns, Vec::new()), self.shadow(&num, Vec::new()));
-        let files =
-            review_files(&parse_name_status(&String::from_utf8_lossy(&name_status?.stdout)), &parse_numstat(&String::from_utf8_lossy(&numstat?.stdout)));
+        let files = review_files(
+            &parse_name_status(&String::from_utf8_lossy(&name_status?.stdout), self.ignores_case),
+            &parse_numstat(&String::from_utf8_lossy(&numstat?.stdout), self.ignores_case),
+        );
         let (patch, files) = self.bounded_tree_patch(baseline, current, &pathspec, files).await?;
         let diff_too_large = review_diff_too_large(&files, &patch);
         Ok(TreeReview { patch, files, patch_truncated: false, diff_too_large, current_tree: current.to_owned() })
@@ -1162,8 +1387,7 @@ impl Root {
         }
         let pathspec: Vec<String> = [path, old_path].into_iter().filter(|p| !p.is_empty()).map(literal_pathspec).collect();
         let sections = self.patch_sections_by_path(baseline, current, &pathspec, max_bytes).await?;
-        let section =
-            sections.as_ref().and_then(|s| s.get(&shadow_key(path)).or_else(|| (!old_path.is_empty()).then(|| s.get(&shadow_key(old_path))).flatten()));
+        let section = sections.as_ref().and_then(|s| s.get(&self.key(path)).or_else(|| (!old_path.is_empty()).then(|| s.get(&self.key(old_path))).flatten()));
         if sections.is_none() || section.is_some_and(|s| s.len() > max_bytes) {
             reply.insert("patch".into(), Value::String(String::new()));
             reply.insert("patchOmitted".into(), Value::Bool(true));
@@ -1172,6 +1396,300 @@ impl Root {
         }
         reply.insert("patch".into(), Value::String(section.map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default()));
         Ok(reply)
+    }
+
+    // ── 3-way conflict restore & overwritten rollback commits ─────────────
+
+    /// Lists `(exact_path, blob_oid)` entries in `tree`, keyed by `self.key(path)`.
+    async fn tree_entries(&self, tree: &str, scope_paths: &[String]) -> R<IndexMap<String, (String, String)>> {
+        let mut args = vec!["ls-tree", "-r", "-z", tree];
+        let literal_specs: Vec<String> = scope_paths.iter().map(|p| literal_pathspec(p)).collect();
+        if !literal_specs.is_empty() {
+            args.push("--");
+            args.extend(literal_specs.iter().map(String::as_str));
+        }
+        let out = self.shadow(&args, Vec::new()).await?;
+        let mut map = IndexMap::new();
+        for record in out.stdout.split(|b| *b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(record);
+            let Some((meta, path)) = text.split_once('\t') else { continue };
+            let oid = meta.split_whitespace().nth(2).unwrap_or("");
+            if oid.is_empty() || path.is_empty() {
+                continue;
+            }
+            let rel = path.replace('\\', "/");
+            map.insert(self.key(&rel), (rel, oid.to_owned()));
+        }
+        Ok(map)
+    }
+
+    async fn blob_bytes(&self, oid: &str) -> R<Vec<u8>> {
+        let out = self.shadow(&["cat-file", "blob", oid], Vec::new()).await?;
+        Ok(out.stdout)
+    }
+
+    /// Runs `git merge-file -p` on `(current, base, target)` using temporary files inside `self.git_dir`.
+    /// Returns `Ok(Some(merged))` on clean merge (exit 0), `Ok(None)` on conflict (exit > 0).
+    async fn merge_file_3way(&self, current: &[u8], base: &[u8], target: &[u8]) -> R<Option<Vec<u8>>> {
+        if current.contains(&0) || base.contains(&0) || target.contains(&0) {
+            return Ok(None);
+        }
+        let seq = self.repos.temp_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let pid = std::process::id();
+        let cur_path = self.git_dir.join(format!("merge-cur-{pid}-{seq}.tmp"));
+        let base_path = self.git_dir.join(format!("merge-base-{pid}-{seq}.tmp"));
+        let tgt_path = self.git_dir.join(format!("merge-tgt-{pid}-{seq}.tmp"));
+        let write_all = async {
+            self.disk().write_atomic(&cur_path, current.to_vec()).await.map_err(|e| e.to_string())?;
+            self.disk().write_atomic(&base_path, base.to_vec()).await.map_err(|e| e.to_string())?;
+            self.disk().write_atomic(&tgt_path, target.to_vec()).await.map_err(|e| e.to_string())?;
+            let args = vec![
+                "merge-file".to_owned(),
+                "-p".to_owned(),
+                cur_path.to_string_lossy().into_owned(),
+                base_path.to_string_lossy().into_owned(),
+                tgt_path.to_string_lossy().into_owned(),
+            ];
+            self.run_args(args, Vec::new(), &GitOptions::default(), true).await
+        }
+        .await;
+        let _ = self.disk().remove(&cur_path).await;
+        let _ = self.disk().remove(&base_path).await;
+        let _ = self.disk().remove(&tgt_path).await;
+        let out = write_all?;
+        if out.code == 0 {
+            Ok(Some(out.stdout))
+        } else if out.code > 0 {
+            Ok(None)
+        } else {
+            Err(format!("git merge-file failed ({}): {}", out.code, clean(&String::from_utf8_lossy(&out.stderr))))
+        }
+    }
+
+    /// Creates a GC-pinned `overwritten` rollback commit in the shadow repository capturing `tree`
+    /// right before a force restore. Never touches the user's `.git`.
+    pub(super) async fn create_overwritten_commit(&self, tree: &str, checkpoint_id: &str) -> R<(String, String)> {
+        let safe_id: String = clean(checkpoint_id).chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(64).collect();
+        let label = if safe_id.is_empty() { "turn".to_owned() } else { safe_id };
+        let seq = self.repos.temp_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let ref_name = format!("refs/easyhub/overwritten/{label}-{seq}");
+        let message = format!("overwritten before restore {label}");
+        let mut args = vec![
+            "-c".to_owned(),
+            "user.name=EasyHub".to_owned(),
+            "-c".to_owned(),
+            "user.email=easyhub@local".to_owned(),
+            "--git-dir".to_owned(),
+            self.git_dir.to_string_lossy().into_owned(),
+            "commit-tree".to_owned(),
+            tree.to_owned(),
+            "-m".to_owned(),
+            message,
+        ];
+        self.assert_live()?;
+        let out = self.run_args(args.clone(), Vec::new(), &GitOptions::default(), false).await?;
+        let commit_oid = clean(&String::from_utf8_lossy(&out.stdout)).to_owned();
+        if commit_oid.is_empty() {
+            return Err("git commit-tree returned empty commit oid".into());
+        }
+        args.clear();
+        let update_args = self.shadow_args(&["update-ref", &ref_name, &commit_oid], None)?;
+        self.run_args(update_args, Vec::new(), &GitOptions::default(), false).await?;
+        Ok((commit_oid, ref_name))
+    }
+
+    /// Restores `scope_paths` (or all paths differing between `target_tree` and current disk when
+    /// `scope_paths` is empty) under `mode`:
+    /// - Always runs Fail-Closed nested `.git` protection (`check_restore_nested_git`) before writing.
+    /// - Under `Strict` / `ThreeWay`, checks 3-way divergence against `expected_tree`, attempting clean
+    ///   `git merge-file` under `ThreeWay` and returning `SnapshotRestoreError::Conflict` atomically on conflict.
+    /// - Under `ForceWithBackup`, records a GC-pinned `overwritten` rollback commit of the current disk
+    ///   tree in the shadow repository before overwriting disk files.
+    pub(super) async fn restore_tree_paths(
+        &self,
+        target_tree: &str,
+        expected_tree: Option<&str>,
+        scope_paths: &[String],
+        mode: RestoreMode,
+        checkpoint_id: &str,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        let _guard = self.lock().await;
+        if !self.recorded_tree(target_tree).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))? {
+            return Err(SnapshotRestoreError::Review(ReviewError::new("baseline tree is unavailable in shadow repository")));
+        }
+        let mut normalized_scope: Vec<String> = Vec::with_capacity(scope_paths.len());
+        for raw in scope_paths {
+            let rel = safe_relative_path(&self.root, raw).map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+            normalized_scope.push(rel);
+        }
+        let scope_set: HashSet<String> = normalized_scope.iter().cloned().collect();
+        let current_tree = self.capture_tree(&scope_set, None).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+
+        let target_entries = self.tree_entries(target_tree, &normalized_scope).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+        let current_entries = self.tree_entries(&current_tree, &normalized_scope).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+        let expected_entries = match expected_tree.filter(|t| !t.is_empty()) {
+            Some(tree) => Some(self.tree_entries(tree, &normalized_scope).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?),
+            None => None,
+        };
+
+        let mut all_keys: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for key in target_entries.keys().chain(current_entries.keys()) {
+            if seen.insert(key.clone()) {
+                all_keys.push(key.clone());
+            }
+        }
+        if let Some(exp) = &expected_entries {
+            for key in exp.keys() {
+                if seen.insert(key.clone()) {
+                    all_keys.push(key.clone());
+                }
+            }
+        }
+
+        let mut candidate_paths: Vec<String> = Vec::new();
+        for key in &all_keys {
+            let t_oid = target_entries.get(key).map(|(_, o)| o.as_str());
+            let c_oid = current_entries.get(key).map(|(_, o)| o.as_str());
+            if t_oid == c_oid {
+                continue;
+            }
+            if let Some((path, _)) = target_entries.get(key).or_else(|| current_entries.get(key)) {
+                candidate_paths.push(path.clone());
+            }
+        }
+        if candidate_paths.is_empty() {
+            return Ok(RestoreOutcome::default());
+        }
+
+        // Fail-Closed nested `.git` check BEFORE any disk mutation (even under ForceWithBackup).
+        check_restore_nested_git(self.disk().as_ref(), &self.root, !self.is_git_repo, &candidate_paths).await?;
+
+        let mut present_restore: Vec<String> = Vec::new();
+        let mut absent_remove: Vec<String> = Vec::new();
+        let mut merged_writes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut conflicts: Vec<ConflictFile> = Vec::new();
+
+        for key in &all_keys {
+            let t_entry = target_entries.get(key);
+            let c_entry = current_entries.get(key);
+            let t_oid = t_entry.map(|(_, o)| o.as_str());
+            let c_oid = c_entry.map(|(_, o)| o.as_str());
+            if t_oid == c_oid {
+                continue;
+            }
+            let path = t_entry.or(c_entry).map(|(p, _)| p.clone()).unwrap_or_default();
+            let e_oid = expected_entries.as_ref().and_then(|exp| exp.get(key).map(|(_, o)| o.as_str()));
+            let diverged = expected_entries.is_some() && c_oid != e_oid;
+
+            if diverged {
+                match mode {
+                    RestoreMode::Strict => {
+                        conflicts.push(ConflictFile {
+                            path,
+                            target_oid: t_oid.map(str::to_owned),
+                            expected_oid: e_oid.map(str::to_owned),
+                            current_oid: c_oid.map(str::to_owned),
+                        });
+                        continue;
+                    }
+                    RestoreMode::ThreeWay => {
+                        let merged = match (c_oid, e_oid, t_oid) {
+                            (Some(co), Some(eo), Some(to)) => {
+                                let cur = self.blob_bytes(co).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+                                let base = self.blob_bytes(eo).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+                                let tgt = self.blob_bytes(to).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+                                self.merge_file_3way(&cur, &base, &tgt).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?
+                            }
+                            _ => None,
+                        };
+                        match merged {
+                            Some(bytes) => {
+                                merged_writes.push((path, bytes));
+                                continue;
+                            }
+                            None => {
+                                conflicts.push(ConflictFile {
+                                    path,
+                                    target_oid: t_oid.map(str::to_owned),
+                                    expected_oid: e_oid.map(str::to_owned),
+                                    current_oid: c_oid.map(str::to_owned),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    RestoreMode::ForceWithBackup => {}
+                }
+            }
+            match t_oid {
+                Some(_) => present_restore.push(path),
+                None => absent_remove.push(path),
+            }
+        }
+
+        if !conflicts.is_empty() {
+            return Err(SnapshotRestoreError::Conflict { conflicts });
+        }
+
+        let (overwritten_commit, overwritten_tree, overwritten_ref) = if mode == RestoreMode::ForceWithBackup {
+            let (commit, ref_name) =
+                self.create_overwritten_commit(&current_tree, checkpoint_id).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+            (Some(commit), Some(current_tree.clone()), Some(ref_name))
+        } else {
+            (None, None, None)
+        };
+
+        let mut restored_paths = Vec::new();
+        for chunk in present_restore.chunks(RESTORE_CHECKOUT_BATCH) {
+            let literal: Vec<String> = chunk.iter().map(|p| literal_pathspec(p)).collect();
+            let mut args: Vec<&str> = vec!["checkout", target_tree, "--"];
+            args.extend(literal.iter().map(String::as_str));
+            self.shadow(&args, Vec::new()).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e)))?;
+            restored_paths.extend(chunk.iter().cloned());
+        }
+        for rel in &absent_remove {
+            let full = PathBuf::from(nodepath::resolve_host(&[&self.root, rel]));
+            self.disk().remove(&full).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e.to_string())))?;
+            restored_paths.push(rel.clone());
+        }
+        let mut merged_paths = Vec::new();
+        for (rel, bytes) in merged_writes {
+            let full = PathBuf::from(nodepath::resolve_host(&[&self.root, &rel]));
+            self.disk().write_atomic(&full, bytes).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e.to_string())))?;
+            merged_paths.push(rel);
+        }
+
+        {
+            let mut state = self.st();
+            state.last_capture = None;
+            state.change_stamp += 1;
+        }
+        self.note_review_changed();
+        Ok(RestoreOutcome { restored_paths, merged_paths, overwritten_commit, overwritten_tree, overwritten_ref })
+    }
+
+    /// Restores files from a previously recorded `overwritten` rollback commit/ref in 1 click.
+    pub(super) async fn restore_overwritten_commit(&self, commit_or_ref: &str, scope_paths: &[String]) -> Result<Vec<String>, ReviewError> {
+        let target_ref = clean(commit_or_ref);
+        if target_ref.is_empty() {
+            return Err(ReviewError::type_error("overwritten commit or ref is required"));
+        }
+        self.ensure_state().await.map_err(ReviewError::new)?;
+        let spec = format!("{target_ref}^{{tree}}");
+        let out = self.shadow(&["rev-parse", "--verify", &spec], Vec::new()).await.map_err(ReviewError::new)?;
+        let tree = clean(&String::from_utf8_lossy(&out.stdout)).to_owned();
+        if tree.is_empty() {
+            return Err(ReviewError::new(format!("overwritten rollback target {target_ref} is unavailable")));
+        }
+        let outcome = self.restore_tree_paths(&tree, None, scope_paths, RestoreMode::Strict, "rollback").await.map_err(|e| match e {
+            SnapshotRestoreError::Review(err) => err,
+            SnapshotRestoreError::Conflict { .. } => ReviewError::new("unexpected conflict during rollback restore"),
+        })?;
+        Ok(outcome.restored_paths)
     }
 
     // ── maintenance ────────────────────────────────────────────────────────
@@ -1224,7 +1742,7 @@ struct NumStat {
     binary: bool,
 }
 
-fn parse_name_status(text: &str) -> IndexMap<String, NameStatus> {
+fn parse_name_status(text: &str, ignore_case: bool) -> IndexMap<String, NameStatus> {
     let mut out = IndexMap::new();
     let tokens: Vec<&str> = text.split('\0').collect();
     let mut index = 0;
@@ -1251,12 +1769,15 @@ fn parse_name_status(text: &str) -> IndexMap<String, NameStatus> {
         if new.is_empty() {
             continue;
         }
-        out.insert(shadow_key(new), NameStatus { path: new.replace('\\', "/"), old_path: renamed.then(|| old.replace('\\', "/")), status: code.to_string() });
+        out.insert(
+            fold_path_key(new, ignore_case),
+            NameStatus { path: new.replace('\\', "/"), old_path: renamed.then(|| old.replace('\\', "/")), status: code.to_string() },
+        );
     }
     out
 }
 
-fn parse_numstat(text: &str) -> IndexMap<String, NumStat> {
+fn parse_numstat(text: &str, ignore_case: bool) -> IndexMap<String, NumStat> {
     let mut out = IndexMap::new();
     let mut cursor = 0usize;
     while cursor < text.len() {
@@ -1280,7 +1801,7 @@ fn parse_numstat(text: &str) -> IndexMap<String, NumStat> {
         }
         let count = |raw: &str| (raw != "-").then(|| raw.parse::<f64>().unwrap_or(0.0));
         out.insert(
-            shadow_key(&path),
+            fold_path_key(&path, ignore_case),
             NumStat {
                 path: path.replace('\\', "/"),
                 old_path: old_path.filter(|p| !p.is_empty()).map(|p| p.replace('\\', "/")),
@@ -1293,13 +1814,13 @@ fn parse_numstat(text: &str) -> IndexMap<String, NumStat> {
     out
 }
 
-fn sections_by_path(patch_text: &str) -> IndexMap<String, Vec<u8>> {
+fn sections_by_path(patch_text: &str, ignore_case: bool) -> IndexMap<String, Vec<u8>> {
     let bytes = patch_text.as_bytes();
     let mut sections = IndexMap::new();
     for section in split_patch_sections(bytes) {
         let path = section.new_path.as_deref().or(section.old_path.as_deref());
         if let Some(path) = path.filter(|p| !p.is_empty()) {
-            sections.insert(shadow_key(path), bytes[section.start..section.end].to_vec());
+            sections.insert(fold_path_key(path, ignore_case), bytes[section.start..section.end].to_vec());
         }
     }
     sections
@@ -1332,13 +1853,13 @@ fn review_files(statuses: &IndexMap<String, NameStatus>, stats: &IndexMap<String
 
 /// `boundedTreePatchFromSections`: `files` with the patch `sections` that fit the reply caps;
 /// `whole`: the sections are a complete read, so a file without one has no patch.
-fn bounded_from_sections(files: Vec<Obj>, sections: &IndexMap<String, Vec<u8>>, whole: bool) -> (String, Vec<Obj>) {
+fn bounded_from_sections(files: Vec<Obj>, sections: &IndexMap<String, Vec<u8>>, whole: bool, ignore_case: bool) -> (String, Vec<Obj>) {
     let mut budget = ReviewPatchBudget::default();
     let mut kept: Vec<u8> = Vec::new();
     let bounded = files
         .into_iter()
         .map(|file| {
-            let section = sections.get(&shadow_key(file["path"].as_str().unwrap_or("")));
+            let section = sections.get(&fold_path_key(file["path"].as_str().unwrap_or(""), ignore_case));
             match section {
                 None if whole => file,
                 Some(section) if budget.admit(section.len()) => {

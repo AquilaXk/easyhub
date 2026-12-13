@@ -1,0 +1,380 @@
+//! Integration and adversarial tests for P1-9 FreeHand shadow snapshot extensions:
+//! (a) non-Git plain directory snapshots,
+//! (b) opt-in exec/bash unattributed change bucket,
+//! (c) nested `.git` Fail-Closed restore guard (`_check_restore`),
+//! (d) 3-way conflict handling + `overwritten` rollback commit preservation,
+//! (e) dynamic `ignores_case()` FS `lstat` probe + 1 MiB / generated-dir sticky exclusion,
+//! (f) FreeHand multi-session contention refusal for one-click Undo.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "test fixtures: real directories and git repositories")]
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use easyhub_core_api::turn_review::CallChange;
+use easyhub_core_api::turn_review::ChangesRead;
+use easyhub_core_api::turn_review::ReviewContent;
+use easyhub_core_api::turn_review::ReviewRead;
+use easyhub_core_api::turn_review::TurnOpen;
+use easyhub_core_api::turn_review::TurnReviewApi;
+
+use super::apply::check_restore_nested_git;
+use super::disk::LaneDisk;
+use super::patch::CONTENDED_UNDO_REASON;
+use super::ports::RestoreMode;
+use super::ports::ReviewDisk;
+use super::ports::ReviewGit;
+use super::ports::SnapshotRestoreError;
+use super::ports::WorktreeBase;
+use super::scm_ports::ScmGit;
+use super::shadow::MAX_UNTRACKED_FILE_BYTES;
+use super::shadow::ShadowRepos;
+use super::shadow::probe_ignores_case;
+use super::snapshot::ShadowSnapshot;
+use super::testing::review_at;
+use super::tests::plain;
+
+fn init_git_repo(ws: &Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@local", "-c", "maintenance.auto=false"])
+            .args(args)
+            .current_dir(ws)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(ws.join("a.txt"), "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+}
+
+fn shadow_repos(data: &Path) -> (ShadowRepos, Arc<dyn ReviewDisk>) {
+    let tokens = easyhub_rt::testing::tokens();
+    let processes = Arc::new(easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default()));
+    let scm = easyhub_scm::engine::Scm::new(processes, tokens.maintenance_io, data.join("scm-scratch"));
+    let disk: Arc<dyn ReviewDisk> = Arc::new(LaneDisk::new(tokens));
+    let git: Arc<dyn ReviewGit> = Arc::new(ScmGit::new(scm));
+    (ShadowRepos::new(data.join("turn-worktree-snapshots-v1"), git, disk.clone()), disk)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_non_git_directory_supports_shadow_snapshot_without_creating_dot_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("plain-folder"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("notes.txt"), "hello\n").unwrap();
+
+    let (repos, _disk) = shadow_repos(&data);
+    let ws_text = plain(&ws);
+    let snap = ShadowSnapshot::create(&repos, &ws_text).await.expect("plain directory snapshot must succeed");
+    assert!(!snap.is_git_repo());
+    assert!(!snap.baseline_tree().is_empty());
+    assert!(!ws.join(".git").exists(), "shadow snapshot must never create .git in user folder");
+
+    // Non-existent path and regular file fail closed with None.
+    assert!(ShadowSnapshot::create(&repos, &plain(&base.join("missing-dir"))).await.is_none());
+    assert!(ShadowSnapshot::create(&repos, &plain(&ws.join("notes.txt"))).await.is_none());
+
+    std::fs::write(ws.join("notes.txt"), "hello\nworld\n").unwrap();
+    std::fs::write(ws.join("added.txt"), "brand new\n").unwrap();
+    snap.refresh(true).await;
+
+    let review = snap.review();
+    let paths: Vec<&str> = review.files.iter().filter_map(|f| f.get("path").and_then(|v| v.as_str())).collect();
+    assert_eq!(paths, vec!["added.txt", "notes.txt"]);
+    assert!(review.patch.contains("+world\n"), "{}", review.patch);
+    assert!(review.patch.contains("+brand new\n"), "{}", review.patch);
+
+    // Resuming the recorded baseline tree works on the plain directory too.
+    let resumed = ShadowSnapshot::resume(&repos, &ws_text, &snap.baseline_tree(), &[], &[]).await.expect("resume on plain dir");
+    assert!(!resumed.is_git_repo());
+    assert_eq!(resumed.review().files.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opt_in_exec_bash_bucket_stays_separate_from_primary_file_tool_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+    std::fs::write(ws.join("shell.txt"), "before shell\n").unwrap();
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+    let token = review.begin_turn(&ws_text, "s1", TurnOpen { checkpoint_id: "cp-exec".into() }).await.unwrap();
+
+    // Primary file-tool edit on a.txt.
+    let before_a = std::fs::read(ws.join("a.txt")).unwrap();
+    let after_a = b"edited-by-tool\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after_a).unwrap();
+    review
+        .record_tool_changes(
+            "s1",
+            &ws_text,
+            vec![CallChange { path: plain(&ws.join("a.txt")), new_path: None, before: ReviewContent::bytes(before_a), after: ReviewContent::bytes(after_a) }],
+        )
+        .await;
+
+    // Unattributed exec/bash edits (no record_tool_changes call).
+    std::fs::write(ws.join("shell.txt"), "after shell\n").unwrap();
+    std::fs::write(ws.join("created_by_bash.txt"), "bash output\n").unwrap();
+    review.note_change(None);
+
+    assert!(review.complete_turn("s1", Some(&token)).await);
+
+    let listed = review.turn_changes("s1", ChangesRead { checkpoint_id: "cp-exec".into(), patch: false, file: None }).await.unwrap();
+    assert_eq!(listed["status"], "ready");
+    let primary_paths: Vec<&str> = listed["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert_eq!(primary_paths, vec!["a.txt"], "primary bucket keeps only file-tool edits");
+
+    let unattr_paths: Vec<&str> = listed["unattributedFiles"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert_eq!(unattr_paths, vec!["created_by_bash.txt", "shell.txt"]);
+    assert_eq!(listed["canUndoUnattributed"], true);
+
+    // Default undo restores ONLY primary file-tool edits; bash changes stay intact.
+    let rev1 = listed["revision"].as_f64().unwrap();
+    let after_primary_undo = review.revert_turn_changes("s1", "cp-exec", None, rev1).await.unwrap();
+    assert!(std::fs::read_to_string(ws.join("a.txt")).unwrap().starts_with("line1\n"));
+    assert_eq!(std::fs::read_to_string(ws.join("shell.txt")).unwrap(), "after shell\n");
+    assert!(ws.join("created_by_bash.txt").exists());
+
+    // Opt-in unattributed undo restores shell.txt and removes created_by_bash.txt.
+    let rev2 = after_primary_undo["revision"].as_f64().unwrap();
+    let after_exec_undo = review.revert_unattributed_turn_changes("s1", "cp-exec", None, rev2).await.unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("shell.txt")).unwrap(), "before shell\n");
+    assert!(!ws.join("created_by_bash.txt").exists());
+    assert_eq!(after_exec_undo["canReapplyUnattributed"], true);
+
+    // Opt-in unattributed reapply puts bash changes back.
+    let rev3 = after_exec_undo["revision"].as_f64().unwrap();
+    let _after_exec_redo = review.reapply_unattributed_turn_changes("s1", "cp-exec", None, rev3).await.unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("shell.txt")).unwrap(), "after shell\n");
+    assert_eq!(std::fs::read_to_string(ws.join("created_by_bash.txt")).unwrap(), "bash output\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_git_guard_refuses_ancestor_descendant_and_direct_dot_git_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(ws.join("subrepo/.git")).unwrap();
+    std::fs::write(ws.join("subrepo/inside.txt"), "v1\n").unwrap();
+    std::fs::create_dir_all(ws.join("worktree-sub")).unwrap();
+    std::fs::write(ws.join("worktree-sub/.git"), "gitdir: /somewhere/else\n").unwrap();
+    std::fs::create_dir_all(ws.join("container/deep/.git")).unwrap();
+    std::fs::write(ws.join("safe.txt"), "ok\n").unwrap();
+
+    let (_repos, disk) = shadow_repos(&data);
+    let ws_text = plain(&ws);
+
+    // Safe sibling file passes even when unrelated subrepos exist elsewhere in root.
+    assert!(check_restore_nested_git(disk.as_ref(), &ws_text, false, &["safe.txt".to_owned()]).await.is_ok());
+
+    // Direct .git path (case-insensitive) fails closed.
+    assert!(check_restore_nested_git(disk.as_ref(), &ws_text, false, &[".git/config".to_owned()]).await.is_err());
+    assert!(check_restore_nested_git(disk.as_ref(), &ws_text, false, &[".GIT/HEAD".to_owned()]).await.is_err());
+
+    // Ancestor nested .git directory fails closed.
+    let err = check_restore_nested_git(disk.as_ref(), &ws_text, false, &["subrepo/inside.txt".to_owned()]).await.unwrap_err();
+    assert!(err.message.contains("nested .git"), "{}", err.message);
+
+    // Ancestor nested .git file (submodule / worktree) fails closed.
+    let err = check_restore_nested_git(disk.as_ref(), &ws_text, false, &["worktree-sub/file.txt".to_owned()]).await.unwrap_err();
+    assert!(err.message.contains("nested .git"), "{}", err.message);
+
+    // Descendant nested .git inside target directory fails closed.
+    let err = check_restore_nested_git(disk.as_ref(), &ws_text, false, &["container".to_owned()]).await.unwrap_err();
+    assert!(err.message.contains("nested .git"), "{}", err.message);
+
+    // Plain folder that later acquired a root .git fails closed when reject_root_git is true.
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    let err = check_restore_nested_git(disk.as_ref(), &ws_text, true, &["safe.txt".to_owned()]).await.unwrap_err();
+    assert!(err.message.contains("nested .git"), "{}", err.message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_way_conflict_merge_and_force_restore_with_overwritten_rollback_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+    let token = review.begin_turn(&ws_text, "s1", TurnOpen { checkpoint_id: "cp-3way".into() }).await.unwrap();
+
+    // Turn modifies line 1 of a.txt.
+    let before = std::fs::read(ws.join("a.txt")).unwrap();
+    let after = b"turn-edit-1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after).unwrap();
+    review
+        .record_tool_changes(
+            "s1",
+            &ws_text,
+            vec![CallChange { path: plain(&ws.join("a.txt")), new_path: None, before: ReviewContent::bytes(before), after: ReviewContent::bytes(after) }],
+        )
+        .await;
+    assert!(review.complete_turn("s1", Some(&token)).await);
+
+    // Case 1: User edits non-overlapping line 10 after turn.
+    let user_non_overlap = "turn-edit-1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nuser-edit-10\n";
+    std::fs::write(ws.join("a.txt"), user_non_overlap).unwrap();
+
+    // Strict mode refuses and leaves worktree unchanged.
+    let strict_err = review.restore_turn_with_mode(&ws_text, "s1", "cp-3way", &["a.txt".to_owned()], RestoreMode::Strict).await.unwrap_err();
+    assert!(matches!(strict_err, SnapshotRestoreError::Conflict { ref conflicts } if conflicts.len() == 1 && conflicts[0].path == "a.txt"));
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), user_non_overlap);
+
+    // ThreeWay merges non-overlapping edits cleanly (reverts line 1, keeps user's line 10).
+    let merged = review.restore_turn_with_mode(&ws_text, "s1", "cp-3way", &["a.txt".to_owned()], RestoreMode::ThreeWay).await.unwrap();
+    assert_eq!(merged.merged_paths, vec!["a.txt"]);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nuser-edit-10\n");
+
+    // Case 2: User edits conflicting line 1 directly.
+    let user_conflict = "user-conflict-line-1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n";
+    std::fs::write(ws.join("a.txt"), user_conflict).unwrap();
+
+    // ThreeWay refuses true conflict without modifying disk.
+    let conflict_err = review.restore_turn_with_mode(&ws_text, "s1", "cp-3way", &["a.txt".to_owned()], RestoreMode::ThreeWay).await.unwrap_err();
+    assert!(matches!(conflict_err, SnapshotRestoreError::Conflict { ref conflicts } if conflicts.len() == 1 && conflicts[0].path == "a.txt"));
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), user_conflict);
+
+    // ForceWithBackup records an `overwritten` rollback commit before overwriting disk.
+    let forced = review.restore_turn_with_mode(&ws_text, "s1", "cp-3way", &["a.txt".to_owned()], RestoreMode::ForceWithBackup).await.unwrap();
+    assert_eq!(forced.restored_paths, vec!["a.txt"]);
+    let overwritten_ref = forced.overwritten_ref.expect("overwritten ref must be pinned");
+    assert!(overwritten_ref.starts_with("refs/easyhub/overwritten/"), "{overwritten_ref}");
+    assert!(forced.overwritten_commit.as_ref().is_some_and(|c| c.len() >= 40));
+    assert!(std::fs::read_to_string(ws.join("a.txt")).unwrap().starts_with("line1\n"));
+
+    // 1-click rollback restores the user's overwritten content back from the shadow repo.
+    let rolled_back = review.restore_overwritten_backup(&ws_text, &overwritten_ref, &["a.txt".to_owned()]).await.unwrap();
+    assert_eq!(rolled_back, vec!["a.txt"]);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), user_conflict);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_ignores_case_probe_and_sticky_exclusions_for_over_1mib_and_generated_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("CaseProbeDir"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    let (repos, disk) = shadow_repos(&data);
+    let ws_text = plain(&ws);
+
+    // Verify dynamic `probe_ignores_case` agrees with actual FS behavior.
+    let probed = probe_ignores_case(disk.as_ref(), &ws_text).await;
+    let probe_lower = base.join("caseprobedir");
+    let expected = std::fs::symlink_metadata(&probe_lower).is_ok();
+    assert_eq!(probed, expected, "lstat probe must match real FS case-sensitivity");
+
+    // Create snapshot on plain folder and test sticky exclusions.
+    let snap = ShadowSnapshot::create(&repos, &ws_text).await.unwrap();
+    assert_eq!(snap.ignores_case(), probed);
+
+    // 1. File > 1 MiB is excluded and remains stickily excluded even after shrinking.
+    let big_file = ws.join("artifact.bin");
+    std::fs::write(&big_file, vec![b'x'; MAX_UNTRACKED_FILE_BYTES + 1]).unwrap();
+    // 2. Generated directory (`node_modules`) is excluded stickily.
+    std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+    std::fs::write(ws.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+    // 3. Normal small file IS captured.
+    std::fs::write(ws.join("keep.txt"), "small\n").unwrap();
+
+    snap.refresh(true).await;
+    let paths_first: Vec<String> = snap.review().files.iter().filter_map(|f| f["path"].as_str().map(str::to_owned)).collect();
+    assert_eq!(paths_first, vec!["keep.txt"]);
+
+    // Shrink artifact.bin below 1 MiB and add another file under node_modules: both remain stickily excluded.
+    std::fs::write(&big_file, "tiny now\n").unwrap();
+    std::fs::write(ws.join("node_modules/pkg/second.js"), "module.exports = 2;\n").unwrap();
+    std::fs::write(ws.join("keep2.txt"), "also small\n").unwrap();
+
+    snap.refresh(true).await;
+    let paths_second: Vec<String> = snap.review().files.iter().filter_map(|f| f["path"].as_str().map(str::to_owned)).collect();
+    assert_eq!(paths_second, vec!["keep.txt", "keep2.txt"], "sticky exclusions must persist for session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_session_contention_refuses_one_click_undo_and_sequential_turns_remain_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+
+    // Two concurrent live turns in the same worktree -> contended.
+    let t1 = review.begin_turn(&ws_text, "s1", TurnOpen { checkpoint_id: "cp1".into() }).await.unwrap();
+    let t2 = review.begin_turn(&ws_text, "s2", TurnOpen { checkpoint_id: "cp2".into() }).await.unwrap();
+
+    let before = std::fs::read(ws.join("a.txt")).unwrap();
+    let after = b"s1-edit\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after).unwrap();
+    review
+        .record_tool_changes(
+            "s1",
+            &ws_text,
+            vec![CallChange {
+                path: plain(&ws.join("a.txt")),
+                new_path: None,
+                before: ReviewContent::bytes(before),
+                after: ReviewContent::bytes(after.clone()),
+            }],
+        )
+        .await;
+
+    // Live review reports contended and empty revertMode.
+    let live = review.turn_review_diff(&ws_text, "s1", ReviewRead::default()).await;
+    assert_eq!(live["contended"], true);
+    assert_eq!(live["revertMode"], "");
+
+    // Live one-click Undo is refused and leaves disk untouched.
+    let err = review.revert_turn_review(&ws_text, "s1", "cp1").await.unwrap_err();
+    assert_eq!(err.message, CONTENDED_UNDO_REASON);
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), after);
+
+    // After sealing, historical undo and restore_turn_with_mode remain refused for the contended turn.
+    assert!(review.complete_turn("s1", Some(&t1)).await);
+    assert!(review.complete_turn("s2", Some(&t2)).await);
+
+    let changes = review.turn_changes("s1", ChangesRead { checkpoint_id: "cp1".into(), patch: false, file: None }).await.unwrap();
+    assert_eq!(changes["contended"], true);
+    assert_eq!(changes["canUndo"], false);
+    let rev = changes["revision"].as_f64().unwrap();
+    let hist_err = review.revert_turn_changes("s1", "cp1", None, rev).await.unwrap_err();
+    assert_eq!(hist_err.message, CONTENDED_UNDO_REASON);
+
+    let restore_err = review.restore_turn_with_mode(&ws_text, "s1", "cp1", &["a.txt".to_owned()], RestoreMode::Strict).await.unwrap_err();
+    assert!(matches!(restore_err, SnapshotRestoreError::Review(ref e) if e.message == CONTENDED_UNDO_REASON));
+
+    // A subsequent non-overlapping turn (s3 alone, since s1 and s2 are sealed) is NOT contended.
+    let t3 = review.begin_turn(&ws_text, "s3", TurnOpen { checkpoint_id: "cp3".into() }).await.unwrap();
+    let before3 = std::fs::read(ws.join("a.txt")).unwrap();
+    let after3 = b"s3-edit\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after3).unwrap();
+    review
+        .record_tool_changes(
+            "s3",
+            &ws_text,
+            vec![CallChange {
+                path: plain(&ws.join("a.txt")),
+                new_path: None,
+                before: ReviewContent::bytes(before3.clone()),
+                after: ReviewContent::bytes(after3),
+            }],
+        )
+        .await;
+    let live3 = review.turn_review_diff(&ws_text, "s3", ReviewRead::default()).await;
+    assert!(live3.get("contended").is_none());
+    assert_eq!(live3["revertMode"], "worktree");
+    assert!(review.complete_turn("s3", Some(&t3)).await);
+    review.revert_turn_review(&ws_text, "s3", "cp3").await.unwrap();
+    assert_eq!(std::fs::read(ws.join("a.txt")).unwrap(), before3);
+}

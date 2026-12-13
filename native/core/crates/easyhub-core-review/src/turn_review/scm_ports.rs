@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use easyhub_core_api::turn_review::ReviewError;
 use easyhub_rt::LaneTokens;
 use easyhub_scm::engine::Scm;
 use easyhub_scm::git::RunOptions;
@@ -16,10 +17,13 @@ use super::disk::LaneDisk;
 use super::ports::GitOptions;
 use super::ports::GitRun;
 use super::ports::OUTPUT_OVERFLOW;
+use super::ports::RestoreMode;
+use super::ports::RestoreOutcome;
 use super::ports::ResumeScope;
 use super::ports::ReviewDisk;
 use super::ports::ReviewGit;
 use super::ports::ReviewWorktrees;
+use super::ports::SnapshotRestoreError;
 use super::ports::WorktreeBase;
 use super::review_diff::Obj;
 use super::service::Config;
@@ -112,6 +116,22 @@ fn scope_paths(scope: &ResumeScope) -> (&[String], &[Value]) {
 impl ReviewWorktrees for ScmWorktrees {
     async fn create(&self, worktree: &str) -> Option<Arc<dyn WorktreeBase>> {
         Some(ShadowSnapshot::create(&self.shadow, worktree).await? as Arc<dyn WorktreeBase>)
+    }
+
+    async fn restore_tree(
+        &self,
+        worktree: &str,
+        baseline_tree: &str,
+        expected_tree: Option<&str>,
+        paths: &[String],
+        mode: RestoreMode,
+        checkpoint_id: &str,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        ShadowSnapshot::restore_tree(&self.shadow, worktree, baseline_tree, expected_tree, paths, mode, checkpoint_id).await
+    }
+
+    async fn restore_overwritten_commit(&self, worktree: &str, commit_or_ref: &str, paths: &[String]) -> Result<Vec<String>, ReviewError> {
+        ShadowSnapshot::restore_overwritten_commit(&self.shadow, worktree, commit_or_ref, paths).await
     }
 
     async fn resume(&self, worktree: &str, baseline_tree: &str, scope: &ResumeScope) -> Option<Arc<dyn WorktreeBase>> {

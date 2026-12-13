@@ -405,13 +405,24 @@ impl ReviewDisk for LaneDisk {
     async fn lstat(&self, path: &Path) -> std::io::Result<Option<LinkStat>> {
         let path = path.to_owned();
         self.interactive(move |lane| match easyhub_fsio::symlink_metadata(lane, &path) {
-            Ok(meta) => Ok(Some(LinkStat {
-                is_file: meta.is_file(),
-                is_symlink: meta.file_type().is_symlink(),
-                size: meta.len(),
-                mtime_ms: mtime_ms(&meta),
-                change_ms: change_ms(&meta),
-            })),
+            Ok(meta) => {
+                #[cfg(unix)]
+                let inode = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((meta.dev(), meta.ino()))
+                };
+                #[cfg(not(unix))]
+                let inode = None;
+                Ok(Some(LinkStat {
+                    is_file: meta.is_file(),
+                    is_dir: meta.is_dir(),
+                    is_symlink: meta.file_type().is_symlink(),
+                    size: meta.len(),
+                    mtime_ms: mtime_ms(&meta),
+                    change_ms: change_ms(&meta),
+                    inode,
+                }))
+            }
             Err(e) if missing(&e) => Ok(None),
             Err(e) => Err(e),
         })

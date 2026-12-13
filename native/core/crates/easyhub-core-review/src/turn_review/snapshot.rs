@@ -10,11 +10,15 @@ use easyhub_rt::SerialChain;
 
 use async_trait::async_trait;
 use easyhub_core_api::turn_review::ReviewContent;
+use easyhub_core_api::turn_review::ReviewError;
 use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::nodepath;
 use super::patch::clean;
+use super::ports::RestoreMode;
+use super::ports::RestoreOutcome;
+use super::ports::SnapshotRestoreError;
 use super::ports::SnapshotReview;
 use super::ports::WorktreeBase;
 use super::review_diff::Obj;
@@ -25,10 +29,10 @@ use super::shadow::Root;
 use super::shadow::ShadowRepos;
 use super::shadow::TreeReview;
 use super::shadow::canonical_path;
+use super::shadow::fold_path_key;
 use super::shadow::nul_list;
 use super::shadow::pending_content;
 use super::shadow::safe_relative_path;
-use super::shadow::shadow_key;
 
 type R<T> = Result<T, String>;
 
@@ -42,15 +46,21 @@ struct Pending {
 /// The pending paths whose first state the baseline tree lacks: a path whose exact baseline is
 /// already in the tree keeps it, one that is not and whose bytes were never captured is recorded
 /// as omitted.
-fn missing_baselines(pending: &[(String, Pending)], present: &HashSet<String>, tracked: &HashSet<String>, ignored: &HashSet<String>) -> Vec<BaselineEntry> {
+fn missing_baselines(
+    pending: &[(String, Pending)],
+    present: &HashSet<String>,
+    tracked: &HashSet<String>,
+    ignored: &HashSet<String>,
+    ignore_case: bool,
+) -> Vec<BaselineEntry> {
     pending
         .iter()
         .filter(|(path, p)| {
-            !present.contains(&shadow_key(path))
+            let key = fold_path_key(path, ignore_case);
+            !present.contains(&key)
                 && (p.content.is_none()
                     || p.omitted.is_some()
-                    || (!tracked.contains(&shadow_key(path))
-                        && (ignored.contains(&shadow_key(path)) || p.content.as_ref().is_some_and(|c| c.len() > MAX_UNTRACKED_FILE_BYTES))))
+                    || (!tracked.contains(&key) && (ignored.contains(&key) || p.content.as_ref().is_some_and(|c| c.len() > MAX_UNTRACKED_FILE_BYTES))))
         })
         .map(|(path, p)| BaselineEntry {
             path: path.clone(),
@@ -87,10 +97,11 @@ impl ShadowSnapshot {
         self.snap.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `createTurnWorktreeSnapshot(worktree)`: `None` outside a repository.
+    /// `createTurnWorktreeSnapshot(worktree)`: captures both Git repositories and plain non-Git
+    /// directories; returns `None` only when `worktree` is not an existing directory or capture fails.
     pub(super) async fn create(repos: &ShadowRepos, worktree: &str) -> Option<Arc<Self>> {
-        let root_path = repos.repository_root(worktree).await?;
-        let root = repos.state_for_root(&root_path);
+        let (root_path, is_git_repo) = repos.snapshot_root(worktree).await?;
+        let root = repos.state_for_root_kind(&root_path, is_git_repo).await;
         let guard = root.lock().await;
         let mark = root.change_stamp();
         let tree = root.capture_tree(&HashSet::new(), None).await.ok().filter(|t| !t.is_empty())?;
@@ -120,8 +131,8 @@ impl ShadowSnapshot {
         if tree.is_empty() {
             return None;
         }
-        let root_path = repos.repository_root(worktree).await?;
-        let root = repos.state_for_root(&root_path);
+        let (root_path, is_git_repo) = repos.snapshot_root(worktree).await?;
+        let root = repos.state_for_root_kind(&root_path, is_git_repo).await;
         let after = root.capture_sequence();
         let guard = root.lock().await;
         if !root.recorded_tree(&tree).await.ok()? {
@@ -140,6 +151,7 @@ impl ShadowSnapshot {
         let current = root.capture_tree(&tool_paths, Some(after)).await.ok()?;
         let review = root.diff_trees(&baseline, &current, scope_paths.as_deref()).await.ok()?;
         drop(guard);
+        let baseline_map = files.into_iter().map(|e| (root.key(e["path"].as_str().unwrap_or("")), e)).collect();
         let snapshot = Self {
             root,
             snap: Mutex::new(Snap {
@@ -151,7 +163,7 @@ impl ShadowSnapshot {
                 scope_paths,
                 tool_paths,
                 pending: IndexMap::new(),
-                baseline_files: files.into_iter().map(|e| (shadow_key(e["path"].as_str().unwrap_or("")), e)).collect(),
+                baseline_files: baseline_map,
             }),
             gate: SerialChain::new(),
         };
@@ -179,10 +191,10 @@ impl ShadowSnapshot {
         if tree.is_empty() {
             return None;
         }
-        let root_path = repos.repository_root(worktree).await?;
-        let root = repos.state_for_root(&root_path);
-        let scope: Option<HashSet<String>> = (!paths.is_empty()).then(|| paths.iter().map(|p| shadow_key(p)).collect());
-        let allowed = |rel: &str| scope.as_ref().is_none_or(|s| s.contains(&shadow_key(rel)));
+        let (root_path, is_git_repo) = repos.snapshot_root(worktree).await?;
+        let root = repos.state_for_root_kind(&root_path, is_git_repo).await;
+        let scope: Option<HashSet<String>> = (!paths.is_empty()).then(|| paths.iter().map(|p| root.key(p)).collect());
+        let allowed = |rel: &str| scope.as_ref().is_none_or(|s| s.contains(&root.key(rel)));
         let target = safe_relative_path(&root_path, path).ok()?;
         if !allowed(&target) {
             let mut reply = Obj::new();
@@ -192,8 +204,8 @@ impl ShadowSnapshot {
         let source = if clean(old_path).is_empty() { String::new() } else { safe_relative_path(&root_path, old_path).ok()? };
         // Only authorized paths reach the diff.
         let targets: Vec<String> =
-            if !source.is_empty() && allowed(&source) && shadow_key(&source) != shadow_key(&target) { vec![target, source] } else { vec![target] };
-        let keys: HashSet<String> = targets.iter().map(|t| shadow_key(t)).collect();
+            if !source.is_empty() && allowed(&source) && root.key(&source) != root.key(&target) { vec![target, source] } else { vec![target] };
+        let keys: HashSet<String> = targets.iter().map(|t| root.key(t)).collect();
         let after = root.capture_sequence();
         let _guard = root.lock().await;
         if !root.recorded_tree(&tree).await.ok()? {
@@ -203,31 +215,60 @@ impl ShadowSnapshot {
         let entries: Vec<BaselineEntry> = baseline_files
             .iter()
             .filter_map(BaselineEntry::from_value)
-            .filter(|e| safe_relative_path(&root_path, &e.path).is_ok_and(|rel| keys.contains(&shadow_key(&rel))))
+            .filter(|e| safe_relative_path(&root_path, &e.path).is_ok_and(|rel| keys.contains(&root.key(&rel))))
             .collect();
         let (baseline, _) = root.apply_baseline_files(&tree, &entries, None).await.ok()?;
         let current = root.capture_tree(&targets.iter().cloned().collect(), Some(after)).await.ok()?;
         root.file_patch(&baseline, &current, &targets[0], targets.get(1).map_or("", String::as_str), max_bytes).await.ok()
     }
 
+    pub(super) async fn restore_tree(
+        repos: &ShadowRepos,
+        worktree: &str,
+        baseline_tree: &str,
+        expected_tree: Option<&str>,
+        paths: &[String],
+        mode: RestoreMode,
+        checkpoint_id: &str,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        let Some((root_path, is_git_repo)) = repos.snapshot_root(worktree).await else {
+            return Err(SnapshotRestoreError::Review(ReviewError::new("worktree directory is unavailable")));
+        };
+        let root = repos.state_for_root_kind(&root_path, is_git_repo).await;
+        root.restore_tree_paths(baseline_tree, expected_tree, paths, mode, checkpoint_id).await
+    }
+
+    pub(super) async fn restore_overwritten_commit(
+        repos: &ShadowRepos,
+        worktree: &str,
+        commit_or_ref: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>, ReviewError> {
+        let Some((root_path, is_git_repo)) = repos.snapshot_root(worktree).await else {
+            return Err(ReviewError::new("worktree directory is unavailable"));
+        };
+        let root = repos.state_for_root_kind(&root_path, is_git_repo).await;
+        root.restore_overwritten_commit(commit_or_ref, paths).await
+    }
+
     /// `withOmittedBaselines`: rows and patch sections for omitted baselines inside the review scope.
     async fn with_omitted_baselines(&self, mut review: TreeReview) -> TreeReview {
         let omitted: Vec<(String, u64)> = {
             let snap = self.snap();
-            let scope = snap.scope_paths.as_ref().map(|p| p.iter().map(|v| shadow_key(v)).collect::<HashSet<_>>());
+            let scope = snap.scope_paths.as_ref().map(|p| p.iter().map(|v| self.root.key(v)).collect::<HashSet<_>>());
 
             snap.baseline_files
                 .values()
                 .filter(|e| e.get("omitted") == Some(&Value::Bool(true)))
                 .filter_map(|e| Some((e.get("path")?.as_str()?.to_owned(), e.get("size").and_then(Value::as_f64).unwrap_or(0.0) as u64)))
-                .filter(|(path, _)| scope.as_ref().is_none_or(|s| s.contains(&shadow_key(path))))
+                .filter(|(path, _)| scope.as_ref().is_none_or(|s| s.contains(&self.root.key(path))))
                 .collect()
         };
         if omitted.is_empty() {
             return review;
         }
-        let keys: HashSet<String> = omitted.iter().map(|(p, _)| shadow_key(p)).collect();
-        review.files.retain(|f| !keys.contains(&shadow_key(f["path"].as_str().unwrap_or(""))));
+        let keys: HashSet<String> = omitted.iter().map(|(p, _)| self.root.key(p)).collect();
+        review.files.retain(|f| !keys.contains(&self.root.key(f["path"].as_str().unwrap_or(""))));
         for (path, size) in omitted {
             let present = self.root_disk_exists(&path).await;
             let new_header = if present { format!("b/{path}") } else { "/dev/null".to_owned() };
@@ -265,12 +306,15 @@ impl ShadowSnapshot {
     }
 
     async fn ignored_among(&self, paths: &[&str]) -> R<HashSet<String>> {
+        if !self.root.is_git_repo {
+            return Ok(HashSet::new());
+        }
         let input = format!("{}\0", paths.join("\0")).into_bytes();
         let out = self.root.plain_run(&["check-ignore", "--no-index", "-z", "--stdin"], input, true).await?;
         if out.code > 1 {
             return Err(format!("git check-ignore failed ({}): {}", out.code, clean(&String::from_utf8_lossy(&out.stderr))));
         }
-        Ok(nul_list(&out.stdout).iter().map(|p| shadow_key(p)).collect())
+        Ok(nul_list(&out.stdout).iter().map(|p| self.root.key(p)).collect())
     }
 
     /// `materializeToolBaselines`: the pending first states fill what the baseline tree lacks.
@@ -286,23 +330,23 @@ impl ShadowSnapshot {
         let mut args = vec!["ls-tree", "-r", "-z", "--name-only", tree.as_str(), "--"];
         args.extend(&paths);
         let listed = self.root.shadow_run(&args, Vec::new()).await?;
-        let present: HashSet<String> = nul_list(&listed.stdout).iter().map(|p| shadow_key(p)).collect();
+        let present: HashSet<String> = nul_list(&listed.stdout).iter().map(|p| self.root.key(p)).collect();
         // A leading ':' is pathspec magic to ls-tree and check-ignore.
         let literal = paths.iter().all(|p| !p.starts_with(':'));
         let tracked = self.root.source_tracked();
+        let ignore_case = self.root.ignores_case;
         let asks_ignored = |(path, p): &(String, Pending)| {
-            p.content.as_ref().is_some_and(|c| c.len() <= MAX_UNTRACKED_FILE_BYTES)
-                && !present.contains(&shadow_key(path))
-                && !tracked.contains(&shadow_key(path))
+            let key = fold_path_key(path, ignore_case);
+            p.content.as_ref().is_some_and(|c| c.len() <= MAX_UNTRACKED_FILE_BYTES) && !present.contains(&key) && !tracked.contains(&key)
         };
         let ignored = if !literal || pending.iter().any(asks_ignored) { self.ignored_among(&paths).await? } else { HashSet::new() };
-        let missing = missing_baselines(&pending, &present, &tracked, &ignored);
-        let absent: Option<HashSet<String>> = literal.then(|| paths.iter().map(|p| shadow_key(p)).filter(|k| !present.contains(k)).collect());
+        let missing = missing_baselines(&pending, &present, &tracked, &ignored, ignore_case);
+        let absent: Option<HashSet<String>> = literal.then(|| paths.iter().map(|p| self.root.key(p)).filter(|k| !present.contains(k)).collect());
         let (next_tree, files) = self.root.apply_baseline_files(&tree, &missing, absent.as_ref()).await?;
         let mut snap = self.snap();
         snap.baseline_tree = next_tree;
         for entry in files {
-            let key = shadow_key(entry["path"].as_str().unwrap_or(""));
+            let key = self.root.key(entry["path"].as_str().unwrap_or(""));
             snap.baseline_files.insert(key, entry);
         }
         for (path, _) in &pending {
@@ -352,8 +396,20 @@ impl WorktreeBase for ShadowSnapshot {
         self.root.root.clone()
     }
 
+    fn is_git_repo(&self) -> bool {
+        self.root.is_git_repo
+    }
+
+    fn ignores_case(&self) -> bool {
+        self.root.ignores_case
+    }
+
     fn baseline_tree(&self) -> String {
         self.snap().baseline_tree.clone()
+    }
+
+    fn current_tree(&self) -> String {
+        self.snap().current_tree.clone()
     }
 
     fn baseline_files(&self) -> Vec<Value> {
@@ -383,5 +439,36 @@ impl WorktreeBase for ShadowSnapshot {
     /// `refreshTurnWorktreeSnapshot`. Best effort: a failure leaves the last capture standing.
     async fn refresh(&self, force: bool) {
         let _ = self.refresh_now(force).await;
+    }
+
+    async fn file_patch(&self, path: &str, old_path: &str, max_bytes: usize) -> Option<String> {
+        let (baseline, current) = {
+            let snap = self.snap();
+            (snap.baseline_tree.clone(), snap.current_tree.clone())
+        };
+        let reply = self.root.file_patch(&baseline, &current, path, old_path, max_bytes).await.ok()?;
+        if reply.get("patchOmitted") == Some(&Value::Bool(true)) {
+            return None;
+        }
+        reply.get("patch").and_then(Value::as_str).map(str::to_owned)
+    }
+
+    async fn restore_paths(
+        &self,
+        expected_tree: Option<&str>,
+        paths: &[String],
+        mode: RestoreMode,
+        checkpoint_id: &str,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        let (baseline, current) = {
+            let snap = self.snap();
+            (snap.baseline_tree.clone(), snap.current_tree.clone())
+        };
+        let expected = expected_tree.or_else(|| (!current.is_empty()).then_some(current.as_str()));
+        self.root.restore_tree_paths(&baseline, expected, paths, mode, checkpoint_id).await
+    }
+
+    async fn restore_overwritten(&self, commit_or_ref: &str, paths: &[String]) -> Result<Vec<String>, ReviewError> {
+        self.root.restore_overwritten_commit(commit_or_ref, paths).await
     }
 }

@@ -44,13 +44,19 @@ use super::line_diff::LineDiffer;
 use super::nodepath;
 use super::patch::RawFile;
 use super::patch::clean;
+use super::patch::obj_str;
+use super::patch::split_patch_sections;
 use super::patch::stored_change_file;
+use super::ports::RestoreMode;
+use super::ports::RestoreOutcome;
 use super::ports::ReviewDisk;
 use super::ports::ReviewGit;
 use super::ports::ReviewWorktrees;
+use super::ports::SnapshotRestoreError;
 use super::ports::WorktreeBase;
 use super::review_diff::Obj;
 use super::review_diff::bound_review_patch;
+use super::shadow::fold_path_key;
 use super::store::Store;
 use super::tracker::PatchRoot;
 use super::tracker::TrackerMeta;
@@ -295,6 +301,53 @@ impl TurnReview {
         &self.inner.store
     }
 
+    /// Opt-in undo of unattributed (`exec`/bash) changes captured by the shadow snapshot for a sealed
+    /// turn, kept separate from the primary file-tool segment bucket.
+    pub async fn revert_unattributed_turn_changes(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        file: Option<&str>,
+        revision: f64,
+    ) -> Result<easyhub_core_api::turn_review::Reply, easyhub_core_api::turn_review::ReviewError> {
+        self.inner.mutate_unattributed_turn_changes(session_id, checkpoint_id, file, revision, true).await
+    }
+
+    /// Opt-in reapply of previously undone unattributed (`exec`/bash) changes for a sealed turn.
+    pub async fn reapply_unattributed_turn_changes(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        file: Option<&str>,
+        revision: f64,
+    ) -> Result<easyhub_core_api::turn_review::Reply, easyhub_core_api::turn_review::ReviewError> {
+        self.inner.mutate_unattributed_turn_changes(session_id, checkpoint_id, file, revision, false).await
+    }
+
+    /// Restores a turn's files from its shadow snapshot baseline under `mode` (`Strict`, `ThreeWay`,
+    /// or `ForceWithBackup` which preserves a GC-pinned `overwritten` rollback commit before writing).
+    /// Refused fail-closed when contended or when a nested `.git` is detected.
+    pub async fn restore_turn_with_mode(
+        &self,
+        worktree: &str,
+        session_id: &str,
+        checkpoint_id: &str,
+        paths: &[String],
+        mode: RestoreMode,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        self.inner.restore_turn_with_mode(worktree, session_id, checkpoint_id, paths, mode).await
+    }
+
+    /// 1-click recovery of an `overwritten` rollback commit created before a force restore.
+    pub async fn restore_overwritten_backup(
+        &self,
+        worktree: &str,
+        commit_or_ref: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>, easyhub_core_api::turn_review::ReviewError> {
+        self.inner.worktrees.restore_overwritten_commit(worktree, commit_or_ref, paths).await
+    }
+
     /// After a restart: the review start of the thread's last sealed turn, from its durable snapshot
     /// record (`persist_turn_snapshot_record`: checkpoint, root, baseline tree), unless a base is
     /// already held. The composition calls it when a thread is loaded. `false` when the thread has
@@ -421,7 +474,7 @@ impl Inner {
         let (tracker, owner_tracker) = self.tracker_with_owner(id);
         let owner_root = owner_tracker.as_ref().map(|t| t.meta.worktree_root.clone());
         let snapshot = owner_tracker.and_then(|t| t.snapshot());
-        let list = if snapshot.as_ref().is_some_and(|s| !s.root().is_empty()) { self.canonical_changes(changes) } else { changes };
+        let list = if snapshot.as_ref().is_some_and(|s| s.is_git_repo() && !s.root().is_empty()) { self.canonical_changes(changes) } else { changes };
         self.capture_review_baselines(session_id, &tracker, owner_root.as_deref(), snapshot.as_ref(), &list);
         let root = tracker.patch_root("");
         let mut state = tracker.lock();
@@ -443,7 +496,7 @@ impl Inner {
         snapshot: Option<&Arc<dyn WorktreeBase>>,
         list: &[TrackedChange],
     ) {
-        let git_root = snapshot.map(|s| s.root()).unwrap_or_default();
+        let git_root = snapshot.filter(|s| s.is_git_repo()).map(|s| s.root()).unwrap_or_default();
         let git_root = clean(&git_root);
         let root = if clean(&tracker.meta.worktree_root).is_empty() { clean(owner_root.unwrap_or("")) } else { clean(&tracker.meta.worktree_root) }.to_owned();
         let inside = |root: &str, path: &str| {
@@ -531,18 +584,30 @@ impl Inner {
     }
 
     /// A whole-worktree baseline cannot attribute concurrent mutations to either of two live turns
-    /// sharing it. Mark both permanently contended so they fall back to their exact session-owned
-    /// mutation trackers. A SEALED turn is finished, so contention is decided between live turns
-    /// only.
+    /// sharing it. Mark both permanently contended so they refuse one-click Undo (FreeHand rule).
+    /// A SEALED turn is finished, so contention is decided between live turns only.
     pub(super) fn mark_worktree_contention(reg: &Reg, owner: &str, tracker: &Arc<Tracker>) {
+        let ignore_case = tracker.snapshot().map_or(cfg!(windows), |s| s.ignores_case());
         let root = tracker.snapshot().map(|s| s.root()).filter(|r| !r.is_empty());
+        let root_folded = root.as_deref().map(|r| fold_path_key(r, ignore_case));
+        let wt_folded = (!tracker.meta.worktree_root.is_empty()).then(|| fold_path_key(&tracker.meta.worktree_root, ignore_case));
         for (other_session, other) in &reg.trackers {
             if other_session == owner || other.sealed() {
                 continue;
             }
-            let same_request = !tracker.meta.worktree_request.is_empty() && other.meta.worktree_request == tracker.meta.worktree_request;
-            let same_root = root.as_ref().is_some_and(|r| other.snapshot().is_some_and(|s| s.root() == *r));
-            if !same_request && !same_root {
+            if other.meta.owner_session_id.as_deref() == Some(owner) || tracker.meta.owner_session_id.as_deref() == Some(other_session.as_str()) {
+                continue;
+            }
+            let both_ignore = ignore_case || other.snapshot().is_some_and(|s| s.ignores_case());
+            let same_request = !tracker.meta.worktree_request.is_empty()
+                && !other.meta.worktree_request.is_empty()
+                && fold_path_key(&other.meta.worktree_request, both_ignore) == fold_path_key(&tracker.meta.worktree_request, both_ignore);
+            let same_root =
+                root_folded.as_ref().is_some_and(|r| other.snapshot().is_some_and(|s| fold_path_key(&s.root(), both_ignore) == fold_path_key(r, both_ignore)));
+            let same_wt = wt_folded.as_ref().is_some_and(|r| {
+                !other.meta.worktree_root.is_empty() && fold_path_key(&other.meta.worktree_root, both_ignore) == fold_path_key(r, both_ignore)
+            });
+            if !same_request && !same_root && !same_wt {
                 continue;
             }
             tracker.contended.store(true, Ordering::SeqCst);
@@ -1042,6 +1107,12 @@ impl Inner {
             let o: Vec<Value> = if git { find(outside).into_iter().map(|file| Value::Object(stored_change_file(file))).collect() } else { Vec::new() };
             (f, o)
         };
+        let snapshot = tracker.snapshot();
+        let contended = tracker.contended();
+        let stored_unattributed = match &snapshot {
+            Some(snap) if !contended => self.unattributed_record_files(tracker, &root, snap).await,
+            _ => Vec::new(),
+        };
         let mut next = Obj::new();
         next.insert("checkpointId".into(), Value::String(checkpoint_id.clone()));
         next.insert("kind".into(), Value::String(if git { "git" } else { "tracked" }.into()));
@@ -1050,10 +1121,112 @@ impl Inner {
         next.insert("counts".into(), Value::String("own".into()));
         next.insert("files".into(), Value::Array(stored_files));
         next.insert("outside".into(), Value::Array(stored_outside));
+        if !stored_unattributed.is_empty() {
+            next.insert("unattributedFiles".into(), Value::Array(stored_unattributed));
+        }
+        if contended {
+            next.insert("contended".into(), Value::Bool(true));
+        }
+        if let Some(snap) = &snapshot {
+            let base = snap.baseline_tree();
+            let after = snap.current_tree();
+            if !base.is_empty() {
+                next.insert("baselineTree".into(), Value::String(base));
+            }
+            if !after.is_empty() {
+                next.insert("afterTree".into(), Value::String(after));
+            }
+        }
         self.store.upsert_turn_change_record(owner, &next).await?;
         // A fresh freeze measured the disk itself; nothing about it is unknown.
         self.reg().unknown_states.remove(&pending_key(owner, &checkpoint_id));
         Ok(())
+    }
+
+    /// Captures opt-in unattributed (`exec`/bash) file changes detected by the shadow snapshot that
+    /// were not produced by file tools, stored in a separate bucket from primary file-tool segments.
+    async fn unattributed_record_files(&self, tracker: &Tracker, root: &PatchRoot, snapshot: &Arc<dyn WorktreeBase>) -> Vec<Value> {
+        let ignore_case = snapshot.ignores_case();
+        let owned_keys: IndexSet<String> = {
+            let state = tracker.lock();
+            owned_paths_under(&root.root, &state.owned_paths).into_iter().map(|p| fold_path_key(&p, ignore_case)).collect()
+        };
+        let review = snapshot.review();
+        if review.files.is_empty() {
+            return Vec::new();
+        }
+        let patch_bytes = review.patch.as_bytes();
+        let mut sections: IndexMap<String, Vec<u8>> = IndexMap::new();
+        for sec in split_patch_sections(patch_bytes) {
+            if let Some(p) = sec.new_path.as_deref().or(sec.old_path.as_deref()).filter(|p| !p.is_empty()) {
+                sections.insert(fold_path_key(p, ignore_case), patch_bytes[sec.start..sec.end].to_vec());
+            }
+        }
+        let mut out = Vec::new();
+        for row in review.files {
+            let path = clean(obj_str(&row, "path")).replace('\\', "/");
+            if path.is_empty() {
+                continue;
+            }
+            let old_path = clean(obj_str(&row, "oldPath")).replace('\\', "/");
+            if owned_keys.contains(&fold_path_key(&path, ignore_case)) || (!old_path.is_empty() && owned_keys.contains(&fold_path_key(&old_path, ignore_case)))
+            {
+                continue;
+            }
+            let binary = row.get("binary") == Some(&Value::Bool(true));
+            let omitted = row.get("omitted") == Some(&Value::Bool(true));
+            let mut section_bytes = if omitted {
+                None
+            } else {
+                sections
+                    .get(&fold_path_key(&path, ignore_case))
+                    .cloned()
+                    .or_else(|| (!old_path.is_empty()).then(|| sections.get(&fold_path_key(&old_path, ignore_case)).cloned()).flatten())
+            };
+            if section_bytes.is_none()
+                && !omitted
+                && !binary
+                && let Some(text) = snapshot.file_patch(&path, &old_path, MAX_PATCH_BYTES).await
+                && !text.is_empty()
+            {
+                section_bytes = Some(text.into_bytes());
+            }
+            let revertable = !binary && !omitted && section_bytes.as_ref().is_some_and(|b| !b.is_empty() && b.len() <= MAX_PATCH_BYTES);
+            let mut meta = Obj::new();
+            meta.insert("path".into(), Value::String(path));
+            if !old_path.is_empty() {
+                meta.insert("oldPath".into(), Value::String(old_path));
+            }
+            meta.insert("status".into(), Value::String(clean(obj_str(&row, "status")).to_owned()));
+            if let Some(add) = row.get("additions").and_then(Value::as_u64) {
+                meta.insert("additions".into(), Value::from(add));
+            } else {
+                meta.insert("additions".into(), Value::from(0));
+            }
+            if let Some(del) = row.get("deletions").and_then(Value::as_u64) {
+                meta.insert("deletions".into(), Value::from(del));
+            } else {
+                meta.insert("deletions".into(), Value::from(0));
+            }
+            if binary {
+                meta.insert("binary".into(), Value::Bool(true));
+            }
+            meta.insert("origin".into(), Value::String("exec".into()));
+            meta.insert("revertable".into(), Value::Bool(revertable));
+            if !revertable {
+                let reason = if omitted || binary {
+                    "binary/large unattributed file content cannot be replayed by patch"
+                } else {
+                    "unattributed change patch exceeded replay limit"
+                };
+                meta.insert("reason".into(), Value::String(reason.into()));
+            }
+            let raw = RawFile { meta, patch: if revertable { section_bytes } else { None } };
+            let mut stored = stored_change_file(raw);
+            stored.insert("origin".into(), Value::String("exec".into()));
+            out.push(Value::Object(stored));
+        }
+        out
     }
 
     /// Record files of the tracker's own changes. `outside` are those beyond the root (view-only

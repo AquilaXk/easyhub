@@ -7,15 +7,89 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use easyhub_core_api::turn_review::ReviewContent;
+use easyhub_core_api::turn_review::ReviewError;
 use serde_json::Value;
+
+/// How a snapshot restore handles on-disk edits that diverged from the turn's end state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RestoreMode {
+    /// Default strict restore: refuses if any target file diverged on disk and leaves worktree untouched.
+    #[default]
+    Strict,
+    /// 3-way restore: merges non-overlapping edits with `git merge-file` and refuses atomically on any conflict.
+    ThreeWay,
+    /// Force restore: first records the current disk state as a GC-pinned `overwritten` commit in the
+    /// shadow repository for 1-click recovery, then restores the target tree.
+    ForceWithBackup,
+}
+
+/// One file whose on-disk state conflicts with restoring a turn snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictFile {
+    pub path: String,
+    pub target_oid: Option<String>,
+    pub expected_oid: Option<String>,
+    pub current_oid: Option<String>,
+}
+
+/// Result of a snapshot restore operation.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RestoreOutcome {
+    pub restored_paths: Vec<String>,
+    pub merged_paths: Vec<String>,
+    pub overwritten_commit: Option<String>,
+    pub overwritten_tree: Option<String>,
+    pub overwritten_ref: Option<String>,
+}
+
+/// Failure of a snapshot restore operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotRestoreError {
+    /// One or more files diverged incompatibly on disk; worktree was not modified.
+    Conflict { conflicts: Vec<ConflictFile> },
+    /// Any other failure (nested `.git`, missing baseline, contention, I/O, or Git failure).
+    Review(ReviewError),
+}
+
+impl From<ReviewError> for SnapshotRestoreError {
+    fn from(value: ReviewError) -> Self {
+        Self::Review(value)
+    }
+}
+
+impl std::fmt::Display for SnapshotRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict { conflicts } => {
+                let paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
+                write!(f, "restore conflict; the worktree was not changed: {}", paths.join(", "))
+            }
+            Self::Review(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotRestoreError {}
 
 /// The Git baseline of one turn (Node's turn worktree snapshot): the tree of the work tree at the
 /// start of the turn, kept so a review has a durable source.
 #[async_trait]
 pub trait WorktreeBase: Send + Sync {
-    /// The canonical top level of the repository the turn ran in.
+    /// The canonical top level of the repository or plain worktree folder the turn ran in.
     fn root(&self) -> String;
+    /// Whether this snapshot backs a real Git repository (`true`) or a plain non-Git folder (`false`).
+    fn is_git_repo(&self) -> bool {
+        true
+    }
+    /// Whether the filesystem at [`root`](Self::root) ignores filename ASCII case (probed via `lstat`).
+    fn ignores_case(&self) -> bool {
+        cfg!(windows)
+    }
     fn baseline_tree(&self) -> String;
+    /// The latest captured tree OID of this snapshot (empty until captured).
+    fn current_tree(&self) -> String {
+        String::new()
+    }
     /// The recorded first states of the paths tools wrote (`baselineFiles` values), for the
     /// durable record.
     fn baseline_files(&self) -> Vec<Value>;
@@ -28,6 +102,25 @@ pub trait WorktreeBase: Send + Sync {
     /// Brings the baseline's current capture up to date; `force` always captures afresh
     /// (`refreshTurnWorktreeSnapshot`).
     async fn refresh(&self, force: bool);
+    /// One file's diff section between this snapshot's baseline and current tree, up to `max_bytes`.
+    async fn file_patch(&self, _path: &str, _old_path: &str, _max_bytes: usize) -> Option<String> {
+        None
+    }
+    /// Restores `paths` (or all paths differing between baseline and current when empty) from this
+    /// snapshot's baseline tree under `mode` (Strict / ThreeWay / ForceWithBackup).
+    async fn restore_paths(
+        &self,
+        _expected_tree: Option<&str>,
+        _paths: &[String],
+        _mode: RestoreMode,
+        _checkpoint_id: &str,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        Err(SnapshotRestoreError::Review(ReviewError::new("snapshot restore is unavailable")))
+    }
+    /// Restores paths from a previously created `overwritten` rollback commit/ref in the shadow repo.
+    async fn restore_overwritten(&self, _commit_or_ref: &str, _paths: &[String]) -> Result<Vec<String>, ReviewError> {
+        Err(ReviewError::new("overwritten rollback restore is unavailable"))
+    }
 }
 
 /// What a refreshed snapshot holds of its diff.
@@ -62,8 +155,26 @@ pub trait ReviewWorktrees: Send + Sync {
     ) -> Option<crate::turn_review::review_diff::Obj>;
     /// `forgetTurnWorktreeRoot(root)`: the removed and the kept shadow paths.
     async fn forget_root(&self, root: &str) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>);
-    /// `createTurnWorktreeSnapshot(worktree)`: `None` outside a repository.
+    /// `createTurnWorktreeSnapshot(worktree)`: captures a Git repository or plain directory; `None`
+    /// only when `worktree` is not an existing directory or capture fails.
     async fn create(&self, worktree: &str) -> Option<Arc<dyn WorktreeBase>>;
+    /// Restores `paths` of `worktree` back to `baseline_tree` under `mode`, creating an `overwritten`
+    /// rollback commit when `mode == RestoreMode::ForceWithBackup`.
+    async fn restore_tree(
+        &self,
+        _worktree: &str,
+        _baseline_tree: &str,
+        _expected_tree: Option<&str>,
+        _paths: &[String],
+        _mode: RestoreMode,
+        _checkpoint_id: &str,
+    ) -> Result<RestoreOutcome, SnapshotRestoreError> {
+        Err(SnapshotRestoreError::Review(ReviewError::new("snapshot restore is unavailable")))
+    }
+    /// Restores `paths` from an `overwritten` rollback commit/ref in `worktree`'s shadow repository.
+    async fn restore_overwritten_commit(&self, _worktree: &str, _commit_or_ref: &str, _paths: &[String]) -> Result<Vec<String>, ReviewError> {
+        Err(ReviewError::new("overwritten rollback restore is unavailable"))
+    }
     /// `noteTurnWorktreeChange(paths)`: a boundary signal; `None` means anything may have changed.
     fn note_change(&self, paths: Option<&[String]>);
     /// `onTurnReviewChanged(listener)`: the listener runs once after the task that stamped a worktree
@@ -189,11 +300,14 @@ pub enum CurrentFile {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct LinkStat {
     pub is_file: bool,
+    pub is_dir: bool,
     pub is_symlink: bool,
     pub size: u64,
     /// mtimeMs and ctimeMs.
     pub mtime_ms: f64,
     pub change_ms: f64,
+    /// `(dev, ino)` on Unix, used to verify case-insensitivity via `lstat` probe without writing.
+    pub inode: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

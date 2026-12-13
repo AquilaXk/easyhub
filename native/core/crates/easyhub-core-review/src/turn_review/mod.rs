@@ -39,6 +39,8 @@ mod git_limit_tests;
 #[cfg(test)]
 mod review_rules_tests;
 #[cfg(test)]
+mod shadow_extensions_tests;
+#[cfg(test)]
 mod signal_tests;
 #[cfg(test)]
 mod store_tests;
@@ -51,6 +53,10 @@ mod turn_flow_tests;
 
 pub use call_diff::call_ui_diff;
 pub use disk::LaneDisk;
+pub use ports::ConflictFile;
+pub use ports::RestoreMode;
+pub use ports::RestoreOutcome;
+pub use ports::SnapshotRestoreError;
 pub use scm_ports::ScmGit;
 pub use scm_ports::ScmWorktrees;
 pub use seams::AgentTurnReviews;
