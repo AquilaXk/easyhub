@@ -975,6 +975,552 @@ fn route_moved(before: &easyhub_store::schema::record::Header, after: &easyhub_s
     ["owner", "provider", "model", "effort", "fast", "routeFallbackIndex"].into_iter().any(|key| before.get(key) != after.get(key))
 }
 
+enum CompletedRoundAction {
+    Continue(Value),
+    Finish(RunOutcome),
+}
+
+enum FailedRoundAction {
+    Switch(OutsideOutcome),
+    Finish(RunOutcome),
+}
+
+struct InitialSkillsInput<'a> {
+    already_carried: bool,
+    taken_over_present: bool,
+    prompts_turn: bool,
+    injected: bool,
+    retried: bool,
+    cancel: &'a tokio_util::sync::CancellationToken,
+    port: &'a RunPort,
+    stored_rows: &'a StoredRows,
+    prior_messages: &'a [AgentMessage],
+    skill_selector: Option<&'a Arc<dyn SkillSelector>>,
+    input_body: &'a Value,
+}
+
+async fn apply_initial_skills(input: InitialSkillsInput<'_>, committed_after_input: &mut Vec<(ItemId, Value)>) -> Result<Value, RunOutcome> {
+    let mut initial_outgoing_input = input.input_body.clone();
+    if input.already_carried {
+        for (_, body) in committed_after_input.iter() {
+            if let Ok(msg) = message_of(body) {
+                input.stored_rows.record(&msg, body.clone());
+                let text = msg.text();
+                if !text.trim().is_empty() {
+                    initial_outgoing_input = append_text_to_input(&initial_outgoing_input, &text);
+                }
+            }
+        }
+        return Ok(initial_outgoing_input);
+    }
+    if input.taken_over_present || !input.prompts_turn || input.cancel.is_cancelled() {
+        return Ok(initial_outgoing_input);
+    }
+    let Some(selector) = input.skill_selector else {
+        return Ok(initial_outgoing_input);
+    };
+    let mut extras: Vec<String> = Vec::new();
+    let update_notices = selector.update_notices(input.prior_messages).await;
+    for notice_msg in &update_notices {
+        let text = notice_msg.text();
+        if !text.trim().is_empty() {
+            extras.push(text);
+        }
+    }
+    let mut selected_rows: Vec<AgentMessage> = Vec::new();
+    let applied = if !input.injected
+        && !input.retried
+        && let Ok(input_msg) = message_of(input.input_body)
+    {
+        selector.select(&input_msg.message.content, true, &mut selected_rows).await
+    } else {
+        Vec::new()
+    };
+    if !applied.is_empty()
+        && let Err(error) = input.port.applied_skills(applied).await
+    {
+        return Err(match error {
+            RunError::Cancelled => RunOutcome::Interrupted,
+            RunError::Closed | RunError::NotApplied => failed("the applied skills could not be stored", Value::Null),
+        });
+    }
+    for notice_msg in &update_notices {
+        match commit_hidden_message(input.port, input.stored_rows, notice_msg).await {
+            Ok(committed) => committed_after_input.push(committed),
+            Err(RunError::Cancelled) => return Err(RunOutcome::Interrupted),
+            Err(RunError::Closed | RunError::NotApplied) => {
+                return Err(failed("the skill update notice could not be stored", Value::Null));
+            }
+        }
+    }
+    for skill_msg in &selected_rows {
+        let text = skill_msg.text();
+        if !text.trim().is_empty() {
+            extras.push(text);
+        }
+        match commit_hidden_message(input.port, input.stored_rows, skill_msg).await {
+            Ok(committed) => committed_after_input.push(committed),
+            Err(RunError::Cancelled) => return Err(RunOutcome::Interrupted),
+            Err(RunError::Closed | RunError::NotApplied) => {
+                return Err(failed("the skill context could not be stored", Value::Null));
+            }
+        }
+    }
+    for extra in extras {
+        initial_outgoing_input = append_text_to_input(&initial_outgoing_input, &extra);
+    }
+    Ok(initial_outgoing_input)
+}
+
+struct ContinuationHistoryEnv<'a> {
+    port: &'a RunPort,
+    redactor: &'a easyhub_core_session::session::run::ModelContext,
+    turn_input: &'a (ItemId, Value),
+    committed_after_input: &'a [(ItemId, Value)],
+    held: &'a Arc<std::sync::atomic::AtomicUsize>,
+    handoff_budget_tokens: u64,
+    compact_settings: &'a Option<easyhub_agent::boundary::CompactSettings>,
+    clock: &'a Arc<dyn Clock>,
+    compaction_failed: &'a Arc<std::sync::atomic::AtomicBool>,
+    thread_mcp: &'a Arc<dyn easyhub_agent::env::McpCatalog>,
+    calls: &'a Arc<HandedCalls>,
+    live_cwd: &'a Option<easyhub_agent::tools::LiveCwd>,
+}
+
+async fn build_continuation_history(env: &ContinuationHistoryEnv<'_>, round_header: &easyhub_store::schema::record::Header, current_input: &Value) -> History {
+    let round_policy = header_window_policy(env.compact_settings.as_ref(), round_header);
+    let round_context_tokens = header_context_tokens(round_header);
+    let round_budget =
+        round_policy.as_ref().map_or(env.handoff_budget_tokens, |policy| policy.target_budget()).max(super::super::inheritance_fit::MIN_COMPACT_BUDGET_TOKENS);
+    let rows = match conversation_after(env.redactor).await {
+        Some(rows) => rows,
+        None => {
+            env.compaction_failed.store(true, Ordering::SeqCst);
+            Vec::new()
+        }
+    };
+    History {
+        port: env.port.clone(),
+        context: env.redactor.clone(),
+        rows,
+        input: (new_item_id(), current_input.clone()),
+        turn_input: env.turn_input.clone(),
+        after_input: env.committed_after_input.to_vec(),
+        taken_over: Vec::new(),
+        held: env.held.clone(),
+        compacted_at: header_compacted_at(round_header),
+        budget_tokens: round_budget,
+        compact_settings: env.compact_settings.clone(),
+        is_continuation: true,
+        clock: env.clock.clone(),
+        due: due(round_policy.as_ref(), round_context_tokens),
+        compaction_failed: env.compaction_failed.clone(),
+        fold: env.thread_mcp.clone(),
+        rebuilt: Mutex::default(),
+        calls: env.calls.clone(),
+        live_cwd: env.live_cwd.clone(),
+    }
+}
+
+struct CompletedRoundEnv<'a> {
+    port: &'a RunPort,
+    end_port: &'a RunPort,
+    cancel: &'a tokio_util::sync::CancellationToken,
+    clock: &'a Arc<dyn Clock>,
+    report: &'a Arc<OutsideReport>,
+    transcript: &'a Option<TurnTranscript>,
+    skill_selector: Option<&'a Arc<dyn SkillSelector>>,
+    stored_rows: &'a StoredRows,
+    hidden_agent: bool,
+    guards: &'a Arc<dyn TurnGuards>,
+    calls: &'a Arc<HandedCalls>,
+    hooks: Option<&'a Arc<dyn ToolHooks>>,
+}
+
+async fn handle_completed_round(
+    env: &CompletedRoundEnv<'_>,
+    mut result: Box<easyhub_agent::agent_tool::flow::seams::TurnResult>,
+    total_tool_calls: u64,
+    total_iterations: u32,
+    stop_continuations: &mut u32,
+) -> CompletedRoundAction {
+    if env.cancel.is_cancelled() {
+        let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+        result.tool_calls_total = total_tool_calls;
+        result.iterations = total_iterations;
+        return CompletedRoundAction::Finish(RunOutcome::Completed(result));
+    }
+    if result.termination.is_some() {
+        match flush_pending_final(env.port, env.end_port, env.report, true).await {
+            Ok(()) => {}
+            Err(RunError::Cancelled) => return CompletedRoundAction::Finish(RunOutcome::Interrupted),
+            Err(err) => return CompletedRoundAction::Finish(failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null)),
+        }
+        result.tool_calls_total = total_tool_calls;
+        result.iterations = total_iterations;
+        return CompletedRoundAction::Finish(RunOutcome::Completed(result));
+    }
+    // 1. Drain queued Terminal/Next steering input before completion checks and Stop hooks.
+    if let Some(action) = drain_terminal_steers(env).await {
+        return action;
+    }
+    if env.cancel.is_cancelled() {
+        let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+        return CompletedRoundAction::Finish(RunOutcome::Interrupted);
+    }
+    // 2. Turn-completion Todo and Goal reminder audit.
+    if let Some(action) = check_completion_reminder(env).await {
+        return action;
+    }
+    if env.cancel.is_cancelled() {
+        let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+        return CompletedRoundAction::Finish(RunOutcome::Interrupted);
+    }
+    // 3. Stop / SubagentStop hook enforcement.
+    if let Some(action) = enforce_stop_hooks(env, stop_continuations).await {
+        return action;
+    }
+    if env.cancel.is_cancelled() {
+        let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+        return CompletedRoundAction::Finish(RunOutcome::Interrupted);
+    }
+    match flush_pending_final(env.port, env.end_port, env.report, true).await {
+        Ok(()) => {}
+        Err(RunError::Cancelled) => return CompletedRoundAction::Finish(RunOutcome::Interrupted),
+        Err(err) => return CompletedRoundAction::Finish(failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null)),
+    }
+    result.tool_calls_total = total_tool_calls;
+    result.iterations = total_iterations;
+    CompletedRoundAction::Finish(RunOutcome::Completed(result))
+}
+
+async fn drain_terminal_steers(env: &CompletedRoundEnv<'_>) -> Option<CompletedRoundAction> {
+    let drain_req = DrainRequest { stage: DrainStage::Terminal, max_priority: Priority::Next };
+    let peeked = tokio::select! {
+        biased;
+        () = env.cancel.cancelled() => Err(RunError::Cancelled),
+        res = env.port.peek_steers(drain_req) => res,
+    };
+    if matches!(peeked, Err(RunError::Cancelled)) {
+        let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+        return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted));
+    }
+    let Ok(ready) = peeked else {
+        return None;
+    };
+    if ready.is_empty() {
+        return None;
+    }
+    let qids: Vec<_> = ready.iter().flat_map(|s| s.queued_ids.iter().cloned()).collect();
+    let prefix = env.report.pending_final.as_ref().and_then(|slot| lock(slot).clone());
+    let claimed = match env.port.consume_steers_after(drain_req, qids, env.clock.now_ms(), prefix).await {
+        Ok(claimed) => claimed,
+        Err(RunError::Cancelled) => {
+            let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+            return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted));
+        }
+        Err(RunError::Closed | RunError::NotApplied) => Vec::new(),
+    };
+    if claimed.is_empty() {
+        return None;
+    }
+    if let Some(slot) = &env.report.pending_final {
+        lock(slot).take();
+    }
+    let mut extras: Vec<String> = Vec::new();
+    for steer in &claimed {
+        if steer.mode == easyhub_agent::env::SteerMode::Prompt {
+            if let Some(transcript) = env.transcript {
+                transcript.user(&steer.content);
+            }
+            if let Some(selector) = env.skill_selector
+                && let Ok(msg) = message_of(&json!({ "role": "user", "content": steer.content }))
+            {
+                let mut skill_rows = Vec::new();
+                let _ = selector.select(&msg.message.content, false, &mut skill_rows).await;
+                for skill_msg in &skill_rows {
+                    let text = skill_msg.text();
+                    if !text.trim().is_empty() {
+                        extras.push(text);
+                    }
+                    match commit_hidden_message(env.port, env.stored_rows, skill_msg).await {
+                        Ok(_) => {}
+                        Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+                        Err(RunError::Closed | RunError::NotApplied) => {
+                            return Some(CompletedRoundAction::Finish(failed("the skill context could not be stored", Value::Null)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(CompletedRoundAction::Continue(input_from_steers(&claimed, &extras)))
+}
+
+async fn check_completion_reminder(env: &CompletedRoundEnv<'_>) -> Option<CompletedRoundAction> {
+    if env.hidden_agent {
+        return None;
+    }
+    let completion = tokio::select! {
+        biased;
+        () = env.cancel.cancelled() => None,
+        reminder = env.guards.completion_reminder(env.calls.turn_limit_noticed()) => reminder,
+    };
+    let reminder = completion?;
+    match flush_pending_final(env.port, env.end_port, env.report, false).await {
+        Ok(()) => {}
+        Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+        Err(RunError::Closed | RunError::NotApplied) => {
+            return Some(CompletedRoundAction::Finish(failed("the assistant reply could not be stored", Value::Null)));
+        }
+    }
+    let msg = AgentMessage::user(reminder.clone());
+    match commit_hidden_message(env.port, env.stored_rows, &msg).await {
+        Ok(_) => {}
+        Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+        Err(RunError::Closed | RunError::NotApplied) => {
+            return Some(CompletedRoundAction::Finish(failed("the completion reminder could not be stored", Value::Null)));
+        }
+    }
+    Some(CompletedRoundAction::Continue(json!({ "role": "user", "content": reminder })))
+}
+
+async fn enforce_stop_hooks(env: &CompletedRoundEnv<'_>, stop_continuations: &mut u32) -> Option<CompletedRoundAction> {
+    let hooks = env.hooks?;
+    let active = *stop_continuations > 0;
+    let verdict = tokio::select! {
+        biased;
+        () = env.cancel.cancelled() => None,
+        verdict = hooks.on_stop(active) => Some(verdict),
+    };
+    let Some(verdict) = verdict else {
+        let _ = flush_pending_final(env.end_port, env.end_port, env.report, false).await;
+        return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted));
+    };
+    let continued = matches!(verdict, StopVerdict::Continue(_)) && *stop_continuations < STOP_CONTINUATION_LIMIT;
+    hooks.stop_settled(continued);
+    match verdict {
+        StopVerdict::Proceed => None,
+        StopVerdict::Ignored(warning) => {
+            match flush_pending_final(env.port, env.end_port, env.report, false).await {
+                Ok(()) => {}
+                Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+                Err(err) => return Some(CompletedRoundAction::Finish(failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null))),
+            }
+            let _ = env.port.notice(warning, Tone::Warn).await;
+            None
+        }
+        StopVerdict::Continue(_) if *stop_continuations >= STOP_CONTINUATION_LIMIT => {
+            match flush_pending_final(env.port, env.end_port, env.report, false).await {
+                Ok(()) => {}
+                Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+                Err(err) => return Some(CompletedRoundAction::Finish(failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null))),
+            }
+            let _ = env
+                .port
+                .notice(format!("A Stop hook blocked the stop again after {STOP_CONTINUATION_LIMIT} continuations in this turn; the turn ends."), Tone::Warn)
+                .await;
+            None
+        }
+        StopVerdict::Continue(reason) => {
+            *stop_continuations += 1;
+            match flush_pending_final(env.port, env.end_port, env.report, false).await {
+                Ok(()) => {}
+                Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+                Err(RunError::Closed | RunError::NotApplied) => {
+                    return Some(CompletedRoundAction::Finish(failed("the assistant reply could not be stored", Value::Null)));
+                }
+            }
+            let text = format!("<system-reminder>\nStop hook: {reason}\n</system-reminder>");
+            let msg = AgentMessage::sourced(Source::Hook, text.clone());
+            match commit_hidden_message(env.port, env.stored_rows, &msg).await {
+                Ok(_) => {}
+                Err(RunError::Cancelled) => return Some(CompletedRoundAction::Finish(RunOutcome::Interrupted)),
+                Err(RunError::Closed | RunError::NotApplied) => {
+                    return Some(CompletedRoundAction::Finish(failed("the stop hook continuation could not be stored", Value::Null)));
+                }
+            }
+            Some(CompletedRoundAction::Continue(json!({ "role": "user", "content": text })))
+        }
+    }
+}
+
+struct FailoverContext<'a> {
+    parts: &'a Arc<dyn RunParts>,
+    agents: &'a Arc<dyn OutsideAgents>,
+    thread: &'a ThreadId,
+    round_header: &'a easyhub_store::schema::record::Header,
+    port: &'a RunPort,
+    end_port: &'a RunPort,
+    redactor: &'a easyhub_core_session::session::run::ModelContext,
+    progress: &'a watch::Sender<RunProgress>,
+    clock: &'a Arc<dyn Clock>,
+    cancel: &'a tokio_util::sync::CancellationToken,
+    signal: &'a easyhub_agent::cancel::Cancel,
+    asked: &'a Arc<std::sync::atomic::AtomicBool>,
+    handover: &'a Arc<AgentReach>,
+    held: &'a Arc<std::sync::atomic::AtomicUsize>,
+    report: &'a Arc<OutsideReport>,
+    preloaded_ids: &'a std::collections::HashSet<ItemId>,
+    route: Option<&'a Arc<easyhub_core_run::run_host::route_fallback::RouteHop>>,
+    switch_bus: Option<&'a Arc<RouteSwitchBus>>,
+    hooks: Option<&'a Arc<dyn ToolHooks>>,
+    pre_progress: Option<Snapshot>,
+    completed_rounds: u32,
+    loop_produced: bool,
+    stop_continuations: u32,
+}
+
+struct FailoverOwned {
+    watchdog: Option<Watchdog>,
+    hints: ToolHints,
+    ended_input: Value,
+    goal_reminder: Option<easyhub_core_session::session::goal_reminder::GoalReminder>,
+    notice: easyhub_core_session::session::prompt_notice::CarriedNotice,
+    guards: Arc<dyn TurnGuards>,
+}
+
+async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, owned: &mut Option<FailoverOwned>) -> FailedRoundAction {
+    if ctx.report.pending_final.as_ref().is_some_and(|slot| lock(slot).is_some()) {
+        ctx.report.mark_output();
+        let _ = flush_pending_final(ctx.end_port, ctx.end_port, ctx.report, false).await;
+    }
+    if ctx.completed_rounds == 0
+        && !ctx.loop_produced
+        && !ctx.cancel.is_cancelled()
+        && !ctx.signal.is_aborted()
+        && let Some(route_hop) = ctx.route
+        && let Some(provider_error) = acp_failover_error(&error, ctx.agents.as_ref(), ctx.round_header)
+    {
+        let after_progress = ctx.progress.borrow().snapshot(ctx.clock.now_ms());
+        let streamed_output = match (&ctx.pre_progress, &after_progress) {
+            (Some(before), Some(after)) => {
+                after.last_visible_text_at != before.last_visible_text_at
+                    || after.tool_started_at != before.tool_started_at
+                    || (after.has_first_semantic && (!before.has_first_semantic || after.last_stream_delta_at != before.last_stream_delta_at))
+            }
+            (None, Some(after)) => after.last_visible_text_at > 0 || after.tool_started_at > 0 || after.has_first_semantic,
+            _ => false,
+        };
+        let visible_output = ctx.report.output_produced() || streamed_output;
+        let after_rows = if !visible_output { conversation_after(ctx.redactor).await } else { None };
+        if !visible_output
+            && let Some(mut after_rows) = after_rows
+            && {
+                let at = ctx.held.load(Ordering::SeqCst).min(after_rows.len());
+                !after_rows[at..].iter().any(|(iid, _)| !ctx.preloaded_ids.contains(iid))
+            }
+        {
+            let leave_header = ctx.parts.live_header(ctx.thread).unwrap_or_else(|| ctx.round_header.clone());
+            if ctx.cancel.is_cancelled() || ctx.signal.is_aborted() {
+                super::drive::flush_buffered_switches(ctx.switch_bus, ctx.port).await;
+                return FailedRoundAction::Finish(RunOutcome::Interrupted);
+            }
+            let decision = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    if ctx.parts.live_header(ctx.thread).is_some_and(|live| route_moved(&leave_header, &live)) {
+                        let _ = super::drive::leave_agent(ctx.agents.as_ref(), ctx.thread, &leave_header, ctx.end_port, ctx.handover).await;
+                    }
+                    super::drive::flush_buffered_switches(ctx.switch_bus, ctx.port).await;
+                    return FailedRoundAction::Finish(RunOutcome::Interrupted);
+                }
+                decision = route_hop.decide(provider_error, None) => decision,
+            };
+            if ctx.cancel.is_cancelled() || ctx.signal.is_aborted() {
+                let switched = matches!(decision, easyhub_agent::env::RouteDecision::Switch(_) | easyhub_agent::env::RouteDecision::Outside(_));
+                if switched || ctx.parts.live_header(ctx.thread).is_some_and(|live| route_moved(&leave_header, &live)) {
+                    let _ = super::drive::leave_agent(ctx.agents.as_ref(), ctx.thread, &leave_header, ctx.end_port, ctx.handover).await;
+                }
+                super::drive::flush_buffered_switches(ctx.switch_bus, ctx.port).await;
+                return FailedRoundAction::Finish(RunOutcome::Interrupted);
+            }
+            match decision {
+                easyhub_agent::env::RouteDecision::Switch(switch) => {
+                    let FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards } = owned.take().expect("failover state owned once");
+                    drop(watchdog);
+                    hints.finish().await;
+                    ctx.progress.send_modify(|p| p.evict_terminal());
+                    ctx.asked.store(false, Ordering::SeqCst);
+                    let at = ctx.held.load(Ordering::SeqCst).min(after_rows.len());
+                    let committed_after_input = after_rows.split_off(at);
+                    let (stored_ids, prior) = after_rows.into_iter().unzip();
+                    return FailedRoundAction::Switch(OutsideOutcome::SwitchLoop {
+                        preflight: Box::new(PreflightLoop {
+                            header: switch.request.header,
+                            provider: switch.provider,
+                            route: route_hop.clone(),
+                            switch_bus: ctx.switch_bus.cloned().unwrap_or_default(),
+                            landed: true,
+                            leave_old_agent: true,
+                        }),
+                        notice: (!switch.notice.is_empty()).then_some(switch.notice),
+                        state: Box::new(OutsideHandover {
+                            old_header: leave_header,
+                            input_body: ended_input,
+                            stored_ids,
+                            prior,
+                            committed_after_input,
+                            goal_reminder,
+                            notice,
+                            guards,
+                        }),
+                    });
+                }
+                easyhub_agent::env::RouteDecision::Outside(moved) => {
+                    let FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards } = owned.take().expect("failover state owned once");
+                    drop(watchdog);
+                    hints.finish().await;
+                    ctx.progress.send_modify(|p| p.evict_terminal());
+                    let at = ctx.held.load(Ordering::SeqCst).min(after_rows.len());
+                    let committed_after_input = after_rows.split_off(at);
+                    let (stored_ids, prior) = after_rows.into_iter().unzip();
+                    return FailedRoundAction::Switch(OutsideOutcome::SwitchOutside {
+                        header: moved.header,
+                        notice: (!moved.notice.is_empty()).then_some(moved.notice),
+                        switch_bus: ctx.switch_bus.cloned(),
+                        state: Box::new(OutsideHandover {
+                            old_header: leave_header,
+                            input_body: ended_input,
+                            stored_ids,
+                            prior,
+                            committed_after_input,
+                            goal_reminder,
+                            notice,
+                            guards,
+                        }),
+                    });
+                }
+                easyhub_agent::env::RouteDecision::Surface(surface) => {
+                    if !surface.error.message.is_empty() {
+                        error.message.clone_from(&surface.error.message);
+                    }
+                }
+                easyhub_agent::env::RouteDecision::Fail(message) => {
+                    error = TurnError { message, data: Value::Null, provider_error: None };
+                }
+            }
+        }
+    }
+    if let Some(hooks) = ctx.hooks
+        && !ctx.cancel.is_cancelled()
+        && !ctx.signal.is_aborted()
+    {
+        let verdict = hooks.on_stop(ctx.stop_continuations > 0).await;
+        hooks.stop_settled(false);
+        match verdict {
+            StopVerdict::Proceed => {}
+            StopVerdict::Ignored(warning) => {
+                let _ = ctx.port.notice(warning, Tone::Warn).await;
+            }
+            StopVerdict::Continue(reason) => {
+                let _ = ctx.port.notice(format!("A Stop hook blocked the stop of a turn that cannot go on; it is ignored: {reason}"), Tone::Warn).await;
+            }
+        }
+    }
+    FailedRoundAction::Finish(RunOutcome::Failed(error))
+}
+
 pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
     let Outside {
         parts,
@@ -1014,7 +1560,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         loop_produced,
         guards,
         skill_selection,
-        committed_after_input,
+        mut committed_after_input,
         already_carried,
     } = outside;
     let surface_now = surface.borrow().clone();
@@ -1142,74 +1688,27 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                 ) as Arc<dyn SkillSelector>
             })
         });
-    let mut initial_outgoing_input = input_body.clone();
-    let mut committed_after_input = committed_after_input;
-    if already_carried {
-        for (_, body) in &committed_after_input {
-            if let Ok(msg) = message_of(body) {
-                stored_rows.record(&msg, body.clone());
-                let text = msg.text();
-                if !text.trim().is_empty() {
-                    initial_outgoing_input = append_text_to_input(&initial_outgoing_input, &text);
-                }
-            }
-        }
-    } else if taken_over.is_none()
-        && prompts_turn
-        && !cancel.is_cancelled()
-        && let Some(selector) = &skill_selector
+    let initial_outgoing_input = match apply_initial_skills(
+        InitialSkillsInput {
+            already_carried,
+            taken_over_present: taken_over.is_some(),
+            prompts_turn,
+            injected,
+            retried,
+            cancel: &cancel,
+            port: &port,
+            stored_rows: &stored_rows,
+            prior_messages: &prior_messages,
+            skill_selector: skill_selector.as_ref(),
+            input_body: &input_body,
+        },
+        &mut committed_after_input,
+    )
+    .await
     {
-        let mut extras: Vec<String> = Vec::new();
-        let update_notices = selector.update_notices(&prior_messages).await;
-        for notice_msg in &update_notices {
-            let text = notice_msg.text();
-            if !text.trim().is_empty() {
-                extras.push(text);
-            }
-        }
-        let mut selected_rows: Vec<AgentMessage> = Vec::new();
-        let applied = if !injected
-            && !retried
-            && let Ok(input_msg) = message_of(&input_body)
-        {
-            selector.select(&input_msg.message.content, true, &mut selected_rows).await
-        } else {
-            Vec::new()
-        };
-        if !applied.is_empty()
-            && let Err(error) = port.applied_skills(applied).await
-        {
-            return OutsideOutcome::Done(match error {
-                RunError::Cancelled => RunOutcome::Interrupted,
-                RunError::Closed | RunError::NotApplied => failed("the applied skills could not be stored", Value::Null),
-            });
-        }
-        for notice_msg in &update_notices {
-            match commit_hidden_message(&port, &stored_rows, notice_msg).await {
-                Ok(committed) => committed_after_input.push(committed),
-                Err(RunError::Cancelled) => return OutsideOutcome::Done(RunOutcome::Interrupted),
-                Err(RunError::Closed | RunError::NotApplied) => {
-                    return OutsideOutcome::Done(failed("the skill update notice could not be stored", Value::Null));
-                }
-            }
-        }
-        for skill_msg in &selected_rows {
-            let text = skill_msg.text();
-            if !text.trim().is_empty() {
-                extras.push(text);
-            }
-            match commit_hidden_message(&port, &stored_rows, skill_msg).await {
-                Ok(committed) => committed_after_input.push(committed),
-                Err(RunError::Cancelled) => return OutsideOutcome::Done(RunOutcome::Interrupted),
-                Err(RunError::Closed | RunError::NotApplied) => {
-                    return OutsideOutcome::Done(failed("the skill context could not be stored", Value::Null));
-                }
-            }
-        }
-        for extra in extras {
-            initial_outgoing_input = append_text_to_input(&initial_outgoing_input, &extra);
-        }
-    }
+        Ok(input) => input,
+        Err(outcome) => return OutsideOutcome::Done(outcome),
+    };
     let limits = limits.or_else(|| limits_from_header(&header, clock.now_ms()));
     let vision: Arc<dyn ModelVision> = match vision {
         Some(inner) => Arc::new(BoundVision {
@@ -1294,57 +1793,51 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         calls: calls.clone(),
         live_cwd: live_cwd.clone(),
     });
+    let continuation_env = ContinuationHistoryEnv {
+        port: &port,
+        redactor: &redactor,
+        turn_input: &turn_input,
+        committed_after_input: &committed_after_input,
+        held: &held,
+        handoff_budget_tokens,
+        compact_settings: &compact_settings,
+        clock: &clock,
+        compaction_failed: &compaction_failed,
+        thread_mcp: &thread_mcp,
+        calls: &calls,
+        live_cwd: &live_cwd,
+    };
+    let completed_env = CompletedRoundEnv {
+        port: &port,
+        end_port: &end_port,
+        cancel: &cancel,
+        clock: &clock,
+        report: &report,
+        transcript: &transcript,
+        skill_selector: skill_selector.as_ref(),
+        stored_rows: &stored_rows,
+        hidden_agent,
+        guards: &guards,
+        calls: &calls,
+        hooks: hooks.as_ref(),
+    };
+    let mut failover_owned = Some(FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards: guards.clone() });
     let mut round_header = header.clone();
     let mut current_input = initial_outgoing_input;
     let mut stop_continuations: u32 = 0;
     let mut total_tool_calls: u64 = 0;
     let mut total_iterations: u32 = 0;
     let mut completed_rounds: u32 = 0;
-    let outcome = 'outer: loop {
+    let outcome = loop {
         if completed_rounds > 0 {
             match refresh_continuation_header(parts.as_ref(), &thread, &round_header, &cancel).await {
                 Ok(refreshed) => round_header = refreshed,
-                Err(outcome) => break 'outer outcome,
+                Err(outcome) => break outcome,
             }
         }
         let history = match initial_history.take() {
             Some(history) => history,
-            None => {
-                let round_policy = header_window_policy(compact_settings.as_ref(), &round_header);
-                let round_context_tokens = header_context_tokens(&round_header);
-                let round_budget = round_policy
-                    .as_ref()
-                    .map_or(handoff_budget_tokens, |policy| policy.target_budget())
-                    .max(super::super::inheritance_fit::MIN_COMPACT_BUDGET_TOKENS);
-                let rows = match conversation_after(&redactor).await {
-                    Some(rows) => rows,
-                    None => {
-                        compaction_failed.store(true, Ordering::SeqCst);
-                        Vec::new()
-                    }
-                };
-                History {
-                    port: port.clone(),
-                    context: redactor.clone(),
-                    rows,
-                    input: (new_item_id(), current_input.clone()),
-                    turn_input: turn_input.clone(),
-                    after_input: committed_after_input.clone(),
-                    taken_over: Vec::new(),
-                    held: held.clone(),
-                    compacted_at: header_compacted_at(&round_header),
-                    budget_tokens: round_budget,
-                    compact_settings: compact_settings.clone(),
-                    is_continuation: true,
-                    clock: clock.clone(),
-                    due: due(round_policy.as_ref(), round_context_tokens),
-                    compaction_failed: compaction_failed.clone(),
-                    fold: thread_mcp.clone(),
-                    rebuilt: Mutex::default(),
-                    calls: calls.clone(),
-                    live_cwd: live_cwd.clone(),
-                }
-            }
+            None => build_continuation_history(&continuation_env, &round_header, &current_input).await,
         };
         let prompt_input = match tail_reminder.text(&model).filter(|_| prompts_turn) {
             Some(tail) => append_text_to_input(&current_input, &tail),
@@ -1373,330 +1866,50 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
             break round_outcome;
         }
         match round_outcome {
-            RunOutcome::Completed(mut result) => {
+            RunOutcome::Completed(result) => {
                 completed_rounds += 1;
                 total_tool_calls += result.tool_calls_total;
                 total_iterations += result.iterations.max(1);
-                if cancel.is_cancelled() {
-                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                    result.tool_calls_total = total_tool_calls;
-                    result.iterations = total_iterations;
-                    break RunOutcome::Completed(result);
+                match handle_completed_round(&completed_env, result, total_tool_calls, total_iterations, &mut stop_continuations).await {
+                    CompletedRoundAction::Continue(next_input) => current_input = next_input,
+                    CompletedRoundAction::Finish(outcome) => break outcome,
                 }
-                if result.termination.is_some() {
-                    match flush_pending_final(&port, &end_port, &report, true).await {
-                        Ok(()) => {}
-                        Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                        Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
-                    }
-                    result.tool_calls_total = total_tool_calls;
-                    result.iterations = total_iterations;
-                    break RunOutcome::Completed(result);
-                }
-                // 1. Drain queued Terminal/Next steering input before completion checks and Stop hooks.
-                let drain_req = DrainRequest { stage: DrainStage::Terminal, max_priority: Priority::Next };
-                let peeked = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => Err(RunError::Cancelled),
-                    res = port.peek_steers(drain_req) => res,
-                };
-                if matches!(peeked, Err(RunError::Cancelled)) {
-                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                    break 'outer RunOutcome::Interrupted;
-                }
-                if let Ok(ready) = peeked
-                    && !ready.is_empty()
-                {
-                    let qids: Vec<_> = ready.iter().flat_map(|s| s.queued_ids.iter().cloned()).collect();
-                    let prefix = report.pending_final.as_ref().and_then(|slot| lock(slot).clone());
-                    let claimed = match port.consume_steers_after(drain_req, qids, clock.now_ms(), prefix).await {
-                        Ok(claimed) => claimed,
-                        Err(RunError::Cancelled) => {
-                            let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                            break 'outer RunOutcome::Interrupted;
-                        }
-                        Err(RunError::Closed | RunError::NotApplied) => Vec::new(),
-                    };
-                    if !claimed.is_empty() {
-                        if let Some(slot) = &report.pending_final {
-                            lock(slot).take();
-                        }
-                        let mut extras: Vec<String> = Vec::new();
-                        for steer in &claimed {
-                            if steer.mode == easyhub_agent::env::SteerMode::Prompt {
-                                if let Some(transcript) = &transcript {
-                                    transcript.user(&steer.content);
-                                }
-                                if let Some(selector) = &skill_selector
-                                    && let Ok(msg) = message_of(&json!({ "role": "user", "content": steer.content }))
-                                {
-                                    let mut skill_rows = Vec::new();
-                                    let _ = selector.select(&msg.message.content, false, &mut skill_rows).await;
-                                    for skill_msg in &skill_rows {
-                                        let text = skill_msg.text();
-                                        if !text.trim().is_empty() {
-                                            extras.push(text);
-                                        }
-                                        match commit_hidden_message(&port, &stored_rows, skill_msg).await {
-                                            Ok(_) => {}
-                                            Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                                            Err(RunError::Closed | RunError::NotApplied) => {
-                                                break 'outer failed("the skill context could not be stored", Value::Null);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        current_input = input_from_steers(&claimed, &extras);
-                        continue;
-                    }
-                }
-                if cancel.is_cancelled() {
-                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                    break 'outer RunOutcome::Interrupted;
-                }
-                // 2. Turn-completion Todo and Goal reminder audit.
-                if !hidden_agent {
-                    let completion = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => None,
-                        reminder = guards.completion_reminder(calls.turn_limit_noticed()) => reminder,
-                    };
-                    if let Some(reminder) = completion {
-                        match flush_pending_final(&port, &end_port, &report, false).await {
-                            Ok(()) => {}
-                            Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                            Err(RunError::Closed | RunError::NotApplied) => {
-                                break 'outer failed("the assistant reply could not be stored", Value::Null);
-                            }
-                        }
-                        let msg = AgentMessage::user(reminder.clone());
-                        match commit_hidden_message(&port, &stored_rows, &msg).await {
-                            Ok(_) => {}
-                            Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                            Err(RunError::Closed | RunError::NotApplied) => {
-                                break 'outer failed("the completion reminder could not be stored", Value::Null);
-                            }
-                        }
-                        current_input = json!({ "role": "user", "content": reminder });
-                        continue;
-                    }
-                }
-                if cancel.is_cancelled() {
-                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                    break 'outer RunOutcome::Interrupted;
-                }
-                // 3. Stop / SubagentStop hook enforcement.
-                if let Some(hooks) = &hooks {
-                    let active = stop_continuations > 0;
-                    let verdict = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => None,
-                        verdict = hooks.on_stop(active) => Some(verdict),
-                    };
-                    let Some(verdict) = verdict else {
-                        let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                        break RunOutcome::Interrupted;
-                    };
-                    let continued = matches!(verdict, StopVerdict::Continue(_)) && stop_continuations < STOP_CONTINUATION_LIMIT;
-                    hooks.stop_settled(continued);
-                    match verdict {
-                        StopVerdict::Proceed => {}
-                        StopVerdict::Ignored(warning) => {
-                            match flush_pending_final(&port, &end_port, &report, false).await {
-                                Ok(()) => {}
-                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                                Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
-                            }
-                            let _ = port.notice(warning, Tone::Warn).await;
-                        }
-                        StopVerdict::Continue(_) if stop_continuations >= STOP_CONTINUATION_LIMIT => {
-                            match flush_pending_final(&port, &end_port, &report, false).await {
-                                Ok(()) => {}
-                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                                Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
-                            }
-                            let _ = port
-                                .notice(
-                                    format!("A Stop hook blocked the stop again after {STOP_CONTINUATION_LIMIT} continuations in this turn; the turn ends."),
-                                    Tone::Warn,
-                                )
-                                .await;
-                        }
-                        StopVerdict::Continue(reason) => {
-                            stop_continuations += 1;
-                            match flush_pending_final(&port, &end_port, &report, false).await {
-                                Ok(()) => {}
-                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                                Err(RunError::Closed | RunError::NotApplied) => {
-                                    break 'outer failed("the assistant reply could not be stored", Value::Null);
-                                }
-                            }
-                            let text = format!("<system-reminder>\nStop hook: {reason}\n</system-reminder>");
-                            let msg = AgentMessage::sourced(Source::Hook, text.clone());
-                            match commit_hidden_message(&port, &stored_rows, &msg).await {
-                                Ok(_) => {}
-                                Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                                Err(RunError::Closed | RunError::NotApplied) => {
-                                    break 'outer failed("the stop hook continuation could not be stored", Value::Null);
-                                }
-                            }
-                            current_input = json!({ "role": "user", "content": text });
-                            continue;
-                        }
-                    }
-                }
-                if cancel.is_cancelled() {
-                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                    break 'outer RunOutcome::Interrupted;
-                }
-                match flush_pending_final(&port, &end_port, &report, true).await {
-                    Ok(()) => {}
-                    Err(RunError::Cancelled) => break 'outer RunOutcome::Interrupted,
-                    Err(err) => break 'outer failed(format!("The turn's final reply could not be saved: {err:?}"), Value::Null),
-                }
-                result.tool_calls_total = total_tool_calls;
-                result.iterations = total_iterations;
-                break RunOutcome::Completed(result);
             }
-            RunOutcome::Failed(mut error) => {
-                if report.pending_final.as_ref().is_some_and(|slot| lock(slot).is_some()) {
-                    report.mark_output();
-                    let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
+            RunOutcome::Failed(error) => {
+                let action = handle_failed_round(
+                    error,
+                    FailoverContext {
+                        parts: &parts,
+                        agents: &agents,
+                        thread: &thread,
+                        round_header: &round_header,
+                        port: &port,
+                        end_port: &end_port,
+                        redactor: &redactor,
+                        progress: &progress,
+                        clock: &clock,
+                        cancel: &cancel,
+                        signal: &signal,
+                        asked: &asked,
+                        handover: &handover,
+                        held: &held,
+                        report: &report,
+                        preloaded_ids: &preloaded_ids,
+                        route: route.as_ref(),
+                        switch_bus: switch_bus.as_ref(),
+                        hooks: hooks.as_ref(),
+                        pre_progress,
+                        completed_rounds,
+                        loop_produced,
+                        stop_continuations,
+                    },
+                    &mut failover_owned,
+                )
+                .await;
+                match action {
+                    FailedRoundAction::Switch(switch) => return switch,
+                    FailedRoundAction::Finish(outcome) => break outcome,
                 }
-                if completed_rounds == 0
-                    && !loop_produced
-                    && !cancel.is_cancelled()
-                    && !signal.is_aborted()
-                    && let Some(route_hop) = route.as_ref()
-                    && let Some(provider_error) = acp_failover_error(&error, agents.as_ref(), &round_header)
-                {
-                    let after_progress = progress.borrow().snapshot(clock.now_ms());
-                    let streamed_output = match (&pre_progress, &after_progress) {
-                        (Some(before), Some(after)) => {
-                            after.last_visible_text_at != before.last_visible_text_at
-                                || after.tool_started_at != before.tool_started_at
-                                || (after.has_first_semantic && (!before.has_first_semantic || after.last_stream_delta_at != before.last_stream_delta_at))
-                        }
-                        (None, Some(after)) => after.last_visible_text_at > 0 || after.tool_started_at > 0 || after.has_first_semantic,
-                        _ => false,
-                    };
-                    let visible_output = report.output_produced() || streamed_output;
-                    let after_rows = if !visible_output { conversation_after(&redactor).await } else { None };
-                    if !visible_output
-                        && let Some(mut after_rows) = after_rows
-                        && {
-                            let at = held.load(Ordering::SeqCst).min(after_rows.len());
-                            !after_rows[at..].iter().any(|(iid, _)| !preloaded_ids.contains(iid))
-                        }
-                    {
-                        let leave_header = parts.live_header(&thread).unwrap_or_else(|| round_header.clone());
-                        if cancel.is_cancelled() || signal.is_aborted() {
-                            super::drive::flush_buffered_switches(switch_bus.as_ref(), &port).await;
-                            break RunOutcome::Interrupted;
-                        }
-                        let decision = tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => {
-                                if parts.live_header(&thread).is_some_and(|live| route_moved(&leave_header, &live)) {
-                                    let _ = super::drive::leave_agent(agents.as_ref(), &thread, &leave_header, &end_port, &handover).await;
-                                }
-                                super::drive::flush_buffered_switches(switch_bus.as_ref(), &port).await;
-                                break RunOutcome::Interrupted;
-                            }
-                            decision = route_hop.decide(provider_error, None) => decision,
-                        };
-                        if cancel.is_cancelled() || signal.is_aborted() {
-                            let switched = matches!(decision, easyhub_agent::env::RouteDecision::Switch(_) | easyhub_agent::env::RouteDecision::Outside(_));
-                            if switched || parts.live_header(&thread).is_some_and(|live| route_moved(&leave_header, &live)) {
-                                let _ = super::drive::leave_agent(agents.as_ref(), &thread, &leave_header, &end_port, &handover).await;
-                            }
-                            super::drive::flush_buffered_switches(switch_bus.as_ref(), &port).await;
-                            break RunOutcome::Interrupted;
-                        }
-                        match decision {
-                            easyhub_agent::env::RouteDecision::Switch(switch) => {
-                                drop(watchdog);
-                                hints.finish().await;
-                                progress.send_modify(|p| p.evict_terminal());
-                                asked.store(false, Ordering::SeqCst);
-                                let at = held.load(Ordering::SeqCst).min(after_rows.len());
-                                let committed_after_input = after_rows.split_off(at);
-                                let (stored_ids, prior) = after_rows.into_iter().unzip();
-                                return OutsideOutcome::SwitchLoop {
-                                    preflight: Box::new(PreflightLoop {
-                                        header: switch.request.header,
-                                        provider: switch.provider,
-                                        route: route_hop.clone(),
-                                        switch_bus: switch_bus.clone().unwrap_or_default(),
-                                        landed: true,
-                                        leave_old_agent: true,
-                                    }),
-                                    notice: (!switch.notice.is_empty()).then_some(switch.notice),
-                                    state: Box::new(OutsideHandover {
-                                        old_header: leave_header,
-                                        input_body: ended_input,
-                                        stored_ids,
-                                        prior,
-                                        committed_after_input,
-                                        goal_reminder,
-                                        notice,
-                                        guards,
-                                    }),
-                                };
-                            }
-                            easyhub_agent::env::RouteDecision::Outside(moved) => {
-                                drop(watchdog);
-                                hints.finish().await;
-                                progress.send_modify(|p| p.evict_terminal());
-                                let at = held.load(Ordering::SeqCst).min(after_rows.len());
-                                let committed_after_input = after_rows.split_off(at);
-                                let (stored_ids, prior) = after_rows.into_iter().unzip();
-                                return OutsideOutcome::SwitchOutside {
-                                    header: moved.header,
-                                    notice: (!moved.notice.is_empty()).then_some(moved.notice),
-                                    switch_bus: switch_bus.clone(),
-                                    state: Box::new(OutsideHandover {
-                                        old_header: leave_header,
-                                        input_body: ended_input,
-                                        stored_ids,
-                                        prior,
-                                        committed_after_input,
-                                        goal_reminder,
-                                        notice,
-                                        guards,
-                                    }),
-                                };
-                            }
-                            easyhub_agent::env::RouteDecision::Surface(surface) => {
-                                if !surface.error.message.is_empty() {
-                                    error.message.clone_from(&surface.error.message);
-                                }
-                            }
-                            easyhub_agent::env::RouteDecision::Fail(message) => {
-                                error = TurnError { message, data: Value::Null, provider_error: None };
-                            }
-                        }
-                    }
-                }
-                if let Some(hooks) = &hooks
-                    && !cancel.is_cancelled()
-                    && !signal.is_aborted()
-                {
-                    let verdict = hooks.on_stop(stop_continuations > 0).await;
-                    hooks.stop_settled(false);
-                    match verdict {
-                        StopVerdict::Proceed => {}
-                        StopVerdict::Ignored(warning) => {
-                            let _ = port.notice(warning, Tone::Warn).await;
-                        }
-                        StopVerdict::Continue(reason) => {
-                            let _ = port.notice(format!("A Stop hook blocked the stop of a turn that cannot go on; it is ignored: {reason}"), Tone::Warn).await;
-                        }
-                    }
-                }
-                break RunOutcome::Failed(error);
             }
             RunOutcome::Interrupted => {
                 let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
@@ -1704,6 +1917,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
             }
         }
     };
+    let FailoverOwned { watchdog, hints, ended_input, guards, .. } = failover_owned.expect("failover state still owned on finish");
     drop(watchdog);
     OutsideOutcome::Done(
         finish_outside_turn(

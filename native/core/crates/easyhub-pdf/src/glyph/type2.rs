@@ -963,15 +963,8 @@ impl<'a> Interpreter<'a> {
         let mut i = 0usize;
         while i < code.len() {
             let mut stack_clean = false;
-            let mut v = code[i];
+            let v = code[i];
             i += 1;
-            let mut xa: f64;
-            let mut xb: f64;
-            let mut ya: f64;
-            let mut yb: f64;
-            let y1: f64;
-            let y2: f64;
-            let y3: f64;
             match v {
                 1 | 3 | 18 | 23 => {
                     self.stems += (self.stack.len() >> 1) as i64;
@@ -982,46 +975,8 @@ impl<'a> Interpreter<'a> {
                     self.move_to(self.x, self.y);
                     stack_clean = true;
                 }
-                5 => {
-                    while !self.stack.is_empty() {
-                        self.x += self.shift();
-                        self.y += self.shift();
-                        self.line_to(self.x, self.y);
-                    }
-                }
-                6 => {
-                    while !self.stack.is_empty() {
-                        self.x += self.shift();
-                        self.line_to(self.x, self.y);
-                        if self.stack.is_empty() {
-                            break;
-                        }
-                        self.y += self.shift();
-                        self.line_to(self.x, self.y);
-                    }
-                }
-                7 => {
-                    while !self.stack.is_empty() {
-                        self.y += self.shift();
-                        self.line_to(self.x, self.y);
-                        if self.stack.is_empty() {
-                            break;
-                        }
-                        self.x += self.shift();
-                        self.line_to(self.x, self.y);
-                    }
-                }
-                8 => {
-                    while !self.stack.is_empty() {
-                        xa = self.x + self.shift();
-                        ya = self.y + self.shift();
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.x = xb + self.shift();
-                        self.y = yb + self.shift();
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                    }
-                }
+                5..=7 => self.exec_line_op(v),
+                8 | 24..=27 | 30 | 31 => self.exec_curve_op(v),
                 10 => {
                     let n = self.pop();
                     if let Some(subr) = self.local_subr(n) {
@@ -1034,88 +989,9 @@ impl<'a> Interpreter<'a> {
                         return error("unknown operator: 12 undefined");
                     };
                     i += 1;
-                    v = second;
-                    match v {
-                        34 => {
-                            xa = self.x + self.shift();
-                            xb = xa + self.shift();
-                            y1 = self.y + self.shift();
-                            self.x = xb + self.shift();
-                            self.curve_to(xa, self.y, xb, y1, self.x, y1);
-                            xa = self.x + self.shift();
-                            xb = xa + self.shift();
-                            self.x = xb + self.shift();
-                            self.curve_to(xa, y1, xb, self.y, self.x, self.y);
-                        }
-                        35 => {
-                            xa = self.x + self.shift();
-                            ya = self.y + self.shift();
-                            xb = xa + self.shift();
-                            yb = ya + self.shift();
-                            self.x = xb + self.shift();
-                            self.y = yb + self.shift();
-                            self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                            xa = self.x + self.shift();
-                            ya = self.y + self.shift();
-                            xb = xa + self.shift();
-                            yb = ya + self.shift();
-                            self.x = xb + self.shift();
-                            self.y = yb + self.shift();
-                            self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                            self.pop();
-                        }
-                        36 => {
-                            xa = self.x + self.shift();
-                            y1 = self.y + self.shift();
-                            xb = xa + self.shift();
-                            y2 = y1 + self.shift();
-                            self.x = xb + self.shift();
-                            self.curve_to(xa, y1, xb, y2, self.x, y2);
-                            xa = self.x + self.shift();
-                            xb = xa + self.shift();
-                            y3 = y2 + self.shift();
-                            self.x = xb + self.shift();
-                            self.curve_to(xa, y2, xb, y3, self.x, self.y);
-                        }
-                        37 => {
-                            let (x0, y0) = (self.x, self.y);
-                            xa = self.x + self.shift();
-                            ya = self.y + self.shift();
-                            xb = xa + self.shift();
-                            yb = ya + self.shift();
-                            self.x = xb + self.shift();
-                            self.y = yb + self.shift();
-                            self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                            xa = self.x + self.shift();
-                            ya = self.y + self.shift();
-                            xb = xa + self.shift();
-                            yb = ya + self.shift();
-                            self.x = xb;
-                            self.y = yb;
-                            if (self.x - x0).abs() > (self.y - y0).abs() {
-                                self.x += self.shift();
-                            } else {
-                                self.y += self.shift();
-                            }
-                            self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                        }
-                        _ => return error(format!("unknown operator: 12 {v}")),
-                    }
+                    self.exec_escape_op(second)?;
                 }
-                14 => {
-                    if self.stack.len() >= 4 {
-                        let achar = self.pop();
-                        let bchar = self.pop();
-                        self.y = self.pop();
-                        self.x = self.pop();
-                        self.cmds.save();
-                        self.cmds.translate(self.x, self.y);
-                        self.compile_seac_part(achar)?;
-                        self.cmds.restore();
-                        self.compile_seac_part(bchar)?;
-                    }
-                    return Ok(());
-                }
+                14 => return self.exec_endchar(),
                 19 | 20 => {
                     self.stems += (self.stack.len() >> 1) as i64;
                     i += ((self.stems + 7) >> 3) as usize;
@@ -1132,143 +1008,256 @@ impl<'a> Interpreter<'a> {
                     self.move_to(self.x, self.y);
                     stack_clean = true;
                 }
-                24 => {
-                    while self.stack.len() > 2 {
-                        xa = self.x + self.shift();
-                        ya = self.y + self.shift();
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.x = xb + self.shift();
-                        self.y = yb + self.shift();
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                    }
-                    self.x += self.shift();
-                    self.y += self.shift();
-                    self.line_to(self.x, self.y);
-                }
-                25 => {
-                    while self.stack.len() > 6 {
-                        self.x += self.shift();
-                        self.y += self.shift();
-                        self.line_to(self.x, self.y);
-                    }
-                    xa = self.x + self.shift();
-                    ya = self.y + self.shift();
-                    xb = xa + self.shift();
-                    yb = ya + self.shift();
-                    self.x = xb + self.shift();
-                    self.y = yb + self.shift();
-                    self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                }
-                26 => {
-                    if self.stack.len() % 2 == 1 {
-                        self.x += self.shift();
-                    }
-                    while !self.stack.is_empty() {
-                        xa = self.x;
-                        ya = self.y + self.shift();
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.x = xb;
-                        self.y = yb + self.shift();
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                    }
-                }
-                27 => {
-                    if self.stack.len() % 2 == 1 {
-                        self.y += self.shift();
-                    }
-                    while !self.stack.is_empty() {
-                        xa = self.x + self.shift();
-                        ya = self.y;
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.x = xb + self.shift();
-                        self.y = yb;
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                    }
-                }
-                28 => {
-                    let (Some(&hi), Some(&lo)) = (code.get(i), code.get(i + 1)) else {
-                        return error("Offset is outside the bounds of the DataView");
-                    };
-                    self.stack.push(f64::from(i16::from_be_bytes([hi, lo])));
-                    i += 2;
-                }
+                28 => self.decode_shortint(code, &mut i)?,
                 29 => {
                     let n = self.pop() + self.font.gsubrs_bias as f64;
                     if let Some(index) = index_of(n, self.font.gsubrs.len()) {
                         self.parse(self.font.gsubrs[index].as_slice())?;
                     }
                 }
-                30 => {
-                    while !self.stack.is_empty() {
-                        xa = self.x;
-                        ya = self.y + self.shift();
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.x = xb + self.shift();
-                        self.y = yb + if self.stack.len() == 1 { self.shift() } else { 0.0 };
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                        if self.stack.is_empty() {
-                            break;
-                        }
-                        xa = self.x + self.shift();
-                        ya = self.y;
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.y = yb + self.shift();
-                        self.x = xb + if self.stack.len() == 1 { self.shift() } else { 0.0 };
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                    }
-                }
-                31 => {
-                    while !self.stack.is_empty() {
-                        xa = self.x + self.shift();
-                        ya = self.y;
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.y = yb + self.shift();
-                        self.x = xb + if self.stack.len() == 1 { self.shift() } else { 0.0 };
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                        if self.stack.is_empty() {
-                            break;
-                        }
-                        xa = self.x;
-                        ya = self.y + self.shift();
-                        xb = xa + self.shift();
-                        yb = ya + self.shift();
-                        self.x = xb + self.shift();
-                        self.y = yb + if self.stack.len() == 1 { self.shift() } else { 0.0 };
-                        self.curve_to(xa, ya, xb, yb, self.x, self.y);
-                    }
-                }
-                _ => {
-                    if v < 32 {
-                        return error(format!("unknown operator: {v}"));
-                    }
-                    if v < 247 {
-                        self.stack.push(f64::from(v) - 139.0);
-                    } else if v < 251 {
-                        let next = code.get(i).map_or(f64::NAN, |&b| f64::from(b));
-                        i += 1;
-                        self.stack.push((f64::from(v) - 247.0) * 256.0 + next + 108.0);
-                    } else if v < 255 {
-                        let next = code.get(i).map_or(f64::NAN, |&b| f64::from(b));
-                        i += 1;
-                        self.stack.push(-(f64::from(v) - 251.0) * 256.0 - next - 108.0);
-                    } else {
-                        let Some(b) = code.get(i..i + 4) else {
-                            return error("Offset is outside the bounds of the DataView");
-                        };
-                        self.stack.push(f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 65536.0);
-                        i += 4;
-                    }
-                }
+                _ => self.decode_number_operand(v, code, &mut i)?,
             }
             if stack_clean {
                 self.stack.clear();
             }
+        }
+        Ok(())
+    }
+
+    fn rlineto_step(&mut self) {
+        self.x += self.shift();
+        self.y += self.shift();
+        self.line_to(self.x, self.y);
+    }
+
+    fn rrcurveto_step(&mut self) {
+        let xa = self.x + self.shift();
+        let ya = self.y + self.shift();
+        let xb = xa + self.shift();
+        let yb = ya + self.shift();
+        self.x = xb + self.shift();
+        self.y = yb + self.shift();
+        self.curve_to(xa, ya, xb, yb, self.x, self.y);
+    }
+
+    fn vhcurveto_step(&mut self) {
+        let xa = self.x;
+        let ya = self.y + self.shift();
+        let xb = xa + self.shift();
+        let yb = ya + self.shift();
+        self.x = xb + self.shift();
+        self.y = yb + if self.stack.len() == 1 { self.shift() } else { 0.0 };
+        self.curve_to(xa, ya, xb, yb, self.x, self.y);
+    }
+
+    fn hvcurveto_step(&mut self) {
+        let xa = self.x + self.shift();
+        let ya = self.y;
+        let xb = xa + self.shift();
+        let yb = ya + self.shift();
+        self.y = yb + self.shift();
+        self.x = xb + if self.stack.len() == 1 { self.shift() } else { 0.0 };
+        self.curve_to(xa, ya, xb, yb, self.x, self.y);
+    }
+
+    fn exec_line_op(&mut self, op: u8) {
+        match op {
+            5 => {
+                while !self.stack.is_empty() {
+                    self.rlineto_step();
+                }
+            }
+            6 => {
+                while !self.stack.is_empty() {
+                    self.x += self.shift();
+                    self.line_to(self.x, self.y);
+                    if self.stack.is_empty() {
+                        break;
+                    }
+                    self.y += self.shift();
+                    self.line_to(self.x, self.y);
+                }
+            }
+            7 => {
+                while !self.stack.is_empty() {
+                    self.y += self.shift();
+                    self.line_to(self.x, self.y);
+                    if self.stack.is_empty() {
+                        break;
+                    }
+                    self.x += self.shift();
+                    self.line_to(self.x, self.y);
+                }
+            }
+            _ => unreachable!("exec_line_op only handles operators 5, 6, and 7"),
+        }
+    }
+
+    fn exec_curve_op(&mut self, op: u8) {
+        match op {
+            8 => {
+                while !self.stack.is_empty() {
+                    self.rrcurveto_step();
+                }
+            }
+            24 => {
+                while self.stack.len() > 2 {
+                    self.rrcurveto_step();
+                }
+                self.rlineto_step();
+            }
+            25 => {
+                while self.stack.len() > 6 {
+                    self.rlineto_step();
+                }
+                self.rrcurveto_step();
+            }
+            26 => {
+                if self.stack.len() % 2 == 1 {
+                    self.x += self.shift();
+                }
+                while !self.stack.is_empty() {
+                    let xa = self.x;
+                    let ya = self.y + self.shift();
+                    let xb = xa + self.shift();
+                    let yb = ya + self.shift();
+                    self.x = xb;
+                    self.y = yb + self.shift();
+                    self.curve_to(xa, ya, xb, yb, self.x, self.y);
+                }
+            }
+            27 => {
+                if self.stack.len() % 2 == 1 {
+                    self.y += self.shift();
+                }
+                while !self.stack.is_empty() {
+                    let xa = self.x + self.shift();
+                    let ya = self.y;
+                    let xb = xa + self.shift();
+                    let yb = ya + self.shift();
+                    self.x = xb + self.shift();
+                    self.y = yb;
+                    self.curve_to(xa, ya, xb, yb, self.x, self.y);
+                }
+            }
+            30 => {
+                while !self.stack.is_empty() {
+                    self.vhcurveto_step();
+                    if self.stack.is_empty() {
+                        break;
+                    }
+                    self.hvcurveto_step();
+                }
+            }
+            31 => {
+                while !self.stack.is_empty() {
+                    self.hvcurveto_step();
+                    if self.stack.is_empty() {
+                        break;
+                    }
+                    self.vhcurveto_step();
+                }
+            }
+            _ => unreachable!("exec_curve_op only handles operators 8, 24..=27, 30, and 31"),
+        }
+    }
+
+    fn exec_escape_op(&mut self, op: u8) -> Result<()> {
+        match op {
+            34 => {
+                let xa = self.x + self.shift();
+                let xb = xa + self.shift();
+                let y1 = self.y + self.shift();
+                self.x = xb + self.shift();
+                self.curve_to(xa, self.y, xb, y1, self.x, y1);
+                let xa = self.x + self.shift();
+                let xb = xa + self.shift();
+                self.x = xb + self.shift();
+                self.curve_to(xa, y1, xb, self.y, self.x, self.y);
+            }
+            35 => {
+                self.rrcurveto_step();
+                self.rrcurveto_step();
+                self.pop();
+            }
+            36 => {
+                let xa = self.x + self.shift();
+                let y1 = self.y + self.shift();
+                let xb = xa + self.shift();
+                let y2 = y1 + self.shift();
+                self.x = xb + self.shift();
+                self.curve_to(xa, y1, xb, y2, self.x, y2);
+                let xa = self.x + self.shift();
+                let xb = xa + self.shift();
+                let y3 = y2 + self.shift();
+                self.x = xb + self.shift();
+                self.curve_to(xa, y2, xb, y3, self.x, self.y);
+            }
+            37 => {
+                let (x0, y0) = (self.x, self.y);
+                self.rrcurveto_step();
+                let xa = self.x + self.shift();
+                let ya = self.y + self.shift();
+                let xb = xa + self.shift();
+                let yb = ya + self.shift();
+                self.x = xb;
+                self.y = yb;
+                if (self.x - x0).abs() > (self.y - y0).abs() {
+                    self.x += self.shift();
+                } else {
+                    self.y += self.shift();
+                }
+                self.curve_to(xa, ya, xb, yb, self.x, self.y);
+            }
+            _ => return error(format!("unknown operator: 12 {op}")),
+        }
+        Ok(())
+    }
+
+    fn exec_endchar(&mut self) -> Result<()> {
+        if self.stack.len() >= 4 {
+            let achar = self.pop();
+            let bchar = self.pop();
+            self.y = self.pop();
+            self.x = self.pop();
+            self.cmds.save();
+            self.cmds.translate(self.x, self.y);
+            self.compile_seac_part(achar)?;
+            self.cmds.restore();
+            self.compile_seac_part(bchar)?;
+        }
+        Ok(())
+    }
+
+    fn decode_shortint(&mut self, code: &[u8], i: &mut usize) -> Result<()> {
+        let (Some(&hi), Some(&lo)) = (code.get(*i), code.get(*i + 1)) else {
+            return error("Offset is outside the bounds of the DataView");
+        };
+        self.stack.push(f64::from(i16::from_be_bytes([hi, lo])));
+        *i += 2;
+        Ok(())
+    }
+
+    fn decode_number_operand(&mut self, v: u8, code: &[u8], i: &mut usize) -> Result<()> {
+        if v < 32 {
+            return error(format!("unknown operator: {v}"));
+        }
+        if v < 247 {
+            self.stack.push(f64::from(v) - 139.0);
+        } else if v < 251 {
+            let next = code.get(*i).map_or(f64::NAN, |&b| f64::from(b));
+            *i += 1;
+            self.stack.push((f64::from(v) - 247.0) * 256.0 + next + 108.0);
+        } else if v < 255 {
+            let next = code.get(*i).map_or(f64::NAN, |&b| f64::from(b));
+            *i += 1;
+            self.stack.push(-(f64::from(v) - 251.0) * 256.0 - next - 108.0);
+        } else {
+            let Some(b) = code.get(*i..*i + 4) else {
+                return error("Offset is outside the bounds of the DataView");
+            };
+            self.stack.push(f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 65536.0);
+            *i += 4;
         }
         Ok(())
     }

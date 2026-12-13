@@ -41,6 +41,53 @@ impl SessionActor {
     }
 
     pub(super) fn run_ended(&mut self, turn: TurnId, outcome: RunOutcome) {
+        let Some((mut slot, turn, outcome)) = self.take_ready_run_slot(turn, outcome) else {
+            return;
+        };
+        self.reset_wake_state();
+        // A first title still waiting on the turn's output is released by its settling.
+        slot.shown.send_replace(true);
+        // The turn's terminal save writes the books still waiting, before its end.
+        self.save_usage();
+        let turn_outcome = self.notify_run_ending(&turn, &mut slot, &outcome);
+        self.cell.publish_run(None);
+        // askSession's `_evictTerminalSessionRuntime`, once the turn has unwound.
+        self.cell.progress.send_modify(|progress| progress.evict_terminal());
+        // A stop that handed the prompt back (`reclaimInFlightPrompt`): it leaves the prompt history, another device's
+        // composer is told, and the cancelled turn shows no end.
+        let reclaimed = slot.prompt.take_reclaim().filter(|_| matches!(outcome, RunOutcome::Interrupted));
+        self.settle_streaming_tail(&turn, reclaimed.is_none());
+        self.withdraw_live_tool_calls(&turn);
+        if let Some(reclaim) = &reclaimed {
+            let (sid, row) = (slot.stop.clone(), slot.input_item.clone());
+            self.apply_reclaim(reclaim, sid.as_deref(), &row);
+        }
+        let at = self.release_turn_resources(&turn, &slot, &outcome, &turn_outcome);
+        self.close_turn_transcript(&turn, &mut slot, &outcome, reclaimed.is_some());
+        self.acknowledge_turn_reminders(&mut slot, &outcome);
+        if !slot.start_failed {
+            self.record_terminal_run(&turn, &mut slot, outcome, at);
+        }
+        // The stopped run's close (its end, the hand-back's rewind) is accepted: the Stop's owed outcome progresses behind it. A run
+        // whose output committed before it ended hands nothing back after all.
+        if let Some(sid) = slot.stop.take() {
+            if reclaimed.is_some() {
+                self.stop_rewound(&sid);
+            } else {
+                self.stop_unowed(&sid);
+            }
+        }
+        if self.deleting {
+            self.delete_turn_ended();
+        }
+        self.run_deferred_prune();
+        // The queue moves on, and the thread may unload, once the settlement is back
+        // (`JobDone::GoalSettled`).
+    }
+
+    /// Drains queued producer messages and either parks the run end until in-flight producer places
+    /// or a reclaimed prompt's durable save finish, or takes the matching active [`RunSlot`].
+    fn take_ready_run_slot(&mut self, turn: TurnId, outcome: RunOutcome) -> Option<(RunSlot, TurnId, RunOutcome)> {
         // The run's task is over: it runs nothing more a latch would have to abort.
         self.cell.stop_latches.end(&self.id, &turn);
         self.arm_rest();
@@ -59,7 +106,7 @@ impl SessionActor {
             #[cfg(any(test, feature = "test-support"))]
             self.ledger(format!("run:end-parked:{}", turn.as_str()));
             self.ended_run = Some((turn, outcome));
-            return;
+            return None;
         }
         // A Stop that hands the prompt back takes the prompt's row out of the session, which only a durable row can be: a run that
         // ended before its input's save landed closes once that save lands (or fails, and the row is withdrawn), so the prompt the
@@ -68,27 +115,25 @@ impl SessionActor {
             && self.run.as_ref().is_some_and(|run| run.turn == turn && *run.input.borrow() == InputState::Pending && run.prompt.snapshot().reclaim.is_some())
         {
             self.ended_run = Some((turn, outcome));
-            return;
+            return None;
         }
-        let Some(mut slot) = self.run.take_if(|run| run.turn == turn) else {
-            return;
-        };
-        self.reset_wake_state();
-        // A first title still waiting on the turn's output is released by its settling.
-        slot.shown.send_replace(true);
-        // The turn's terminal save writes the books still waiting, before its end.
-        self.save_usage();
+        self.run.take_if(|run| run.turn == turn).map(|slot| (slot, turn, outcome))
+    }
+
+    /// Builds the settled [`TurnOutcome`], notifies worker callbacks and turn listeners while the
+    /// run still reads live, and queues agent completion waiters.
+    fn notify_run_ending(&mut self, turn: &TurnId, slot: &mut RunSlot, outcome: &RunOutcome) -> TurnOutcome {
         // `onTurnSettled`: the run host's final result as it is, for a finished turn only.
         let turn_outcome = TurnOutcome {
             turn_id: turn.as_str().to_owned(),
             done: matches!(outcome, RunOutcome::Completed(_)),
-            result: match &outcome {
+            result: match outcome {
                 RunOutcome::Completed(result) => Some((**result).clone()),
-                _ => None,
+                RunOutcome::Failed(_) | RunOutcome::Interrupted => None,
             },
-            stalled: matches!(&outcome, RunOutcome::Failed(error) if easyhub_agent::agent_tool::watchdog::is_watchdog_abort(&error.message)),
+            stalled: matches!(outcome, RunOutcome::Failed(error) if easyhub_agent::agent_tool::watchdog::is_watchdog_abort(&error.message)),
             compact_failed: matches!(
-                &outcome,
+                outcome,
                 RunOutcome::Failed(error)
                     if error.data.get("failureReason").and_then(Value::as_str)
                         == Some(easyhub_agent::agent_tool::flow::worker_turns::COMPACT_FAILED_FAILURE)
@@ -96,62 +141,62 @@ impl SessionActor {
         };
         // A worker's turn hears the final result first (`onTerminalResult`), then its outcome.
         // The outcome follows once the turn settled, as `askSession` returns after `runTurn`.
-        if let Some((terminal, done)) = slot.agent {
-            if let (Some(terminal), RunOutcome::Completed(result)) = (terminal, &outcome) {
+        if let Some((terminal, done)) = slot.agent.take() {
+            if let (Some(terminal), RunOutcome::Completed(result)) = (terminal, outcome) {
                 terminal(result);
             }
             self.agent_done.push((done, outcome.clone()));
         }
-        for done in slot.joined {
+        for done in slot.joined.drain(..) {
             self.agent_done.push((done, outcome.clone()));
         }
         // The worker row's final status lands while the run still reads live: no listing sees the run gone and the row running.
         for listener in self.cell.turn_listeners() {
             listener.turn_ending(&turn_outcome);
         }
-        self.cell.publish_run(None);
-        // askSession's `_evictTerminalSessionRuntime`, once the turn has unwound.
-        self.cell.progress.send_modify(|progress| progress.evict_terminal());
-        // A stop that handed the prompt back (`reclaimInFlightPrompt`): it leaves the prompt history, another device's
-        // composer is told, and the cancelled turn shows no end.
-        let reclaimed = slot.prompt.take_reclaim().filter(|_| matches!(outcome, RunOutcome::Interrupted));
-        // `settleStreamingTailAtClose` (`turn-stream.mjs`): the text the turn showed stays when it closes. Each live text of the
-        // turn is settled as the turn's settles are (`Change::Settled`, decided at its show): a commit of it shown before it
-        // owns the row, and one still pending, failed or never made leaves it to this one. Accepted before the turn's end
-        // (whose fold drops the live items, and whose `turn/completed` clears a client's live text), so it is told first. A
-        // stop that handed the prompt back takes the turn's rows with it (`reclaimInFlightPrompt`): nothing is settled then.
-        // A text no record of the turn holds (the reply a failed turn streamed in part) is stored as a record of its
-        // own that is no message: it reads the same live, in a snapshot, in any window and after a reload, and the
-        // model's context holds none of it.
+        turn_outcome
+    }
+
+    /// `settleStreamingTailAtClose` (`turn-stream.mjs`): keeps live text shown during the turn when
+    /// it closes unless the stopped turn reclaimed its prompt.
+    fn settle_streaming_tail(&mut self, turn: &TurnId, keep_tail: bool) {
+        // Each live text of the turn is settled as the turn's settles are (`Change::Settled`, decided at its show): a commit of
+        // it shown before it owns the row, and one still pending, failed or never made leaves it to this one. Accepted before the
+        // turn's end (whose fold drops the live items, and whose `turn/completed` clears a client's live text), so it is told
+        // first. A stop that handed the prompt back takes the turn's rows with it (`reclaimInFlightPrompt`): nothing is settled
+        // then. A text no record of the turn holds (the reply a failed turn streamed in part) is stored as a record of its own
+        // that is no message: it reads the same live, in a snapshot, in any window and after a reload, and the model's context
+        // holds none of it.
         let (settled, committed) = (std::mem::take(&mut self.settled_texts), std::mem::take(&mut self.committed_texts));
-        if reclaimed.is_none() {
-            let mut shown: Vec<ThreadItem> = self
-                .projected
-                .live
-                .iter()
-                .filter(|live| {
-                    live.turn == turn
-                        && matches!(&live.item, ThreadItem::AgentMessage { text: easyhub_protocol::MaybeBlob::Inline(text), .. } if !text.trim().is_empty())
-                })
-                .map(|live| live.item.clone())
-                .collect();
-            // The texts that settled before a tool call, were shown so, and that no commit followed.
-            let uncommitted = settled.iter().filter(|id| !committed.contains(id));
-            shown.extend(uncommitted.filter_map(|id| self.projected.window.iter().find(|row| row.item.id() == id)).map(|row| (*row.item).clone()));
-            for item in shown {
-                // A text whose commit was accepted is that record's: the settle shows it only if the record is never written.
-                if committed.contains(item.id()) {
-                    self.accept_view(Change::Settled { turn: turn.clone(), item }, Vec::new());
-                } else if let ThreadItem::AgentMessage { id, text: easyhub_protocol::MaybeBlob::Inline(text), .. } = &item {
-                    self.show_stored(Some(&turn), id.as_str(), json!({ "kind": "assistant", "id": id.as_str(), "text": text }));
-                }
+        if !keep_tail {
+            return;
+        }
+        let mut shown: Vec<ThreadItem> = self
+            .projected
+            .live
+            .iter()
+            .filter(|live| {
+                live.turn == *turn
+                    && matches!(&live.item, ThreadItem::AgentMessage { text: easyhub_protocol::MaybeBlob::Inline(text), .. } if !text.trim().is_empty())
+            })
+            .map(|live| live.item.clone())
+            .collect();
+        // The texts that settled before a tool call, were shown so, and that no commit followed.
+        let uncommitted = settled.iter().filter(|id| !committed.contains(id));
+        shown.extend(uncommitted.filter_map(|id| self.projected.window.iter().find(|row| row.item.id() == id)).map(|row| (*row.item).clone()));
+        for item in shown {
+            // A text whose commit was accepted is that record's: the settle shows it only if the record is never written.
+            if committed.contains(item.id()) {
+                self.accept_view(Change::Settled { turn: turn.clone(), item }, Vec::new());
+            } else if let ThreadItem::AgentMessage { id, text: easyhub_protocol::MaybeBlob::Inline(text), .. } = &item {
+                self.show_stored(Some(turn), id.as_str(), json!({ "kind": "assistant", "id": id.as_str(), "text": text }));
             }
         }
-        self.withdraw_live_tool_calls(&turn);
-        if let Some(reclaim) = &reclaimed {
-            let (sid, row) = (slot.stop.clone(), slot.input_item.clone());
-            self.apply_reclaim(reclaim, sid.as_deref(), &row);
-        }
+    }
+
+    /// Flushes held display state, releases workspace/prewarm/snapshot/approval resources, notifies
+    /// post-settle listeners, and returns the timestamp used for terminal records.
+    fn release_turn_resources(&mut self, turn: &TurnId, slot: &RunSlot, outcome: &RunOutcome, turn_outcome: &TurnOutcome) -> i64 {
         // The display fields the turn waited to publish (`on_context_section`), a stopped turn's too: Node's phone shows them set
         // once a stopped turn closed (every Stop case of the phone's Stop recordings ends on `displayContextWindow` =
         // `autoCompactTokenLimit` = `compactBoundaryTokens` = the window; `completeTurn`'s `syncContextStats`, turn.mjs:530,835).
@@ -182,16 +227,14 @@ impl SessionActor {
         if matches!(outcome, RunOutcome::Completed(_)) {
             self.sync_compaction();
         }
-        {
-            let provider = slot.provider.as_str();
-            match &outcome {
-                RunOutcome::Completed(_) => {
-                    self.deps.notices.turn_completed(provider);
-                    self.observe_third_title();
-                }
-                RunOutcome::Failed(error) => self.deps.notices.turn_failed(provider, error.provider_error.as_ref().map(|detail| detail.kind.as_str())),
-                RunOutcome::Interrupted => {}
+        let provider = slot.provider.as_str();
+        match outcome {
+            RunOutcome::Completed(_) => {
+                self.deps.notices.turn_completed(provider);
+                self.observe_third_title();
             }
+            RunOutcome::Failed(error) => self.deps.notices.turn_failed(provider, error.provider_error.as_ref().map(|detail| detail.kind.as_str())),
+            RunOutcome::Interrupted => {}
         }
         for listener in self.cell.turn_listeners() {
             listener.turn_settled(turn_outcome.clone());
@@ -199,19 +242,25 @@ impl SessionActor {
         let at = self.deps.clock.now_ms();
         let resolution = match outcome {
             RunOutcome::Interrupted => ApprovalResolution::Interrupted { at },
-            _ => ApprovalResolution::Cancelled { at },
+            RunOutcome::Completed(_) | RunOutcome::Failed(_) => ApprovalResolution::Cancelled { at },
         };
         // A call the run let go of goes on past it with its approvals, unless the run was stopped, which stopped the call too.
         let detached = &self.detached;
         let stopped = slot.token.is_cancelled();
         let stays =
             |ask: &easyhub_core_api::domain::approval::ApprovalAsk| !stopped && ask.call_id.as_ref().is_some_and(|call| detached.contains(call.as_str()));
-        for aid in self.book.take_run_but(&turn, stays) {
-            self.resolve(aid, &turn, resolution.clone());
+        for aid in self.book.take_run_but(turn, stays) {
+            self.resolve(aid, turn, resolution.clone());
         }
+        at
+    }
+
+    /// Closes the transcript end row (failed vs completed/interrupted) and hands goal settlement
+    /// to the goal lane.
+    fn close_turn_transcript(&mut self, turn: &TurnId, slot: &mut RunSlot, outcome: &RunOutcome, reclaimed: bool) {
         // `onGoalTurnSettled` (`turnOutcome`): the Goal runtime closes the turn's clock segment
         // and reads its outcome.
-        let (status, error) = match &outcome {
+        let (status, error) = match outcome {
             RunOutcome::Completed(_) => ("done", None),
             RunOutcome::Interrupted => ("cancelled", None),
             RunOutcome::Failed(error) => ("failed", Some(error)),
@@ -242,21 +291,21 @@ impl SessionActor {
                     transcript: &transcript,
                     live: &mut slot.live,
                 };
-                self.close_failed(&turn, failed, settle);
+                self.close_failed(turn, failed, settle);
             }
             None => {
-                let ended = match &outcome {
+                let ended = match outcome {
                     RunOutcome::Completed(result) => Some(("done", result.content.as_str())),
                     RunOutcome::Interrupted => Some(("cancelled", "")),
                     RunOutcome::Failed(_) => None,
                 };
                 // `completeTurn`: a refusal is told to the user before the turn's end row.
-                if matches!(&outcome, RunOutcome::Completed(result) if result.termination == Some(easyhub_agent::response::Termination::Refusal)) {
+                if matches!(outcome, RunOutcome::Completed(result) if result.termination == Some(easyhub_agent::response::Termination::Refusal)) {
                     self.run_shown(turn.clone(), RunShown::Notice { text: REFUSAL_NOTICE.to_owned(), tone: easyhub_agent::env::Tone::Warn });
                 }
                 if let Some((status, result)) = ended {
                     let done = DoneClose {
-                        reclaimed: reclaimed.is_some() || slot.start_failed,
+                        reclaimed: reclaimed || slot.start_failed,
                         interrupt_end: slot.interrupt_end.filter(|_| matches!(outcome, RunOutcome::Interrupted)),
                         status,
                         verb: slot.verb,
@@ -267,13 +316,17 @@ impl SessionActor {
                         transcript: &slot.transcript,
                         live: &mut slot.live,
                     };
-                    self.close_done(&turn, done);
+                    self.close_done(turn, done);
                 }
                 self.settle_goal(settle);
             }
         }
+    }
+
+    /// Acknowledges goal and session reminders carried by a completed turn.
+    fn acknowledge_turn_reminders(&mut self, slot: &mut RunSlot, outcome: &RunOutcome) {
         // `acknowledgePendingGoalReminder`: only an accepted turn clears the marker it carried.
-        if let (RunOutcome::Completed(_), Some(revision)) = (&outcome, slot.goal_reminder)
+        if let (RunOutcome::Completed(_), Some(revision)) = (outcome, slot.goal_reminder)
             && let Some(change) = super::super::goal_reminder::acknowledge(&self.projected.header, revision, self.deps.clock.now_ms())
         {
             let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
@@ -289,87 +342,67 @@ impl SessionActor {
             let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) });
             self.accept_record(meta, Class::Normal, Display::None, Vec::new(), Vec::new());
         }
-        if !slot.start_failed {
-            if let RunOutcome::Completed(result) = &outcome {
-                let termination = result.termination.map(|termination| match termination {
-                    easyhub_agent::response::Termination::Refusal => "refusal",
-                    easyhub_agent::response::Termination::Truncated => "truncated",
-                    easyhub_agent::response::Termination::Empty => "empty",
-                    easyhub_agent::response::Termination::TokenCapped => "token_capped",
-                });
-                self.completed_reasons = Some((turn.as_str().to_owned(), result.stop_reason.clone(), termination.map(str::to_owned)));
-            }
-            let (phase, detail) = match outcome {
-                RunOutcome::Completed(_) => (RunPhase::Completed, None),
-                RunOutcome::Interrupted => (RunPhase::Interrupted, None),
-                // The record is read back, forked and restored, and its error is the one `turn/completed` carries: its
-                // message is masked as the failure record's `errorDetails` is (`safeErrorDetails`, `turn-failure.mjs`).
-                RunOutcome::Failed(mut error) => {
-                    error.message = easyhub_ai::service::error_text::safe_error_details(&error.message);
-                    (RunPhase::Failed, Some(Slot::Inline(serde_json::to_value(&error).expect("protocol types serialize"))))
-                }
-            };
-            let completed = phase == RunPhase::Completed;
-            let record = Record::Run(RunRecord { rid: id(turn.as_str()), phase, attribution: None, attempt: None, end: None, at: Some(at), op: None, detail });
-            // The settle's stamps are accepted before the record that ends the turn: Node writes the session record before it
-            // reports the turn finished, so a list read after `turn/completed` already shows the stamped activity.
-            if completed {
-                // `ask-turn-settle.mjs:132-139`: the completed turn stamps the record's activity,
-                // and from this turn on an owner close of the session is recorded on it
-                // (`resumableAfterReap`).
-                let mut set = serde_json::Map::new();
-                set.insert("updatedAt".into(), json!(at));
-                set.insert("lastUsedAt".into(), json!(at));
-                set.insert("closeProvenance".into(), json!(1));
-                set.insert("lastTurnCompletedAt".into(), json!(at));
-                // `session.turnCoverage = turnToken` (`ask-turn-settle.mjs`). The loop's last iteration and
-                // the session's tool-call total are written by each model call (`persistIterationMetrics`).
-                set.insert("turnCoverage".into(), json!(turn.as_str()));
-                let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-                self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
-            } else {
-                // A cancelled or failed turn is finalized too: `session.turnCoverage = turnCheckpointToken`
-                // (`ask-turn-failure.mjs:185`), and nothing else of the settle's stamps.
-                let mut set = serde_json::Map::new();
-                set.insert("turnCoverage".into(), json!(turn.as_str()));
-                // A cancelled turn is finalized through the close snapshot (`finalizeCancelledTurn` ->
-                // `prepareCloseSnapshot`, `ask-turn-failure.mjs:129`), which stamps the record's activity
-                // (`ask-turn-state.mjs:256-257`): a Stopped thread's row has `activityAt` = `updatedAt`.
-                if phase == RunPhase::Interrupted {
-                    set.insert("updatedAt".into(), json!(at));
-                    set.insert("lastUsedAt".into(), json!(at));
-                }
-                let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
-                self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
-            }
-            // `clearTurnCheckpoint` once the terminal save landed: the draft goes with nothing left to recover. Until it goes,
-            // a value marked meanwhile is taken out of it, as while the run streamed.
-            if slot.journal.written() {
-                let marks = std::mem::replace(&mut slot._marks, Box::new(()));
-                self.ended_drafts.insert(turn.as_str().to_owned(), (std::mem::take(&mut slot.journal), marks));
-            }
-            let mut effects = Vec::new();
-            if completed {
-                effects.push(Effect::ItemAck(self.ingest_when_durable()));
-            }
-            self.accept_record(record, Class::Control, Display::None, Vec::new(), effects);
-            self.remove_draft_when_durable(turn.as_str(), None);
+    }
+
+    /// Stamps header coverage/activity metadata, moves any written turn draft into `ended_drafts`,
+    /// and accepts the terminal [`Record::Run`] entry.
+    fn record_terminal_run(&mut self, turn: &TurnId, slot: &mut RunSlot, outcome: RunOutcome, at: i64) {
+        if let RunOutcome::Completed(result) = &outcome {
+            let termination = result.termination.map(|termination| match termination {
+                easyhub_agent::response::Termination::Refusal => "refusal",
+                easyhub_agent::response::Termination::Truncated => "truncated",
+                easyhub_agent::response::Termination::Empty => "empty",
+                easyhub_agent::response::Termination::TokenCapped => "token_capped",
+            });
+            self.completed_reasons = Some((turn.as_str().to_owned(), result.stop_reason.clone(), termination.map(str::to_owned)));
         }
-        // The stopped run's close (its end, the hand-back's rewind) is accepted: the Stop's owed outcome progresses behind it. A run
-        // whose output committed before it ended hands nothing back after all.
-        if let Some(sid) = slot.stop.take() {
-            if reclaimed.is_some() {
-                self.stop_rewound(&sid);
-            } else {
-                self.stop_unowed(&sid);
+        let (phase, detail) = match outcome {
+            RunOutcome::Completed(_) => (RunPhase::Completed, None),
+            RunOutcome::Interrupted => (RunPhase::Interrupted, None),
+            // The record is read back, forked and restored, and its error is the one `turn/completed` carries: its
+            // message is masked as the failure record's `errorDetails` is (`safeErrorDetails`, `turn-failure.mjs`).
+            RunOutcome::Failed(mut error) => {
+                error.message = easyhub_ai::service::error_text::safe_error_details(&error.message);
+                (RunPhase::Failed, Some(Slot::Inline(serde_json::to_value(&error).expect("protocol types serialize"))))
             }
+        };
+        let completed = phase == RunPhase::Completed;
+        let record = Record::Run(RunRecord { rid: id(turn.as_str()), phase, attribution: None, attempt: None, end: None, at: Some(at), op: None, detail });
+        // The settle's stamps are accepted before the record that ends the turn: Node writes the session record before it
+        // reports the turn finished, so a list read after `turn/completed` already shows the stamped activity.
+        let mut set = serde_json::Map::new();
+        // `session.turnCoverage = turnToken` (`ask-turn-settle.mjs`, `ask-turn-failure.mjs:185`). The loop's last iteration
+        // and the session's tool-call total are written by each model call (`persistIterationMetrics`).
+        set.insert("turnCoverage".into(), json!(turn.as_str()));
+        if completed {
+            // `ask-turn-settle.mjs:132-139`: the completed turn stamps the record's activity,
+            // and from this turn on an owner close of the session is recorded on it
+            // (`resumableAfterReap`).
+            set.insert("updatedAt".into(), json!(at));
+            set.insert("lastUsedAt".into(), json!(at));
+            set.insert("closeProvenance".into(), json!(1));
+            set.insert("lastTurnCompletedAt".into(), json!(at));
+        } else if phase == RunPhase::Interrupted {
+            // A cancelled turn is finalized through the close snapshot (`finalizeCancelledTurn` ->
+            // `prepareCloseSnapshot`, `ask-turn-failure.mjs:129`), which stamps the record's activity
+            // (`ask-turn-state.mjs:256-257`): a Stopped thread's row has `activityAt` = `updatedAt`.
+            set.insert("updatedAt".into(), json!(at));
+            set.insert("lastUsedAt".into(), json!(at));
         }
-        if self.deleting {
-            self.delete_turn_ended();
+        let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, ..Default::default() }) });
+        self.coverage = Some(self.accept_record_entry(meta, Class::Control, Display::None, Vec::new(), Vec::new()));
+        // `clearTurnCheckpoint` once the terminal save landed: the draft goes with nothing left to recover. Until it goes,
+        // a value marked meanwhile is taken out of it, as while the run streamed.
+        if slot.journal.written() {
+            let marks = std::mem::replace(&mut slot._marks, Box::new(()));
+            self.ended_drafts.insert(turn.as_str().to_owned(), (std::mem::take(&mut slot.journal), marks));
         }
-        self.run_deferred_prune();
-        // The queue moves on, and the thread may unload, once the settlement is back
-        // (`JobDone::GoalSettled`).
+        let mut effects = Vec::new();
+        if completed {
+            effects.push(Effect::ItemAck(self.ingest_when_durable()));
+        }
+        self.accept_record(record, Class::Control, Display::None, Vec::new(), effects);
+        self.remove_draft_when_durable(turn.as_str(), None);
     }
 
     /// `attachFailedTurnCompletion(session.messages, completion)` (`ask-turn-failure.mjs:176-177`,

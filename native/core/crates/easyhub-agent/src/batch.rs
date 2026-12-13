@@ -77,6 +77,85 @@ pub(crate) type EditGroup = Arc<Mutex<EditGroupState>>;
 /// The result-reuse writes, the outputs and the reuse kinds of a batch's calls, each by call index.
 type CacheRefs<'a> = (&'a mut [Option<Box<dyn ReuseWrite>>], &'a [Option<ToolOutput>], &'a [Option<ReuseKind>]);
 
+/// Per-batch execution, staging, and barrier bookkeeping shared across the decision, recording,
+/// and dispatch phases of [`Run::process_tool_batch`].
+struct BatchState {
+    batch_started_at: i64,
+    allowed: u64,
+    wrap_up: Option<i64>,
+    cwd: std::path::PathBuf,
+    groups: HashMap<String, EditGroup>,
+    env: Arc<CallEnv>,
+    staged: Vec<Option<AgentMessage>>,
+    executed: Vec<Option<Executed>>,
+    sigs: Vec<(String, String)>,
+    evaluated: Vec<bool>,
+    finished: Vec<bool>,
+    started: Vec<bool>,
+    skipped: Vec<bool>,
+    failed_or_unrun: Vec<bool>,
+    ready: Vec<bool>,
+    recorded: usize,
+    was_executed: Vec<bool>,
+    tool_ms: Vec<i64>,
+    intervals: Vec<Vec<(i64, i64)>>,
+    writes: Vec<Option<Box<dyn ReuseWrite>>>,
+    hits: Vec<Option<ReuseKind>>,
+    outputs: Vec<Option<ToolOutput>>,
+    follow_ups: Vec<AgentMessage>,
+    streamed: HashSet<usize>,
+    prior_edits: HashMap<String, Vec<(usize, Arc<String>)>>,
+    edit_seq: usize,
+    reach_tx: tokio::sync::watch::Sender<usize>,
+    reach_rx: tokio::sync::watch::Receiver<usize>,
+    reached: Option<usize>,
+}
+
+impl BatchState {
+    fn new(
+        n: usize,
+        batch_started_at: i64,
+        allowed: u64,
+        wrap_up: Option<i64>,
+        cwd: std::path::PathBuf,
+        groups: HashMap<String, EditGroup>,
+        env: Arc<CallEnv>,
+    ) -> Self {
+        let (reach_tx, reach_rx) = tokio::sync::watch::channel(0usize);
+        Self {
+            batch_started_at,
+            allowed,
+            wrap_up,
+            cwd,
+            groups,
+            env,
+            staged: vec![None; n],
+            executed: (0..n).map(|_| None).collect(),
+            sigs: vec![(String::new(), String::new()); n],
+            evaluated: vec![false; n],
+            finished: vec![false; n],
+            started: vec![false; n],
+            skipped: vec![false; n],
+            failed_or_unrun: vec![false; n],
+            ready: vec![false; n],
+            recorded: 0,
+            was_executed: vec![false; n],
+            tool_ms: vec![0i64; n],
+            intervals: vec![Vec::new(); n],
+            writes: (0..n).map(|_| None).collect(),
+            hits: vec![None; n],
+            outputs: (0..n).map(|_| None).collect(),
+            follow_ups: Vec::new(),
+            streamed: HashSet::new(),
+            prior_edits: HashMap::new(),
+            edit_seq: 0,
+            reach_tx,
+            reach_rx,
+            reached: None,
+        }
+    }
+}
+
 /// A streamed edit's group retry and its place at the file lock. The retry reaches the lock once the
 /// batch is at the call (every call before it collected) and the streamed run has settled as ambiguous, whichever comes later:
 /// the same-file edit that settlement lets go reaches the lock first, unless the batch was already waiting
@@ -1030,288 +1109,34 @@ impl Run {
         let batch_started_at = self.env.clock.now_ms();
         let n = wire_calls.len();
         let step = self.step_calls(wire_calls);
-        let calls = &step.calls;
-        let groups = edit_groups(calls);
-        let wrap_up = self.turn_limits().and_then(|l| l.wrap_up_at_ms);
-        let cwd = self.cwd_now();
-
-        let mut staged: Vec<Option<AgentMessage>> = vec![None; n];
-        let mut executed: Vec<Option<Executed>> = (0..n).map(|_| None).collect();
-        let mut sigs: Vec<(String, String)> = vec![(String::new(), String::new()); n];
-        let mut evaluated = vec![false; n];
-        let mut finished = vec![false; n];
-        let mut started = vec![false; n];
-        let mut skipped = vec![false; n];
-        let mut failed_or_unrun = vec![false; n];
-        let mut ready: Vec<bool> = vec![false; n];
-        let mut recorded = 0usize;
-        let mut was_executed = vec![false; n];
-        let mut tool_ms = vec![0i64; n];
-        let mut intervals: Vec<Vec<(i64, i64)>> = vec![Vec::new(); n];
-        let mut writes: Vec<Option<Box<dyn ReuseWrite>>> = (0..n).map(|_| None).collect();
-        let mut hits = vec![None; n];
-        let mut outputs: Vec<Option<ToolOutput>> = (0..n).map(|_| None).collect();
-        let mut follow_ups: Vec<AgentMessage> = Vec::new();
-        let env = self.call_env();
+        let mut state = BatchState::new(
+            n,
+            batch_started_at,
+            allowed,
+            self.turn_limits().and_then(|l| l.wrap_up_at_ms),
+            self.cwd_now(),
+            edit_groups(&step.calls),
+            self.call_env(),
+        );
         let mut running: FuturesUnordered<CallFuture> = FuturesUnordered::new();
-        let mut streamed: HashSet<usize> = HashSet::new();
-        let mut prior_edits: HashMap<String, Vec<(usize, Arc<String>)>> = HashMap::new();
-        let mut edit_seq: usize = 0;
         let mut aborted = false;
-        let (reach_tx, reach_rx) = tokio::sync::watch::channel(0usize);
-        let mut reached: Option<usize> = None;
 
         loop {
-            // 1. Decide, in call order.
-            let mut first_unevaluated: Option<usize> = None;
-            for j in 0..n {
-                if evaluated[j] {
-                    continue;
-                }
-                let effective_prefix = step.agent_dag.eff_pos.get(j).copied().unwrap_or(j);
-                if first_unevaluated.is_some_and(|blocked| effective_prefix > blocked) {
-                    continue;
-                }
-                let call = &calls[j];
-                if (j as u64) >= allowed || wrap_up.is_some_and(|at| self.env.clock.now_ms() >= at) {
-                    let refusal = limits::refusal(&call.id);
-                    self.pass(&call.id, &refusal);
-                    staged[j] = Some(refusal);
-                    evaluated[j] = true;
-                    finished[j] = true;
-                    failed_or_unrun[j] = true;
-                    continue;
-                }
-                let (sig, shape_sig) = guard_keys(call, &cwd);
-                // Earlier outcomes not recorded yet change this decision only when a guard could answer it in a state they
-                // can leave.
-                let settled = recorded >= effective_prefix;
-                if !settled {
-                    let runs: Vec<Option<bool>> = (0..effective_prefix).map(|i| evaluated[i].then_some(ready[i])).collect();
-                    let earlier = self.unrecorded(&step, Decided { recorded, runs: &runs, finished: &finished }, effective_prefix, &cwd);
-                    if self.with_repeat_ref(|repeat| repeat.could_answer(&earlier, &sig, &shape_sig)) {
-                        if step.agent_dag.upstream.is_empty() {
-                            break;
-                        }
-                        first_unevaluated.get_or_insert(j);
-                        continue;
-                    }
-                }
-                evaluated[j] = true;
-                match self.decide(&step, j, &sig, &shape_sig, settled).await {
-                    Decision::Skip(message) => {
-                        self.pass(&call.id, &message);
-                        staged[j] = Some(message);
-                        finished[j] = true;
-                        skipped[j] = true;
-                        failed_or_unrun[j] = true;
-                    }
-                    Decision::Run => {
-                        sigs[j] = (sig, shape_sig);
-                        ready[j] = true;
-                    }
-                }
-            }
-            // 2. Record finished outcomes in call order.
-            while recorded < n && finished[recorded] {
-                if let Some(mut result) = executed[recorded].take() {
-                    let later_mutation = (recorded + 1..n).any(|k| invalidates_reuse(&calls[k].name, &calls[k].arguments));
-                    let sig_pair = std::mem::take(&mut sigs[recorded]);
-                    let malformed = self.malformed(&step, recorded);
-                    let (cacheable, repeated_error_sig) = self.record_executed(&calls[recorded], &result, sig_pair, malformed, later_mutation);
-                    if cacheable {
-                        writes[recorded] = result.reuse_write.take();
-                    }
-                    if let Some((esig, count)) = repeated_error_sig {
-                        crate::tools::append_text_to_content(
-                            &mut result.message.message.content,
-                            &format!(
-                                "[repeat-error-signature] Error signature '{esig}' occurred {count} times consecutively. Stop retrying variations of the same failing approach and address the root cause."
-                            ),
-                        );
-                        if streamed.contains(&recorded) {
-                            self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[recorded].id, Some(result.message.clone()));
-                        }
-                    }
-                    hits[recorded] = result.cache_hit.as_ref().map(|(_, kind)| *kind);
-                    if result.failed {
-                        self.restore_failed_call_body(wire_calls, &wire_calls[recorded].id);
-                    }
-                    if crate::barriers::is_edit(&calls[recorded].name) {
-                        edit_seq += 1;
-                        let before = result.output.as_mut().and_then(|o| o.edit_before.take());
-                        let file_key = crate::barriers::edit_path_key(&calls[recorded].arguments, &cwd);
-                        if !result.failed {
-                            if let (Some(key), Some(before)) = (file_key, before) {
-                                prior_edits.entry(key).or_default().push((edit_seq, before));
-                            }
-                        } else if let Some(key) = file_key
-                            && let Some(history) = prior_edits.get(&key)
-                            && annotate_prior_edit_miss(&calls[recorded], &mut result.message, history)
-                            && streamed.contains(&recorded)
-                        {
-                            self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[recorded].id, Some(result.message.clone()));
-                        }
-                    }
-                    outputs[recorded] = result.output.take();
-                    was_executed[recorded] = true;
-                    tool_ms[recorded] = result.tool_ms;
-                    if hits[recorded].is_none() {
-                        intervals[recorded] = result.intervals();
-                    }
-                    follow_ups.extend(result.follow_ups.iter().cloned());
-                    staged[recorded] = Some(result.message);
-                }
-                recorded += 1;
-            }
-            if recorded == n {
+            self.decide_pending_calls(&step, &mut state).await;
+            self.record_finished_calls(wire_calls, &step, &mut state);
+            if state.recorded == n {
                 break;
             }
-            if evaluated[recorded] && !finished[recorded] && reached != Some(recorded) {
-                reached = Some(recorded);
-                self.reach_call(&calls[recorded], &groups);
-                reach_tx.send_replace(recorded);
+            if state.evaluated[state.recorded] && !state.finished[state.recorded] && state.reached != Some(state.recorded) {
+                state.reached = Some(state.recorded);
+                self.reach_call(&step.calls[state.recorded], &state.groups);
+                state.reach_tx.send_replace(state.recorded);
             }
-            // 3. Start what is ready.
-            let mut progressed = false;
-            let runs: Vec<Option<bool>> = (0..n).map(|i| evaluated[i].then_some(ready[i])).collect();
-            for j in 0..n {
-                if !ready[j] || started[j] {
-                    continue;
-                }
-                let started_in = self.live_cwd();
-                let decided = Decided { recorded, runs: &runs, finished: &finished };
-                for (k, wire_call) in wire_calls.iter().enumerate().skip(j) {
-                    self.try_eager(wire_call, &started_in, &step, k, decided, Some(batch_started_at)).await;
-                }
-                let call = calls[j].clone();
-                let read_like = self.read_like(&call);
-                let affects = |i: usize| !skipped[i] && self.may_change_read(&calls[i], &call, &cwd);
-                let behind = self.eager_started.iter().find(|e| e.id == call.id).map(|e| e.behind.clone()).unwrap_or_default();
-                let intervening = read_like && (0..j).any(|i| behind.contains(&calls[i].id) && affects(i));
-                let kept = self.eager.contains_key(&call.id) && (!read_like || !intervening);
-                // The one place a streamed run's standing is decided, from the same answer the rerun is: every call before
-                // this one has been decided by now, so `intervening` counts those that run of the ones its start was behind.
-                if self.eager.contains_key(&call.id)
-                    && let Some(slot) = self.eager_settles.get(&call.id)
-                {
-                    let mut first = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let standing = if kept { Standing::Kept } else { Standing::Superseded };
-                    if first.standing != standing {
-                        first.standing = standing;
-                        if !kept {
-                            self.step.end_call(&call.id);
-                        }
-                        let (generation, held) = (self.env.observer.send_generation(), first.held.take());
-                        // Taken: what the run told meanwhile is the call's result after all. Run again: the run that
-                        // starts is the call's last, and nothing the first one told is its result.
-                        if !kept || held.is_some() {
-                            self.env.observer.early_result_replaced(generation, &call.id, held.filter(|_| kept));
-                        }
-                    }
-                }
-                let held_by_earlier = if read_like {
-                    (0..j).any(|i| !finished[i] && affects(i))
-                } else if let Some(dag_deps) = step.agent_dag.upstream.get(&j) {
-                    let bound = step.agent_dag.eff_pos.get(j).copied().unwrap_or(j);
-                    (0..bound).any(|i| !finished[i]) || dag_deps.iter().any(|&u| !finished[u])
-                } else {
-                    !(0..j).all(|i| finished[i])
-                };
-                if !kept && held_by_earlier {
-                    continue;
-                }
-                if let Some(dag_deps) = step.agent_dag.upstream.get(&j)
-                    && let Some(&failed_u) = dag_deps.iter().find(|&&u| failed_or_unrun[u])
-                {
-                    let dep_name = calls[failed_u]
-                        .arguments
-                        .get("tag")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(calls[failed_u].id.as_str());
-                    let msg = AgentMessage::tool_text(
-                        &call.id,
-                        format!("[agent-batch-dag] upstream spawn \"{dep_name}\" in this batch did not succeed; dependent spawn aborted fail-closed."),
-                        ToolKind::Error,
-                    );
-                    self.pass(&call.id, &msg);
-                    staged[j] = Some(msg);
-                    started[j] = true;
-                    finished[j] = true;
-                    skipped[j] = true;
-                    failed_or_unrun[j] = true;
-                    progressed = true;
-                    continue;
-                }
-                started[j] = true;
-                let execution_cwd = self.live_cwd();
-                let eager = self.eager.remove(&call.id);
-                let rerun = eager.is_some();
-                if rerun {
-                    streamed.insert(j);
-                }
-                let eager = eager.filter(|_| kept);
-                let group = edit_key(&call).and_then(|k| groups.get(&k).cloned());
-                if let Some(handle) = eager {
-                    streamed.insert(j);
-                    let id = call.id.clone();
-                    let env = Arc::clone(&env);
-                    let slot = self.eager_settles.get(&id).cloned();
-                    let mut reach = reach_rx.clone();
-                    running.push(Box::pin(async move {
-                        let result = handle.await.unwrap_or_else(|_| Executed::error(&id, "Error: tool task failed".to_owned()));
-                        let mut turn = None;
-                        if group.is_some() {
-                            let _ = reach.wait_for(|at| *at >= j).await;
-                            if let Some(slot) = slot {
-                                let mut s = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                turn = s.turn.take();
-                                #[cfg(feature = "test-support")]
-                                if let (Some(turn), Some(key)) = (&turn, &s.key) {
-                                    crate::test_hooks::retry_queued(key, &id, turn.waits());
-                                }
-                            }
-                        }
-                        if let Some(turn) = &mut turn {
-                            turn.ready().await;
-                        }
-                        (j, retry_in_group(call, env, group, result).await)
-                    }));
-                } else {
-                    let bypass_reuse = self.has_unfinished_reuse_invalidator(&step, decided, j);
-                    let call_env = if bypass_reuse {
-                        let mut custom = self.call_env();
-                        Arc::get_mut(&mut custom).expect("a call's own environment").bypass_reuse = true;
-                        custom
-                    } else {
-                        Arc::clone(&env)
-                    };
-                    let announce = !rerun && !crate::tools::is_invalid_args_marker(&call.arguments);
-                    if announce {
-                        streamed.insert(j);
-                    }
-                    let (observer, identity, id) = (Arc::clone(&self.env.observer), self.trace_identity(), call.id.clone());
-                    let generation = observer.send_generation();
-                    let task = easyhub_rt::spawn("agent.call", TaskClass::Work, async move {
-                        let executed = run_one(call, call_env, execution_cwd, group, Some(batch_started_at)).await;
-                        if announce && executed.cache_hit.is_none() {
-                            easyhub_rt::turn_trace!("[turn] {identity} phase=tool-finished call={id} failed={} tool_ms={}", executed.failed, executed.tool_ms);
-                            observer.early_result_of(generation, early_result(&id, &executed));
-                        } else if rerun && executed.cache_hit.is_none() {
-                            observer.early_result_replaced(generation, &id, Some(early_result(&id, &executed)));
-                        }
-                        executed
-                    });
-                    let id = calls[j].id.clone();
-                    running.push(Box::pin(async move { (j, task.await.unwrap_or_else(|_| Executed::error(&id, "Error: tool task failed".to_owned()))) }));
-                }
-            }
+            let progressed = self.start_ready_calls(wire_calls, &step, &mut state, &mut running).await;
             if running.is_empty() {
                 // Everything decided so far was answered without a run (or an intra-batch DAG cascade
                 // aborted a dependent); the next pass records finished calls and advances dependents.
-                if progressed || (0..n).all(|k| !evaluated[k] || finished[k]) {
+                if progressed || (0..n).all(|k| !state.evaluated[k] || state.finished[k]) {
                     continue;
                 }
                 break;
@@ -1322,18 +1147,7 @@ impl Run {
                     break;
                 }
                 Some(None) => break,
-                Some(Some((idx, result))) => {
-                    if !streamed.contains(&idx) && !crate::tools::is_invalid_args_marker(&calls[idx].arguments) {
-                        self.trace(
-                            "tool-finished",
-                            format_args!("call={} tool={} failed={} tool_ms={}", calls[idx].id, calls[idx].name, result.failed, result.tool_ms),
-                        );
-                        self.emit(RunEvent::EarlyResult(early_result(&calls[idx].id, &result)));
-                    }
-                    failed_or_unrun[idx] = result.failed;
-                    executed[idx] = Some(result);
-                    finished[idx] = true;
-                }
+                Some(Some((idx, result))) => self.collect_call_completion(&step.calls, &mut state, idx, result),
             }
         }
         self.release_eager();
@@ -1345,7 +1159,337 @@ impl Run {
         }
         drop(running);
 
-        self.finalize_results(calls, &mut staged, &was_executed, &tool_ms, &mut intervals, (&mut writes, &outputs, &hits)).await;
+        self.finalize_results(
+            &step.calls,
+            &mut state.staged,
+            &state.was_executed,
+            &state.tool_ms,
+            &mut state.intervals,
+            (&mut state.writes, &state.outputs, &state.hits),
+        )
+        .await;
+        self.commit_batch_messages(state.staged, state.follow_ups, n).await
+    }
+
+    /// Phase 1: evaluates calls in call order, refusing calls beyond limits or wrap-up and
+    /// deferring any call whose repeat guard could still be affected by unrecorded earlier calls.
+    async fn decide_pending_calls(&mut self, step: &StepCalls, state: &mut BatchState) {
+        let calls = &step.calls;
+        let mut first_unevaluated: Option<usize> = None;
+        for (j, call) in calls.iter().enumerate() {
+            if state.evaluated[j] {
+                continue;
+            }
+            let effective_prefix = step.agent_dag.eff_pos.get(j).copied().unwrap_or(j);
+            if first_unevaluated.is_some_and(|blocked| effective_prefix > blocked) {
+                continue;
+            }
+            if (j as u64) >= state.allowed || state.wrap_up.is_some_and(|at| self.env.clock.now_ms() >= at) {
+                let refusal = limits::refusal(&call.id);
+                self.pass(&call.id, &refusal);
+                state.staged[j] = Some(refusal);
+                state.evaluated[j] = true;
+                state.finished[j] = true;
+                state.failed_or_unrun[j] = true;
+                continue;
+            }
+            let (sig, shape_sig) = guard_keys(call, &state.cwd);
+            // Earlier outcomes not recorded yet change this decision only when a guard could answer it in a state they
+            // can leave.
+            let settled = state.recorded >= effective_prefix;
+            if !settled {
+                let runs: Vec<Option<bool>> = (0..effective_prefix).map(|i| state.evaluated[i].then_some(state.ready[i])).collect();
+                let earlier = self.unrecorded(step, Decided { recorded: state.recorded, runs: &runs, finished: &state.finished }, effective_prefix, &state.cwd);
+                if self.with_repeat_ref(|repeat| repeat.could_answer(&earlier, &sig, &shape_sig)) {
+                    if step.agent_dag.upstream.is_empty() {
+                        break;
+                    }
+                    first_unevaluated.get_or_insert(j);
+                    continue;
+                }
+            }
+            state.evaluated[j] = true;
+            match self.decide(step, j, &sig, &shape_sig, settled).await {
+                Decision::Skip(message) => {
+                    self.pass(&call.id, &message);
+                    state.staged[j] = Some(message);
+                    state.finished[j] = true;
+                    state.skipped[j] = true;
+                    state.failed_or_unrun[j] = true;
+                }
+                Decision::Run => {
+                    state.sigs[j] = (sig, shape_sig);
+                    state.ready[j] = true;
+                }
+            }
+        }
+    }
+
+    /// Phase 2: records finished call outcomes serially in call order so repeat guards, edit
+    /// history annotations, and failed-body restoration observe exact call order.
+    fn record_finished_calls(&mut self, wire_calls: &[ToolCall], step: &StepCalls, state: &mut BatchState) {
+        let calls = &step.calls;
+        let n = calls.len();
+        while state.recorded < n && state.finished[state.recorded] {
+            let idx = state.recorded;
+            if let Some(mut result) = state.executed[idx].take() {
+                let later_mutation = (idx + 1..n).any(|k| invalidates_reuse(&calls[k].name, &calls[k].arguments));
+                let sig_pair = std::mem::take(&mut state.sigs[idx]);
+                let malformed = self.malformed(step, idx);
+                let (cacheable, repeated_error_sig) = self.record_executed(&calls[idx], &result, sig_pair, malformed, later_mutation);
+                if cacheable {
+                    state.writes[idx] = result.reuse_write.take();
+                }
+                if let Some((esig, count)) = repeated_error_sig {
+                    crate::tools::append_text_to_content(
+                        &mut result.message.message.content,
+                        &format!(
+                            "[repeat-error-signature] Error signature '{esig}' occurred {count} times consecutively. Stop retrying variations of the same failing approach and address the root cause."
+                        ),
+                    );
+                    if state.streamed.contains(&idx) {
+                        self.env.observer.early_result_replaced(self.env.observer.send_generation(), &calls[idx].id, Some(result.message.clone()));
+                    }
+                }
+                state.hits[idx] = result.cache_hit.as_ref().map(|(_, kind)| *kind);
+                if result.failed {
+                    self.restore_failed_call_body(wire_calls, &wire_calls[idx].id);
+                }
+                self.record_edit_history(&calls[idx], &mut result, idx, state);
+                state.outputs[idx] = result.output.take();
+                state.was_executed[idx] = true;
+                state.tool_ms[idx] = result.tool_ms;
+                if state.hits[idx].is_none() {
+                    state.intervals[idx] = result.intervals();
+                }
+                state.follow_ups.extend(result.follow_ups.iter().cloned());
+                state.staged[idx] = Some(result.message);
+            }
+            state.recorded += 1;
+        }
+    }
+
+    /// Tracks prior successful edit snapshots per file and annotates failed edits whose `old_string`
+    /// matched an earlier edit in the same batch.
+    fn record_edit_history(&self, call: &ToolCall, result: &mut Executed, idx: usize, state: &mut BatchState) {
+        if !crate::barriers::is_edit(&call.name) {
+            return;
+        }
+        state.edit_seq += 1;
+        let before = result.output.as_mut().and_then(|o| o.edit_before.take());
+        let file_key = crate::barriers::edit_path_key(&call.arguments, &state.cwd);
+        if !result.failed {
+            if let (Some(key), Some(before)) = (file_key, before) {
+                state.prior_edits.entry(key).or_default().push((state.edit_seq, before));
+            }
+        } else if let Some(key) = file_key
+            && let Some(history) = state.prior_edits.get(&key)
+            && annotate_prior_edit_miss(call, &mut result.message, history)
+            && state.streamed.contains(&idx)
+        {
+            self.env.observer.early_result_replaced(self.env.observer.send_generation(), &call.id, Some(result.message.clone()));
+        }
+    }
+
+    /// Phase 3: resolves eager standing, enforces ordering/DAG barriers, and spawns all ready calls.
+    async fn start_ready_calls(
+        &mut self,
+        wire_calls: &[ToolCall],
+        step: &StepCalls,
+        state: &mut BatchState,
+        running: &mut FuturesUnordered<CallFuture>,
+    ) -> bool {
+        let calls = &step.calls;
+        let n = calls.len();
+        let mut progressed = false;
+        let runs: Vec<Option<bool>> = (0..n).map(|i| state.evaluated[i].then_some(state.ready[i])).collect();
+        for j in 0..n {
+            if !state.ready[j] || state.started[j] {
+                continue;
+            }
+            let started_in = self.live_cwd();
+            {
+                let decided = Decided { recorded: state.recorded, runs: &runs, finished: &state.finished };
+                for (k, wire_call) in wire_calls.iter().enumerate().skip(j) {
+                    self.try_eager(wire_call, &started_in, step, k, decided, Some(state.batch_started_at)).await;
+                }
+            }
+            let call = calls[j].clone();
+            let read_like = self.read_like(&call);
+            let behind = self.eager_started.iter().find(|e| e.id == call.id).map(|e| e.behind.clone()).unwrap_or_default();
+            let intervening =
+                read_like && (0..j).any(|i| behind.contains(&calls[i].id) && !state.skipped[i] && self.may_change_read(&calls[i], &call, &state.cwd));
+            let kept = self.eager.contains_key(&call.id) && (!read_like || !intervening);
+            let held_by_earlier = if read_like {
+                (0..j).any(|i| !state.finished[i] && !state.skipped[i] && self.may_change_read(&calls[i], &call, &state.cwd))
+            } else if let Some(dag_deps) = step.agent_dag.upstream.get(&j) {
+                let bound = step.agent_dag.eff_pos.get(j).copied().unwrap_or(j);
+                (0..bound).any(|i| !state.finished[i]) || dag_deps.iter().any(|&u| !state.finished[u])
+            } else {
+                !(0..j).all(|i| state.finished[i])
+            };
+            self.settle_eager_standing(&call.id, kept);
+            if !kept && held_by_earlier {
+                continue;
+            }
+            if self.abort_failed_dag_dependent(step, j, &call, state) {
+                progressed = true;
+                continue;
+            }
+            state.started[j] = true;
+            let bypass_reuse = {
+                let decided = Decided { recorded: state.recorded, runs: &runs, finished: &state.finished };
+                self.has_unfinished_reuse_invalidator(step, decided, j)
+            };
+            self.dispatch_ready_call(step, j, kept, bypass_reuse, state, running);
+        }
+        progressed
+    }
+
+    /// Updates a streamed eager call's standing (`Kept` vs `Superseded`) and notifies the observer
+    /// once its fate is decided.
+    fn settle_eager_standing(&mut self, call_id: &str, kept: bool) {
+        // The one place a streamed run's standing is decided, from the same answer the rerun is: every call before
+        // this one has been decided by now, so `intervening` counts those that run of the ones its start was behind.
+        if !self.eager.contains_key(call_id) {
+            return;
+        }
+        let Some(slot) = self.eager_settles.get(call_id) else {
+            return;
+        };
+        let mut first = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let standing = if kept { Standing::Kept } else { Standing::Superseded };
+        if first.standing != standing {
+            first.standing = standing;
+            if !kept {
+                self.step.end_call(call_id);
+            }
+            let (generation, held) = (self.env.observer.send_generation(), first.held.take());
+            // Taken: what the run told meanwhile is the call's result after all. Run again: the run that
+            // starts is the call's last, and nothing the first one told is its result.
+            if !kept || held.is_some() {
+                self.env.observer.early_result_replaced(generation, call_id, held.filter(|_| kept));
+            }
+        }
+    }
+
+    /// Fail-closes a DAG-dependent agent spawn when any upstream spawn in the same batch failed or
+    /// did not run. Returns `true` if call `j` was aborted here.
+    fn abort_failed_dag_dependent(&mut self, step: &StepCalls, j: usize, call: &ToolCall, state: &mut BatchState) -> bool {
+        let Some(dag_deps) = step.agent_dag.upstream.get(&j) else {
+            return false;
+        };
+        let Some(&failed_u) = dag_deps.iter().find(|&&u| state.failed_or_unrun[u]) else {
+            return false;
+        };
+        let dep_name = step.calls[failed_u]
+            .arguments
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(step.calls[failed_u].id.as_str());
+        let msg = AgentMessage::tool_text(
+            &call.id,
+            format!("[agent-batch-dag] upstream spawn \"{dep_name}\" in this batch did not succeed; dependent spawn aborted fail-closed."),
+            ToolKind::Error,
+        );
+        self.pass(&call.id, &msg);
+        state.staged[j] = Some(msg);
+        state.started[j] = true;
+        state.finished[j] = true;
+        state.skipped[j] = true;
+        state.failed_or_unrun[j] = true;
+        true
+    }
+
+    /// Either adopts an in-flight eager future or spawns a fresh tool task for call `j`.
+    fn dispatch_ready_call(
+        &mut self,
+        step: &StepCalls,
+        j: usize,
+        kept: bool,
+        bypass_reuse: bool,
+        state: &mut BatchState,
+        running: &mut FuturesUnordered<CallFuture>,
+    ) {
+        let call = step.calls[j].clone();
+        let execution_cwd = self.live_cwd();
+        let eager = self.eager.remove(&call.id);
+        let rerun = eager.is_some();
+        if rerun {
+            state.streamed.insert(j);
+        }
+        let eager = eager.filter(|_| kept);
+        let group = edit_key(&call).and_then(|k| state.groups.get(&k).cloned());
+        if let Some(handle) = eager {
+            state.streamed.insert(j);
+            let id = call.id.clone();
+            let env = Arc::clone(&state.env);
+            let slot = self.eager_settles.get(&id).cloned();
+            let mut reach = state.reach_rx.clone();
+            running.push(Box::pin(async move {
+                let result = handle.await.unwrap_or_else(|_| Executed::error(&id, "Error: tool task failed".to_owned()));
+                let mut turn = None;
+                if group.is_some() {
+                    let _ = reach.wait_for(|at| *at >= j).await;
+                    if let Some(slot) = slot {
+                        let mut s = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        turn = s.turn.take();
+                        #[cfg(feature = "test-support")]
+                        if let (Some(turn), Some(key)) = (&turn, &s.key) {
+                            crate::test_hooks::retry_queued(key, &id, turn.waits());
+                        }
+                    }
+                }
+                if let Some(turn) = &mut turn {
+                    turn.ready().await;
+                }
+                (j, retry_in_group(call, env, group, result).await)
+            }));
+            return;
+        }
+        let call_env = if bypass_reuse {
+            let mut custom = self.call_env();
+            Arc::get_mut(&mut custom).expect("a call's own environment").bypass_reuse = true;
+            custom
+        } else {
+            Arc::clone(&state.env)
+        };
+        let announce = !rerun && !crate::tools::is_invalid_args_marker(&call.arguments);
+        if announce {
+            state.streamed.insert(j);
+        }
+        let (observer, identity, id) = (Arc::clone(&self.env.observer), self.trace_identity(), call.id.clone());
+        let generation = observer.send_generation();
+        let batch_started_at = state.batch_started_at;
+        let task = easyhub_rt::spawn("agent.call", TaskClass::Work, async move {
+            let executed = run_one(call, call_env, execution_cwd, group, Some(batch_started_at)).await;
+            if announce && executed.cache_hit.is_none() {
+                easyhub_rt::turn_trace!("[turn] {identity} phase=tool-finished call={id} failed={} tool_ms={}", executed.failed, executed.tool_ms);
+                observer.early_result_of(generation, early_result(&id, &executed));
+            } else if rerun && executed.cache_hit.is_none() {
+                observer.early_result_replaced(generation, &id, Some(early_result(&id, &executed)));
+            }
+            executed
+        });
+        let id = step.calls[j].id.clone();
+        running.push(Box::pin(async move { (j, task.await.unwrap_or_else(|_| Executed::error(&id, "Error: tool task failed".to_owned()))) }));
+    }
+
+    fn collect_call_completion(&mut self, calls: &[ToolCall], state: &mut BatchState, idx: usize, result: Executed) {
+        if !state.streamed.contains(&idx) && !crate::tools::is_invalid_args_marker(&calls[idx].arguments) {
+            self.trace("tool-finished", format_args!("call={} tool={} failed={} tool_ms={}", calls[idx].id, calls[idx].name, result.failed, result.tool_ms));
+            self.emit(RunEvent::EarlyResult(early_result(&calls[idx].id, &result)));
+        }
+        state.failed_or_unrun[idx] = result.failed;
+        state.executed[idx] = Some(result);
+        state.finished[idx] = true;
+    }
+
+    /// Commits finalized tool results, deduplicated skill follow-ups, and optional post-batch hook
+    /// reminders into the conversation transcript.
+    async fn commit_batch_messages(&mut self, staged: Vec<Option<AgentMessage>>, follow_ups: Vec<AgentMessage>, n: usize) -> Result<(), AgentError> {
         for message in staged.into_iter().flatten() {
             if let (Some(id), Some(kind)) = (message.tool_call_id(), message.tool_kind) {
                 self.emit(RunEvent::ToolResult { call_id: id.to_owned(), kind });
