@@ -45,6 +45,8 @@ fn init_git_repo(ws: &Path) {
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
     git(&["init", "-q"]);
+    git(&["config", "core.autocrlf", "false"]);
+    git(&["config", "core.eol", "lf"]);
     std::fs::write(ws.join("a.txt"), "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "init"]);
