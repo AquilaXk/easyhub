@@ -1475,5 +1475,21 @@ mod tests {
         assert!(opted_sys.contains("<codemode>"), "expected <codemode> guidance in system prompt: {opted_sys}");
         assert!(opted_sys.contains("readonly read:"));
         assert!(!opted_sys.contains("readonly codemode:"));
+
+        // Policy-disallowed tools must NOT leak into `<codemode>` TS declarations.
+        let mut restricted = json!({
+            "provider": "openai",
+            "model": "gpt-5",
+            "toolSpec": "full",
+            "codemodeEnabled": true,
+            "disallowedTools": ["shell"],
+            "tools": [tool("read"), tool("shell"), tool("codemode")],
+            "messages": [{ "role": "system", "content": "Base system prompt" }],
+        });
+        surface.apply(&mut restricted, "lead", &[], &ApplyOptions::default());
+        let restricted_sys = all_system_text(&restricted);
+        assert!(restricted_sys.contains("<codemode>"), "expected <codemode> guidance: {restricted_sys}");
+        assert!(restricted_sys.contains("readonly read:"));
+        assert!(!restricted_sys.contains("readonly shell:"), "disallowed shell must not appear in <codemode>: {restricted_sys}");
     }
 }

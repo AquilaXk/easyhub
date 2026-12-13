@@ -16,6 +16,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-protocol = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-sandboxing = { workspace = true }

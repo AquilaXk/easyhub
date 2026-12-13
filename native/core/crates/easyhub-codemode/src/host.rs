@@ -7,6 +7,7 @@
 //! [`NestedCallRecorder`].
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,9 @@ use easyhub_core_api::domain::tool::ToolOutput;
 use easyhub_core_api::domain::tool::ToolPart;
 use easyhub_core_api::domain::tool::ToolProgress;
 use easyhub_protocol::ProcessHandle;
+use easyhub_protocol::ToolCallId;
+#[cfg(unix)]
+use easyhub_rt::LaneToken as _;
 use easyhub_rt::TaskClass;
 use easyhub_sandboxing::CommandSpec as SandboxCommandSpec;
 use easyhub_sandboxing::HostPlatform;
@@ -44,8 +48,10 @@ use easyhub_sandboxing::linux::LandlockAccess;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::frame;
+use crate::frame::FrameError;
 use crate::frame::WorkerFrameDecoder;
 use crate::frame::WorkerToHost;
 use crate::protocol::HostCallResponse;
@@ -62,6 +68,12 @@ const WORKER_GRACE: Duration = Duration::from_secs(3);
 
 // WHY: Bounds how long the host waits for the worker's initial `READY` frame before failing closed.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+// WHY: Bounds graceful `BYE` stdin flush during shutdown so a hung worker never delays `kill_tree`.
+const SHUTDOWN_BYE_TIMEOUT: Duration = Duration::from_millis(250);
+
+// WHY: Bounds consecutive rejected `TOOL_CALL` frames from a misbehaving worker before failing closed with `ProtocolError`.
+const MAX_REJECTED_TOOL_CALLS: u32 = 32;
 
 // WHY: Bounds stderr bytes retained for diagnostic error reporting if a worker crashes.
 const MAX_STDERR_BYTES: usize = 8 * 1024;
@@ -228,7 +240,10 @@ impl CodemodeRunner for SandboxedProcessRunner {
         static NEXT_WORKER_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = NEXT_WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
         let handle = ProcessHandle::from(format!("codemode-{}-{}-{seq}", ctx.call_id.as_str(), std::process::id()));
-        let spawn_req = self.build_spawn_request(ctx, handle.clone(), os_time_limit, HostPlatform::current())?;
+        // On Unix, canonicalize symlinked worker executables on the interactive I/O lane so
+        // literal OS sandbox rules (macOS Seatbelt / Linux Landlock) match the kernel-resolved target.
+        let resolved_runner = resolve_worker_binary(ctx, &self.worker).await;
+        let spawn_req = resolved_runner.build_spawn_request(ctx, handle.clone(), os_time_limit, HostPlatform::current())?;
 
         let (spawned, mut events) = ctx
             .processes
@@ -238,8 +253,10 @@ impl CodemodeRunner for SandboxedProcessRunner {
 
         let run_outcome = drive_worker_session(ctx, &spawned.handle, &mut events, request, executor, Arc::clone(&recorder)).await;
 
-        // Always send BYE and ensure the worker process tree is cleaned up.
-        let _ = ctx.processes.write_stdin_whole(&spawned.handle, frame::encode_bye().to_vec()).await;
+        // Send BYE with a tight timeout only after a clean session; always close stdin and kill the worker tree.
+        if run_outcome.is_ok() {
+            let _ = easyhub_rt::time::timeout(SHUTDOWN_BYE_TIMEOUT, ctx.processes.write_stdin_whole(&spawned.handle, frame::encode_bye().to_vec())).await;
+        }
         let _ = ctx.processes.close_stdin(&spawned.handle);
         let _ = ctx.processes.kill_tree(&spawned.handle).await;
 
@@ -247,6 +264,28 @@ impl CodemodeRunner for SandboxedProcessRunner {
             Ok(outcome) => Ok(CodemodeRunResult { outcome, nested: recorder.summary() }),
             Err(err) => Err(err),
         }
+    }
+}
+
+async fn resolve_worker_binary(ctx: &ToolContext, worker: &WorkerBinary) -> SandboxedProcessRunner {
+    #[cfg(unix)]
+    {
+        let program = worker.program.clone();
+        if let Ok(job) = ctx.io.interactive.submit(&ctx.cancel, move |lane| easyhub_fsio::canonicalize(lane, &program))
+            && let Ok(Ok(canonical)) = job.await
+        {
+            return SandboxedProcessRunner::new(WorkerBinary { program: canonical, args: worker.args.clone() });
+        }
+    }
+    let _ = ctx;
+    SandboxedProcessRunner::new(worker.clone())
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -317,8 +356,13 @@ async fn drive_worker_session(
         .map_err(|e| WorkerError::new(WorkerErrorCode::WorkerExited, format!("failed writing RUN frame to worker: {e}")))?;
 
     // 3. Drive bidirectional TOOL_CALL <-> TOOL_RESULT loop until RESULT frame arrives.
+    // Cancel all in-flight spawned nested tool tasks automatically on ANY session exit path.
+    let session_cancel = ctx.cancel.child_token();
+    let _cancel_guard = CancelOnDrop(session_cancel.clone());
+    let limits = request.limits;
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<CompletedToolCall>();
-    let mut in_flight: usize = 0;
+    let mut active_call_ids: HashSet<u32> = HashSet::new();
+    let mut rejected_calls: u32 = 0;
 
     let session_fut = async {
         loop {
@@ -328,7 +372,17 @@ async fn drive_worker_session(
                         return Err(WorkerError::new(WorkerErrorCode::ProtocolError, "duplicate READY frame from worker"));
                     }
                     WorkerToHost::ToolCall { host_call_id, request: call_req } => {
-                        if in_flight >= max_in_flight {
+                        if active_call_ids.contains(&host_call_id) {
+                            return Err(WorkerError::new(
+                                WorkerErrorCode::ProtocolError,
+                                format!("duplicate in-flight TOOL_CALL id {host_call_id} from worker"),
+                            ));
+                        }
+                        if active_call_ids.len() >= max_in_flight {
+                            rejected_calls += 1;
+                            if rejected_calls > MAX_REJECTED_TOOL_CALLS {
+                                return Err(WorkerError::new(WorkerErrorCode::ProtocolError, "worker exceeded rejected TOOL_CALL limit"));
+                            }
                             let resp = HostCallResponse::err(
                                 WorkerErrorCode::ToolCallLimitExceeded.as_str(),
                                 format!("concurrent in-flight tool call limit reached ({max_in_flight})"),
@@ -344,6 +398,10 @@ async fn drive_worker_session(
                         let token = match recorder.begin_call(&call_req.tool, &call_req.args) {
                             Ok(tok) => tok,
                             Err(limit_err) => {
+                                rejected_calls += 1;
+                                if rejected_calls > MAX_REJECTED_TOOL_CALLS {
+                                    return Err(WorkerError::new(WorkerErrorCode::ProtocolError, "worker exceeded rejected TOOL_CALL limit"));
+                                }
                                 let resp = HostCallResponse::err(limit_err.code.as_str(), limit_err.message);
                                 let wire = frame::encode_tool_result(host_call_id, &resp)
                                     .map_err(|e| WorkerError::new(WorkerErrorCode::ProtocolError, e.to_string()))?;
@@ -355,12 +413,12 @@ async fn drive_worker_session(
                             }
                         };
                         ctx.progress.progress(ToolProgress::Stage(format!("codemode → {}", call_req.tool)));
-                        in_flight += 1;
+                        active_call_ids.insert(host_call_id);
 
                         let exec = Arc::clone(&executor);
                         let rec = Arc::clone(&recorder);
                         let tx = done_tx.clone();
-                        let nested_ctx = clone_tool_context(ctx);
+                        let nested_ctx = clone_tool_context(ctx, token.call_id(), &call_req.tool, session_cancel.child_token());
                         let tool_name = call_req.tool;
                         let tool_args = call_req.args;
 
@@ -388,7 +446,10 @@ async fn drive_worker_session(
                             ));
                         }
                         return match (envelope.ok, envelope.err) {
-                            (Some(outcome), None) => Ok(outcome),
+                            (Some(outcome), None) => {
+                                outcome.validate(&limits)?;
+                                Ok(outcome)
+                            }
                             (_, Some(err)) => Err(err),
                             (None, None) => Err(WorkerError::new(WorkerErrorCode::ProtocolError, "empty RESULT envelope from worker")),
                         };
@@ -399,14 +460,28 @@ async fn drive_worker_session(
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
-                    let _ = ctx.processes.write_stdin_whole(handle, frame::encode_cancel(call_id).to_vec()).await;
+                    let _ = easyhub_rt::time::timeout(
+                        SHUTDOWN_BYE_TIMEOUT,
+                        ctx.processes.write_stdin_whole(handle, frame::encode_cancel(call_id).to_vec()),
+                    )
+                    .await;
                     return Err(WorkerError::new(WorkerErrorCode::Cancelled, "codemode call cancelled"));
                 }
-                completed = done_rx.recv(), if in_flight > 0 => {
+                completed = done_rx.recv(), if !active_call_ids.is_empty() => {
                     if let Some(done) = completed {
-                        in_flight = in_flight.saturating_sub(1);
-                        let wire = frame::encode_tool_result(done.host_call_id, &done.response)
-                            .map_err(|e| WorkerError::new(WorkerErrorCode::ProtocolError, e.to_string()))?;
+                        active_call_ids.remove(&done.host_call_id);
+                        let wire = match frame::encode_tool_result(done.host_call_id, &done.response) {
+                            Ok(bytes) => bytes,
+                            Err(FrameError::Oversized(actual)) => {
+                                let fallback = HostCallResponse::err(
+                                    "tool_output_too_large",
+                                    format!("nested tool output ({actual} bytes) exceeds IPC frame limit ({} bytes)", frame::MAX_FRAME_BYTES),
+                                );
+                                frame::encode_tool_result(done.host_call_id, &fallback)
+                                    .map_err(|e| WorkerError::new(WorkerErrorCode::ProtocolError, e.to_string()))?
+                            }
+                            Err(e) => return Err(WorkerError::new(WorkerErrorCode::ProtocolError, e.to_string())),
+                        };
                         ctx.processes
                             .write_stdin_whole(handle, wire.to_vec())
                             .await
@@ -438,21 +513,21 @@ async fn drive_worker_session(
     match easyhub_rt::time::timeout(total_timeout, session_fut).await {
         Ok(res) => res,
         Err(_) => {
-            let _ = ctx.processes.write_stdin_whole(handle, frame::encode_cancel(call_id).to_vec()).await;
+            let _ = easyhub_rt::time::timeout(SHUTDOWN_BYE_TIMEOUT, ctx.processes.write_stdin_whole(handle, frame::encode_cancel(call_id).to_vec())).await;
             Err(WorkerError::new(WorkerErrorCode::TimedOut, format!("codemode worker exceeded wall-clock timeout ({} ms)", request.limits.timeout_ms)))
         }
     }
 }
 
-fn clone_tool_context(ctx: &ToolContext) -> ToolContext {
+fn clone_tool_context(ctx: &ToolContext, nested_call_id: &str, tool_name: &str, cancel: CancellationToken) -> ToolContext {
     ToolContext {
-        call_id: ctx.call_id.clone(),
+        call_id: ToolCallId::from(nested_call_id),
         thread_id: ctx.thread_id.clone(),
         turn_id: ctx.turn_id.clone(),
-        tool: ctx.tool.clone(),
+        tool: tool_name.to_owned(),
         cwd: ctx.cwd.clone(),
         surface: ctx.surface,
-        cancel: ctx.cancel.child_token(),
+        cancel,
         deadline: ctx.deadline,
         progress: Arc::clone(&ctx.progress),
         io: ctx.io,

@@ -37,8 +37,8 @@ pub const SECCOMP_DENIED_SYSCALLS: &[&str] = &[
 ];
 
 const LINUX_SYSTEM_READ_PATHS: &[&str] = &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev/urandom", "/proc/self"];
-// WHY: Minimal shared-library and dynamic-linker read paths for a zero-access worker binary on Linux.
-const LINUX_ZERO_ACCESS_READ_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/dev/urandom", "/proc/self"];
+// WHY: Minimal shared-library and dynamic-linker read paths for a zero-access worker binary on Linux (without exposing `/etc` as a directory).
+const LINUX_ZERO_ACCESS_READ_PATHS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache", "/dev/urandom", "/proc/self"];
 // WHY: Allow writes to null sinks in both WorkspaceOnly and ReadOnly modes so standard shell redirections (`>/dev/null`) keep working.
 const LINUX_NULL_SINK_PATHS: &[&str] = &["/dev/null", "/dev/zero"];
 

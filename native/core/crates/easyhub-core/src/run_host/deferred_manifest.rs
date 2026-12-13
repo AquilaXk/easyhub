@@ -311,13 +311,17 @@ fn compose_manifest(session: &Value, pool: &[String]) -> String {
             .and_then(Value::as_array)
             .is_some_and(|tools| tools.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(CODEMODE_TOOL_NAME)));
         if has_codemode {
+            // Only advertise tools actually permitted on this session: eager `session.tools` plus
+            // permitted deferred `pool` entries (resolved across both boot and late catalogs).
             let mut catalog = session.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
-            if let Some(deferred) = session.get("deferredToolCatalog").and_then(Value::as_array) {
-                for entry in deferred {
-                    let name = entry.get("name").and_then(Value::as_str).unwrap_or_default();
-                    if !name.is_empty() && !catalog.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(name)) {
-                        catalog.push(entry.clone());
-                    }
+            let by_name = catalog_by_name(session);
+            for name in pool {
+                let key = js_trim(name);
+                if key.is_empty() || catalog.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(key)) {
+                    continue;
+                }
+                if let Some(entry) = by_name.get(key) {
+                    catalog.push((*entry).clone());
                 }
             }
             parts.push(build_codemode_guidance(&catalog, easyhub_codemode::DEFAULT_MAX_DTS_BYTES));

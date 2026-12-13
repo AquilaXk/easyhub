@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -64,6 +66,9 @@ pub const MAX_STORE_TOTAL_BYTES: usize = 256 * 1024;
 
 // WHY: Bounds JSON nesting depth when converting values between QuickJS and `serde_json::Value`.
 pub const MAX_JSON_DEPTH: usize = 32;
+
+// WHY: Closed allowlist of raster image MIME types accepted by `image()` and validated on both worker and host.
+pub const ALLOWED_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 /// Resource and safety limits enforced fail-closed by both host and worker.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -277,6 +282,115 @@ pub struct ScriptOutcome {
     pub promise_jobs: u64,
 }
 
+impl ScriptOutcome {
+    /// Host-side fail-closed validation of an untrusted worker's `RESULT` payload against
+    /// all output, image, store, and tool-call ceilings.
+    pub fn validate(&self, limits: &ExecutionLimits) -> Result<(), WorkerError> {
+        if self.tool_calls > limits.max_tool_calls {
+            return Err(WorkerError::new(
+                WorkerErrorCode::ProtocolError,
+                format!("worker reported {} tool calls exceeding limit {}", self.tool_calls, limits.max_tool_calls),
+            ));
+        }
+        if self.blocks.len() > MAX_OUTPUT_BLOCKS {
+            return Err(WorkerError::new(
+                WorkerErrorCode::OutputLimitExceeded,
+                format!("worker output block count {} exceeds limit {MAX_OUTPUT_BLOCKS}", self.blocks.len()),
+            ));
+        }
+        let mut text_bytes: usize = 0;
+        let mut image_count: usize = 0;
+        let mut image_bytes: usize = 0;
+        let max_b64_len = (MAX_IMAGE_BYTES / 3 + 2) * 4;
+        for block in &self.blocks {
+            match block {
+                OutputBlock::Text { text } => {
+                    text_bytes = text_bytes.saturating_add(text.len());
+                    if text_bytes > limits.max_output_bytes {
+                        return Err(WorkerError::new(
+                            WorkerErrorCode::OutputLimitExceeded,
+                            format!("worker output text bytes ({text_bytes}) exceed limit ({})", limits.max_output_bytes),
+                        ));
+                    }
+                }
+                OutputBlock::Image { mime_type, data_base64 } => {
+                    if !ALLOWED_IMAGE_MIMES.contains(&mime_type.as_str()) {
+                        return Err(WorkerError::new(WorkerErrorCode::ProtocolError, format!("worker emitted unsupported image mimeType \"{mime_type}\"")));
+                    }
+                    image_count += 1;
+                    if image_count > MAX_IMAGES {
+                        return Err(WorkerError::new(
+                            WorkerErrorCode::OutputLimitExceeded,
+                            format!("worker image block count ({image_count}) exceeds limit ({MAX_IMAGES})"),
+                        ));
+                    }
+                    if data_base64.is_empty() || data_base64.len() > max_b64_len {
+                        return Err(WorkerError::new(
+                            WorkerErrorCode::OutputLimitExceeded,
+                            format!("worker image base64 length ({}) is out of bounds", data_base64.len()),
+                        ));
+                    }
+                    let decoded = BASE64_STANDARD
+                        .decode(data_base64)
+                        .map_err(|e| WorkerError::new(WorkerErrorCode::ProtocolError, format!("worker emitted invalid image base64: {e}")))?;
+                    if decoded.is_empty() || decoded.len() > MAX_IMAGE_BYTES {
+                        return Err(WorkerError::new(
+                            WorkerErrorCode::OutputLimitExceeded,
+                            format!("worker image decoded bytes ({}) out of bounds (1..={MAX_IMAGE_BYTES})", decoded.len()),
+                        ));
+                    }
+                    image_bytes = image_bytes.saturating_add(decoded.len());
+                    if image_bytes > MAX_TOTAL_IMAGE_BYTES {
+                        return Err(WorkerError::new(
+                            WorkerErrorCode::OutputLimitExceeded,
+                            format!("worker total decoded image bytes ({image_bytes}) exceed limit ({MAX_TOTAL_IMAGE_BYTES})"),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(ref val) = self.return_value {
+            let encoded_len = serde_json::to_vec(val).map_or(usize::MAX, |b| b.len());
+            if text_bytes.saturating_add(encoded_len) > limits.max_output_bytes {
+                return Err(WorkerError::new(
+                    WorkerErrorCode::OutputLimitExceeded,
+                    format!("worker return value pushes total output past limit ({} bytes)", limits.max_output_bytes),
+                ));
+            }
+        }
+        if self.store.len() > MAX_STORE_ENTRIES {
+            return Err(WorkerError::new(
+                WorkerErrorCode::StoreLimitExceeded,
+                format!("worker store entry count {} exceeds limit {MAX_STORE_ENTRIES}", self.store.len()),
+            ));
+        }
+        let mut total_store_bytes: usize = 0;
+        for (key, value) in &self.store {
+            if key.is_empty() || key.len() > MAX_STORE_KEY_BYTES {
+                return Err(WorkerError::new(
+                    WorkerErrorCode::StoreLimitExceeded,
+                    format!("worker store key length {} is out of bounds (1..={MAX_STORE_KEY_BYTES})", key.len()),
+                ));
+            }
+            let encoded_len = serde_json::to_vec(value).map_or(usize::MAX, |v| v.len());
+            if encoded_len > MAX_STORE_VALUE_BYTES {
+                return Err(WorkerError::new(
+                    WorkerErrorCode::StoreLimitExceeded,
+                    format!("worker store value ({encoded_len} bytes) exceeds limit {MAX_STORE_VALUE_BYTES}"),
+                ));
+            }
+            total_store_bytes = total_store_bytes.saturating_add(key.len()).saturating_add(encoded_len);
+            if total_store_bytes > MAX_STORE_TOTAL_BYTES {
+                return Err(WorkerError::new(
+                    WorkerErrorCode::StoreLimitExceeded,
+                    format!("worker store total bytes ({total_store_bytes}) exceed limit {MAX_STORE_TOTAL_BYTES}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Closed set of fail-closed worker/execution error codes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -348,4 +462,52 @@ pub struct ResultEnvelope {
     pub ok: Option<ScriptOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<WorkerError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn empty_outcome() -> ScriptOutcome {
+        ScriptOutcome { blocks: Vec::new(), return_value: None, exited: false, store: BTreeMap::new(), tool_calls: 0, promise_jobs: 0 }
+    }
+
+    #[test]
+    fn validates_untrusted_worker_outcome_fail_closed() {
+        let limits = ExecutionLimits::default();
+        assert!(empty_outcome().validate(&limits).is_ok());
+
+        // Disallowed image MIME from compromised worker must fail closed.
+        let mut bad_mime = empty_outcome();
+        bad_mime.blocks.push(OutputBlock::Image { mime_type: "text/html".into(), data_base64: BASE64_STANDARD.encode(b"<script>") });
+        assert_eq!(bad_mime.validate(&limits).unwrap_err().code, WorkerErrorCode::ProtocolError);
+
+        // Invalid base64 from compromised worker must fail closed.
+        let mut bad_b64 = empty_outcome();
+        bad_b64.blocks.push(OutputBlock::Image { mime_type: "image/png".into(), data_base64: "!!!not-base64!!!".into() });
+        assert_eq!(bad_b64.validate(&limits).unwrap_err().code, WorkerErrorCode::ProtocolError);
+
+        // Excessive text blocks exceed MAX_OUTPUT_BLOCKS.
+        let mut too_many_blocks = empty_outcome();
+        for _ in 0..=MAX_OUTPUT_BLOCKS {
+            too_many_blocks.blocks.push(OutputBlock::Text { text: "a".into() });
+        }
+        assert_eq!(too_many_blocks.validate(&limits).unwrap_err().code, WorkerErrorCode::OutputLimitExceeded);
+
+        // Oversized return_value exceeds limits.max_output_bytes.
+        let mut tight = limits;
+        tight.max_output_bytes = 64;
+        let mut big_ret = empty_outcome();
+        big_ret.return_value = Some(json!("x".repeat(128)));
+        assert_eq!(big_ret.validate(&tight).unwrap_err().code, WorkerErrorCode::OutputLimitExceeded);
+
+        // Excessive store entries exceed MAX_STORE_ENTRIES.
+        let mut big_store = empty_outcome();
+        for i in 0..=MAX_STORE_ENTRIES {
+            big_store.store.insert(format!("k{i}"), json!(1));
+        }
+        assert_eq!(big_store.validate(&limits).unwrap_err().code, WorkerErrorCode::StoreLimitExceeded);
+    }
 }

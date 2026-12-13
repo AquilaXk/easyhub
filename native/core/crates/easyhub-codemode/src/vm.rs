@@ -31,10 +31,12 @@ use rquickjs::Type;
 use rquickjs::Value as JsValue;
 use rquickjs::context::intrinsic;
 use rquickjs::function::Opt;
+use rquickjs::object::Property;
 use serde_json::Map as JsonMap;
 use serde_json::Number as JsonNumber;
 use serde_json::Value as JsonValue;
 
+use crate::protocol::ALLOWED_IMAGE_MIMES;
 use crate::protocol::ExecutionLimits;
 use crate::protocol::HostCallRequest;
 use crate::protocol::HostCallResponse;
@@ -53,6 +55,11 @@ use crate::protocol::ScriptOutcome;
 use crate::protocol::WorkerError;
 use crate::protocol::WorkerErrorCode;
 
+// WHY: Caps total traversed JS nodes during a single `js_to_json` call to block DAG exponential blowup on the Rust heap.
+const MAX_JSON_NODES: usize = 16_384;
+// WHY: Caps initial `Vec::with_capacity` during array conversion so sparse JS arrays (`a.length = 1e9`) cannot trigger Rust OOM abort.
+const MAX_ARRAY_PREALLOC: usize = 1024;
+
 type SandboxedIntrinsics = (
     intrinsic::Date,
     intrinsic::Eval,
@@ -66,7 +73,23 @@ type SandboxedIntrinsics = (
     intrinsic::WeakRef,
 );
 
-const ALLOWED_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+/// Pristine JS built-ins captured before any untrusted script runs so prototype/global tampering cannot hijack host callbacks.
+struct PristineBuiltins<'js> {
+    promise_then: Function<'js>,
+    error_factory: Function<'js>,
+}
+
+impl<'js> PristineBuiltins<'js> {
+    fn capture(ctx: &Ctx<'js>) -> Result<Self, WorkerError> {
+        let promise_then: Function<'js> = ctx
+            .eval("Promise.prototype.then")
+            .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to capture Promise.prototype.then: {e}")))?;
+        let error_factory: Function<'js> = ctx
+            .eval("(function(E){ return function(code, msg){ const e = new E(msg); e.code = code; return e; }; })(Error)")
+            .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to capture Error factory: {e}")))?;
+        Ok(Self { promise_then, error_factory })
+    }
+}
 
 /// Signals delivered from the host to the worker VM while awaiting nested tool results.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -81,6 +104,12 @@ pub trait HostBridge {
     fn send_tool_call(&mut self, id: u32, request: HostCallRequest) -> Result<(), WorkerError>;
     fn recv_signal(&mut self, deadline: Instant) -> Result<HostSignal, WorkerError>;
     fn is_cancelled(&self) -> bool;
+
+    /// Optional lock-free cancellation predicate polled directly inside QuickJS's interrupt handler
+    /// so `CANCEL` interrupts even tight synchronous loops (`while (true) {}`) immediately.
+    fn cancel_checker(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+        None
+    }
 }
 
 enum TopLevelState {
@@ -92,6 +121,16 @@ enum TopLevelState {
 struct PendingCall {
     resolve: rquickjs::Persistent<Function<'static>>,
     reject: rquickjs::Persistent<Function<'static>>,
+}
+
+/// Breaks the `Rc<RefCell<VmState>>` <-> QuickJS `Persistent<Function>` cycle before `Context`
+/// and `Runtime` drop on any early exit (`exit()`, timeout, cancel, error, or stalled run).
+struct ClearPendingOnDrop(Rc<RefCell<VmState>>);
+
+impl Drop for ClearPendingOnDrop {
+    fn drop(&mut self) {
+        self.0.borrow_mut().pending_calls.clear();
+    }
 }
 
 struct VmState {
@@ -161,12 +200,18 @@ pub fn execute_script(request: &RunRequest, bridge: &mut dyn HostBridge) -> Resu
     let interrupt_flag = Arc::new(AtomicBool::new(false));
     let timed_out_flag = Arc::new(AtomicBool::new(false));
     let cancelled_flag = Arc::new(AtomicBool::new(false));
+    let external_cancel = bridge.cancel_checker();
 
     {
         let interrupt = Arc::clone(&interrupt_flag);
         let timed_out = Arc::clone(&timed_out_flag);
+        let cancelled = Arc::clone(&cancelled_flag);
         runtime.set_interrupt_handler(Some(Box::new(move || {
             if interrupt.load(Ordering::Relaxed) {
+                return true;
+            }
+            if external_cancel.as_ref().is_some_and(|check| check()) {
+                cancelled.store(true, Ordering::Relaxed);
                 return true;
             }
             if Instant::now() >= deadline {
@@ -181,29 +226,46 @@ pub fn execute_script(request: &RunRequest, bridge: &mut dyn HostBridge) -> Resu
         Context::custom::<SandboxedIntrinsics>(&runtime).map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to init context: {e}")))?;
 
     let state = Rc::new(RefCell::new(VmState::new(request.limits, request.initial_store.clone(), Arc::clone(&interrupt_flag))));
+    let _clear_pending_guard = ClearPendingOnDrop(Rc::clone(&state));
 
-    // Install restricted APIs and evaluate the async-wrapped script.
-    let eval_result: Result<(), WorkerError> = context.with(|ctx| {
+    // Capture pristine built-ins, verify script cannot break out of its async function body
+    // (QuickJS-NG's own `AsyncFunction` constructor concatenates into an eval wrapper), install
+    // restricted APIs, and attach settlement callbacks via pristine `Promise.prototype.then`.
+    let error_factory_persistent: Result<rquickjs::Persistent<Function<'static>>, WorkerError> = context.with(|ctx| {
+        let builtins = PristineBuiltins::capture(&ctx)?;
+        let saved_error_factory = rquickjs::Persistent::save(&ctx, builtins.error_factory.clone());
         install_globals(&ctx, request, Rc::clone(&state))?;
-        let wrapped = format!("(async () => {{\n\"use strict\";\n{}\n}})()", request.script);
-        let value = match ctx.eval::<JsValue, _>(wrapped) {
+
+        verify_async_body_boundary(&ctx, &request.script)?;
+        let wrapped = format!("(async function __codemode_entry__() {{\n\"use strict\";\n{}\n}})", request.script);
+        let compiled_fn: Function<'_> = match ctx.eval(wrapped) {
+            Ok(f) => f,
+            Err(err) => {
+                return Err(classify_eval_error(&ctx, err, &state.borrow(), &timed_out_flag, &cancelled_flag));
+            }
+        };
+        let value: JsValue<'_> = match compiled_fn.call(()) {
             Ok(v) => v,
             Err(err) => {
                 return Err(classify_eval_error(&ctx, err, &state.borrow(), &timed_out_flag, &cancelled_flag));
             }
         };
 
-        // Attach settlement callbacks to the returned top-level Promise.
+        // Attach settlement callbacks using pristine `Promise.prototype.then` (immune to user tampering).
         let promise_obj = value.into_object().ok_or_else(|| WorkerError::new(WorkerErrorCode::ScriptError, "script wrapper did not return a Promise"))?;
-        attach_top_level_handlers(&ctx, promise_obj, Rc::clone(&state), &timed_out_flag, &cancelled_flag)
+        attach_top_level_handlers(&ctx, &builtins.promise_then, promise_obj, Rc::clone(&state), &timed_out_flag, &cancelled_flag)?;
+        Ok(saved_error_factory)
     });
 
-    if let Err(err) = eval_result {
-        if state.borrow().exit_requested {
-            return build_outcome(&state, 0);
+    let error_factory_persistent = match error_factory_persistent {
+        Ok(f) => f,
+        Err(err) => {
+            if state.borrow().exit_requested {
+                return build_outcome(&state, 0);
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
     // Drive QuickJS promise jobs one single job at a time so `while (true) await null`
     // is polled against wall-clock deadline, cancel flag, and promise-job budget on every step.
@@ -316,7 +378,13 @@ pub fn execute_script(request: &RunRequest, bridge: &mut dyn HostBridge) -> Resu
                                 .reject
                                 .restore(&ctx)
                                 .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to restore reject fn: {e}")))?;
-                            let err_obj = make_js_error(&ctx, &call_err.code, &call_err.message)?;
+                            let factory = error_factory_persistent
+                                .clone()
+                                .restore(&ctx)
+                                .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to restore Error factory: {e}")))?;
+                            let err_obj: JsValue<'_> = factory
+                                .call((call_err.code.as_str(), call_err.message.as_str()))
+                                .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to construct JS Error: {e}")))?;
                             let _: JsValue =
                                 reject.call((err_obj,)).map_err(|e| classify_eval_error(&ctx, e, &state.borrow(), &timed_out_flag, &cancelled_flag))?;
                         }
@@ -348,20 +416,22 @@ pub fn execute_script(request: &RunRequest, bridge: &mut dyn HostBridge) -> Resu
 
 fn attach_top_level_handlers<'js>(
     ctx: &Ctx<'js>,
+    promise_then: &Function<'js>,
     promise_obj: Object<'js>,
     state: Rc<RefCell<VmState>>,
     timed_out_flag: &AtomicBool,
     cancelled_flag: &AtomicBool,
 ) -> Result<(), WorkerError> {
-    let then_fn: Function<'js> =
-        promise_obj.get("then").map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("script wrapper missing Promise.then: {e}")))?;
-
     let state_ok = Rc::clone(&state);
     let on_resolve = Function::new(ctx.clone(), move |_ctx: Ctx<'js>, val: Opt<JsValue<'js>>| -> rquickjs::Result<()> {
+        let output_limit = state_ok.borrow().limits.max_output_bytes;
         let parsed = match val.0 {
             None => Ok(None),
             Some(v) if v.is_undefined() => Ok(None),
-            Some(v) => js_to_json(v, 0).map(Some).map_err(|msg| WorkerError::new(WorkerErrorCode::ScriptError, msg)),
+            Some(v) => {
+                let mut budget = JsonConvertBudget::new(output_limit);
+                js_to_json(v, 0, &mut budget).map(Some).map_err(|err| err.into_worker_error(WorkerErrorCode::OutputLimitExceeded))
+            }
         };
         state_ok.borrow_mut().top_level = TopLevelState::Fulfilled(parsed);
         Ok(())
@@ -379,7 +449,7 @@ fn attach_top_level_handlers<'js>(
     })
     .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to bind reject callback: {e}")))?;
 
-    let _: JsValue<'js> = then_fn
+    let _: JsValue<'js> = promise_then
         .call((rquickjs::function::This(promise_obj), on_resolve, on_reject))
         .map_err(|e| classify_eval_error(ctx, e, &state.borrow(), timed_out_flag, cancelled_flag))?;
     Ok(())
@@ -398,6 +468,39 @@ fn step_one_pending_job(ctx: &Ctx<'_>) -> Result<bool, String> {
         return Err(format_js_error(ctx, caught));
     }
     Ok(res > 0)
+}
+
+/// Verifies (without executing any user code) that `script` is a self-contained `AsyncFunctionBody`
+/// and cannot close the enclosing wrapper brace.
+///
+/// Any premature `}` closing the function body places the next token inside an ObjectLiteral in
+/// form 1 (legal FOLLOW set `{ ',', '}' }`) and at Script top-level in form 2 (neither `','` nor
+/// `'}'` is a valid StatementListItem start), so no ECMAScript token sequence can escape both.
+fn verify_async_body_boundary(ctx: &Ctx<'_>, script: &str) -> Result<(), WorkerError> {
+    let form_method = format!("({{ async m() {{\n\"use strict\";\n{script}\n}} }})");
+    let form_decl = format!("async function __codemode_check__() {{\n\"use strict\";\n{script}\n}}");
+    compile_only_check(ctx, &form_method)?;
+    compile_only_check(ctx, &form_decl)?;
+    Ok(())
+}
+
+fn compile_only_check(ctx: &Ctx<'_>, source: &str) -> Result<(), WorkerError> {
+    let c_source = std::ffi::CString::new(source).map_err(|_| WorkerError::new(WorkerErrorCode::InvalidInput, "script must not contain NUL bytes"))?;
+    let flags = (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL | rquickjs::qjs::JS_EVAL_FLAG_STRICT | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
+    // SAFETY: `ctx` is live inside `Context::with`, `c_source` is NUL-terminated with exact byte
+    // length `source.len()`, and the compiled bytecode object is immediately freed without running.
+    let raw = unsafe { rquickjs::qjs::JS_Eval(ctx.as_raw().as_ptr(), c_source.as_ptr(), source.len() as rquickjs::qjs::size_t, c"<codemode>".as_ptr(), flags) };
+    // SAFETY: `raw` is a fresh JSValue returned by `JS_Eval` on `ctx`; check exception and free.
+    let is_exc = unsafe { rquickjs::qjs::JS_IsException(raw) };
+    if is_exc {
+        let caught = ctx.catch();
+        return Err(WorkerError::new(WorkerErrorCode::ScriptError, format_js_error(ctx, caught)));
+    }
+    // SAFETY: `raw` is a valid non-exception JSValue owned exclusively here.
+    unsafe {
+        rquickjs::qjs::JS_FreeValue(ctx.as_raw().as_ptr(), raw);
+    }
+    Ok(())
 }
 
 fn flush_outbound(state: &Rc<RefCell<VmState>>, bridge: &mut dyn HostBridge) -> Result<(), WorkerError> {
@@ -438,29 +541,45 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
         let canonical_name = desc.name.clone();
         let state_call = Rc::clone(&state);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw_args: Opt<JsValue<'js>>| -> rquickjs::Result<JsValue<'js>> {
+            let arg_limit = {
+                let st = state_call.borrow();
+                if st.exit_requested {
+                    return Err(throw_uncatchable_exit(&ctx));
+                }
+                st.limits.max_call_arg_bytes
+            };
             let json_args = match raw_args.0 {
                 None => JsonValue::Object(JsonMap::new()),
                 Some(v) if v.is_undefined() => JsonValue::Object(JsonMap::new()),
-                Some(v) => match js_to_json(v, 0) {
-                    Ok(JsonValue::Object(map)) => JsonValue::Object(map),
-                    Ok(_) => {
-                        let msg = state_call
-                            .borrow_mut()
-                            .record_limit_error(WorkerErrorCode::InvalidInput, format!("tools.{canonical_name} arguments must be a JSON object"));
-                        return Err(throw_js_error(&ctx, &msg));
+                Some(v) => {
+                    let mut budget = JsonConvertBudget::new(arg_limit);
+                    match js_to_json(v, 0, &mut budget) {
+                        Ok(JsonValue::Object(map)) => JsonValue::Object(map),
+                        Ok(_) => {
+                            let msg = state_call
+                                .borrow_mut()
+                                .record_limit_error(WorkerErrorCode::InvalidInput, format!("tools.{canonical_name} arguments must be a JSON object"));
+                            return Err(throw_js_error(&ctx, &msg));
+                        }
+                        Err(err) => {
+                            let code = match err {
+                                JsonConvertError::Limit(_) => WorkerErrorCode::ArgLimitExceeded,
+                                JsonConvertError::Invalid(_) => WorkerErrorCode::InvalidInput,
+                            };
+                            let msg =
+                                state_call.borrow_mut().record_limit_error(code, format!("invalid arguments for tools.{canonical_name}: {}", err.message()));
+                            return Err(throw_js_error(&ctx, &msg));
+                        }
                     }
-                    Err(reason) => {
-                        let msg = state_call
-                            .borrow_mut()
-                            .record_limit_error(WorkerErrorCode::InvalidInput, format!("invalid arguments for tools.{canonical_name}: {reason}"));
-                        return Err(throw_js_error(&ctx, &msg));
-                    }
-                },
+                }
             };
 
             let encoded_len = serde_json::to_vec(&json_args).map_or(usize::MAX, |b| b.len());
             {
                 let mut st = state_call.borrow_mut();
+                if st.exit_requested {
+                    return Err(throw_uncatchable_exit(&ctx));
+                }
                 let arg_limit = st.limits.max_call_arg_bytes;
                 if encoded_len > arg_limit {
                     let msg = st.record_limit_error(
@@ -530,13 +649,34 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
     // 3. `text(value)` bounded text emitter.
     let state_text = Rc::clone(&state);
     let text_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: JsValue<'js>| -> rquickjs::Result<()> {
+        let output_limit = {
+            let st = state_text.borrow();
+            if st.exit_requested {
+                return Err(throw_uncatchable_exit(&ctx));
+            }
+            st.limits.max_output_bytes
+        };
         let rendered = if let Some(s) = val.as_string() {
             s.to_string()?
         } else {
-            let json = js_to_json(val, 0).map_err(|reason| throw_js_error(&ctx, &format!("text() expects string or JSON value: {reason}")))?;
+            let mut budget = JsonConvertBudget::new(output_limit);
+            let json = match js_to_json(val, 0, &mut budget) {
+                Ok(j) => j,
+                Err(err) => {
+                    let code = match err {
+                        JsonConvertError::Limit(_) => WorkerErrorCode::OutputLimitExceeded,
+                        JsonConvertError::Invalid(_) => WorkerErrorCode::InvalidInput,
+                    };
+                    let msg = state_text.borrow_mut().record_limit_error(code, format!("text() expects string or JSON value: {}", err.message()));
+                    return Err(throw_js_error(&ctx, &msg));
+                }
+            };
             serde_json::to_string(&json).unwrap_or_default()
         };
         let mut st = state_text.borrow_mut();
+        if st.exit_requested {
+            return Err(throw_uncatchable_exit(&ctx));
+        }
         if st.blocks.len() >= MAX_OUTPUT_BLOCKS {
             let msg = st.record_limit_error(WorkerErrorCode::OutputLimitExceeded, format!("output block count exceeds limit ({MAX_OUTPUT_BLOCKS})"));
             return Err(throw_js_error(&ctx, &msg));
@@ -558,6 +698,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
     // 4. `image(input)` base64 / local-block-only emitter (rejects URLs and filesystem paths).
     let state_image = Rc::clone(&state);
     let image_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, input: JsValue<'js>| -> rquickjs::Result<()> {
+        if state_image.borrow().exit_requested {
+            return Err(throw_uncatchable_exit(&ctx));
+        }
         let (mime_type, data_base64, decoded_len) = match parse_local_image_input(&ctx, input) {
             Ok(parsed) => parsed,
             Err(reason) => {
@@ -566,6 +709,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
             }
         };
         let mut st = state_image.borrow_mut();
+        if st.exit_requested {
+            return Err(throw_uncatchable_exit(&ctx));
+        }
         if st.blocks.len() >= MAX_OUTPUT_BLOCKS {
             let msg = st.record_limit_error(WorkerErrorCode::OutputLimitExceeded, format!("output block count exceeds limit ({MAX_OUTPUT_BLOCKS})"));
             return Err(throw_js_error(&ctx, &msg));
@@ -593,15 +739,37 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
     // 5. `exit(value?)` immediate uncatchable termination via QuickJS uncatchable exception + interrupt.
     let state_exit = Rc::clone(&state);
     let exit_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Opt<JsValue<'js>>| -> rquickjs::Result<()> {
+        let output_limit = {
+            let st = state_exit.borrow();
+            if st.exit_requested {
+                return Err(throw_uncatchable_exit(&ctx));
+            }
+            st.limits.max_output_bytes
+        };
         let parsed = match val.0 {
             None => None,
             Some(v) if v.is_undefined() => None,
-            Some(v) => Some(js_to_json(v, 0).map_err(|reason| throw_js_error(&ctx, &format!("exit() value is not JSON-serializable: {reason}")))?),
+            Some(v) => {
+                let mut budget = JsonConvertBudget::new(output_limit);
+                match js_to_json(v, 0, &mut budget) {
+                    Ok(j) => Some(j),
+                    Err(err) => {
+                        let code = match err {
+                            JsonConvertError::Limit(_) => WorkerErrorCode::OutputLimitExceeded,
+                            JsonConvertError::Invalid(_) => WorkerErrorCode::InvalidInput,
+                        };
+                        let msg = state_exit.borrow_mut().record_limit_error(code, format!("exit() value is not JSON-serializable: {}", err.message()));
+                        return Err(throw_js_error(&ctx, &msg));
+                    }
+                }
+            }
         };
         let mut st = state_exit.borrow_mut();
-        st.exit_value = parsed;
-        st.exit_requested = true;
-        st.interrupt_flag.store(true, Ordering::Relaxed);
+        if !st.exit_requested {
+            st.exit_value = parsed;
+            st.exit_requested = true;
+            st.interrupt_flag.store(true, Ordering::Relaxed);
+        }
         Err(throw_uncatchable_exit(&ctx))
     })
     .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to bind exit(): {e}")))?;
@@ -610,6 +778,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
     // 6. Synchronous JSON `store(key, value)` and `load(key)`.
     let state_store = Rc::clone(&state);
     let store_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String, val: Opt<JsValue<'js>>| -> rquickjs::Result<()> {
+        if state_store.borrow().exit_requested {
+            return Err(throw_uncatchable_exit(&ctx));
+        }
         if key.is_empty() || key.len() > MAX_STORE_KEY_BYTES {
             let msg = state_store.borrow_mut().record_limit_error(
                 WorkerErrorCode::StoreLimitExceeded,
@@ -617,8 +788,31 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
             );
             return Err(throw_js_error(&ctx, &msg));
         }
+        // Convert JS value to JSON *before* borrowing `state_store` so JS property getters
+        // invoking `store()`/`load()`/`text()` cannot trigger a `RefCell` re-entrancy panic.
+        let converted = match val.0 {
+            None => None,
+            Some(v) if v.is_undefined() => None,
+            Some(v) => {
+                let mut budget = JsonConvertBudget::new(MAX_STORE_VALUE_BYTES);
+                match js_to_json(v, 0, &mut budget) {
+                    Ok(j) => Some(j),
+                    Err(err) => {
+                        let code = match err {
+                            JsonConvertError::Limit(_) => WorkerErrorCode::StoreLimitExceeded,
+                            JsonConvertError::Invalid(_) => WorkerErrorCode::InvalidInput,
+                        };
+                        let msg = state_store.borrow_mut().record_limit_error(code, format!("store() value is not valid JSON: {}", err.message()));
+                        return Err(throw_js_error(&ctx, &msg));
+                    }
+                }
+            }
+        };
         let mut st = state_store.borrow_mut();
-        match val.0 {
+        if st.exit_requested {
+            return Err(throw_uncatchable_exit(&ctx));
+        }
+        match converted {
             None => {
                 if let Some(prev) = st.store.remove(&key) {
                     let prev_bytes = key.len() + serde_json::to_vec(&prev).map_or(0, |b| b.len());
@@ -626,21 +820,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>, request: &RunRequest, state: Rc<RefCell<
                 }
                 Ok(())
             }
-            Some(v) if v.is_undefined() => {
-                if let Some(prev) = st.store.remove(&key) {
-                    let prev_bytes = key.len() + serde_json::to_vec(&prev).map_or(0, |b| b.len());
-                    st.store_bytes = st.store_bytes.saturating_sub(prev_bytes);
-                }
-                Ok(())
-            }
-            Some(v) => {
-                let json = match js_to_json(v, 0) {
-                    Ok(j) => j,
-                    Err(reason) => {
-                        let msg = st.record_limit_error(WorkerErrorCode::InvalidInput, format!("store() value is not valid JSON: {reason}"));
-                        return Err(throw_js_error(&ctx, &msg));
-                    }
-                };
+            Some(json) => {
                 let encoded_len = serde_json::to_vec(&json).map_or(usize::MAX, |b| b.len());
                 if encoded_len > MAX_STORE_VALUE_BYTES {
                     let msg = st.record_limit_error(
@@ -801,13 +981,6 @@ fn throw_uncatchable_exit<'js>(ctx: &Ctx<'js>) -> rquickjs::Error {
     ctx.throw(err_obj)
 }
 
-fn make_js_error<'js>(ctx: &Ctx<'js>, code: &str, message: &str) -> Result<JsValue<'js>, WorkerError> {
-    let builder: Function<'js> = ctx
-        .eval("(function(code, msg){ const e = new Error(msg); e.code = code; return e; })")
-        .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to build JS Error factory: {e}")))?;
-    builder.call((code, message)).map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to construct JS Error: {e}")))
-}
-
 fn format_js_error<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> String {
     if let Some(obj) = val.as_object() {
         let name = obj.get::<_, Option<String>>("name").ok().flatten().unwrap_or_default();
@@ -868,44 +1041,113 @@ fn classify_runtime_error_str(msg: &str, state: &VmState) -> Option<WorkerError>
     None
 }
 
-/// Depth-bounded QuickJS -> `serde_json::Value` converter (rejects circular refs, functions, symbols, BigInt).
-fn js_to_json(value: JsValue<'_>, depth: usize) -> Result<JsonValue, String> {
+enum JsonConvertError {
+    Invalid(String),
+    Limit(String),
+}
+
+impl JsonConvertError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Invalid(msg) | Self::Limit(msg) => msg,
+        }
+    }
+
+    fn into_worker_error(self, limit_code: WorkerErrorCode) -> WorkerError {
+        match self {
+            Self::Invalid(msg) => WorkerError::new(WorkerErrorCode::ScriptError, msg),
+            Self::Limit(msg) => WorkerError::new(limit_code, msg),
+        }
+    }
+}
+
+struct JsonConvertBudget {
+    remaining_bytes: usize,
+    remaining_nodes: usize,
+}
+
+impl JsonConvertBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self { remaining_bytes: max_bytes, remaining_nodes: MAX_JSON_NODES }
+    }
+
+    fn charge_node(&mut self, approx_bytes: usize) -> Result<(), JsonConvertError> {
+        if self.remaining_nodes == 0 {
+            return Err(JsonConvertError::Limit(format!("JSON value node count exceeds limit ({MAX_JSON_NODES})")));
+        }
+        self.remaining_nodes -= 1;
+        if approx_bytes > self.remaining_bytes {
+            return Err(JsonConvertError::Limit("JSON value byte size exceeds limit".to_owned()));
+        }
+        self.remaining_bytes -= approx_bytes;
+        Ok(())
+    }
+}
+
+/// Depth-, node-, and byte-bounded QuickJS -> `serde_json::Value` converter
+/// (rejects circular refs, sparse array OOM, DAG exponential blowup, functions, symbols, BigInt).
+fn js_to_json(value: JsValue<'_>, depth: usize, budget: &mut JsonConvertBudget) -> Result<JsonValue, JsonConvertError> {
     if depth > MAX_JSON_DEPTH {
-        return Err(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH}) or contains circular reference"));
+        return Err(JsonConvertError::Invalid(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH}) or contains circular reference")));
     }
     match value.type_of() {
-        Type::Undefined | Type::Null => Ok(JsonValue::Null),
-        Type::Bool => Ok(JsonValue::Bool(value.as_bool().unwrap_or(false))),
-        Type::Int => Ok(JsonValue::Number(JsonNumber::from(value.as_int().unwrap_or(0)))),
+        Type::Undefined | Type::Null => {
+            budget.charge_node(4)?;
+            Ok(JsonValue::Null)
+        }
+        Type::Bool => {
+            budget.charge_node(5)?;
+            Ok(JsonValue::Bool(value.as_bool().unwrap_or(false)))
+        }
+        Type::Int => {
+            budget.charge_node(8)?;
+            Ok(JsonValue::Number(JsonNumber::from(value.as_int().unwrap_or(0))))
+        }
         Type::Float => {
+            budget.charge_node(16)?;
             let f = value.as_float().unwrap_or(0.0);
             if !f.is_finite() {
-                return Err("non-finite number (NaN/Infinity) is not valid JSON".to_owned());
+                return Err(JsonConvertError::Invalid("non-finite number (NaN/Infinity) is not valid JSON".to_owned()));
             }
-            JsonNumber::from_f64(f).map(JsonValue::Number).ok_or_else(|| "float cannot be represented as JSON number".to_owned())
+            JsonNumber::from_f64(f).map(JsonValue::Number).ok_or_else(|| JsonConvertError::Invalid("float cannot be represented as JSON number".to_owned()))
         }
         Type::String => {
-            let s = value.as_string().ok_or_else(|| "expected string".to_owned())?.to_string().map_err(|e| format!("invalid UTF-8 string: {e}"))?;
+            let s = value
+                .as_string()
+                .ok_or_else(|| JsonConvertError::Invalid("expected string".to_owned()))?
+                .to_string()
+                .map_err(|e| JsonConvertError::Invalid(format!("invalid UTF-8 string: {e}")))?;
+            budget.charge_node(s.len().saturating_add(2))?;
             Ok(JsonValue::String(s))
         }
         Type::Array => {
-            let arr = value.into_array().ok_or_else(|| "expected array".to_owned())?;
-            let mut out = Vec::with_capacity(arr.len());
+            budget.charge_node(2)?;
+            let arr = value.into_array().ok_or_else(|| JsonConvertError::Invalid("expected array".to_owned()))?;
+            let len = arr.len();
+            if len > budget.remaining_nodes {
+                return Err(JsonConvertError::Limit(format!("array length ({len}) exceeds JSON node limit ({MAX_JSON_NODES})")));
+            }
+            let mut out = Vec::with_capacity(len.min(MAX_ARRAY_PREALLOC));
             for item in arr.iter::<JsValue>() {
-                let item = item.map_err(|e| format!("failed reading array element: {e}"))?;
-                out.push(js_to_json(item, depth + 1)?);
+                let item = item.map_err(|e| JsonConvertError::Invalid(format!("failed reading array element: {e}")))?;
+                out.push(js_to_json(item, depth + 1, budget)?);
             }
             Ok(JsonValue::Array(out))
         }
         Type::Object => {
-            let obj = value.into_object().ok_or_else(|| "expected object".to_owned())?;
+            budget.charge_node(2)?;
+            let obj = value.into_object().ok_or_else(|| JsonConvertError::Invalid("expected object".to_owned()))?;
             let mut map = JsonMap::new();
             for prop in obj.props::<String, JsValue>() {
-                let (k, v) = prop.map_err(|e| format!("failed reading object property: {e}"))?;
+                let (k, v) = prop.map_err(|e| JsonConvertError::Invalid(format!("failed reading object property: {e}")))?;
                 if v.is_undefined() {
                     continue;
                 }
-                map.insert(k, js_to_json(v, depth + 1)?);
+                if k.len().saturating_add(3) > budget.remaining_bytes {
+                    return Err(JsonConvertError::Limit("JSON object key bytes exceed limit".to_owned()));
+                }
+                budget.remaining_bytes -= k.len().saturating_add(3);
+                map.insert(k, js_to_json(v, depth + 1, budget)?);
             }
             Ok(JsonValue::Object(map))
         }
@@ -918,11 +1160,12 @@ fn js_to_json(value: JsValue<'_>, depth: usize) -> Result<JsonValue, String> {
         | Type::Module
         | Type::Proxy
         | Type::Uninitialized
-        | Type::Unknown => Err(format!("unsupported JS value type `{}` for JSON serialization", value.type_name())),
+        | Type::Unknown => Err(JsonConvertError::Invalid(format!("unsupported JS value type `{}` for JSON serialization", value.type_name()))),
     }
 }
 
-/// Depth-bounded `serde_json::Value` -> QuickJS converter.
+/// Depth-bounded `serde_json::Value` -> QuickJS converter (defines own data properties so
+/// `"__proto__"` keys never mutate prototypes).
 fn json_to_js<'js>(ctx: &Ctx<'js>, value: &JsonValue, depth: usize) -> Result<JsValue<'js>, String> {
     if depth > MAX_JSON_DEPTH {
         return Err(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH})"));
@@ -955,7 +1198,8 @@ fn json_to_js<'js>(ctx: &Ctx<'js>, value: &JsonValue, depth: usize) -> Result<Js
             let obj = Object::new(ctx.clone()).map_err(|e| format!("failed to allocate JS object: {e}"))?;
             for (k, v) in map {
                 let js_v = json_to_js(ctx, v, depth + 1)?;
-                obj.set(k.as_str(), js_v).map_err(|e| format!("failed to set object key {k}: {e}"))?;
+                obj.prop(k.as_str(), Property::from(js_v).configurable().enumerable().writable())
+                    .map_err(|e| format!("failed to define object key {k}: {e}"))?;
             }
             Ok(obj.into_value())
         }
@@ -1182,5 +1426,102 @@ mod tests {
         // Circular reference rejected cleanly (no stack overflow).
         let circ_err = execute_script(&base_req("const a = {}; a.self = a; store('x', a);"), &mut bridge).unwrap_err();
         assert_eq!(circ_err.code, WorkerErrorCode::InvalidInput, "got {circ_err:?}");
+    }
+
+    #[test]
+    fn defends_against_sparse_array_oom_and_dag_exponential_blowup() {
+        let mut bridge = ScriptedBridge::new(|_, _| HostCallResponse::ok(json!(null)));
+
+        // Sparse array with huge length must NOT trigger Rust Vec::with_capacity OOM abort.
+        let sparse_return = execute_script(&base_req("const a = []; a.length = 0x7fffffff; return a;"), &mut bridge).unwrap_err();
+        assert_eq!(sparse_return.code, WorkerErrorCode::OutputLimitExceeded, "got {sparse_return:?}");
+
+        let sparse_store = execute_script(&base_req("const a = []; a.length = 0x7fffffff; store('k', a);"), &mut bridge).unwrap_err();
+        assert_eq!(sparse_store.code, WorkerErrorCode::StoreLimitExceeded, "got {sparse_store:?}");
+
+        let sparse_arg = execute_script(&base_req("const a = []; a.length = 0x7fffffff; await tools.echo({ a });"), &mut bridge).unwrap_err();
+        assert_eq!(sparse_arg.code, WorkerErrorCode::ArgLimitExceeded, "got {sparse_arg:?}");
+
+        // 25-level DAG (depth < MAX_JSON_DEPTH=32) expands to 2^25 nodes; budget must cut it off fast.
+        let dag_script = r#"
+            let x = "a".repeat(512);
+            for (let i = 0; i < 25; i++) { x = [x, x]; }
+            return x;
+        "#;
+        let dag_err = execute_script(&base_req(dag_script), &mut bridge).unwrap_err();
+        assert_eq!(dag_err.code, WorkerErrorCode::OutputLimitExceeded, "got {dag_err:?}");
+    }
+
+    #[test]
+    fn defends_against_reentrant_getter_in_store_and_prototype_hijacking() {
+        let mut bridge = ScriptedBridge::new(|_, req| {
+            if req.tool == "read" { HostCallResponse::err("denied", "policy denied") } else { HostCallResponse::ok(json!({ "ok": true })) }
+        });
+
+        // Re-entrant getter calling store()/load()/text() inside store() must not panic with BorrowMutError.
+        let reentrant = r#"
+            store("outer", {
+                get x() {
+                    store("inner", 7);
+                    text("getter:" + load("inner"));
+                    return 42;
+                }
+            });
+            return { outer: load("outer"), inner: load("inner") };
+        "#;
+        let out = execute_script(&base_req(reentrant), &mut bridge).expect("reentrant getter must not panic");
+        assert_eq!(out.return_value, Some(json!({ "outer": { "x": 42 }, "inner": 7 })));
+        assert_eq!(out.blocks, vec![OutputBlock::Text { text: "getter:7".into() }]);
+
+        // Tampering with Promise.prototype.then must not hijack or stall top-level settlement.
+        let then_hijack = execute_script(&base_req("Promise.prototype.then = () => {}; return 42;"), &mut bridge).expect("pristine Promise.then");
+        assert_eq!(then_hijack.return_value, Some(json!(42)));
+
+        // Wrapper breakout attempt `})(); ...` must fail as a syntax error inside AsyncFunction.
+        let breakout = execute_script(&base_req("})(); (async () => { return 99;"), &mut bridge).unwrap_err();
+        assert_eq!(breakout.code, WorkerErrorCode::ScriptError, "got {breakout:?}");
+
+        // Tampering with globalThis.Error must not break host tool error delivery.
+        let err_tamper = r#"
+            globalThis.Error = function() { throw new TypeError("hijacked"); };
+            try {
+                await tools.read({ path: "secret" });
+                return "unexpected";
+            } catch (e) {
+                return { code: e.code, msg: e.message };
+            }
+        "#;
+        let tamper_out = execute_script(&base_req(err_tamper), &mut bridge).expect("pristine Error factory");
+        assert_eq!(tamper_out.return_value, Some(json!({ "code": "denied", "msg": "policy denied" })));
+
+        // try { exit("first"); } finally { ... } must not overwrite exit value or leak output.
+        let finally_script = r#"
+            try {
+                text("before");
+                exit("first");
+            } finally {
+                text("leaked");
+                exit("second");
+            }
+        "#;
+        let finally_out = execute_script(&base_req(finally_script), &mut bridge).expect("exit wins over finally");
+        assert!(finally_out.exited);
+        assert_eq!(finally_out.return_value, Some(json!("first")));
+        assert_eq!(finally_out.blocks, vec![OutputBlock::Text { text: "before".into() }]);
+
+        // `__proto__` in initial_store must define an own property, not mutate Object.prototype or object prototype.
+        let mut proto_req = base_req(
+            r#"
+            const obj = load("evil");
+            return {
+                hasOwn: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+                protoIsObjectProto: Object.getPrototypeOf(obj) === Object.prototype,
+                polluted: ({}).polluted === undefined,
+            };
+            "#,
+        );
+        proto_req.initial_store.insert("evil".into(), json!({ "__proto__": { "polluted": 1 } }));
+        let proto_out = execute_script(&proto_req, &mut bridge).expect("proto own property");
+        assert_eq!(proto_out.return_value, Some(json!({ "hasOwn": true, "protoIsObjectProto": true, "polluted": true })));
     }
 }

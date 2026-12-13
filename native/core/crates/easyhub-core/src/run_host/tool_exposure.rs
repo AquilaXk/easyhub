@@ -85,9 +85,13 @@ pub fn is_tool_bridge_enabled(session: &Value) -> bool {
 }
 
 /// Opt-in gate for the sandboxed `codemode` JS orchestration tool. Default is `false` so existing
-/// sessions keep byte-identical surfaces and prompt prefixes.
+/// sessions keep byte-identical surfaces and prompt prefixes. An explicit `session.codemodeEnabled`
+/// boolean always takes precedence; when absent, falls back to `EASYHUB_CODEMODE=1`.
 pub fn is_codemode_enabled(session: &Value) -> bool {
-    session.get("codemodeEnabled").and_then(Value::as_bool) == Some(true)
+    match session.get("codemodeEnabled").and_then(Value::as_bool) {
+        Some(explicit) => explicit,
+        None => std::env::var("EASYHUB_CODEMODE").as_deref() == Ok("1"),
+    }
 }
 
 /// Builds the `<codemode>` TypeScript declaration summary block describing tools callable from

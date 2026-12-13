@@ -7,6 +7,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -29,10 +30,35 @@ enum ReaderItem {
     Error(String),
 }
 
+struct CancelState {
+    last_cancelled_call_id: AtomicU32,
+    disconnected: AtomicBool,
+}
+
+impl CancelState {
+    fn new() -> Self {
+        Self { last_cancelled_call_id: AtomicU32::new(0), disconnected: AtomicBool::new(false) }
+    }
+
+    fn is_cancelled(&self, call_id: u32) -> bool {
+        self.disconnected.load(Ordering::Acquire) || (call_id != 0 && self.last_cancelled_call_id.load(Ordering::Acquire) == call_id)
+    }
+
+    fn mark_cancelled(&self, call_id: u32) {
+        if call_id != 0 {
+            self.last_cancelled_call_id.store(call_id, Ordering::Release);
+        }
+    }
+
+    fn mark_disconnected(&self) {
+        self.disconnected.store(true, Ordering::Release);
+    }
+}
+
 struct StdioBridge<'a, W: Write> {
     writer: &'a mut W,
     rx: &'a mpsc::Receiver<ReaderItem>,
-    cancel_flag: &'a AtomicBool,
+    cancel_state: Arc<CancelState>,
     call_id: u32,
 }
 
@@ -44,7 +70,7 @@ impl<W: Write> HostBridge for StdioBridge<'_, W> {
 
     fn recv_signal(&mut self, deadline: Instant) -> Result<HostSignal, WorkerError> {
         loop {
-            if self.cancel_flag.load(Ordering::Relaxed) {
+            if self.cancel_state.is_cancelled(self.call_id) {
                 return Ok(HostSignal::Cancel);
             }
             let now = Instant::now();
@@ -57,7 +83,7 @@ impl<W: Write> HostBridge for StdioBridge<'_, W> {
                     return Ok(HostSignal::ToolResult { id: host_call_id, response });
                 }
                 Ok(ReaderItem::Frame(HostToWorker::Cancel { call_id })) if call_id == self.call_id => {
-                    self.cancel_flag.store(true, Ordering::Relaxed);
+                    self.cancel_state.mark_cancelled(call_id);
                     return Ok(HostSignal::Cancel);
                 }
                 Ok(ReaderItem::Frame(HostToWorker::Cancel { .. })) => continue,
@@ -81,7 +107,13 @@ impl<W: Write> HostBridge for StdioBridge<'_, W> {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::Relaxed)
+        self.cancel_state.is_cancelled(self.call_id)
+    }
+
+    fn cancel_checker(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+        let state = Arc::clone(&self.cancel_state);
+        let call_id = self.call_id;
+        Some(Box::new(move || state.is_cancelled(call_id)))
     }
 }
 
@@ -95,21 +127,21 @@ where
         return ExitCode::FAILURE;
     }
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let reader_cancel = Arc::clone(&cancel_flag);
+    let cancel_state = Arc::new(CancelState::new());
+    let reader_cancel = Arc::clone(&cancel_state);
     let (tx, rx) = mpsc::channel::<ReaderItem>();
 
     let reader_handle = std::thread::Builder::new().name("codemode-stdin".to_owned()).spawn(move || {
         loop {
             match frame::read_host_frame(&mut input) {
                 Ok(Some(HostToWorker::Cancel { call_id })) => {
-                    reader_cancel.store(true, Ordering::Relaxed);
+                    reader_cancel.mark_cancelled(call_id);
                     if tx.send(ReaderItem::Frame(HostToWorker::Cancel { call_id })).is_err() {
                         break;
                     }
                 }
                 Ok(Some(HostToWorker::Bye)) => {
-                    reader_cancel.store(true, Ordering::Relaxed);
+                    reader_cancel.mark_disconnected();
                     let _ = tx.send(ReaderItem::Frame(HostToWorker::Bye));
                     break;
                 }
@@ -119,12 +151,12 @@ where
                     }
                 }
                 Ok(None) => {
-                    reader_cancel.store(true, Ordering::Relaxed);
+                    reader_cancel.mark_disconnected();
                     let _ = tx.send(ReaderItem::Eof);
                     break;
                 }
                 Err(err) => {
-                    reader_cancel.store(true, Ordering::Relaxed);
+                    reader_cancel.mark_disconnected();
                     let _ = tx.send(ReaderItem::Error(err.to_string()));
                     break;
                 }
@@ -139,8 +171,7 @@ where
     let code = loop {
         match rx.recv() {
             Ok(ReaderItem::Frame(HostToWorker::Run { call_id, request })) => {
-                cancel_flag.store(false, Ordering::Relaxed);
-                let mut bridge = StdioBridge { writer: &mut output, rx: &rx, cancel_flag: &cancel_flag, call_id };
+                let mut bridge = StdioBridge { writer: &mut output, rx: &rx, cancel_state: Arc::clone(&cancel_state), call_id };
                 let envelope = match execute_script(&request, &mut bridge) {
                     Ok(outcome) => ResultEnvelope { ok: Some(outcome), err: None },
                     Err(err) => ResultEnvelope { ok: None, err: Some(err) },
@@ -283,6 +314,50 @@ mod tests {
                 assert_eq!(ok.tool_calls, 1);
             }
             other => panic!("expected Result, got {other:?}"),
+        }
+
+        frame::write_frame(&mut host_tx, &frame::encode_bye()).unwrap();
+        drop(host_tx);
+        assert_eq!(worker.join().unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn cancel_frame_interrupts_synchronous_infinite_loop_immediately() {
+        let (worker_rx, mut host_tx) = std::io::pipe().expect("in pipe");
+        let (mut worker_out_rx, worker_tx) = std::io::pipe().expect("out pipe");
+        let worker = std::thread::spawn(move || serve(worker_rx, worker_tx));
+
+        let mut decoder = WorkerFrameDecoder::new();
+        let mut buf = [0u8; 4096];
+        let mut next_frame = || loop {
+            if let Some(frame) = decoder.next_frame().expect("decode") {
+                return frame;
+            }
+            let n = worker_out_rx.read(&mut buf).expect("read");
+            assert!(n > 0, "unexpected EOF");
+            decoder.push(&buf[..n]).expect("push");
+        };
+
+        assert_eq!(next_frame(), WorkerToHost::Ready);
+
+        let run = RunRequest {
+            script: "while (true) {}".into(),
+            tools: Vec::new(),
+            initial_store: BTreeMap::new(),
+            limits: ExecutionLimits { timeout_ms: 30_000, ..ExecutionLimits::default() },
+        };
+        let started = Instant::now();
+        frame::write_frame(&mut host_tx, &frame::encode_run(7, &run).unwrap()).unwrap();
+        // Send CANCEL on the same pipe while the JS VM is spinning in `while (true) {}`.
+        frame::write_frame(&mut host_tx, &frame::encode_cancel(7)).unwrap();
+
+        match next_frame() {
+            WorkerToHost::Result { call_id: 7, envelope } => {
+                let err = envelope.err.expect("cancelled error");
+                assert_eq!(err.code, WorkerErrorCode::Cancelled, "got {err:?}");
+                assert!(started.elapsed() < std::time::Duration::from_secs(3), "cancel must interrupt sync loop fast, took {:?}", started.elapsed());
+            }
+            other => panic!("expected Cancelled Result, got {other:?}"),
         }
 
         frame::write_frame(&mut host_tx, &frame::encode_bye()).unwrap();

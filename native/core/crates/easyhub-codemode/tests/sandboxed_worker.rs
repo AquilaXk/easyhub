@@ -191,3 +191,125 @@ async fn real_macos_seatbelt_worker_blocks_malicious_loops_deadlocks_and_oom() {
     let err3 = runner.run(&ctx, oom_req, Arc::new(EchoAndDenyExecutor), rec3).await.unwrap_err();
     assert_eq!(err3.code, WorkerErrorCode::MemoryLimitExceeded, "got {err3:?}");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn real_macos_seatbelt_cancels_inflight_nested_calls_on_early_exit_and_enforces_exec_confinement() {
+    if !easyhub_testkit::exists(std::path::Path::new(easyhub_sandboxing::seatbelt::SEATBELT_EXECUTABLE)) {
+        return;
+    }
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    struct SlowCancelTracker {
+        started: Arc<tokio::sync::Notify>,
+        cancelled: Arc<AtomicBool>,
+        seen_call_id: Arc<Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl HostToolExecutor for SlowCancelTracker {
+        async fn execute(&self, ctx: &ToolContext, tool: &str, _args: Value) -> ToolOutcome {
+            if tool == "fast" {
+                self.started.notified().await;
+                return Ok(ToolOutput { parts: vec![ToolPart::Text("fast-ok".into())], ..ToolOutput::default() });
+            }
+            *self.seen_call_id.lock().unwrap() = Some(ctx.call_id.as_str().to_owned());
+            self.started.notify_one();
+            ctx.cancel.cancelled().await;
+            self.cancelled.store(true, Ordering::Release);
+            Err(ToolError::new(ToolErrorCode::Cancelled, "cancelled"))
+        }
+    }
+
+    let fixture = PathBuf::from(env!("CARGO_BIN_EXE_codemode_worker_fixture"));
+    let temp = tempfile::tempdir().expect("temp");
+    let cwd = easyhub_testkit::canonical(temp.path());
+    let tokens = easyhub_rt::testing::tokens();
+    let pm = Arc::new(easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default()));
+    let ctx = make_ctx(&cwd, pm.clone());
+    let runner = SandboxedProcessRunner::new(WorkerBinary { program: fixture.clone(), args: Vec::new() });
+
+    // Fire-and-forget slow nested call + awaited fast call + exit(): guarantees `slow` is actively
+    // running on the host when `exit()` fires, and proves `session_cancel` cancels it immediately.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let seen_call_id = Arc::new(Mutex::new(None));
+    let tracker = Arc::new(SlowCancelTracker { started: started.clone(), cancelled: cancelled.clone(), seen_call_id: seen_call_id.clone() });
+
+    let req = RunRequest {
+        script: r#"
+            tools.slow({});
+            await tools.fast({});
+            exit("finished-early");
+        "#
+        .into(),
+        tools: vec![
+            ToolDescriptor { id: "slow".into(), name: "slow".into(), description: "Slow".into(), input_schema: json!({"type":"object"}) },
+            ToolDescriptor { id: "fast".into(), name: "fast".into(), description: "Fast".into(), input_schema: json!({"type":"object"}) },
+        ],
+        initial_store: BTreeMap::new(),
+        limits: ExecutionLimits::default(),
+    };
+    let recorder = Arc::new(NestedCallRecorder::new(&ctx.call_id, RecorderLimits::default(), None));
+    let result = runner.run(&ctx, req, tracker, recorder).await.expect("early exit succeeds");
+    assert!(result.outcome.exited);
+    assert_eq!(result.outcome.return_value, Some(json!("finished-early")));
+    // Yield briefly for the spawned task to observe session_cancel.
+    for _ in 0..50 {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        easyhub_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let cid = seen_call_id.lock().unwrap().clone().expect("slow nested call must have started");
+    assert!(cid.starts_with("call-parent-e2e:nested:"), "nested call must receive unique child call_id, got {cid}");
+    assert!(cancelled.load(Ordering::Acquire), "in-flight nested task must be cancelled when codemode returns");
+
+    // Verify Seatbelt ZeroAccess profile built for `fixture` denies executing another binary (`/bin/sh`).
+    let bad_policy = easyhub_sandboxing::SandboxPolicy::zero_access(&fixture);
+    let sandbox_cmd = easyhub_sandboxing::CommandSpec {
+        program: std::ffi::OsString::from("/bin/sh"),
+        args: vec![std::ffi::OsString::from("-c"), std::ffi::OsString::from("echo escaped")],
+        cwd: cwd.clone(),
+        env: BTreeMap::new(),
+    };
+    let transformed =
+        easyhub_sandboxing::SandboxManager.try_transform_for_platform(sandbox_cmd, &bad_policy, easyhub_sandboxing::HostPlatform::MacOs).expect("transform");
+    let spawn_req = easyhub_core_api::domain::process::SpawnRequest {
+        handle: easyhub_protocol::ProcessHandle::from("seatbelt-deny-exec-test"),
+        command: easyhub_core_api::domain::process::CommandSpec::Argv {
+            program: transformed.command.program.into_string().expect("utf8"),
+            args: transformed.command.args.into_iter().map(|a| a.into_string().expect("utf8")).collect(),
+        },
+        cwd: AbsPath::new(cwd).expect("abs"),
+        env: easyhub_core_api::domain::process::EnvSpec { inherit: false, set: Vec::new(), remove: Vec::new() },
+        pty: None,
+        stdin_piped: false,
+        output: easyhub_core_api::domain::process::OutputMode::Separate,
+        owner: easyhub_core_api::domain::process::ProcessOwner::Tool {
+            thread_id: easyhub_protocol::ThreadId::from("t"),
+            tool_call_id: easyhub_protocol::ToolCallId::from("c"),
+        },
+        time_limit: Some(std::time::Duration::from_secs(5)),
+        no_child_processes: true,
+        sandbox: None,
+    };
+    let (_spawned, mut events) = pm.spawn_subscribed_cancellable(spawn_req, CancellationToken::new()).await.expect("spawn sandbox-exec");
+    let mut stdout = Vec::new();
+    let mut exited_ok = false;
+    while let Some(ev) = events.next().await {
+        match ev {
+            easyhub_core_api::domain::process::ProcessEvent::Output { stream: easyhub_core_api::domain::process::OutputStream::Stdout, bytes, .. } => {
+                stdout.extend_from_slice(&bytes);
+            }
+            easyhub_core_api::domain::process::ProcessEvent::Exited { exit, .. } => {
+                exited_ok = matches!(exit.status, easyhub_core_api::domain::process::ExitStatus::Code(0));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(!exited_ok, "ZeroAccess Seatbelt must deny executing /bin/sh when only fixture is permitted");
+    assert!(stdout.is_empty(), "denied /bin/sh must not produce stdout, got {:?}", String::from_utf8_lossy(&stdout));
+}

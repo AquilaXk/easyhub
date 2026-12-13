@@ -104,8 +104,9 @@ const PR_SET_SECCOMP: libc::c_int = 22;
 #[cfg(target_os = "linux")]
 const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
-// WHY: System read-only directories whose presence varies by distro/architecture (e.g. `/lib64` is absent on aarch64 Debian/Ubuntu).
-const OPTIONAL_SYSTEM_READ_PATHS: &[&str] = &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev/urandom", "/proc/self"];
+// WHY: System read-only paths whose presence varies by distro/architecture (e.g. `/lib64` and `/usr/lib64` are absent on Debian/Ubuntu, `/etc/ld.so.cache` is absent on musl/Alpine).
+const OPTIONAL_SYSTEM_READ_PATHS: &[&str] =
+    &["/bin", "/sbin", "/usr", "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc", "/etc/ld.so.cache", "/dev/urandom", "/proc/self"];
 
 /// Classic BPF instruction (`struct sock_filter` from `linux/filter.h`).
 #[repr(C)]
@@ -772,6 +773,9 @@ mod tests {
     #[test]
     fn optional_system_read_paths_exclude_workspace_and_null_sinks() {
         assert!(is_optional_system_read_path(Path::new("/lib64")));
+        assert!(is_optional_system_read_path(Path::new("/usr/lib")));
+        assert!(is_optional_system_read_path(Path::new("/usr/lib64")));
+        assert!(is_optional_system_read_path(Path::new("/etc/ld.so.cache")));
         assert!(is_optional_system_read_path(Path::new("/sbin")));
         assert!(is_optional_system_read_path(Path::new("/usr")));
         assert!(!is_optional_system_read_path(Path::new("/workspace/project")));

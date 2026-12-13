@@ -595,6 +595,8 @@ mod tests {
         assert!(sb.sbpl.contains("(deny default)"));
         assert!(sb.sbpl.contains("(deny network*)"));
         assert!(!sb.sbpl.contains("(allow process-fork)"));
+        assert!(!sb.sbpl.contains("(allow process-exec)\n"));
+        assert!(sb.sbpl.contains("(allow process-exec (literal \"/usr/local/bin/easyhubd\"))"));
         assert!(!sb.sbpl.contains("(subpath \"/tmp\")"));
         assert!(sb.sbpl.contains("(allow file-read* (literal \"/usr/local/bin/easyhubd\"))"));
 
@@ -605,6 +607,7 @@ mod tests {
         assert_eq!(lp.min_landlock_abi, 4);
         assert!(lp.no_new_privs);
         assert!(!lp.rules.iter().any(|r| r.path == Path::new("/etc")));
+        assert!(lp.rules.iter().any(|r| r.path == Path::new("/etc/ld.so.cache") && r.access == linux::LandlockAccess::ReadOnly));
         assert!(lp.rules.iter().any(|r| r.path == Path::new("/usr/local/bin/easyhubd") && r.access == linux::LandlockAccess::ReadOnly));
 
         let win_policy = SandboxPolicy::zero_access(r"C:\Program Files\EasyHub\easyhubd.exe");

@@ -119,7 +119,6 @@ pub fn build_zero_access_profile(executable: &Path) -> Result<SeatbeltProfile, S
     let mut lines = vec![
         "(version 1)".to_owned(),
         "(deny default)".to_owned(),
-        "(allow process-exec)".to_owned(),
         "(allow process-info* (target self))".to_owned(),
         "(allow signal (target self))".to_owned(),
         "(allow sysctl-read)".to_owned(),
@@ -127,6 +126,7 @@ pub fn build_zero_access_profile(executable: &Path) -> Result<SeatbeltProfile, S
         "(allow file-read-metadata)".to_owned(),
         "(allow file-read* (literal \"/\"))".to_owned(),
     ];
+    push_literal_with_macos_aliases(&mut lines, "process-exec", &exe_escaped);
     push_literal_with_macos_aliases(&mut lines, "file-read*", &exe_escaped);
     for sys in ZERO_ACCESS_SYSTEM_READ_SUBPATHS {
         lines.push(format!("(allow file-read* (subpath \"{sys}\"))"));

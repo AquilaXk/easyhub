@@ -2240,6 +2240,7 @@ dependencies = [
  "bytes",
  "easyhub-codemode",
  "easyhub-core-api",
+ "easyhub-fsio",
  "easyhub-protocol",
  "easyhub-rt",
  "easyhub-sandboxing",
